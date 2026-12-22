@@ -6,7 +6,9 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v2.5** (2026-12-12): v2.4 with the constant-time check on older compilers too.
+**Current: Workflow v3** (2026-12-22): a queue run cut into parts that run side by side, new
+tests tried under bad conditions before they can enter the queue, flaky tests kept as
+issues, and short instructions for the agents that do the work.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -20,6 +22,95 @@ pull request in the merge queue. Before anything with code in it lands, every jo
 every repetition, ThreadSanitizer, Miri, Kani, the kernels, macOS and Windows. A version
 may move a job between the pull request and the queue; it never removes one from the
 queue. No merge on red, no test skipped or rerun to green (the one exception is below).
+
+## Workflow v3
+
+### What changed from v2.5, and why
+
+Measured over the 91 pull requests merged from 2026-12-15 to 2026-12-22, release pull
+requests left out ([data](workflow/data/v2.5/README.md)): v2 had grown slower as the
+project grew.
+
+| Per pull request | v2 | v2.5 |
+|---|---|---|
+| ready to merged, median | 62 min | **108 min (worse)** |
+| ready to merged, p90 | 141 min | **262 min (worse)** |
+| time in the merge queue, median | 39 min | 67 min |
+| a passing queue run, median | 39 min | 63 min |
+| a passing run on a pull request, median | 22 min | 41 min |
+| ejections per 100 merges | 17 | 24 |
+
+Two causes explain nearly all of it, and each part of v3 removes one.
+
+**The queue run was one long chain.** Of the 100 passing queue runs measured, the median
+spent 28 minutes in `build` (185 test binaries, each linked with fat LTO on one runner),
+then 33 minutes in `test` and in each `fallback` job, whose five rounds ran one after the
+other. Everything else had finished by minute 39. Runners were not short: jobs waited a
+median of 0 minutes for one.
+
+**Tests that hold only on a quiet machine.** 42% of the commits to `main` since
+2026-12-14 (52 of 124, by their titles) were about a flaky test or the CI around it. The 46 tests listed as
+flaky since v2 were a median of 7 days old when listed; by then they had ejected pull
+requests that had nothing to do with them. A flaky test usually is flaky from its first
+day: of 245 studied in open-source projects, 75% were when they were added, and running
+new and directly edited tests more would have found 85%
+([Lam et al., OOPSLA 2020](https://2020.splashcon.org/details/splash-2020-oopsla/78/A-Large-Scale-Longitudinal-Study-of-Flaky-Tests)).
+
+| | v2.5 | v3 |
+|---|---|---|
+| Release build | one job | four, `build (1/4)` to `build (4/4)` (`scripts/build-shards.py`), and the jobs that need it unpack all four |
+| Five rounds of the tests | in one job per suite | in three: round 1 with the doc tests, 2 and 3, 4 and 5 |
+| ThreadSanitizer | three whole runs | three runs of everything but giong-flate, whose single-threaded comparisons with other encoders took 9 of 33 minutes, and one run of giong-flate |
+| Linux arm64 | two rounds in a job | a round a job |
+| Each test job | built `giong-cli` and `rest-api` again, two minutes | builds nothing: `scripts/shared-build.sh` pins the times of directories too, which their build scripts watch |
+| New and edited tests on a pull request | run once, like the others | also `burn-in`: over and over on a slow, crowded, paused machine (below) |
+| A flaky test in the queue | an issue and a pull request adding a line to `.github/known-flakes.txt`, by hand | the gate opens the issue with the evidence; the label `known-flake` puts it on the list |
+| What agents read first | an AGENTS.md of 40 KB | one of 17 KB, and pages by subject in `docs/agents/` |
+
+Every job, test and repetition the queue ran before still runs, in other jobs.
+
+### Burn-in
+
+`scripts/burn-in.py` finds the tests a change adds or edits and runs each alone, for six
+minutes in all, on both drivers and under five conditions: **calm**; **crowded**, one CPU
+shared with three busy loops; **paused**, everything stopped for 20 to 300 ms at random
+moments, as a virtual machine is by its host; **ports**, a network of its own with 256
+ports, a quarter of them held for a moment each by another process, so that a port that was
+free a moment ago is not; **together**, two copies of its whole test binary at once. A failure fails the pull
+request, and is fixed there, by the author who still has the test in mind. Two kinds are
+reported and do not fail it: a test the change does not touch, only a helper it uses; and a
+failure under `ports` of a test older than the change.
+
+Tried on 25 tests that were flaky here ([data](workflow/data/v3/burn-in.md)), in the commits
+that added them: **9 failed within 1.5 minutes each**, days before the queue met them. On `main`, with
+their fixes, 22 of the 25 held, and the other 3 share one real port race in their harness.
+So it is far from a proof: it missed 16, most of them first seen on macOS, Windows, arm64,
+ThreadSanitizer or an old kernel.
+
+It does not find a failure that needs macOS, Windows, another kernel or ThreadSanitizer, or
+an old test that a change of the code makes flaky. The queue still does.
+
+### Instructions for agents
+
+Most of the work here is done by agents, and what they read first is part of the process.
+AGENTS.md had grown to 40 KB, every task paid for all of it, and it still described
+Workflow v2.1. It now holds what every task needs: how to work (start from the outcome and
+its check, do what was asked, check claims instead of passing them on, test in proportion),
+how to write a test that holds, and the rules reviewed. The map of the code, the traps and
+the list of commands are pages read when a task touches their subject, moved as they were.
+DEVELOPMENT.md says how to [hand a task to an agent](DEVELOPMENT.md#handing-a-task-to-an-agent).
+A line stays in these files as long as leaving it out would cost somebody time: when a
+check, a type or a script makes it pointless, it is deleted in the same pull request.
+
+### How v3 is measured
+
+As v2 was, over at least 30 merged pull requests from the merge of v3 on, into
+`docs/workflow/data/v3`: ready to merged, a passing queue run, ejections and their causes,
+runner time, and how often `burn-in` failed, on what, and whether it was right. The goals,
+set before measuring: a passing queue run at a median of 35 minutes or less, ready to merged
+at 60 or less, and ejections by a test under three days old at none. Splitting costs runner
+time, since each job sets itself up: if a queue run takes more than 15% more runner time
+than v2.5's, a split that saves little is undone.
 
 ## Workflow v2.2
 
@@ -80,9 +171,9 @@ kept the queue at two groups.
 | The run | What runs |
 |---|---|
 | Pull request, draft or ready, that changes no file a build or test reads (`site/`, `changelog.d/`, `bench/results/`, `docs/workflow/`, prose, `.github/known-flakes.txt`) | `lint` (fmt, clippy, docs, `release.py check`) and `msrv` |
-| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1), `constant-time` (since v2.3); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, epp-envoy, musl, Docker, gVisor, Linux arm64 |
+| Any other pull request | the above, `default-features`, `build`, `test` (one round, io_uring), `fallback (epoll)` (one round), `instr` (since v2.1), `constant-time` (since v2.3), `burn-in` (since v3); not Miri, Kani, TSan, the kernels, the servers, semver, h2spec, h3spec, h3-interop, epp-envoy, musl, Docker, gVisor, Linux arm64 |
 | ...that is ready for review and touches macOS or Windows code | also the macOS or Windows workflow, as in v1 |
-| Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, four fallback tiers, three TSan runs), macOS and Windows, as in v1; Linux arm64 since v2.2 |
+| Merge queue, group with code; a dispatch of CI; a push to `main` no queue run tested | every job with every repetition (five rounds, five fallback tiers, three TSan runs), macOS and Windows, as in v1; Linux arm64 since v2.2 |
 | Merge queue, group with only docs | `lint` and `msrv` |
 
 **Platform code** (`ci-scope.py --platform`): the platform layer (`src/sys/`, the kqueue
@@ -110,20 +201,27 @@ passed anyway.
 
 A test that fails in the queue on code the pull request did not touch is a bug, and the
 one exception to "never rerun" applies to it (project rule: a single known flake with a
-fix in progress):
+fix in progress). Since v3:
 
-1. **Within the hour**, open an issue with the failing job's link and the test's name.
-2. Open a pull request that adds one line to `.github/known-flakes.txt`: the issue number
-   and the test's name as libtest prints it (a regular expression). It is a docs-only
-   change: lint and MSRV on the pull request, the same in the queue, minutes to land.
-   From then on the CI gate reruns the failed jobs once when that test is the only
-   failure, and names the issue in the run's summary.
-3. Re-enqueue the ejected pull request right away.
-4. Fix the test in its own pull request (or in the next batch); the fix removes the line.
-   An entry whose issue is closed no longer counts.
+1. **The CI gate opens the issue**, labelled `queue-failure`, with the run, the jobs, the
+   test's output and the pull request being tested, or adds a comment to the open issue
+   that names the test. It does so for at most three tests of a run: more is a broken
+   change.
+2. **The owner of the ejected pull request decides**, within the hour. The change is at
+   fault: fix it there and close the issue. It is not: add the label **`known-flake`**.
+   From then on the gate reruns the failed jobs once when the tests of such issues (their
+   `flaky-test:` lines, regular expressions for the name libtest prints) are the only
+   failures, and names the issue in the run's summary.
+3. **Enqueue again** right away.
+4. **Fix the cause** in a pull request with `Fixes #N` (or in the next batch). Its merge
+   closes the issue, and with it the exception ends. The first question is whether the
+   code is at fault: #945, a test that failed once in the queue on macOS, was a send that
+   delivered bytes twice.
 
 The test is never skipped, `#[ignore]`d or deleted to get green. A failure of a listed
-test together with any other failure fails the gate as before.
+test together with any other failure fails the gate as before. Only issues opened by the
+repository's members or by the gate count. Lines still in `.github/known-flakes.txt`, the
+list before v3, count until they are gone; no new ones go there.
 
 ### Batching fixes
 
@@ -196,6 +294,11 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3** (2026-12-22): the release build in four jobs, the rounds of the tests in three, the
+  slow part of ThreadSanitizer and arm64 split; `burn-in` of new and edited tests on pull
+  requests; known flakes are issues labelled `known-flake`, opened by the CI gate; AGENTS.md
+  cut to what every task needs. v2.5 measured: ready to merged 62 to 108 minutes (median),
+  a passing queue run 39 to 63.
 - **v2.5** (2026-12-12): `constant-time` runs as two jobs side by side. `constant-time
   (stable)` is the check as it was. `constant-time (older compilers)` runs it again with
   Rust 1.88, the oldest compiler that builds the tests, and then scans the libraries for

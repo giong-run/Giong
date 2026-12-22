@@ -1,0 +1,3358 @@
+{
+ "#926 giong-http:server:a_worker_that_keeps_up_refuses_nothing": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_worker_that_keeps_up_refuses_nothing ... FAILED\n\nfailures:\n\n---- a_worker_that_keeps_up_refuses_nothing stdout ----\ngiong-http: GIONG-E1135 refused 1 request(s) on this worker: the time ready work waits for it (146 ms) stayed above max_queue_delay (5 ms), and it admits 14% of new requests; see docs/errors/E1135.md\n\nthread 'a_worker_that_keeps_up_refuses_nothing' (14308) panicked at giong-http/tests/server.rs:1439:17:\nassertion `left == right` failed: GIONG-E1135: the server is overloaded: work waits longer than its max_queue_delay for this worker. Retry later.\n\n  left: 503\n right: 200\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_worker_that_keeps_up_refuses_nothing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 11.87s\n\n"
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_worker_that_keeps_up_refuses_nothing ... FAILED\n\nfailures:\n\n---- a_worker_that_keeps_up_refuses_nothing stdout ----\ngiong-http: GIONG-E1135 refused 1 request(s) on this worker: the time ready work waits for it (6 ms) stayed above max_queue_delay (5 ms), and it admits 96% of new requests; see docs/errors/E1135.md\n\nthread 'a_worker_that_keeps_up_refuses_nothing' (14307) panicked at giong-http/tests/server.rs:1439:17:\nassertion `left == right` failed: GIONG-E1135: the server is overloaded: work waits longer than its max_queue_delay for this worker. Retry later.\n\n  left: 503\n right: 200\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_worker_that_keeps_up_refuses_nothing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.38s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 37,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 36,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 59,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 73,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 8,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 19,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 46,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 61,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#1011 giong-http:rescue:a_client_that_leaves_a_parked_connection_meanwhile_is_let_go": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 21,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 25,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 25,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 27,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_client_that_leaves_a_parked_connection_meanwhile_is_let_go ... FAILED\n\nfailures:\n\n---- a_client_that_leaves_a_parked_connection_meanwhile_is_let_go stdout ----\n\nthread 'giong-0' (24715) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'giong-1' (24716) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\nthread 'a_client_that_leaves_a_parked_connection_meanwhile_is_let_go' (24682) panicked at giong-http/tests/rescue.rs:135:54:\ncalled `Result::unwrap()` on an `Err` value: Disconnected\n\n\nfailures:\n    a_client_that_leaves_a_parked_connection_meanwhile_is_let_go\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.77s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_client_that_leaves_a_parked_connection_meanwhile_is_let_go ... FAILED\n\nfailures:\n\n---- a_client_that_leaves_a_parked_connection_meanwhile_is_let_go stdout ----\n\nthread 'giong-0' (24462) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'giong-1' (24463) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\nthread 'a_client_that_leaves_a_parked_connection_meanwhile_is_let_go' (24441) panicked at giong-http/tests/rescue.rs:135:54:\ncalled `Result::unwrap()` on an `Err` value: Disconnected\n\n\nfailures:\n    a_client_that_leaves_a_parked_connection_meanwhile_is_let_go\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.77s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 19,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 18,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#959 giong-http:rescue:a_connection_answered_elsewhere_is_not_idle": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 6,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_connection_answered_elsewhere_is_not_idle ... FAILED\n\nfailures:\n\n---- a_connection_answered_elsewhere_is_not_idle stdout ----\n\nthread 'giong-1' (28022) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'giong-0' (28021) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\nthread 'a_connection_answered_elsewhere_is_not_idle' (28019) panicked at giong-http/tests/rescue.rs:135:54:\ncalled `Result::unwrap()` on an `Err` value: Disconnected\n\n\nfailures:\n    a_connection_answered_elsewhere_is_not_idle\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.01s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#1008 giong-http:rescue:http2_stays_with_the_connections_own_worker": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 21,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 21,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 25,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 23,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 13,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest http2_stays_with_the_connections_own_worker ... FAILED\n\nfailures:\n\n---- http2_stays_with_the_connections_own_worker stdout ----\n\nthread 'giong-0' (32415) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'giong-1' (32416) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\n\nthread 'http2_stays_with_the_connections_own_worker' (32392) panicked at giong-http/tests/rescue.rs:135:54:\ncalled `Result::unwrap()` on an `Err` value: Disconnected\n\n\nfailures:\n    http2_stays_with_the_connections_own_worker\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.74s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest http2_stays_with_the_connections_own_worker ... FAILED\n\nfailures:\n\n---- http2_stays_with_the_connections_own_worker stdout ----\n\nthread 'giong-0' (31482) panicked at giong-http/tests/rescue.rs:127:60:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'http2_stays_with_the_connections_own_worker' (31458) panicked at giong-http/tests/rescue.rs:135:54:\ncalled `Result::unwrap()` on an `Err` value: Disconnected\n\n\nfailures:\n    http2_stays_with_the_connections_own_worker\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.88s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 18,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#933 giong-http:handoff:idle_tls_connections_go_on_in_the_next_process_without_a_handshake": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 18,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest idle_tls_connections_go_on_in_the_next_process_without_a_handshake ... \nrunning 1 test\ntest child_generation ... FAILED\n\nfailures:\n\n---- idle_tls_connections_go_on_in_the_next_process_without_a_handshake stdout ----\n\nthread 'idle_tls_connections_go_on_in_the_next_process_without_a_handshake' (17908) panicked at giong-http/tests/handoff.rs:242:49:\ncalled `Result::unwrap()` on an `Err` value: Custom { kind: UnexpectedEof, error: \"peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    idle_tls_connections_go_on_in_the_next_process_without_a_handshake\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.55s\n\n"
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 49,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 46,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 44,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 48,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 48,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 59,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 65,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 41,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 40,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 35,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 36,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 42,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 41,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 25,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 24,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 49,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 52,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#933 giong-http:handoff:a_request_that_arrives_during_the_hand_over_is_answered_by_one_process": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_request_that_arrives_during_the_hand_over_is_answered_by_one_process ... \nrunning 1 test\ntest child_generation ... FAILED\n\nfailures:\n\n---- a_request_that_arrives_during_the_hand_over_is_answered_by_one_process stdout ----\n\nthread 'a_request_that_arrives_during_the_hand_over_is_answered_by_one_process' (26673) panicked at giong-http/tests/handoff.rs:282:45:\ncalled `Result::unwrap()` on an `Err` value: Kind(UnexpectedEof)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_request_that_arrives_during_the_hand_over_is_answered_by_one_process\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.40s\n\n"
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_request_that_arrives_during_the_hand_over_is_answered_by_one_process ... \nrunning 1 test\ntest child_generation ... FAILED\n\nfailures:\n\n---- a_request_that_arrives_during_the_hand_over_is_answered_by_one_process stdout ----\n\nthread 'a_request_that_arrives_during_the_hand_over_is_answered_by_one_process' (26738) panicked at giong-http/tests/handoff.rs:276:44:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 104, kind: ConnectionReset, message: \"Connection reset by peer\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_request_that_arrives_during_the_hand_over_is_answered_by_one_process\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.41s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 62,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 61,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 47,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 59,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 73,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 72,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 45,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 46,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 50,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 49,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 43,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 43,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 24,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 24,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 59,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 58,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#933 giong-http:handoff:an_upgraded_websocket_closes_with_going_away_and_is_not_handed_over": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 60,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 60,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 63,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 63,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 44,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 44,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 73,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 72,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 47,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 47,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 50,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 50,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 46,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 46,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 24,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 24,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 59,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 58,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#952 giong:attacks_dns:an_answer_of_thousands_of_records": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 665,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 675,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 320,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 313,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 1529,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 1552,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 436,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 472,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 217,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 216,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 151,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 151,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 1055,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 1211,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#952 giong:attacks_dns:compression_pointer_loops": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 556,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 608,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 353,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 351,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 946,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 945,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 449,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 494,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 285,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 285,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 160,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 160,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 757,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 759,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#1042 giong:conn_setup:a_connect_under_way_to_a_port_that_closes_is_refused": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 8,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 8,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 18,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_connect_under_way_to_a_port_that_closes_is_refused ... FAILED\n\nfailures:\n\n---- a_connect_under_way_to_a_port_that_closes_is_refused stdout ----\n\nthread 'a_connect_under_way_to_a_port_that_closes_is_refused' (19658) panicked at tests/conn_setup.rs:164:35:\ncalled `Result::unwrap_err()` on an `Ok` value: TcpStream { fd: 8 }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_connect_under_way_to_a_port_that_closes_is_refused\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1.02s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_connect_under_way_to_a_port_that_closes_is_refused ... FAILED\n\nfailures:\n\n---- a_connect_under_way_to_a_port_that_closes_is_refused stdout ----\n\nthread 'a_connect_under_way_to_a_port_that_closes_is_refused' (19774) panicked at tests/conn_setup.rs:164:35:\ncalled `Result::unwrap_err()` on an `Ok` value: TcpStream { fd: 8 }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_connect_under_way_to_a_port_that_closes_is_refused\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 1.03s\n\n"
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#1084 giong:lib:a_read_that_waited_is_served_before_those_just_submitted": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 191,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 200,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 230,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 200,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 286,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 286,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 155,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 157,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 186,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 186,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 122,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 122,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 214,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 227,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#936 giong-http:server:at_the_connection_limit_a_new_connection_keeps_its_place_until_its_first_request": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 47,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 47,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 49,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 49,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 52,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 51,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 37,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 38,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 39,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 39,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 36,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 36,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 42,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 41,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#940 giong-http:attacks:zero_initial_window_then_a_half_close_http2crash": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 11,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 11,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 11,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#997 giong:udp:an_unread_socket_does_not_pin_the_buffer_pool": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 343,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 349,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 343,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 334,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 102,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 85,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 491,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 490,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 297,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 308,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 277,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 272,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 143,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 142,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 41,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 42,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 396,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 401,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#971 giong-tls:echo:a_cancelled_write_poisons_the_connection_instead_of_corrupting_it": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 97,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 99,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 82,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 77,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 31,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 32,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 155,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 155,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 78,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 74,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 67,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 60,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 85,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 84,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 134,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 135,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#971 giong-tls:echo:shutdown_after_a_cancelled_write_still_closes_the_connection": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 109,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 112,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 97,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 81,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 168,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 168,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 85,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 87,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 71,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 71,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 86,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 87,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 151,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 154,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#979 giong:lane:a_panic_after_the_closure_does_not_cost_the_lane_a_thread": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 1184,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 1170,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 223,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 248,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 104,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 104,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 4064,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 4142,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 873,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 910,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 179,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 188,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 168,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 167,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 84,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 84,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 3242,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 3773,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#975 giong:hang:a_loop_is_reported_as_computing": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_loop_is_reported_as_computing ... FAILED\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":59,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":28,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":820,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19454) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910391, tv_nsec: 376826230 }, blocked: 820.352674ms, ended: true, cpu: Some(28.693166ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.85s\n\n"
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_loop_is_reported_as_computing ... FAILED\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":62,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":45,\"fix\":\"the task computes without awaiting: move the work to giong::spawn_compute, or call giong::yield_now().await inside its loop\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":722,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19508) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910392, tv_nsec: 110632109 }, blocked: 722.257994ms, ended: true, cpu: Some(64.940742ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.75s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_loop_is_reported_as_computing ... FAILED\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":60,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":8,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":382,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19427) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910390, tv_nsec: 532887945 }, blocked: 382.213941ms, ended: true, cpu: Some(87.248254ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.41s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_loop_is_reported_as_computing ... FAILED\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":63,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":12,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":388,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19442) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910390, tv_nsec: 972865730 }, blocked: 388.570822ms, ended: true, cpu: Some(91.745725ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.42s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": true,
+    "output": "AILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s\n\n\nrunning 7 tests\ntest block_on_names_its_main_future ... ok\ntest a_blocking_call_is_reported_with_its_task_and_system_call ... ok\ntest a_loop_is_reported_as_computing ... FAILED\ntest without_the_guard_nothing_is_reported ... ok\ntest thresholds_are_bounded ... ok\ntest spinning_for_work_is_not_a_hang ... ok\ntest awaiting_sleeping_and_short_polls_are_not_hangs ... ok\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":50,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":7,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":407,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19474) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910391, tv_nsec: 446063107 }, blocked: 407.084598ms, ended: true, cpu: Some(81.591807ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": true,
+    "output": "FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s\n\n\nrunning 7 tests\ntest block_on_names_its_main_future ... ok\ntest a_blocking_call_is_reported_with_its_task_and_system_call ... ok\ntest a_loop_is_reported_as_computing ... FAILED\ntest without_the_guard_nothing_is_reported ... ok\ntest thresholds_are_bounded ... ok\ntest spinning_for_work_is_not_a_hang ... ok\ntest awaiting_sleeping_and_short_polls_are_not_hangs ... ok\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":50,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":6,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":404,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19524) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910392, tv_nsec: 236965971 }, blocked: 404.40864ms, ended: true, cpu: Some(77.167146ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.34s\n\n"
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest a_loop_is_reported_as_computing ... FAILED\n\nfailures:\n\n---- a_loop_is_reported_as_computing stdout ----\n{\"giong\":\"hang\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":50,\"task\":\"tests/hang.rs:29:13\",\"cpu_ms\":11,\"fix\":\"a blocking call holds the worker: use giong's async form of it (giong::time::sleep, giong::fs, giong::sync, giong's clients), or run it with giong::spawn_blocking\",\"docs\":\"https://github.com/giong-run/Giong/blob/v1.6.15/docs/errors/E0027.md\"}\n{\"giong\":\"hang-end\",\"code\":\"GIONG-E0027\",\"worker\":0,\"blocked_ms\":395,\"task\":\"tests/hang.rs:29:13\"}\n\nthread 'a_loop_is_reported_as_computing' (19565) panicked at tests/hang.rs:87:9:\nHang { worker: 0, task: Some(Location { file: \"tests/hang.rs\", line: 29, column: 13 }), began: SystemTime { tv_sec: 1797910392, tv_nsec: 822173568 }, blocked: 395.052602ms, ended: true, cpu: Some(94.552262ms), syscall: None }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a_loop_is_reported_as_computing\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.42s\n\n"
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 81,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 48,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 50,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 38,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 27,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 26,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 23,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 65,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#593 giong:budget:compute_weight_shares_the_lane": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 16,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest compute_weight_shares_the_lane ... FAILED\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (26972) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"b\", \"b\", \"b\", \"b\", \"b\", \"b\", \"b\", \"a\", \"b\", \"a\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.82s\n\n"
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 214,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest compute_weight_shares_the_lane ... FAILED\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (26731) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"a\", \"a\", \"b\", \"b\", \"a\", \"b\", \"b\", \"a\", \"b\", \"a\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.23s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest compute_weight_shares_the_lane ... FAILED\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (26844) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"b\", \"a\", \"b\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"a\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.22s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 105,
+    "failed": true,
+    "output": "\nrunning 15 tests\ntest a_budget_and_its_reservations_can_be_sent_to_other_threads ... ok\ntest a_granted_but_dropped_reservation_gives_its_bytes_back ... ok\ntest a_dropped_waiting_reservation_leaves_the_queue ... ok\ntest enter_charges_a_futures_io_without_a_task ... ok\ntest a_reservation_larger_than_the_budget_fails_at_once_with_e0081 ... ok\ntest raising_a_limit_lets_waiting_calls_through ... ok\ntest reserve_waits_and_a_large_reservation_is_not_overtaken ... ok\ntest compute_closures_are_limited_and_charged_until_they_return ... ok\ntest tasks_spawned_inside_a_budget_are_charged_to_it ... ok\ntest io_in_flight_is_limited_and_a_cancelled_read_holds_its_slot_until_the_kernel_is_done ... ok\ntest try_spawn_refuses_at_the_task_limit_with_e0080 ... ok\ntest work_outside_any_budget_is_not_charged ... ok\ntest spawn_waits_for_a_slot_and_slots_go_in_order ... ok\ntest compute_weight_shares_the_lane ... FAILED\ntest the_compute_lane_does_not_make_a_light_tenant_wait_behind_a_heavy_one ... ok\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (1529) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"b\", \"a\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s\n\n"
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 28,
+    "failed": true,
+    "output": "\nrunning 15 tests\ntest a_budget_and_its_reservations_can_be_sent_to_other_threads ... ok\ntest a_dropped_waiting_reservation_leaves_the_queue ... ok\ntest a_granted_but_dropped_reservation_gives_its_bytes_back ... ok\ntest a_reservation_larger_than_the_budget_fails_at_once_with_e0081 ... ok\ntest enter_charges_a_futures_io_without_a_task ... ok\ntest raising_a_limit_lets_waiting_calls_through ... ok\ntest reserve_waits_and_a_large_reservation_is_not_overtaken ... ok\ntest compute_closures_are_limited_and_charged_until_they_return ... ok\ntest tasks_spawned_inside_a_budget_are_charged_to_it ... ok\ntest io_in_flight_is_limited_and_a_cancelled_read_holds_its_slot_until_the_kernel_is_done ... ok\ntest try_spawn_refuses_at_the_task_limit_with_e0080 ... ok\ntest work_outside_any_budget_is_not_charged ... ok\ntest spawn_waits_for_a_slot_and_slots_go_in_order ... ok\ntest compute_weight_shares_the_lane ... FAILED\ntest the_compute_lane_does_not_make_a_light_tenant_wait_behind_a_heavy_one ... ok\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (29770) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"b\", \"a\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s\n\n"
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 26,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest compute_weight_shares_the_lane ... FAILED\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (30521) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"b\", \"a\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.11s\n\n"
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 32,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest compute_weight_shares_the_lane ... FAILED\n\nfailures:\n\n---- compute_weight_shares_the_lane stdout ----\n\nthread 'giong-0' (31396) panicked at tests/budget.rs:419:9:\n[\"a\", \"b\", \"a\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"a\", \"b\", \"b\"]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    compute_weight_shares_the_lane\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.11s\n\n"
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 168,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 169,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 96,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 97,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 123,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 123,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 111,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 116,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 228,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 230,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#597 giong-mcp:mcp:it_listens_on_loopback_or_a_unix_socket_only": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 198,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 198,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 176,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 176,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 18,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 18,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 287,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 285,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 156,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 158,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 140,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 140,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 102,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 102,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 6,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 6,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 230,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 229,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#982 giong-gateway:launch:an_exclusive_group_runs_one_engine_at_a_time": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 105,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 115,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 149,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 149,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 155,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 154,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest an_exclusive_group_runs_one_engine_at_a_time ... \nrunning 1 test\ntest mock_engine_process ... \nthread 'mock_engine_process' (2203) panicked at giong-gateway/tests/launch.rs:34:71:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\nFAILED\n\nfailures:\n\nfailures:\n    mock_engine_process\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s\n\nFAILED\n\nfailures:\n\n---- an_exclusive_group_runs_one_engine_at_a_time stdout ----\n\nthread 'an_exclusive_group_runs_one_engine_at_a_time' (2201) panicked at giong-gateway/tests/launch.rs:226:9:\nassertion `left == right` failed\n  left: 503\n right: 200\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    an_exclusive_group_runs_one_engine_at_a_time\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.06s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest an_exclusive_group_runs_one_engine_at_a_time ... \nrunning 1 test\ntest mock_engine_process ... \nrunning 1 test\ntest mock_engine_process ... \nthread 'mock_engine_process' (2309) panicked at giong-gateway/tests/launch.rs:34:71:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\nFAILED\n\nfailures:\n\nfailures:\n    mock_engine_process\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s\n\nFAILED\n\nfailures:\n\n---- an_exclusive_group_runs_one_engine_at_a_time stdout ----\n\nthread 'an_exclusive_group_runs_one_engine_at_a_time' (2304) panicked at giong-gateway/tests/launch.rs:229:9:\nassertion `left == right` failed\n  left: 503\n right: 200\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    an_exclusive_group_runs_one_engine_at_a_time\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.12s\n\n"
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 90,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 91,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 132,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 129,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 86,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 85,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 125,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 125,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#1002 giong-gateway:launch:an_engine_that_exits_while_starting_is_e4412": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 275,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 273,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 137,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest an_engine_that_exits_while_starting_is_e4412 ... \nrunning 1 test\ntest mock_engine_process ... FAILED\n\nfailures:\n\n---- an_engine_that_exits_while_starting_is_e4412 stdout ----\n\nthread 'an_engine_that_exits_while_starting_is_e4412' (2835) panicked at giong-gateway/tests/launch.rs:99:10:\ncalled `Result::unwrap()` on an `Err` value: Error { kind: Timeout, message: \"GIONG-E1103: POST http://127.0.0.1:40505/v1/chat/completions did not finish within 30s; if the server is known to be this slow, raise the timeout (ClientBuilder::timeout, or RequestBuilder::timeout for one request). See https://github.com/giong-run/Giong/blob/v1.6.22/docs/errors/E1103.md\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    an_engine_that_exits_while_starting_is_e4412\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 30.01s\n\n"
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 233,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 7,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 489,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 488,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 105,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest an_engine_that_exits_while_starting_is_e4412 ... \nrunning 1 test\ntest mock_engine_process ... FAILED\n\nfailures:\n\n---- an_engine_that_exits_while_starting_is_e4412 stdout ----\n\nthread 'an_engine_that_exits_while_starting_is_e4412' (28657) panicked at giong-gateway/tests/launch.rs:99:10:\ncalled `Result::unwrap()` on an `Err` value: Error { kind: Timeout, message: \"GIONG-E1103: POST http://127.0.0.1:40075/v1/chat/completions did not finish within 30s; if the server is known to be this slow, raise the timeout (ClientBuilder::timeout, or RequestBuilder::timeout for one request). See https://github.com/giong-run/Giong/blob/v1.6.22/docs/errors/E1103.md\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    an_engine_that_exits_while_starting_is_e4412\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 30.00s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 7,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest an_engine_that_exits_while_starting_is_e4412 ... \nrunning 1 test\ntest mock_engine_process ... FAILED\n\nfailures:\n\n---- an_engine_that_exits_while_starting_is_e4412 stdout ----\n\nthread 'an_engine_that_exits_while_starting_is_e4412' (31976) panicked at giong-gateway/tests/launch.rs:99:10:\ncalled `Result::unwrap()` on an `Err` value: Error { kind: Timeout, message: \"GIONG-E1103: POST http://127.0.0.1:40049/v1/chat/completions did not finish within 30s; if the server is known to be this slow, raise the timeout (ClientBuilder::timeout, or RequestBuilder::timeout for one request). See https://github.com/giong-run/Giong/blob/v1.6.22/docs/errors/E1103.md\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    an_engine_that_exits_while_starting_is_e4412\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 30.00s\n\n"
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 233,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 233,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 192,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 195,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 131,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 131,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 404,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 403,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#861 giong-cli:e2e:a_start_after_a_failed_one_counts_as_a_restart": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 17,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 33,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 32,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 14,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 13,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 23,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 23,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 20,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 25,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#949 giong-cli:e2e:the_next_start_starts_the_database_that_stop_stopped": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 10,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 10,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 11,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 10,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 16,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 15,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": true,
+    "output": "\nrunning 1 test\ntest dev_ctl::the_next_start_starts_the_database_that_stop_stopped ... FAILED\n\nfailures:\n\n---- dev_ctl::the_next_start_starts_the_database_that_stop_stopped stdout ----\n\nthread '<unnamed>' (17814) panicked at giong-cli/tests/e2e/dev_ctl.rs:713:49:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nthread 'dev_ctl::the_next_start_starts_the_database_that_stop_stopped' (17804) panicked at giong-cli/tests/e2e/dev_ctl.rs:723:34:\ncalled `Result::unwrap()` on an `Err` value: Any { .. }\n\n\nfailures:\n    dev_ctl::the_next_start_starts_the_database_that_stop_stopped\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 118 filtered out; finished in 0.18s\n\n"
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": true,
+    "output": "ll,\"state\":\"failed\",\"urls\":[],\"addresses\":[],\"build\":{\"state\":\"ok\",\"started_at\":1797910662140,\"finished_at\":1797910662497,\"took_ms\":356,\"errors\":0,\"warnings\":0,\"error\":null},\"failure\":{\"code\":\"GIONG-E5014\",\"severity\":\"error\",\"title\":\"the service stopped with status 101: its port is in use\",\"detail\":\"thread 'main' (17995) panicked at src/main.rs:4:86:\\ncalled `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \\\"Address already in use\\\" }\\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\",\"fix\":\"another program listens on the service's port (a service started by hand?): stop it, or set another LISTEN in .env, then save\",\"url\":\"https://github.com/giong-run/Giong/blob/v1.6.17/docs/errors/E5014.md\",\"file\":\"src/main.rs\",\"line\":4,\"column\":86,\"fixable\":false,\"stage\":\"start\",\"at\":1797910662505,\"stopped_pid\":null},\"restarts\":0,\"log\":\"/tmp/giong-e2e-17868-0-devctl-db/.giong/dev.log\",\"runner_log\":\"/tmp/giong-e2e-17868-0-devctl-db/.giong/runner.log\",\"background\":true,\"started_at\":1797910662139,\"processes\":[{\"kind\":\"db\",\"name\":\"giong-devctl-redis-91853a\",\"engine\":\"docker\",\"started_by\":\"giong db up\",\"started_at\":1797910661559,\"running\":true}]}}\n\n--- stderr ---\n\n  left: 1\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    dev_ctl::the_next_start_starts_the_database_that_stop_stopped\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 118 filtered out; finished in 1.41s\n\n"
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 9,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 9,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 9,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 9,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 11,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 12,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ },
+ "#964 giong-cli:e2e:a_change_that_fails_stops_the_old_build_and_says_why": {
+  "birth": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 2,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 6,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 6,
+    "failed": false,
+    "output": ""
+   }
+  ],
+  "main": [
+   {
+    "weather": "paused",
+    "driver": "io_uring",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "paused",
+    "driver": "epoll",
+    "runs": 4,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "io_uring",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "crowded",
+    "driver": "epoll",
+    "runs": 3,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "ports",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "io_uring",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "together",
+    "driver": "epoll",
+    "runs": 1,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "io_uring",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   },
+   {
+    "weather": "calm",
+    "driver": "epoll",
+    "runs": 5,
+    "failed": false,
+    "output": ""
+   }
+  ]
+ }
+}

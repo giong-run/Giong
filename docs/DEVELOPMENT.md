@@ -6,7 +6,7 @@ the flow of work, so that many agents in parallel stay fast without lowering the
 Everything here applies to people too. Where it and [CONTRIBUTING.md](../CONTRIBUTING.md)
 disagree, CONTRIBUTING.md wins: report the difference.
 
-The process has a version: **Workflow v2.1**, described with its measurements in
+The process has a version, **Workflow v3**, described with its measurements in
 [WORKFLOW.md](WORKFLOW.md). A change to the process goes there first (a new minor or
 major version, measured against the last), then here.
 
@@ -45,13 +45,13 @@ a red job is fixed at its cause, whatever it takes.
 ## CI tiers
 
 The job `plan` (`scripts/ci-scope.py`, tested by `scripts/test_ci_scope.py`) chooses what
-a run does; `scripts/preflight.sh --plan` prints its choice for a branch. Under Workflow
+a run does; `scripts/preflight.sh --plan` prints its choice for a branch. Since Workflow
 v2 ([WORKFLOW.md](WORKFLOW.md#ci-tiers) has the full table and the reasons):
 
 | The run | What runs |
 |---|---|
 | Pull request that changes no file a build or test reads: `site/`, `changelog.d/`, `bench/results/`, `docs/workflow/`, `assets/`, `skills/`, `.github/known-flakes.txt`, prose | `lint` (fmt, clippy, docs, `release.py check`, which builds the site) and `msrv` |
-| Any other pull request, draft or ready | the above, default features, the release build, one round of the tests on io_uring and of the epoll tier, `instr` |
+| Any other pull request, draft or ready | the above, default features, the release build, one round of the tests on io_uring and of the epoll tier, `instr`, the constant-time check, and the burn-in of the tests it adds or edits |
 | ...ready for review, touching macOS or Windows code (`ci-scope.py --platform`) | also the macOS or Windows workflow |
 | Merge queue, a push to `main` that no queue run tested, a dispatch of CI | every job with every repetition: five rounds per tier, three ThreadSanitizer runs, Miri, Kani, the kernels, the server versions, semver; macOS and Windows, called from `ci.yml` so that `all-checks` fails when they do |
 | Merge queue, a group of only such docs files | `lint` and `msrv` |
@@ -96,11 +96,10 @@ setup steps (checkout, toolchain, caches, artifacts), a runner GitHub lost, a jo
 ran out of time inside a `net: ` step. Everything else fails the gate at once: a test, a
 lint, a build, and a job that ran out of time anywhere else, since a hang is a bug. **A
 failing test is never rerun to pass**, with the one exception the project's rules make: a
-known flake whose issue is open with a fix on its way, listed in
-`.github/known-flakes.txt`, is rerun once, and the run's summary names the issue. A test
-that fails in the queue on code the pull request did not touch goes into that list
-within the hour, in a pull request of its own that only adds the line (it runs as docs:
-minutes to land), then gets its fix ([WORKFLOW.md](WORKFLOW.md#flaky-tests)).
+known flake, an open issue labelled `known-flake` with a fix on its way, is rerun once,
+and the run's summary names the issue. The gate opens the issue itself, with the evidence,
+when a test fails in the queue; whoever owns the pull request decides whether the change
+or the test is at fault ([WORKFLOW.md](WORKFLOW.md#flaky-tests)).
 
 **A step that hangs ends itself and says what hung.** A job that GitHub cancels at
 `timeout-minutes` can lose its whole log: on 2026-12-13 two merge-queue jobs were
@@ -294,6 +293,25 @@ instead of into the current pull request.
   two into the issue labelled `hygiene`. Whoever owns an entry deals with it that week; the issue closes itself when
   nothing is left.
 
+## Handing a task to an agent
+
+The brief decides more than the instructions do. A good one is short and has:
+
+1. **The outcome**, and why it is wanted: "a worker that is blocked no longer delays the
+   others' accepts", not a list of the files to edit.
+2. **The check that proves it**: a failing test, a number with its command
+   (`scripts/instr.py check`, p99 at 64 connections), an error that no longer appears. If
+   nothing measures it yet, the first step is to make something that does.
+3. **What must not change**, when it is not obvious: an API, a default, a limit.
+4. **What was tried and what was learned**, with links, marked as evidence. An agent that is
+   handed a diagnosis tends to confirm it: say what was seen, then what you suspect.
+5. **When to stop**: how long to spend, or the result after which more work is not worth it.
+
+Leave out the steps, unless one is a rule, and leave out what this page and AGENTS.md
+already say: a rule relayed by another agent carries less weight than the file, and goes
+stale. Work that checks another agent's work gets the goal and the diff, not the author's
+reasoning, and at most two rounds.
+
 ## Never idle
 
 - **While CI runs**, take the next independent item, or review another open pull request.
@@ -310,7 +328,8 @@ look:
 - **The pull request description**: what and why, how it was tested (commands and
   results), what is left, and for a draft the next step and the command to resume.
 - **The code and its docs**: a behaviour code relies on is documented where the code is
-  (AGENTS.md, rule 9). A trap that cost time goes into AGENTS.md's *Traps*.
+  (AGENTS.md, rule 9). A trap that cost time goes into its section of
+  [agents/traps.md](agents/traps.md).
 - **Decisions** that shape later work (an API choice, a rejected design with its numbers)
   go into `docs/reviews/` or the tracking issue, not only into a conversation.
 - **Measurements** go into `bench/results/` with the raw data and the method.
