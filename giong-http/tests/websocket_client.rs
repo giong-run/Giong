@@ -12,6 +12,9 @@ use giong_http::websocket::{self, CloseCode, Compression, Config, Message, WebSo
 use giong_http::{Request, Response, Server};
 use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 
+/// The idle timeout of `/quiet`: a ping after half of it.
+const QUIET: Duration = Duration::from_secs(2);
+
 async fn echo(ws: WebSocket) {
     while let Ok(Some(msg)) = ws.recv().await {
         if ws.send(msg).await.is_err() {
@@ -24,6 +27,7 @@ async fn handler(req: Request) -> Response {
     let cfg = match req.path() {
         "/shared" => Config::new().compression(Compression::Shared),
         "/dedicated" => Config::new().compression(Compression::Dedicated),
+        "/quiet" => Config::new().idle_timeout(QUIET),
         "/proto" => Config::new().protocols(["b", "a"]),
         "/nope" => return Response::new(403),
         _ => Config::new(),
@@ -111,6 +115,40 @@ fn giong_to_giong_over_tls() {
             .await
             .unwrap();
         round_trips(&ws).await;
+    });
+}
+
+/// Both ends have waited for half the idle timeout, and so wait in the
+/// cheaper way (see `TcpStream::recv_idle`), when the messages begin.
+#[test]
+fn messages_after_a_quiet_time_plain_and_over_tls() {
+    giong::block_on(async {
+        let (tls_port, cert) = serve_tls();
+        let client = Client::builder()
+            .tls(TlsConnector::with_root_pem(cert.as_bytes()).unwrap())
+            .build();
+        for url in [
+            format!("ws://127.0.0.1:{}/quiet", serve()),
+            format!("wss://localhost:{tls_port}/quiet"),
+        ] {
+            let config = Config::new().idle_timeout(QUIET).max_message_size(4 << 20);
+            let ws = client
+                .websocket(&url)
+                .config(config)
+                .connect()
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let silent = giong::time::timeout(QUIET * 3 / 4, ws.recv()).await;
+                assert!(silent.is_err(), "{url}: {silent:?}");
+                ws.send("hello").await.unwrap();
+                let answer = ws.recv().await.unwrap();
+                assert_eq!(answer, Some(Message::Text("hello".into())), "{url}");
+            }
+            let silent = giong::time::timeout(QUIET * 3 / 4, ws.recv()).await;
+            assert!(silent.is_err(), "{url}: {silent:?}");
+            round_trips(&ws).await;
+        }
     });
 }
 

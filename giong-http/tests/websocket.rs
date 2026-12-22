@@ -54,6 +54,10 @@ impl giong_http::Handler for App {
         let log = self.log.clone();
         match req.path() {
             "/echo" => websocket::upgrade(&req, &Config::new().max_message_size(8 << 20), echo),
+            "/quiet" => {
+                let cfg = Config::new().idle_timeout(Duration::from_secs(2));
+                websocket::upgrade(&req, &cfg, echo)
+            }
             "/small" => websocket::upgrade(&req, &Config::new().max_message_size(100), echo),
             "/proto" => {
                 let cfg = Config::new().protocols(["v2.chat", "v1.chat"]);
@@ -559,6 +563,49 @@ fn a_quiet_peer_gets_a_ping_then_a_close() {
     let (op, p) = raw.frame().unwrap();
     assert_eq!((op, &p[..2]), (8, &1001u16.to_be_bytes()[..]));
     assert_eq!(read_log(&log, 1), ["idle Some(1131)"]);
+}
+
+/// A peer that says nothing for half the idle timeout is waited for in a
+/// cheaper way from then on (io_uring: with a poll request instead of a
+/// receive). Whatever it sends then, and at whatever pace, is answered in
+/// order.
+#[test]
+fn a_peer_that_was_quiet_is_served_as_before() {
+    let (addr, _log) = start();
+    let long: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let quiet = |raw: &mut Raw| assert_eq!(raw.frame(), Some((9, Vec::new())));
+    let echoes = |raw: &mut Raw, messages: &[&[u8]]| {
+        for m in messages {
+            raw.send(true, 2, m, true);
+        }
+        for m in messages {
+            assert_eq!(raw.frame().as_ref().map(|f| (f.0, &f.1[..])), Some((2, *m)));
+        }
+    };
+    let (mut raw, _) = Raw::open(addr, "/quiet", "");
+    // The pong ends the first quiet wait; messages end the next one, which
+    // began as a quiet one. More than a buffer's worth of them.
+    quiet(&mut raw);
+    raw.send(true, 10, b"", true);
+    std::thread::sleep(Duration::from_millis(100));
+    echoes(&mut raw, &[b"after the pong"]);
+    echoes(&mut raw, &[b"again", &long, b"and", &long, b"more"]);
+    // Messages with no pong before them, at once.
+    quiet(&mut raw);
+    echoes(&mut raw, &[&long, b"no pong"]);
+    // One message in pieces, each after a wait of its own.
+    quiet(&mut raw);
+    raw.send(true, 10, b"", true);
+    for piece in 0..4 {
+        raw.send(piece == 3, u8::from(piece == 0), b"piece ", true);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(raw.frame(), Some((1, b"piece piece piece piece ".to_vec())));
+    // The peer closes from a quiet wait.
+    quiet(&mut raw);
+    raw.send(true, 8, &1000u16.to_be_bytes(), true);
+    assert_eq!(raw.frame(), Some((8, 1000u16.to_be_bytes().to_vec())));
+    assert!(raw.eof());
 }
 
 #[test]

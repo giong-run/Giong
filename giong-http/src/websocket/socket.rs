@@ -174,6 +174,18 @@ impl Io {
         }
     }
 
+    /// The peer has been silent for long and may stay so: the wait for its
+    /// next bytes is made to hold less memory (see
+    /// `TcpStream::recv_idle`).
+    fn rest(&self) {
+        match self {
+            Io::Tcp(s) => s.recv_idle(),
+            #[cfg(any(feature = "tls", feature = "client"))]
+            Io::Tls(s) => s.tcp().recv_idle(),
+            Io::Unix(_) | Io::Other(_) => {}
+        }
+    }
+
     async fn write(&self, batch: Batch) -> io::Result<()> {
         match (self, batch) {
             (Io::Tcp(s), Batch::One(p)) => s.write_all(p).await.0,
@@ -811,6 +823,11 @@ impl Inner {
                     }
                     if !self.ping_sent.get() {
                         self.ping_sent.set(true);
+                        // Half the idle timeout without a byte: a good sign
+                        // that the waits to come are long as well.
+                        if let Some(io) = self.io.borrow().as_ref() {
+                            io.rest();
+                        }
                         self.queue_control(frame::PING, b"");
                         self.kick();
                     } else {
