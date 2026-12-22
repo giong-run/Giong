@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+With io_uring on Linux 6.12 and newer, receives no longer wait forever while a worker's receive
+pool is free. The pool lends its buffers to the kernel through two rings, one for each kind of
+receive, and a burst through the first ring to be used could lend it every buffer: the first
+receive of the other kind then waited until the first kind received again, forever on a quiet
+worker. A client could bring a `giong-http` server there from outside, in earlier releases and
+with the default configuration: after 64 chunked uploads of 1 MB to one worker, a later `POST`
+with a `content-length` got no answer in 10 of 10 rounds, and in none of 10 now. epoll never had
+the fault. Each ring now leaves the other the buffers it starts with; upload speed is unchanged
+(72,934 requests a second against 72,054 and 72,070). With 64 MB of uploads in flight, right at
+the server's memory budget for requests, 16 of 480 uploads were refused with `503` where none
+was before; in the same test later clients went without an answer in 18 of 30 rounds before, and
+in none now. In `giong-mcp`, `overview` no longer reports a worker that slept between two
+samples as blocked. The rest is tests and CI: the merge queue builds and tests in parallel,
+stops runs that cannot pass any more, and runs new tests many times before they merge.
+
 ## [1.6.32] - 2026-12-22
 
 With io_uring on Linux 6.13 and newer, a busy worker no longer leaves some connections unserved
