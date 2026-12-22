@@ -348,8 +348,7 @@ for version in "${VERSIONS[@]}"; do
         -kernel "$kernel" -initrd "$guest_initrd" \
         -append "$cmdline" \
         -nographic -no-reboot </dev/null | tr -d '\r' | tee "$log" |
-        awk '/^GIONG-|^soak: |panicked|FAILED/ { print; said = /panicked/; fflush(); next }
-             said { print; said = 0; fflush() }' || true
+        awk -f scripts/kernels-log.awk || true
     if [ "${KTLS:-0}" = 1 ] && ! grep -q '^GIONG-KTLS tls module loaded' "$log"; then
         echo "   the guest could not load the tls module (see $log)"
         status=1

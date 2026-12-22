@@ -6,6 +6,7 @@ The cases come from the merge-queue runs of release 1.4.1 on 2026-11-23.
 """
 import importlib.util
 import re
+import subprocess
 import unittest
 import urllib.error
 from pathlib import Path
@@ -161,6 +162,26 @@ class KnownFlakes(unittest.TestCase):
         self.assertEqual(gate.failed_tests(log), ["driver::uring::tests::a_read_that_waited"])
         self.assertEqual(gate.failed_tests("test pool::late - should panic ... FAILED\ntest a ... ok\n"),
                          ["pool::late"])
+
+    def test_a_kernels_job_keeps_what_the_failed_test_printed(self):
+        guest = ("[    1.234567] a line of the kernel\n"
+                 "GIONG-RUN giong-4f25ed6b\n\nrunning 3 tests\n.\nuring::tests::late --- FAILED\n.\n"
+                 "failures:\n\n---- uring::tests::late stdout ----\n\n"
+                 "thread 'uring::tests::late' (4944) panicked at src/driver/uring.rs:5057:21:\n"
+                 "assertion `left == right` failed: round 12\n  left: [3, 2]\n right: [2, 3]\n\n\n"
+                 "failures:\n    uring::tests::late\n\n"
+                 "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n\n"
+                 "GIONG-FAIL giong-4f25ed6b\nGIONG-RUN file-c27232cb\n\nrunning 1 test\n.\n"
+                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n"
+                 "GIONG-PASS file-c27232cb\n")
+        log = subprocess.run(["awk", "-f", str(Path(__file__).with_name("kernels-log.awk"))], input=guest,
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(gate.failed_tests(log), ["uring::tests::late"])
+        self.assertIn("  left: [3, 2]\n right: [2, 3]", gate.excerpt(log, "uring::tests::late"))
+        self.assertNotIn("failures", gate.excerpt(log, "uring::tests::late"))
+        # Nothing else of the guest: not the kernel's lines, not a suite that passed.
+        self.assertNotIn("a line of the kernel", log)
+        self.assertTrue(log.endswith("GIONG-FAIL giong-4f25ed6b\nGIONG-RUN file-c27232cb\nGIONG-PASS file-c27232cb\n"), log)
 
     def test_a_listed_flake_with_an_open_issue_reruns_once(self):
         verdict, why, rows = decide(self.tsan_run(), logs={"tsan (epoll, run 1)": TSAN_LOG}, flakes=FLAKES)
