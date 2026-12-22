@@ -162,12 +162,131 @@ one store a batch. `scripts/instr.py measure` against the change above
 | `redis-get` | +0.10% | -0.03% |
 | `conn-churn` | +0.19% (17 of 8,800) | +0.01% |
 
+## Operations with a deadline: connections left out for many turns
+
+An operation made inside a `Scope` that has a deadline goes to the kernel with
+a timeout linked to it (Linux 6.8 and newer, on a ring with deferred task
+work), and such an operation kept the kernel's order after the two changes
+above. `own-read/` with `OWN_READ_DEADLINE=30` puts every request and its
+answer in such a scope. Measured that way on `main` at 0df62c41 (which has
+both changes), the same day and machine, it showed more than the order: with
+64 connections the p99.9 was 7 ms where the same server without the deadline
+has 2 ms, and with 256 it was 200 ms.
+
+### The cause
+
+`left-out.py` reads traces of `trace.c` for connections that go without an
+answer for three median cycles or more while the server answers others
+(`left-out.txt`, one run of four seconds each):
+
+| | cycles | p50 µs | p99 µs | p99.9 µs | longest µs | left out | their median | turns gone by |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 64 connections: `main`, io_uring | 256,743 | 950 | 1,640 | 13,820 | 24,513 | 1,334 (0.52%) | 8,496 µs | 11 |
+| after, io_uring | 263,805 | 910 | 1,724 | 3,442 | 7,481 | 307 (0.12%) | 3,211 µs | 4 |
+| `main`, epoll | 283,580 | 884 | 1,303 | 2,377 | 3,931 | 46 (0.02%) | 2,904 µs | |
+| 256 connections: `main`, io_uring | 264,287 | 2,894 | 7,657 | 146,147 | 1,918,465 | 2,337 (0.88%) | 28,898 µs | 78 |
+| after, io_uring | 271,720 | 3,795 | 5,354 | 6,882 | 7,834 | 0 | | |
+| `main`, epoll | 325,781 | 3,154 | 5,142 | 7,242 | 8,426 | 0 | | |
+
+On `main` a group of connections (about 9 of the 64) is not answered for a
+dozen turns in a row while the others are answered in every one of them; with
+256 connections one waited 1.9 s. What is left with 64 connections after the
+change is what epoll has too on this machine (three more runs each: 0.03 to
+0.08% of cycles after, 0.05 to 0.14% on epoll), and entering the kernel until
+its flag goes down, with no bound, left no fewer.
+
+When an operation with a linked timeout completes, the kernel ends the timeout
+with one more item of the ring's deferred task work, and that item posts no
+completion (the timeout is submitted with `IOSQE_CQE_SKIP_SUCCESS`). Linux
+6.13 and newer run 20 items of that work in a pass. A park enters again for
+the rest while the kernel's flag is up (`Uring::drain_deferred`, from
+`bench/results/defer-drain/`), and it stopped at the first enter that brought
+no completion, because the flag can stay up with nothing left to run. With 55
+reads completing as they are submitted in every turn, 55 such silent items
+are queued in every turn, a pass made of them alone ended the park, and the
+receives whose data had come since sat behind a queue that grew with every
+turn. The test `a_park_looks_past_the_silent_ends_of_linked_timeouts` shows it
+with 120 linked receives and one that waits: without the change the park
+leaves the one that waits uncollected, five runs of five.
+
+### The change
+
+Two parts, both in `src/driver/uring.rs`:
+
+- The driver counts the operations it submits with a linked timeout for each
+  park, and an enter of `drain_deferred` that brings no completion ends the
+  loop only once that many silent items are accounted for, 20 an enter
+  (`drain` below).
+- A completion of an operation with a linked timeout follows the rule of the
+  sections above: submitted by the visit that brought the batch, its task is
+  woken after the rest of the batch (`both` below is the two parts together).
+
+### What it does
+
+`run-own-read-deadline.sh <rounds> 3 <connections> 65536`, medians
+(`medians-deadline.py`); `main` is 0df62c41:
+
+| | rounds | req/s | p50 µs | p90 µs | p99 µs | p99.9 µs |
+| --- | --- | --- | --- | --- | --- | --- |
+| 64 connections: `main`, io_uring | 16 | 70,414 | 868 | 1,048 | 2,130 | 7,586 |
+| `main`, io_uring, again | | 67,220 | 895 | 1,167 | 2,302 | 7,209 |
+| `drain`, io_uring | | 68,488 | 895 | 1,143 | 1,712 | 3,031 |
+| `both`, io_uring | | 69,047 | 887 | 1,126 | 1,454 | 3,219 |
+| `main`, epoll | | 70,892 | 883 | 1,057 | 1,520 | 3,080 |
+| 256 connections: `main`, io_uring | 10 | 63,954 | 3,269 | 4,190 | 6,095 | 207,618 |
+| `main`, io_uring, again | | 61,970 | 3,236 | 4,162 | 6,078 | 220,725 |
+| `drain`, io_uring | | 62,675 | 3,834 | 5,095 | 6,455 | 9,962 |
+| `both`, io_uring | | 63,643 | 3,973 | 4,768 | 5,947 | 8,675 |
+| `main`, epoll | | 66,472 | 3,752 | 4,256 | 5,718 | 7,766 |
+| 16 connections: `main`, io_uring | 14 | 69,922 | 212 | 280 | 450 | 1,536 |
+| `main`, io_uring, again | | 70,376 | 218 | 273 | 444 | 1,163 |
+| `drain`, io_uring | | 70,746 | 211 | 282 | 439 | 1,270 |
+| `both`, io_uring | | 69,542 | 222 | 281 | 397 | 1,348 |
+| `main`, epoll | | 72,438 | 214 | 258 | 342 | 1,192 |
+
+- With 64 connections the p99.9 of `drain` and of `both` is below both runs
+  of `main` in 16 of 16 rounds, and their p99 in 14 of 16. Requests a second
+  over the mean of `main`'s two runs, a round: 0.998 and 1.015.
+- With 256 connections the p99.9 is below both runs of `main` in 9 of 10
+  rounds for both. The median is higher, 3,834 and 3,973 µs against 3,269 and
+  3,236, with as many requests a second (1.019 and 0.983): on `main` the
+  connections that are answered get the turns of those left out. It is where
+  epoll's median is (3,752). The p99 is not told apart (below both in 1 of
+  10).
+- With 16 connections a turn makes fewer silent items than two passes run, and
+  `drain` changes nothing (p99 below both in 4 of 14 rounds, p99.9 in 5). The
+  order of service lowers the p99 from 450 and 444 to 397 µs, below both in 9
+  of 14 rounds, which is weaker than without a deadline above; the p99.9 is
+  not better (2 of 14), and requests a second are 0.975 of `main`'s, inside
+  what two runs of `main` differ by here.
+
+An earlier series with only the order of service, before the cause above was
+known (52 rounds with 64 connections), had the p99 down from 2,140 and 2,212
+to 1,716 µs and the p99.9 no better (10,355 against 6,865 and 8,077): the
+connections left out were still left out.
+
+The count is kept where a linked operation is submitted, not in the park, and
+the instruction counts do not move: `scripts/instr.py measure`,
+`instr-deadline-after.csv` against `instr-deadline-main.csv`, medians of three
+rounds, has `tcp-echo`, `udp-echo`, `http1`, `redis-get`, `conn-churn` and
+`web` within 0.02% on both drivers; the largest moves are `mysql-query`
++0.11% on both drivers and `h2` -0.05% on epoll, which this change cannot
+reach. (A first version that cleared the count in every park cost io_uring 6
+instructions an operation, +0.20% on `tcp-echo`.) None of those cases uses a
+deadline; an operation with one costs a few instructions more when it is
+submitted.
+
 ## What is not covered
 
-- An operation with a deadline from a `Scope` (it is submitted with a linked
-  timeout) keeps the kernel's order.
 - Multishot receives (a worker that keeps up) were in arrival order already.
 - The traces show the worker moving between single-shot and multishot receives
-  in bursts of about half a second under this load, and two or three kernel
-  visits that return nothing after each multishot turn. A cycle across such a
-  change takes more than two turns. Not looked into here.
+  under this load, and two or three kernel visits that submit nothing after
+  each multishot turn. Looked at on `main` 0df62c41 with counters in a copy of
+  the driver: those visits are `drain_deferred` at work (12,102 of them
+  brought 177,116 completions, 15 brought none), and the worker changed its
+  way of receiving 1 to 10 times in a run of four seconds, 98% of its turns
+  single-shot. Forcing either way did not differ from the default by more
+  than the runs of one variant differ from each other on this machine (10
+  rounds in a moving order: single-shot 70,358 requests a second, the default
+  65,566 and 66,742, multishot 63,207; 12 more rounds of two: the default
+  69,800, single-shot 64,600).
