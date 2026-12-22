@@ -69,6 +69,24 @@ new and directly edited tests more would have found 85%
 
 Every job, test and repetition the queue ran before still runs, in other jobs.
 
+Measured before the merge, on two full runs of the branch started by hand, 2026-12-22
+([job times](workflow/data/v3/first-runs.tsv)); the queue's own runs are what counts, and
+come later:
+
+| | v2.5, median of 100 queue runs | first v3 run | second v3 run |
+|---|---|---|---|
+| the whole run | 63 min | 39 min | **34 min** |
+| until the last `test` and `fallback` job ended | about 63 min | 39 min | 25 min |
+| runner time | 13.6 h | 16.7 h | 14.4 h |
+
+Between the two is one fix. ring's build script lists its files to cargo in the order the
+disk gives them, another one on each machine, and cargo then took test binaries that use
+ring for out of date and linked them again, in every job, for 5 to 13 minutes. The
+`build` jobs keep the sources of the dependencies in memory now, where the order is the same
+everywhere, and `scripts/shared-build.sh` warns, with cargo's reason, when a job compiles
+anything again. What a run waits for now is Linux arm64 and ThreadSanitizer, 33 minutes each.
+A run on a pull request took 23 minutes, against a median of 41.
+
 ### Burn-in
 
 `scripts/burn-in.py` finds the tests a change adds or edits and runs each alone, for six
