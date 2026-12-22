@@ -783,7 +783,6 @@ fn what_another_worker_leaves_alone_is_answered_by_its_own_worker() {
 /// meanwhile.
 #[test]
 fn http2_stays_with_the_connections_own_worker() {
-    // Temporary: shows the `burn-in` job on CI, taken out again before review.
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
     // The server's own SETTINGS frame: nine bytes of frame header, of type
     // 4 on stream 0.
