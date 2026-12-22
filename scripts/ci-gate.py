@@ -4,11 +4,13 @@ that reruns only the jobs that failed for a reason outside the code.
 
     python3 scripts/ci-gate.py requested --run-id N
     python3 scripts/ci-gate.py completed --run-id N --attempt K
+    python3 scripts/ci-gate.py watch
     python3 scripts/ci-gate.py classify --jobs JOBS.json [--annotations DIR] [--logs DIR]
         [--attempt K] [--flakes FILE] [--open-issues N,N]
 
 .github/workflows/ci-gate.yml runs the first two when a run of CI starts and when it
-ends. `classify` reads saved API answers and prints the decision, for the tests in
+ends, .github/workflows/queue-watch.yml `watch` while the merge queue tests anything.
+`classify` reads saved API answers and prints the decision, for the tests in
 scripts/test_ci_gate.py and for looking at a past run by hand.
 
 Why: GitHub's merge queue removes a pull request as soon as a required check fails, and
@@ -47,6 +49,19 @@ decides nothing: whoever owns the ejected pull request reads it and either fixes
 request and closes the issue, or, when the failure is not the change's, adds the label
 `known-flake` and enqueues again.
 
+`watch` looks at the merge-queue runs that are going on, all of them in one job, once a
+minute, and stops those that nothing can come of:
+  - a job failed that fails the gate whatever the others do. The gate says so at once, which
+    takes the pull request out of the queue and starts the groups behind it again, reports
+    the test, and cancels what is left of the run. Before, the rest ran on, a median of 28
+    minutes (docs/WORKFLOW.md), with everything behind it built on a change that was out;
+  - its group is gone: the queue made another one after a failure ahead of it, or somebody
+    took the pull request out.
+Either is acted on when two looks agree: GitHub shows a job as failed before all its log
+is there. A job that ran out of time, a lost runner, a network step and a known flake wait
+for the end of the run, which may rerun them. Runs on pull requests, on `main` and
+dispatched ones are never cancelled here, and no other workflow's.
+
 The jobs that only collect others' results (`all-checks`, `fallback`, `tsan`, `miri`, the
 macOS and Windows `*-checks`) fail with them and are rerun with them; they decide nothing
 here.
@@ -65,6 +80,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CONTEXT = "CI gate"
 # Attempts of one run, the first included: two reruns.
 MAX_ATTEMPTS = 3
+# Seconds between two looks of `watch`, and how long one job of it lasts at most.
+LOOK = 60
+WATCH = 5 * 3600
 
 # Steps that GitHub or an action runs to set a job up or tear it down. A failure there
 # is the platform's (a git fetch, a toolchain download, the cache or artifact service).
@@ -227,6 +245,18 @@ def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
             return "fail", f"still failing outside the code after {attempt} attempts", rows
         return "rerun", f"{len(infra)} job(s) failed outside the code: rerunning only those", rows
     return "fail", "failed, and no job says why", rows
+
+
+def doomed(jobs, attempt, log_of, flakes, issue_open):
+    """Why a run that is still going has failed for good, or None: a job failed in a step
+    that is the code's, and not by known flakes only."""
+    failed = [j for j in jobs if j.get("conclusion") == "failure" and classify_job(j, [])[0] == "code"]
+    logs = {j["id"]: log_of(j) for j in failed}
+    if not failed or not all(logs.values()):
+        # None, or its log is not there yet. At the end of the run the gate decides anyway.
+        return None
+    verdict, why, _ = decide(failed, attempt, lambda j: [], lambda j: logs[j["id"]], flakes, issue_open)
+    return why if verdict == "fail" else None
 
 
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
@@ -404,6 +434,25 @@ class Api:
         except (urllib.error.URLError, TimeoutError, KeyError) as e:
             print(f"could not report the failed tests: {e}")
 
+    def verdict(self, sha):
+        """The gate's latest word on a commit: its state, or None."""
+        for status in self.call("GET", f"commits/{sha}/statuses?per_page=100"):
+            if status["context"] == CONTEXT:
+                return status["state"]
+        return None
+
+    def queue_runs(self):
+        """The merge-queue runs of CI that have not ended."""
+        got = self.call("GET", "actions/runs?event=merge_group&per_page=50")["workflow_runs"]
+        return [r for r in got if r["name"] == "CI" and r["status"] != "completed"]
+
+    def cancel(self, run_id):
+        try:
+            self.call("POST", f"actions/runs/{run_id}/cancel")
+        except urllib.error.HTTPError as e:
+            # 409: it ended meanwhile.
+            print(f"could not cancel run {run_id}: {e}")
+
     def status(self, sha, state, description, url):
         print(f"{CONTEXT}: {state}: {description}")
         self.call("POST", f"statuses/{sha}", {
@@ -420,23 +469,75 @@ def summary(lines):
             f.write(text)
 
 
+def queued(api, run):
+    """Whether the merge queue still has the group of this run: its branch is there, at the
+    commit of the run. Any failure but a plain "no such branch" raises."""
+    try:
+        return api.call("GET", f"git/ref/heads/{run['head_branch']}")["object"]["sha"] == run["head_sha"]
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+
+
 def still_current(api, run):
     """Whether rerunning this run can still matter: a merge-queue group still queued, a
     pull request whose head is still this commit. A rerun of an older pull-request run
     would join the newer run's concurrency group and cancel it."""
     event = run["event"]
     if event == "merge_group":
-        try:
-            api.call("GET", f"git/ref/heads/{run['head_branch']}")
-            return True
-        except urllib.error.HTTPError:
-            return False
+        return queued(api, run)
     if event == "pull_request":
         for pr in run.get("pull_requests") or []:
             head = api.call("GET", f"pulls/{pr['number']}")["head"]["sha"]
             if head != run["head_sha"]:
                 return False
     return True
+
+
+def watch(api, listed, sleep=time.sleep, now=time.time):
+    """Stops the merge-queue runs that nothing can come of (see the top), until the queue
+    tests nothing. A later run of CI starts it again."""
+    end = now() + WATCH
+    seen = {}
+    idle = 0
+    while idle < 2 and now() < end:
+        before, seen = seen, {}
+        try:
+            runs = api.queue_runs()
+            idle = 0 if runs else idle + 1
+            for run in runs:
+                key = (run["id"], run["run_attempt"])
+                look(api, run, listed, before.get(key), lambda what: seen.__setitem__(key, what))
+        except (urllib.error.URLError, TimeoutError) as e:
+            print(f"looking again in {LOOK} seconds: {e}")
+        sleep(LOOK)
+    return 0
+
+
+def look(api, run, listed, before, found):
+    """One look at one run. `before` is what the last look found, if anything."""
+    if not queued(api, run):
+        found("gone")
+        if before == "gone":
+            print(f"run {run['id']}: the queue has no group {run['head_branch']} any more, cancelling it")
+            api.cancel(run["id"])
+        return
+    jobs = api.jobs(run["id"], run["run_attempt"])
+    if not any(j.get("conclusion") == "failure" for j in jobs):
+        return
+    flakes = listed + flakes_of_issues(api.open_issues(FLAKE_LABEL))
+    why = doomed(jobs, run["run_attempt"], lambda j: api.log(j["id"]), flakes, api.issue_open)
+    if not why:
+        return
+    found("failed")
+    if before != "failed":
+        return
+    print(f"run {run['id']}: failed for good, cancelling the rest of it")
+    if api.verdict(run["head_sha"]) != "failure":
+        api.status(run["head_sha"], "failure", why, run["html_url"])
+        api.report(run, jobs, flakes)
+    api.cancel(run["id"])
 
 
 def completed(api, run_id, attempt, flakes):
@@ -452,6 +553,9 @@ def completed(api, run_id, attempt, flakes):
         print(f"could not read the issues labelled {FLAKE_LABEL}: {e}")
     while True:
         sha, url = run["head_sha"], run["html_url"]
+        if run["event"] == "merge_group" and api.verdict(sha) == "failure":
+            print("`watch` stopped this run at its first failure, and has said so")
+            return 0
         if run["conclusion"] == "success":
             api.status(sha, "success", f"CI passed (attempt {attempt})", url)
             return 0
@@ -530,6 +634,7 @@ def main():
     c = sub.add_parser("completed")
     c.add_argument("--run-id", type=int, required=True)
     c.add_argument("--attempt", type=int, required=True)
+    sub.add_parser("watch")
     k = sub.add_parser("classify")
     k.add_argument("--jobs", required=True)
     k.add_argument("--annotations")
@@ -543,7 +648,10 @@ def main():
     api = Api(os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_TOKEN"))
     if args.cmd == "requested":
         return requested(api, args.run_id)
-    return completed(api, args.run_id, args.attempt, read_flakes(ROOT / ".github/known-flakes.txt"))
+    listed = read_flakes(ROOT / ".github/known-flakes.txt")
+    if args.cmd == "watch":
+        return watch(api, listed)
+    return completed(api, args.run_id, args.attempt, listed)
 
 
 if __name__ == "__main__":

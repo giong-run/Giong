@@ -7,6 +7,7 @@ The cases come from the merge-queue runs of release 1.4.1 on 2026-11-23.
 import importlib.util
 import re
 import unittest
+import urllib.error
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("ci_gate", Path(__file__).with_name("ci-gate.py"))
@@ -265,6 +266,102 @@ class Reports(unittest.TestCase):
         log = TSAN_LOG.replace("panicked at", "``` panicked at")
         [(_, _, body)] = self.reports(log=log)
         self.assertEqual(body.count("```"), 2)
+
+
+class FakeApi:
+    """A queue run at each look: its jobs, and whether its group is still there."""
+
+    def __init__(self, looks, logs=None, event="merge_group"):
+        self.looks, self.logs, self.at = looks, logs or {}, -1
+        self.did, self.states = [], ["pending"]
+        self.run = {"id": 7, "run_attempt": 1, "head_sha": "abc", "event": event, "name": "CI", "conclusion": None,
+                    "head_branch": "gh-readonly-queue/main/pr-12-def", "html_url": "https://x/7"}
+
+    def queue_runs(self):
+        self.at += 1
+        if self.at < len(self.looks) and isinstance(self.looks[self.at], Exception):
+            raise self.looks[self.at]
+        return [self.run] if self.at < len(self.looks) and ("cancel", 7) not in self.did else []
+
+    def call(self, method, path, body=None, raw=False):
+        if path == "actions/runs/7":
+            return self.run
+        assert (method, path) == ("GET", "git/ref/heads/gh-readonly-queue/main/pr-12-def"), path
+        if self.looks[self.at] == "gone":
+            raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+        return {"object": {"sha": "other" if self.looks[self.at] == "moved" else "abc"}}
+
+    def jobs(self, run_id, attempt):
+        return self.looks[self.at]
+
+    def log(self, job_id):
+        return self.logs.get(job_id, "")
+
+    def open_issues(self, label):
+        return []
+
+    def issue_open(self, number):
+        return True
+
+    def verdict(self, sha):
+        return self.states[-1]
+
+    def status(self, sha, state, description, url):
+        self.states.append(state)
+        self.did.append((state, description))
+
+    def report(self, run, jobs, flakes):
+        self.did.append("report")
+
+    def cancel(self, run_id):
+        self.did.append(("cancel", run_id))
+
+
+class Watch(unittest.TestCase):
+    GOING = [job("musl", conclusion=None), job("miri (lib)", conclusion="success")]
+
+    def watch(self, looks, logs=None, flakes=()):
+        api = FakeApi(looks, logs)
+        self.assertEqual(gate.watch(api, list(flakes), sleep=lambda s: None), 0)
+        return api
+
+    def test_a_run_that_goes_well_is_left_alone(self):
+        self.assertEqual(self.watch([self.GOING] * 4).did, [])
+
+    def test_a_failed_test_stops_the_run_at_the_second_look(self):
+        bad = job("tsan (epoll, run 1)", failed="Run scripts/check.sh tsan")
+        api = self.watch([self.GOING, [*self.GOING, bad], [*self.GOING, bad], self.GOING], {bad["id"]: TSAN_LOG})
+        self.assertEqual([d if isinstance(d, str) else d[0] for d in api.did], ["failure", "report", "cancel"])
+        self.assertIn("tsan (epoll, run 1)", api.did[0][1])
+        self.assertEqual(api.at, 4)
+
+    def test_a_log_that_is_not_there_yet_decides_nothing(self):
+        bad = job("tsan (epoll, run 1)", failed="Run scripts/check.sh tsan")
+        self.assertEqual(self.watch([[*self.GOING, bad]] * 4).did, [])
+
+    def test_what_may_be_rerun_waits_for_the_end(self):
+        flake = job("tsan (epoll, run 1)", failed="Run scripts/check.sh tsan")
+        for bad in (flake, job("servers (mysql 8.4)", failed="net: set up mysql 8.4"), ALL_CHECKS,
+                    job("test", conclusion="cancelled", cancelled="net: install redis-server"),
+                    job("instr", conclusion="cancelled", steps=False)):
+            api = self.watch([[*self.GOING, bad]] * 4, {j["id"]: TSAN_LOG for j in (flake, bad)}, FLAKES)
+            self.assertEqual(api.did, [], bad["name"])
+
+    def test_a_group_the_queue_gave_up_is_cancelled_and_not_judged(self):
+        for how in ("gone", "moved"):
+            self.assertEqual(self.watch([self.GOING, how, how, self.GOING]).did, [("cancel", 7)])
+            self.assertEqual(self.watch([self.GOING, how, self.GOING, how, self.GOING]).did, [])
+
+    def test_an_api_error_is_not_a_missing_group(self):
+        down = urllib.error.HTTPError("x", 503, "Unavailable", {}, None)
+        self.assertEqual(self.watch([down, down, self.GOING, down]).did, [])
+
+    def test_the_gate_leaves_the_verdict_of_a_stopped_run(self):
+        api = FakeApi([self.GOING])
+        api.run["conclusion"] = "cancelled"
+        api.states.append("failure")
+        self.assertEqual(gate.completed(api, 7, 1, []), 0)
+        self.assertEqual(api.did, [])
 
 
 if __name__ == "__main__":

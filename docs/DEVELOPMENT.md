@@ -101,6 +101,11 @@ and the run's summary names the issue. The gate opens the issue itself, with the
 when a test fails in the queue; whoever owns the pull request decides whether the change
 or the test is at fault ([WORKFLOW.md](WORKFLOW.md#flaky-tests)).
 
+**A queue run that shows as cancelled** was stopped by `.github/workflows/queue-watch.yml`:
+it had failed for good, and the `CI gate` status names the job and the test, or the queue
+had given up its group and tests the pull request in another run
+([WORKFLOW.md](WORKFLOW.md#workflow-v31)).
+
 **A step that hangs ends itself and says what hung.** A job that GitHub cancels at
 `timeout-minutes` can lose its whole log: on 2026-12-13 two merge-queue jobs were
 cancelled at their limit, the runner could not end the running step, and five minutes

@@ -6,9 +6,10 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3** (2026-12-22): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.1** (2026-12-22): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
-issues, and short instructions for the agents that do the work.
+issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
+that nothing can come of.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -129,6 +130,32 @@ set before measuring: a passing queue run at a median of 35 minutes or less, rea
 at 60 or less, and ejections by a test under three days old at none. Splitting costs runner
 time, since each job sets itself up: if a queue run takes more than 15% more runner time
 than v2.5's, a split that saves little is undone.
+
+## Workflow v3.1
+
+A queue run used to go to its end whatever happened to it. `scripts/ci-gate.py watch`, one
+job for the whole queue (`.github/workflows/queue-watch.yml`), looks at the runs going on
+once a minute and stops two kinds:
+
+- **One that has failed for good**: a test, a lint or a build failed, and not by known
+  flakes only. The gate fails at once, so the pull request leaves the queue and the groups
+  behind it start again without it; the issue with the evidence is opened as before; the
+  rest of the run is cancelled. What may still be rerun (a network step, a lost runner, a
+  job out of time, a known flake) waits for the end, as before.
+- **One whose group is gone**: after a failure ahead of it the queue tests the pull request
+  again in a new group, and the run of the old one went on for nothing.
+
+Each is acted on when two looks agree. Runs on pull requests, on `main` and those started by
+hand are never stopped, nor is any workflow but CI.
+
+Tried on the queue runs of v2.5's week: of the 34 that failed, all would have been stopped,
+each naming a test or job that did fail, a median of 28 minutes before their end; the two
+that passed after a rerun would have been left alone. By the same data it would have saved
+about 194 of 1,876 runner hours, and the watching itself takes up to 98: about 5% in all.
+The gain is the time of whoever waits in the queue, more than the machines'.
+
+The price: a stopped run shows its first failure and not what else would have failed. To see
+everything, dispatch CI on the branch.
 
 ## Workflow v2.2
 
@@ -312,6 +339,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.1** (2026-12-22): queue runs that have failed for good, or whose group is gone, are
+  stopped (`.github/workflows/queue-watch.yml`).
 - **v3** (2026-12-22): the release build in four jobs, the rounds of the tests in three, the
   slow part of ThreadSanitizer and arm64 split; `burn-in` of new and edited tests on pull
   requests; known flakes are issues labelled `known-flake`, opened by the CI gate; AGENTS.md

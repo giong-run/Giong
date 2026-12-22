@@ -1,0 +1,42 @@
+name: Queue watch
+
+# Stops the merge-queue runs of CI that nothing can come of: one that has failed for good,
+# whose pull request then leaves the queue at once instead of at the end of the run, and
+# one whose group the queue has given up. scripts/ci-gate.py (`watch`) says what counts.
+#
+# As with the CI gate, workflow_run runs this file and the script as they are on main.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+
+permissions:
+  # Cancel a run, read job logs.
+  actions: write
+  contents: read
+  # The known flakes, and the issue that reports the test that failed.
+  issues: write
+  statuses: write
+
+# One job watches every run of the queue, until the queue tests nothing. The run that
+# starts meanwhile waits here, takes over if this one ends, and else finds nothing to do.
+concurrency:
+  group: queue-watch${{ github.event.workflow_run.event != 'merge_group' && github.run_id || '' }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: github.event.workflow_run.event == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            scripts/ci-gate.py
+            .github/known-flakes.txt
+          sparse-checkout-cone-mode: false
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/ci-gate.py watch
