@@ -59,7 +59,8 @@ source_tree() {
 
 pin_mtimes() {
     git ls-files -z | xargs -0 touch -c -h -d '2020-01-01T00:00:00Z'
-    git ls-files -z | xargs -0 dirname -z | sort -zu | xargs -0 touch -c -d '2020-01-01T00:00:00Z'
+    # Every directory of the tree: giong-cli/templates/ holds no file itself, only others.
+    git ls-tree -r -d -z --name-only HEAD | xargs -0 touch -c -d '2020-01-01T00:00:00Z'
 }
 
 warn() {
