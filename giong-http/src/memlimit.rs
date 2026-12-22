@@ -210,6 +210,15 @@ pub(crate) async fn pause(bytes: u64, deadline: Instant) -> Resumed {
         }
         if stage == MemoryStage::Cut && claim_cut() {
             pick_cut();
+            // A forced `Cut` cuts once: the unit test that forces it lowers
+            // it again only after it has seen the cut from another thread,
+            // which a slow machine can make later than `CUT_EVERY` (#1092).
+            #[cfg(test)]
+            FORCED.with(|f| {
+                if f.get() == Some(MemoryStage::Cut) {
+                    f.set(Some(MemoryStage::Pause));
+                }
+            });
             continue;
         }
         giong::time::sleep(LOOK_EVERY.min(deadline - now)).await;

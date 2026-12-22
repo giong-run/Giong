@@ -5161,6 +5161,7 @@ mod tests {
                 })
                 .await;
                 assert_eq!(early, None, "no answer while paused");
+                // Cuts once, then stays at `Pause` (see `memlimit::pause`).
                 set(Some(MemoryStage::Cut));
                 let b_closed = blocking(move || {
                     let mut b = b;
