@@ -25,7 +25,9 @@
 #                               default seccomp profile (scripts/no-io-uring.py),
 #                               so that giong falls back to epoll by itself
 #   scripts/check.sh tsan       all tests under ThreadSanitizer (needs nightly
-#                               with the rust-src component)
+#                               with the rust-src component); `tsan flate` those
+#                               of giong-flate only, `tsan "all but flate"` the
+#                               others, which CI runs side by side
 #   scripts/check.sh asan       all tests under AddressSanitizer and
 #                               LeakSanitizer (needs nightly with the rust-src
 #                               component): reads and writes out of bounds or
@@ -71,12 +73,15 @@
 #                               process per CPU; a failure prints its seed
 #   scripts/check.sh all        everything above except seccomp, asan, soak, miri, kani, verus, sim and sim-long
 #
-# ROUNDS=n changes how often each test binary is repeated (see round_targets).
+# ROUNDS=n changes how often each test binary is repeated (see round_targets);
+# ROUND_LIST="2 3" runs only those of the n, so that CI spreads the rounds of
+# one suite over jobs side by side.
 # GIONG_TEST_EXPECT_DRIVER=io_uring (as CI sets it) makes the tests fail where
 # giong would not choose io_uring by itself, instead of testing epoll only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROUNDS="${ROUNDS:-5}"
+ROUND_LIST="${ROUND_LIST:-$(seq -s ' ' 1 "$ROUNDS")}"
 
 # What round `$1` runs beside `cargo test`'s other arguments: every target in
 # the first round, the test targets only (`--tests`: the libraries' and
@@ -93,7 +98,7 @@ round_targets() {
 
 repeat_tests() {
     local label="$1"
-    for round in $(seq 1 "$ROUNDS"); do
+    for round in $ROUND_LIST; do
         # With the time: in a log cut short, it tells a round that hangs from
         # rounds that are slow.
         echo "== $label: round $round/$ROUNDS ($(date -u +%H:%M:%S) UTC)"
@@ -141,7 +146,13 @@ run_seccomp() {
 }
 
 run_tsan() {
-    local target
+    local packages target
+    case "$1" in
+        all) packages=(--workspace) ;;
+        flate) packages=(-p giong-flate) ;;
+        "all but flate") packages=(--workspace --exclude giong-flate) ;;
+        *) echo "unknown part for tsan: $1 (all, flate, \"all but flate\")" >&2; exit 2 ;;
+    esac
     target="$(rustc -vV | sed -n 's/^host: //p')"
     # TSan queues an asynchronous signal until the receiving thread next calls
     # an intercepted libc function. giong's threads sit in raw io_uring_enter
@@ -171,14 +182,14 @@ run_tsan() {
     local builtins='["-Cllvm-args=-tsan-instrument-func-entry-exit=false",
         "-Cllvm-args=-tsan-instrument-memory-accesses=false", "-Cllvm-args=-tsan-instrument-atomics=false"]'
     for round in $(seq 1 "$ROUNDS"); do
-        echo "== ThreadSanitizer: round $round/$ROUNDS"
+        echo "== ThreadSanitizer ($1): round $round/$ROUNDS"
         RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" \
         TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1 suppressions=$PWD/scripts/tsan.supp" \
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tsan" \
             cargo +nightly test -Zbuild-std -Zprofile-rustflags \
             --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
             --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
-            --target "$target" --tests --quiet --workspace --all-features \
+            --target "$target" --tests --quiet "${packages[@]}" --all-features \
             -- "${skip[@]}"
     done
 }
@@ -435,7 +446,7 @@ case "${1:-all}" in
     fallback) run_fallback "${2:-all}" ;;
     epoll) run_epoll ;;
     seccomp) run_seccomp ;;
-    tsan) run_tsan ;;
+    tsan) run_tsan "${2:-all}" ;;
     asan) run_asan ;;
     loom) run_loom ;;
     soak)
@@ -449,7 +460,7 @@ case "${1:-all}" in
     verus) run_verus ;;
     sim) run_sim ;;
     sim-long) run_sim_long ;;
-    all) run_test; run_fallback all; run_tsan; run_loom ;;
+    all) run_test; run_fallback all; run_tsan all; run_loom ;;
     *) echo "usage: $0 [test|fallback|epoll|seccomp|tsan|asan|loom|soak [runtime|tls]|miri [lib|tests|crates|tls|flate]|kani|sim|sim-long|all]" >&2; exit 2 ;;
 esac
 echo "ok"

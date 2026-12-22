@@ -153,6 +153,14 @@ class KnownFlakes(unittest.TestCase):
         self.assertEqual(gate.failed_tests(TSAN_LOG),
                          ["pool::a_connection_goes_back_closed_while_a_cancel_from_its_lease_is_on_its_way"])
 
+    def test_names_come_from_the_progress_lines_where_the_summary_is_missing(self):
+        # What a `kernels` job keeps of a failure in its virtual machine (run 50913725385).
+        log = ("2026-12-21T22:58:16.0405318Z driver::uring::tests::a_read_that_waited --- FAILED\r\n"
+               "2026-12-21T22:58:16.0409252Z test result: FAILED. 249 passed; 1 failed; 1 ignored\r\n")
+        self.assertEqual(gate.failed_tests(log), ["driver::uring::tests::a_read_that_waited"])
+        self.assertEqual(gate.failed_tests("test pool::late - should panic ... FAILED\ntest a ... ok\n"),
+                         ["pool::late"])
+
     def test_a_listed_flake_with_an_open_issue_reruns_once(self):
         verdict, why, rows = decide(self.tsan_run(), logs={"tsan (epoll, run 1)": TSAN_LOG}, flakes=FLAKES)
         self.assertEqual(verdict, "rerun", why)
@@ -186,6 +194,77 @@ class KnownFlakes(unittest.TestCase):
         for issue, rx in flakes:
             self.assertGreater(issue, 0)
             self.assertIsInstance(rx, re.Pattern)
+
+
+NAME = "pool::a_connection_goes_back_closed_while_a_cancel_from_its_lease_is_on_its_way"
+RUN = {"event": "merge_group", "html_url": "https://example.test/run/1",
+       "head_branch": "gh-readonly-queue/main/pr-1081-0123456789abcdef"}
+
+
+def issue(number, body, labels=("known-flake",), by="MEMBER", state="open", title="t", login="someone"):
+    return {"number": number, "title": title, "body": body, "state": state, "author_association": by,
+            "user": {"login": login}, "labels": [{"name": n} for n in labels]}
+
+
+class FlakesFromIssues(unittest.TestCase):
+    def names(self, *issues):
+        return [(n, rx.pattern) for n, rx in gate.flakes_of_issues(issues)]
+
+    def test_a_labelled_issue_lists_its_tests(self):
+        body = "What happened.\r\n\r\nflaky-test: `pool::one`\r\nflaky-test: two_.*\r\n"
+        self.assertEqual(self.names(issue(7, body)), [(7, "pool::one"), (7, "two_.*")])
+
+    def test_the_label_the_state_and_the_author_decide(self):
+        line = "flaky-test: `x`"
+        self.assertEqual(self.names(
+            issue(1, line, labels=("queue-failure",)),
+            issue(2, line, state="closed"),
+            issue(3, line, by="NONE"),
+            issue(4, line, by="CONTRIBUTOR"),
+            dict(issue(5, line), pull_request={}),
+        ), [])
+        self.assertEqual(self.names(issue(6, line, by="NONE", login="github-actions[bot]")), [(6, "x")])
+
+    def test_a_bad_expression_is_left_out(self):
+        self.assertEqual(self.names(issue(1, "flaky-test: `(`\nflaky-test: `ok`")), [(1, "ok")])
+
+
+class Reports(unittest.TestCase):
+    def reports(self, log=TSAN_LOG, flakes=(), issues=(), jobs=None):
+        jobs = jobs or [job("tsan (epoll, run 1)", failed="ThreadSanitizer on epoll"), TSAN_AGG, ALL_CHECKS]
+        return gate.reports(RUN, jobs, lambda j: log, list(flakes), list(issues))
+
+    def test_a_new_failure_opens_an_issue_that_only_needs_the_label(self):
+        [(kind, title, body)] = self.reports()
+        self.assertEqual(kind, "open")
+        self.assertIn(NAME.split("::")[1], title)
+        self.assertIn("#1081", body)
+        self.assertIn("panicked at giong-mysql/tests/mysql/pool.rs:869:9", body)
+        # Labelled as it stands, it lists exactly this test.
+        [(_, rx)] = gate.flakes_of_issues([issue(9, body, labels=("queue-failure", "known-flake"))])
+        self.assertTrue(rx.fullmatch(NAME))
+        self.assertFalse(rx.fullmatch(NAME + "_too"))
+
+    def test_an_open_issue_that_names_the_test_gets_a_comment(self):
+        known = issue(355, f"flaky-test: `{NAME}`", labels=("queue-failure",))
+        [(kind, number, body)] = self.reports(issues=[known])
+        self.assertEqual((kind, number), ("comment", 355))
+        self.assertIn("failed again", body)
+        # A longer name is another test, and a stranger's issue is not ours.
+        self.assertEqual(self.reports(issues=[issue(1, NAME + "_too")])[0][0], "open")
+        self.assertEqual(self.reports(issues=[issue(1, NAME, by="NONE")])[0][0], "open")
+
+    def test_what_is_not_a_few_failing_tests_is_not_reported(self):
+        self.assertEqual(self.reports(flakes=FLAKES), [])
+        self.assertEqual(self.reports(log="WARNING: ThreadSanitizer: data race (pid=1)\n"), [])
+        many = "failures:\n" + "".join(f"    t{i}\n" for i in range(gate.MAX_REPORTED + 1))
+        self.assertEqual(self.reports(log=many), [])
+        self.assertEqual(self.reports(jobs=[job("servers", failed="net: set up mysql"), ALL_CHECKS]), [])
+
+    def test_output_cannot_end_its_fence(self):
+        log = TSAN_LOG.replace("panicked at", "``` panicked at")
+        [(_, _, body)] = self.reports(log=log)
+        self.assertEqual(body.count("```"), 2)
 
 
 if __name__ == "__main__":

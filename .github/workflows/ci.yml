@@ -68,6 +68,7 @@ jobs:
       scope: ${{ steps.plan.outputs.scope }}
       heavy: ${{ steps.plan.outputs.heavy }}
       rounds: ${{ steps.plan.outputs.rounds }}
+      round_lists: ${{ steps.plan.outputs.round_lists }}
       tsan: ${{ steps.plan.outputs.tsan }}
       fallback: ${{ steps.plan.outputs.fallback }}
       verus: ${{ steps.plan.outputs.verus }}
@@ -123,6 +124,13 @@ jobs:
       - run: python3 scripts/test_ci_docker.py
       # What a pull request and a merge group run (scripts/ci-scope.py, Workflow v2).
       - run: python3 scripts/test_ci_scope.py
+      # The parts of the shared release build hold every target once (scripts/build-shards.py).
+      - run: python3 scripts/test_build_shards.py
+      # Which tests a change calls for, and what counts as a failure (scripts/burn-in.py).
+      # One of its conditions needs a network namespace: see the `burn-in` job.
+      - run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          python3 scripts/test_burn_in.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
       # scripts/ci-watch.py ends a step that hangs and reports it, passes
@@ -196,20 +204,40 @@ jobs:
   # and then run the same cargo commands as before, which find it up to date
   # (scripts/shared-build.sh says how, and what makes that safe).
   build:
+    name: build (${{ matrix.part }})
     needs: plan
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      matrix:
+        # Four parts, each linked on a runner of its own: as one job this took a median of
+        # 28 minutes and up to 37 (2026-12-22), with every job below waiting for it.
+        part: [1/4, 2/4, 3/4, 4/4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
-      - run: scripts/shared-build.sh pack "$RUNNER_TEMP/release-build.tar.zst"
+      # The sources of the dependencies in memory. ring's build script names its files to
+      # cargo in the order the directory lists them, and cargo compares that list in order.
+      # A disk lists them in an order of its own, so every binary that uses ring would look
+      # out of date beside the libraries of another part: 5 to 13 minutes of linking again
+      # in every job below. tmpfs lists them as cargo unpacked them, the same everywhere.
+      - run: |
+          mkdir -p "$CARGO_HOME/registry/src"
+          sudo mount -t tmpfs -o "size=2g,mode=755,uid=$(id -u),gid=$(id -g)" tmpfs "$CARGO_HOME/registry/src"
+      # An artifact's name takes no slash: release-build-1 is part 1/4.
+      - id: pack
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          echo "number=${PART%/*}" >> "$GITHUB_OUTPUT"
+          scripts/shared-build.sh pack "$RUNNER_TEMP/release-build-${PART%/*}.tar.zst" "$PART"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-build
-          path: ${{ runner.temp }}/release-build.tar.zst
+          name: release-build-${{ steps.pack.outputs.number }}
+          path: ${{ runner.temp }}/release-build-${{ steps.pack.outputs.number }}.tar.zst
           if-no-files-found: error
           # Packed with zstd already.
           compression-level: 0
@@ -218,6 +246,7 @@ jobs:
           overwrite: true
 
   test:
+    name: test (round ${{ matrix.rounds }})
     needs: [plan, build]
     # A required check that is skipped counts as passed, and a job is skipped
     # when one it needs fails: this one always runs, and fails by itself. It is
@@ -225,9 +254,15 @@ jobs:
     if: always() && needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        rounds: ${{ fromJSON(needs.plan.outputs.round_lists || '["1", "2 3", "4 5"]') }}
     env:
-      # Five rounds in the merge queue, one on a pull request (job `plan`).
+      # Five rounds in the merge queue, spread over three jobs, and one on a pull request
+      # (job `plan`).
       ROUNDS: ${{ needs.plan.outputs.rounds || 5 }}
+      ROUND_LIST: ${{ matrix.rounds }}
       # giong must choose io_uring by itself on the runner: if a runner kernel
       # ever refuses it, the run fails instead of quietly testing epoll only.
       GIONG_TEST_EXPECT_DRIVER: io_uring
@@ -259,8 +294,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -268,13 +304,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       # Ubuntu's Redis 7.0 and PgBouncer 1.22, from the cache of .deb files
       # (.github/actions/apt-install). The tests start their own servers; the
       # services apt starts are stopped. The kernel's tls module, so the
@@ -297,6 +334,44 @@ jobs:
       - name: "net: pull the giong db images"
         run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && scripts/ci-watch.py --job-minutes 50 -- scripts/check.sh test
+
+  # The tests a pull request adds or edits, many times over on a machine made slow, crowded
+  # and paused on purpose (scripts/burn-in.py), so that a test that only holds on a fast
+  # quiet machine is found by its author and not, days later, by somebody else's queue
+  # run. Not in the queue, which runs what has passed this.
+  burn-in:
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The checkout is the merge of the pull request into main: its first parent is
+          # what the change is compared with.
+          fetch-depth: 2
+      - id: plan
+        run: |
+          python3 scripts/burn-in.py --plan --base HEAD^1 | tee plan.txt
+          if grep -q "adds or edits no test" plan.txt; then echo "tests=no" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.plan.outputs.tests != 'no'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - name: "net: install redis-server and pgbouncer, load tls"
+        if: steps.plan.outputs.tests != 'no'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server pgbouncer gdb
+          stop-services: redis-server pgbouncer
+          modules: tls
+      - if: steps.plan.outputs.tests != 'no'
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # The weather `ports` needs a network namespace, which Ubuntu 24.04 keeps from
+          # programs without a profile.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          python3 scripts/burn-in.py --base HEAD^1 --seed "$GITHUB_RUN_ID"
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS
   # (HTTP/2 chosen through ALPN) with the strict cases too, and over plain TCP
@@ -531,21 +606,23 @@ jobs:
   # driver (GIONG_DRIVER=epoll). What `scripts/check.sh fallback` runs one
   # after the other, as four jobs side by side.
   fallback-tiers:
-    name: fallback (${{ matrix.tier }})
+    name: fallback (${{ matrix.tier }}, round ${{ matrix.rounds }})
     needs: [plan, build]
     # Every tier in the merge queue; the epoll tier alone on a pull request.
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
-    # Five rounds take 35 to 43 minutes on a usual runner, and the job reached
-    # 47 min 3 s of the 50 it had (the coop tier, queue run 49126092614, which
-    # passed): one slower runner from ejecting a pull request for nothing.
+    # Five rounds in one job took 35 to 43 minutes on a usual runner and up to 47; since
+    # Workflow v3 three jobs share them, and this limit is for a runner that has to
+    # build for itself.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         tier: ${{ fromJSON(needs.plan.outputs.fallback) }}
+        rounds: ${{ fromJSON(needs.plan.outputs.round_lists) }}
     env:
       ROUNDS: ${{ needs.plan.outputs.rounds }}
+      ROUND_LIST: ${{ matrix.rounds }}
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
     steps:
@@ -568,8 +645,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -577,13 +655,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       # Ubuntu's Redis 7.0, as in the test job, and the kernel's tls module.
       - name: "net: install redis-server, load tls"
         uses: ./.github/actions/apt-install
@@ -641,8 +720,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -650,13 +730,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       - name: List the test binaries
         run: |
           mkdir -p target
@@ -714,8 +795,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -723,13 +805,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       - name: "net: pull ubuntu:24.04"
         run: scripts/ci-net.sh docker-mirror ubuntu:24.04
       - run: scripts/ci-watch.py --job-minutes 20 -- scripts/gvisor.sh
@@ -763,8 +846,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -772,13 +856,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       # Built with the test binaries already (`cargo test` builds examples),
       # with the same features, so this finds it up to date.
       - run: cargo build --release --workspace --all-features --example defaults
@@ -793,7 +878,7 @@ jobs:
   # request runs the first io_uring run and the epoll one; the merge queue all
   # three (job `plan`).
   tsan-runs:
-    name: tsan (${{ matrix.driver }}, run ${{ matrix.run }})
+    name: tsan (${{ matrix.driver }}, run ${{ matrix.run }}, ${{ matrix.part }})
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
@@ -837,7 +922,7 @@ jobs:
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           if [ "${{ matrix.driver }}" = epoll ]; then export GIONG_DRIVER=epoll; fi
-          ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan
+          ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan "${{ matrix.part }}"
 
   # The required check: every ThreadSanitizer job above passed.
   tsan:
@@ -996,8 +1081,9 @@ jobs:
         # then shared-build.sh builds here instead.
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       - name: "net: fetch the release build, second try"
         id: fetch2
         if: steps.fetch.outcome == 'failure'
@@ -1005,13 +1091,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          name: release-build
-          path: ${{ runner.temp }}
+          pattern: release-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
       # A try cut short may leave part of the archive behind: without a
       # whole one, unpack finds none and cargo builds everything here.
       - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
-        run: rm -f "$RUNNER_TEMP/release-build.tar.zst"
-      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build.tar.zst"
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       - name: "net: install QEMU and a static busybox"
         uses: ./.github/actions/apt-install
         with:
@@ -1312,7 +1399,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [io_uring, epoll, tsan io_uring, tsan epoll, constant-time]
+        # A round of the tests a job: two jobs that each build cost runner time, but as one
+        # job of two rounds this was among the last of the whole run (37 minutes).
+        check: [io_uring 1, io_uring 2, epoll 1, epoll 2, tsan io_uring, tsan epoll, tsan flate, constant-time]
     env:
       ROUNDS: 2
       GIONG_TEST_EXPECT_DRIVER: io_uring
@@ -1362,10 +1451,11 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           watch="scripts/ci-watch.py --job-minutes 60 --"
           case "$CHECK" in
-              io_uring) $watch scripts/check.sh test ;;
-              epoll) $watch scripts/check.sh epoll ;;
-              "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan ;;
-              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan ;;
+              "io_uring "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh test ;;
+              "epoll "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh epoll ;;
+              "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
+              "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
+              "tsan flate") ROUNDS=1 $watch scripts/check.sh tsan flate ;;
               constant-time) $watch scripts/ct.sh ;;
           esac
 
@@ -1396,7 +1486,7 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, h2spec, h3spec, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1413,6 +1503,8 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           # On a pull request macOS and Windows run as workflows of their own.
           if [ "$EVENT" = pull_request ]; then NEEDS="$(jq 'del(.macos, .windows)' <<<"$NEEDS")"; fi
+          # The burn-in runs on a pull request only.
+          if [ "$EVENT" != pull_request ]; then NEEDS="$(jq 'del(."burn-in")' <<<"$NEEDS")"; fi
           if [ "$HEAVY" = false ]; then
               jq -e '(.plan.result == "success" and .lint.result == "success" and .msrv.result == "success")
                   and all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS" > /dev/null

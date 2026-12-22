@@ -61,6 +61,18 @@ class Plan(unittest.TestCase):
         self.assertEqual(self.plan(["docs/errors/E0001.md"]), "pr")
 
 
+class Matrices(unittest.TestCase):
+    def test_the_round_lists_hold_every_round_once(self):
+        rounds = lambda lists: sorted(int(r) for part in lists for r in part.split())
+        self.assertEqual(rounds(scope.ROUND_LISTS_FULL), [1, 2, 3, 4, 5])
+        self.assertEqual(rounds(scope.ROUND_LISTS_PR), [1])
+
+    def test_both_drivers_and_both_parts_run_under_thread_sanitizer(self):
+        rest = [(j["driver"], j["run"]) for j in scope.TSAN_FULL if j["part"] == "all but flate"]
+        self.assertEqual(sorted(rest), [("epoll", 1), ("io_uring", 1), ("io_uring", 2)])
+        self.assertEqual([j["part"] for j in scope.TSAN_FULL if j["part"] != "all but flate"], ["flate"])
+
+
 class Platform(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

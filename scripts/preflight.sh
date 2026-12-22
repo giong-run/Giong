@@ -23,6 +23,8 @@
 #                             the tests on io_uring and on epoll: of the crates that
 #                             changed, or of the whole workspace when the runtime did
 #   a published crate's src   scripts/semver.sh (no breaking change since the release)
+#   a Rust test, on Linux     scripts/burn-in.py: the tests added or edited, for six
+#                             minutes on a machine made slow, crowded and paused
 #   unsafe code, the drivers, buffers, the executor, anything that crosses threads
 #                             scripts/check.sh tsan, one round
 #   wake-ups (src/notify.rs, the executor's injector)
@@ -236,6 +238,11 @@ else
 fi
 GATE=()
 [ "$RUST" = 1 ] && GATE+=("MSRV checks (scripts/msrv.sh: $(scripts/msrv.sh versions | paste -sd ' ' -))")
+BURN=0
+if [ "$RUST" = 1 ] && [ "$(uname)" = Linux ] && ! python3 scripts/burn-in.py --plan --base "$BASE" | grep -q "adds or edits no test"; then
+    BURN=1
+    GATE+=("the tests added or edited, over and over in bad conditions (scripts/burn-in.py)")
+fi
 [ "$SEMVER" = 1 ] && GATE+=("semver (scripts/semver.sh)")
 [ "$TSAN" = 1 ] && GATE+=("ThreadSanitizer, one round (scripts/check.sh tsan)")
 [ "$LOOM" = 1 ] && GATE+=("loom (scripts/check.sh loom)")
@@ -324,6 +331,8 @@ if [ "$RUST" = 1 ]; then
     fi
     [ "$MODE" = gate ] && \
         step "tests (epoll)" env GIONG_DRIVER=epoll cargo test "${TEST_ARGS[@]}" --all-features --quiet
+    [ "$MODE" = gate ] && [ "$BURN" = 1 ] && \
+        step "burn-in of the new and edited tests" python3 scripts/burn-in.py --base "$BASE"
 fi
 
 if [ "$MODE" = gate ]; then
