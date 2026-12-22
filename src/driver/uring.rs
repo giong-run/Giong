@@ -5893,11 +5893,14 @@ mod tests {
                 let peers = Rc::new(peers);
                 let served = Rc::new(RefCell::new(Vec::new()));
                 let late = Rc::new(Cell::new(false));
+                let resting = Rc::new(Cell::new(0));
                 let mut tasks = Vec::new();
                 for (id, stream) in streams.into_iter().enumerate() {
                     let (peers, served, late) = (peers.clone(), served.clone(), late.clone());
+                    let resting = resting.clone();
                     tasks.push(crate::spawn(async move {
                         wait_a_while(&stream, true).await;
+                        resting.set(resting.get() + 1);
                         stream.recv().await.unwrap();
                         served.borrow_mut().push(id);
                         if id == left_out {
@@ -5914,7 +5917,12 @@ mod tests {
                         served.borrow_mut().push(id);
                     }));
                 }
-                crate::time::sleep(Duration::from_millis(20)).await;
+                // All wait, however late their timers ran, and the kernel has
+                // what they wait with.
+                while resting.get() < STREAMS {
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                }
+                crate::time::sleep(Duration::from_millis(3)).await;
                 for (id, mut peer) in peers.iter().enumerate() {
                     if id != left_out {
                         peer.write_all(b"first").unwrap();
