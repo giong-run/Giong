@@ -26,8 +26,10 @@ Each test runs alone in a process of its own, over and over, in turn under each 
 
     calm      nothing else: a test that fails here is simply wrong
     crowded   one CPU, shared with busy loops: everything takes several times as long
-    paused    the test's processes are stopped for 20 to 300 ms at random moments, as a
-              virtual machine is by its host
+    paused    everything the test runs stops for 20 to 300 ms at random moments, as a
+              virtual machine is stopped by its host: it has one CPU, at the lowest
+              priority, which another process takes in bursts. (Not SIGSTOP: a socket
+              read with a timeout returns EINTR after one, which no paused machine does.)
     together  its whole test binary, two copies at once: ports, files and names that two
               tests take from each other
 
@@ -70,6 +72,16 @@ WEATHERS = ("paused", "crowded", "together", "calm")
 DRIVERS = ("io_uring", "epoll")
 # Busy loops beside a crowded test on its CPU: it gets about a quarter of it.
 CROWD = 3
+# The other process of a paused test: runs for 5 to 200 ms are followed by a stop.
+PAUSER = """
+import random, sys, time
+rng = random.Random(sys.argv[1])
+while True:
+    time.sleep(rng.uniform(0.005, 0.2))
+    until = time.monotonic() + rng.uniform(0.02, 0.3)
+    while time.monotonic() < until:
+        pass
+"""
 # Copies of the whole test binary in the weather `together`.
 COPIES = 2
 # Lines of a failed run's output to print.
@@ -270,11 +282,22 @@ class Slot:
         env = dict(os.environ, GIONG_DRIVER=driver, RUST_BACKTRACE="0")
         crowd = []
         affinity = None
-        if weather == "crowded":
+        beside = {"crowded": [["while True: pass"]] * CROWD,
+                  "paused": [[PAUSER, str(self.rng.random())]]}.get(weather, [])
+        if beside:
             affinity = {self.cpu}
-            crowd = [subprocess.Popen([sys.executable, "-c", "while True: pass"],
-                                      preexec_fn=lambda: os.sched_setaffinity(0, {self.cpu}))
-                     for _ in range(CROWD)]
+            crowd = [subprocess.Popen([sys.executable, "-c", *args],
+                                      preexec_fn=lambda: os.sched_setaffinity(0, affinity))
+                     for args in beside]
+
+        def prepare():
+            # A group of its own to end it by, and not a session: Linux gives every session
+            # its own share of a CPU, whatever the priorities inside it.
+            os.setpgid(0, 0)
+            if affinity:
+                os.sched_setaffinity(0, affinity)
+            if weather == "paused":
+                os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
         copies = COPIES if weather == "together" else 1
         began = time.monotonic()
         procs = []
@@ -283,12 +306,14 @@ class Slot:
                 out = tempfile.TemporaryFile()
                 procs.append((subprocess.Popen(
                     [exe, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                    start_new_session=True,
-                    preexec_fn=(lambda: os.sched_setaffinity(0, affinity)) if affinity else None), out))
+                    preexec_fn=prepare), out))
             passed, text = True, ""
             for proc, out in procs:
-                hung = not self.wait(proc, began + timeout, weather == "paused")
-                if hung:
+                hung = False
+                try:
+                    proc.wait(max(0.01, began + timeout - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    hung = True
                     self.kill(proc)
                 out.seek(0)
                 said = out.read().decode("utf-8", "replace")
@@ -306,29 +331,13 @@ class Slot:
                 c.kill()
                 c.wait()
 
-    def wait(self, proc, deadline, pauses):
-        while time.monotonic() < deadline:
-            try:
-                proc.wait(self.rng.uniform(0.005, 0.2) if pauses else max(0.01, deadline - time.monotonic()))
-                return True
-            except subprocess.TimeoutExpired:
-                pass
-            if pauses:
-                self.signal(proc, signal.SIGSTOP)
-                time.sleep(self.rng.uniform(0.02, 0.3))
-                self.signal(proc, signal.SIGCONT)
-        return proc.poll() is not None
-
     @staticmethod
-    def signal(proc, sig):
+    def kill(proc):
+        # The group too: a test that failed may leave children behind.
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-
-    def kill(self, proc):
-        # The group too: a test that failed may leave children behind.
-        self.signal(proc, signal.SIGKILL)
         proc.wait()
 
 

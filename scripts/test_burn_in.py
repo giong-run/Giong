@@ -95,6 +95,31 @@ class Burn(unittest.TestCase):
         got = self.tallies('[ $# = 0 ] || exit 0\necho "test another ... FAILED"\nexit 101\n')
         self.assertFalse(any(t.failures for t in got.values()))
 
+    def test_a_pause_stops_the_test_and_interrupts_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "t"
+            # A read with a timeout, which SIGSTOP would end with EINTR, then the longest
+            # time between two looks at the clock: a pause.
+            exe.write_text(f"""#!{sys.executable}
+import socket, struct, sys, time
+a, b = socket.socketpair()
+a.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("ll", 1, 0))
+try:
+    a.recv(1)
+except BlockingIOError:
+    pass
+last, longest, end = time.monotonic(), 0, time.monotonic() + 1
+while last < end:
+    now = time.monotonic()
+    last, longest = now, max(longest, now - last)
+print("longest", longest)
+sys.exit(longest < 0.02)
+""")
+            exe.chmod(0o755)
+            slot = burn.Slot(min(os.sched_getaffinity(0)), "seed")
+            ok, text, _ = slot.once(str(exe), d, [], "paused", "epoll", 30)
+            self.assertTrue(ok, text)
+
     def test_a_hang_is_a_failure(self):
         got = self.tallies('[ "$1" = a_test ] || exit 0\nsleep 60\n', timeout=0.5, minutes=0.1)
         alone = [t for (_, weather, _), t in got.items() if weather != "together"]
