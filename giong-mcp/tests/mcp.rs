@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong::error::Code;
 use giong::observe::{self, Source};
@@ -1594,6 +1594,25 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             .map(|_| load(addr, "/fast", Duration::ZERO, stop.clone()))
             .collect();
         let report = load(addr, "/report", Duration::from_millis(100), stop.clone());
+        // A machine that stands still for longer than the holds last (#1107,
+        // a macOS runner: the slowest requests took 390 ms, 80 of them
+        // behind a hold) makes the time no task held the larger half, and
+        // the answer rightly says so. This thread only sleeps, so it is late
+        // when the machine is: then the window counts for nothing.
+        let late = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let witness = {
+            let (late, stop) = (late.clone(), stop.clone());
+            thread::spawn(move || {
+                const TICK: Duration = Duration::from_millis(10);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let begun = Instant::now();
+                    thread::sleep(TICK);
+                    let over = begun.elapsed().saturating_sub(TICK);
+                    let mut late = late.lock().unwrap();
+                    *late = over.max(*late);
+                }
+            })
+        };
         thread::sleep(Duration::from_millis(100));
         // The tail is sized to this runner: about 8 requests. The holds
         // delay only the few `/fast` requests in flight when one starts
@@ -1609,16 +1628,28 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
         let rate = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed) - counted;
         let expected = (rate * 5).max(1) as f64;
         let quantile = (1.0 - 8.0 / expected).clamp(0.99, 0.999);
-        let answer = tool(
-            mcp,
-            "slow_requests",
-            json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
-        );
+        let mut windows = 0;
+        let answer = loop {
+            windows += 1;
+            *late.lock().unwrap() = Duration::ZERO;
+            let answer = tool(
+                mcp,
+                "slow_requests",
+                json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
+            );
+            let late = *late.lock().unwrap();
+            let named = route(&answer, "GET /fast")["verdict"]["cause"] == "worker_blocked";
+            if named || late <= Duration::from_millis(40) || windows == 10 {
+                break answer;
+            }
+            eprintln!("window {windows}: the machine stood still for {late:?}, once more");
+        };
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in fast {
             c.join().unwrap();
         }
         report.join().unwrap();
+        witness.join().unwrap();
 
         assert_eq!(answer["routes"].as_array().unwrap().len(), 1, "{answer}");
         if std::env::var_os("SHOW_ANSWER").is_some() {
