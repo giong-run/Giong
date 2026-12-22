@@ -268,6 +268,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(body.count("```"), 2)
 
 
+ENDING = job("tsan (epoll, run 2)", conclusion=None, failed="Run scripts/check.sh tsan")
 LOST = job("windows / crates (windows-2025)")
 LOST["steps"].append({"name": "Run cargo test --release", "conclusion": None, "status": "in_progress"})
 
@@ -350,8 +351,10 @@ class Watch(unittest.TestCase):
                     job("instr", conclusion="cancelled", steps=False),
                     # Both end as "failure" with no failed step: only their annotations,
                     # read at the end of the run, say what happened.
-                    job("test (round 1)", cancelled="net: fetch the release build"), LOST):
-            log = TSAN_LOG if bad is flake else "2026-12-22T09:00:00.0000000Z half a log\n"
+                    job("test (round 1)", cancelled="net: fetch the release build"), LOST,
+                    # Still running its last steps.
+                    ENDING):
+            log = TSAN_LOG if bad in (flake, ENDING) else "2026-12-22T09:00:00.0000000Z half a log\n"
             api = self.watch([[*self.GOING, bad]] * 4, {bad["id"]: log}, FLAKES)
             with self.subTest(bad["name"]):
                 self.assertEqual(api.did, [])
