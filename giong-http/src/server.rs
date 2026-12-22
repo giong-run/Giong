@@ -1452,13 +1452,15 @@ impl Server {
         let accept = || listener.accept();
         let revive: Option<Revive<TcpStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(move |stream: TcpStream, slot: Slot, received: Vec<u8>| {
-                drop(giong::spawn(
-                    Conn::new(stream, cfg.clone(), Some(slot))
-                        .revived(received)
-                        .serve(handler.clone()),
-                ));
-            }) as Revive<TcpStream>
+            Box::new(
+                move |stream: TcpStream, slot: Slot, peer, received: Vec<u8>| {
+                    drop(giong::spawn(
+                        Conn::with_peer(stream, cfg.clone(), Some(slot), peer)
+                            .revived(received)
+                            .serve(handler.clone()),
+                    ));
+                },
+            ) as Revive<TcpStream>
         });
         self.accept_loop(
             accept,
@@ -1531,13 +1533,15 @@ impl Server {
         let first = self.first_request_timeout;
         let revive: Option<Revive<Parked>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(move |parked: Parked, slot: Slot, received: Vec<u8>| {
-                drop(giong::spawn(
-                    Conn::new(parked.revive(), cfg.clone(), Some(slot))
-                        .revived(received)
-                        .serve(handler.clone()),
-                ));
-            }) as Revive<Parked>
+            Box::new(
+                move |parked: Parked, slot: Slot, _peer, received: Vec<u8>| {
+                    drop(giong::spawn(
+                        Conn::new(parked.revive(), cfg.clone(), Some(slot))
+                            .revived(received)
+                            .serve(handler.clone()),
+                    ));
+                },
+            ) as Revive<Parked>
         });
         self.accept_loop(
             || listener.accept(),
@@ -1656,9 +1660,9 @@ impl Server {
         let revive: Option<Revive<giong_tls::TlsStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
             Box::new(
-                move |stream: giong_tls::TlsStream, slot: Slot, received: Vec<u8>| {
+                move |stream: giong_tls::TlsStream, slot: Slot, peer, received: Vec<u8>| {
                     drop(giong::spawn(
-                        Conn::new(stream, cfg.clone(), Some(slot))
+                        Conn::with_peer(stream, cfg.clone(), Some(slot), peer)
                             .revived(received)
                             .serve(handler.clone()),
                     ));
@@ -2180,6 +2184,7 @@ impl Slots {
                     slots: self.clone(),
                     place: NO_PLACE,
                     ready: Cell::new(false),
+                    port: Cell::new(0),
                     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
                     stays: Cell::new(false),
                 })
@@ -2260,6 +2265,9 @@ pub(crate) struct Slot {
     /// [`set_idle`](Self::set_idle)), or is HTTP/2. In the padding after
     /// `place`.
     ready: Cell<bool>,
+    /// While the connection is parked, its client's port if the parked entry
+    /// has its address, else 0. In the padding after `place`.
+    pub(crate) port: Cell<u16>,
     /// See [`stays`](Self::stays). In the padding after `place`.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     stays: Cell<bool>,
@@ -3226,8 +3234,14 @@ impl<T: Transport> Conn<T> {
     const RESCUED: bool = false;
 
     fn new(stream: T, cfg: Rc<Config>, slot: Option<Slot>) -> Self {
+        Self::with_peer(stream, cfg, slot, None)
+    }
+
+    /// [`new`](Self::new) for a stream whose client's address is known;
+    /// `None` asks the stream.
+    fn with_peer(stream: T, cfg: Rc<Config>, slot: Option<Slot>, peer: Option<SocketAddr>) -> Self {
         Self {
-            peer: stream.peer_addr(),
+            peer: peer.or_else(|| stream.peer_addr()),
             stream,
             cfg,
             buf: Rc::new(Vec::new()),
@@ -3402,6 +3416,7 @@ impl<T: Transport> Conn<T> {
         let Conn {
             stream,
             _slot: Some(slot),
+            peer,
             ..
         } = self
         else {
@@ -3419,7 +3434,7 @@ impl<T: Transport> Conn<T> {
             held.downcast_mut::<Option<TcpStream>>(),
         ) {
             if let Some(tcp) = tcp.take() {
-                p.park(reserved, tcp, slot);
+                p.park(reserved, tcp, slot, peer);
                 return;
             }
         }
@@ -3429,7 +3444,7 @@ impl<T: Transport> Conn<T> {
             held.downcast_mut::<Option<giong_tls::TlsStream>>(),
         ) {
             if let Some(tls) = tls.take() {
-                p.park(reserved, tls, slot);
+                p.park(reserved, tls, slot, peer);
                 return;
             }
         }
@@ -3439,7 +3454,8 @@ impl<T: Transport> Conn<T> {
             held.downcast_mut::<Option<crate::rescue::Shared>>(),
         ) {
             if let Some(shared) = shared.take() {
-                p.park(reserved, crate::rescue::Parked::new(shared), slot);
+                // (The connection's link has the address.)
+                p.park(reserved, crate::rescue::Parked::new(shared), slot, None);
                 return;
             }
         }

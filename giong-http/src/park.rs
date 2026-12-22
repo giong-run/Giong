@@ -41,6 +41,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU16, Ordering};
 #[cfg(all(feature = "rescue", target_os = "linux"))]
@@ -58,8 +59,9 @@ use crate::handoff;
 /// What a parked connection's task is rebuilt with: the stream and the
 /// slot, given to a new connection task of the accept loop's server, with
 /// bytes received for it that the stream does not hold (a plain TCP
-/// connection handed over from another process; otherwise empty).
-pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Vec<u8>)>;
+/// connection handed over from another process; otherwise empty). The
+/// address is the client's, if the parked entry kept it.
+pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Option<SocketAddr>, Vec<u8>)>;
 
 /// A stream that can park: its receive is left armed in the driver with the
 /// parked entry's waker, and what it no longer needs while parked goes.
@@ -305,10 +307,23 @@ struct Entry<S> {
     /// Bumped every time the entry is freed, so that a late wake-up or a
     /// queue entry for an earlier connection does not reach a later one.
     generation: u32,
-    /// The connection's idle deadline, as in [`Queued`], from the time the
-    /// entry is reserved.
-    deadline: u32,
+    /// While the entry is reserved, the connection's idle deadline as in
+    /// [`Queued`], which has it once the connection has parked. From then
+    /// on, the client's IPv4 address, if the slot has its port: so the
+    /// kernel is not asked again (`getpeername`) as the connection wakes.
+    note: u32,
     conn: Option<(S, Slot)>,
+}
+
+impl<S> Entry<S> {
+    /// Takes the parked connection out, with its client's address if that
+    /// was kept.
+    fn take(&mut self) -> Option<(S, Slot, Option<SocketAddr>)> {
+        let (stream, slot) = self.conn.take()?;
+        let port = slot.port.take();
+        let peer = (port != 0).then(|| (Ipv4Addr::from(self.note), port).into());
+        Some((stream, slot, peer))
+    }
 }
 
 /// A place reserved in a [`Parking`] for a connection that is about to
@@ -395,14 +410,14 @@ impl<S: Parkable> Parking<S> {
                 let idx = u32::try_from(inner.entries.len()).expect("fewer than 2^32 connections");
                 inner.entries.push(Entry {
                     generation: 0,
-                    deadline: 0,
+                    note: 0,
                     conn: None,
                 });
                 idx
             }
         };
         let entry = &mut inner.entries[idx as usize];
-        entry.deadline = deadline;
+        entry.note = deadline;
         let waker = entry_waker(self.id, idx, entry.generation, S::SHARED);
         (Reserved(idx), waker)
     }
@@ -415,8 +430,14 @@ impl<S: Parkable> Parking<S> {
     }
 
     /// Parks a connection in the entry `reserved`, until its idle deadline
-    /// at most.
-    pub(crate) fn park(&self, reserved: Reserved, mut stream: S, slot: Slot) {
+    /// at most. `peer`: its client's address.
+    pub(crate) fn park(
+        &self,
+        reserved: Reserved,
+        mut stream: S,
+        slot: Slot,
+        peer: Option<SocketAddr>,
+    ) {
         let idx = reserved.0;
         let generation = self.inner.borrow().entries[idx as usize].generation;
         // Out of the borrow: a stream that finds it has something to read
@@ -426,8 +447,15 @@ impl<S: Parkable> Parking<S> {
             let mut inner = self.inner.borrow_mut();
             let entry = &mut inner.entries[idx as usize];
             debug_assert!(entry.conn.is_none());
+            let (generation, deadline) = (entry.generation, entry.note);
+            slot.port.set(match peer {
+                Some(SocketAddr::V4(peer)) => {
+                    entry.note = (*peer.ip()).into();
+                    peer.port()
+                }
+                _ => 0,
+            });
             entry.conn = Some((stream, slot));
-            let (generation, deadline) = (entry.generation, entry.deadline);
             inner.queue.push_back(Queued {
                 idx,
                 generation,
@@ -536,13 +564,13 @@ impl<S: Parkable> Parking<S> {
 
     /// Takes the connection out of entry `idx` if it is still the one
     /// `generation` names (any, for `None`).
-    fn take(&self, idx: u32, generation: Option<u32>) -> Option<(S, Slot)> {
+    fn take(&self, idx: u32, generation: Option<u32>) -> Option<(S, Slot, Option<SocketAddr>)> {
         let mut inner = self.inner.borrow_mut();
         let entry = inner.entries.get_mut(idx as usize)?;
         if generation.is_some_and(|g| g != entry.generation) {
             return None;
         }
-        let conn = entry.conn.take()?;
+        let conn = entry.take()?;
         free(&mut inner, idx);
         inner.parked -= 1;
         Some(conn)
@@ -582,7 +610,7 @@ impl<S: Parkable> Parking<S> {
                     break Some(now + Duration::from_millis(u64::from(wait)));
                 }
                 inner.queue.pop_front();
-                if let Some(mut conn) = inner.entries[idx as usize].conn.take() {
+                if let Some(mut conn) = inner.entries[idx as usize].take() {
                     free(&mut inner, idx);
                     inner.parked -= 1;
                     if shut_ms.is_none() && !conn.0.expires() {
@@ -595,8 +623,8 @@ impl<S: Parkable> Parking<S> {
         };
         // Closed out of the borrow: dropping a slot may wake the accept loop.
         drop(expired);
-        for (stream, slot) in revived {
-            (self.revive)(stream, slot, Vec::new());
+        for (stream, slot, peer) in revived {
+            (self.revive)(stream, slot, peer, Vec::new());
         }
         next
     }
@@ -689,7 +717,7 @@ impl<S: Parkable> Parking<S> {
     /// Serves a connection another process handed over, as a revived one.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn adopt(&self, stream: S, slot: Slot, received: Vec<u8>) {
-        (self.revive)(stream, slot, received);
+        (self.revive)(stream, slot, None, received);
     }
 
     /// Drops every parked connection (the sweeper task is gone: the runtime
@@ -834,8 +862,8 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
                 parking.take_remote(cx.waker());
                 std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());
                 for (idx, generation) in woken.drain(..) {
-                    if let Some((stream, slot)) = parking.take(idx, generation) {
-                        (parking.revive)(stream, slot, Vec::new());
+                    if let Some((stream, slot, peer)) = parking.take(idx, generation) {
+                        (parking.revive)(stream, slot, peer, Vec::new());
                     }
                 }
                 let now = giong::time::turn_clock();

@@ -1124,6 +1124,31 @@ fn handlers_see_the_client_address() {
     assert_eq!(c.reply().text(), expected);
 }
 
+#[test]
+fn handlers_see_the_client_address_after_the_connection_parked() {
+    async fn peer(req: Request) -> Response {
+        Response::text(format!("{:?}", req.peer_addr()))
+    }
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        peer,
+    );
+    let base = server.tasks();
+    let mut clients: Vec<_> = (0..4).map(|_| server.client()).collect();
+    for round in 0..3 {
+        // In another order each time, so that they park in each other's
+        // places.
+        clients.rotate_left(1);
+        for c in &mut clients {
+            c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            let expected = format!("{:?}", Some(c.stream.local_addr().unwrap()));
+            assert_eq!(c.reply().text(), expected, "round {round}");
+        }
+        // No task is left for them: every connection has parked.
+        server.wait_for_tasks(base);
+    }
+}
+
 /// On Windows idle connections are not closed for new clients: they wait.
 #[cfg(windows)]
 #[test]
