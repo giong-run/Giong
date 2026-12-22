@@ -1356,8 +1356,13 @@ fn wait_ends_at_its_timeout_with_a_coded_error() {
         answers(port)
     });
     dir.write("slow", "1\n");
-    // 3 s: on a slow Windows runner the look at the files and the
-    // start of the build can take more than a second.
+    // The wait below is to end while the build runs, not before giong dev
+    // has seen the change: a slow Windows runner once took over 3 s to see
+    // it (#1095), and the wait then ended with giong dev still serving the
+    // old build. The build takes 20 s once it is seen.
+    wait_for("giong dev to say building", Duration::from_secs(60), || {
+        status(&dir, port)["data"]["state"] == "building"
+    });
     let out = dev(&dir, &["wait", "--timeout", "3"], port).run();
     let v = out.report("dev");
     out.expect_code(2);
