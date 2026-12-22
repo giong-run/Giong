@@ -4869,9 +4869,18 @@ mod tests {
     /// service of a turn that follows one that left a connection out.
     /// With `deadline` every connection runs in a scope that has one, far
     /// away.
+    ///
+    /// The connections are Unix socket pairs: a write puts its bytes in the
+    /// peer's socket before it returns, so the test decides which receives
+    /// wait and which find their bytes as they are submitted. Over loopback
+    /// TCP the kernel decides: it may hand the bytes over later, in
+    /// `ksoftirqd`. Then receives that were to complete as submitted wait
+    /// too, and those that waited come in the kernel's order, which Linux
+    /// 6.0 and 6.1 make last in, first out (#1084, #1099). The operations are the
+    /// same for both kinds of socket.
     fn the_one_that_waited_is_served_first_by(own_buffer: bool, deadline: bool) {
         use crate::driver::Driver;
-        use crate::net::TcpListener;
+        use crate::net::UnixStream;
         use std::cell::{Cell, RefCell};
         use std::future::poll_fn;
         use std::io::Write;
@@ -4885,29 +4894,15 @@ mod tests {
         struct Shared {
             /// The peers, written to with blocking calls: the bytes are in
             /// the server's socket when the call returns.
-            clients: RefCell<Vec<std::net::TcpStream>>,
+            clients: RefCell<Vec<std::os::unix::net::UnixStream>>,
             /// The order in which the connections were served.
             served: RefCell<Vec<usize>>,
-            /// The worker's turn in which each of `served` was served.
-            turns: RefCell<Vec<u64>>,
             /// The connection left out of this round's first turn, while
             /// that turn has not written to it yet.
             left_out: Cell<Option<usize>>,
             /// Connections that still answer themselves in this round.
             again: RefCell<[bool; STREAMS]>,
             test: Cell<Option<Waker>>,
-        }
-
-        /// Whether the bytes the test wrote before its wait were all
-        /// served in one turn of the worker. Not always: the kernel can
-        /// hand the bytes of some of those writes to the sockets later (a
-        /// loopback send whose receive side runs in `ksoftirqd`), so the
-        /// first connection served may run alone in a turn and its "late"
-        /// write reaches the one left out before the others are served
-        /// (#1084: Linux 6.0 in CI served `[0, 2, 7, 6, 5, 4, 3, 1, ...]`).
-        /// The order the test checks is then not what it set up.
-        fn one_turn(turns: &[u64]) -> bool {
-            turns.windows(2).all(|w| w[0] == w[1])
         }
 
         let run = crate::runtime::Builder::new()
@@ -4926,21 +4921,17 @@ mod tests {
                     eprintln!("skipped: needs io_uring");
                     return;
                 }
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr = listener.local_addr().unwrap();
                 let shared = Rc::new(Shared {
                     clients: RefCell::new(Vec::new()),
                     served: RefCell::new(Vec::new()),
-                    turns: RefCell::new(Vec::new()),
                     left_out: Cell::new(None),
                     again: RefCell::new([false; STREAMS]),
                     test: Cell::new(None),
                 });
                 for id in 0..STREAMS {
-                    let client = std::net::TcpStream::connect(addr).unwrap();
-                    client.set_nodelay(true).unwrap();
+                    let (client, stream) = std::os::unix::net::UnixStream::pair().unwrap();
                     shared.clients.borrow_mut().push(client);
-                    let stream = listener.accept().await.unwrap();
+                    let stream = UnixStream::from_std(stream);
                     let shared = shared.clone();
                     crate::spawn(async move {
                         let serve = async {
@@ -4955,13 +4946,6 @@ mod tests {
                                     return Ok::<(), io::Error>(());
                                 }
                                 shared.served.borrow_mut().push(id);
-                                let turn =
-                                    crate::runtime::with_worker(|w| match &*w.driver.borrow() {
-                                        Driver::Uring(u) => u.turn,
-                                        #[allow(unreachable_patterns)]
-                                        _ => 0,
-                                    });
-                                shared.turns.borrow_mut().push(turn);
                                 let mut clients = shared.clients.borrow_mut();
                                 // The first connection of the turn sends to the
                                 // one left out, whose receive is in the kernel.
@@ -5007,12 +4991,8 @@ mod tests {
                     crate::time::sleep(Duration::from_millis(5)).await;
                 }
 
-                // Rounds whose first services did not all come in one turn
-                // (see `one_turn`).
-                let mut split = 0;
                 for round in 0..ROUNDS {
                     shared.served.borrow_mut().clear();
-                    shared.turns.borrow_mut().clear();
                     if round % 3 == 2 {
                         // Nobody is left out: two turns serve everyone, and
                         // every receive of the second is of the one kind,
@@ -5023,11 +5003,6 @@ mod tests {
                         }
                         wait_for(2 * STREAMS).await;
                         let served = shared.served.borrow().clone();
-                        if !one_turn(&shared.turns.borrow()[..STREAMS]) {
-                            split += 1;
-                            crate::time::sleep(Duration::from_millis(2)).await;
-                            continue;
-                        }
                         assert_eq!(
                             served[..STREAMS],
                             served[STREAMS..],
@@ -5049,20 +5024,6 @@ mod tests {
                     // The next serves all of them: the one left out first.
                     wait_for(2 * STREAMS - 1).await;
                     let served = shared.served.borrow().clone();
-                    // Whatever the turns, the one that waited is served
-                    // before any connection is served a second time.
-                    let again = (1..served.len())
-                        .find(|&i| served[..i].contains(&served[i]))
-                        .unwrap_or(served.len());
-                    assert!(
-                        served[..again].contains(&waited),
-                        "round {round}: served in the order {served:?}"
-                    );
-                    if !one_turn(&shared.turns.borrow()[..STREAMS - 1]) {
-                        split += 1;
-                        crate::time::sleep(Duration::from_millis(2)).await;
-                        continue;
-                    }
                     assert!(
                         !served[..STREAMS - 1].contains(&waited),
                         "round {round}: served in the order {served:?}"
@@ -5074,11 +5035,6 @@ mod tests {
                     );
                     crate::time::sleep(Duration::from_millis(2)).await;
                 }
-                // The test checks nothing if the kernel keeps splitting them.
-                assert!(
-                    split <= ROUNDS / 2,
-                    "{split} of {ROUNDS} rounds had their first services split over turns"
-                );
                 shared.clients.borrow_mut().clear();
             });
         match run {
