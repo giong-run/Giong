@@ -219,6 +219,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_STABLE }}
+      # The sources of the dependencies in memory. ring's build script names its files to
+      # cargo in the order the directory lists them, and cargo compares that list in order.
+      # A disk lists them in an order of its own, so every binary that uses ring would look
+      # out of date beside the libraries of another part: 5 to 13 minutes of linking again
+      # in every job below. tmpfs lists them as cargo unpacked them, the same everywhere.
+      - run: |
+          mkdir -p "$CARGO_HOME/registry/src"
+          sudo mount -t tmpfs -o "size=2g,mode=755,uid=$(id -u),gid=$(id -g)" tmpfs "$CARGO_HOME/registry/src"
       # An artifact's name takes no slash: release-build-1 is part 1/4.
       - id: pack
         env:

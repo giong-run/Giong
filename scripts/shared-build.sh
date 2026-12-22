@@ -138,11 +138,14 @@ case "$mode" in
         pin_mtimes
         echo "unpacked the shared build of tree $tree (${#archives[@]} archives)"
         # Cargo has the last word. If it compiles a workspace crate here, the
-        # build was not shared after all: the job is still right, only slow.
+        # build was not shared after all: the job is still right, only slow. -v makes it
+        # say why (its "Dirty" lines); what it says of each fresh crate and of each command
+        # it runs is left out.
         log="$scratch/cargo.log"
-        cargo test --release --workspace --all-features --no-run 2>&1 | tee "$log"
+        CARGO_TERM_COLOR=never cargo test --release --workspace --all-features --no-run -v 2>&1 \
+            | tee "$log" | { grep -vE '^ +(Fresh|Running) ' || true; }
         if grep -qE '^ +Compiling (giong|rest-api)' "$log"; then
-            warn "cargo found the shared build out of date and compiled the workspace again"
+            warn "cargo found the shared build out of date and compiled part of the workspace again: $(grep -m1 -oE 'Dirty .*' "$log" || echo 'it gave no reason')"
         fi
         ;;
 esac
