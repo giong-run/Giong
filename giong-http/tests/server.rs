@@ -2105,9 +2105,11 @@ fn the_first_request_has_first_request_timeout_for_its_head() {
         echo,
     );
 
-    // Nothing sent: closed silently, well before the idle timeout.
-    let mut c = server.client();
+    // Nothing sent: closed silently, well before the idle timeout. The
+    // clock starts before the connect: the server counts from its accept,
+    // and this thread can lose its CPU between the two.
     let start = Instant::now();
+    let mut c = server.client();
     c.expect_closed();
     assert!(start.elapsed() >= Duration::from_millis(200));
     assert!(
@@ -2152,8 +2154,9 @@ fn without_first_request_timeout_the_first_request_waits_idle_timeout() {
             .idle_timeout(Duration::from_millis(600)),
         echo,
     );
-    let mut c = server.client();
+    // Before the connect: the server counts from its accept.
     let start = Instant::now();
+    let mut c = server.client();
     c.expect_closed();
     assert!(start.elapsed() >= Duration::from_millis(600));
 }
@@ -2243,9 +2246,10 @@ fn parked_connections_close_at_their_idle_timeout() {
     );
     let base = server.tasks();
     let mut c = server.client();
+    // Before the request: the server counts from its answer.
+    let start = Instant::now();
     c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
     assert_eq!(c.reply().status, 200);
-    let start = Instant::now();
     server.wait_for_tasks(base);
     c.expect_closed();
     assert!(

@@ -488,11 +488,12 @@ fn bad_handshakes_fail_without_harming_the_server() {
 
         // A client that connects and never speaks is dropped after the
         // handshake timeout.
+        // Before the connect: the server counts from its accept.
+        let start = std::time::Instant::now();
         let mut silent = TcpStream::connect(addr).unwrap();
         silent
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let start = std::time::Instant::now();
         let mut buf = [0u8; 16];
         assert_eq!(silent.read(&mut buf).unwrap_or(0), 0);
         assert!(start.elapsed() >= Duration::from_millis(250));

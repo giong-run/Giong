@@ -663,9 +663,10 @@ fn parked_tls_connections_take_a_key_update() {
 fn idle_tls_connections_are_closed() {
     let server = TestServer::start(Server::new().idle_timeout(Duration::from_millis(200)), echo);
     let mut c = server.client();
+    // Before the request: the server counts from its answer.
+    let start = Instant::now();
     c.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(c.reply().status, 200);
-    let start = Instant::now();
     c.expect_closed();
     assert!(start.elapsed() >= Duration::from_millis(150));
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -845,8 +846,9 @@ fn a_tls_connection_that_sends_no_request_is_closed_at_the_first_deadline() {
             .idle_timeout(Duration::from_secs(5)),
         echo,
     );
-    let mut c = server.client();
+    // Before the connect: the server counts from its accept.
     let start = Instant::now();
+    let mut c = server.client();
     // Drive the handshake: rustls completes it on the first write or read.
     c.send(b"");
     c.expect_closed();

@@ -722,8 +722,9 @@ fn each_piece_has_the_request_timeout_but_the_whole_body_has_none() {
     // Half the body, then nothing.
     let mut c = server.client();
     c.send(upload("stalled", 100));
-    c.send(&pattern(50)[..]);
+    // Before the last piece: the server counts from its arrival.
     let started = Instant::now();
+    c.send(&pattern(50)[..]);
     let r = c.reply();
     assert_eq!(r.status, 400);
     assert!(r.text().starts_with("GIONG-E1112"), "{}", r.text());
