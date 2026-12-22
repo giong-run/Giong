@@ -21,7 +21,8 @@ still has it open. docs/WORKFLOW.md has the numbers.
 
 A change to a helper that tests share brings in every test of the file. Those the change
 does not touch itself are run and reported, but their failures do not fail the burn-in:
-they may well be older than the change.
+they may well be older than the change. Nor does a failure in `ports` of an old test that
+the change edits: it is likely its harness's.
 
 Each test runs alone in a process of its own, over and over, in turn under each weather:
 
@@ -159,8 +160,9 @@ def changed_lines(diff):
 
 
 def pick(source, lines, is_test_file):
-    """The tests of a file that a change to `lines` calls for: those it touches, and in a
-    test file every one when it touches a line outside all of them (a helper)."""
+    """The tests of a file that a change to `lines` calls for: (those it touches, those
+    beside them). The second are all the others of a test file when the change touches a
+    line outside every test (a helper), and none otherwise."""
     tests = tests_in(source)
     hit = [n for n, a, b in tests if any(a <= x <= b for x in lines)]
     text = source.splitlines()
@@ -169,9 +171,7 @@ def pick(source, lines, is_test_file):
         inside.update(range(a, b + 1))
     helper = any(x not in inside and x <= len(text) and text[x - 1].strip()
                  and not text[x - 1].lstrip().startswith(("//", "use ")) for x in lines)
-    if is_test_file and helper:
-        return [n for n, _, _ in tests], True
-    return hit, False
+    return hit, [n for n, _, _ in tests if n not in hit] if is_test_file and helper else []
 
 
 def targets():
@@ -217,7 +217,11 @@ def owners(path, all_targets):
     return [t for t in inside if named.search(t[3].read_text())]
 
 
+NEW, EDITED, BESIDE = 0, 1, 2
+
+
 def from_diff(base):
+    """{(package, kind, target, function): NEW | EDITED | BESIDE}, in that order."""
     fork = run("git", "merge-base", base, "HEAD").stdout.strip()
     if not fork:
         sys.exit(f"error: no common commit with {base}; run 'git fetch origin main' or pass --base")
@@ -233,18 +237,24 @@ def from_diff(base):
         source = file.read_text()
         own = owners(path, known)
         test_file = any(t[1] == "test" for t in own)
-        names, all_of_it = pick(source, lines, test_file)
+        touched, others = pick(source, lines, test_file)
+        before = {n for n, _, _ in tests_in(run("git", "show", f"{fork}:{path}").stdout)}
         for t in own:
-            use = names
             if test_file and not tests_in(source):
                 # A helper module: every test of the targets that use it.
-                use, all_of_it = [n for n, _, _ in tests_in(t[3].read_text())], True
-            for n in use:
+                others = [n for n, _, _ in tests_in(t[3].read_text())]
+            for n, kind in [(n, EDITED if n in before else NEW) for n in touched] + [(n, BESIDE) for n in others]:
                 key = (t[0], t[1], t[2], n)
-                # A test the change touches goes before one whose helper it touches.
-                found[key] = min(found.get(key, 1), 1 if all_of_it else 0)
-    ranked = sorted(found.items(), key=lambda kv: kv[1])
-    return [k for k, _ in ranked], {k for k, rank in ranked if rank}
+                found[key] = min(found.get(key, BESIDE), kind)
+    return dict(sorted(found.items(), key=lambda kv: kv[1]))
+
+
+def counts(kind, weather):
+    """Whether a failure of a test in a weather fails the burn-in. In `ports` that of an old
+    test does not, even when the change edits it: some of the harnesses it may stand on
+    close a port and bind it again, which goes wrong there every time and on a real
+    machine once in months."""
+    return kind == NEW or kind == EDITED and weather != "ports"
 
 
 # ---------------------------------------------------------------- build
@@ -486,36 +496,35 @@ def main():
         print("burn-in: Linux only, nothing run")
         return 0
 
-    advisory = set()
     if args.test:
         known = targets()
-        wanted = []
+        wanted = {}
         for spec in args.test:
             package, target, name = spec.split(":", 2)
             hits = [t for t in known if t[0] == package
                     and (t[1] == "lib" if target == "lib" else t[1] != "lib" and t[2] == target)]
             if not hits:
                 sys.exit(f"error: no test target {target} in {package}")
-            wanted.append((hits[0][0], hits[0][1], hits[0][2], name))
+            wanted[hits[0][0], hits[0][1], hits[0][2], name] = NEW
     else:
-        wanted, advisory = from_diff(args.base)
+        wanted = from_diff(args.base)
     if not wanted:
         print("burn-in: the change adds or edits no test")
         return 0
-    left_out = wanted[args.max_tests:]
-    wanted = wanted[: args.max_tests]
+    left_out = list(wanted)[args.max_tests:]
+    wanted = dict(list(wanted.items())[: args.max_tests])
     print(f"burn-in: {len(wanted)} test(s)")
-    for package, kind, target, name in wanted:
+    for (package, kind, target, name), change in wanted.items():
         print(f"   {package} {target if kind != 'lib' else 'lib'} {name}"
-              + ("   (only a helper it uses changed)" if (package, kind, target, name) in advisory else ""))
+              + ("", "   (edited)", "   (only a helper it uses changed)")[change])
     if left_out:
         print(f"   not run, past --max-tests {args.max_tests}: " + ", ".join(w[3] for w in left_out))
     if args.plan:
         return 0
 
     built = build(wanted, args.release)
-    jobs, beside = [], set()
-    for package, kind, target, name in wanted:
+    jobs, changes = [], {}
+    for (package, kind, target, name), change in wanted.items():
         if (package, kind, target) not in built:
             sys.exit(f"error: cargo built no test binary for {package} {target}")
         exe, cwd = built[package, kind, target]
@@ -526,8 +535,7 @@ def main():
             print(f"   {name}: not in this build (a cfg leaves it out), not run")
         for f in full:
             jobs.append((f"{package} {target} {f}", exe, cwd, f))
-            if (package, kind, target, name) in advisory:
-                beside.add(jobs[-1][0])
+            changes[jobs[-1][0]] = change
     if not jobs:
         return 0
 
@@ -559,18 +567,18 @@ def main():
               "run the slow tests by themselves with --test")
     for (label, weather, driver), t in bad.items():
         print(f"\n!! {label}: failed on run {t.runs}, {weather}, {driver}"
-              + (" (does not count: only a helper it uses changed)" if label in beside else ""))
+              + ("" if counts(changes[label], weather) else " (does not count: the test is older than the change)"))
         print("\n".join("   " + x for x in t.first.strip().splitlines()[-TAIL:]))
     if args.json:
         Path(args.json).write_text(json.dumps({
             "seed": args.seed, "minutes": args.minutes, "slots": slots,
             "cases": [{"test": k[0], "weather": k[1], "driver": k[2], "runs": t.runs,
-                       "failed": bool(t.failures), "counts": k[0] not in beside, "output": (t.first or "")[-4000:]}
+                       "failed": bool(t.failures), "counts": counts(changes[k[0]], k[1]), "output": (t.first or "")[-4000:]}
                       for k, t in tallies.items()]}, indent=1) + "\n")
     names = sorted({k[0] for k in bad})
     print(f"\nburn-in: {len(jobs) - len(names)} of {len(jobs)} tests held"
           + (f"; failed: {', '.join(names)}" if names else ""))
-    return 1 if set(names) - beside else 0
+    return 1 if any(counts(changes[label], weather) for label, weather, _ in bad) else 0
 
 
 if __name__ == "__main__":

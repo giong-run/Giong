@@ -51,16 +51,24 @@ class Which(unittest.TestCase):
         self.assertEqual(burn.tests_in(SOURCE), [("first", 5, 9), ("second", 11, 15), ("third", 22, 25)])
 
     def test_a_changed_test_is_picked_alone(self):
-        self.assertEqual(burn.pick(SOURCE, {8}, True), (["first"], False))
-        self.assertEqual(burn.pick(SOURCE, {24}, True), (["third"], False))
+        self.assertEqual(burn.pick(SOURCE, {8}, True), (["first"], []))
+        self.assertEqual(burn.pick(SOURCE, {24}, True), (["third"], []))
 
     def test_a_changed_helper_of_a_test_file_picks_every_test(self):
-        self.assertEqual(burn.pick(SOURCE, {18}, True), (["first", "second", "third"], True))
+        self.assertEqual(burn.pick(SOURCE, {18}, True), ([], ["first", "second", "third"]))
+        # A test it touches as well stays one it touches.
+        self.assertEqual(burn.pick(SOURCE, {8, 18}, True), (["first"], ["second", "third"]))
         # Beside the code of a library, a line outside the tests is that code.
-        self.assertEqual(burn.pick(SOURCE, {18}, False), ([], False))
+        self.assertEqual(burn.pick(SOURCE, {18}, False), ([], []))
 
     def test_an_import_or_a_blank_line_picks_none(self):
-        self.assertEqual(burn.pick(SOURCE, {1, 2}, True), ([], False))
+        self.assertEqual(burn.pick(SOURCE, {1, 2}, True), ([], []))
+
+    def test_what_fails_the_burn_in(self):
+        self.assertTrue(burn.counts(burn.NEW, "ports"))
+        self.assertTrue(burn.counts(burn.EDITED, "paused"))
+        self.assertFalse(burn.counts(burn.EDITED, "ports"))
+        self.assertFalse(burn.counts(burn.BESIDE, "calm"))
 
     def test_the_lines_of_a_diff(self):
         diff = ("--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -3 +3,2 @@ fn x() {\n+a\n+b\n@@ -9,2 +10,0 @@\n-c\n-d\n"
