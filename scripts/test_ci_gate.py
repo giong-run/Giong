@@ -268,6 +268,10 @@ class Reports(unittest.TestCase):
         self.assertEqual(body.count("```"), 2)
 
 
+LOST = job("windows / crates (windows-2025)")
+LOST["steps"].append({"name": "Run cargo test --release", "conclusion": None, "status": "in_progress"})
+
+
 class FakeApi:
     """A queue run at each look: its jobs, and whether its group is still there."""
 
@@ -343,9 +347,14 @@ class Watch(unittest.TestCase):
         flake = job("tsan (epoll, run 1)", failed="Run scripts/check.sh tsan")
         for bad in (flake, job("servers (mysql 8.4)", failed="net: set up mysql 8.4"), ALL_CHECKS,
                     job("test", conclusion="cancelled", cancelled="net: install redis-server"),
-                    job("instr", conclusion="cancelled", steps=False)):
-            api = self.watch([[*self.GOING, bad]] * 4, {j["id"]: TSAN_LOG for j in (flake, bad)}, FLAKES)
-            self.assertEqual(api.did, [], bad["name"])
+                    job("instr", conclusion="cancelled", steps=False),
+                    # Both end as "failure" with no failed step: only their annotations,
+                    # read at the end of the run, say what happened.
+                    job("test (round 1)", cancelled="net: fetch the release build"), LOST):
+            log = TSAN_LOG if bad is flake else "2026-12-22T09:00:00.0000000Z half a log\n"
+            api = self.watch([[*self.GOING, bad]] * 4, {bad["id"]: log}, FLAKES)
+            with self.subTest(bad["name"]):
+                self.assertEqual(api.did, [])
 
     def test_a_group_the_queue_gave_up_is_cancelled_and_not_judged(self):
         for how in ("gone", "moved"):

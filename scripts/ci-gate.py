@@ -249,8 +249,10 @@ def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
 
 def doomed(jobs, attempt, log_of, flakes, issue_open):
     """Why a run that is still going has failed for good, or None: a job failed in a step
-    that is the code's, and not by known flakes only."""
-    failed = [j for j in jobs if j.get("conclusion") == "failure" and classify_job(j, [])[0] == "code"]
+    that is the code's, and not by known flakes only. A job that ended without a failed step
+    ran out of time or lost its runner, which the end of the run may rerun."""
+    failed = [j for j in jobs if any(s.get("conclusion") == "failure" and step_kind(s["name"]) == "code"
+                                     for s in j.get("steps") or [])]
     logs = {j["id"]: log_of(j) for j in failed}
     if not failed or not all(logs.values()):
         # None, or its log is not there yet. At the end of the run the gate decides anyway.
