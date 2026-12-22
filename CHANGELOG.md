@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+With io_uring on Linux 6.13 and newer, a busy worker no longer leaves some connections unserved
+for many turns when their operations run inside a `task::Scope` with a deadline: the driver
+stopped collecting completions at the first pass of the kernel's deferred work that reported
+nothing, and the ends of linked timeouts are such items. One worker reading and answering under a
+deadline with 256 connections, where a connection could wait over a second: p99.9 207,618 µs
+before, 8,675 µs after, 7,766 µs on epoll, with the same requests a second; the median rises from
+3,269 to 3,973 µs (3,752 on epoll), since no connection is passed over any more. With 64
+connections the p99.9 goes from 7,586 to 3,219 µs and, with the order of service of 1.6.31 now
+also kept for operations with a deadline, the p99 from 2,130 to 1,454 µs (1,520 on epoll). In
+`giong-tls`, `TlsStream::shutdown` returns `Ok` instead of `ENOTCONN` when the peer resets the
+connection after the `close_notify` alert went out, a rare race seen only with kernel TLS. The
+`/v1/responses` route of `giong-gateway` has now been tried against OpenAI's own API, with the
+raw exchanges in the repository, and an order test of the io_uring driver no longer assumes that
+a loopback write reaches its socket within one turn.
+
 ## [1.6.31] - 2026-12-21
 
 With io_uring, a connection that was not served in one turn of a busy worker is now served first
