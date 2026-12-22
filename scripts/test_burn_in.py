@@ -143,15 +143,16 @@ sys.exit(longest < 0.02)
             exe = Path(d) / "t"
             exe.write_text(f"""#!{sys.executable}
 import socket, sys, time
-lost = 0
-for _ in range(200):
+# Each try loses its port about one time in 30, by chance: until one does, not 200 of them.
+lost, end = False, time.monotonic() + 20
+while not lost and time.monotonic() < end:
     with socket.create_server(("127.0.0.1", 0)) as s:
         port = s.getsockname()[1]
     time.sleep(0.001)
     try:
         socket.create_server(("127.0.0.1", port)).close()
     except OSError:
-        lost += 1
+        lost = True
 print(port, lost)
 sys.exit(not (40000 <= port <= 40255 and lost))
 """)
