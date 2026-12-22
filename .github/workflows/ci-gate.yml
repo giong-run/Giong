@@ -4,8 +4,9 @@ name: CI gate
 # run of CI tested. When that run fails only outside the code (a mirror, a lost runner),
 # this reruns the failed jobs of the same run, and only those, while the merge queue
 # keeps the pull request in place. scripts/ci-gate.py says what counts as outside the
-# code; a failing test fails the gate at once, except a known flake with an open issue
-# (.github/known-flakes.txt), rerun once.
+# code; a failing test fails the gate at once, except a known flake (an open issue labelled
+# known-flake), rerun once. A test that fails a merge-queue run and is not one gets an
+# issue with the evidence.
 #
 # workflow_run always runs this file, and the script, as they are on main: a pull
 # request cannot change how its own run is judged.
@@ -23,8 +24,9 @@ permissions:
   contents: read
   # Whether a pull request's head is still the commit of the run.
   pull-requests: read
-  # Whether a known flake's issue is still open.
-  issues: read
+  # The known flakes (open issues labelled known-flake), and the issue that reports a test
+  # which failed a merge-queue run.
+  issues: write
   statuses: write
 
 # One gate per run of CI, in order: the gate of a run that ended waits for nothing but

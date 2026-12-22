@@ -20,6 +20,7 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
                    runs), macOS and Windows included
     heavy   true when every job runs (scope full)
     rounds  how often scripts/check.sh repeats each suite
+    round_lists  the same rounds as jobs side by side, as JSON: the ROUND_LIST of each
     tsan    the ThreadSanitizer matrix, as JSON
     fallback  the tiers of scripts/check.sh fallback to run, as JSON
     platform  with --platform: whether that platform's workflow runs (see below)
@@ -61,9 +62,17 @@ DOCS_FILES = {"LICENSE-APACHE", "LICENSE-MIT", ".github/PULL_REQUEST_TEMPLATE.md
 # the code blocks of every file a crate pulls in with include_str!.
 CODE_PROSE = ("docs/errors/",)
 
-TSAN_FULL = [{"driver": "io_uring", "run": 1}, {"driver": "io_uring", "run": 2},
-             {"driver": "epoll", "run": 1}]
-TSAN_PR = [{"driver": "io_uring", "run": 1}, {"driver": "epoll", "run": 1}]
+# giong-flate starts no thread and does not use the runtime, and its comparisons with other
+# encoders took 9 of the 33 minutes of every run: it has a job of its own, once, since the
+# driver changes nothing for it.
+TSAN_FULL = [{"driver": "io_uring", "run": 1, "part": "all but flate"},
+             {"driver": "io_uring", "run": 2, "part": "all but flate"},
+             {"driver": "epoll", "run": 1, "part": "all but flate"},
+             {"driver": "io_uring", "run": 1, "part": "flate"}]
+TSAN_PR = TSAN_FULL[:1] + TSAN_FULL[2:3]
+# Round 1 also runs the doc tests, which take most as long as a round.
+ROUND_LISTS_FULL = ["1", "2 3", "4 5"]
+ROUND_LISTS_PR = ["1"]
 FALLBACK_FULL = ["no-features", "coop", "basic", "epoll", "sandbox"]
 # On a pull request: the second driver, one round. The other tiers run in the queue.
 FALLBACK_PR = ["epoll"]
@@ -182,6 +191,7 @@ def main():
     print(f"scope={scope}")
     print(f"heavy={'true' if heavy else 'false'}")
     print(f"rounds={5 if scope == 'full' else 1}")
+    print(f"round_lists={json.dumps(ROUND_LISTS_FULL if scope == 'full' else ROUND_LISTS_PR)}")
     print(f"tsan={json.dumps(TSAN_FULL if scope == 'full' else TSAN_PR)}")
     # Never empty: a matrix of nothing is an error even in a job that is skipped.
     fallback = FALLBACK_FULL if scope == "full" else FALLBACK_PR

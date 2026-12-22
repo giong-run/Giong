@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Tests of scripts/burn-in.py: which tests a change calls for, and that the hostile runs
+tell a test that holds from one that does not.
+
+    python3 scripts/test_burn_in.py
+"""
+import importlib.util
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("burn_in", Path(__file__).with_name("burn-in.py"))
+burn = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(burn)
+
+SOURCE = """\
+use std::time::Duration;
+
+const LIMIT: u64 = 5;
+
+/// Says what it checks.
+#[test]
+fn first() {
+    assert!(LIMIT > 1);
+}
+
+#[test]
+#[should_panic]
+fn second() {
+    helper();
+}
+
+fn helper() {
+    panic!();
+}
+
+mod inner {
+    #[giong::test(workers = 2)]
+    async fn third() {
+        super::helper();
+    }
+}
+"""
+
+
+class Which(unittest.TestCase):
+    def test_a_test_reaches_from_its_comment_to_its_closing_brace(self):
+        self.assertEqual(burn.tests_in(SOURCE), [("first", 5, 9), ("second", 11, 15), ("third", 22, 25)])
+
+    def test_a_changed_test_is_picked_alone(self):
+        self.assertEqual(burn.pick(SOURCE, {8}, True), (["first"], False))
+        self.assertEqual(burn.pick(SOURCE, {24}, True), (["third"], False))
+
+    def test_a_changed_helper_of_a_test_file_picks_every_test(self):
+        self.assertEqual(burn.pick(SOURCE, {18}, True), (["first", "second", "third"], True))
+        # Beside the code of a library, a line outside the tests is that code.
+        self.assertEqual(burn.pick(SOURCE, {18}, False), ([], False))
+
+    def test_an_import_or_a_blank_line_picks_none(self):
+        self.assertEqual(burn.pick(SOURCE, {1, 2}, True), ([], False))
+
+    def test_the_lines_of_a_diff(self):
+        diff = ("--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -3 +3,2 @@ fn x() {\n+a\n+b\n@@ -9,2 +10,0 @@\n-c\n-d\n"
+                "--- a/tests/gone.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-x\n")
+        self.assertEqual(burn.changed_lines(diff), {"tests/a.rs": {3, 4, 10}})
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+class Burn(unittest.TestCase):
+    def tallies(self, script, timeout=5, minutes=0.01):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "t"
+            exe.write_text("#!/bin/sh\n" + script)
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+            cpus = len(os.sched_getaffinity(0))
+            return burn.burn([("t", str(exe), d, "a_test")], minutes, timeout, "seed", min(2, cpus))
+
+    def test_a_test_that_holds(self):
+        got = self.tallies("exit 0\n")
+        self.assertEqual(len(got), len(burn.WEATHERS) * len(burn.DRIVERS))
+        self.assertTrue(all(t.runs and not t.failures for t in got.values()))
+
+    def test_a_failure_stops_its_case_and_keeps_the_output(self):
+        got = self.tallies('[ "$GIONG_DRIVER" = epoll ] || exit 0\necho "test a_test ... FAILED"\nexit 101\n')
+        for (_, _, driver), t in got.items():
+            self.assertEqual(t.failures, 1 if driver == "epoll" else 0)
+            if t.failures:
+                self.assertEqual(t.runs, 1)
+                self.assertIn("a_test", t.first)
+
+    def test_another_test_of_the_binary_is_not_this_ones_failure(self):
+        got = self.tallies('[ $# = 0 ] || exit 0\necho "test another ... FAILED"\nexit 101\n')
+        self.assertFalse(any(t.failures for t in got.values()))
+
+    def test_a_hang_is_a_failure(self):
+        got = self.tallies('[ "$1" = a_test ] || exit 0\nsleep 60\n', timeout=0.5, minutes=0.1)
+        alone = [t for (_, weather, _), t in got.items() if weather != "together"]
+        self.assertTrue(all(t.failures and burn.HANG in t.first for t in alone))
+
+    def test_a_whole_binary_that_is_slow_is_a_hang_of_the_test_it_names_only(self):
+        slow = '[ $# = 0 ] || exit 0\necho "test %s has been running for over 60 seconds"\nsleep 60\n'
+        for name, hangs in (("a_test", True), ("another", False)):
+            got = self.tallies(slow % name, timeout=0.5)
+            self.assertEqual([bool(t.failures) for (_, w, _), t in got.items() if w == "together"],
+                             [hangs] * len(burn.DRIVERS))
+
+
+if __name__ == "__main__":
+    unittest.main()

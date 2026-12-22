@@ -30,9 +30,22 @@ What counts as outside the code, and so is rerun, at most twice per run:
 Everything else fails the gate at once: a test, a lint, a build, and a job that ran out
 of time anywhere else (a hang is a bug). A failing test is never rerun to make it pass
 (CONTRIBUTING.md), with one exception, the one the project's rules make: a known flake
-that has an open issue with a fix on the way, listed in .github/known-flakes.txt. When
-every failing test of every failed job is such a flake, the failed jobs are rerun once,
-and the run's summary and the status name the issue.
+that has an open issue with a fix on the way. When every failing test of every failed job
+is such a flake, the failed jobs are rerun once, and the run's summary and the status name
+the issue.
+
+The list of known flakes is the open issues labelled `known-flake` (Workflow v3): each has
+one line `flaky-test: NAME-REGEX` per test in its body. Closing the issue, as the merge of
+its fix does, takes the test off the list. Only issues opened by the repository's members
+or by this gate count. The lines of .github/known-flakes.txt, the list before v3, still
+count while they are there.
+
+When a test that is not on the list fails a merge-queue run, the gate opens an issue with
+the evidence (the run, the jobs, the test's output, the pull request being tested), labelled
+`queue-failure`, or adds a comment to the open issue that already names the test. That
+decides nothing: whoever owns the ejected pull request reads it and either fixes the pull
+request and closes the issue, or, when the failure is not the change's, adds the label
+`known-flake` and enqueues again.
 
 The jobs that only collect others' results (`all-checks`, `fallback`, `tsan`, `miri`, the
 macOS and Windows `*-checks`) fail with them and are rerun with them; they decide nothing
@@ -95,6 +108,8 @@ RUNNER_LOST = (
 # A libtest summary: "failures:" then one indented name per line.
 LOG_PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
 FAILURE_NAME = re.compile(r"^    (\S+)$")
+# The progress line of a failed test, under --quiet and without it.
+PROGRESS_FAILED = re.compile(r"^(?:test )?([\w:]+)(?: - should panic)?(?: --- | \.\.\. )FAILED\s*$")
 
 
 def step_kind(name):
@@ -107,11 +122,17 @@ def step_kind(name):
 
 def failed_tests(log):
     """The names libtest listed under "failures:" (each suite prints the list once with
-    its output and once without; a name is kept once)."""
+    its output and once without; a name is kept once), and those of its progress lines.
+    The `kernels` jobs keep only the progress lines: the list of a test that failed inside
+    the virtual machine never reaches the log, and until 2026-12-22 a known flake was no
+    known flake there (#1084 ejected two pull requests)."""
     names = []
     listing = False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
+        m = PROGRESS_FAILED.match(line)
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
         if line.strip() == "failures:":
             listing = True
             continue
@@ -208,6 +229,99 @@ def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
     return "fail", "failed, and no job says why", rows
 
 
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+FLAKE_LABEL = "known-flake"
+REPORT_LABEL = "queue-failure"
+FLAKE_LINE = re.compile(r"^flaky-test:\s*`?([^`\s]+)`?\s*$", re.M)
+# More failing tests than this in one run is a broken change, not a flake.
+MAX_REPORTED = 3
+
+
+def flakes_of_issues(issues):
+    """[(issue number, regex)] of the open issues labelled `known-flake`. Anyone can open
+    an issue in a public repository and edit its text, so only a member's or the gate's
+    own counts, whatever its label."""
+    out = []
+    for issue in issues:
+        if "pull_request" in issue or issue.get("state") != "open":
+            continue
+        if FLAKE_LABEL not in [lb["name"] for lb in issue.get("labels") or []]:
+            continue
+        if not trusted(issue):
+            continue
+        for pattern in FLAKE_LINE.findall((issue.get("body") or "").replace("\r", "")):
+            try:
+                out.append((issue["number"], re.compile(pattern)))
+            except re.error as e:
+                print(f"issue #{issue['number']}: {pattern!r} is not a regular expression: {e}")
+    return out
+
+
+def trusted(issue):
+    return (issue.get("author_association") in TRUSTED
+            or (issue.get("user") or {}).get("login") == "github-actions[bot]")
+
+
+def excerpt(log, name, lines=20):
+    """What the test printed: libtest's `---- NAME stdout ----` section, cut to `lines`."""
+    out, inside = [], False
+    for raw in log.splitlines():
+        line = LOG_PREFIX.sub("", raw)
+        if line.startswith("---- "):
+            inside = line.startswith(f"---- {name} ")
+            continue
+        if inside:
+            if line.strip() == "failures:":
+                break
+            out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    # A fence in the output would end the one it is quoted in.
+    return "\n".join(x.replace("```", "~~~") for x in out[:lines])[:3000]
+
+
+def reports(run, jobs, log_of, flakes, issues):
+    """What to tell about the tests that failed a merge-queue run:
+    [("open", title, body) | ("comment", issue number, body)]. Nothing for a run that
+    failed for something else than a few tests, or whose tests are all known flakes."""
+    failed = {}
+    for job in jobs:
+        if job.get("conclusion") != "failure" or classify_job(job, [])[0] != "code":
+            continue
+        log = log_of(job)
+        names = failed_tests(log)
+        if not names:
+            return []
+        for name in names:
+            failed.setdefault(name, []).append((job, excerpt(log, name)))
+    if not failed or len(failed) > MAX_REPORTED:
+        return []
+    m = re.match(r"gh-readonly-queue/.+/pr-(\d+)-", run["head_branch"])
+    tested = f"#{m.group(1)}" if m else run["head_branch"]
+    out = []
+    for name, where in failed.items():
+        if any(rx.fullmatch(name) for _, rx in flakes):
+            continue
+        seen = "\n".join(f"- [{job['name']}]({job.get('html_url') or run['html_url']})" for job, _ in where)
+        said = where[0][1] or "(no output kept)"
+        what = (f"Merge-queue run {run['html_url']}, testing {tested} on top of `main` and the "
+                f"pull requests ahead of it:\n\n{seen}\n\n```\n{said}\n```\n")
+        # A module path is part of the name, so a whole word is the same test.
+        known = [i for i in issues if "pull_request" not in i and trusted(i)
+                 and re.search(rf"(?<![\w:]){re.escape(name)}(?![\w:])",
+                               f"{i['title']}\n{i.get('body') or ''}")]
+        if known:
+            out.append(("comment", known[0]["number"], f"`{name}` failed again.\n\n{what}"))
+            continue
+        out.append(("open", f"`{name.rsplit('::', 1)[-1]}` failed in the merge queue"[:250], (
+            f"{what}\nflaky-test: `{re.escape(name)}`\n\n"
+            f"Opened by the CI gate. Whoever owns {tested}: when the change caused this, fix it there "
+            f"and close this issue. When it did not, add the label `{FLAKE_LABEL}` (the gate then reruns "
+            "the failed jobs once when this test is the only failure, until this issue closes), enqueue "
+            "again, and fix the cause here: a flaky test is a bug (docs/WORKFLOW.md, \"Flaky tests\").\n")))
+    return out
+
+
 class Api:
     def __init__(self, repo, token):
         self.repo = repo
@@ -265,6 +379,31 @@ class Api:
         except urllib.error.HTTPError:
             return False
 
+    def open_issues(self, label):
+        out, page = [], 1
+        while True:
+            got = self.call("GET", f"issues?state=open&labels={label}&per_page=100&page={page}")
+            out += got
+            if len(got) < 100:
+                return out
+            page += 1
+
+    def report(self, run, jobs, flakes):
+        """Opens or extends the issues `reports` names. The verdict is out by now: a
+        failure here is printed and changes nothing."""
+        try:
+            issues = {i["number"]: i for label in (FLAKE_LABEL, REPORT_LABEL) for i in self.open_issues(label)}
+            for kind, target, body in reports(run, jobs, lambda j: self.log(j["id"]), flakes,
+                                              list(issues.values())):
+                if kind == "open":
+                    made = self.call("POST", "issues", {"title": target, "body": body, "labels": [REPORT_LABEL]})
+                    print(f"opened issue #{made['number']}: {target}")
+                else:
+                    self.call("POST", f"issues/{target}/comments", {"body": body})
+                    print(f"added to issue #{target}")
+        except (urllib.error.URLError, TimeoutError, KeyError) as e:
+            print(f"could not report the failed tests: {e}")
+
     def status(self, sha, state, description, url):
         print(f"{CONTEXT}: {state}: {description}")
         self.call("POST", f"statuses/{sha}", {
@@ -306,6 +445,11 @@ def completed(api, run_id, attempt, flakes):
         print(f"attempt {attempt} is not the latest ({run['run_attempt']}): its gate decides")
         return 0
     deadline = time.time() + 110 * 60
+    try:
+        flakes = flakes + flakes_of_issues(api.open_issues(FLAKE_LABEL))
+    except (urllib.error.URLError, TimeoutError) as e:
+        # Without the list a flake fails the gate, as an unknown test does.
+        print(f"could not read the issues labelled {FLAKE_LABEL}: {e}")
     while True:
         sha, url = run["head_sha"], run["html_url"]
         if run["conclusion"] == "success":
@@ -330,6 +474,8 @@ def completed(api, run_id, attempt, flakes):
             return 0
         if verdict == "fail":
             api.status(sha, "failure", why, url)
+            if run["event"] == "merge_group":
+                api.report(run, jobs, flakes)
             return 0
         api.call("POST", f"actions/runs/{run_id}/rerun-failed-jobs")
         attempt += 1
