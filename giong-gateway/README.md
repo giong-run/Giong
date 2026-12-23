@@ -406,15 +406,65 @@ println!("{} done, {:?} dollars each", report.accepted(), report.cost_per_accept
 The jobs go through the gateway as its clients' requests do, so they share the slots and
 the queue with them, and a local model serves them as well as a provider's. In a rate limit
 and in a queue fair between API keys they count as a client of their own, with limits like
-the others', so a bulk run uses up no client's share. Requests and answers are in the folder as plain text, in files only their user can read (on Unix).
-The providers' batch APIs are not used yet.
+the others', so a bulk run uses up no client's share. Requests and answers are in the folder
+as plain text, in files only their user can read (on Unix).
+
+### In batches, at half the price
+
+Anthropic does work that can wait up to a day for half the price of its tokens (its Message
+Batches API). A run uses it for the jobs that say they may wait and be stored there:
+
+```rust
+let model = Model::new("extractor")
+    .backend(Backend::url("https://api.anthropic.com").engine(Engine::Anthropic)
+        .api_key_file("anthropic.key").slots(8)
+        .batch(true)) // "batch": true in the file; off by default
+    .price(Price::per_mtok(4.0, 20.0).cache(5.0, 0.2)); // a batch at 0.5 of it (batch_factor)
+
+jobs.add(Job::new(id, "extractor", Api::Messages, body)
+    .finish_within(Duration::from_secs(26 * 3600)) // default: at once
+    .provider_may_store(true))                     // default: false, never batched
+    .await?;
+```
+
+Each job takes the first lane that fits: realtime when the provider may not store it, when
+less than 2 hours are left, when its model has no backend with `batch` or it is not in the
+Messages API, or when the realtime lane is cheaper; else a batch.
+
+- **Half the price is not always the lowest one.** Where jobs share a long start and the
+  provider's prompt cache is in use, reading it from the cache in the realtime lane can cost
+  less than half. Of 40 such jobs or more, four go realtime first, one after the other, and
+  what the last two cost decides for the rest. Only with a price, and only when the jobs have
+  a `cache_control` or the backend has `cache_hints`.
+- **The time is kept to.** 30 minutes before the first of its jobs is due, a batch that is not
+  done is canceled; the answers it has are taken, and the rest goes realtime.
+- **No batch is sent twice.** The log has a batch before the provider does. When the process
+  dies while it submits one, or the reply is lost, the run looks for it among the batches of
+  the account. Anthropic shows whose a batch is in its results alone, so each one that could
+  be it is waited for. The one exception: when a job is due and such a batch still runs, the
+  job goes realtime, and may be paid for twice.
+- **A batch's answers are not lost.** They stay at the provider until the run has them, so a
+  crash costs nothing in this lane. An item that expired or that the run canceled uses up no
+  attempt and is not charged.
+- **What the provider sees and keeps:** the requests, under a random tag and a number, never
+  your IDs. A batch is not covered by zero data retention: Anthropic keeps it for 29 days,
+  unless it is deleted, which the run does once every answer is recorded.
+
+A batch goes past the gateway's queue, limits, metrics and receipts. A batch the provider
+refuses as a whole is `GIONG-E4425`. Bodies are not checked when the batch is made: a request
+the provider calls wrong comes back with the results, and is given up. The numbers here are
+from tests against a mock provider and from the provider's price list; the real one was not
+measured yet.
 
 `tests/jobs.rs` has the trial behind this: 100 made-up customer records with known answers,
 and a mock provider that fails 5, is overloaded for 5 and cuts 5 answers short. The process
 is killed (`SIGKILL`) before it sends anything, with every slot's request in flight, and
 while answers come in. All 100 end with one accepted answer, no accepted record is sent
 again, and the report has every token the provider charged but for those of the requests
-the kills cut off.
+the kills cut off. `tests/jobs_batch.rs` has the same trial with batches: the process is
+killed while it adds the records, when the provider has the batch and the run does not know
+it yet, and while the results come in. Two batches are made in all, one of the 100 and one of
+the 15 that failed, expired or were cut short, and the report has every token charged.
 
 ## Metrics
 

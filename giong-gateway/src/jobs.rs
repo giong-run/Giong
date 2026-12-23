@@ -1,9 +1,10 @@
 //! A queue of AI jobs that survives a crash and says what each accepted
 //! answer cost: [`Jobs`], with the cargo feature `jobs` (Rust 1.89 or newer).
 
+mod batch;
 mod log;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
@@ -16,8 +17,8 @@ use giong_http::Request;
 use giong_json::Value;
 
 use crate::error::{Error, ErrorKind};
-use crate::{front, limit, scan, Gateway, Inner, ModelState};
-use log::Log;
+use crate::{front, limit, scan, Backend, Gateway, Inner, ModelState};
+use log::{unix_now, Log, OpenBatch};
 
 /// The most jobs of one model in flight at once, however many slots its
 /// engines have: the connections the gateway opens to one engine.
@@ -29,6 +30,8 @@ const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// After this many failures in a row the fault is taken to be the model's,
 /// not the jobs'.
 const STREAK: u32 = 8;
+/// A job that must be done sooner than this, in seconds, is not batched.
+const BATCH_NEEDS: u64 = 2 * 3600;
 
 /// The API a [`Job`]'s body is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,17 +83,23 @@ pub enum Lane {
     /// Through the gateway, as a client's request: the model's queue, its
     /// slots, its engines.
     Realtime,
+    /// In a batch, through the provider's own batch API
+    /// ([`Backend::batch`](crate::Backend::batch)).
+    Batch,
 }
 
 impl Lane {
     fn name(self) -> &'static str {
         match self {
             Lane::Realtime => "realtime",
+            Lane::Batch => "batch",
         }
     }
 
     fn from_name(name: &str) -> Option<Lane> {
-        (name == Lane::Realtime.name()).then_some(Lane::Realtime)
+        [Lane::Realtime, Lane::Batch]
+            .into_iter()
+            .find(|l| l.name() == name)
     }
 }
 
@@ -116,6 +125,8 @@ pub struct Job {
     api: Api,
     body: String,
     max_attempts: u32,
+    finish_within: Duration,
+    may_store: bool,
 }
 
 impl Job {
@@ -136,6 +147,8 @@ impl Job {
             api,
             body: body.into(),
             max_attempts: 3,
+            finish_within: Duration::ZERO,
+            may_store: false,
         }
     }
 
@@ -144,6 +157,33 @@ impl Job {
     /// failed.
     pub fn max_attempts(mut self, n: u32) -> Job {
         self.max_attempts = n.max(1);
+        self
+    }
+
+    /// How long the job may take, in whole seconds from when it was first
+    /// added with such a time (default zero: it is sent at once, in the
+    /// realtime lane). With 2 hours or more left, and
+    /// [`provider_may_store`](Self::provider_may_store), it may go in a
+    /// batch ([`Lane::Batch`]) for the provider's lower price.
+    ///
+    /// 30 minutes before the time is up the run cancels a batch that is not
+    /// done, takes the answers it has, and sends the rest realtime. It is
+    /// an aim, not a promise: a run nobody is running, or a model that is
+    /// down, misses it.
+    pub fn finish_within(mut self, time: Duration) -> Job {
+        self.finish_within = time;
+        self
+    }
+
+    /// Whether the provider may keep the request and its answer until the
+    /// run has the answer and deletes them (default `false`: the job is
+    /// never batched). A batch cannot be had without: zero data retention
+    /// does not cover it at OpenAI or Anthropic.
+    ///
+    /// Given again as `false` it holds from then on; a batch already with
+    /// the provider is not taken back.
+    pub fn provider_may_store(mut self, yes: bool) -> Job {
+        self.may_store = yes;
         self
     }
 
@@ -311,6 +351,7 @@ pub struct Price {
     cache_write: f64,
     cache_read: f64,
     output: f64,
+    batch_factor: f64,
 }
 
 impl Price {
@@ -322,6 +363,7 @@ impl Price {
             cache_write: input,
             cache_read: input,
             output,
+            batch_factor: 0.5,
         }
     }
 
@@ -334,19 +376,55 @@ impl Price {
         self
     }
 
-    /// Whether every price is one: finite, and 0 or more.
-    pub(crate) fn is_valid(&self) -> bool {
-        [self.input, self.cache_write, self.cache_read, self.output]
-            .iter()
-            .all(|p| p.is_finite() && *p >= 0.0)
+    /// What tokens cost in a batch, as a part of what they cost otherwise
+    /// (default 0.5: half, at OpenAI and Anthropic).
+    pub fn batch_factor(mut self, factor: f64) -> Price {
+        self.batch_factor = factor;
+        self
     }
 
-    fn of(&self, t: &Tokens) -> f64 {
-        (t.input as f64 * self.input
-            + t.cache_write as f64 * self.cache_write
-            + t.cache_read as f64 * self.cache_read
-            + t.output as f64 * self.output)
+    /// Whether every price is one: finite, and 0 or more.
+    pub(crate) fn is_valid(&self) -> bool {
+        [
+            self.input,
+            self.cache_write,
+            self.cache_read,
+            self.output,
+            self.batch_factor,
+        ]
+        .iter()
+        .all(|p| p.is_finite() && *p >= 0.0)
+    }
+
+    fn of(&self, lane: Lane, t: &Tokens) -> f64 {
+        let factor = match lane {
+            Lane::Realtime => 1.0,
+            Lane::Batch => self.batch_factor,
+        };
+        factor
+            * (t.input as f64 * self.input
+                + t.cache_write as f64 * self.cache_write
+                + t.cache_read as f64 * self.cache_read
+                + t.output as f64 * self.output)
             / 1e6
+    }
+
+    /// Whether a prompt read from the cache costs less than one in a batch
+    /// that is not.
+    fn cache_can_win(&self) -> bool {
+        self.cache_read < self.batch_factor * self.input
+    }
+
+    /// Whether requests that cost `t` realtime, some of it read from the
+    /// prompt cache, cost less than they would in a batch that reads
+    /// nothing from it.
+    fn realtime_is_cheaper(&self, t: &Tokens) -> bool {
+        let uncached = Tokens {
+            input: t.input + t.cache_write + t.cache_read,
+            output: t.output,
+            ..Tokens::default()
+        };
+        self.of(Lane::Realtime, t) < self.of(Lane::Batch, &uncached)
     }
 }
 
@@ -390,7 +468,8 @@ impl Report {
     }
 
     /// What those tokens cost at the models' prices
-    /// ([`Model::price`](crate::Model::price)). `None` when it is not
+    /// ([`Model::price`](crate::Model::price)), those of a batch times the
+    /// [`batch_factor`](Price::batch_factor). `None` when it is not
     /// known: a model that answered has no price, or an answer had no
     /// `usage`.
     ///
@@ -399,6 +478,7 @@ impl Report {
     /// model's engines whenever the process dies or [`Jobs::run`] is
     /// dropped, any that ran into the gateway's timeout, and any answer the
     /// gateway could not translate.
+    /// A batch loses none: its answers wait at the provider.
     pub fn cost(&self) -> Option<f64> {
         self.cost
     }
@@ -444,7 +524,8 @@ impl Report {
 /// the job's `id`: the job (`added`), every answer with its tokens
 /// (`answered`), what your closure said of it (`accepted`, `rejected` with
 /// the `why`), and attempts without an answer (`failed`, and `refused` for
-/// a request the engine calls wrong). Requests and answers are in it as
+/// a request the engine calls wrong). A batch has lines under a random `tag`
+/// of its own (`submitting`, `submitted`, `ended`, `deleted`). Requests and answers are in it as
 /// they were sent and received; on Unix the files are made for their user
 /// only. An answer is on the disk before your closure sees it, and what
 /// the closure said before the next step. One `Jobs` has a folder open at
@@ -461,8 +542,35 @@ impl Report {
 /// waiting. When the process dies, the requests in flight are sent again by
 /// the next run: at most as many as the model's engines have slots.
 ///
-/// Jobs go through the gateway like its clients' requests: the model's
-/// queue, limits, metrics and receipts apply. In a
+/// ## Batches
+///
+/// A job goes in a batch when all of these hold, else in the realtime lane:
+/// it [may be stored](Job::provider_may_store) by the provider; it has 2
+/// hours or more [left](Job::finish_within); a backend of its model has
+/// [`Backend::batch`](crate::Backend::batch) and the job is in that
+/// provider's own API; and the realtime lane is not cheaper. It can be when
+/// jobs share a long start and the provider's prompt cache is in use (the
+/// jobs have a `cache_control`, or the backend has
+/// [`cache_hints`](crate::Backend::cache_hints)). Of 40 such jobs or more
+/// of a model with a [`price`](crate::Model::price), the first four are
+/// sent realtime, one after the other, and what the last two cost decides
+/// for the others.
+///
+/// `run` then waits for the batches, asking after them every minute at
+/// most. Dropped or killed meanwhile, the batches go on at the provider and
+/// the next run takes their answers up; none is submitted twice, also when
+/// the process dies while it submits one: the next run looks for that batch
+/// among those of the account. Anthropic tells whose a batch is only in its
+/// results, so that run waits for each batch that could be the lost one to
+/// end (when a job is due before, it goes realtime, and may be paid for
+/// twice). The provider is sent the tag and a number for each job, never its
+/// ID. Once every answer of a batch is recorded it is deleted there. A
+/// batch does not pass the gateway's queue, limits, metrics and receipts.
+///
+/// ## The realtime lane
+///
+/// These jobs go through the gateway like its clients' requests: the
+/// model's queue, limits, metrics and receipts apply. In a
 /// [rate limit](crate::Model::rate_limit) and in a queue
 /// [fair between keys](crate::QueueOrder::FairByKey) they count as a client
 /// of their own, so they use up no key's share.
@@ -506,7 +614,10 @@ impl Jobs {
     /// Adds `job` to the run; [`run`](Self::run) sends it. A job already in
     /// the run with the same model, API and body stays as it is, so a
     /// program started again can add all its jobs again; only a new
-    /// [`max_attempts`](Job::max_attempts) takes the old one's place.
+    /// [`max_attempts`](Job::max_attempts),
+    /// [`finish_within`](Job::finish_within) or
+    /// [`provider_may_store`](Job::provider_may_store) takes the old one's
+    /// place.
     ///
     /// Cancel safe: dropped, the job is in the run or it is not, and it can
     /// be added again.
@@ -523,8 +634,8 @@ impl Jobs {
         self.on_disk(move |log| log.add(&job)).await
     }
 
-    /// Sends every waiting job, as many at once as its model's engines have
-    /// slots, and gives each answer to `accept`: `Ok` ends the job, `Err`
+    /// Sends every waiting job, in batches or as many at once as its model's
+    /// engines have slots ([which](Self#batches)), and gives each answer to `accept`: `Ok` ends the job, `Err`
     /// says why the answer will not do, and the job is sent again while it
     /// has attempts left. Returns when no job is waiting.
     ///
@@ -533,16 +644,26 @@ impl Jobs {
     /// said was recorded.
     ///
     /// Cancel safe: dropped, the requests in flight are cut off, and the
-    /// next `run` sends those jobs again.
+    /// next `run` sends those jobs again; batches go on at the provider,
+    /// and the next `run` takes them up.
     ///
     /// # Errors
     ///
     /// The jobs not done are still waiting after each of these.
     /// `GIONG-E4419` when an engine refuses the backend's key; `GIONG-E4410`
     /// when it answers with another status that is not about one job (`402`,
-    /// `403`, `404`); `GIONG-E4401` when the gateway does not serve the
+    /// `403`, `404`); `GIONG-E4425` when a provider refuses a whole batch;
+    /// `GIONG-E4400` when a batch is at a URL that no backend of its model
+    /// has any more; `GIONG-E4401` when the gateway does not serve the
     /// model of a waiting job; the last error of a model that gave no answer
     /// for 10 minutes; `GIONG-E4423` when the log cannot be written.
+    ///
+    /// When a provider answers for some batches of a model and not for
+    /// another, or no longer has that one (`404`: deleted there, or sent
+    /// with the key of another workspace), the run does the rest of the
+    /// batches first and ends with the error then. The jobs in it wait for it
+    /// until 30 minutes before their time is up; added again with a shorter
+    /// [`finish_within`](Job::finish_within), they are sent again.
     pub async fn run<F>(&self, accept: F) -> Result<Report, Error>
     where
         F: Fn(&Answer) -> Result<(), String>,
@@ -560,13 +681,23 @@ impl Jobs {
                 lane: u.lane,
                 attempt: u.attempt,
             };
-            self.judge(&answer, &accept).await?;
+            self.judge(&[answer], &accept).await?;
         }
         let inner = &*self.gateway.inner;
         let halt = Halt::default();
         let lines = self.lines(inner)?;
         let scope: Scope<'_, Stop> = Scope::typed(None);
         for line in &lines {
+            if line.batching.get() {
+                drop(scope.spawn(async {
+                    if let Err(e) = self.batches(inner, line, &halt, &accept).await {
+                        halt.stop(e);
+                    }
+                    line.batching.set(false);
+                    halt.changed.notify_waiters();
+                    Ok(())
+                }));
+            }
             for _ in 0..line.width() {
                 drop(scope.spawn(async {
                     if let Err(e) = self.work(inner, line, &halt, &accept).await {
@@ -596,7 +727,7 @@ impl Jobs {
                 None => tokens.push((*lane, *t)),
             }
             let price = self.gateway.inner.model(model).and_then(|m| m.price);
-            cost = cost.zip(price).map(|(c, p)| c + p.of(t));
+            cost = cost.zip(price).map(|(c, p)| c + p.of(*lane, t));
         }
         Report {
             accepted,
@@ -653,7 +784,31 @@ impl Jobs {
                 }
             };
             last = Some((name, at));
-            lines[at].queue.get_mut().push_back((job, now));
+            let line = &mut lines[at];
+            match line.lane(&state, job) {
+                Lane::Realtime => line.queue.get_mut().push_back((job, now)),
+                Lane::Batch => line.to_batch.get_mut().push(job),
+            }
+        }
+        for open in state.open_batches() {
+            let model = match find_model(inner, &open.model) {
+                Ok(model) => model,
+                // Only its deletion is left, and no one to ask for it.
+                Err(_) if open.ended => continue,
+                Err(e) => return Err(e),
+            };
+            let at = match lines.iter().position(|l| std::ptr::eq(l.model, model)) {
+                Some(at) => at,
+                None => {
+                    lines.push(Line::new(model));
+                    lines.len() - 1
+                }
+            };
+            lines[at].open.get_mut().push(open);
+        }
+        for line in &mut lines {
+            let idle = line.to_batch.get_mut().is_empty() && line.open.get_mut().is_empty();
+            line.batching.set(!idle);
         }
         Ok(lines)
     }
@@ -671,47 +826,80 @@ impl Jobs {
         F: Fn(&Answer) -> Result<(), String>,
     {
         while let Some(job) = line.next(halt).await {
-            let order = self.log.state().order(job);
-            let at = order.added;
-            let body = self.on_disk(move |log| log.body(at)).await?;
-            let started = Instant::now();
-            let sent = send(inner, order.api, &body).await;
-            let (id, attempt) = (order.id, order.attempt);
-            match sent {
-                Sent::Answered(body) => {
-                    line.pause.borrow_mut().answered();
-                    let answer = Answer {
-                        id,
-                        body,
-                        lane: Lane::Realtime,
-                        attempt,
-                    };
-                    let answer = self
-                        .on_disk(move |log| {
-                            let a = &answer;
-                            log.answered(&a.id, a.attempt, a.lane, Tokens::of(&a.body), &a.body)?;
-                            Ok(answer)
-                        })
-                        .await?;
-                    self.judge(&answer, accept).await?;
-                    self.again(line, job, Instant::now());
-                }
-                Sent::Refused(why) => {
-                    self.on_disk(move |log| log.failed(&id, attempt, why, true))
-                        .await?;
-                }
-                Sent::Failed(e) if line.is_job_s_fault(job) => {
-                    let why = e.to_string();
-                    self.on_disk(move |log| log.failed(&id, attempt, why, false))
-                        .await?;
-                    self.again(line, job, Instant::now() + backoff(attempt));
-                }
-                Sent::Failed(e) => line.later(job, started, None, e)?,
-                Sent::Later(e, after) => line.later(job, started, after, e)?,
-                Sent::Stop(e) => return Err(e),
-            }
+            self.one(inner, line, job, accept).await?;
         }
         Ok(())
+    }
+
+    /// Sends `job` realtime, and sees to its answer; if it is to be sent
+    /// again, it is back in `line`'s queue then.
+    async fn one<F>(
+        &self,
+        inner: &Inner,
+        line: &Line<'_>,
+        job: usize,
+        accept: &F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(&Answer) -> Result<(), String>,
+    {
+        let order = self.log.state().order(job);
+        let at = order.added;
+        let body = self.on_disk(move |log| log.body(at)).await?;
+        let started = Instant::now();
+        let sent = send(inner, order.api, &body).await;
+        let (id, attempt) = (order.id, order.attempt);
+        match sent {
+            Sent::Answered(body) => {
+                line.pause.borrow_mut().answered();
+                let answer = Answer {
+                    id,
+                    body,
+                    lane: Lane::Realtime,
+                    attempt,
+                };
+                self.settle(vec![answer], accept).await?;
+                self.again(line, job, Instant::now());
+            }
+            Sent::Refused(why) => {
+                self.on_disk(move |log| {
+                    log.failed(&id, attempt, why, true)?;
+                    log.sync()
+                })
+                .await?;
+            }
+            Sent::Failed(e) if line.is_job_s_fault(job) => {
+                let why = e.to_string();
+                self.on_disk(move |log| {
+                    log.failed(&id, attempt, why, false)?;
+                    log.sync()
+                })
+                .await?;
+                self.again(line, job, Instant::now() + backoff(attempt));
+            }
+            Sent::Failed(e) => line.later(job, started, None, e)?,
+            Sent::Later(e, after) => line.later(job, started, after, e)?,
+            Sent::Stop(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Records `answers`, asks `accept` about each, and records what it
+    /// says.
+    async fn settle<F>(&self, answers: Vec<Answer>, accept: &F) -> Result<(), Error>
+    where
+        F: Fn(&Answer) -> Result<(), String>,
+    {
+        let answers = self
+            .on_disk(move |log| {
+                for a in &answers {
+                    log.answered(&a.id, a.attempt, a.lane, Tokens::of(&a.body), &a.body)?;
+                }
+                log.sync()?;
+                Ok(answers)
+            })
+            .await?;
+        self.judge(&answers, accept).await
     }
 
     /// Puts `job` back in `line`, not to be sent before `at`, if it has
@@ -722,15 +910,20 @@ impl Jobs {
         }
     }
 
-    /// Asks `accept` about an answer that is on the disk, and records what
+    /// Asks `accept` about answers that are on the disk, and records what
     /// it says.
-    async fn judge<F>(&self, answer: &Answer, accept: &F) -> Result<(), Error>
+    async fn judge<F>(&self, answers: &[Answer], accept: &F) -> Result<(), Error>
     where
         F: Fn(&Answer) -> Result<(), String>,
     {
-        let said = accept(answer);
-        let id = answer.id.clone();
-        self.on_disk(move |log| log.judged(&id, said)).await
+        let said: Vec<_> = answers.iter().map(|a| (a.id.clone(), accept(a))).collect();
+        self.on_disk(move |log| {
+            for (id, said) in said {
+                log.judged(&id, said)?;
+            }
+            log.sync()
+        })
+        .await
     }
 }
 
@@ -781,6 +974,16 @@ impl Halt {
 /// One model's jobs in a run.
 struct Line<'a> {
     model: &'a ModelState,
+    /// The backend whose provider takes batches, if one does.
+    batch: Option<&'a Backend>,
+    /// Jobs for the next batch.
+    to_batch: RefCell<Vec<usize>>,
+    /// Batches of an earlier run that this one takes up.
+    open: RefCell<Vec<OpenBatch>>,
+    /// Whether the batches are still at work: they may give the queue more.
+    batching: Cell<bool>,
+    /// Whether the realtime lane was found the cheaper one.
+    realtime_is_cheaper: Cell<bool>,
     /// Jobs to send, each not before its time.
     queue: RefCell<VecDeque<(usize, Instant)>>,
     pause: RefCell<Pause>,
@@ -792,18 +995,43 @@ impl<'a> Line<'a> {
     fn new(model: &'a ModelState) -> Line<'a> {
         Line {
             model,
+            batch: model.backends.iter().find(|b| b.batch),
+            to_batch: RefCell::default(),
+            open: RefCell::default(),
+            batching: Cell::new(false),
+            realtime_is_cheaper: Cell::new(false),
             queue: RefCell::default(),
             pause: RefCell::default(),
             failed: RefCell::default(),
         }
     }
 
+    /// The lane `job` takes now.
+    fn lane(&self, state: &log::State, job: usize) -> Lane {
+        let terms = state.terms(job);
+        let soon = unix_now() + BATCH_NEEDS;
+        let batched = terms.may_store
+            && terms.deadline().is_some_and(|d| d >= soon)
+            && self.batch.is_some()
+            && batch::takes(state.order(job).api)
+            && !self.realtime_is_cheaper.get();
+        if batched {
+            Lane::Batch
+        } else {
+            Lane::Realtime
+        }
+    }
+
     /// How many jobs are in flight at once.
     fn width(&self) -> usize {
+        let open = self.open.borrow();
+        let jobs = self.queue.borrow().len()
+            + self.to_batch.borrow().len()
+            + open.iter().map(|b| b.jobs.len()).sum::<usize>();
         let slots = self.model.backends.iter().map(|b| b.slots as usize);
         slots
             .fold(0, usize::saturating_add)
-            .min(self.queue.borrow().len())
+            .min(jobs)
             .min(MAX_IN_FLIGHT)
     }
 
@@ -821,7 +1049,11 @@ impl<'a> Line<'a> {
                 match (pause, queue.iter().position(|&(_, at)| at <= now)) {
                     (None, Some(i)) => return queue.remove(i).map(|(job, _)| job),
                     (Some(t), _) if !queue.is_empty() => t,
-                    _ => queue.iter().map(|&(_, at)| at).min()?,
+                    _ => match queue.iter().map(|&(_, at)| at).min() {
+                        Some(at) => at,
+                        None if self.batching.get() => now + MAX_PAUSE,
+                        None => return None,
+                    },
                 }
             };
             let wait = until.saturating_duration_since(now);
@@ -883,6 +1115,10 @@ struct Pause {
 impl Pause {
     fn answered(&mut self) {
         *self = Pause::default();
+    }
+
+    fn is_over(&self) -> bool {
+        self.until.map_or(true, |t| t <= Instant::now())
     }
 
     /// A request sent at `started` came back at `now` with word that the
@@ -1055,8 +1291,8 @@ mod tests {
         }
         let price = Price::per_mtok(4.0, 20.0).cache(5.0, 0.2);
         let mtok = t(1_000_000, 1_000_000, 1_000_000, 1_000_000);
-        assert!((price.of(&mtok) - 29.2).abs() < 1e-9);
-        assert!((Price::per_mtok(4.0, 20.0).of(&mtok) - 32.0).abs() < 1e-9);
+        assert!((price.of(Lane::Realtime, &mtok) - 29.2).abs() < 1e-9);
+        assert!((Price::per_mtok(4.0, 20.0).of(Lane::Realtime, &mtok) - 32.0).abs() < 1e-9);
     }
 
     #[test]

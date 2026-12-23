@@ -4704,13 +4704,34 @@ Raised by giong-gateway's `Jobs::add` (cargo feature `jobs`). In code: `giong_ga
 
 The run already has a job with this ID, and its model, API or body is not the one given now. An ID names one piece of work for the whole run, so that a program started again can add all its jobs again and only what is left is sent. Were the new content taken, an answer to the old one could stand for it.
 
-The same model, API and body under the same ID is not an error, and neither is another `max_attempts`.
+The same model, API and body under the same ID is not an error, and neither is another `max_attempts`, `finish_within` or `provider_may_store`.
 
 ## How to fix it
 
 - Give changed work an ID of its own, such as `record-042-v2`.
 - When the prompt changed for every job, begin a new run in another folder.
 - When nothing was meant to change, look for what differs in the body from one start to the next: a date or a random number in the prompt, or JSON fields written in another order.
+
+[All error codes](README.md)
+"#),
+    (4425, r#"# GIONG-E4425: the provider refused a whole batch of jobs
+
+Raised by giong-gateway's `Jobs::run` (cargo feature `jobs`), for a backend with `batch`. In code: `giong_gateway::ErrorKind::BatchRefused`.
+
+## What happened
+
+The run sent a batch of jobs to the provider's batch API, and the provider answered that it will not take it. The detail has the status and what the provider said. It is not about one job: Anthropic checks the requests in a batch later, and a wrong one comes back with the results. Usual causes:
+
+- The account has no credit left, or reached its spend limit.
+- The key's organization or workspace may not use the batch API.
+- The URL is a proxy or another service that has no batch API (`404`).
+
+No job was sent, and no attempt was used up: all are still waiting. A rate limit (`429`) or an overloaded provider (`529`) is not this error: the run waits for those.
+
+## How to fix it
+
+- Do what the provider's message asks for, and call `run` again: only what is left is sent.
+- To go on without batches, leave out the backend's `batch`: the jobs then go one by one, at the full price.
 
 [All error codes](README.md)
 "#),

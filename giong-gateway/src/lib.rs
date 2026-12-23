@@ -91,7 +91,8 @@
 //! * Runs jobs in bulk when built with the cargo feature `jobs` (off by
 //!   default, Rust 1.89 or newer): `Jobs` keeps a log on disk, so a run that
 //!   was cut off sends only what is left, and reports the cost of each
-//!   accepted answer.
+//!   accepted answer. Jobs that may wait and be stored there can go through
+//!   Anthropic's batch API, at half the price.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back
@@ -274,7 +275,9 @@ impl Gateway {
     /// [`Backend::cache_hints`]; `"seal": true` is [`Builder::seal`];
     /// a model's `price` (with the cargo feature `jobs`) is its price of a
     /// million tokens, `{"input": 4, "output": 20, "cache_write": 5,
-    /// "cache_read": 0.2}`, the last two together or not at all;
+    /// "cache_read": 0.2}`, the last two together or not at all, and
+    /// `"batch_factor": 0.5` for a batch; a backend's `batch` (the same
+    /// feature) is `Backend::batch`;
     /// `engine` is one of `auto`, `llama_cpp`, `ollama`, `mlx`, `vllm`,
     /// `sglang`, `openai_compatible`, `openai` and `anthropic`.
     ///

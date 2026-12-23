@@ -101,6 +101,8 @@ pub enum ErrorKind {
     /// `GIONG-E4424`: a job was added to a run that has one with the same
     /// ID and another model, API or body.
     JobChanged,
+    /// `GIONG-E4425`: a provider refused a whole batch of a run's jobs.
+    BatchRefused,
 }
 
 impl ErrorKind {
@@ -131,6 +133,7 @@ impl ErrorKind {
         ErrorKind::InvalidProxyMessage,
         ErrorKind::JobLogUnavailable,
         ErrorKind::JobChanged,
+        ErrorKind::BatchRefused,
     ];
 
     /// The number in the kind's code: 4401 for `GIONG-E4401`.
@@ -161,6 +164,7 @@ impl ErrorKind {
             ErrorKind::InvalidProxyMessage => 4422,
             ErrorKind::JobLogUnavailable => 4423,
             ErrorKind::JobChanged => 4424,
+            ErrorKind::BatchRefused => 4425,
         }
     }
 
@@ -196,6 +200,7 @@ impl ErrorKind {
             }
             ErrorKind::JobLogUnavailable => "the folder of a run of jobs cannot be used",
             ErrorKind::JobChanged => "a job with this ID is in the run with other content",
+            ErrorKind::BatchRefused => "the provider refused a whole batch of jobs",
         }
     }
 
@@ -306,6 +311,11 @@ impl ErrorKind {
             ErrorKind::JobChanged => {
                 "give changed work a new ID, or begin a new run in another folder"
             }
+            ErrorKind::BatchRefused => {
+                "look at what the provider said: credit, a limit of the account, or a key \
+                 that may not use the batch API; then run again, or turn the backend's batch \
+                 off to send the jobs one by one"
+            }
         }
     }
 
@@ -322,9 +332,10 @@ impl ErrorKind {
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,
             ErrorKind::Unauthorized => 401,
             ErrorKind::BadRequest | ErrorKind::Untranslatable => 400,
-            ErrorKind::EngineFailed | ErrorKind::StreamBroken | ErrorKind::UpstreamKeyRefused => {
-                502
-            }
+            ErrorKind::EngineFailed
+            | ErrorKind::StreamBroken
+            | ErrorKind::UpstreamKeyRefused
+            | ErrorKind::BatchRefused => 502,
             ErrorKind::EngineTimeout => 504,
             ErrorKind::EngineLaunchFailed
             | ErrorKind::EngineNotReady

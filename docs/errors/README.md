@@ -385,6 +385,7 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4422](E4422.md) | `ErrorKind::InvalidProxyMessage` | the proxy sent the endpoint picker an invalid message |
 | [GIONG-E4423](E4423.md) | `ErrorKind::JobLogUnavailable` | the folder of a run of jobs cannot be used |
 | [GIONG-E4424](E4424.md) | `ErrorKind::JobChanged` | a job with this ID is in the run with other content |
+| [GIONG-E4425](E4425.md) | `ErrorKind::BatchRefused` | the provider refused a whole batch of jobs |
 
 ## giong-grpc
 

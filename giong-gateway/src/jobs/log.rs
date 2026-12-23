@@ -33,7 +33,31 @@ const LOCK_SETTLES: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Span {
     at: u64,
-    len: usize,
+    pub(super) len: usize,
+}
+
+/// What a job says of the lanes it may take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Terms {
+    /// When it was first added with a time to finish within, in seconds
+    /// since 1970; 0 when it has none.
+    at: u64,
+    within_s: u64,
+    pub(super) may_store: bool,
+}
+
+impl Terms {
+    /// When the job must be done, in seconds since 1970; `None` for at once.
+    pub(super) fn deadline(&self) -> Option<u64> {
+        (self.within_s > 0).then(|| self.at.saturating_add(self.within_s))
+    }
+}
+
+/// The time in seconds since 1970.
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// One line of the log.
@@ -44,12 +68,18 @@ enum Event {
         model: String,
         api: Api,
         max_attempts: u32,
+        terms: Terms,
         content: [u8; 32],
     },
     /// A job added again with another number of attempts.
     MaxAttempts {
         id: String,
         max_attempts: u32,
+    },
+    /// A job added again with other terms.
+    Terms {
+        id: String,
+        terms: Terms,
     },
     /// An engine answered; whether the answer is accepted comes next.
     Answered {
@@ -78,6 +108,29 @@ enum Event {
         attempt: u32,
         why: String,
     },
+    /// A batch of these jobs is about to be sent to the provider at `url`,
+    /// each under the tag and its place in the list.
+    Submitting {
+        tag: String,
+        model: String,
+        url: String,
+        at: u64,
+        jobs: Vec<String>,
+    },
+    /// The provider has the batch, under this ID of its own.
+    Submitted {
+        tag: String,
+        batch: String,
+    },
+    /// Nothing more comes from the batch: its jobs without an answer are
+    /// to be sent again.
+    Ended {
+        tag: String,
+    },
+    /// The provider keeps nothing of the batch.
+    Deleted {
+        tag: String,
+    },
 }
 
 /// Where a job stands.
@@ -85,6 +138,8 @@ enum Event {
 enum Stage {
     /// To be sent, unless its attempts are used up.
     Waiting,
+    /// In this batch, by its place in [`State::batches`].
+    Batched(usize),
     /// Its answer is at this line, and not judged.
     Answered(Span, Lane),
     Accepted,
@@ -98,11 +153,34 @@ struct Entry {
     api: Api,
     content: [u8; 32],
     max_attempts: u32,
+    terms: Terms,
     attempts: u32,
     added: Span,
     stage: Stage,
     /// Why the last attempt came to nothing.
     why: Option<Box<str>>,
+}
+
+#[derive(Debug)]
+struct Batch {
+    tag: Arc<str>,
+    model: Arc<str>,
+    url: Arc<str>,
+    at: u64,
+    jobs: Arc<[usize]>,
+    /// The provider's ID for it, once that is known.
+    id: Option<Arc<str>>,
+    ended: bool,
+    deleted: bool,
+}
+
+/// The realtime answers of one model: how many, and the tokens of the last
+/// two.
+#[derive(Debug)]
+struct Seen {
+    model: Arc<str>,
+    answers: u32,
+    last: [Tokens; 2],
 }
 
 /// The run as its log has it.
@@ -114,11 +192,14 @@ pub(super) struct State {
     spent: Vec<(Arc<str>, Lane, Tokens)>,
     /// Answers without a usage.
     unmetered: u64,
+    seen: Vec<Seen>,
+    batches: Vec<Batch>,
 }
 
 /// What a request for a job needs.
 pub(super) struct Order {
     pub(super) id: Arc<str>,
+    pub(super) model: Arc<str>,
     pub(super) api: Api,
     pub(super) attempt: u32,
     pub(super) added: Span,
@@ -132,12 +213,34 @@ pub(super) struct Unjudged {
     pub(super) at: Span,
 }
 
+/// A batch the run is not done with.
+#[derive(Debug, Clone)]
+pub(super) struct OpenBatch {
+    /// Its place in the state.
+    pub(super) index: usize,
+    pub(super) tag: Arc<str>,
+    pub(super) model: Arc<str>,
+    pub(super) url: Arc<str>,
+    /// When it was about to be sent, in seconds since 1970.
+    pub(super) at: u64,
+    pub(super) jobs: Arc<[usize]>,
+    pub(super) id: Option<Arc<str>>,
+    /// Whether only its deletion is left.
+    pub(super) ended: bool,
+}
+
 impl State {
     fn entry(&mut self, id: &str) -> Result<&mut Entry, String> {
         match self.by_id.get(id) {
             Some(&i) => Ok(&mut self.jobs[i]),
             None => Err(format!("job \"{id}\" was never added")),
         }
+    }
+
+    fn batch(&mut self, tag: &str) -> Result<&mut Batch, String> {
+        // The last ones are those spoken of.
+        let found = self.batches.iter_mut().rev().find(|b| *b.tag == *tag);
+        found.ok_or_else(|| format!("batch \"{tag}\" was never submitted"))
     }
 
     fn apply(&mut self, event: Event, at: Span) -> Result<(), String> {
@@ -147,6 +250,7 @@ impl State {
                 model,
                 api,
                 max_attempts,
+                terms,
                 content,
             } => {
                 let id: Arc<str> = id.into();
@@ -159,6 +263,7 @@ impl State {
                     api,
                     content,
                     max_attempts,
+                    terms,
                     attempts: 0,
                     added: at,
                     stage: Stage::Waiting,
@@ -168,6 +273,7 @@ impl State {
             Event::MaxAttempts { id, max_attempts } => {
                 self.entry(&id)?.max_attempts = max_attempts;
             }
+            Event::Terms { id, terms } => self.entry(&id)?.terms = terms,
             Event::Answered {
                 id,
                 attempt,
@@ -179,7 +285,12 @@ impl State {
                 e.stage = Stage::Answered(at, lane);
                 let model = e.model.clone();
                 match tokens {
-                    Some(t) => self.spend(model, lane, t),
+                    Some(t) => {
+                        if lane == Lane::Realtime {
+                            self.see(&model, t);
+                        }
+                        self.spend(model, lane, t);
+                    }
                     None => self.unmetered += 1,
                 }
             }
@@ -196,6 +307,7 @@ impl State {
             Event::Failed { id, attempt, why } => {
                 let e = self.entry(&id)?;
                 e.attempts = attempt;
+                e.stage = Stage::Waiting;
                 e.why = Some(why.into());
             }
             Event::Refused { id, attempt, why } => {
@@ -204,8 +316,105 @@ impl State {
                 e.stage = Stage::Refused;
                 e.why = Some(why.into());
             }
+            Event::Submitting {
+                tag,
+                model,
+                url,
+                at,
+                jobs,
+            } => {
+                let index = self.batches.len();
+                let mut places = Vec::with_capacity(jobs.len());
+                for id in &jobs {
+                    self.entry(id)?.stage = Stage::Batched(index);
+                    places.push(self.by_id[id.as_str()]);
+                }
+                self.batches.push(Batch {
+                    tag: tag.into(),
+                    model: model.into(),
+                    url: url.into(),
+                    at,
+                    jobs: places.into(),
+                    id: None,
+                    ended: false,
+                    deleted: false,
+                });
+            }
+            Event::Submitted { tag, batch } => self.batch(&tag)?.id = Some(batch.into()),
+            Event::Ended { tag } => {
+                let b = self.batch(&tag)?;
+                b.ended = true;
+                // One that never was has nothing to delete.
+                b.deleted = b.id.is_none();
+                let jobs = std::mem::take(&mut b.jobs);
+                let index = self.batches.iter().rposition(|b| *b.tag == *tag);
+                for &i in jobs.iter() {
+                    let stage = &mut self.jobs[i].stage;
+                    if matches!(*stage, Stage::Batched(b) if Some(b) == index) {
+                        *stage = Stage::Waiting;
+                    }
+                }
+            }
+            Event::Deleted { tag } => self.batch(&tag)?.deleted = true,
         }
         Ok(())
+    }
+
+    fn see(&mut self, model: &Arc<str>, t: Tokens) {
+        match self.seen.iter_mut().find(|s| s.model == *model) {
+            Some(s) => {
+                s.answers = s.answers.saturating_add(1);
+                s.last = [s.last[1], t];
+            }
+            None => self.seen.push(Seen {
+                model: model.clone(),
+                answers: 1,
+                last: [Tokens::default(), t],
+            }),
+        }
+    }
+
+    /// How many realtime answers `model` gave, and the tokens of the last
+    /// two of them together.
+    pub(super) fn realtime_answers(&self, model: &str) -> (u32, Tokens) {
+        match self.seen.iter().find(|s| *s.model == *model) {
+            Some(s) => {
+                let mut t = s.last[0];
+                t.add(s.last[1]);
+                (s.answers, t)
+            }
+            None => (0, Tokens::default()),
+        }
+    }
+
+    /// The batches the run is not done with.
+    pub(super) fn open_batches(&self) -> Vec<OpenBatch> {
+        let one = |(index, b): (usize, &Batch)| OpenBatch {
+            index,
+            tag: b.tag.clone(),
+            model: b.model.clone(),
+            url: b.url.clone(),
+            at: b.at,
+            jobs: b.jobs.clone(),
+            id: b.id.clone(),
+            ended: b.ended,
+        };
+        let all = self.batches.iter().enumerate();
+        all.filter(|(_, b)| !b.deleted).map(one).collect()
+    }
+
+    /// Whether the provider's batch `id` is one this run knows of.
+    pub(super) fn knows_batch(&self, id: &str) -> bool {
+        self.batches.iter().any(|b| b.id.as_deref() == Some(id))
+    }
+
+    /// Whether job `i` still waits for its answer from batch `index`.
+    pub(super) fn is_in_batch(&self, i: usize, index: usize) -> bool {
+        matches!(self.jobs[i].stage, Stage::Batched(b) if b == index)
+    }
+
+    pub(super) fn terms(&self, i: usize) -> Terms {
+        self.jobs[i].terms
     }
 
     /// `name`, shared with the jobs before that have it.
@@ -259,6 +468,7 @@ impl State {
         let e = &self.jobs[i];
         Order {
             id: e.id.clone(),
+            model: e.model.clone(),
             api: e.api,
             attempt: e.attempts + 1,
             added: e.added,
@@ -272,7 +482,7 @@ impl State {
         for (i, e) in self.jobs.iter().enumerate() {
             match e.stage {
                 Stage::Accepted => accepted += 1,
-                Stage::Answered(..) => waiting += 1,
+                Stage::Answered(..) | Stage::Batched(_) => waiting += 1,
                 _ if self.is_to_send(i) => waiting += 1,
                 _ => gave_up.push((
                     e.id.to_string(),
@@ -418,12 +628,12 @@ impl Log {
         Ok(())
     }
 
+    /// Writes a line, not synced: whoever has written the lines of a step
+    /// calls [`sync`](Self::sync) before the next.
     fn record(&self, line: &str, event: Event) -> Result<(), Error> {
-        {
-            let mut end = lock(&self.end);
-            self.append(&mut end, line, event)?;
-        }
-        self.sync()
+        let mut end = lock(&self.end);
+        self.append(&mut end, line, event)?;
+        Ok(())
     }
 
     /// Adds `job`, whose body has its model's name in it. Not synced: a
@@ -435,48 +645,71 @@ impl Log {
             let state = self.state();
             state.by_id.get(job.id.as_str()).map(|&i| {
                 let e = &state.jobs[i];
-                (e.content == content, e.max_attempts)
+                (e.content == content, e.max_attempts, e.terms)
             })
         };
-        let mut line = String::new();
-        let event = match known {
-            Some((false, _)) => {
-                return Err(Error::new(
-                    ErrorKind::JobChanged,
-                    format!(
-                        "job \"{}\" is in {} with another model, API or body",
-                        job.id,
-                        self.path.display()
-                    ),
-                ))
-            }
-            Some((true, n)) if n == job.max_attempts => return Ok(()),
-            Some((true, _)) => {
-                begin(&mut line, "max_attempts", &job.id);
-                field(&mut line, "max_attempts", job.max_attempts);
-                Event::MaxAttempts {
-                    id: job.id.clone(),
-                    max_attempts: job.max_attempts,
-                }
-            }
-            None => {
-                line.reserve(job.body.len() + job.body.len() / 8 + 128);
-                begin(&mut line, "added", &job.id);
-                text(&mut line, "model", &job.model);
-                text(&mut line, "api", job.api.name());
-                field(&mut line, "max_attempts", job.max_attempts);
-                text(&mut line, "body", &job.body);
-                Event::Added {
-                    id: job.id.clone(),
-                    model: job.model.clone(),
-                    api: job.api,
-                    max_attempts: job.max_attempts,
-                    content,
-                }
-            }
+        let mut terms = Terms {
+            at: 0,
+            within_s: job.finish_within.as_secs(),
+            may_store: job.may_store,
         };
-        line.push_str("}\n");
-        self.append(&mut end, &line, event)?;
+        if terms.within_s > 0 {
+            // The time runs from the first time it was given.
+            terms.at = match known {
+                Some((_, _, t)) if t.at > 0 => t.at,
+                _ => unix_now(),
+            };
+        }
+        let id = || job.id.clone();
+        let mut line = String::new();
+        let Some((same, max_attempts, old)) = known else {
+            line.reserve(job.body.len() + job.body.len() / 8 + 192);
+            begin(&mut line, "added", &job.id);
+            text(&mut line, "model", &job.model);
+            text(&mut line, "api", job.api.name());
+            field(&mut line, "max_attempts", job.max_attempts);
+            if terms != Terms::default() {
+                write_terms(&mut line, &terms);
+            }
+            text(&mut line, "body", &job.body);
+            line.push_str("}\n");
+            let event = Event::Added {
+                id: id(),
+                model: job.model.clone(),
+                api: job.api,
+                max_attempts: job.max_attempts,
+                terms,
+                content,
+            };
+            return self.append(&mut end, &line, event).map(drop);
+        };
+        if !same {
+            return Err(Error::new(
+                ErrorKind::JobChanged,
+                format!(
+                    "job \"{}\" is in {} with another model, API or body",
+                    job.id,
+                    self.path.display()
+                ),
+            ));
+        }
+        if max_attempts != job.max_attempts {
+            begin(&mut line, "max_attempts", &job.id);
+            field(&mut line, "max_attempts", job.max_attempts);
+            line.push_str("}\n");
+            let event = Event::MaxAttempts {
+                id: id(),
+                max_attempts: job.max_attempts,
+            };
+            self.append(&mut end, &line, event)?;
+            line.clear();
+        }
+        if (old.within_s, old.may_store) != (terms.within_s, terms.may_store) {
+            begin(&mut line, "terms", &job.id);
+            write_terms(&mut line, &terms);
+            line.push_str("}\n");
+            self.append(&mut end, &line, Event::Terms { id: id(), terms })?;
+        }
         Ok(())
     }
 
@@ -554,6 +787,72 @@ impl Log {
         )
     }
 
+    /// Jobs `jobs` are about to go to the provider at `url` as one batch;
+    /// its place in the state.
+    pub(super) fn submitting(
+        &self,
+        tag: &str,
+        model: &str,
+        url: &str,
+        jobs: &[usize],
+    ) -> Result<usize, Error> {
+        let ids: Vec<String> = {
+            let state = self.state();
+            jobs.iter().map(|&i| state.jobs[i].id.to_string()).collect()
+        };
+        let at = unix_now();
+        let mut line = String::from("{\"event\":\"submitting\"");
+        text(&mut line, "tag", tag);
+        text(&mut line, "model", model);
+        text(&mut line, "url", url);
+        field(&mut line, "at", at);
+        line.push_str(",\"jobs\":[");
+        for (n, id) in ids.iter().enumerate() {
+            if n > 0 {
+                line.push(',');
+            }
+            giong_json::write_str(&mut line, id);
+        }
+        line.push_str("]}\n");
+        let mut end = lock(&self.end);
+        let index = self.state().batches.len();
+        let event = Event::Submitting {
+            tag: tag.to_owned(),
+            model: model.to_owned(),
+            url: url.to_owned(),
+            at,
+            jobs: ids,
+        };
+        self.append(&mut end, &line, event)?;
+        Ok(index)
+    }
+
+    /// The provider has the batch `tag`, as `batch`.
+    pub(super) fn submitted(&self, tag: &str, batch: &str) -> Result<(), Error> {
+        let mut line = String::from("{\"event\":\"submitted\"");
+        text(&mut line, "tag", tag);
+        text(&mut line, "batch", batch);
+        line.push_str("}\n");
+        let (tag, batch) = (tag.to_owned(), batch.to_owned());
+        self.record(&line, Event::Submitted { tag, batch })
+    }
+
+    /// Nothing more comes from the batch `tag`.
+    pub(super) fn ended(&self, tag: &str) -> Result<(), Error> {
+        let mut line = String::from("{\"event\":\"ended\"");
+        text(&mut line, "tag", tag);
+        line.push_str("}\n");
+        self.record(&line, Event::Ended { tag: tag.into() })
+    }
+
+    /// The provider keeps nothing of the batch `tag`.
+    pub(super) fn deleted(&self, tag: &str) -> Result<(), Error> {
+        let mut line = String::from("{\"event\":\"deleted\"");
+        text(&mut line, "tag", tag);
+        line.push_str("}\n");
+        self.record(&line, Event::Deleted { tag: tag.into() })
+    }
+
     /// The `body` of the line at `at`: a job's request, or an answer.
     pub(super) fn body(&self, at: Span) -> Result<String, Error> {
         let bad =
@@ -596,8 +895,18 @@ fn text(line: &mut String, name: &str, value: &str) {
     giong_json::write_str(line, value);
 }
 
-fn field(line: &mut String, name: &str, value: u32) {
+fn field(line: &mut String, name: &str, value: impl std::fmt::Display) {
     line.push_str(&format!(",\"{name}\":{value}"));
+}
+
+fn write_terms(line: &mut String, t: &Terms) {
+    if t.within_s > 0 {
+        field(line, "at", t.at);
+        field(line, "finish_within_s", t.within_s);
+    }
+    if t.may_store {
+        line.push_str(",\"provider_may_store\":true");
+    }
 }
 
 /// Reads the log from its start: the run it holds, and where its last
@@ -652,8 +961,42 @@ fn parse(line: &[u8]) -> Result<Event, String> {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| format!("no \"{name}\""))
     };
+    let long = |name: &str| v.get(name).and_then(Value::as_u64);
+    let terms = || Terms {
+        at: long("at").unwrap_or(0),
+        within_s: long("finish_within_s").unwrap_or(0),
+        may_store: v.get("provider_may_store").and_then(Value::as_bool) == Some(true),
+    };
+    let event = string("event")?;
+    // A batch's lines are about its tag, the others about a job.
+    let tag = || string("tag").map(str::to_owned);
+    match event {
+        "submitting" => {
+            let jobs = v.get("jobs").and_then(Value::as_array);
+            let ids = jobs.and_then(|jobs| {
+                let ids = jobs.iter().map(|id| id.as_str().map(str::to_owned));
+                ids.collect::<Option<Vec<_>>>()
+            });
+            return Ok(Event::Submitting {
+                tag: tag()?,
+                model: string("model")?.to_owned(),
+                url: string("url")?.to_owned(),
+                at: long("at").ok_or("no \"at\"")?,
+                jobs: ids.ok_or("no \"jobs\"")?,
+            });
+        }
+        "submitted" => {
+            return Ok(Event::Submitted {
+                tag: tag()?,
+                batch: string("batch")?.to_owned(),
+            })
+        }
+        "ended" => return Ok(Event::Ended { tag: tag()? }),
+        "deleted" => return Ok(Event::Deleted { tag: tag()? }),
+        _ => {}
+    }
     let id = string("id")?.to_owned();
-    Ok(match string("event")? {
+    Ok(match event {
         "added" => {
             let job = Job {
                 id,
@@ -661,8 +1004,11 @@ fn parse(line: &[u8]) -> Result<Event, String> {
                 api: Api::from_name(string("api")?).ok_or("an unknown \"api\"")?,
                 body: string("body")?.to_owned(),
                 max_attempts: number("max_attempts")?,
+                finish_within: Duration::ZERO,
+                may_store: false,
             };
             Event::Added {
+                terms: terms(),
                 content: content(&job),
                 id: job.id,
                 model: job.model,
@@ -674,6 +1020,7 @@ fn parse(line: &[u8]) -> Result<Event, String> {
             id,
             max_attempts: number("max_attempts")?,
         },
+        "terms" => Event::Terms { id, terms: terms() },
         "answered" => Event::Answered {
             id,
             attempt: number("attempt")?,

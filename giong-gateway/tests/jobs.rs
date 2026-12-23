@@ -8,47 +8,23 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use giong::net::TcpListener;
 use giong_gateway::{
-    Answer, Api, Backend, Engine, ErrorKind, Gateway, Job, Jobs, Lane, Model, Price, Tokens,
+    Answer, Api, Backend, Engine, ErrorKind, Gateway, Job, Jobs, Lane, Model, Tokens,
 };
 use giong_http::client::Client;
 use giong_http::{Body, Request, Response, Server};
 use giong_json::Value;
 
-/// A folder of the test's own, removed when it ends.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("giong-jobs-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Dir(dir)
-    }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.0.join("jobs.jsonl")).unwrap()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run<F: Future<Output = ()>>(f: F) {
-    giong::block_on(async {
-        giong::time::timeout(Duration::from_secs(120), f)
-            .await
-            .expect("the test took over 120 s");
-    });
-}
+mod jobs_common;
+use jobs_common::{
+    accepted, any, ask, check, cost, message, prompt, records, run, text_of, tokens, Dir, PRICE,
+    RECORDS,
+};
 
 /// A mock provider that answers each request with what `f` makes of it.
 fn provider<F, Fut>(f: F) -> String
@@ -76,35 +52,6 @@ where
     url
 }
 
-/// The mock's answer on the Messages API.
-fn message(text: &str, t: Tokens) -> String {
-    let mut quoted = String::new();
-    giong_json::write_str(&mut quoted, text);
-    format!(
-        r#"{{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{{"type":"text","text":{quoted}}}],"stop_reason":"end_turn","usage":{{"input_tokens":{},"cache_creation_input_tokens":{},"cache_read_input_tokens":{},"output_tokens":{}}}}}"#,
-        t.input, t.cache_write, t.cache_read, t.output
-    )
-}
-
-fn tokens(input: u64, cache_write: u64, cache_read: u64, output: u64) -> Tokens {
-    let mut t = Tokens::default();
-    t.input = input;
-    t.cache_write = cache_write;
-    t.cache_read = cache_read;
-    t.output = output;
-    t
-}
-
-const PRICE: fn() -> Price = || Price::per_mtok(4.0, 20.0).cache(5.0, 0.2);
-
-fn cost(t: Tokens) -> f64 {
-    (t.input as f64 * 4.0
-        + t.cache_write as f64 * 5.0
-        + t.cache_read as f64 * 0.2
-        + t.output as f64 * 20.0)
-        / 1e6
-}
-
 fn gateway(url: &str, slots: u32) -> Gateway {
     Gateway::builder()
         .model(
@@ -115,24 +62,6 @@ fn gateway(url: &str, slots: u32) -> Gateway {
         )
         .build()
         .unwrap()
-}
-
-/// A request whose prompt is `text`, without a model.
-fn ask(text: &str) -> String {
-    format!(r#"{{"max_tokens":200,"messages":[{{"role":"user","content":"{text}"}}]}}"#)
-}
-
-fn prompt(body: &Value) -> String {
-    body["messages"][0]["content"].as_str().unwrap().to_owned()
-}
-
-fn text_of(answer: &Answer) -> String {
-    let v = giong_json::parse(answer.body()).unwrap();
-    v["content"][0]["text"].as_str().unwrap().to_owned()
-}
-
-fn any(_: &Answer) -> Result<(), String> {
-    Ok(())
 }
 
 #[test]
@@ -571,66 +500,7 @@ fn a_run_cut_off_goes_on_and_an_answer_is_paid_for_once() {
 
 // ------------------------------------------------------------- the trial
 
-const RECORDS: usize = 100;
 const SLOTS: u32 = 8;
-
-/// A made-up customer record: what the model reads, and what it should find.
-struct Record {
-    id: String,
-    text: String,
-    want: String,
-}
-
-/// The trial's records, always the same ones.
-fn records() -> Vec<Record> {
-    const FIRST: [&str; 8] = [
-        "Lan", "Minh", "Sofia", "Jonas", "Amara", "Kenji", "Olga", "Tariq",
-    ];
-    const LAST: [&str; 8] = [
-        "Tran", "Nguyen", "Rossi", "Berg", "Okoro", "Sato", "Ivanova", "Aziz",
-    ];
-    const CITY: [&str; 6] = ["Hanoi", "Turin", "Oslo", "Lagos", "Osaka", "Kazan"];
-    const TOPIC: [(&str, &str); 4] = [
-        ("billing", "was charged twice for one order"),
-        ("delivery", "waits for a parcel that is a week late"),
-        ("account", "cannot sign in after changing phones"),
-        ("product", "got a lamp whose switch does not work"),
-    ];
-    // SplitMix64, from a fixed seed.
-    let mut x = 20_261_223u64;
-    let mut pick = |n: usize| {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = x;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((z ^ (z >> 31)) % n as u64) as usize
-    };
-    (0..RECORDS)
-        .map(|i| {
-            let name = format!("{} {}", FIRST[pick(8)], LAST[pick(8)]);
-            let (city, (topic, story), order) =
-                (CITY[pick(6)], TOPIC[pick(4)], 10_000 + pick(90_000));
-            Record {
-                id: format!("record-{i:03}"),
-                text: format!("Note {i}: {name} from {city} {story}. Order {order}."),
-                want: format!(
-                    r#"{{"name":"{name}","city":"{city}","order":{order},"topic":"{topic}"}}"#
-                ),
-            }
-        })
-        .collect()
-}
-
-/// Whether `answer` has the structure asked for and every field right.
-fn check(answer: &Answer, want: &str) -> Result<(), String> {
-    let got = giong_json::parse(&text_of(answer)).map_err(|e| e.to_string())?;
-    let want = giong_json::parse(want).unwrap();
-    if got == want {
-        Ok(())
-    } else {
-        Err(format!("got {got:?}"))
-    }
-}
 
 /// The process of the trial that is killed: adds the 100 records and runs
 /// them. Started by the trial alone.
@@ -676,23 +546,6 @@ struct Trial {
     done: HashSet<usize>,
     /// Requests for one of those.
     wasted: Vec<usize>,
-}
-
-/// The IDs the run in `dir` has as accepted: each may be there once.
-fn accepted(dir: &Dir) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for line in dir
-        .log()
-        .split_inclusive('\n')
-        .filter(|l| l.ends_with('\n'))
-    {
-        let v = giong_json::parse(line).unwrap();
-        if v["event"] == "accepted" {
-            let id = v["id"].as_str().unwrap().to_owned();
-            assert!(ids.insert(id.clone()), "{id} was accepted twice");
-        }
-    }
-    ids
 }
 
 #[test]
