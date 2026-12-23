@@ -1496,6 +1496,31 @@ impl Driver {
         })
     }
 
+    /// Sets `bit` in `flag` once [`rest_long_waits`](Self::rest_long_waits)
+    /// is worth calling before a sleep.
+    ///
+    /// # Safety
+    ///
+    /// `flag` outlives the driver and stays where it is.
+    pub(crate) unsafe fn watch_waits(&mut self, flag: &std::cell::Cell<u8>, bit: u8) {
+        split!(self, d => {
+            // SAFETY: passed on from the caller.
+            unsafe { d.watch_waits(flag, bit) }
+        }, {
+            let _ = (flag, bit);
+        })
+    }
+
+    /// Puts stream receives at rest that have waited for long by now, a few
+    /// at a time, and says when to call again (see
+    /// `Uring::rest_long_waits`). Both on `observe::clock_ns`.
+    pub(crate) fn rest_long_waits(&mut self, now: u64) -> Option<u64> {
+        split!(self, d => d.rest_long_waits(now), {
+            let _ = now;
+            None
+        })
+    }
+
     /// Lets a multishot operation run out (see `Iocp::finish_multi`).
     #[cfg(windows)]
     pub(crate) fn finish_multi(&mut self, key: usize) {

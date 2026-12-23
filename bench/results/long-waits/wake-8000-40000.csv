@@ -1,0 +1,10 @@
+variant,round,conns,cpu_us_per_request,p50_us,p90_us,p99_us,late
+main,0,8000,64.59,190.10,261.30,417.40,0.00
+new,0,8000,69.98,197.50,296.70,456.50,0.00
+main again,0,8000,61.65,184.70,255.80,399.30,0.00
+new,1,8000,67.98,193.40,269.60,553.50,0.00
+main again,1,8000,65.34,205.20,291.10,857.50,0.00
+main,1,8000,66.77,194.20,292.40,1441.10,0.00
+# median main: cpu_us_per_request 65.7, p50_us 192.1, p90_us 276.9, p99_us 929.2, late 0.0
+# median new: cpu_us_per_request 69.0, p50_us 195.4, p90_us 283.1, p99_us 505.0, late 0.0
+# median main again: cpu_us_per_request 63.5, p50_us 194.9, p90_us 273.5, p99_us 628.4, late 0.0

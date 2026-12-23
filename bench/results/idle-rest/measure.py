@@ -11,6 +11,8 @@ SERVER is NAME=DRIVER:BINARY, with a bench-giong-web binary and `uring` or
 what the machine alone makes of it. Prints CSV, then the medians as comments.
 `memory` reads /proc/slabinfo, so it needs root and a machine with nothing
 else going on. HOLD names the bench/hold binary, WAKE the compiled wake.c.
+PROTOCOL=h2 speaks HTTP/2; SETTLE is how many seconds the connections of
+`memory` and `burst` are held before the second look (default 4).
 """
 
 import os
@@ -23,6 +25,8 @@ import time
 PORT = 3011
 HOLD = os.environ.get("HOLD", "bench/hold/target/release/bench-hold")
 WAKE = os.environ.get("WAKE", "./wake")
+H2 = os.environ.get("PROTOCOL") == "h2"
+SETTLE = float(os.environ.get("SETTLE", "4"))
 
 
 def rotated(names, by):
@@ -64,7 +68,8 @@ class Server:
 
 def hold(conns):
     """Opens the connections, one `GET /json` each, and keeps them."""
-    args = ["taskset", "-c", "2-3", HOLD, f"127.0.0.1:{PORT}", str(conns), "idle", "/json"]
+    mode = "h2-idle" if H2 else "idle"
+    args = ["taskset", "-c", "2-3", HOLD, f"127.0.0.1:{PORT}", str(conns), mode, "/json"]
     child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     for line in child.stdout:
         if "ready" in line:
@@ -101,7 +106,7 @@ def memory(variant, conns):
     time.sleep(1.5)
     resident, before = server.resident(), slabs()
     held = hold(conns)
-    time.sleep(4)
+    time.sleep(SETTLE)
     row = [(server.resident() - resident) / conns]
     after = slabs()
     row += [(after.get(name, 0) - before.get(name, 0)) / conns for name in WAITS]
@@ -116,6 +121,7 @@ def memory(variant, conns):
 def wake(variant, conns, period, secs):
     server = Server(variant, "1")
     args = ["taskset", "-c", "2-3", WAKE, str(PORT), str(conns), str(period), str(secs)]
+    args += ["h2"] * H2
     client = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     client.stdout.readline()
     time.sleep(2 * period / 1000)
@@ -134,7 +140,7 @@ def burst(variant, conns):
     time.sleep(1.5)
     cpu = [server.cpu_us()]
     held = hold(conns)
-    time.sleep(4)
+    time.sleep(SETTLE)
     cpu.append(server.cpu_us())
     held.kill()
     held.wait()
