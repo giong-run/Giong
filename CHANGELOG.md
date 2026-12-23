@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.35] - 2026-12-23
+
 `giong-gateway` gets a queue for AI work in bulk: `Jobs`, behind the new cargo feature `jobs`,
 off by default. A plain loop over a provider's API starts again after a crash, takes an unusable
 answer for a good one, and knows the price of a token but not of a usable answer. `Jobs` keeps
@@ -22,6 +24,24 @@ cut off while they were being answered: at most one for each slot. The providers
 mocks. The batch lanes have not run against the real APIs yet, so what they save in practice is
 not measured. The feature needs Rust 1.89, and without it the gateway is as fast as before. The
 rest is tests, CI and measured baselines: two tests that failed by chance no longer do.
+
+### Added
+
+- **giong-gateway**: `Jobs`, a queue for work in bulk, behind the new cargo feature `jobs`
+  (off by default; it needs Rust 1.89). A run lives in a folder: started again after a crash
+  it sends only what is left, an answer your closure turns down is asked for again, and the
+  report gives the cost of each accepted answer from the prices you set with `Model::price`
+  (`"price"` in the file). The jobs go through the gateway's own queue and slots, with rate
+  limits and a share of a fair queue of their own. New codes `GIONG-E4423` (the run's folder
+  cannot be used) and `GIONG-E4424` (a job ID used for other content).
+- **giong-gateway**: `Jobs` can send work that may wait through Anthropic's Message Batches API
+  and OpenAI's Batch API, at half the price of its tokens: `Backend::batch` (`"batch"` in the
+  file, off by default) and, for each job, `Job::finish_within` and `Job::provider_may_store`.
+  A run takes the realtime lane where its prompt cache makes that cheaper, cancels a batch in
+  time for its jobs' deadlines, finds a batch again whose submission a crash cut off instead of
+  sending it twice, and deletes it at the provider once its answers are recorded.
+  `Price::batch_factor` is what a batch costs of the usual price. New code `GIONG-E4425` (the
+  provider refused a whole batch).
 
 ## [1.6.34] - 2026-12-23
 
@@ -7709,7 +7729,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.34...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.35...HEAD
+[1.6.35]: https://github.com/giong-run/Giong/compare/v1.6.34...v1.6.35
 [1.6.34]: https://github.com/giong-run/Giong/compare/v1.6.33...v1.6.34
 [1.6.33]: https://github.com/giong-run/Giong/compare/v1.6.32...v1.6.33
 [1.6.32]: https://github.com/giong-run/Giong/compare/v1.6.31...v1.6.32
