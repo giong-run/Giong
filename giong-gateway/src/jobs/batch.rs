@@ -1,6 +1,6 @@
-//! The batch lane of a run: jobs sent through a provider's own batch API
-//! (Anthropic's Message Batches), watched until they are done, and taken
-//! up again after a crash.
+//! The batch lane of a run: jobs sent through a provider's own batch API,
+//! watched until they are done, and taken up again after a crash. What the
+//! providers do differently is in [`anthropic`] and [`openai`].
 //!
 //! One task for each model does it all ([`Jobs::batches`]): it fills
 //! batches from the jobs that may wait, asks after each, cancels one whose
@@ -10,6 +10,10 @@
 //! unknown end is looked for at the provider, by its tag, before its jobs
 //! go anywhere else ([`Jobs::find`]).
 
+mod anthropic;
+mod openai;
+
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use giong_http::client::StreamingResponse;
@@ -21,11 +25,11 @@ use crate::error::{Error, ErrorKind};
 use crate::front::{self, client, engine_error, read_whole};
 use crate::{cloud, route, scan, Backend, Engine, Inner};
 
-/// The most jobs in one batch, and the most bytes of them: under the
-/// provider's own limits (100,000 and 256 MB), so that a batch is held in
-/// memory while it is sent.
+/// The most jobs in one batch, and the most bytes of them: within the
+/// providers' own limits (Anthropic: 100,000 and 256 MB, OpenAI: 50,000 and
+/// 200 MB), and few enough bytes to hold in memory while they are sent.
 const MAX_JOBS: usize = 50_000;
-const MAX_BYTES: usize = 32 << 20;
+pub(super) const MAX_BYTES: usize = 32 << 20;
 /// A batch has jobs whose deadlines are at most this far apart, in seconds:
 /// it is canceled for the first of them.
 const SPREAD: u64 = 3600;
@@ -52,11 +56,40 @@ const GROUP_BYTES: usize = 4 << 20;
 const PROBE: u32 = 4;
 const PROBE_FROM: usize = 40;
 
-const PATH: &str = "/v1/messages/batches";
+/// Whether the batches of `engine` take jobs in `api`.
+pub(super) fn takes(engine: Engine, api: Api) -> bool {
+    match api {
+        Api::Messages => engine == Engine::Anthropic,
+        Api::ChatCompletions | Api::Responses => engine == Engine::OpenAi,
+    }
+}
 
-/// Whether a provider's batches take jobs in `api`.
-pub(super) fn takes(api: Api) -> bool {
-    api == Api::Messages
+/// How far a batch is.
+enum Progress {
+    /// Not done; whether it was canceled.
+    Running { ending: bool },
+    /// Done: where its results are, and what became of an item without one.
+    Ended { results: Vec<String>, rest: Rest },
+    /// The provider looked at it and will do none of it.
+    Rejected(Fault),
+}
+
+/// Why an item of an ended batch has no result.
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    /// Each has one, so the results were cut off on their way.
+    CutOff,
+    NotWorkedOn,
+    Canceled,
+}
+
+/// What a provider's list of batches says of one that was sent.
+enum Found {
+    /// It is there, under this ID.
+    Here(String),
+    /// Batches that may be it still run.
+    Perhaps,
+    Nowhere,
 }
 
 /// Why a step with the provider came to nothing.
@@ -71,6 +104,9 @@ enum Fault {
     Gone(Error),
     /// The provider will not do it.
     Refused(Error),
+    /// The provider holds as much of the account's work as it may, or would
+    /// with this batch.
+    Full(Error),
     /// The run cannot go on.
     Stop(Error),
 }
@@ -78,7 +114,11 @@ enum Fault {
 impl Fault {
     fn into_error(self) -> Error {
         match self {
-            Fault::Later { e, .. } | Fault::Gone(e) | Fault::Refused(e) | Fault::Stop(e) => e,
+            Fault::Later { e, .. }
+            | Fault::Gone(e)
+            | Fault::Refused(e)
+            | Fault::Full(e)
+            | Fault::Stop(e) => e,
         }
     }
 }
@@ -118,6 +158,11 @@ struct Watch<'a> {
 impl Watch<'_> {
     fn past_cutoff(&self) -> bool {
         unix_now() >= self.cutoff
+    }
+
+    /// Whether answers are still to come from it, as far as one can tell.
+    fn works(&self) -> bool {
+        self.given_up.is_none() && !self.open.ended
     }
 
     /// Looks again later: after a second, then twice as long each time, up
@@ -185,7 +230,8 @@ impl Jobs {
         let mut lost = 0;
         while !halt.stopped() {
             // First, since what it finds may go in the next batch.
-            self.look_at_all(line, halt, accept, &mut watches).await?;
+            self.look_at_all(line, halt, accept, &mut watches, &mut submits)
+                .await?;
             if submits.is_over() {
                 let started = Instant::now();
                 match self.fill(line, halt, &mut watches, &mut lost).await {
@@ -231,10 +277,14 @@ impl Jobs {
     ) -> Result<(), Fault> {
         while !halt.stopped() {
             let jobs = self.next_batch(line, halt);
-            let (Some(backend), false) = (line.batch, jobs.is_empty()) else {
+            let Some(&first) = jobs.first() else {
                 break;
             };
-            watches.push(self.submit(line, backend, jobs, lost).await?);
+            let api = self.log.state().order(first).api;
+            let Some(backend) = line.batch_backend(api) else {
+                break;
+            };
+            watches.push(self.submit(line, backend, api, jobs, lost).await?);
         }
         Ok(())
     }
@@ -247,6 +297,7 @@ impl Jobs {
         halt: &Halt,
         accept: &F,
         watches: &mut Vec<Watch<'_>>,
+        submits: &mut Pause,
     ) -> Result<(), Error>
     where
         F: Fn(&Answer) -> Result<(), String>,
@@ -266,6 +317,14 @@ impl Jobs {
                     continue;
                 }
                 Err(Fault::Later { e, after, .. }) => w.failed(started, after, e),
+                Err(Fault::Full(e)) => {
+                    if watches.iter().any(Watch::works) {
+                        // Room comes when one of these is done.
+                        submits.hit(started, Instant::now(), Some(MAX_PAUSE));
+                    } else if !line.halve_batches() {
+                        return Err(e);
+                    }
+                }
                 Err(Fault::Gone(e)) if w.open.id.is_some() => w.give_up(None, gone(line, &e)),
                 Err(fault) => return Err(fault.into_error()),
             }
@@ -273,8 +332,7 @@ impl Jobs {
         }
         // While the provider answers for others, jobs that are due wait no
         // longer for a batch that it says nothing of.
-        let works = |w: &Watch<'_>| w.given_up.is_none() && !w.open.ended;
-        if watches.iter().any(works) {
+        if watches.iter().any(Watch::works) {
             for w in watches.iter_mut() {
                 if w.given_up.is_some() && w.past_cutoff() {
                     w.given_up = None;
@@ -294,7 +352,7 @@ impl Jobs {
                 .model
                 .backends
                 .iter()
-                .find(|b| b.url == *open.url && b.engine == Engine::Anthropic);
+                .find(|b| b.url == *open.url && b.engine.is_cloud());
             match backend {
                 Some(backend) => watches.push(self.watch(backend, open)),
                 None if open.ended => {}
@@ -303,7 +361,7 @@ impl Jobs {
                         ErrorKind::Config,
                         format!(
                             "model \"{}\": the run has a batch at {} (tag {}), and no backend of \
-                             the model is there now, of the engine anthropic: give it back, so \
+                             the model with the provider's engine is there now: give it back, so \
                              that the answers can be had",
                             line.model.name, open.url, open.tag
                         ),
@@ -363,7 +421,10 @@ impl Jobs {
             return Ok(());
         }
         let order = self.log.state().order(first);
-        let cached = line.model.backends.iter().any(|b| b.cache_hints) || {
+        // OpenAI's prompt cache needs no one to ask for it.
+        let backends = &line.model.backends;
+        let on = |b: &Backend| b.cache_hints || b.engine == Engine::OpenAi;
+        let cached = backends.iter().any(on) || {
             let at = order.added;
             let body = self.on_disk(move |log| log.body(at)).await?;
             body.contains("\"cache_control\"")
@@ -404,8 +465,8 @@ impl Jobs {
         halt.changed.notify_waiters();
     }
 
-    /// The jobs of the next batch, those with the nearest deadline first;
-    /// none when no job waits for one.
+    /// The jobs of the next batch, with deadlines near each other; none when
+    /// no job waits for one.
     fn next_batch(&self, line: &Line<'_>, halt: &Halt) -> Vec<usize> {
         if line.to_batch.borrow().is_empty() {
             return Vec::new();
@@ -416,17 +477,30 @@ impl Jobs {
         let state = self.log.state();
         let mut waiting = line.to_batch.borrow_mut();
         let deadline = |job: usize| state.terms(job).deadline().unwrap_or(0);
-        waiting.sort_by_key(|&job| deadline(job));
+        // A batch has jobs of one API and one name of the model.
+        let kind = |job: usize| {
+            let order = state.order(job);
+            (order.api, order.model)
+        };
+        waiting.sort_by_cached_key(|&job| {
+            let (api, model) = kind(job);
+            (api.name(), model, deadline(job))
+        });
         let Some(&first) = waiting.first() else {
             return Vec::new();
         };
         let last = deadline(first).saturating_add(SPREAD);
-        let mut bytes = 0;
-        let fits = waiting.iter().take(MAX_JOBS).take_while(|&&job| {
-            bytes += state.order(job).added.len;
-            job == first || (bytes <= MAX_BYTES && deadline(job) <= last)
-        });
-        let n = fits.count();
+        let first_kind = kind(first);
+        let (mut n, mut bytes) = (0, 0);
+        for &job in waiting.iter().take(MAX_JOBS) {
+            let more = bytes + state.order(job).added.len;
+            let fits = more <= line.batch_bytes.get() && deadline(job) <= last;
+            if job != first && !(fits && kind(job) == first_kind) {
+                break;
+            }
+            (n, bytes) = (n + 1, more);
+        }
+        line.last_batch.set(bytes);
         let rest = waiting.split_off(n);
         std::mem::replace(&mut *waiting, rest)
     }
@@ -436,24 +510,22 @@ impl Jobs {
         &self,
         line: &Line<'a>,
         backend: &'a Backend,
+        api: Api,
         jobs: Vec<usize>,
         lost: &mut u32,
     ) -> Result<Watch<'a>, Fault> {
         let tag = format!("{:016x}", route::random_key());
-        let mut body = String::from("{\"requests\":[");
+        let mut body = String::new();
         for (n, &job) in jobs.iter().enumerate() {
             let order = self.log.state().order(job);
             let at = order.added;
             let request = self.on_disk(move |log| log.body(at)).await?;
-            let request = as_sent(backend, &order.model, &request)?;
-            if n > 0 {
-                body.push(',');
+            let request = as_sent(backend, &order.model, api, &request)?;
+            match backend.engine {
+                Engine::OpenAi => openai::add_item(&mut body, &tag, n, api, &request),
+                _ => anthropic::add_item(&mut body, &tag, n, &request),
             }
-            body.push_str(&format!("{{\"custom_id\":\"{tag}-{n}\",\"params\":"));
-            body.push_str(&request);
-            body.push('}');
         }
-        body.push_str("]}");
         let index = {
             let (tag, model, url) = (tag.clone(), line.model.name.clone(), backend.url.clone());
             let jobs = jobs.clone();
@@ -475,17 +547,9 @@ impl Jobs {
             ended: false,
         };
         let mut watch = self.watch(backend, open);
-        let sent = match ask(backend, "POST", PATH, Some(body)).await {
-            Ok(answer) => read_json(answer, backend).await,
-            Err(e) => Err(e),
-        };
-        let id = match sent {
-            Ok(v) => batch_id(&v).map_err(|e| Fault::Later {
-                e,
-                after: None,
-                maybe: true,
-            }),
-            Err(e) => Err(e),
+        let id = match backend.engine {
+            Engine::OpenAi => openai::submit(backend, &tag, api, body).await,
+            _ => anthropic::submit(backend, body).await,
         };
         match id {
             Ok(id) => {
@@ -508,15 +572,7 @@ impl Jobs {
                 self.end(&mut watch).await?;
                 line.to_batch.borrow_mut().extend(jobs);
                 Err(match fault {
-                    Fault::Gone(e) | Fault::Refused(e) => Fault::Stop(Error::new(
-                        ErrorKind::BatchRefused,
-                        format!(
-                            "model \"{}\": a batch of {} jobs: {}",
-                            line.model.name,
-                            watch.open.jobs.len(),
-                            e.detail()
-                        ),
-                    )),
+                    Fault::Gone(e) | Fault::Refused(e) => refused(line, &watch, &e),
                     other => other,
                 })
             }
@@ -546,26 +602,21 @@ impl Jobs {
             self.send_again(line, halt, w);
             return Ok(false);
         };
-        let path = format!("{PATH}/{id}");
-        let state = match ask(w.backend, "GET", &path, None).await {
-            Ok(answer) => read_json(answer, w.backend).await?,
-            // Its answers cannot be had any more, and its jobs are due.
-            Err(Fault::Gone(_)) if w.past_cutoff() => Value::Null,
-            Err(e) => return Err(e),
+        let progress = match w.backend.engine {
+            Engine::OpenAi => openai::progress(w.backend, &id).await,
+            _ => anthropic::progress(w.backend, &id).await,
         };
-        let status = state.get("processing_status").and_then(Value::as_str);
         let mut stop = None;
-        match status {
-            Some("ended") => {
-                stop = self.collect(line, halt, accept, w, &id).await?;
-            }
-            None if state == Value::Null => {}
-            _ => {
-                let ending = state.get("cancel_initiated_at").and_then(Value::as_str);
-                if w.past_cutoff() && !w.canceled && ending.is_none() {
-                    match ask(w.backend, "POST", &format!("{path}/cancel"), None).await {
+        match progress {
+            Ok(Progress::Running { ending }) => {
+                if w.past_cutoff() && !w.canceled && !ending {
+                    let canceled = match w.backend.engine {
+                        Engine::OpenAi => openai::cancel(w.backend, &id).await,
+                        _ => anthropic::cancel(w.backend, &id).await,
+                    };
+                    match canceled {
                         // Refused: it ended just now, as the next look says.
-                        Ok(_) | Err(Fault::Gone(_) | Fault::Refused(_)) => w.canceled = true,
+                        Ok(()) | Err(Fault::Gone(_) | Fault::Refused(_)) => w.canceled = true,
                         Err(e) => return Err(e),
                     }
                     w.soon();
@@ -573,6 +624,20 @@ impl Jobs {
                 w.wait();
                 return Ok(true);
             }
+            Ok(Progress::Ended { results, rest }) => {
+                stop = self.collect(line, halt, accept, w, results, rest).await?;
+            }
+            Ok(Progress::Rejected(fault)) => {
+                self.end(w).await?;
+                self.send_again(line, halt, w);
+                return Err(match fault {
+                    Fault::Refused(e) => refused(line, w, &e),
+                    other => other,
+                });
+            }
+            // Its answers cannot be had any more, and its jobs are due.
+            Err(Fault::Gone(_)) if w.past_cutoff() => {}
+            Err(e) => return Err(e),
         }
         self.end(w).await?;
         self.send_again(line, halt, w);
@@ -620,89 +685,67 @@ impl Jobs {
 
     /// Looks for a batch whose sending came to an unknown end. `false` when
     /// the provider never got it, or it can be waited for no longer.
-    ///
-    /// The provider's list tells of a batch when it was made and how many
-    /// requests it has, but not its tag: that is in the results alone. So
-    /// each batch that may be this one is waited for.
     async fn find(&self, w: &mut Watch<'_>) -> Result<bool, Fault> {
         let settled = Instant::now() >= w.settled;
         let since = w.open.at.saturating_sub(CLOCK_SKEW);
-        let mut running = false;
-        let mut path = format!("{PATH}?limit=100");
-        loop {
-            let page = read_json(ask(w.backend, "GET", &path, None).await?, w.backend).await?;
-            let batches = page.get("data").and_then(Value::as_array);
-            // The newest come first.
-            let mut older = false;
-            for b in batches.into_iter().flatten() {
-                let made = b.get("created_at").and_then(Value::as_str);
-                if made.and_then(seconds).is_some_and(|t| t < since) {
-                    older = true;
-                    break;
-                }
-                let id = batch_id(b)?;
-                if requests(b) != w.open.jobs.len() as u64
-                    || w.others.contains(&id)
-                    || self.log.state().knows_batch(&id)
-                {
-                    continue;
-                }
-                if b.get("processing_status").and_then(Value::as_str) != Some("ended") {
-                    running = true;
-                    continue;
-                }
-                if has_tag(w.backend, &id, &w.open.tag).await? {
-                    self.known(w, id).await?;
-                    w.soon();
-                    return Ok(true);
-                }
-                w.others.push(id);
+        let found = match w.backend.engine {
+            Engine::OpenAi => openai::find(w.backend, &w.open.tag, since).await?,
+            _ => {
+                let known = |id: &str| self.log.state().knows_batch(id);
+                let n = w.open.jobs.len() as u64;
+                anthropic::find(w.backend, &w.open.tag, since, n, &known, &mut w.others).await?
             }
-            let more = page.get("has_more").and_then(Value::as_bool) == Some(true);
-            match page.get("last_id").and_then(Value::as_str) {
-                Some(last) if more && !older && is_id(last) => {
-                    path = format!("{PATH}?limit=100&after_id={last}");
-                }
-                _ => break,
+        };
+        let perhaps = match found {
+            Found::Here(id) => {
+                self.known(w, id).await?;
+                w.soon();
+                return Ok(true);
             }
-        }
-        if w.past_cutoff() || (settled && !running) {
+            Found::Perhaps => true,
+            Found::Nowhere => false,
+        };
+        if w.past_cutoff() || (settled && !perhaps) {
             return Ok(false);
         }
         w.wait();
-        if !running {
+        if !perhaps {
             w.due = w.settled;
         }
         Ok(true)
     }
 
-    /// Records the results of the ended batch `id`, but for those recorded
-    /// before a crash. An error that is every job's, if one was among them.
+    /// Records the results of an ended batch, but for those recorded before a
+    /// crash. An error that is every job's, if one was among them.
     async fn collect<F>(
         &self,
         line: &Line<'_>,
         halt: &Halt,
         accept: &F,
         w: &Watch<'_>,
-        id: &str,
+        results: Vec<String>,
+        rest: Rest,
     ) -> Result<Option<Error>, Fault>
     where
         F: Fn(&Answer) -> Result<(), String>,
     {
-        let path = format!("{PATH}/{id}/results");
-        let mut results = match ask(w.backend, "GET", &path, None).await {
-            Ok(answer) => Lines::new(answer, w.backend),
-            Err(Fault::Gone(_)) if w.past_cutoff() => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let mut results = Lines::new(w.backend, results);
         let mut stop = None;
         let mut group = Vec::new();
         let mut bytes = 0;
         let mut had = 0;
         loop {
-            let result = results.next().await?;
+            let result = match results.next().await {
+                // What there is no more is not waited for by jobs that are due.
+                Err(Fault::Gone(_)) if w.past_cutoff() => None,
+                other => other?,
+            };
             if let Some(result) = &result {
-                let Some((n, item)) = item(result, &w.open.tag)? else {
+                let read = match w.backend.engine {
+                    Engine::OpenAi => openai::item(result, &w.open.tag)?,
+                    _ => anthropic::item(result, &w.open.tag)?,
+                };
+                let Some((n, item)) = read else {
                     continue;
                 };
                 let Some(&job) = w.open.jobs.get(n) else {
@@ -725,20 +768,28 @@ impl Jobs {
                 break;
             }
         }
-        if halt.stopped() && results.at_end().is_none() {
+        if halt.stopped() && !results.at_end() {
             // The rest is for the next run.
             return Err(Fault::Stop(Error::new(
                 ErrorKind::EngineFailed,
                 "the run stopped while a batch's results came in",
             )));
         }
-        if had < w.open.jobs.len() && !w.past_cutoff() {
-            // Every item has a result, if only that it expired: the rest was
-            // cut off, and may well be charged.
+        if rest == Rest::CutOff && had < w.open.jobs.len() && !w.past_cutoff() {
+            // The rest was cut off, and may well be charged.
             return Err(no_sense(
                 w.backend,
                 "fewer results than the batch has items",
             ));
+        }
+        if rest == Rest::Canceled && stop.is_none() {
+            let left: Vec<_> = {
+                let state = self.log.state();
+                let jobs = w.waiting.iter().copied();
+                let left = jobs.filter(|&job| state.is_in_batch(job, w.open.index));
+                left.map(|job| (job, Item::Canceled)).collect()
+            };
+            self.take_results(line, accept, w, left, &mut stop).await?;
         }
         Ok(stop)
     }
@@ -805,8 +856,12 @@ impl Jobs {
         let Some(id) = &w.open.id else {
             return Ok(false);
         };
-        match ask(w.backend, "DELETE", &format!("{PATH}/{id}"), None).await {
-            Ok(_) | Err(Fault::Gone(_)) => {
+        let deleted = match w.backend.engine {
+            Engine::OpenAi => openai::delete(w.backend, id).await,
+            _ => anthropic::delete(w.backend, id).await,
+        };
+        match deleted {
+            Ok(()) | Err(Fault::Gone(_)) => {
                 let tag = w.open.tag.clone();
                 self.on_disk(move |log| {
                     log.deleted(&tag)?;
@@ -829,8 +884,8 @@ fn gone(line: &Line<'_>, e: &Error) -> Error {
     Error::new(
         ErrorKind::EngineFailed,
         format!(
-            "model \"{}\": {}: the key may be of another workspace than the one the batch was sent \
-             with, or the batch was deleted there; its jobs wait for it until 30 minutes before \
+            "model \"{}\": {}: the key may be of another workspace or project than the one the batch \
+             was sent with, or the batch was deleted there; its jobs wait for it until 30 minutes before \
              their time is up, so to send them again now, add them with a shorter finish_within",
             line.model.name,
             e.detail()
@@ -838,11 +893,24 @@ fn gone(line: &Line<'_>, e: &Error) -> Error {
     )
 }
 
+/// `GIONG-E4425`, with what the provider said.
+fn refused(line: &Line<'_>, w: &Watch<'_>, e: &Error) -> Fault {
+    Fault::Stop(Error::new(
+        ErrorKind::BatchRefused,
+        format!(
+            "model \"{}\": a batch of {} jobs: {}",
+            line.model.name,
+            w.open.jobs.len(),
+            e.detail()
+        ),
+    ))
+}
+
 /// A job's body as an item of a batch: what the realtime lane would send.
-fn as_sent(backend: &Backend, name: &str, body: &str) -> Result<String, Error> {
+fn as_sent(backend: &Backend, name: &str, api: Api, body: &str) -> Result<String, Error> {
     let bad = |why: String| Error::new(ErrorKind::JobLogUnavailable, why);
     let scanned = scan::scan(body.as_bytes()).map_err(|e| bad(e.detail.to_owned()))?;
-    let sent = front::for_engine(backend, name, "/v1/messages", body.as_bytes(), &scanned);
+    let sent = front::for_engine(backend, name, api.path(), body.as_bytes(), &scanned);
     String::from_utf8(sent).map_err(|e| bad(e.to_string()))
 }
 
@@ -852,18 +920,19 @@ async fn ask(
     backend: &Backend,
     method: &str,
     path: &str,
-    body: Option<String>,
+    body: Option<(&str, Vec<u8>)>,
 ) -> Result<StreamingResponse, Fault> {
     let url = format!("{}{path}", backend.url);
-    let mut req = client()
-        .request(method, &url)
-        .header("anthropic-version", cloud::ANTHROPIC_VERSION);
+    let mut req = client().request(method, &url);
+    if cloud::needs_version(backend.engine, path) {
+        req = req.header("anthropic-version", cloud::ANTHROPIC_VERSION);
+    }
     if let Some(key) = &backend.upstream_key {
-        let form = cloud::KeyForm::of(backend.engine, PATH);
+        let form = cloud::KeyForm::of(backend.engine, path);
         req = key.with(|key| form.put(req, key));
     }
-    if let Some(body) = body {
-        req = req.json(body);
+    if let Some((kind, body)) = body {
+        req = req.header("content-type", kind).body(body);
     }
     let answer = req.send_streaming().await.map_err(|e| Fault::Later {
         e: engine_error(&url, &e),
@@ -938,118 +1007,57 @@ fn is_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && id.bytes().all(plain)
 }
 
-fn batch_id(batch: &Value) -> Result<String, Error> {
-    match batch.get("id").and_then(Value::as_str) {
+/// The ID of a batch or a file, as an answer has it.
+fn batch_id(v: &Value) -> Result<String, Fault> {
+    match v.get("id").and_then(Value::as_str) {
         Some(id) if is_id(id) => Ok(id.to_owned()),
-        _ => Err(Error::new(
-            ErrorKind::EngineFailed,
-            "the provider told of a batch without an ID",
-        )),
+        _ => Err(Fault::Later {
+            e: Error::new(
+                ErrorKind::EngineFailed,
+                "the provider answered without an \"id\"",
+            ),
+            after: None,
+            maybe: true,
+        }),
     }
 }
 
-/// How many requests a batch has.
-fn requests(batch: &Value) -> u64 {
-    let counts = batch.get("request_counts").and_then(Value::as_object);
-    let each = counts.into_iter().flat_map(|c| c.values());
-    each.filter_map(Value::as_u64).sum()
-}
-
-/// Whether the results of the ended batch `id` have the tag `tag`.
-async fn has_tag(backend: &Backend, id: &str, tag: &str) -> Result<bool, Fault> {
-    let path = format!("{PATH}/{id}/results");
-    let mut results = match ask(backend, "GET", &path, None).await {
-        Ok(answer) => Lines::new(answer, backend),
-        Err(Fault::Gone(_) | Fault::Refused(_)) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    // Every item of a batch of this run has it.
-    match results.next().await? {
-        Some(line) => Ok(item(&line, tag)?.is_some()),
-        None => Ok(false),
-    }
-}
-
-/// One line of a batch's results: the item's number and what came of it;
-/// `None` for an item without the tag.
-fn item(line: &[u8], tag: &str) -> Result<Option<(usize, Item)>, Error> {
-    let wrong = |what: &str| {
-        Error::new(
-            ErrorKind::EngineFailed,
-            format!("a line of a batch's results {what}"),
-        )
-    };
-    let v = giong_json::parse_bytes(line).map_err(|_| wrong("is not JSON"))?;
-    let n = v
-        .get("custom_id")
-        .and_then(Value::as_str)
-        .and_then(|id| id.strip_prefix(tag)?.strip_prefix('-')?.parse().ok());
-    let Some(n) = n else {
-        return Ok(None);
-    };
-    let kind = v.pointer("/result/type").and_then(Value::as_str);
-    let item = match kind {
-        Some("succeeded") => match v.pointer("/result/message") {
-            Some(message) => Item::Answered(giong_json::to_string(message)),
-            None => return Err(wrong("has no message")),
-        },
-        Some("errored") => {
-            let text = |path: &str| v.pointer(path).and_then(Value::as_str);
-            let kind = text("/result/error/error/type").unwrap_or("error");
-            let message = text("/result/error/error/message").unwrap_or_default();
-            let short: String = message.chars().take(400).collect();
-            let why = format!("the provider answered {kind}: {short}");
-            match kind {
-                "invalid_request_error" | "request_too_large" => Item::Refused(why),
-                "authentication_error"
-                | "permission_error"
-                | "billing_error"
-                | "not_found_error" => Item::Stop(why),
-                _ => Item::Failed(why),
-            }
-        }
-        Some("canceled") => Item::Canceled,
-        Some("expired") => Item::Expired,
-        _ => return Err(wrong("has a type of result this version does not know")),
-    };
-    Ok(Some((n, item)))
-}
-
-/// The lines of an answer, as they come.
+/// The lines of the files at `paths`, one after the other, as they come.
 struct Lines<'a> {
-    answer: StreamingResponse,
     backend: &'a Backend,
+    paths: VecDeque<String>,
+    answer: Option<StreamingResponse>,
     buf: Vec<u8>,
     /// Where the next line starts, and how far there is no newline.
     at: usize,
     seen: usize,
-    ended: bool,
 }
 
 impl<'a> Lines<'a> {
-    fn new(answer: StreamingResponse, backend: &'a Backend) -> Lines<'a> {
+    fn new(backend: &'a Backend, paths: Vec<String>) -> Lines<'a> {
         Lines {
-            answer,
             backend,
+            paths: paths.into(),
+            answer: None,
             buf: Vec::new(),
             at: 0,
             seen: 0,
-            ended: false,
         }
     }
 
-    /// `Some` once the last line was given out.
-    fn at_end(&self) -> Option<()> {
-        (self.ended && self.at >= self.buf.len()).then_some(())
+    /// Whether the last line was given out.
+    fn at_end(&self) -> bool {
+        self.answer.is_none() && self.paths.is_empty() && self.at >= self.buf.len()
     }
 
     /// The next line that is not empty, without its newline.
     async fn next(&mut self) -> Result<Option<Vec<u8>>, Fault> {
-        loop {
+        while !self.at_end() {
             let newline = self.buf[self.seen..].iter().position(|&b| b == b'\n');
             let end = match newline {
                 Some(i) => self.seen + i,
-                None if self.ended => self.buf.len(),
+                // The file's last line may have none.
+                None if self.answer.is_none() && self.at < self.buf.len() => self.buf.len(),
                 None => {
                     self.seen = self.buf.len();
                     self.fill().await?;
@@ -1062,10 +1070,8 @@ impl<'a> Lines<'a> {
             if !line.is_empty() {
                 return Ok(Some(line));
             }
-            if self.at_end().is_some() {
-                return Ok(None);
-            }
         }
+        Ok(None)
     }
 
     async fn fill(&mut self) -> Result<(), Fault> {
@@ -1078,96 +1084,35 @@ impl<'a> Lines<'a> {
                 format!("a line of a batch's results has more than {MAX_LINE} bytes"),
             )));
         }
-        let piece = self.answer.chunk().await.map_err(|e| Fault::Later {
+        let Some(answer) = &mut self.answer else {
+            if let Some(path) = self.paths.pop_front() {
+                self.answer = Some(ask(self.backend, "GET", &path, None).await?);
+            }
+            return Ok(());
+        };
+        let piece = answer.chunk().await.map_err(|e| Fault::Later {
             e: engine_error(&self.backend.url, &e),
             after: None,
             maybe: true,
         })?;
         match piece {
             Some(piece) => self.buf.extend_from_slice(&piece),
-            None => self.ended = true,
+            None => self.answer = None,
         }
         Ok(())
     }
 }
 
-/// An RFC 3339 time as seconds since 1970.
-fn seconds(time: &str) -> Option<u64> {
-    let b = time.as_bytes();
-    let n = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
-    // Days since 1970 in the Gregorian calendar, with years from March on.
-    let y = if m <= 2 { y - 1 } else { y };
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * ((m + 9) % 12) + 2) / 5 + d - 719_469;
-    let mut t = days * 86_400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?;
-    let zone = &time[19..];
-    let zone = &zone[zone.find(['Z', 'z', '+', '-'])?..];
-    if let Some(sign) = zone.strip_prefix(['+', '-']) {
-        let (h, m) = sign.split_once(':')?;
-        let off = h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60;
-        t += if zone.starts_with('+') { -off } else { off };
-    }
-    u64::try_from(t).ok()
+/// The number of the item `custom_id` of the batch `tag`; `None` for
+/// another batch's.
+fn number(result: &Value, tag: &str) -> Option<usize> {
+    let id = result.get("custom_id")?.as_str()?;
+    id.strip_prefix(tag)?.strip_prefix('-')?.parse().ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times_are_read() {
-        for (time, want) in [
-            ("1970-01-01T00:00:00Z", Some(0)),
-            ("2024-09-24T18:37:24.100435Z", Some(1_727_203_044)),
-            ("2024-02-29T23:59:59Z", Some(1_709_251_199)),
-            ("2024-03-01T00:00:00Z", Some(1_709_251_200)),
-            ("2026-12-23T08:00:00+07:00", Some(1_797_987_600)),
-            ("2026-12-22T20:00:00.5-05:00", Some(1_797_987_600)),
-            ("2024-09-24", None),
-            ("2024-09-24T18:37:24", None),
-            ("not a time, but long enough", None),
-        ] {
-            assert_eq!(seconds(time), want, "{time}");
-        }
-    }
-
-    #[test]
-    fn a_result_says_what_becomes_of_the_job() {
-        let read = |result: &str| {
-            let line = format!(r#"{{"custom_id":"ab12-7","result":{result}}}"#);
-            item(line.as_bytes(), "ab12")
-        };
-        let errored = |kind: &str| {
-            read(&format!(
-                r#"{{"type":"errored","error":{{"type":"error","error":{{"type":"{kind}","message":"why"}}}}}}"#
-            ))
-            .unwrap()
-            .unwrap()
-            .1
-        };
-        assert_eq!(
-            read(r#"{"type":"succeeded","message":{"id":"m","n":1.50}}"#).unwrap(),
-            Some((7, Item::Answered(r#"{"id":"m","n":1.50}"#.into())))
-        );
-        assert_eq!(
-            read(r#"{"type":"expired"}"#).unwrap(),
-            Some((7, Item::Expired))
-        );
-        assert_eq!(
-            read(r#"{"type":"canceled"}"#).unwrap(),
-            Some((7, Item::Canceled))
-        );
-        assert!(matches!(errored("invalid_request_error"), Item::Refused(w) if w.contains("why")));
-        assert!(matches!(errored("api_error"), Item::Failed(_)));
-        assert!(matches!(errored("overloaded_error"), Item::Failed(_)));
-        assert!(matches!(errored("not_found_error"), Item::Stop(_)));
-        assert!(read(r#"{"type":"new"}"#).is_err());
-        for other in ["ab1-7", "ab123-7", "ab12-x", "ab12"] {
-            let line = format!(r#"{{"custom_id":"{other}","result":{{"type":"expired"}}}}"#);
-            assert_eq!(item(line.as_bytes(), "ab12").unwrap(), None, "{other}");
-        }
-    }
+fn wrong_line(what: &str) -> Error {
+    Error::new(
+        ErrorKind::EngineFailed,
+        format!("a line of a batch's results {what}"),
+    )
 }
