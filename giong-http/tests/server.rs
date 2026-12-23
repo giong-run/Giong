@@ -7,6 +7,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1917,6 +1919,82 @@ fn large_bodies_received_straight_into_the_buffer_are_charged_as_they_arrive() {
     assert_eq!(a.reply().text(), "got 200000");
 }
 
+/// Writes down what `/proc/net/tcp` says of one socket of this process, for
+/// a test that has to tell a server that acts late from a kernel that
+/// delivers late: its state (`01` is established, others are closed), the
+/// bytes it has not had acknowledged, and its timer (`01` retransmits, `04`
+/// probes a closed window) with how often that has fired in a row.
+#[cfg(target_os = "linux")]
+struct SocketLog {
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<(Instant, String)>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl SocketLog {
+    /// Looks at the socket from `local` to `remote` ten times a second.
+    fn watch(local: SocketAddr, remote: SocketAddr) -> SocketLog {
+        let hex = |addr: SocketAddr| match addr {
+            SocketAddr::V4(a) => {
+                format!(
+                    "{:08X}:{:04X}",
+                    u32::from_ne_bytes(a.ip().octets()),
+                    a.port()
+                )
+            }
+            SocketAddr::V6(_) => unreachable!("the tests' servers listen on 127.0.0.1"),
+        };
+        let ends = [hex(local), hex(remote)];
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (stopped, log) = (stop.clone(), seen.clone());
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+                let socket = table.lines().find_map(|line| {
+                    let mut fields = line.split_whitespace().skip(1);
+                    let is = fields.next()? == ends[0] && fields.next()? == ends[1];
+                    let mut field = |name: &str| Some(format!("{name} {} ", fields.next()?));
+                    is.then_some(())?;
+                    Some(
+                        field("state")?
+                            + &field("unsent:unread")?
+                            + &field("timer")?
+                            + &field("fired")?,
+                    )
+                });
+                let socket = socket.unwrap_or_else(|| "gone".into());
+                log.lock().unwrap().push((Instant::now(), socket));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        SocketLog {
+            stop,
+            seen,
+            thread: Some(thread),
+        }
+    }
+
+    /// Everything seen, one line a look, with the time since `start`.
+    fn since(&self, start: Instant) -> String {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .map(|(at, line)| format!("{:?}: {line}\n", at.saturating_duration_since(start)))
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SocketLog {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The write timeout counts from the last progress of a write, not from its
 /// start: a large answer to a client that keeps reading, slowly, goes out
 /// whole even when that takes far longer than the timeout. A client that
@@ -1931,13 +2009,23 @@ fn the_write_timeout_counts_from_the_last_progress() {
     // Read the whole answer: the head, then `LEN` bytes of body.
     let read_all = |pace: Option<Duration>| {
         let mut c = server.client();
+        #[cfg(target_os = "linux")]
+        let sending = SocketLog::watch(server.addr, c.stream.local_addr().unwrap());
         c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
         let start = Instant::now();
+        // When the longest wait for more bytes began, and how long it was.
+        let mut longest = (Duration::ZERO, Duration::ZERO);
         let mut got = 0usize;
         let mut buf = vec![0u8; 256 * 1024];
         let mut paced = 0;
         loop {
-            match c.stream.read(&mut buf) {
+            let asked = start.elapsed();
+            let read = c.stream.read(&mut buf);
+            let waited = start.elapsed() - asked;
+            if waited > longest.1 {
+                longest = (asked, waited);
+            }
+            match read {
                 Ok(0) | Err(_) => break,
                 Ok(n) => got += n,
             }
@@ -1952,7 +2040,22 @@ fn the_write_timeout_counts_from_the_last_progress() {
                 break;
             }
         }
-        (got, start.elapsed())
+        let took = start.elapsed();
+        if got <= LEN {
+            // #1105: which side was late? A server that has closed no longer
+            // shows as established, however long the kernel then takes to
+            // deliver what it had accepted.
+            eprintln!(
+                "the longest wait for bytes began at {:?} and took {:?}",
+                longest.0, longest.1
+            );
+            #[cfg(target_os = "linux")]
+            eprintln!(
+                "the server's socket (/proc/net/tcp):\n{}",
+                sending.since(start)
+            );
+        }
+        (got, took)
     };
     // About 10 MB a second: some seconds for the part that does not fit in
     // the sockets' buffers, well past the 1 s timeout. The timeout leaves

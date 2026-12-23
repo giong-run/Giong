@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong::error::Code;
 use giong::observe::{self, Source};
@@ -1544,6 +1544,62 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
     });
 }
 
+/// Whether a `slow_requests` answer about `GET /fast` blames the holds of
+/// `GET /report` for them; otherwise what is wrong with it.
+fn names_the_report(answer: &Value) -> Result<(), &'static str> {
+    let check = |right: bool, wrong| if right { Ok(()) } else { Err(wrong) };
+    check(
+        answer["routes"].as_array().unwrap().len() == 1,
+        "not one route",
+    )?;
+    let fast = route(answer, "GET /fast");
+    let verdict = &fast["verdict"];
+    check(
+        verdict["cause"] == "worker_blocked",
+        "the cause is not worker_blocked",
+    )?;
+    check(
+        verdict["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("GET /report"),
+        "the suggestion does not name GET /report",
+    )?;
+    // The slow request the verdict's culprit comes from: the one held
+    // longest. Not necessarily the slowest of all: on a loaded runner
+    // (Windows Server schedules threads in long slices) a request can be
+    // slowest because the system did not run the worker at all, which no
+    // task's hold explains and none is blamed for.
+    let held = |s: &Value| s["blocked_by"]["held_ms"].as_f64().unwrap_or(-1.0);
+    let worst = fast["slowest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .max_by(|a, b| held(a).total_cmp(&held(b)))
+        .unwrap();
+    check(
+        worst["blocked_by"]["route"] == "GET /report",
+        "the longest hold is not GET /report's",
+    )?;
+    // That request spent its time behind the hold. Not the tail's mean:
+    // latencies are bucketed to a quarter, so on a slow runner (#381)
+    // the tail took in hundreds of `/fast` requests that were never
+    // behind one of the few holds.
+    check(
+        worst["blocked_ms"].as_f64().unwrap() >= 10.0,
+        "the request held longest did not wait behind the hold",
+    )?;
+    let lp = &answer["long_polls"][0];
+    check(
+        lp["giong_http_connection"] == true,
+        "the longest poll is not a connection's",
+    )?;
+    check(
+        lp["max_ms"].as_f64().unwrap() >= 40.0,
+        "the longest poll is shorter than a hold",
+    )
+}
+
 #[test]
 fn slow_requests_name_the_route_that_blocks_the_worker() {
     use giong::observe::Route;
@@ -1594,6 +1650,26 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             .map(|_| load(addr, "/fast", Duration::ZERO, stop.clone()))
             .collect();
         let report = load(addr, "/report", Duration::from_millis(100), stop.clone());
+        // A machine that stands still during the window (#1107, a macOS
+        // runner: the slowest requests took 390 ms, 80 of them behind a
+        // hold) adds time no task held, or makes another task's poll the
+        // longest hold, and the answer rightly says so. This thread only
+        // sleeps, so it is late when the machine is: then a window with the
+        // wrong answer is measured again.
+        let late = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let witness = {
+            let (late, stop) = (late.clone(), stop.clone());
+            thread::spawn(move || {
+                const TICK: Duration = Duration::from_millis(10);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let begun = Instant::now();
+                    thread::sleep(TICK);
+                    let over = begun.elapsed().saturating_sub(TICK);
+                    let mut late = late.lock().unwrap();
+                    *late = over.max(*late);
+                }
+            })
+        };
         thread::sleep(Duration::from_millis(100));
         // The tail is sized to this runner: about 8 requests. The holds
         // delay only the few `/fast` requests in flight when one starts
@@ -1609,51 +1685,33 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
         let rate = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed) - counted;
         let expected = (rate * 5).max(1) as f64;
         let quantile = (1.0 - 8.0 / expected).clamp(0.99, 0.999);
-        let answer = tool(
-            mcp,
-            "slow_requests",
-            json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
-        );
+        let mut windows = 0;
+        let (answer, found) = loop {
+            windows += 1;
+            *late.lock().unwrap() = Duration::ZERO;
+            let answer = tool(
+                mcp,
+                "slow_requests",
+                json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
+            );
+            let late = *late.lock().unwrap();
+            let found = names_the_report(&answer);
+            // A quarter of a hold: less cannot outweigh it.
+            if found.is_ok() || late <= Duration::from_millis(10) || windows == 10 {
+                break (answer, found);
+            }
+            eprintln!("window {windows}: {found:?}, the machine {late:?} late, once more");
+        };
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in fast {
             c.join().unwrap();
         }
         report.join().unwrap();
+        witness.join().unwrap();
 
-        assert_eq!(answer["routes"].as_array().unwrap().len(), 1, "{answer}");
         if std::env::var_os("SHOW_ANSWER").is_some() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
-        let fast = route(&answer, "GET /fast");
-        let verdict = &fast["verdict"];
-        assert_eq!(verdict["cause"], "worker_blocked", "{answer}");
-        assert!(
-            verdict["suggestion"]
-                .as_str()
-                .unwrap()
-                .contains("GET /report"),
-            "{answer}"
-        );
-        // The slow request the verdict's culprit comes from: the one held
-        // longest. Not necessarily the slowest of all: on a loaded runner
-        // (Windows Server schedules threads in long slices) a request can be
-        // slowest because the system did not run the worker at all, which no
-        // task's hold explains and none is blamed for.
-        let held = |s: &Value| s["blocked_by"]["held_ms"].as_f64().unwrap_or(-1.0);
-        let worst = fast["slowest"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .max_by(|a, b| held(a).total_cmp(&held(b)))
-            .unwrap();
-        assert_eq!(worst["blocked_by"]["route"], "GET /report", "{answer}");
-        // That request spent its time behind the hold. Not the tail's mean:
-        // latencies are bucketed to a quarter, so on a slow runner (#381)
-        // the tail took in hundreds of `/fast` requests that were never
-        // behind one of the few holds.
-        assert!(worst["blocked_ms"].as_f64().unwrap() >= 10.0, "{answer}");
-        let lp = &answer["long_polls"][0];
-        assert_eq!(lp["giong_http_connection"], true, "{answer}");
-        assert!(lp["max_ms"].as_f64().unwrap() >= 40.0, "{answer}");
+        assert_eq!(found, Ok(()), "window {windows}: {answer}");
     });
 }
