@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+`giong-gateway` gets a queue for AI work in bulk: `Jobs`, behind the new cargo feature `jobs`,
+off by default. A plain loop over a provider's API starts again after a crash, takes an unusable
+answer for a good one, and knows the price of a token but not of a usable answer. `Jobs` keeps
+the run in a folder. Started again, it sends only what is left; an answer your code turns down is
+asked for again; and the report has the cost of each accepted answer, from the prices you set.
+Work that may wait goes through Anthropic's or OpenAI's batch API, at half the list price of its
+tokens, unless the prompt cache makes sending it now cheaper; what a batch has not done 30
+minutes before a job is due is sent at once. In the test, 100 made-up records and a process
+killed three times end with one accepted answer for each record, none asked for again once
+accepted, and a report that has every token the provider charged, except for the requests a kill
+cut off while they were being answered: at most one for each slot. The providers in that test are
+mocks. The batch lanes have not run against the real APIs yet, so what they save in practice is
+not measured. The feature needs Rust 1.89, and without it the gateway is as fast as before. The
+rest is tests, CI and measured baselines: two tests that failed by chance no longer do.
+
 ## [1.6.34] - 2026-12-23
 
 An idle connection on io_uring takes less than half the memory it did. A connection that
