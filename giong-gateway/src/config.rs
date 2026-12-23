@@ -394,7 +394,8 @@ impl Model {
     /// At most `requests_per_min` requests and `tokens_per_min` tokens a
     /// minute for each API key ([`Builder::api_key_sha256`]), or for all
     /// callers together when the gateway has no keys; 0 leaves that one
-    /// unlimited, and so does the default.
+    /// unlimited, and so does the default. The gateway's own jobs (`Jobs`,
+    /// feature `jobs`) have the same limits, counted apart from its callers'.
     ///
     /// A request over the request limit is refused with `GIONG-E4405`, one
     /// over the token limit with `GIONG-E4406`, both with status `429` and
@@ -608,10 +609,10 @@ impl Builder {
     ///
     /// `GIONG-E4400` naming what is wrong: no model, a model without a
     /// backend, a name or alias used twice, an empty name, a URL that is
-    /// not `http://` or `https://` with a host, a backend with 0 slots, an
-    /// price (feature `jobs`) that is not a number of 0 or more, an
-    /// API key digest that is not 64 hex digits, [`QueueOrder::FairByKey`]
-    /// without API keys, a backend with both an
+    /// not `http://` or `https://` with a host, a backend with 0 slots, a
+    /// price (feature `jobs`) that is not a number of 0 or more, an API key
+    /// digest that is not 64 hex digits, [`QueueOrder::FairByKey`] without
+    /// API keys, a backend with both an
     /// [`api_key`](Backend::api_key) and an
     /// [`api_key_file`](Backend::api_key_file), a key file that cannot be
     /// read or holds no key, a [`seal`](Self::seal) off Linux or with an

@@ -125,8 +125,9 @@ struct Waiter {
 }
 
 /// Who asks for a slot: an API key (its place among the gateway's keys, 0
-/// without keys), and the tokens of its prompt, estimated; what a fair
-/// queue charges the key when the request gets a slot.
+/// without keys; the gateway's own jobs have the place after them), and the
+/// tokens of its prompt, estimated; what a fair queue charges the key when
+/// the request gets a slot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Ask {
     pub(crate) key: usize,
@@ -221,20 +222,27 @@ impl Pool {
         }
     }
 
-    /// Orders the queue fairly between `keys` API keys
-    /// ([`QueueOrder::FairByKey`](crate::QueueOrder::FairByKey)).
-    pub(crate) fn with_fair_queue(mut self, keys: usize) -> Pool {
+    /// Orders the queue fairly
+    /// ([`QueueOrder::FairByKey`](crate::QueueOrder::FairByKey)) between
+    /// `places` API keys, the gateway's own jobs counted as one.
+    pub(crate) fn with_fair_queue(mut self, places: usize) -> Pool {
         self.fair = true;
         self.state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .served = vec![0; keys.max(1)];
+            .served = vec![0; places.max(1)];
         self
     }
 
     /// Whether the queue is fair between keys.
     pub(crate) fn is_fair(&self) -> bool {
         self.fair
+    }
+
+    /// What each place of a fair queue was served.
+    #[cfg(all(test, feature = "jobs"))]
+    pub(crate) fn served(&self) -> Vec<u64> {
+        self.lock().served.clone()
     }
 
     /// A fair queue's charge for an answer that ended with the engine's

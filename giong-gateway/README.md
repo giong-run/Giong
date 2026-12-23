@@ -375,9 +375,9 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
 
 ## Jobs in bulk
 
-With the cargo feature `jobs` (off by default; it needs Rust 1.89), a program that embeds the gateway can hand
-it a pile of work (records to classify, documents to extract from, answers to grade) and
-get each item done once, whatever happens to the process on the way:
+With the cargo feature `jobs` (off by default; it needs Rust 1.89), a program that embeds
+the gateway can hand it a pile of work (records to classify, documents to extract from,
+answers to grade) and get each item done once, whatever happens to the process on the way:
 
 ```rust
 let jobs = Jobs::open(gateway, "runs/2026-12-23")?; // a new run, or go on with this one
@@ -404,8 +404,9 @@ println!("{} done, {:?} dollars each", report.accepted(), report.cost_per_accept
   Prices change, so none is built in; without one the report has the tokens alone.
 
 The jobs go through the gateway as its clients' requests do, so they share the slots and
-the queue with them, and a local model serves them as well as a provider's. Requests and
-answers are in the folder as plain text, in files only their user can read (on Unix).
+the queue with them, and a local model serves them as well as a provider's. In a rate limit
+and in a queue fair between API keys they count as a client of their own, with limits like
+the others', so a bulk run uses up no client's share. Requests and answers are in the folder as plain text, in files only their user can read (on Unix).
 The providers' batch APIs are not used yet.
 
 `tests/jobs.rs` has the trial behind this: 100 made-up customer records with known answers,

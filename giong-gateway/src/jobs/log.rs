@@ -366,6 +366,12 @@ impl Log {
         lock(&self.state)
     }
 
+    /// While this is held, no line is written.
+    #[cfg(test)]
+    pub(super) fn hold(&self) -> MutexGuard<'_, Option<u64>> {
+        lock(&self.end)
+    }
+
     /// Writes `line` (with its newline) at `end` and applies `event`.
     fn append(&self, end: &mut Option<u64>, line: &str, event: Event) -> Result<Span, Error> {
         let at = end.ok_or_else(|| {

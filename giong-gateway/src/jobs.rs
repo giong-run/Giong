@@ -7,16 +7,16 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use giong::sync::{Mutex, Notify};
+use giong::sync::{Mutex, Notify, OwnedMutexGuard};
 use giong::task::{Cancelled, Scope};
 use giong_http::Request;
 use giong_json::Value;
 
 use crate::error::{Error, ErrorKind};
-use crate::{front, scan, Gateway, Inner, ModelState};
+use crate::{front, limit, scan, Gateway, Inner, ModelState};
 use log::Log;
 
 /// The most jobs of one model in flight at once, however many slots its
@@ -461,14 +461,19 @@ impl Report {
 /// waiting. When the process dies, the requests in flight are sent again by
 /// the next run: at most as many as the model's engines have slots.
 ///
-/// Jobs go through the gateway like its clients' requests, as the first of
-/// its API keys when it has any: the model's queue, limits, metrics and
-/// receipts apply.
+/// Jobs go through the gateway like its clients' requests: the model's
+/// queue, limits, metrics and receipts apply. In a
+/// [rate limit](crate::Model::rate_limit) and in a queue
+/// [fair between keys](crate::QueueOrder::FairByKey) they count as a client
+/// of their own, so they use up no key's share.
 pub struct Jobs {
     gateway: Gateway,
     log: Arc<Log>,
-    /// One run at a time.
-    running: Mutex<()>,
+    /// One run at a time. A run that is dropped goes on until its last
+    /// write to the log is done.
+    running: Arc<Mutex<()>>,
+    /// The run under way: each of its writes holds it.
+    run: std::sync::Mutex<Weak<OwnedMutexGuard<()>>>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -493,7 +498,8 @@ impl Jobs {
         Ok(Jobs {
             gateway,
             log: Arc::new(Log::open(dir.as_ref())?),
-            running: Mutex::new(()),
+            running: Arc::default(),
+            run: std::sync::Mutex::default(),
         })
     }
 
@@ -541,7 +547,8 @@ impl Jobs {
     where
         F: Fn(&Answer) -> Result<(), String>,
     {
-        let _one = self.running.lock().await;
+        let one = Arc::new(self.running.clone().lock_owned().await);
+        *self.run.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&one);
         self.on_disk(|log| log.sync()).await?;
         // Answers a process that died had paid for and not judged.
         let unjudged = self.log.state().unjudged();
@@ -606,7 +613,15 @@ impl Jobs {
         f: impl FnOnce(&Log) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let log = self.log.clone();
-        match giong::spawn_blocking(move || f(&log)).await {
+        let run = {
+            let run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
+            run.upgrade()
+        };
+        let work = move || {
+            let _until_done = run;
+            f(&log)
+        };
+        match giong::spawn_blocking(work).await {
             Ok(done) => done,
             Err(giong::JoinError::Panic(p)) => std::panic::resume_unwind(p),
             Err(_) => Err(Error::new(
@@ -924,7 +939,8 @@ fn send<'a>(inner: &'a Inner, api: Api, body: &'a str) -> impl Future<Output = S
         };
         drop(raw);
         let started = Instant::now();
-        match front::forward(inner, api.front(), api.path(), &req, 0, started, true).await {
+        let place = limit::jobs_place(inner.keys.len());
+        match front::forward(inner, api.front(), api.path(), &req, place, started, true).await {
             Ok(mut resp) => {
                 let after = resp.get_header("retry-after").and_then(|v| v.parse().ok());
                 let status = resp.status();
@@ -1093,6 +1109,93 @@ mod tests {
         assert_eq!(held, STREAK as usize + 1);
         line.pause.borrow_mut().answered();
         assert!(line.is_job_s_fault(3), "the model answers others");
+    }
+
+    /// A provider that answers every request.
+    fn provider() -> String {
+        let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        giong::spawn(async move {
+            let answer = r#"{"usage":{"input_tokens":70,"output_tokens":10}}"#;
+            giong_http::Server::new()
+                .serve(listener, move |_: Request| async move {
+                    giong_http::Response::json(answer)
+                })
+                .await;
+        });
+        url
+    }
+
+    fn run_of_one(gateway: crate::Builder, name: &str) -> (Jobs, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("giong-jobs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Jobs::open(gateway.build().unwrap(), &dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn jobs_have_a_place_of_their_own_in_a_fair_queue() {
+        giong::block_on(async {
+            let model = crate::Model::new("m")
+                .backend(crate::Backend::url(&provider()))
+                .queue_order(crate::QueueOrder::FairByKey);
+            let gateway = crate::Gateway::builder()
+                .model(model)
+                .api_key_sha256(&"a".repeat(64))
+                .api_key_sha256(&"b".repeat(64));
+            let (jobs, dir) = run_of_one(gateway, "fair");
+            let job = Job::new("1", "m", Api::ChatCompletions, "{}");
+            jobs.add(job).await.unwrap();
+            jobs.run(|_| Ok(())).await.unwrap();
+            // The answer counts twice.
+            assert_eq!(jobs.gateway.inner.models[0].pool.served(), [0, 0, 90]);
+            drop(jobs);
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_run_waits_for_the_last_write_of_one_cut_off() {
+        giong::block_on(async {
+            let model = crate::Model::new("m").backend(crate::Backend::url(&provider()));
+            let (jobs, dir) = run_of_one(crate::Gateway::builder().model(model), "cut");
+            let jobs = std::rc::Rc::new(jobs);
+            let job = Job::new("1", "m", Api::ChatCompletions, "{}");
+            jobs.add(job).await.unwrap();
+            // The verdict cannot be written while another thread has the log.
+            let (has, had) = std::sync::mpsc::channel();
+            let (let_go, wait) = std::sync::mpsc::channel::<()>();
+            let judging = std::rc::Rc::new(std::cell::Cell::new(false));
+            let first = {
+                let (jobs, judging) = (jobs.clone(), judging.clone());
+                let log = jobs.log.clone();
+                let hold = RefCell::new(Some(move || {
+                    let _held = log.hold();
+                    has.send(()).unwrap();
+                    let _ = wait.recv();
+                }));
+                giong::spawn(async move {
+                    let accept = |_: &Answer| {
+                        std::thread::spawn(hold.take().unwrap());
+                        had.recv().unwrap();
+                        judging.set(true);
+                        Ok(())
+                    };
+                    jobs.run(accept).await
+                })
+            };
+            while !judging.get() {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert!(jobs.running.try_lock().is_err(), "a write is under way");
+            drop(let_go);
+            let asked = std::cell::Cell::new(false);
+            let accept = |_: &Answer| Err(format!("asked again: {}", asked.replace(true)));
+            assert_eq!(jobs.run(accept).await.unwrap().accepted(), 1);
+            assert!(!asked.get());
+            std::fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     #[test]

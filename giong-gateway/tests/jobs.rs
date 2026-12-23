@@ -17,6 +17,7 @@ use giong::net::TcpListener;
 use giong_gateway::{
     Answer, Api, Backend, Engine, ErrorKind, Gateway, Job, Jobs, Lane, Model, Price, Tokens,
 };
+use giong_http::client::Client;
 use giong_http::{Body, Request, Response, Server};
 use giong_json::Value;
 
@@ -288,7 +289,12 @@ fn what_an_engine_calls_wrong_is_not_sent_again_and_a_limit_costs_no_attempt() {
                 .await
                 .unwrap();
         }
-        let report = jobs.run(any).await.unwrap();
+        let first_try = |a: &Answer| {
+            // The two 429s were no attempts of its.
+            assert!(a.id() != "limited" || a.attempt() == 1);
+            Ok(())
+        };
+        let report = jobs.run(first_try).await.unwrap();
         assert_eq!((report.accepted(), report.waiting()), (3, 0));
         let (id, why) = &report.gave_up()[0];
         assert_eq!(id, "wrong");
@@ -337,6 +343,66 @@ fn a_refused_key_ends_the_run_and_leaves_the_jobs() {
         ok.set(true);
         let jobs = Jobs::open(gateway(&url, 1), &dir.0).unwrap();
         assert_eq!(jobs.run(any).await.unwrap().accepted(), 5);
+    });
+}
+
+#[test]
+fn jobs_use_up_no_clients_rate_limit() {
+    run(async {
+        // The SHA-256 of "a" and "b"; no keys: all clients are one.
+        for keys in [
+            &[
+                "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+                "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+            ][..],
+            &[],
+        ] {
+            let dir = Dir::new("limits");
+            let url = provider(|_, body| async move {
+                Response::json(message(&prompt(&body), tokens(1, 0, 0, 1)))
+            });
+            let model = Model::new("extractor")
+                .backend(Backend::url(&url).engine(Engine::Anthropic).slots(4))
+                .rate_limit(3, 0);
+            let mut gateway = Gateway::builder().model(model);
+            for key in keys {
+                gateway = gateway.api_key_sha256(key);
+            }
+            let gateway = gateway.build().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let front = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+            let served = gateway.clone();
+            giong::spawn(async move { Server::new().serve(listener, served).await });
+
+            let jobs = Rc::new(Jobs::open(gateway, &dir.0).unwrap());
+            for i in 0..5 {
+                let job = Job::new(format!("{i}"), "extractor", Api::Messages, ask("x"));
+                jobs.add(job).await.unwrap();
+            }
+            let going = {
+                let jobs = jobs.clone();
+                giong::spawn(async move { jobs.run(any).await })
+            };
+            while jobs.report().accepted() < 3 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            // The jobs have used their minute; the first client has all of its own.
+            let client = Client::new();
+            let body = ask("y").replacen('{', "{\"model\":\"extractor\",", 1);
+            for (n, want) in [200, 200, 200, 429].into_iter().enumerate() {
+                let r = client
+                    .post(&front)
+                    .header("x-api-key", "a")
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), want, "request {n}");
+            }
+            assert_eq!(jobs.report().accepted(), 3, "the limit holds for jobs too");
+            going.abort();
+            let _ = going.await;
+        }
     });
 }
 

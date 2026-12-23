@@ -89,8 +89,9 @@
 //!   slots and health), and shows its models and engines to giong-mcp's
 //!   `sources` tool from the first worker that [`serve`](Gateway::serve)s.
 //! * Runs jobs in bulk when built with the cargo feature `jobs` (off by
-//!   default, Rust 1.89 or newer): `Jobs` keeps a log on disk, so a run that was cut off sends
-//!   only what is left, and reports the cost of each accepted answer.
+//!   default, Rust 1.89 or newer): `Jobs` keeps a log on disk, so a run that
+//!   was cut off sends only what is left, and reports the cost of each
+//!   accepted answer.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back
@@ -357,7 +358,7 @@ impl Gateway {
             )
             .with_checks(checks.clone());
             if fair {
-                pool = pool.with_fair_queue(keys.len());
+                pool = pool.with_fair_queue(limit::places(keys.len()));
             }
             let pool = Arc::new(pool);
             let mut launchers = Vec::new();

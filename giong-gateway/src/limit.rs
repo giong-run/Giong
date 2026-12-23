@@ -10,12 +10,26 @@ use giong_json::Value;
 
 use crate::error::{Error, ErrorKind};
 
-/// The buckets of one model: one pair per API key (one in all without keys).
+/// The buckets of one model: a pair for each of its [`places`].
 #[derive(Debug)]
 pub(crate) struct Limiter {
     requests_per_min: u32,
     tokens_per_min: u32,
     buckets: Vec<Mutex<Buckets>>,
+    /// Whether the clients are told that the limit is each key's own.
+    per_key: bool,
+}
+
+/// How many places the rate limits and the fair queues of a gateway with
+/// `keys` API keys have: one for each key (one in all without keys), and
+/// one for its own jobs, so that bulk work never uses up a client's share.
+pub(crate) fn places(keys: usize) -> usize {
+    jobs_place(keys) + usize::from(cfg!(feature = "jobs"))
+}
+
+/// The place of the gateway's own jobs, after those of the clients.
+pub(crate) fn jobs_place(keys: usize) -> usize {
+    keys.max(1)
 }
 
 #[derive(Debug)]
@@ -45,7 +59,8 @@ impl Limiter {
         Some(Limiter {
             requests_per_min,
             tokens_per_min,
-            buckets: (0..keys.max(1))
+            per_key: keys > 1,
+            buckets: (0..places(keys))
                 .map(|_| {
                     Mutex::new(Buckets {
                         requests: f64::from(requests_per_min),
@@ -94,7 +109,7 @@ impl Limiter {
                 format!(
                     "model \"{model}\" takes {} requests a minute{}; the next is let in {}",
                     self.requests_per_min,
-                    per_key(self.buckets.len()),
+                    per_key(self.per_key),
                     in_secs(wait)
                 ),
             )
@@ -110,7 +125,7 @@ impl Limiter {
                     "model \"{model}\" takes {} tokens a minute{}; this request's prompt is \
                      about {estimate} tokens and is let in {}",
                     self.tokens_per_min,
-                    per_key(self.buckets.len()),
+                    per_key(self.per_key),
                     in_secs(wait)
                 ),
             )
@@ -135,8 +150,8 @@ impl Limiter {
     }
 }
 
-fn per_key(keys: usize) -> &'static str {
-    if keys > 1 {
+fn per_key(is: bool) -> &'static str {
+    if is {
         " per API key"
     } else {
         ""

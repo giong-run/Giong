@@ -199,7 +199,8 @@ impl Gateway {
     }
 }
 
-/// Sends `req`, from the caller with API key `key`, to an engine of its
+/// Sends `req`, from the caller with API key `key` (or the
+/// gateway's jobs, [`limit::jobs_place`]), to an engine of its
 /// model and answers with the engine's answer; read `whole` before it is
 /// given, also when the engine sent it in pieces.
 pub(crate) async fn forward(
