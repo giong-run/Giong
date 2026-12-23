@@ -5975,6 +5975,34 @@ mod tests {
             });
             assert!(waited.await.is_err(), "received what nobody sent");
         }
+        settled().await;
+    }
+
+    /// Waits until the kernel has all that was queued and no receive is left
+    /// whose cancellation is under way. A few milliseconds of sleep do not
+    /// promise that: on a machine that stands still at the wrong moment they
+    /// are over at their first poll, and the worker never parked (#1123).
+    async fn settled() {
+        until("the kernel has what was queued", || {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                crate::driver::Driver::Uring(u) => {
+                    let going = |op: &OpState| matches!(op, OpState::Multi(m) if m.pausing || m.rest == Rest::Resting && m.armed);
+                    u.ring.sq_is_empty() && !u.ops.iter().any(going)
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        })
+        .await;
+    }
+
+    /// Sleeps a little at a time until `done`, for ten seconds at most.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "not so: {what}");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// A stream at rest has a poll request in the kernel instead of its
@@ -6117,7 +6145,7 @@ mod tests {
             for part in 1..3 {
                 assert_eq!(rest_long_waits(now), Some(now + PAUSE));
                 assert_eq!(rest_long_waits(now + PAUSE - 1), Some(now + PAUSE));
-                crate::time::sleep(Duration::from_millis(3)).await;
+                settled().await;
                 assert_eq!(streams_at_rest(), part * RESTS);
                 now += PAUSE;
             }
@@ -6217,10 +6245,10 @@ mod tests {
                 let mut looks = (1..).map(|n| rest_long_waits(n * Looks::EVERY));
                 for round in 0..2 {
                     assert!(timeout(short, stream.recv()).await.is_err());
-                    assert_eq!(starved_and_resting(), (1, 0));
+                    until("it waits for a buffer", || starved_and_resting() == (1, 0)).await;
                     held.clear();
                     assert!(timeout(short, stream.recv()).await.is_err());
-                    assert_eq!(starved_and_resting(), (0, 0));
+                    until("it has one", || starved_and_resting() == (0, 0)).await;
                     if round == 0 {
                         // Two looks, the second of which marks the wait. Then
                         // `recv_into` takes the stream over and the readers
@@ -6398,20 +6426,20 @@ mod tests {
                         }
                     }
                     drop(stream);
-                    for _ in 0..1000 {
-                        // (First: the socket is closed by the next park.)
-                        crate::time::sleep(Duration::from_millis(1)).await;
-                        if crate::observe::worker_stats().tracked_ops == 0 {
-                            break;
+                    until("the driver has forgotten it", || {
+                        crate::observe::worker_stats().tracked_ops == 0
+                    })
+                    .await;
+                    // (A park closes the socket.)
+                    peer.set_nonblocking(true).unwrap();
+                    until("the socket is closed", || match (&peer).read(&mut [0; 8]) {
+                        Ok(n) => {
+                            assert_eq!(n, 0, "nobody wrote to the peer");
+                            true
                         }
-                    }
-                    assert_eq!(crate::observe::worker_stats().tracked_ops, 0);
-                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                    match peer.read(&mut [0; 8]) {
-                        Ok(0) => {}
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                        other => panic!("the socket is still open: {other:?}"),
-                    }
+                        Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+                    })
+                    .await;
                 });
             }
         }
@@ -6511,8 +6539,7 @@ mod tests {
                 #[allow(unreachable_patterns)]
                 _ => unreachable!(),
             });
-            crate::time::sleep(Duration::from_millis(3)).await;
-            assert_eq!(the_rest(), (Rest::Rested, false));
+            until("its rest is over", || the_rest() == (Rest::Rested, false)).await;
             // Nothing to read: it waits with a receive.
             wait_a_while(&stream, false).await;
             assert_eq!(the_rest(), (Rest::No, true));
