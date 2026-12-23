@@ -14,6 +14,16 @@ publish = false
 giong = { path = "../.." }
 giong-http = { path = "../../giong-http", features = ["client"] }
 giong-gateway = { path = "../../giong-gateway" }
+giong-json = { path = "../../giong-json" }
+
+[features]
+# What ../gateway-jobs.sh needs; it is off for the others, whose numbers are
+# of a gateway without it.
+jobs = ["giong-gateway/jobs"]
+
+[[bin]]
+name = "jobs_trial"
+required-features = ["jobs"]
 
 [profile.release]
 opt-level = 3
