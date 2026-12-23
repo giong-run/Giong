@@ -97,6 +97,15 @@ printf %s "$KEY" | sha256sum
 
 Clients send `Authorization: Bearer KEY` or `x-api-key: KEY` (`GIONG-E4407` without one). Each key has its own minute of requests and tokens (`GIONG-E4405`, `GIONG-E4406`, with `Retry-After`). Tokens are counted from the engine's `usage`, prompt tokens read from the cache excluded. The client's key never reaches an engine; a backend's `api_key` is the engine's own.
 
+## A pile of work
+
+To classify ten thousand records or grade a test set, a Rust program can embed the gateway
+and use its `Jobs` (cargo feature `jobs` of giong-gateway, off by default): a run in a folder
+of its own that sends only what is left when it is started again, asks again for an answer
+your check turns down, and reports the cost of each accepted answer. See
+[giong-gateway's README](../../giong-gateway/README.md#jobs-in-bulk). A folder it cannot use is
+[E4423](../errors/E4423.md), an ID used for other content [E4424](../errors/E4424.md).
+
 ## In Kubernetes
 
 Where a gateway of the Gateway API Inference Extension routes to an `InferencePool`

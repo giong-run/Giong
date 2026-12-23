@@ -88,6 +88,9 @@
 //!   first byte, gaps in streams, tokens, errors by code, each engine's
 //!   slots and health), and shows its models and engines to giong-mcp's
 //!   `sources` tool from the first worker that [`serve`](Gateway::serve)s.
+//! * Runs jobs in bulk when built with the cargo feature `jobs` (off by
+//!   default, Rust 1.89 or newer): `Jobs` keeps a log on disk, so a run that was cut off sends
+//!   only what is left, and reports the cost of each accepted answer.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back
@@ -118,6 +121,8 @@ mod front;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
 mod health;
+#[cfg(feature = "jobs")]
+mod jobs;
 mod launch;
 mod limit;
 mod metrics;
@@ -143,6 +148,8 @@ pub use config::{
 #[doc(hidden)]
 pub use epp::{Epp, EPP_USAGE};
 pub use error::{Error, ErrorKind};
+#[cfg(feature = "jobs")]
+pub use jobs::{Answer, Api, Job, Jobs, Lane, Price, Report, Tokens};
 pub use launch::Launch;
 pub use receipts::Receipts;
 
@@ -198,6 +205,8 @@ pub(crate) struct ModelState {
     launchers: Vec<Arc<launch::Launcher>>,
     limiter: Option<Arc<limit::Limiter>>,
     metrics: Arc<metrics::ModelMetrics>,
+    #[cfg(feature = "jobs")]
+    price: Option<Price>,
 }
 
 impl Inner {
@@ -262,6 +271,9 @@ impl Gateway {
     /// `receipts` is [`Builder::receipts`]; a backend's `api_key_file` is
     /// [`Backend::api_key_file`]; a backend's `cache_hints` is
     /// [`Backend::cache_hints`]; `"seal": true` is [`Builder::seal`];
+    /// a model's `price` (with the cargo feature `jobs`) is its price of a
+    /// million tokens, `{"input": 4, "output": 20, "cache_write": 5,
+    /// "cache_read": 0.2}`, the last two together or not at all;
     /// `engine` is one of `auto`, `llama_cpp`, `ollama`, `mlx`, `vllm`,
     /// `sglang`, `openai_compatible`, `openai` and `anthropic`.
     ///
@@ -385,6 +397,8 @@ impl Gateway {
                     m.name.as_str().into(),
                     m.backends.iter().map(|b| b.url.as_str().into()).collect(),
                 ),
+                #[cfg(feature = "jobs")]
+                price: m.price,
                 name: m.name,
                 aliases: m.aliases,
                 backends: m.backends,

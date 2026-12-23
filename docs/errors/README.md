@@ -383,6 +383,8 @@ New in giong 1.6: the OpenAI- and Anthropic-compatible gateway for local model e
 | [GIONG-E4420](E4420.md) | `ErrorKind::PoolUnreadable` | the endpoint picker cannot read its inference pool |
 | [GIONG-E4421](E4421.md) | `ErrorKind::KubernetesApiFailed` | the endpoint picker cannot use the Kubernetes API |
 | [GIONG-E4422](E4422.md) | `ErrorKind::InvalidProxyMessage` | the proxy sent the endpoint picker an invalid message |
+| [GIONG-E4423](E4423.md) | `ErrorKind::JobLogUnavailable` | the folder of a run of jobs cannot be used |
+| [GIONG-E4424](E4424.md) | `ErrorKind::JobChanged` | a job with this ID is in the run with other content |
 
 ## giong-grpc
 

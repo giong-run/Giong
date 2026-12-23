@@ -94,6 +94,13 @@ pub enum ErrorKind {
     /// [`Engine::Anthropic`](crate::Engine::Anthropic)) answered `401` to
     /// the backend's API key, or the backend has none.
     UpstreamKeyRefused,
+    /// `GIONG-E4423`: the folder of a run of jobs (`Jobs`, cargo feature
+    /// `jobs`) cannot be read or written, is open already, or holds a log
+    /// this version does not read.
+    JobLogUnavailable,
+    /// `GIONG-E4424`: a job was added to a run that has one with the same
+    /// ID and another model, API or body.
+    JobChanged,
 }
 
 impl ErrorKind {
@@ -122,6 +129,8 @@ impl ErrorKind {
         ErrorKind::PoolUnreadable,
         ErrorKind::KubernetesApiFailed,
         ErrorKind::InvalidProxyMessage,
+        ErrorKind::JobLogUnavailable,
+        ErrorKind::JobChanged,
     ];
 
     /// The number in the kind's code: 4401 for `GIONG-E4401`.
@@ -150,6 +159,8 @@ impl ErrorKind {
             ErrorKind::PoolUnreadable => 4420,
             ErrorKind::KubernetesApiFailed => 4421,
             ErrorKind::InvalidProxyMessage => 4422,
+            ErrorKind::JobLogUnavailable => 4423,
+            ErrorKind::JobChanged => 4424,
         }
     }
 
@@ -183,6 +194,8 @@ impl ErrorKind {
             ErrorKind::InvalidProxyMessage => {
                 "the proxy sent the endpoint picker an invalid message"
             }
+            ErrorKind::JobLogUnavailable => "the folder of a run of jobs cannot be used",
+            ErrorKind::JobChanged => "a job with this ID is in the run with other content",
         }
     }
 
@@ -285,13 +298,25 @@ impl ErrorKind {
                  FULL_DUPLEX_STREAMED mode, trailers sent; the proxy's own failure mode \
                  (the pool's endpointPickerRef.failureMode) decides what the request gets"
             }
+            ErrorKind::JobLogUnavailable => {
+                "give the run a folder of its own that this user can write, on a disk with \
+                 room, and open it once at a time; after a failed write, open it again: what \
+                 was recorded is kept"
+            }
+            ErrorKind::JobChanged => {
+                "give changed work a new ID, or begin a new run in another folder"
+            }
         }
     }
 
     /// The HTTP status a client gets for this kind.
     pub(crate) fn status(self) -> u16 {
         match self {
-            ErrorKind::Config | ErrorKind::ReceiptsUnavailable | ErrorKind::SealFailed => 500,
+            ErrorKind::Config
+            | ErrorKind::ReceiptsUnavailable
+            | ErrorKind::SealFailed
+            | ErrorKind::JobLogUnavailable
+            | ErrorKind::JobChanged => 500,
             ErrorKind::UnknownModel | ErrorKind::NoReceipt => 404,
             ErrorKind::NoHealthyEngine | ErrorKind::QueueFull | ErrorKind::QueueTimeout => 503,
             ErrorKind::RateLimited | ErrorKind::TokenRateLimited => 429,

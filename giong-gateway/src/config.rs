@@ -252,6 +252,8 @@ pub struct Model {
     pub(crate) requests_per_min: u32,
     pub(crate) tokens_per_min: u32,
     pub(crate) queue_order: QueueOrder,
+    #[cfg(feature = "jobs")]
+    pub(crate) price: Option<crate::Price>,
 }
 
 /// In what order a model's waiting requests get the slots that come free
@@ -364,6 +366,8 @@ impl Model {
             requests_per_min: 0,
             tokens_per_min: 0,
             queue_order: QueueOrder::Fifo,
+            #[cfg(feature = "jobs")]
+            price: None,
         }
     }
 
@@ -423,6 +427,24 @@ impl Model {
     /// without API keys with `GIONG-E4400`: every caller would be one key.
     pub fn queue_order(mut self, order: QueueOrder) -> Model {
         self.queue_order = order;
+        self
+    }
+
+    /// What its tokens cost, for the cost a run of jobs reports
+    /// ([`Report::cost`](crate::Report::cost)); without it a run reports
+    /// tokens only. It changes nothing else.
+    ///
+    /// ```
+    /// use giong_gateway::{Backend, Engine, Model, Price};
+    ///
+    /// let model = Model::new("extractor")
+    ///     .backend(Backend::url("https://api.anthropic.com").engine(Engine::Anthropic))
+    ///     .price(Price::per_mtok(4.0, 20.0).cache(5.0, 0.2));
+    /// # let _ = model;
+    /// ```
+    #[cfg(feature = "jobs")]
+    pub fn price(mut self, price: crate::Price) -> Model {
+        self.price = Some(price);
         self
     }
 }
@@ -587,6 +609,7 @@ impl Builder {
     /// `GIONG-E4400` naming what is wrong: no model, a model without a
     /// backend, a name or alias used twice, an empty name, a URL that is
     /// not `http://` or `https://` with a host, a backend with 0 slots, an
+    /// price (feature `jobs`) that is not a number of 0 or more, an
     /// API key digest that is not 64 hex digits, [`QueueOrder::FairByKey`]
     /// without API keys, a backend with both an
     /// [`api_key`](Backend::api_key) and an
@@ -630,6 +653,13 @@ impl Builder {
             }
             if m.backends.is_empty() {
                 return bad(format!("model \"{}\" has no backend", m.name));
+            }
+            #[cfg(feature = "jobs")]
+            if m.price.is_some_and(|p| !p.is_valid()) {
+                return bad(format!(
+                    "model \"{}\" has a price that is not a number of 0 or more",
+                    m.name
+                ));
             }
             if m.queue_order == QueueOrder::FairByKey && self.api_keys.is_empty() {
                 return bad(format!(
@@ -849,6 +879,8 @@ fn model(v: &Value, i: usize) -> Result<Model, Error> {
                     }
                 }
             }
+            #[cfg(feature = "jobs")]
+            "price" => m.price = Some(price(v, &format!("{at}.price"))?),
             "backends" => {
                 let list = v
                     .as_array()
@@ -867,6 +899,34 @@ fn model(v: &Value, i: usize) -> Result<Model, Error> {
         ));
     }
     Ok(m)
+}
+
+#[cfg(feature = "jobs")]
+fn price(v: &Value, at: &str) -> Result<crate::Price, Error> {
+    let (mut input, mut output, mut write, mut read) = (None, None, None, None);
+    for (k, v) in object(v, at)?.iter() {
+        let here = format!("{at}.{k}");
+        let into = match k.as_str() {
+            "input" => &mut input,
+            "output" => &mut output,
+            "cache_write" => &mut write,
+            "cache_read" => &mut read,
+            _ => return unknown(&here),
+        };
+        *into = Some(v.as_f64().ok_or_else(|| wrong(&here, "a number"))?);
+    }
+    let price = match (input, output) {
+        (Some(input), Some(output)) => crate::Price::per_mtok(input, output),
+        _ => return Err(wrong(at, "an object with \"input\" and \"output\"")),
+    };
+    match (write, read) {
+        (Some(write), Some(read)) => Ok(price.cache(write, read)),
+        (None, None) => Ok(price),
+        _ => Err(wrong(
+            at,
+            "an object with both \"cache_write\" and \"cache_read\", or neither",
+        )),
+    }
 }
 
 fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
@@ -967,6 +1027,43 @@ fn unknown<T>(at: &str) -> Result<T, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "jobs")]
+    #[test]
+    fn a_price_is_read_and_checked() {
+        use crate::Price;
+        let read = |price: &str| {
+            from_json(
+                format!(
+                    r#"{{"models": [{{"name": "m", "price": {price},
+                         "backends": [{{"url": "http://127.0.0.1:8080"}}]}}]}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        let b = read(r#"{"input": 4, "output": 20.5}"#).unwrap();
+        assert_eq!(b.models[0].price, Some(Price::per_mtok(4.0, 20.5)));
+        let all = r#"{"input": 4, "output": 20, "cache_write": 5, "cache_read": 0.2}"#;
+        let want = Price::per_mtok(4.0, 20.0).cache(5.0, 0.2);
+        assert_eq!(read(all).unwrap().models[0].price, Some(want));
+        for (price, why) in [
+            (r#"{"input": 4}"#, "\"input\" and \"output\""),
+            (r#"{"input": "4", "output": 20}"#, "must be a number"),
+            (
+                r#"{"input": 4, "output": 20, "cache_read": 1}"#,
+                "or neither",
+            ),
+            (r#"{"input": 4, "output": 20, "batch": 1}"#, "unknown field"),
+        ] {
+            let e = read(price).err().unwrap();
+            assert!(e.detail().contains(why), "{e}");
+        }
+        for price in [Price::per_mtok(-1.0, 2.0), Price::per_mtok(1.0, f64::NAN)] {
+            let model = Model::new("m").backend(Backend::url("http://127.0.0.1:8080"));
+            let e = Builder::default().model(model.price(price)).build();
+            assert_eq!(e.err().unwrap().kind(), ErrorKind::Config);
+        }
+    }
 
     #[test]
     fn a_fair_queue_is_read_and_needs_api_keys() {

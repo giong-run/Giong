@@ -4673,6 +4673,47 @@ The picker ends the stream with the gRPC status `INVALID_ARGUMENT` and this code
 
 [All error codes](README.md)
 "#),
+    (4423, r#"# GIONG-E4423: the folder of a run of jobs cannot be used
+
+Raised by giong-gateway's `Jobs` (cargo feature `jobs`), by `Jobs::open`, `add` or `run`. In code: `giong_gateway::ErrorKind::JobLogUnavailable`.
+
+## What happened
+
+A run of jobs is kept in a folder: `jobs.jsonl` has every job and answer, and `lock` is held while a `Jobs` has the folder open. The detail says which of these it was:
+
+- The folder or a file in it cannot be made, read or written: no permission, no such disk, or no room left.
+- The folder is open already, in this process or another. Two at once would send the same jobs twice and pay for them twice.
+- `jobs.jsonl` is not a log this version of giong-gateway reads: another program's file, one written by a newer version, or one changed by hand. It is left as it is.
+- An earlier write failed. What the file holds after that is not known, so this `Jobs` writes nothing more.
+
+A last line cut short by a crash is not an error: it is dropped when the folder is opened, and what it would have said is done again.
+
+## How to fix it
+
+- Give each run a folder of its own that the user running it can write, and keep one `Jobs` open on it at a time.
+- After a full disk, make room and open the folder again: every job and answer recorded before is kept, and only what is left is sent.
+- When the detail names a damaged line, put back a copy of the file, or begin a new run in another folder.
+
+[All error codes](README.md)
+"#),
+    (4424, r#"# GIONG-E4424: a job with this ID is in the run with other content
+
+Raised by giong-gateway's `Jobs::add` (cargo feature `jobs`). In code: `giong_gateway::ErrorKind::JobChanged`.
+
+## What happened
+
+The run already has a job with this ID, and its model, API or body is not the one given now. An ID names one piece of work for the whole run, so that a program started again can add all its jobs again and only what is left is sent. Were the new content taken, an answer to the old one could stand for it.
+
+The same model, API and body under the same ID is not an error, and neither is another `max_attempts`.
+
+## How to fix it
+
+- Give changed work an ID of its own, such as `record-042-v2`.
+- When the prompt changed for every job, begin a new run in another folder.
+- When nothing was meant to change, look for what differs in the body from one start to the next: a date or a random number in the prompt, or JSON fields written in another order.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.

@@ -189,7 +189,7 @@ impl Gateway {
         if req.method() != "POST" {
             return method_not_allowed("POST");
         }
-        match forward(inner, api, upstream, &req, key, started).await {
+        match forward(inner, api, upstream, &req, key, started, false).await {
             Ok(resp) => resp,
             Err(e) => {
                 inner.metrics.error(&e);
@@ -200,14 +200,16 @@ impl Gateway {
 }
 
 /// Sends `req`, from the caller with API key `key`, to an engine of its
-/// model and answers with the engine's answer.
-async fn forward(
+/// model and answers with the engine's answer; read `whole` before it is
+/// given, also when the engine sent it in pieces.
+pub(crate) async fn forward(
     inner: &Inner,
     api: Api,
     upstream: &str,
     req: &Request,
     key: usize,
     started: Instant,
+    whole: bool,
 ) -> Result<Response, Error> {
     let body = req.body();
     let scanned = scan::scan(body).map_err(|e| {
@@ -257,6 +259,7 @@ async fn forward(
         &mut charge,
         ask,
         started,
+        whole,
     )
     .await;
     match &answered {
@@ -388,6 +391,7 @@ async fn answer(
     charge: &mut Option<Charge>,
     ask: Ask,
     started: Instant,
+    whole: bool,
 ) -> Result<Response, Error> {
     let body = req.body();
     let prompt = model.pool.prompt(body, &scanned.prompt);
@@ -545,7 +549,9 @@ async fn answer(
     let event_stream = answer
         .header("content-type")
         .is_some_and(|t| t.starts_with("text/event-stream"));
-    if scanned.stream || event_stream || answer.header("content-length").is_none() {
+    let pieces = scanned.stream || event_stream || answer.header("content-length").is_none();
+    // Only a job asks for it whole: without them this is not in the way.
+    if pieces && !(cfg!(feature = "jobs") && whole) {
         let (tx, body) = Body::channel();
         giong::spawn(pump(answer, tx, slot, None, watch));
         return Ok(resp.body(body));

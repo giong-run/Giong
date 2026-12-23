@@ -373,6 +373,48 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   its runtime with a sandbox when the file says `"seal": true`; serving fails with
   `GIONG-E4418` when the process cannot be sealed.
 
+## Jobs in bulk
+
+With the cargo feature `jobs` (off by default; it needs Rust 1.89), a program that embeds the gateway can hand
+it a pile of work (records to classify, documents to extract from, answers to grade) and
+get each item done once, whatever happens to the process on the way:
+
+```rust
+let jobs = Jobs::open(gateway, "runs/2026-12-23")?; // a new run, or go on with this one
+for (id, body) in records {
+    jobs.add(Job::new(id, "extractor", Api::Messages, body)).await?;
+}
+// The closure decides what counts as an acceptable answer.
+let report = jobs.run(|answer| check(answer.id(), answer.body())).await?;
+println!("{} done, {:?} dollars each", report.accepted(), report.cost_per_accepted());
+```
+
+- **Only what is left is sent again.** Every job, answer and verdict is a JSON line in the
+  run's folder, on the disk before the next step. Start the program again with the same
+  folder and the same jobs: an accepted job is never sent again, and an answer that was
+  paid for but not judged is judged from the disk. The requests in flight when the process
+  died are sent again, at most as many as the engines have slots.
+- **A bad answer is not a bad model.** An answer the closure turns down, or a request the
+  engine failed, is sent again, 3 times in all unless `Job::max_attempts` says otherwise. A
+  request the engine calls wrong (`400`) is not. A rate limit or an overloaded model uses up
+  no attempt: the run waits, and ends with the error after 10 minutes without an answer.
+- **The cost is that of a usable answer.** Give the model its prices (`Model::price`, or
+  `"price": {"input": 4, "output": 20, "cache_write": 5, "cache_read": 0.2}` per million
+  tokens in the file) and the report divides what every attempt cost by the answers accepted.
+  Prices change, so none is built in; without one the report has the tokens alone.
+
+The jobs go through the gateway as its clients' requests do, so they share the slots and
+the queue with them, and a local model serves them as well as a provider's. Requests and
+answers are in the folder as plain text, in files only their user can read (on Unix).
+The providers' batch APIs are not used yet.
+
+`tests/jobs.rs` has the trial behind this: 100 made-up customer records with known answers,
+and a mock provider that fails 5, is overloaded for 5 and cuts 5 answers short. The process
+is killed (`SIGKILL`) before it sends anything, with every slot's request in flight, and
+while answers come in. All 100 end with one accepted answer, no accepted record is sent
+again, and the report has every token the provider charged but for those of the requests
+the kills cut off.
+
 ## Metrics
 
 | Family | Labels | What |

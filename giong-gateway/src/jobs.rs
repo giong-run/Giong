@@ -1,0 +1,1122 @@
+//! A queue of AI jobs that survives a crash and says what each accepted
+//! answer cost: [`Jobs`], with the cargo feature `jobs` (Rust 1.89 or newer).
+
+mod log;
+
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use giong::sync::{Mutex, Notify};
+use giong::task::{Cancelled, Scope};
+use giong_http::Request;
+use giong_json::Value;
+
+use crate::error::{Error, ErrorKind};
+use crate::{front, scan, Gateway, Inner, ModelState};
+use log::Log;
+
+/// The most jobs of one model in flight at once, however many slots its
+/// engines have: the connections the gateway opens to one engine.
+const MAX_IN_FLIGHT: usize = 4096;
+/// How long a run goes on asking a model that gives no answer.
+const OUTAGE: Duration = Duration::from_secs(600);
+/// The longest pause between two such tries, but for a `retry-after`.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
+/// After this many failures in a row the fault is taken to be the model's,
+/// not the jobs'.
+const STREAK: u32 = 8;
+
+/// The API a [`Job`]'s body is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Api {
+    /// OpenAI's Chat Completions, `POST /v1/chat/completions`.
+    ChatCompletions,
+    /// OpenAI's Responses, `POST /v1/responses`.
+    Responses,
+    /// Anthropic's Messages, `POST /v1/messages`.
+    Messages,
+}
+
+impl Api {
+    fn name(self) -> &'static str {
+        match self {
+            Api::ChatCompletions => "chat_completions",
+            Api::Responses => "responses",
+            Api::Messages => "messages",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Api> {
+        [Api::ChatCompletions, Api::Responses, Api::Messages]
+            .into_iter()
+            .find(|a| a.name() == name)
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Api::ChatCompletions => "/v1/chat/completions",
+            Api::Responses => "/v1/responses",
+            Api::Messages => "/v1/messages",
+        }
+    }
+
+    fn front(self) -> front::Api {
+        match self {
+            Api::Messages => front::Api::Anthropic,
+            Api::ChatCompletions | Api::Responses => front::Api::OpenAi,
+        }
+    }
+}
+
+/// How a job's request reaches its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Lane {
+    /// Through the gateway, as a client's request: the model's queue, its
+    /// slots, its engines.
+    Realtime,
+}
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Lane::Realtime => "realtime",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Lane> {
+        (name == Lane::Realtime.name()).then_some(Lane::Realtime)
+    }
+}
+
+/// One piece of work for a model, under an ID of its own: a record to
+/// classify, a document to extract from, an answer to grade.
+///
+/// ```
+/// use giong_gateway::{Api, Job};
+///
+/// let job = Job::new(
+///     "record-042",
+///     "extractor",
+///     Api::Messages,
+///     r#"{"max_tokens":200,"messages":[{"role":"user","content":"..."}]}"#,
+/// )
+/// .max_attempts(5);
+/// # let _ = job;
+/// ```
+#[derive(Debug, Clone)]
+pub struct Job {
+    id: String,
+    model: String,
+    api: Api,
+    body: String,
+    max_attempts: u32,
+}
+
+impl Job {
+    /// The job `id`, which `model` (a name or alias of the gateway's) does.
+    /// `body` is the request's JSON in `api`, without `"stream": true`; its
+    /// `"model"` may be left out.
+    ///
+    /// The ID stays in the run's folder: no engine is sent it.
+    pub fn new(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        api: Api,
+        body: impl Into<String>,
+    ) -> Job {
+        Job {
+            id: id.into(),
+            model: model.into(),
+            api,
+            body: body.into(),
+            max_attempts: 3,
+        }
+    }
+
+    /// How many times the job is sent at most (default 3; 0 counts as 1):
+    /// again after an answer that was not accepted, or a request the engine
+    /// failed.
+    pub fn max_attempts(mut self, n: u32) -> Job {
+        self.max_attempts = n.max(1);
+        self
+    }
+
+    /// The job as it is kept and sent, with its model's name in the body.
+    fn checked(mut self, inner: &Inner) -> Result<Job, Error> {
+        let bad = |id: &str, why: String| {
+            Err(Error::new(
+                ErrorKind::BadRequest,
+                format!("job \"{id}\": {why}"),
+            ))
+        };
+        if self.id.is_empty() {
+            return bad("", "the ID is empty".into());
+        }
+        find_model(inner, &self.model)?;
+        let scanned = match scan::scan(self.body.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return bad(&self.id, format!("{} (at byte {})", e.detail, e.at)),
+        };
+        if scanned.stream {
+            return bad(
+                &self.id,
+                "\"stream\" is true, and a job's answer is taken whole".into(),
+            );
+        }
+        match scanned.model {
+            Some(m) if m == self.model => {}
+            Some(m) => {
+                return bad(
+                    &self.id,
+                    format!("its body names the model \"{m}\", not \"{}\"", self.model),
+                )
+            }
+            None => {
+                // The scan found an object: its brace comes first.
+                let open = self.body.find('{').map_or(0, |i| i + 1);
+                let mut name = String::from("\"model\":");
+                giong_json::write_str(&mut name, &self.model);
+                if !self.body[open..].trim_start().starts_with('}') {
+                    name.push(',');
+                }
+                self.body.insert_str(open, &name);
+            }
+        }
+        if self.body.len() > inner.max_body {
+            return bad(
+                &self.id,
+                format!(
+                    "its body has {} bytes, and the gateway takes {} (max_body)",
+                    self.body.len(),
+                    inner.max_body
+                ),
+            );
+        }
+        Ok(self)
+    }
+}
+
+/// A model's answer to a job, for the closure of [`Jobs::run`] to accept
+/// or not.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    id: Arc<str>,
+    body: String,
+    lane: Lane,
+    attempt: u32,
+}
+
+impl Answer {
+    /// The job's ID.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The whole answer, as the job's API writes it: JSON with the model's
+    /// text inside.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// How the request went.
+    pub fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    /// Which attempt this is, from 1.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
+/// Tokens as they are charged: each is in one of the four counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tokens {
+    /// Prompt tokens that touched no cache.
+    pub input: u64,
+    /// Prompt tokens written to the provider's prompt cache.
+    pub cache_write: u64,
+    /// Prompt tokens read from it.
+    pub cache_read: u64,
+    /// The answer's tokens.
+    pub output: u64,
+}
+
+impl Tokens {
+    fn add(&mut self, t: Tokens) {
+        self.input += t.input;
+        self.cache_write += t.cache_write;
+        self.cache_read += t.cache_read;
+        self.output += t.output;
+    }
+
+    /// From the `usage` of an answer in either API. OpenAI's prompt count
+    /// includes what the cache was read and written for; Anthropic's does
+    /// not.
+    fn of(answer: &str) -> Option<Tokens> {
+        let answer = giong_json::parse(answer).ok()?;
+        let u = answer.get("usage")?;
+        let n = |path: &str| u.pointer(path).and_then(Value::as_u64);
+        let openai = |prompt: u64, details: &str| {
+            let read = n(&format!("{details}/cached_tokens")).unwrap_or(0);
+            let write = n(&format!("{details}/cache_write_tokens")).unwrap_or(0);
+            (
+                prompt.saturating_sub(read).saturating_sub(write),
+                write,
+                read,
+            )
+        };
+        let (input, cache_write, cache_read) = if let Some(p) = n("/prompt_tokens") {
+            openai(p, "/prompt_tokens_details")
+        } else if u.get("input_tokens_details").is_some() {
+            openai(n("/input_tokens")?, "/input_tokens_details")
+        } else {
+            (
+                n("/input_tokens")?,
+                n("/cache_creation_input_tokens").unwrap_or(0),
+                n("/cache_read_input_tokens").unwrap_or(0),
+            )
+        };
+        Some(Tokens {
+            input,
+            cache_write,
+            cache_read,
+            output: n("/completion_tokens").or_else(|| n("/output_tokens"))?,
+        })
+    }
+}
+
+/// What a model's tokens cost, for [`Report::cost`]: given by you, since
+/// prices change ([`Model::price`](crate::Model::price)). In US dollars, or
+/// any one currency.
+///
+/// ```
+/// use giong_gateway::Price;
+///
+/// // 4 dollars a million prompt tokens and 20 a million of the answers;
+/// // 5 to write a million to the prompt cache, 0.20 to read them.
+/// let price = Price::per_mtok(4.0, 20.0).cache(5.0, 0.2);
+/// # let _ = price;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Price {
+    input: f64,
+    cache_write: f64,
+    cache_read: f64,
+    output: f64,
+}
+
+impl Price {
+    /// The price of a million prompt tokens and of a million tokens of the
+    /// answers.
+    pub fn per_mtok(input: f64, output: f64) -> Price {
+        Price {
+            input,
+            cache_write: input,
+            cache_read: input,
+            output,
+        }
+    }
+
+    /// The price of a million prompt tokens written to the provider's
+    /// prompt cache, and of a million read from it. Without it both cost
+    /// what other prompt tokens do.
+    pub fn cache(mut self, write: f64, read: f64) -> Price {
+        self.cache_write = write;
+        self.cache_read = read;
+        self
+    }
+
+    /// Whether every price is one: finite, and 0 or more.
+    pub(crate) fn is_valid(&self) -> bool {
+        [self.input, self.cache_write, self.cache_read, self.output]
+            .iter()
+            .all(|p| p.is_finite() && *p >= 0.0)
+    }
+
+    fn of(&self, t: &Tokens) -> f64 {
+        (t.input as f64 * self.input
+            + t.cache_write as f64 * self.cache_write
+            + t.cache_read as f64 * self.cache_read
+            + t.output as f64 * self.output)
+            / 1e6
+    }
+}
+
+/// How far a run is and what it cost, from [`Jobs::run`] and
+/// [`Jobs::report`]. It covers the whole run, also what was done before
+/// the folder was last opened.
+#[derive(Debug, Clone)]
+pub struct Report {
+    accepted: usize,
+    waiting: usize,
+    gave_up: Vec<(String, String)>,
+    tokens: Vec<(Lane, Tokens)>,
+    cost: Option<f64>,
+}
+
+impl Report {
+    /// Jobs with an accepted answer.
+    pub fn accepted(&self) -> usize {
+        self.accepted
+    }
+
+    /// Jobs still to be done.
+    pub fn waiting(&self) -> usize {
+        self.waiting
+    }
+
+    /// The jobs that will not be sent again, each ID with the reason of its
+    /// last attempt: their attempts are used up, or the engine refused the
+    /// request as wrong.
+    pub fn gave_up(&self) -> &[(String, String)] {
+        &self.gave_up
+    }
+
+    /// The tokens of every answer that came by `lane`, accepted or not, as
+    /// the engines counted them.
+    pub fn tokens(&self, lane: Lane) -> Tokens {
+        self.tokens
+            .iter()
+            .find(|(l, _)| *l == lane)
+            .map_or_else(Tokens::default, |(_, t)| *t)
+    }
+
+    /// What those tokens cost at the models' prices
+    /// ([`Model::price`](crate::Model::price)). `None` when it is not
+    /// known: a model that answered has no price, or an answer had no
+    /// `usage`.
+    ///
+    /// A request cut off before its answer was recorded is not in it, though
+    /// the provider may charge for it: at most one for each slot of the
+    /// model's engines whenever the process dies or [`Jobs::run`] is
+    /// dropped, any that ran into the gateway's timeout, and any answer the
+    /// gateway could not translate.
+    pub fn cost(&self) -> Option<f64> {
+        self.cost
+    }
+
+    /// [`cost`](Self::cost) over [`accepted`](Self::accepted): what one
+    /// usable answer cost, with the attempts that came to nothing. `None`
+    /// when the cost is not known or nothing was accepted.
+    pub fn cost_per_accepted(&self) -> Option<f64> {
+        (self.accepted > 0)
+            .then(|| self.cost.map(|c| c / self.accepted as f64))
+            .flatten()
+    }
+}
+
+/// A run of AI jobs in a folder: add them, [`run`](Self::run) them, and
+/// open the folder again after a crash to do only what is left.
+///
+/// ```no_run
+/// # async fn example(gateway: giong_gateway::Gateway, records: Vec<(String, String)>)
+/// # -> Result<(), giong_gateway::Error> {
+/// use giong_gateway::{Api, Job, Jobs};
+///
+/// let jobs = Jobs::open(gateway, "runs/2026-12-23")?;
+/// for (id, body) in records {
+///     jobs.add(Job::new(id, "extractor", Api::Messages, body)).await?;
+/// }
+/// let report = jobs
+///     .run(|answer| match giong_json::parse(answer.body()) {
+///         // Whatever makes an answer usable: checked here, once.
+///         Ok(v) if v["stop_reason"] == "end_turn" => Ok(()),
+///         Ok(v) => Err(format!("stopped for {}", v["stop_reason"])),
+///         Err(e) => Err(e.to_string()),
+///     })
+///     .await?;
+/// println!("{} done, {:?} dollars each", report.accepted(), report.cost_per_accepted());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ## The folder
+///
+/// `jobs.jsonl` in it has one JSON object a line, each with an `event` and
+/// the job's `id`: the job (`added`), every answer with its tokens
+/// (`answered`), what your closure said of it (`accepted`, `rejected` with
+/// the `why`), and attempts without an answer (`failed`, and `refused` for
+/// a request the engine calls wrong). Requests and answers are in it as
+/// they were sent and received; on Unix the files are made for their user
+/// only. An answer is on the disk before your closure sees it, and what
+/// the closure said before the next step. One `Jobs` has a folder open at
+/// a time.
+///
+/// ## What is sent again
+///
+/// An accepted job never is. An answer that was not accepted, or a request
+/// the engine failed, uses up one of the job's
+/// [attempts](Job::max_attempts). A full queue, a rate limit, an overloaded
+/// or unreachable model does not: the run waits, up to a minute between
+/// tries (or as long as a `retry-after` says), and ends with that error
+/// when the model gave no answer for 10 minutes; the jobs left are still
+/// waiting. When the process dies, the requests in flight are sent again by
+/// the next run: at most as many as the model's engines have slots.
+///
+/// Jobs go through the gateway like its clients' requests, as the first of
+/// its API keys when it has any: the model's queue, limits, metrics and
+/// receipts apply.
+pub struct Jobs {
+    gateway: Gateway,
+    log: Arc<Log>,
+    /// One run at a time.
+    running: Mutex<()>,
+}
+
+impl std::fmt::Debug for Jobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jobs")
+            .field("gateway", &self.gateway)
+            .field("report", &self.report())
+            .finish()
+    }
+}
+
+impl Jobs {
+    /// Opens the run in the folder `dir`, or begins one there (the folder
+    /// is made when it is missing). Reads the whole log, and blocks while it
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// `GIONG-E4423` when the folder cannot be made, read or written, is
+    /// open already, or its `jobs.jsonl` is not one this version reads.
+    pub fn open(gateway: Gateway, dir: impl AsRef<Path>) -> Result<Jobs, Error> {
+        Ok(Jobs {
+            gateway,
+            log: Arc::new(Log::open(dir.as_ref())?),
+            running: Mutex::new(()),
+        })
+    }
+
+    /// Adds `job` to the run; [`run`](Self::run) sends it. A job already in
+    /// the run with the same model, API and body stays as it is, so a
+    /// program started again can add all its jobs again; only a new
+    /// [`max_attempts`](Job::max_attempts) takes the old one's place.
+    ///
+    /// Cancel safe: dropped, the job is in the run or it is not, and it can
+    /// be added again.
+    ///
+    /// # Errors
+    ///
+    /// `GIONG-E4424` when the run has a job with this ID and another model,
+    /// API or body. `GIONG-E4408` when the body is not a JSON object, names
+    /// another model, asks for a stream, or is larger than the gateway
+    /// takes, or the ID is empty; `GIONG-E4401` when the gateway does not
+    /// serve the model; `GIONG-E4423` when the log cannot be written.
+    pub async fn add(&self, job: Job) -> Result<(), Error> {
+        let job = job.checked(&self.gateway.inner)?;
+        self.on_disk(move |log| log.add(&job)).await
+    }
+
+    /// Sends every waiting job, as many at once as its model's engines have
+    /// slots, and gives each answer to `accept`: `Ok` ends the job, `Err`
+    /// says why the answer will not do, and the job is sent again while it
+    /// has attempts left. Returns when no job is waiting.
+    ///
+    /// `accept` runs on this task, between requests: keep it short. It sees
+    /// an answer a second time only when the process died before what it
+    /// said was recorded.
+    ///
+    /// Cancel safe: dropped, the requests in flight are cut off, and the
+    /// next `run` sends those jobs again.
+    ///
+    /// # Errors
+    ///
+    /// The jobs not done are still waiting after each of these.
+    /// `GIONG-E4419` when an engine refuses the backend's key; `GIONG-E4410`
+    /// when it answers with another status that is not about one job (`402`,
+    /// `403`, `404`); `GIONG-E4401` when the gateway does not serve the
+    /// model of a waiting job; the last error of a model that gave no answer
+    /// for 10 minutes; `GIONG-E4423` when the log cannot be written.
+    pub async fn run<F>(&self, accept: F) -> Result<Report, Error>
+    where
+        F: Fn(&Answer) -> Result<(), String>,
+    {
+        let _one = self.running.lock().await;
+        self.on_disk(|log| log.sync()).await?;
+        // Answers a process that died had paid for and not judged.
+        let unjudged = self.log.state().unjudged();
+        for u in unjudged {
+            let at = u.at;
+            let answer = Answer {
+                body: self.on_disk(move |log| log.body(at)).await?,
+                id: u.id,
+                lane: u.lane,
+                attempt: u.attempt,
+            };
+            self.judge(&answer, &accept).await?;
+        }
+        let inner = &*self.gateway.inner;
+        let halt = Halt::default();
+        let lines = self.lines(inner)?;
+        let scope: Scope<'_, Stop> = Scope::typed(None);
+        for line in &lines {
+            for _ in 0..line.width() {
+                drop(scope.spawn(async {
+                    if let Err(e) = self.work(inner, line, &halt, &accept).await {
+                        halt.stop(e);
+                    }
+                    Ok(())
+                }));
+            }
+        }
+        let done = scope.run(async { Ok(()) }).await;
+        drop(scope);
+        match (halt.error.into_inner(), done) {
+            (Some(e), _) | (None, Err(Stop(e))) => Err(e),
+            (None, Ok(())) => Ok(self.report()),
+        }
+    }
+
+    /// How far the run is, and what it cost.
+    pub fn report(&self) -> Report {
+        let state = self.log.state();
+        let (accepted, waiting, gave_up) = state.tally();
+        let mut tokens: Vec<(Lane, Tokens)> = Vec::new();
+        let mut cost = (state.unmetered() == 0).then_some(0.0);
+        for (model, lane, t) in state.spent() {
+            match tokens.iter_mut().find(|(l, _)| l == lane) {
+                Some((_, sum)) => sum.add(*t),
+                None => tokens.push((*lane, *t)),
+            }
+            let price = self.gateway.inner.model(model).and_then(|m| m.price);
+            cost = cost.zip(price).map(|(c, p)| c + p.of(t));
+        }
+        Report {
+            accepted,
+            waiting,
+            gave_up,
+            tokens,
+            cost,
+        }
+    }
+
+    /// Runs `f` on the log on a thread that may block.
+    async fn on_disk<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Log) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let log = self.log.clone();
+        match giong::spawn_blocking(move || f(&log)).await {
+            Ok(done) => done,
+            Err(giong::JoinError::Panic(p)) => std::panic::resume_unwind(p),
+            Err(_) => Err(Error::new(
+                ErrorKind::JobLogUnavailable,
+                "the runtime shut down before the log was written",
+            )),
+        }
+    }
+
+    /// The jobs to send, by model.
+    fn lines<'a>(&self, inner: &'a Inner) -> Result<Vec<Line<'a>>, Error> {
+        let now = Instant::now();
+        let mut lines: Vec<Line<'a>> = Vec::new();
+        // Jobs of one model most often come one after the other.
+        let mut last: Option<(&str, usize)> = None;
+        let state = self.log.state();
+        for (job, name) in state.to_send() {
+            let at = match last {
+                Some((n, at)) if n == name => at,
+                _ => {
+                    let model = find_model(inner, name)?;
+                    match lines.iter().position(|l| std::ptr::eq(l.model, model)) {
+                        Some(at) => at,
+                        None => {
+                            lines.push(Line::new(model));
+                            lines.len() - 1
+                        }
+                    }
+                }
+            };
+            last = Some((name, at));
+            lines[at].queue.get_mut().push_back((job, now));
+        }
+        Ok(lines)
+    }
+
+    /// Takes jobs of `line` one after the other, until none is waiting or
+    /// the run stops.
+    async fn work<F>(
+        &self,
+        inner: &Inner,
+        line: &Line<'_>,
+        halt: &Halt,
+        accept: &F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(&Answer) -> Result<(), String>,
+    {
+        while let Some(job) = line.next(halt).await {
+            let order = self.log.state().order(job);
+            let at = order.added;
+            let body = self.on_disk(move |log| log.body(at)).await?;
+            let started = Instant::now();
+            let sent = send(inner, order.api, &body).await;
+            let (id, attempt) = (order.id, order.attempt);
+            match sent {
+                Sent::Answered(body) => {
+                    line.pause.borrow_mut().answered();
+                    let answer = Answer {
+                        id,
+                        body,
+                        lane: Lane::Realtime,
+                        attempt,
+                    };
+                    let answer = self
+                        .on_disk(move |log| {
+                            let a = &answer;
+                            log.answered(&a.id, a.attempt, a.lane, Tokens::of(&a.body), &a.body)?;
+                            Ok(answer)
+                        })
+                        .await?;
+                    self.judge(&answer, accept).await?;
+                    self.again(line, job, Instant::now());
+                }
+                Sent::Refused(why) => {
+                    self.on_disk(move |log| log.failed(&id, attempt, why, true))
+                        .await?;
+                }
+                Sent::Failed(e) if line.is_job_s_fault(job) => {
+                    let why = e.to_string();
+                    self.on_disk(move |log| log.failed(&id, attempt, why, false))
+                        .await?;
+                    self.again(line, job, Instant::now() + backoff(attempt));
+                }
+                Sent::Failed(e) => line.later(job, started, None, e)?,
+                Sent::Later(e, after) => line.later(job, started, after, e)?,
+                Sent::Stop(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts `job` back in `line`, not to be sent before `at`, if it has
+    /// attempts left and no accepted answer.
+    fn again(&self, line: &Line<'_>, job: usize, at: Instant) {
+        if self.log.state().is_to_send(job) {
+            line.queue.borrow_mut().push_back((job, at));
+        }
+    }
+
+    /// Asks `accept` about an answer that is on the disk, and records what
+    /// it says.
+    async fn judge<F>(&self, answer: &Answer, accept: &F) -> Result<(), Error>
+    where
+        F: Fn(&Answer) -> Result<(), String>,
+    {
+        let said = accept(answer);
+        let id = answer.id.clone();
+        self.on_disk(move |log| log.judged(&id, said)).await
+    }
+}
+
+fn find_model<'a>(inner: &'a Inner, name: &str) -> Result<&'a ModelState, Error> {
+    inner.model(name).ok_or_else(|| {
+        Error::new(
+            ErrorKind::UnknownModel,
+            format!("no model \"{name}\" (served: {})", inner.names().join(", ")),
+        )
+    })
+}
+
+/// The wait before a job is sent again after its attempt `n` failed: 1 s,
+/// then twice as long each time, up to a minute.
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs(1 << (n.clamp(1, 7) - 1)).min(MAX_PAUSE)
+}
+
+/// What ends the scope of a run. Its children never fail, and it has no
+/// deadline, so nothing makes one.
+struct Stop(Error);
+
+impl From<Cancelled> for Stop {
+    fn from(c: Cancelled) -> Stop {
+        Stop(Error::new(ErrorKind::EngineFailed, c.to_string()))
+    }
+}
+
+/// Why a run ends early: requests in flight are paid for, so they are
+/// waited for, and no other is sent.
+#[derive(Default)]
+struct Halt {
+    error: RefCell<Option<Error>>,
+    changed: Notify,
+}
+
+impl Halt {
+    fn stop(&self, e: Error) {
+        self.error.borrow_mut().get_or_insert(e);
+        self.changed.notify_waiters();
+    }
+
+    fn stopped(&self) -> bool {
+        self.error.borrow().is_some()
+    }
+}
+
+/// One model's jobs in a run.
+struct Line<'a> {
+    model: &'a ModelState,
+    /// Jobs to send, each not before its time.
+    queue: RefCell<VecDeque<(usize, Instant)>>,
+    pause: RefCell<Pause>,
+    /// Jobs whose request failed in this run.
+    failed: RefCell<HashSet<usize>>,
+}
+
+impl<'a> Line<'a> {
+    fn new(model: &'a ModelState) -> Line<'a> {
+        Line {
+            model,
+            queue: RefCell::default(),
+            pause: RefCell::default(),
+            failed: RefCell::default(),
+        }
+    }
+
+    /// How many jobs are in flight at once.
+    fn width(&self) -> usize {
+        let slots = self.model.backends.iter().map(|b| b.slots as usize);
+        slots
+            .fold(0, usize::saturating_add)
+            .min(self.queue.borrow().len())
+            .min(MAX_IN_FLIGHT)
+    }
+
+    /// The next job to send, once its time and the model's pause are over;
+    /// `None` when none is left or the run stops.
+    async fn next(&self, halt: &Halt) -> Option<usize> {
+        loop {
+            if halt.stopped() {
+                return None;
+            }
+            let now = Instant::now();
+            let until = {
+                let mut queue = self.queue.borrow_mut();
+                let pause = self.pause.borrow().until.filter(|&t| t > now);
+                match (pause, queue.iter().position(|&(_, at)| at <= now)) {
+                    (None, Some(i)) => return queue.remove(i).map(|(job, _)| job),
+                    (Some(t), _) if !queue.is_empty() => t,
+                    _ => queue.iter().map(|&(_, at)| at).min()?,
+                }
+            };
+            let wait = until.saturating_duration_since(now);
+            let _ = giong::time::timeout(wait, halt.changed.notified()).await;
+        }
+    }
+
+    /// Whether the failure of `job`'s request counts as one of its
+    /// attempts. It does, unless the model fails everything: after
+    /// [`STREAK`] failures in a row, a job that has not failed yet is tried
+    /// first.
+    fn is_job_s_fault(&self, job: usize) -> bool {
+        let mut pause = self.pause.borrow_mut();
+        pause.streak += 1;
+        let mut failed = self.failed.borrow_mut();
+        failed.insert(job);
+        pause.streak <= STREAK
+            || self
+                .queue
+                .borrow()
+                .iter()
+                .all(|(other, _)| failed.contains(other))
+    }
+
+    /// The model cannot take `job` now: it waits, and so do the others.
+    /// The error, when the model has been so for too long.
+    fn later(
+        &self,
+        job: usize,
+        started: Instant,
+        after: Option<Duration>,
+        e: Error,
+    ) -> Result<(), Error> {
+        let now = Instant::now();
+        self.queue.borrow_mut().push_back((job, now));
+        if self.pause.borrow_mut().hit(started, now, after) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+}
+
+/// How long a model that gives no answers is left alone.
+#[derive(Debug, Default)]
+struct Pause {
+    /// No request before this.
+    until: Option<Instant>,
+    /// When `until` was last put off.
+    set: Option<Instant>,
+    /// How often in a row.
+    step: u32,
+    /// When the model first gave no answer.
+    since: Option<Instant>,
+    /// Failed requests in a row.
+    streak: u32,
+}
+
+impl Pause {
+    fn answered(&mut self) {
+        *self = Pause::default();
+    }
+
+    /// A request sent at `started` came back at `now` with word that the
+    /// model cannot take it, `after` the time to wait if it said one.
+    /// `false` when the run should stop asking.
+    fn hit(&mut self, started: Instant, now: Instant, after: Option<Duration>) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let after = after.unwrap_or_default();
+        if now.saturating_duration_since(since) >= OUTAGE || after > OUTAGE {
+            return false;
+        }
+        // Requests that were in flight together are one sign, not many.
+        let mut wait = after;
+        if self.set.map_or(true, |set| started >= set) {
+            self.step += 1;
+            self.set = Some(now);
+            wait = wait.max(backoff(self.step));
+        }
+        self.until = self.until.max(Some(now + wait));
+        true
+    }
+}
+
+/// What came of a job's request.
+#[derive(Debug)]
+enum Sent {
+    /// The whole answer.
+    Answered(String),
+    /// The engine will not take it however often it is sent.
+    Refused(String),
+    /// The engine failed it; another try may do.
+    Failed(Error),
+    /// No engine can take it now; how long to wait, if that was said.
+    Later(Error, Option<Duration>),
+    /// No request of the run can do better.
+    Stop(Error),
+}
+
+/// Sends a job's request through the gateway and waits for its answer.
+fn send<'a>(inner: &'a Inner, api: Api, body: &'a str) -> impl Future<Output = Sent> + 'a {
+    // Boxed: a run holds one for each slot, and it is large.
+    Box::pin(async move {
+        let mut raw = format!(
+            "POST {} HTTP/1.1\r\nhost: jobs\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n",
+            api.path(),
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body.as_bytes());
+        let req = match Request::from_bytes(&raw) {
+            Ok(req) => req,
+            Err(status) => return Sent::Refused(format!("not a request ({status})")),
+        };
+        drop(raw);
+        let started = Instant::now();
+        match front::forward(inner, api.front(), api.path(), &req, 0, started, true).await {
+            Ok(mut resp) => {
+                let after = resp.get_header("retry-after").and_then(|v| v.parse().ok());
+                let status = resp.status();
+                sort_answer(status, after, resp.take_body())
+            }
+            Err(e) => {
+                inner.metrics.error(&e);
+                sort_error(e)
+            }
+        }
+    })
+}
+
+/// An engine's answer: the job's, or a status that says who is at fault.
+fn sort_answer(status: u16, after: Option<u64>, body: giong_http::Body) -> Sent {
+    let failed = |what: &str| {
+        Error::new(
+            ErrorKind::EngineFailed,
+            format!("the engine answered {status}{what}"),
+        )
+    };
+    if body.is_stream() {
+        return Sent::Failed(failed(" with a stream"));
+    }
+    let bytes = match body {
+        giong_http::Body::Owned(bytes) => bytes,
+        other => other.as_bytes().to_vec(),
+    };
+    if (200..300).contains(&status) {
+        return match String::from_utf8(bytes) {
+            Ok(body) => Sent::Answered(body),
+            Err(_) => Sent::Failed(failed(" with bytes that are not UTF-8")),
+        };
+    }
+    if status == 401 {
+        // Its text can have a part of the key in it.
+        return Sent::Stop(Error::new(
+            ErrorKind::UpstreamKeyRefused,
+            "the engine answered 401 to the backend's key",
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let short: String = text.trim().chars().take(400).collect();
+    let e = failed(&format!(": {short}"));
+    match status {
+        400 | 413 | 422 => Sent::Refused(format!("the engine answered {status}: {short}")),
+        429 | 503 | 529 => Sent::Later(e, after.map(Duration::from_secs)),
+        408 | 409 | 500..=599 => Sent::Failed(e),
+        _ => Sent::Stop(e),
+    }
+}
+
+/// The gateway's own word on a request that got no answer.
+fn sort_error(e: Error) -> Sent {
+    let after = e
+        .retry_after_secs()
+        .map(|s| Duration::from_secs(u64::from(s)));
+    match e.kind() {
+        ErrorKind::BadRequest | ErrorKind::Untranslatable => Sent::Refused(e.to_string()),
+        ErrorKind::EngineFailed | ErrorKind::EngineTimeout | ErrorKind::StreamBroken => {
+            Sent::Failed(e)
+        }
+        ErrorKind::NoHealthyEngine
+        | ErrorKind::QueueFull
+        | ErrorKind::QueueTimeout
+        | ErrorKind::RateLimited
+        | ErrorKind::TokenRateLimited
+        | ErrorKind::EngineLaunchFailed
+        | ErrorKind::EngineNotReady => Sent::Later(e, after),
+        _ => Sent::Stop(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_is_split_the_same_from_every_api() {
+        let t = |input, cache_write, cache_read, output| Tokens {
+            input,
+            cache_write,
+            cache_read,
+            output,
+        };
+        for (answer, want) in [
+            (
+                r#"{"usage":{"input_tokens":5,"cache_creation_input_tokens":7,"cache_read_input_tokens":11,"output_tokens":13}}"#,
+                Some(t(5, 7, 11, 13)),
+            ),
+            (
+                r#"{"usage":{"input_tokens":5,"output_tokens":13}}"#,
+                Some(t(5, 0, 0, 13)),
+            ),
+            (
+                r#"{"usage":{"prompt_tokens":23,"prompt_tokens_details":{"cached_tokens":11,"cache_write_tokens":7},"completion_tokens":13}}"#,
+                Some(t(5, 7, 11, 13)),
+            ),
+            (
+                r#"{"usage":{"prompt_tokens":5,"completion_tokens":13}}"#,
+                Some(t(5, 0, 0, 13)),
+            ),
+            (
+                r#"{"usage":{"input_tokens":23,"input_tokens_details":{"cached_tokens":11,"cache_write_tokens":7},"output_tokens":13}}"#,
+                Some(t(5, 7, 11, 13)),
+            ),
+            (r#"{"usage":{"input_tokens":5}}"#, None),
+            (r#"{"usage":null}"#, None),
+            ("not JSON", None),
+        ] {
+            assert_eq!(Tokens::of(answer), want, "{answer}");
+        }
+        let price = Price::per_mtok(4.0, 20.0).cache(5.0, 0.2);
+        let mtok = t(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert!((price.of(&mtok) - 29.2).abs() < 1e-9);
+        assert!((Price::per_mtok(4.0, 20.0).of(&mtok) - 32.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_pause_doubles_and_ends_after_ten_minutes() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = Pause::default();
+        // Three requests that were in flight together: one sign.
+        for _ in 0..3 {
+            assert!(p.hit(t0, t0 + s(1), None));
+        }
+        assert_eq!(p.until, Some(t0 + s(2)));
+        assert!(p.hit(t0 + s(2), t0 + s(3), None));
+        assert_eq!(p.until, Some(t0 + s(5)));
+        // The engine's own word is kept to when it is longer.
+        assert!(p.hit(t0 + s(5), t0 + s(5), Some(s(90))));
+        assert_eq!(p.until, Some(t0 + s(95)));
+        assert!(p.hit(t0 + s(95), t0 + s(600), None), "599 s without");
+        assert!(!p.hit(t0 + s(95), t0 + s(601), None), "600 s without");
+        // An answer in between, and it begins anew.
+        p.answered();
+        assert!(p.hit(t0 + s(700), t0 + s(700), None));
+        assert_eq!(p.until, Some(t0 + s(701)));
+        assert!(!p.hit(t0 + s(701), t0 + s(701), Some(s(601))), "too long");
+        assert_eq!(backoff(1), s(1));
+        assert_eq!(backoff(6), s(32));
+        assert_eq!(backoff(u32::MAX), s(60));
+    }
+
+    #[test]
+    fn a_failing_model_does_not_use_up_the_attempts_of_every_job() {
+        let gateway = Gateway::builder()
+            .model(crate::Model::new("m").backend(crate::Backend::url("http://127.0.0.1:9")))
+            .build()
+            .unwrap();
+        let line = Line::new(&gateway.inner.models[0]);
+        let now = Instant::now();
+        for job in 0..100 {
+            line.queue.borrow_mut().push_back((job, now));
+        }
+        let held = (0..100)
+            .filter(|_| {
+                let (job, _) = line.queue.borrow_mut().pop_front().unwrap();
+                let held = line.is_job_s_fault(job);
+                line.queue.borrow_mut().push_back((job, now));
+                held
+            })
+            .count();
+        // The first ones, and the last: by then no job is left to try.
+        assert_eq!(held, STREAK as usize + 1);
+        line.pause.borrow_mut().answered();
+        assert!(line.is_job_s_fault(3), "the model answers others");
+    }
+
+    #[test]
+    fn a_status_says_who_is_at_fault() {
+        let sort = |status| sort_answer(status, None, "{}".into());
+        assert!(matches!(sort(200), Sent::Answered(b) if b == "{}"));
+        for status in [400, 413, 422] {
+            assert!(matches!(sort(status), Sent::Refused(_)), "{status}");
+        }
+        for status in [408, 409, 500, 502, 504] {
+            assert!(matches!(sort(status), Sent::Failed(_)), "{status}");
+        }
+        for status in [401, 402, 403, 404, 302] {
+            assert!(matches!(sort(status), Sent::Stop(_)), "{status}");
+        }
+        assert!(matches!(
+            sort_answer(429, Some(7), "{}".into()),
+            Sent::Later(_, Some(d)) if d == Duration::from_secs(7)
+        ));
+        assert!(matches!(sort(529), Sent::Later(_, None)));
+        let Sent::Stop(e) = sort_answer(401, None, "key sk-abc".into()) else {
+            panic!("401 does not stop the run");
+        };
+        assert_eq!(e.kind(), ErrorKind::UpstreamKeyRefused);
+        assert!(!e.detail().contains("sk-abc"), "{e}");
+    }
+}
