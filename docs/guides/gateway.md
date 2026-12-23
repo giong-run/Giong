@@ -103,7 +103,7 @@ To classify ten thousand records or grade a test set, a Rust program can embed t
 and use its `Jobs` (cargo feature `jobs` of giong-gateway, off by default): a run in a folder
 of its own that sends only what is left when it is started again, asks again for an answer
 your check turns down, and reports the cost of each accepted answer. Jobs that may wait and
-be stored at the provider can go through Anthropic's batch API at half the price
+be stored at the provider can go through Anthropic's or OpenAI's batch API at half the price
 (`"batch": true` on the backend). See
 [giong-gateway's README](../../giong-gateway/README.md#jobs-in-bulk). A folder it cannot use is
 [E4423](../errors/E4423.md), an ID used for other content [E4424](../errors/E4424.md), a

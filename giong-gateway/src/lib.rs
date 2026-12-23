@@ -92,7 +92,7 @@
 //!   default, Rust 1.89 or newer): `Jobs` keeps a log on disk, so a run that
 //!   was cut off sends only what is left, and reports the cost of each
 //!   accepted answer. Jobs that may wait and be stored there can go through
-//!   Anthropic's batch API, at half the price.
+//!   Anthropic's or OpenAI's batch API, at half the price.
 //! * Translates an Anthropic request for an engine that speaks only
 //!   OpenAI's API ([`Engine::Mlx`], [`Engine::OpenAiCompatible`]) into a
 //!   Chat Completions request, and the answer, streamed or whole, back

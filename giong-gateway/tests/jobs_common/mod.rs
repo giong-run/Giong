@@ -49,6 +49,19 @@ pub fn message(text: &str, t: Tokens) -> String {
     )
 }
 
+/// The mock's answer on the Chat Completions API.
+pub fn completion(text: &str, t: Tokens) -> String {
+    let mut quoted = String::new();
+    giong_json::write_str(&mut quoted, text);
+    format!(
+        r#"{{"id":"chatcmpl-1","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":{quoted}}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"prompt_tokens_details":{{"cached_tokens":{},"cache_write_tokens":{}}},"completion_tokens":{}}}}}"#,
+        t.input + t.cache_write + t.cache_read,
+        t.cache_read,
+        t.cache_write,
+        t.output
+    )
+}
+
 pub fn tokens(input: u64, cache_write: u64, cache_read: u64, output: u64) -> Tokens {
     let mut t = Tokens::default();
     t.input = input;
@@ -79,6 +92,9 @@ pub fn prompt(body: &Value) -> String {
 
 pub fn text_of(answer: &Answer) -> String {
     let v = giong_json::parse(answer.body()).unwrap();
+    if let Some(text) = v.pointer("/choices/0/message/content") {
+        return text.as_str().unwrap().to_owned();
+    }
     v["content"][0]["text"].as_str().unwrap().to_owned()
 }
 
