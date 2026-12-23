@@ -403,7 +403,8 @@ fn a_folder_is_open_once_and_a_cut_line_is_dropped() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&dir.0), 0o700);
             assert_eq!(mode(&dir.0.join("jobs.jsonl")), 0o600);
         }
