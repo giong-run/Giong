@@ -382,15 +382,12 @@ impl Searches {
 
 /// How a stream waits for its next bytes when that is not a receive in the
 /// kernel (see [`Uring::rest_multi`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Every connection asks `polls` a few times: in this order it is one
+// comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 enum Rest {
     /// With a receive.
     No,
-    /// With a poll request, as [`Expected`](Self::Expected) said.
-    Watching,
-    /// With a poll request, and the wait has been long. Its receive may
-    /// still be in flight, being cancelled ([`Multi::armed`]).
-    Resting,
     /// `Watching`'s poll request completed: the next arming reads the
     /// socket itself.
     Woken,
@@ -399,12 +396,17 @@ enum Rest {
     /// The last wait was long, so the next one is expected to be: it
     /// starts as a poll request.
     Expected,
+    /// With a poll request, as [`Expected`](Self::Expected) said.
+    Watching,
+    /// With a poll request, and the wait has been long. Its receive may
+    /// still be in flight, being cancelled ([`Multi::armed`]).
+    Resting,
 }
 
 impl Rest {
     /// A poll request is in the kernel.
     fn polls(self) -> bool {
-        matches!(self, Rest::Watching | Rest::Resting)
+        self >= Rest::Watching
     }
 
     /// The next arming is not simply a receive.
@@ -2025,12 +2027,8 @@ impl Uring {
     }
 
     pub(crate) fn arm_multi(&mut self, key: usize, io: MultiIo) {
-        if self.rested != 0 {
-            if let MultiIo::Recv { fd, .. } = io {
-                if self.arm_rested(key, fd) {
-                    return;
-                }
-            }
+        if self.rested != 0 && self.arm_rested(key, io) {
+            return;
         }
         let stream_ring = self.stream_ring();
         let datagrams = matches!(io, MultiIo::RecvMsg { .. });
@@ -2348,8 +2346,8 @@ impl Uring {
         }
     }
 
-    /// The receive of stream `key` on `fd` is about to be armed. If the
-    /// stream was at rest, and its poll request has said that there is
+    /// Operation `key` is about to be armed as `io`. If it is the receive of
+    /// a stream at rest, and its poll request has said that there is
     /// something to read, it is read here, into a buffer the kernel does
     /// not hold, and queued: a receive through the ring would find it too,
     /// one visit to the kernel later. If its next wait is expected to be
@@ -2357,7 +2355,10 @@ impl Uring {
     /// receive is to be armed after all.
     #[cold]
     #[inline(never)]
-    fn arm_rested(&mut self, key: usize, fd: RawFd) -> bool {
+    fn arm_rested(&mut self, key: usize, io: MultiIo) -> bool {
+        let MultiIo::Recv { fd, .. } = io else {
+            return false;
+        };
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             return false;
         };
@@ -2503,6 +2504,32 @@ impl Uring {
 
     /// Called when the owner of a multishot operation (listener, stream) goes away.
     pub(crate) fn drop_multi(&mut self, key: usize) {
+        match self.ops.get(key) {
+            Some(OpState::Multi(m)) if m.rest != Rest::No => self.drop_rested(key),
+            _ => self.let_go(key, false),
+        }
+    }
+
+    /// [`drop_multi`](Self::drop_multi) of a stream at rest.
+    #[cold]
+    #[inline(never)]
+    fn drop_rested(&mut self, key: usize) {
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            return;
+        };
+        let watching = m.rest.polls();
+        if !watching {
+            m.rest = Rest::No;
+            self.rested -= 1;
+        }
+        self.let_go(key, watching);
+    }
+
+    /// Gives up operation `key`: what it received and nobody read is
+    /// released, and what is in the kernel is stopped. `watching`: its poll
+    /// request is, and the entry stays until that has completed.
+    #[inline(always)]
+    fn let_go(&mut self, key: usize, watching: bool) {
         let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
             return;
         };
@@ -2510,11 +2537,6 @@ impl Uring {
         // A receive that waits for a buffer is not in the kernel.
         let armed = m.armed && !m.deferred;
         let deferred = m.deferred;
-        let watching = m.rest.polls();
-        if m.rest.pending() {
-            m.rest = Rest::No;
-            self.rested -= 1;
-        }
         let queued = mem::take(&mut m.queue);
         m.waker = None;
         m.orphan = true;

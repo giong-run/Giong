@@ -80,8 +80,8 @@ Streams do not rest on Linux 6.0 and 6.1.0 to 6.1.6, which can lose a poll reque
   against 11.4 and 11.2. This is a real loss: about 7 µs to open and park, 1.4 of them
   won back at the close, once in a connection's life. It is the cancellation. A later
   run, of 4 rounds, had 4 µs (`bound-burst-10000.csv`, below).
-- **Request path** (`scripts/instr.py measure`): 0.48% more instructions for `conn-churn` on
-  io_uring, every other row within 0.1%.
+- **Request path** (`scripts/instr.py measure`): 0.1% more instructions for `conn-churn` on
+  io_uring (8,778 to 8,789), every other row within 0.1%.
 
 ## The number of connections
 
