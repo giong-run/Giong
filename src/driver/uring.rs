@@ -4059,6 +4059,23 @@ mod tests {
         }
     }
 
+    /// Submits what is queued, with the wake-up read, and reaps what is done.
+    /// From here on the worker's parks find that read armed and add none.
+    ///
+    /// A worker arms it as it first parks. A test that slept for a
+    /// millisecond to have had a park did not always get one: on a machine
+    /// that stood still between the making of the sleep and its first poll,
+    /// the sleep was over at that poll, and the read was armed by the park
+    /// under test, one more operation in flight than counted (#1123).
+    fn settle(d: &mut Uring) {
+        if !d.wake_armed {
+            d.arm_wake();
+        }
+        d.submit_queued();
+        d.reap();
+        assert!(d.wake_armed, "something woke a worker nobody else knows");
+    }
+
     /// Queued receives alone neither hold back a send made at once nor make
     /// a busy poll enter the kernel, for at most `DEFER_POLLS_MAX` polls in
     /// a row; any other queued operation (here a cancel) does both, and the
@@ -4075,8 +4092,6 @@ mod tests {
                     eprintln!("skipped: io_uring is not available");
                     return;
                 }
-                // A sleep parks the worker once, which arms its wake-up read.
-                crate::time::sleep(Duration::from_millis(1)).await;
                 let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
                 // Outlives the receive: the end of this block waits for it.
                 let mut buf = [0u8; 8];
@@ -4085,8 +4100,7 @@ mod tests {
                     let Driver::Uring(d) = &mut *driver else {
                         unreachable!()
                     };
-                    d.submit_queued();
-                    d.reap();
+                    settle(d);
                     d.once_now = false;
                     assert!(!d.blocks_direct_send());
                     // The wake-up read stays in flight.
@@ -4145,8 +4159,6 @@ mod tests {
                     eprintln!("skipped: io_uring is not available");
                     return;
                 }
-                // A sleep parks the worker once, which arms its wake-up read.
-                crate::time::sleep(Duration::from_millis(1)).await;
                 let pairs: Vec<_> = (0..N)
                     .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
                     .collect();
@@ -4157,8 +4169,7 @@ mod tests {
                     let Driver::Uring(d) = &mut *driver else {
                         unreachable!()
                     };
-                    d.submit_queued();
-                    d.reap();
+                    settle(d);
                     let before = d.inflight();
                     for ((a, _), buf) in pairs.iter().zip(bufs.iter_mut()) {
                         d.push(Sqe::recv(a.as_raw_fd(), buf.as_mut_ptr(), 8).user_data(UD_IGNORE));
@@ -4412,8 +4423,6 @@ mod tests {
                     eprintln!("skipped: no io_uring with linked deadlines");
                     return;
                 }
-                // A sleep parks the worker once, which arms its wake-up read.
-                crate::time::sleep(Duration::from_millis(1)).await;
                 crate::runtime::with_worker(|w| {
                     let mut driver = w.driver.borrow_mut();
                     let Driver::Uring(d) = &mut *driver else {
@@ -4440,8 +4449,7 @@ mod tests {
                     // SAFETY: a valid timespec to fill.
                     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
                     let deadline = (now.tv_sec as u64 + 600, 0);
-                    d.submit_queued();
-                    d.reap();
+                    settle(d);
                     // The receive that waits: no data yet.
                     let waiting = d.submit_op(&recv(&late, &mut bufs[LINKED]), waker);
                     d.submit_queued();
