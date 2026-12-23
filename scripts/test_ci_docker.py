@@ -4,9 +4,9 @@ mirror.gcr.io, with the runner's own Docker settings kept.
 
     python3 scripts/test_ci_docker.py
 
-docker, systemctl, sudo and sleep are stand-ins on PATH that write down how
+docker, systemctl, journalctl, sudo and sleep are stand-ins on PATH that write down how
 they were called; Docker's configuration directory is a temporary one
-(CI_DOCKER_ETC). No daemon is restarted and no image is pulled.
+(CI_DOCKER_ETC). No daemon is touched and no image is pulled.
 """
 import json
 import os
@@ -21,7 +21,7 @@ MIRROR = "https://mirror.gcr.io"
 
 DOCKER = r"""#!/usr/bin/env bash
 # `image inspect` finds the images in STUB_HAVE; a pull of STUB_FLAKY fails
-# the first time.
+# the first time. `info` shows the settings from its second look after a reload on.
 echo "docker $*" >> "$STUB_LOG"
 case "$1 $2" in
     "image inspect")
@@ -29,6 +29,11 @@ case "$1 $2" in
         exit 1
         ;;
 esac
+if [ "$1" = info ]; then
+    [ -e "$STUB_LOG.reloaded" ] || exit 0
+    if [ -e "$STUB_LOG.looked" ]; then cat "$CI_DOCKER_ETC/daemon.json"; fi
+    touch "$STUB_LOG.looked"
+fi
 if [ "$1" = pull ]; then
     image="${@: -1}"
     if [ "$image" = "${STUB_FLAKY:-}" ] && [ ! -e "$STUB_LOG.flaked" ]; then
@@ -50,7 +55,10 @@ class DockerMirror(unittest.TestCase):
         self.log = root / "log"
         for name, text in (
             ("docker", DOCKER),
-            ("systemctl", '#!/bin/sh\necho "systemctl $*" >> "$STUB_LOG"\n'),
+            ("systemctl", '#!/bin/sh\necho "systemctl $*" >> "$STUB_LOG"\n'
+                          '[ "$1" != reload ] || [ -n "$STUB_DEAF" ] || touch "$STUB_LOG.reloaded"\n'
+                          '[ "$1" != reload ] || [ "$STUB_DEAF" != dead ]\n'),
+            ("journalctl", '#!/bin/sh\necho "what the daemon said"\n'),
             ("sudo", '#!/bin/sh\nexec "$@"\n'),
             # The waits between the tries of scripts/ci-net.sh.
             ("sleep", "#!/bin/sh\nexit 0\n"),
@@ -69,6 +77,7 @@ class DockerMirror(unittest.TestCase):
             PATH=f"{self.bin}{os.pathsep}{environ['PATH']}",
             CI_DOCKER_ETC=str(self.etc),
             STUB_LOG=str(self.log),
+            STUB_DEAF="",
         )
         environ.update({k: str(v) for k, v in env.items()})
         done = subprocess.run(
@@ -96,7 +105,7 @@ class DockerMirror(unittest.TestCase):
             "exec-opts": ["native.cgroupdriver=cgroupfs"],
             "registry-mirrors": [MIRROR, "https://other.example"],
         })
-        self.assertEqual(calls.count("systemctl restart docker"), 1)
+        self.assertEqual(calls.count("systemctl reload docker"), 1)
 
     def test_no_file_yet(self):
         done, _ = self.run_it()
@@ -114,9 +123,19 @@ class DockerMirror(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         pulls = [c for c in calls if c.startswith("docker pull")]
         self.assertEqual(pulls, ["docker pull -q mysql:8.4"])
-        # The daemon is back before anything is pulled.
-        self.assertLess(calls.index("systemctl restart docker"),
-                        calls.index("docker pull -q mysql:8.4"))
+        # The daemon has the mirror before anything is pulled: it took two looks to see it.
+        before = calls[:calls.index("docker pull -q mysql:8.4")]
+        self.assertIn("systemctl reload docker", before)
+        self.assertEqual(sum(c.startswith("docker info") for c in before), 2)
+
+    def test_a_daemon_that_does_not_take_its_settings_is_asked_why(self):
+        for deaf in ("dead", "silent"):
+            with self.subTest(deaf):
+                self.log.unlink(missing_ok=True)
+                done, calls = self.run_it("mysql:8.4", STUB_DEAF=deaf)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("what the daemon said", done.stderr)
+                self.assertNotIn("docker pull -q mysql:8.4", calls)
 
     def test_a_failed_pull_is_tried_again(self):
         done, calls = self.run_it("mysql:8.4", STUB_FLAKY="mysql:8.4")

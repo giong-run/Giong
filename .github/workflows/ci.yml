@@ -815,6 +815,8 @@ jobs:
       - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
       - name: "net: pull ubuntu:24.04"
         run: scripts/ci-net.sh docker-mirror ubuntu:24.04
+      - name: "net: install runsc"
+        run: scripts/gvisor.sh install
       - run: scripts/ci-watch.py --job-minutes 20 -- scripts/gvisor.sh
 
   # giong-http with its defaults, in a container limited to 128 MiB, under

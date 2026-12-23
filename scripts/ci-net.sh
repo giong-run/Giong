@@ -15,6 +15,9 @@
 #       have this machine's Docker pull Docker Hub images through Google's
 #       mirror (mirror.gcr.io), Docker Hub itself when the mirror lacks one,
 #       then pull each IMAGE with retries
+#   scripts/ci-net.sh docker-reload TEXT
+#       have this machine's Docker read its settings (daemon.json) again, and wait
+#       until `docker info` shows TEXT
 #
 # Tonight's failures this answers (release 1.4.1, 2026-11-23): `curl --retry 3`
 # does not retry "Connection reset by peer" (exit 56), which needs
@@ -118,6 +121,29 @@ apt_conf() {
         sudo tee "${CI_APT_ETC:-/etc/apt}/apt.conf.d/80-giong-ci" > /dev/null
 }
 
+# A reload, not a restart: Docker takes new mirrors and runtimes while it runs. On
+# 2026-12-23 the second restart within ten seconds failed in the `gvisor` job, before any
+# test, which took a pull request out of the merge queue; nothing in the log said why.
+docker_reload() {
+    if [ $# -ne 1 ]; then
+        echo "usage: $0 docker-reload TEXT" >&2
+        exit 2
+    fi
+    local info try
+    if sudo systemctl reload docker; then
+        # The daemon has only been told by now. It takes some milliseconds.
+        for try in {1..150}; do
+            info="$(timeout 10 docker info --format '{{json .}}' 2> /dev/null)" || info=
+            if [[ "$info" == *"$1"* ]]; then return 0; fi
+            sleep 0.2
+        done
+    fi
+    say "Docker did not take its new settings ($1); its journal follows"
+    sudo systemctl status docker --no-pager --lines=0 >&2 || true
+    sudo journalctl -u docker -n 50 --no-pager >&2 || true
+    return 1
+}
+
 docker_mirror() {
     local conf="${CI_DOCKER_ETC:-/etc/docker}/daemon.json"
     # Keep what the runner image put there (its cgroup settings, runtimes).
@@ -136,8 +162,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 with open(path, "w") as f:
     json.dump(conf, f, indent=2)
 ' "$conf" https://mirror.gcr.io
-    sudo systemctl restart docker
-    retry -n 6 -t 30 -- docker info --format '{{json .RegistryConfig.Mirrors}}'
+    docker_reload https://mirror.gcr.io
     local image
     for image in "$@"; do
         docker image inspect "$image" > /dev/null 2>&1 ||
@@ -152,8 +177,9 @@ case "$cmd" in
     fetch) fetch "$@" ;;
     apt-conf) apt_conf ;;
     docker-mirror) docker_mirror "$@" ;;
+    docker-reload) docker_reload "$@" ;;
     *)
-        echo "usage: $0 retry|fetch|apt-conf|docker-mirror ..." >&2
+        echo "usage: $0 retry|fetch|apt-conf|docker-mirror|docker-reload ..." >&2
         exit 2
         ;;
 esac

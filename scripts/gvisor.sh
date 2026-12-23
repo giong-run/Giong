@@ -4,6 +4,7 @@
 # a network stack of its own, which records SO_REUSEPORT when a socket binds.
 #
 #   scripts/gvisor.sh [TEST-BINARY-LIST]
+#   scripts/gvisor.sh install      only what comes from the network: the image and runsc
 #
 # TEST-BINARY-LIST is a file with one test binary per line (CI's
 # target/test-binaries.txt); by default the giong and giong-http ones are
@@ -36,9 +37,10 @@ if ! docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'; then
     sudo install -m 755 "$tmp/runsc" /usr/local/bin/runsc
     sudo cp -r "$tmp/gvisor-bin" /usr/local/bin/
     sudo /usr/local/bin/runsc install
-    sudo systemctl restart docker
+    scripts/ci-net.sh docker-reload /usr/local/bin/runsc
     rm -rf "$tmp"
 fi
+if [ "${1:-}" = install ]; then exit 0; fi
 
 list="${1:-}"
 if [ -z "$list" ]; then
