@@ -1,0 +1,43 @@
+Where the tcp-echo and conn-churn instruction rows of bench/instr/baseline.csv
+had drifted (2026-12-23, #1074).
+
+The weekly instr-drift run found the two epoll rows past half their limit on
+main 6e3801c3. Since then #1104 brought both back inside it, and the two
+io_uring rows passed theirs (CI run 51271149190 on 1.6.34: tcp-echo +0.66%,
+conn-churn +0.67%), so all four are re-measured. Main a1e23bf4 (1.6.34),
+scripts/instr.py measure, 5 rounds:
+
+  io_uring tcp-echo    3028.0 -> 3048.1  (+0.66%, limit 1%)
+  io_uring conn-churn  8771.5 -> 8820.6  (+0.56%, limit 1%)
+  epoll    tcp-echo    3650.4 -> 3637.4  (-0.36%, limit 1%)
+  epoll    conn-churn  7926.8 -> 7897.7  (-0.37%, limit 1%)
+
+net-rows-drift.csv: scripts/instr.py measure --cases conn-churn,tcp-echo at
+the commit before #1051 (which last set the io_uring rows), at #1051, at every
+commit since that changed src/ or giong-http/src/ other than in tests, but for
+#1114 (WebSocket only), and at the 1.6.34 release. Medians of the rounds, in
+the order of main. One 4-vCPU cloud VM (Intel Xeon 2.10 GHz, Linux 6.18.44,
+rustc 1.97.0, valgrind 3.22.0). The rounds of conn-churn differ by up to 0.13%.
+
+What it shows:
+
+- The io_uring rows were 8.1 and 11.0 under this VM's reading of their own
+  commit when #1051 set them.
+- io_uring tcp-echo, +12.0 since #1051: #1059 +2.0 (a waiting operation knows
+  its place), #1072 +4.0 (a read that waited is served before those just
+  served), #1104 +6.0 (one kind of receive leaves the other its first
+  buffers).
+- io_uring conn-churn, +38.1 since #1051: #1060 +10.4 (a read given up takes
+  nothing that arrives after it), #1068 +5.8 and #1072 +17.7 (the order of
+  service), #1082 +1.6, #1104 -8.8, #1112 +4.7, #1113 +7.4 (a parked
+  connection waits with a poll request). Steps under about 12 are within what
+  the rounds differ by.
+- epoll tcp-echo: #1059 -24.0 (epoll asks no socket it knows is empty), #1104
+  +8.0.
+- epoll conn-churn: #1051 +48.1, which it stated and left the row for, #1059
+  -18.4, #1104 -70.6.
+
+The largest rise is #1051's 0.6% on epoll conn-churn, which #1104 more than
+took back. The others are at most 0.25% each, each the cost of a fix or of a
+better order of service, and each passed its own check. None is waste to take
+back, so the rows are main as measured.
