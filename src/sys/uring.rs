@@ -177,6 +177,11 @@ impl Params {
     pub(crate) fn features(&self) -> u32 {
         self.features
     }
+
+    /// How many completions the ring holds.
+    pub(crate) fn cq_entries(&self) -> u32 {
+        self.cq_entries
+    }
 }
 
 /// `struct __kernel_timespec`.

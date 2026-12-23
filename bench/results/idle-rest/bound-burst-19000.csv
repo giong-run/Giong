@@ -1,0 +1,16 @@
+variant,round,conns,open_and_park_cpu_us,close_cpu_us
+address,0,19000,28.77,8.93
+no-bound,0,19000,37.26,8.31
+rest,0,19000,33.14,8.28
+no-bound,1,19000,38.23,10.64
+rest,1,19000,30.45,10.67
+address,1,19000,28.02,10.49
+rest,2,19000,34.52,8.26
+address,2,19000,30.22,10.95
+no-bound,2,19000,35.41,11.34
+address,3,19000,29.36,8.63
+no-bound,3,19000,38.60,10.68
+rest,3,19000,34.28,8.28
+# median address: open_and_park_cpu_us 29.1, close_cpu_us 9.7
+# median no-bound: open_and_park_cpu_us 37.7, close_cpu_us 10.7
+# median rest: open_and_park_cpu_us 33.7, close_cpu_us 8.3

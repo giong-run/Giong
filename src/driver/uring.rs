@@ -333,6 +333,53 @@ struct Multi {
     armed_turn: u32,
 }
 
+/// What the searches for the receives of streams that go to rest may cost
+/// (see [`Uring::rest_multi`]). The kernel keeps the requests that wait in a
+/// fixed number of lists, the newest first, and looks through one of them
+/// for a request to cancel: the more wait, the longer each search. So each
+/// stream that would rest brings [`EARNED`](Self::EARNED) steps, a search
+/// takes as many as a list has entries, and a stream whose search is not
+/// paid for keeps its receive. However many wait, a stream that would rest
+/// costs `EARNED` steps on average at most, and all of them rest as long as
+/// the lists are no longer than that.
+struct Searches {
+    /// The kernel's lists.
+    lists: usize,
+    /// Steps not used yet.
+    left: usize,
+}
+
+impl Searches {
+    /// 16,384 waiting requests in the 128 lists of a ring of the default
+    /// size. A step takes 35 to 80 ns (bench/results/idle-rest).
+    const EARNED: usize = 128;
+    /// Not kept for more searches than this at once.
+    const KEPT: usize = 128 * Self::EARNED;
+
+    /// For a ring that holds `cq_entries` completions: `io_ring_ctx_alloc`
+    /// makes one list per 32 of them, 2 to 256.
+    fn new(cq_entries: u32) -> Searches {
+        Searches {
+            lists: (cq_entries as usize / 32).clamp(2, 256),
+            left: 0,
+        }
+    }
+
+    /// Whether one more stream may rest while `waiting` requests wait; if
+    /// so, its search is paid for. (The driver counts all its operations:
+    /// accepts and sends that wait are in the lists as well, and what is
+    /// not makes the estimate too high, never too low.)
+    fn pay(&mut self, waiting: usize) -> bool {
+        let steps = waiting / self.lists;
+        self.left = (self.left + Self::EARNED).min(Self::KEPT);
+        if steps > self.left {
+            return false;
+        }
+        self.left -= steps;
+        true
+    }
+}
+
 /// How a stream waits for its next bytes when that is not a receive in the
 /// kernel (see [`Uring::rest_multi`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,6 +596,8 @@ pub(crate) struct Uring {
     /// Streams that wait a long time rest (see [`Uring::rest_multi`]): not
     /// on a kernel that can lose a poll request.
     rests: bool,
+    /// What it may cost to put them at rest.
+    searches: Searches,
     /// Streams whose next arming is not simply a receive
     /// ([`Rest::pending`]).
     rested: usize,
@@ -1625,6 +1674,7 @@ impl Uring {
             getevents: getevents_flags(ring.params().features()),
             rested: 0,
             rests: tracks_every_poll(),
+            searches: Searches::new(ring.params().cq_entries()),
             cancels_at_once: ring.params().flags() & uring::setup::DEFER_TASKRUN == 0,
             zero_copy_min,
             send_to,
@@ -2218,7 +2268,8 @@ impl Uring {
     /// 256 lists, past all that were armed after it: with thousands of
     /// connections that search cost more than the rest of the wake-up. So
     /// a stream that has rested waits with a poll request from the start
-    /// the next time, and again for as long as its waits are long.
+    /// the next time, and again for as long as its waits are long. And with
+    /// very many connections some keep their receive ([`Searches`]).
     pub(crate) fn rest_multi(&mut self, key: usize, fd: RawFd) {
         self.shrink_multi(key);
         if !self.rests {
@@ -2241,6 +2292,12 @@ impl Uring {
         {
             return;
         }
+        if !self.searches.pay(self.ops.len()) {
+            return;
+        }
+        let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+            return;
+        };
         m.pausing = true;
         m.rest = Rest::Resting;
         self.push(Sqe::async_cancel(key as u64).user_data(UD_IGNORE));
@@ -5626,6 +5683,27 @@ mod tests {
         }
     }
 
+    /// All streams rest up to the number of connections the constant is made
+    /// for; past it, what they cost together stays the same per stream.
+    #[test]
+    fn the_searches_for_streams_that_rest_have_a_limit() {
+        for (waiting, all) in [(1_000, true), (16_384, true), (100_000, false)] {
+            let mut searches = Searches::new(4096);
+            let rested = (0..waiting).filter(|_| searches.pay(waiting)).count();
+            assert_eq!(rested == waiting, all, "{rested} of {waiting}");
+            assert!(rested * (waiting / 128) <= waiting * Searches::EARNED);
+            // Those that did not come to rest do so as they ask again.
+            assert!(rested >= 16_000.min(waiting), "{rested} of {waiting}");
+        }
+        // What was not used is not kept for a burst.
+        let mut searches = Searches::new(4096);
+        assert!((0..1_000_000).all(|_| searches.pay(0)));
+        let at_once = (0..10_000).filter(|_| searches.pay(1_000_000)).count();
+        assert!(at_once <= 2 + 10_000 * 128 / 7_812, "{at_once}");
+        assert_eq!(Searches::new(16).lists, 2);
+        assert_eq!(Searches::new(1 << 17).lists, 256);
+    }
+
     /// The only multishot receive the worker has: how it waits.
     fn the_rest() -> (Rest, bool) {
         crate::runtime::with_worker(|w| match &*w.driver.borrow() {
@@ -5837,6 +5915,66 @@ mod tests {
             assert_eq!(the_rest(), (Rest::Expected, false));
             assert_eq!(streams_rested(), 1);
         });
+    }
+
+    /// With more streams than the searches for their receives are paid for,
+    /// some keep the receive, and all are served.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn of_very_many_streams_some_keep_their_receive() {
+        use std::io::Write as _;
+        // The smallest ring has two lists, so this many wait as 19,200 do
+        // in a ring of the default size.
+        const STREAMS: usize = 300;
+        if !tracks_every_poll() {
+            eprintln!("skipped: this kernel can lose a poll request");
+            return;
+        }
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .ring_entries(8)
+            .block_on(async {
+                let pairs: Vec<_> = (0..STREAMS)
+                    .map(|_| {
+                        let (peer, stream) = std::os::unix::net::UnixStream::pair().unwrap();
+                        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(stream));
+                        (peer, crate::net::TcpStream::from_std(stream))
+                    })
+                    .collect();
+                std::future::poll_fn(|cx| {
+                    for (_, stream) in &pairs {
+                        assert!(stream.poll_recv(cx).is_pending());
+                    }
+                    for (_, stream) in &pairs {
+                        stream.recv_idle();
+                    }
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let (lists, rested) = crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                    crate::driver::Driver::Uring(u) => {
+                        let rested = u.ops.iter().filter(|op| match op {
+                            OpState::Multi(m) => m.rest.polls(),
+                            _ => false,
+                        });
+                        (u.searches.lists, rested.count())
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => unreachable!(),
+                });
+                assert_eq!(lists, 2);
+                // Each brings 128 steps, and a search takes 150.
+                assert!(rested * 150 <= STREAMS * 128, "{rested} rest");
+                assert!(rested * 150 > (STREAMS - 2) * 128, "{rested} rest");
+                for (i, (mut peer, stream)) in pairs.iter().map(|(p, s)| (p, s)).enumerate() {
+                    peer.write_all(&[i as u8]).unwrap();
+                    assert_eq!(&stream.recv().await.unwrap()[..], [i as u8]);
+                }
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
+            other => other.unwrap(),
+        }
     }
 
     /// A receive that is started again, because the end of the stream came

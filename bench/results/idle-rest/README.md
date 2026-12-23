@@ -48,7 +48,8 @@ version cancelled a receive on every park: waking 8,000 connections that each se
 every 1.5 s then took 45.8 µs of CPU per request against 33.7
 (`first-version-wake-8000-1500.txt`: "rest" against "recv"). So a stream that has rested once
 waits with a poll request from the start the next time, and for as long as its waits are
-long; the receive is cancelled once.
+long; the receive is cancelled once. And with very many connections some keep their receive:
+see "The number of connections" below.
 
 Connections that never wait long are not touched: no poll request, no `recv(2)`.
 
@@ -77,10 +78,60 @@ Streams do not rest on Linux 6.0 and 6.1.0 to 6.1.6, which can lose a poll reque
   one request each, then parked, then closed; median of 6 rounds, `burst-10000.csv`): 31.8 µs
   of CPU per connection to open, answer and park it, against 25.1 and 24.8. Closing takes 9.9
   against 11.4 and 11.2. This is a real loss: about 7 µs to open and park, 1.4 of them
-  won back at the close, once in a connection's life. It is
-  the cancellation, and it grows with the number of connections.
+  won back at the close, once in a connection's life. It is the cancellation. A later
+  run, of 4 rounds, had 4 µs (`bound-burst-10000.csv`, below).
 - **Request path** (`scripts/instr.py measure`): 0.48% more instructions for `conn-churn` on
   io_uring, every other row within 0.1%.
+
+## The number of connections
+
+The search for the request to cancel is longer the more requests wait. `search.c` does what the
+driver does, without giong: in a ring of giong's default size it arms receives and turns each
+into a poll request, oldest first. CPU per request, median of 3 runs on each of two occasions
+half an hour apart, on which this shared machine differed by a factor of two
+(`search-first.csv`, by an earlier version of the program, and `search.csv`):
+
+| Requests waiting | Entries per list | Cancel and poll |
+|---:|---:|---:|
+| 1,000 | 8 | 0.5 to 0.8 µs |
+| 10,000 | 78 | 3.3 to 5.0 µs |
+| 20,000 | 156 | 6.6 to 10.2 µs |
+| 50,000 | 391 | 15 to 24 µs |
+| 100,000 | 781 | 32 to 62 µs |
+
+That is 35 to 80 ns per entry passed. Left alone, a client could make a server spend it by
+opening connections and staying quiet, more on each the more there are. So the driver keeps an
+account (`Searches`): each stream that would rest brings 128 steps, a search takes as many as a
+list has entries, and a stream whose search is not paid for keeps its receive until it asks
+again. All streams rest up to 128 entries per list, which is 16,384 waiting requests per worker
+with the default ring; beyond that the cost per stream stays where it is. Unused steps are kept
+for 128 searches at most, so that they cannot be spent in one long turn.
+
+The server, with giong-http's limit of 10,000 connections raised (`MAX_CONNECTIONS`). This
+machine allows a process 20,000 descriptors, so larger numbers are stood in for by a smaller
+ring: 19,000 connections in the 16 lists of a ring of 128 entries make lists as long as 152,000
+connections do in the default ring. "address" is without this change, "no bound" with the
+receive cancelled for every stream, "rest" is what ships. Median of 4 rounds
+(`bound-burst-*.csv`), and the memory of one round (`bound-memory-*.csv`; for 10,000 it is that
+of the first table):
+
+| Connections | | Open and park | Close | Kernel memory |
+|---:|---|---:|---:|---:|
+| 1,000 | address | 30.0 µs | 12.6 µs | |
+| | rest | 33.4 µs | 11.8 µs | |
+| 10,000 | address | 27.5 µs | 10.8 µs | 863 B |
+| | no bound | 33.1 µs | 11.0 µs | 257 B |
+| | rest | 31.7 µs | 11.4 µs | 257 B |
+| 19,000 | address | 29.1 µs | 9.7 µs | 864 B |
+| | no bound | 37.7 µs | 10.7 µs | 257 B |
+| | rest | 33.7 µs | 8.3 µs | 336 B |
+| 19,000, small ring | address | 26.5 µs | 10.0 µs | 864 B |
+| (as 152,000) | no bound | 72.5 µs | 8.6 µs | 259 B |
+| | rest | 32.3 µs | 10.6 µs | 798 B |
+
+So at very large numbers per worker most connections cost what they did before this change, in
+memory too: of 152,000 about 16,000 rest at first. Each that parks again brings its 128 steps
+again, so more come to rest over time.
 
 ## Not covered
 
@@ -93,6 +144,10 @@ before. TLS connections park through the same call and were not measured apart.
 (cd bench/giong-web && cargo build --release)   # once per version, kept apart
 (cd bench/hold && cargo build --release)
 cc -O2 -o wake bench/results/idle-rest/wake.c
+cc -O2 -o search bench/results/idle-rest/search.c
+taskset -c 1 ./search 100000
+MAX_CONNECTIONS=1000000 RING_ENTRIES=128 python3 bench/results/idle-rest/measure.py \
+    burst 19000 4 main=uring:MAIN/bench-giong-web rest=uring:CHANGE/bench-giong-web
 sudo HOLD=... WAKE=./wake python3 bench/results/idle-rest/measure.py memory 10000 3 \
     main=uring:MAIN/bench-giong-web rest=uring:CHANGE/bench-giong-web
 ```

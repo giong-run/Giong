@@ -8,7 +8,9 @@
 //! generator on another machine reach it. Built with `--features fast-gzip`,
 //! the gzip of small bodies goes through libdeflate
 //! (bench/results/web-fast-gzip). `GIONG_WORKERS=N` runs N workers instead of
-//! one per CPU.
+//! one per CPU, `RING_ENTRIES=N` gives each an io_uring of another size, and
+//! `MAX_CONNECTIONS=N` replaces the server's limit
+//! (bench/results/idle-rest).
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -70,13 +72,21 @@ async fn compute(req: Req) -> Result<Response, Error> {
     json(200, &serde_json::json!({ "result": fib(n) }))
 }
 
+/// The number in environment variable `name`, if it is set to one.
+fn number(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 fn main() -> std::io::Result<()> {
     let middleware = std::env::var_os("MIDDLEWARE").is_some();
     // GIONG_WORKERS=N: N workers instead of one per CPU (bench/vs-node.sh
     // compares one worker with one Node process).
     let mut builder = giong::Builder::new();
-    if let Some(n) = std::env::var("GIONG_WORKERS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = number("GIONG_WORKERS") {
         builder = builder.workers(n);
+    }
+    if let Some(n) = number("RING_ENTRIES") {
+        builder = builder.ring_entries(n as u32);
     }
     let rt = builder
         .shutdown_on_signals(true)
@@ -99,6 +109,10 @@ fn main() -> std::io::Result<()> {
             }
             let host = std::env::var("BENCH_HOST").unwrap_or_else(|_| "127.0.0.1".into());
             let listener = TcpListener::bind(format!("{host}:3011")).expect("bind");
-            Server::new().serve(listener, router.build(())).await;
+            let mut server = Server::new();
+            if let Some(n) = number("MAX_CONNECTIONS") {
+                server = server.max_connections(n);
+            }
+            server.serve(listener, router.build(())).await;
         })
 }

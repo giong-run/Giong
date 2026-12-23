@@ -1,0 +1,7 @@
+variant,round,conns,resident_b,kernel_wait_b,io_kiocb,kmalloc-512,kmalloc-96,eventpoll_epi,anon_vma_chain
+address,0,19000,172.68,863.51,255.78,511.76,95.96,129.38,0.06
+no-bound,0,19000,172.89,256.73,256.86,-0.24,0.11,128.61,0.06
+rest,0,19000,188.42,335.56,256.65,66.32,12.60,128.69,0.06
+# median address: resident_b 172.7, kernel_wait_b 863.5, io_kiocb 255.8, kmalloc-512 511.8, kmalloc-96 96.0, eventpoll_epi 129.4, anon_vma_chain 0.1
+# median no-bound: resident_b 172.9, kernel_wait_b 256.7, io_kiocb 256.9, kmalloc-512 -0.2, kmalloc-96 0.1, eventpoll_epi 128.6, anon_vma_chain 0.1
+# median rest: resident_b 188.4, kernel_wait_b 335.6, io_kiocb 256.6, kmalloc-512 66.3, kmalloc-96 12.6, eventpoll_epi 128.7, anon_vma_chain 0.1
