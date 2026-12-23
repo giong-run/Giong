@@ -8,6 +8,19 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+An idle connection on io_uring takes less than half the memory it did. A connection that
+`giong-http` has parked now waits in the kernel with a poll request instead of a receive: with
+10,000 idle connections each takes 444 bytes in all, process and kernel together, instead of
+1,049 (epoll: 434). A WebSocket that has been silent for half its idle timeout does the same,
+1,477 bytes instead of 2,080 with 8,000 of them. The price is CPU, paid once as a connection goes
+quiet: 3 to 7 µs the first time an HTTP connection parks, 13 µs for a WebSocket after each time
+it was busy. Above about 16,000 connections per worker some keep the receive, so that this cost
+does not grow with their number and the saving gets smaller: 336 bytes of kernel memory on
+average at 19,000, against 257 at 10,000 and 864 before. Linux 6.0 and 6.1.0 to 6.1.6, which can
+lose a poll request, wait as before. A parked connection also keeps its client's IPv4 address, so
+its next request no longer starts with a `getpeername` call. The rest is tests: two that failed
+when the machine stood still or by chance no longer do, and a third now says which side was late.
+
 ## [1.6.33] - 2026-12-22
 
 With io_uring on Linux 6.12 and newer, receives no longer wait forever while a worker's receive
