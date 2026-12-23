@@ -21,6 +21,8 @@
 #     run three workers
 #   * net::readers_that_stop_reading_hold_a_bounded_amount_of_memory: its
 #     128 peers are std sockets on threads of their own
+#   * net::max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks: a std thread
+#     reads what an io_uring worker sends (on epoll the test does nothing)
 #   * task::a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel and
 #     task::a_child_woken_from_another_thread_runs: a std thread is the peer
 #   * the tests in tests/dns.rs that ask the fake DNS server, which answers
@@ -37,6 +39,9 @@
 #     net::recv_into_follows_recv_and_keeps_the_order and
 #     unix::the_end_of_the_stream_is_seen_after_data_that_was_waiting: a std
 #     thread writes or reads the other end
+#   * net::a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap and
+#     net::readers_that_stopped_get_their_data_once_they_read_again_from_a_small_pool:
+#     std threads write to the readers
 #   * udp::a_shared_port_keeps_each_sender_on_one_socket and its _with_read_from
 #     twin, which run four workers with a std client on the main thread
 #
@@ -64,11 +69,14 @@ SKIP+=" a_read_waiting_at_the_deadline_is_cancelled_by_the_kernel"
 SKIP+=" a_child_woken_from_another_thread_runs"
 SKIP+=" workers_of_a_shared_port_answer_senders_at_once"
 SKIP+=" readers_that_stop_reading_hold_a_bounded_amount_of_memory"
+SKIP+=" max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks"
 EPOLL="a_reply_to_a_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" a_reply_to_a_batched_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" connections_reset_before_they_are_accepted_do_not_end_the_accept_loop"
 EPOLL+=" a_write_to_a_peer_that_stopped_reading_waits_for_it"
 EPOLL+=" recv_into_follows_recv_and_keeps_the_order"
+EPOLL+=" a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap"
+EPOLL+=" readers_that_stopped_get_their_data_once_they_read_again_from_a_small_pool"
 EPOLL+=" the_end_of_the_stream_is_seen_after_data_that_was_waiting"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket_with_read_from"
