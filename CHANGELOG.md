@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.34] - 2026-12-23
+
 An idle connection on io_uring takes less than half the memory it did. A connection that
 `giong-http` has parked now waits in the kernel with a poll request instead of a receive: with
 10,000 idle connections each takes 444 bytes in all, process and kernel together, instead of
@@ -20,6 +22,25 @@ average at 19,000, against 257 at 10,000 and 864 before. Linux 6.0 and 6.1.0 to 
 lose a poll request, wait as before. A parked connection also keeps its client's IPv4 address, so
 its next request no longer starts with a `getpeername` call. The rest is tests: two that failed
 when the machine stood still or by chance no longer do, and a third now says which side was late.
+
+### Changed
+
+- **giong**, **giong-http**: on io_uring, a connection that giong-http has parked
+  (`Server::park_idle_after`) waits in the kernel with a poll request instead of a receive.
+  With 10,000 idle connections each takes 257 bytes of kernel memory instead of 863, and with
+  the process's share about 444 bytes in all instead of 1,049; epoll takes about 434. The first
+  time a connection parks costs 3 to 7 µs more of CPU, once. Above about 16,000 connections per
+  worker (with a ring of the default size) that would grow with their number, so some keep the
+  receive then: with 19,000 the kernel part is 336 bytes on average. Not on Linux 6.0 and 6.1.0
+  to 6.1.6 (`bench/results/idle-rest`).
+- **giong-http**: on io_uring, a WebSocket that has been silent for half its idle timeout waits in
+  the kernel with a poll request instead of a receive, on the server and in the client. With 8,000
+  silent connections each takes about 1,477 bytes in all, process and kernel, instead of 2,080.
+  Going silent costs 13 µs more of CPU, once after each time it was busy
+  (`bench/results/idle-rest`).
+- **giong-http**: a parked connection (`Server::park_idle_after`) keeps its client's IPv4 address
+  and port, in space its entry had free, so its next request no longer starts with a
+  `getpeername` call. An IPv6 client's address is still asked for.
 
 ## [1.6.33] - 2026-12-22
 
@@ -7673,7 +7694,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.33...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.34...HEAD
+[1.6.34]: https://github.com/giong-run/Giong/compare/v1.6.33...v1.6.34
 [1.6.33]: https://github.com/giong-run/Giong/compare/v1.6.32...v1.6.33
 [1.6.32]: https://github.com/giong-run/Giong/compare/v1.6.31...v1.6.32
 [1.6.31]: https://github.com/giong-run/Giong/compare/v1.6.30...v1.6.31
