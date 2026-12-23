@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """What an idle WebSocket connection of bench/websocket's giong-ws costs.
 
-    websocket.py CONNS ROUNDS SERVER...
+    websocket.py memory CONNS ROUNDS SERVER...
+    websocket.py cpu CONNS ROUNDS SERVER...
 
 SERVER is NAME=DRIVER:BINARY, as for measure.py. The binary is giong-ws with
 `.idle_timeout(Duration::from_secs(8))` added to its `Config` (the default is
 120 s), so that the server pings a silent connection after 4 s. Every
-connection echoes one message, then only answers pings, for 11 s. Needs root
+connection echoes one message and then only answers pings.
+
+`memory` waits 11 s and reads what the connections hold. It needs root
 (/proc/slabinfo) and a machine with nothing else going on.
+
+`cpu` reads the server's CPU time per connection for: opening and one echo;
+the first silence, with its ping; the second; one message after that; and one
+more message right away. The 200 connections it warms up with are closed first.
 """
 
 import os
@@ -73,7 +80,68 @@ def resident(pid):
             return int(line.split()[1]) * 1024
 
 
-def one(variant, conns):
+PHASES = ("open", "first_silence", "second_silence", "message_after", "message_next")
+
+
+def cpu_us(pid):
+    tasks = f"/proc/{pid}/task"
+    ns = (open(f"{tasks}/{t}/schedstat").read().split()[0] for t in os.listdir(tasks))
+    return sum(map(int, ns)) / 1000
+
+
+def one_ping_each(ready, by_fd):
+    """Answers one ping of every connection."""
+    left = set(by_fd)
+    while left:
+        for fd, _ in ready.poll(10):
+            got = by_fd[fd].recv(100)
+            assert got == PING, got
+            by_fd[fd].sendall(PONG)
+            left.remove(fd)
+    time.sleep(0.3)
+
+
+def one_echo_each(conns):
+    """32 connections at a time."""
+    for i in range(0, len(conns), 32):
+        some = conns[i : i + 32]
+        for s in some:
+            s.sendall(MESSAGE)
+        for s in some:
+            got = s.recv(100)
+            assert got == ECHO, got
+
+
+def cpu(variant, conns):
+    binary, driver = variant
+    env = dict(os.environ, GIONG_DRIVER=driver)
+    server = subprocess.Popen(["taskset", "-c", "1", binary, f"127.0.0.1:{PORT}"], env=env)
+    try:
+        time.sleep(0.7)
+        for s in [open_one(i) for i in range(200)]:
+            s.close()
+        time.sleep(1)
+        at = [cpu_us(server.pid)]
+        held = [open_one(i) for i in range(conns)]
+        at.append(cpu_us(server.pid))
+        ready = select.epoll()
+        by_fd = {s.fileno(): s for s in held}
+        for fd in by_fd:
+            ready.register(fd, select.EPOLLIN)
+        for _ in range(2):
+            one_ping_each(ready, by_fd)
+            at.append(cpu_us(server.pid))
+        for _ in range(2):
+            one_echo_each(held)
+            at.append(cpu_us(server.pid))
+        return [(b - a) / conns for a, b in zip(at, at[1:])]
+    finally:
+        server.kill()
+        server.wait()
+        time.sleep(1)
+
+
+def memory(variant, conns):
     binary, driver = variant
     env = dict(os.environ, GIONG_DRIVER=driver)
     server = subprocess.Popen(["taskset", "-c", "1", binary, f"127.0.0.1:{PORT}"], env=env)
@@ -99,24 +167,28 @@ def one(variant, conns):
 
 
 def main():
-    conns, rounds = int(sys.argv[1]), int(sys.argv[2])
+    what, conns, rounds = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    if what == "memory":
+        one, columns, digits = memory, ("resident_bytes", *measure.WAITS, "pings"), 0
+    else:
+        one, columns, digits = cpu, PHASES, 2
     variants = {}
-    for arg in sys.argv[3:]:
+    for arg in sys.argv[4:]:
         name, rest = arg.split("=", 1)
         driver, binary = rest.split(":", 1)
         variants[name] = (binary, driver)
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-    print("variant,round,resident_bytes," + ",".join(measure.WAITS) + ",pings")
+    print("variant,round," + ",".join(columns))
     rows = {}
     for r in range(rounds):
         for name in measure.rotated(list(variants), r):
             row = one(variants[name], conns)
             rows.setdefault(name, []).append(row)
-            print(f"{name},{r + 1}," + ",".join(f"{v:.0f}" for v in row), flush=True)
+            print(f"{name},{r + 1}," + ",".join(f"{v:.{digits}f}" for v in row), flush=True)
     for name, all_rows in rows.items():
         medians = [statistics.median(column) for column in zip(*all_rows)]
-        print(f"# median {name}: " + ", ".join(f"{v:.0f}" for v in medians))
+        print(f"# median {name}: " + ", ".join(f"{v:.{digits}f}" for v in medians))
 
 
 main()
