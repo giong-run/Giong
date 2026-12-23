@@ -28,6 +28,23 @@ async fn pair() -> (TcpStream, TcpStream) {
     (c, s)
 }
 
+/// The worker's stats once it has parked: from its first park on, the io_uring
+/// driver counts one more operation in flight, the read of its own wake-up.
+///
+/// One short sleep does not always park: on a machine that stands still
+/// between the making of the sleep and its first poll, the sleep is over at
+/// that poll (#1123, and each time under valgrind).
+async fn stats_after_a_park() -> giong::observe::WorkerStats {
+    for ms in 1..100 {
+        sleep(Duration::from_millis(ms)).await;
+        let stats = giong::observe::worker_stats();
+        if stats.inflight > 0 || giong::driver_kind() != giong::DriverKind::IoUring {
+            return stats;
+        }
+    }
+    panic!("the worker never parked");
+}
+
 #[test]
 fn recv_is_cancel_safe_and_loses_no_data() {
     giong::block_on(async {
@@ -427,9 +444,7 @@ fn a_receive_dropped_while_it_waits_for_a_buffer_leaves_nothing_behind() {
     giong::Builder::new()
         .recv_buffers(2, 1024)
         .block_on(async {
-            // After a first turn of the event loop: its own wake-up is armed.
-            sleep(Duration::from_millis(1)).await;
-            let before = giong::observe::worker_stats();
+            let before = stats_after_a_park().await;
             let (l, addr) = listener();
             let mut conns = Vec::new();
             for byte in 0..5u8 {
@@ -529,9 +544,7 @@ fn recv_into_takes_over_from_a_receive_that_waits_for_a_buffer() {
     giong::Builder::new()
         .recv_buffers(2, 1024)
         .block_on(async {
-            // After a first turn of the event loop: its own wake-up is armed.
-            sleep(Duration::from_millis(1)).await;
-            let before = giong::observe::worker_stats();
+            let before = stats_after_a_park().await;
             let (l, addr) = listener();
             let mut conns = Vec::new();
             for byte in 0..3u8 {
@@ -827,9 +840,12 @@ fn a_cancelled_operation_owns_its_buffer_until_the_kernel_confirms() {
         };
 
         // Start a read that cannot complete, and drop it while it is in flight.
-        assert!(timeout(Duration::from_millis(5), s.read(buf))
-            .await
-            .is_err());
+        // The sleep parks the worker, so that the read has reached the kernel
+        // even if the machine stood still for the whole of the timeout.
+        let mut read = Box::pin(s.read(buf));
+        assert!(timeout(Duration::from_millis(5), &mut read).await.is_err());
+        sleep(Duration::from_millis(20)).await;
+        drop(read);
 
         // The future is gone, but the kernel has not confirmed the cancellation
         // yet (we have not even re-entered the kernel): the buffer must still

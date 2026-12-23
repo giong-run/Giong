@@ -215,6 +215,10 @@ impl Mock {
             return Response::json(r#"{"data":[]}"#);
         }
         if path == "/v1/messages" || path == "/v1/chat/completions" {
+            if self.hold_submits.get() && self.held.get() > 0 {
+                // While a submission is held, nothing else gets through.
+                std::future::pending::<()>().await;
+            }
             let body = giong_json::parse_bytes(req.body()).unwrap();
             let made = (self.work)(&body);
             self.realtime.borrow_mut().push(body);
@@ -1368,6 +1372,10 @@ fn trial_child() {
         return;
     };
     let dir = std::env::var("GIONG_JOBS_DIR").unwrap();
+    let stop_at: usize = std::env::var("GIONG_JOBS_STOP_AT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let engine = match std::env::var("GIONG_JOBS_ENGINE").unwrap().as_str() {
         "OpenAi" => Engine::OpenAi,
         _ => Engine::Anthropic,
@@ -1375,7 +1383,10 @@ fn trial_child() {
     giong::block_on(async move {
         let jobs = Jobs::open(gateway_to(engine, &url), dir).unwrap();
         let records = records();
-        for r in &records {
+        for (i, r) in records.iter().enumerate() {
+            if i == stop_at {
+                std::future::pending::<()>().await;
+            }
             jobs.add(job_to(engine, &r.id, &r.text)).await.unwrap();
         }
         let want: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), &r.want)).collect();
@@ -1383,8 +1394,10 @@ fn trial_child() {
     });
 }
 
-/// Killed before the batch is submitted, once the provider has it and before
-/// the run knows, and while its results come in.
+/// Killed with half the records added, once the provider has the batch and
+/// before the run knows, and while its results come in. No kill comes while a
+/// realtime request is under way, on however slow a machine: that one would
+/// be sent again, as `Jobs` says (`tests/jobs.rs` has those kills).
 fn trial(engine: Engine) {
     run(async move {
         let dir = Dir::new(&format!("batch-trial-{engine:?}"));
@@ -1416,12 +1429,13 @@ fn trial(engine: Engine) {
             Outcome::Message(text.to_owned(), t)
         });
         let url = mock.serve();
-        let child = || {
+        let child = |stop_at: usize| {
             Command::new(std::env::current_exe().unwrap())
                 .args(["trial_child", "--exact", "--ignored", "--nocapture"])
                 .env("GIONG_JOBS_URL", &url)
                 .env("GIONG_JOBS_DIR", &dir.0)
                 .env("GIONG_JOBS_ENGINE", format!("{engine:?}"))
+                .env("GIONG_JOBS_STOP_AT", stop_at.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap()
@@ -1436,24 +1450,28 @@ fn trial(engine: Engine) {
             Err(_) => 0,
         };
 
-        // While it adds the records.
-        let c = child();
-        until(|| lines("added") >= 1).await;
+        // It stands still with half of them added.
+        let c = child(50);
+        until(|| lines("added") == 50).await;
         kill(c);
-        assert_eq!(mock.asked("POST"), 0);
+        assert_eq!(mock.asked("POST") + mock.realtime.borrow().len(), 0);
 
         // The provider has the batch, and its reply is on no one's disk.
         mock.hold_submits.set(true);
-        let c = child();
+        let c = child(usize::MAX);
         until(|| mock.held.get() == 1).await;
+        // The record that failed realtime is sent again after a second: that
+        // is on the disk, or it does not get through any more.
+        until(|| lines("answered") + lines("failed") == mock.realtime.borrow().len()).await;
         kill(c);
         mock.hold_submits.set(false);
         assert_eq!((lines("submitting"), lines("submitted")), (1, 0));
 
-        // A third of the results are there.
+        // The results are cut off after line 70, and some are on the disk.
+        let before = lines("accepted");
         mock.hold_results.set(Some(70));
-        let c = child();
-        until(|| mock.held.get() >= 2 && lines("accepted") > 0).await;
+        let c = child(usize::MAX);
+        until(|| mock.held.get() >= 2 && lines("accepted") > before).await;
         kill(c);
         mock.hold_results.set(None);
         let before = accepted(&dir);
