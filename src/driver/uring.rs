@@ -2210,6 +2210,8 @@ impl Uring {
                 m.datagrams = false;
                 m.multishot = false;
                 m.bundle = false;
+                m.quiet = Quiet::No;
+                m.fd = fd;
                 m.armed_turn = self.starved_recvs.push(key, fd);
             }
             _ => panic!("giong: arming an invalid multishot operation"),
@@ -6063,6 +6065,73 @@ mod tests {
             peer.write_all(b"three").unwrap();
             assert_eq!(&stream.recv().await.unwrap()[..], b"three");
         });
+    }
+
+    /// A stream whose very first receive had to wait for a pool buffer goes
+    /// to rest like any other.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_receive_that_first_waited_for_a_buffer_goes_to_rest() {
+        use crate::net::{TcpListener, TcpStream};
+        use crate::time::timeout;
+
+        fn starved_and_resting() -> (usize, usize) {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                crate::driver::Driver::Uring(u) => {
+                    let resting =
+                        |op: &&OpState| matches!(op, OpState::Multi(m) if m.rest == Rest::Resting);
+                    (u.starved_recvs.live, u.ops.iter().filter(resting).count())
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        }
+
+        if !tracks_every_poll() {
+            eprintln!("skipped: this kernel can lose a poll request");
+            return;
+        }
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(2, 1024)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut held = Vec::new();
+                let mut streams = Vec::new();
+                for i in 0..3u8 {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    // `recv_into` first: the stream's receives take whole
+                    // buffers from now on.
+                    c.write_all(vec![i; 8]).await.0.unwrap();
+                    s.recv_into(Vec::with_capacity(8)).await.0.unwrap();
+                    if i < 2 {
+                        // Two readers keep both buffers.
+                        c.write_all(vec![i; 100]).await.0.unwrap();
+                        held.push(s.recv().await.unwrap());
+                    }
+                    streams.push((c, s));
+                }
+                let (peer, stream) = &streams[2];
+                let short = Duration::from_millis(5);
+                assert!(timeout(short, stream.recv()).await.is_err());
+                assert_eq!(starved_and_resting(), (1, 0));
+                held.clear();
+                assert!(timeout(short, stream.recv()).await.is_err());
+                assert_eq!(starved_and_resting(), (0, 0));
+                for look in 1..4 {
+                    rest_long_waits(look * Looks::EVERY);
+                }
+                assert!(timeout(short, stream.recv()).await.is_err());
+                assert_eq!(starved_and_resting(), (0, 1));
+                peer.write_all(b"at last".to_vec()).await.0.unwrap();
+                assert_eq!(&stream.recv().await.unwrap()[..], b"at last");
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
+            other => other.unwrap(),
+        }
     }
 
     /// A worker with many streams puts those that wait for long at rest
