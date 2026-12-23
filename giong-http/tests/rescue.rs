@@ -1124,8 +1124,22 @@ fn a_connection_only_answered_elsewhere_makes_room_at_the_limit() {
         // Its worker has looked at its first-request deadline.
         let past = connected + first + Duration::from_millis(300);
         std::thread::sleep(past.saturating_duration_since(Instant::now()));
-        // New clients, some of them this worker's, which is at its limit.
-        let _new: Vec<Client> = (0..16).map(|_| server.client()).collect();
+        // New clients, until one is this worker's, which is at its limit. As
+        // many as that takes: the kernel spreads them over the two workers
+        // by a hash, and every so often a fixed number of them all go to the
+        // other one (#1119). A worker asks for room once, so one that asked
+        // in vain still fails here, however many come after it.
+        let start = Instant::now();
+        let mut new = Vec::new();
+        while only.waits(Duration::from_millis(50)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{kind:?}: still open, with {} new clients",
+                new.len()
+            );
+            new.push(server.client());
+        }
+        assert!(!new.is_empty(), "{kind:?}: closed before anyone came");
         only.expect_closed();
     }
 }
