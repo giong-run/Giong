@@ -614,7 +614,10 @@ impl Jobs {
     /// Adds `job` to the run; [`run`](Self::run) sends it. A job already in
     /// the run with the same model, API and body stays as it is, so a
     /// program started again can add all its jobs again; only a new
-    /// [`max_attempts`](Job::max_attempts) takes the old one's place.
+    /// [`max_attempts`](Job::max_attempts),
+    /// [`finish_within`](Job::finish_within) or
+    /// [`provider_may_store`](Job::provider_may_store) takes the old one's
+    /// place.
     ///
     /// Cancel safe: dropped, the job is in the run or it is not, and it can
     /// be added again.
@@ -654,6 +657,13 @@ impl Jobs {
     /// has any more; `GIONG-E4401` when the gateway does not serve the
     /// model of a waiting job; the last error of a model that gave no answer
     /// for 10 minutes; `GIONG-E4423` when the log cannot be written.
+    ///
+    /// When a provider answers for some batches of a model and not for
+    /// another, or no longer has that one (`404`: deleted there, or sent
+    /// with the key of another workspace), the run does the rest of the
+    /// batches first and ends with the error then. The jobs in it wait for it
+    /// until 30 minutes before their time is up; added again with a shorter
+    /// [`finish_within`](Job::finish_within), they are sent again.
     pub async fn run<F>(&self, accept: F) -> Result<Report, Error>
     where
         F: Fn(&Answer) -> Result<(), String>,

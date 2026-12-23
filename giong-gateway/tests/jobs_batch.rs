@@ -56,6 +56,11 @@ struct Mock {
     /// Statuses to answer the next submissions with, and whether the batch
     /// is made all the same.
     submits: RefCell<Vec<(u16, bool)>>,
+    /// A batch asked for in vain: its ID, and the status and `retry-after`
+    /// it is answered with.
+    broken: RefCell<Option<(String, u16, &'static str)>>,
+    /// Lists have no batch.
+    unlisted: Cell<bool>,
     /// Batches do not end but by being canceled, and then only their first
     /// items were worked on.
     stuck_after: Cell<Option<usize>>,
@@ -78,6 +83,8 @@ impl Mock {
             billed: RefCell::default(),
             asked: RefCell::default(),
             submits: RefCell::default(),
+            broken: RefCell::default(),
+            unlisted: Cell::new(false),
             stuck_after: Cell::new(None),
             hold_submits: Cell::new(false),
             hold_results: Cell::new(None),
@@ -204,6 +211,9 @@ impl Mock {
         if rest.is_empty() && method == "POST" {
             return self.submit(req.body()).await;
         }
+        if rest.is_empty() && self.unlisted.get() {
+            return Response::json(r#"{"data":[],"has_more":false}"#);
+        }
         if rest.is_empty() {
             if self.stuck_after.get().is_none() {
                 for b in self.batches.borrow_mut().iter_mut().filter(|b| !b.ended) {
@@ -237,6 +247,11 @@ impl Mock {
         let (id, what) = (parts.next().unwrap(), parts.next());
         if self.deleted.borrow().iter().any(|d| d == id) {
             return Response::new(404).body("{}");
+        }
+        if let Some((_, status, after)) = self.broken.borrow().as_ref().filter(|b| b.0 == id) {
+            return Response::new(*status)
+                .header("retry-after", *after)
+                .body("out of order");
         }
         let mut batches = self.batches.borrow_mut();
         let Some(b) = batches.iter_mut().find(|b| b.id == id) else {
@@ -691,6 +706,224 @@ fn a_batch_that_was_never_taken_is_sent_by_the_next_run() {
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(e.detail().contains(&url), "{e}");
+    });
+}
+
+/// Two batches: the jobs' deadlines are far from each other.
+async fn add_two_batches(jobs: &Jobs) {
+    for (id, hours) in [("a", 5), ("b", 5), ("c", 20)] {
+        let within = Duration::from_secs(hours * 3600);
+        jobs.add(job(id, id).finish_within(within)).await.unwrap();
+    }
+}
+
+#[test]
+fn a_batch_that_fails_holds_back_no_other() {
+    run(async {
+        let dir = Dir::new("one-fails");
+        let mock = Mock::echo();
+        *mock.broken.borrow_mut() = Some(("msgbatch_0".into(), 500, "0"));
+        let url = mock.serve();
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        add_two_batches(&jobs).await;
+        let order = RefCell::new(Vec::new());
+        let accept = |a: &giong_gateway::Answer| {
+            order.borrow_mut().push(a.id().to_owned());
+            // The first is well again once the other is done.
+            *mock.broken.borrow_mut() = None;
+            Ok(())
+        };
+        assert_eq!(jobs.run(accept).await.unwrap().accepted(), 3);
+        assert_eq!(mock.prompts(), [vec!["a", "b"], vec!["c"]]);
+        assert_eq!(order.borrow()[0], "c");
+        assert_eq!(mock.deleted.borrow().len(), 2);
+    });
+}
+
+#[test]
+fn a_batch_given_up_ends_the_run_when_the_others_are_done() {
+    run(async {
+        for (status, after, what) in [
+            // Longer than a run waits for an answer.
+            (500, "3600", "was answered 500"),
+            (404, "0", "of another workspace"),
+        ] {
+            let dir = Dir::new(&format!("given-up-{status}"));
+            let mock = Mock::echo();
+            *mock.broken.borrow_mut() = Some(("msgbatch_0".into(), status, after));
+            let url = mock.serve();
+            let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+            add_two_batches(&jobs).await;
+            let e = jobs.run(any).await.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::EngineFailed);
+            assert!(e.detail().contains(what), "{e}");
+            let report = jobs.report();
+            assert_eq!((report.accepted(), report.waiting()), (1, 2));
+            assert_eq!(mock.prompts().len(), 2, "not sent again");
+            assert!(mock.realtime.borrow().is_empty());
+            if status == 500 {
+                // It was the provider's trouble, and it is over.
+                *mock.broken.borrow_mut() = None;
+                assert_eq!(jobs.run(any).await.unwrap().accepted(), 3);
+                assert_eq!(mock.prompts().len(), 2);
+                continue;
+            }
+            // As the error says: their time is up, so they wait for it no
+            // longer.
+            for id in ["a", "b"] {
+                let within = Duration::from_secs(1500);
+                jobs.add(job(id, id).finish_within(within)).await.unwrap();
+            }
+            assert_eq!(jobs.run(any).await.unwrap().accepted(), 3);
+            assert_eq!(mock.prompts().len(), 2);
+            assert_eq!(mock.realtime.borrow().len(), 2);
+        }
+    });
+}
+
+#[test]
+fn jobs_that_are_due_do_not_wait_for_a_batch_given_up() {
+    run(async {
+        let dir = Dir::new("given-up-due");
+        let mock = Mock::echo();
+        mock.stuck_after.set(Some(0));
+        let url = mock.serve();
+        let jobs = Rc::new(Jobs::open(gateway(&url), &dir.0).unwrap());
+        add_two_batches(&jobs).await;
+        let going = {
+            let jobs = jobs.clone();
+            giong::spawn(async move { jobs.run(any).await })
+        };
+        until(|| mock.asked("GET") >= 2).await;
+        going.abort();
+        assert!(going.await.unwrap_err().is_cancelled());
+        drop(jobs);
+
+        move_back(&dir, 280 * 60);
+        *mock.broken.borrow_mut() = Some(("msgbatch_0".into(), 500, "3600"));
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        let accept = |a: &giong_gateway::Answer| {
+            if a.id() == "b" {
+                // The other batch runs until these two are done.
+                assert_eq!(a.lane(), Lane::Realtime);
+                mock.stuck_after.set(None);
+            }
+            Ok(())
+        };
+        let report = jobs.run(accept).await.unwrap();
+        assert_eq!((report.accepted(), report.waiting()), (3, 0));
+        assert_eq!(report.tokens(Lane::Realtime), tokens(200, 0, 0, 20));
+        assert_eq!(mock.prompts().len(), 2);
+    });
+}
+
+#[test]
+fn a_batch_canceled_by_someone_else_uses_an_attempt() {
+    run(async {
+        let dir = Dir::new("canceled");
+        let mock = Mock::echo();
+        mock.stuck_after.set(Some(1));
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        for (id, attempts) in [("a", 1), ("b", 1), ("c", 2)] {
+            jobs.add(job(id, id).max_attempts(attempts)).await.unwrap();
+        }
+        let m = mock.clone();
+        giong::spawn(async move {
+            until(|| !m.batches.borrow().is_empty()).await;
+            m.batches.borrow_mut()[0].canceled = true;
+            until(|| m.batches.borrow()[0].ended).await;
+            m.stuck_after.set(None);
+        });
+        let report = jobs.run(any).await.unwrap();
+        assert_eq!((report.accepted(), report.waiting()), (2, 0));
+        let (id, why) = &report.gave_up()[0];
+        assert_eq!((id.as_str(), report.gave_up().len()), ("b", 1));
+        assert!(why.contains("canceled"), "{why}");
+        assert_eq!(mock.prompts(), [vec!["a", "b", "c"], vec!["c"]]);
+    });
+}
+
+#[test]
+fn a_batch_lost_and_not_listed_yet_is_not_sent_again() {
+    run(async {
+        let dir = Dir::new("unlisted");
+        let mock = Mock::echo();
+        mock.unlisted.set(true);
+        // Taken, and answered with a 500.
+        mock.submits.borrow_mut().push((500, true));
+        let url = mock.serve();
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        for id in ["a", "b"] {
+            jobs.add(job(id, id)).await.unwrap();
+        }
+        // In the run that sent it, and in the next.
+        let mut jobs = Rc::new(jobs);
+        for searches in [1, 2] {
+            let going = {
+                let jobs = jobs.clone();
+                giong::spawn(async move { jobs.run(any).await })
+            };
+            until(|| mock.asked("GET /v1/messages/batches") >= searches).await;
+            giong::time::sleep(Duration::from_millis(500)).await;
+            going.abort();
+            assert!(going.await.unwrap_err().is_cancelled());
+            assert_eq!(mock.asked("POST"), 1);
+            drop(jobs);
+            jobs = Rc::new(Jobs::open(gateway(&url), &dir.0).unwrap());
+        }
+        mock.unlisted.set(false);
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 2);
+        assert_eq!(mock.asked("POST"), 1);
+        assert!(mock.realtime.borrow().is_empty());
+    });
+}
+
+#[test]
+fn a_job_added_again_keeps_the_time_it_was_first_given() {
+    run(async {
+        let dir = Dir::new("first-time");
+        let mock = Mock::echo();
+        let url = mock.serve();
+        let add = |hours: u64| {
+            let within = Duration::from_secs(hours * 3600);
+            let (dir, url) = (&dir, &url);
+            async move {
+                let jobs = Jobs::open(gateway(url), &dir.0).unwrap();
+                jobs.add(job("a", "a").finish_within(within)).await.unwrap();
+            }
+        };
+        add(3).await;
+        move_back(&dir, 160 * 60);
+        add(3).await;
+        add(4).await;
+        // 80 minutes are left: no time for a batch.
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 1);
+        assert!(mock.prompts().is_empty());
+        assert_eq!(mock.realtime.borrow().len(), 1);
+    });
+}
+
+#[test]
+fn a_batch_has_jobs_due_within_an_hour_and_32_mib_at_most() {
+    run(async {
+        let dir = Dir::new("sizes");
+        let mock = Mock::echo();
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        for (id, minutes) in [("a", 300), ("d", 421), ("b", 358), ("c", 362)] {
+            let within = Duration::from_secs(minutes * 60);
+            jobs.add(job(id, id).finish_within(within)).await.unwrap();
+        }
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 4);
+        assert_eq!(mock.prompts(), [vec!["a", "b"], vec!["c", "d"]]);
+
+        let text = "x".repeat(7 << 20);
+        for i in 0..6 {
+            jobs.add(job(&format!("large-{i}"), &text)).await.unwrap();
+        }
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 10);
+        let sizes: Vec<usize> = mock.prompts().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 2, 4, 2]);
     });
 }
 

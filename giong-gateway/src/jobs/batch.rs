@@ -16,7 +16,7 @@ use giong_http::client::StreamingResponse;
 use giong_json::Value;
 
 use super::log::{unix_now, OpenBatch};
-use super::{Answer, Api, Halt, Jobs, Lane, Line, Pause, MAX_PAUSE};
+use super::{Answer, Api, Halt, Jobs, Lane, Line, Pause, MAX_PAUSE, OUTAGE};
 use crate::error::{Error, ErrorKind};
 use crate::front::{self, client, engine_error, read_whole};
 use crate::{cloud, route, scan, Backend, Engine, Inner};
@@ -101,6 +101,10 @@ struct Watch<'a> {
     /// When to look at it next, and how long after that.
     due: Instant,
     wait: Duration,
+    /// Since when the provider gives no answer about it, and the error once
+    /// that is too long: the run goes on only for its other batches then.
+    pause: Pause,
+    given_up: Option<Error>,
     /// Whether this run asked for its end.
     canceled: bool,
     /// For a batch without an ID: not to be given up as never sent before
@@ -126,6 +130,24 @@ impl Watch<'_> {
     fn soon(&mut self) {
         self.wait = Duration::from_secs(1);
         self.due = Instant::now();
+    }
+
+    /// The look begun at `started` came to `e`: the next is after a pause.
+    fn failed(&mut self, started: Instant, after: Option<Duration>, e: Error) {
+        let now = Instant::now();
+        if self.pause.hit(started, now, after) {
+            self.due = self.pause.until.unwrap_or(now);
+        } else {
+            self.give_up(after, e);
+        }
+    }
+
+    /// It is still looked at, in case that helps, for as long as the run has
+    /// other batches.
+    fn give_up(&mut self, after: Option<Duration>, e: Error) {
+        let wait = after.unwrap_or_default().clamp(MAX_PAUSE, OUTAGE);
+        self.due = Instant::now() + wait;
+        self.given_up = Some(e);
     }
 }
 
@@ -159,29 +181,18 @@ impl Jobs {
     {
         let mut watches = self.take_up(line)?;
         self.compare_lanes(inner, line, halt, accept).await?;
-        let (mut submits, mut looks) = (Pause::default(), Pause::default());
+        let mut submits = Pause::default();
         let mut lost = 0;
         while !halt.stopped() {
             // First, since what it finds may go in the next batch.
-            if looks.is_over() {
-                let started = Instant::now();
-                match self.look_at_all(line, halt, accept, &mut watches).await {
-                    Ok(()) => looks.answered(),
-                    Err(Fault::Later { e, after, .. }) => {
-                        if !looks.hit(started, Instant::now(), after) {
-                            return Err(e);
-                        }
-                    }
-                    Err(fault) => return Err(fault.into_error()),
-                }
-            }
+            self.look_at_all(line, halt, accept, &mut watches).await?;
             if submits.is_over() {
                 let started = Instant::now();
                 match self.fill(line, halt, &mut watches, &mut lost).await {
                     Ok(()) => submits.answered(),
                     Err(Fault::Later { e, after, .. }) => {
                         let mut go_on = submits.hit(started, Instant::now(), after);
-                        if !go_on && !watches.is_empty() {
+                        if !go_on && watches.iter().any(|w| w.given_up.is_none()) {
                             // The account may take no more until one of
                             // these is done.
                             submits = Pause::default();
@@ -195,9 +206,12 @@ impl Jobs {
                 }
             }
             let waiting = !line.to_batch.borrow().is_empty();
+            if !waiting && watches.iter().all(|w| w.given_up.is_some()) {
+                let e = watches.into_iter().find_map(|w| w.given_up);
+                return e.map_or(Ok(()), Err);
+            }
             let submit = waiting.then(|| submits.until.unwrap_or_else(Instant::now));
-            let due = watches.iter().map(|w| w.due).min();
-            let look = due.map(|due| looks.until.map_or(due, |t| t.max(due)));
+            let look = watches.iter().map(|w| w.due).min();
             let Some(until) = submit.into_iter().chain(look).min() else {
                 return Ok(());
             };
@@ -225,24 +239,48 @@ impl Jobs {
         Ok(())
     }
 
-    /// Looks at each batch that is due.
+    /// Looks at each batch that is due. What goes wrong with one leaves the
+    /// others as they are.
     async fn look_at_all<F>(
         &self,
         line: &Line<'_>,
         halt: &Halt,
         accept: &F,
         watches: &mut Vec<Watch<'_>>,
-    ) -> Result<(), Fault>
+    ) -> Result<(), Error>
     where
         F: Fn(&Answer) -> Result<(), String>,
     {
         let mut i = 0;
         while i < watches.len() && !halt.stopped() {
             let w = &mut watches[i];
-            if w.due > Instant::now() || self.look(line, halt, accept, w).await? {
+            let started = Instant::now();
+            if w.due > started {
                 i += 1;
-            } else {
-                watches.swap_remove(i);
+                continue;
+            }
+            match self.look(line, halt, accept, w).await {
+                Ok(true) => (w.pause, w.given_up) = (Pause::default(), None),
+                Ok(false) => {
+                    watches.swap_remove(i);
+                    continue;
+                }
+                Err(Fault::Later { e, after, .. }) => w.failed(started, after, e),
+                Err(Fault::Gone(e)) if w.open.id.is_some() => w.give_up(None, gone(line, &e)),
+                Err(fault) => return Err(fault.into_error()),
+            }
+            i += 1;
+        }
+        // While the provider answers for others, jobs that are due wait no
+        // longer for a batch that it says nothing of.
+        let works = |w: &Watch<'_>| w.given_up.is_none() && !w.open.ended;
+        if watches.iter().any(works) {
+            for w in watches.iter_mut() {
+                if w.given_up.is_some() && w.past_cutoff() {
+                    w.given_up = None;
+                    self.end(w).await?;
+                    self.send_again(line, halt, w);
+                }
             }
         }
         Ok(())
@@ -290,6 +328,8 @@ impl Jobs {
             cutoff: deadline.map_or(u64::MAX, |d| d.saturating_sub(CANCEL_AHEAD)),
             due: now,
             wait: Duration::from_secs(1),
+            pause: Pause::default(),
+            given_up: None,
             canceled: false,
             settled: now + Duration::from_secs(settles.min(SETTLES_AFTER_CRASH)),
             others: Vec::new(),
@@ -782,6 +822,20 @@ impl Jobs {
             }
         }
     }
+}
+
+/// The provider answered `e`, a 404, for a batch whose jobs are not due.
+fn gone(line: &Line<'_>, e: &Error) -> Error {
+    Error::new(
+        ErrorKind::EngineFailed,
+        format!(
+            "model \"{}\": {}: the key may be of another workspace than the one the batch was sent \
+             with, or the batch was deleted there; its jobs wait for it until 30 minutes before \
+             their time is up, so to send them again now, add them with a shorter finish_within",
+            line.model.name,
+            e.detail()
+        ),
+    )
 }
 
 /// A job's body as an item of a batch: what the realtime lane would send.
