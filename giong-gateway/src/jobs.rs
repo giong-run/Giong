@@ -32,6 +32,8 @@ const MAX_PAUSE: Duration = Duration::from_secs(60);
 const STREAK: u32 = 8;
 /// A job that must be done sooner than this, in seconds, is not batched.
 const BATCH_NEEDS: u64 = 2 * 3600;
+/// A provider that has no room for a batch of this many bytes has none.
+const MIN_BATCH: usize = 64 << 10;
 
 /// The API a [`Job`]'s body is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -549,9 +551,9 @@ impl Report {
 /// hours or more [left](Job::finish_within); a backend of its model has
 /// [`Backend::batch`](crate::Backend::batch) and the job is in that
 /// provider's own API; and the realtime lane is not cheaper. It can be when
-/// jobs share a long start and the provider's prompt cache is in use (the
-/// jobs have a `cache_control`, or the backend has
-/// [`cache_hints`](crate::Backend::cache_hints)). Of 40 such jobs or more
+/// jobs share a long start and the provider's prompt cache is in use (at
+/// OpenAI always; at Anthropic when the jobs have a `cache_control`, or the
+/// backend has [`cache_hints`](crate::Backend::cache_hints)). Of 40 such jobs or more
 /// of a model with a [`price`](crate::Model::price), the first four are
 /// sent realtime, one after the other, and what the last two cost decides
 /// for the others.
@@ -560,11 +562,13 @@ impl Report {
 /// most. Dropped or killed meanwhile, the batches go on at the provider and
 /// the next run takes their answers up; none is submitted twice, also when
 /// the process dies while it submits one: the next run looks for that batch
-/// among those of the account. Anthropic tells whose a batch is only in its
-/// results, so that run waits for each batch that could be the lost one to
+/// among those of the account. OpenAI shows the tag there; Anthropic tells
+/// whose a batch is only in its results, so that run waits for each batch that could be the lost one to
 /// end (when a job is due before, it goes realtime, and may be paid for
 /// twice). The provider is sent the tag and a number for each job, never its
-/// ID. Once every answer of a batch is recorded it is deleted there. A
+/// ID. Once every answer of a batch is recorded it is deleted there (at
+/// OpenAI its files: the batch's own entry, with the tag and the counts,
+/// cannot be). A
 /// batch does not pass the gateway's queue, limits, metrics and receipts.
 ///
 /// ## The realtime lane
@@ -974,10 +978,11 @@ impl Halt {
 /// One model's jobs in a run.
 struct Line<'a> {
     model: &'a ModelState,
-    /// The backend whose provider takes batches, if one does.
-    batch: Option<&'a Backend>,
     /// Jobs for the next batch.
     to_batch: RefCell<Vec<usize>>,
+    /// The most bytes of jobs in one, and how many the last one had.
+    batch_bytes: Cell<usize>,
+    last_batch: Cell<usize>,
     /// Batches of an earlier run that this one takes up.
     open: RefCell<Vec<OpenBatch>>,
     /// Whether the batches are still at work: they may give the queue more.
@@ -995,8 +1000,9 @@ impl<'a> Line<'a> {
     fn new(model: &'a ModelState) -> Line<'a> {
         Line {
             model,
-            batch: model.backends.iter().find(|b| b.batch),
             to_batch: RefCell::default(),
+            batch_bytes: Cell::new(batch::MAX_BYTES),
+            last_batch: Cell::new(0),
             open: RefCell::default(),
             batching: Cell::new(false),
             realtime_is_cheaper: Cell::new(false),
@@ -1006,14 +1012,30 @@ impl<'a> Line<'a> {
         }
     }
 
+    /// The backend whose provider takes batches of jobs in `api`, if one
+    /// does.
+    fn batch_backend(&self, api: Api) -> Option<&'a Backend> {
+        let backends = self.model.backends.iter();
+        backends
+            .filter(|b| b.batch)
+            .find(|b| batch::takes(b.engine, api))
+    }
+
+    /// Makes the batches half as large as the last one; `false` when that is
+    /// of no more use.
+    fn halve_batches(&self) -> bool {
+        let half = self.batch_bytes.get().min(self.last_batch.get()) / 2;
+        self.batch_bytes.set(half);
+        half >= MIN_BATCH
+    }
+
     /// The lane `job` takes now.
     fn lane(&self, state: &log::State, job: usize) -> Lane {
         let terms = state.terms(job);
         let soon = unix_now() + BATCH_NEEDS;
         let batched = terms.may_store
             && terms.deadline().is_some_and(|d| d >= soon)
-            && self.batch.is_some()
-            && batch::takes(state.order(job).api)
+            && self.batch_backend(state.order(job).api).is_some()
             && !self.realtime_is_cheaper.get();
         if batched {
             Lane::Batch

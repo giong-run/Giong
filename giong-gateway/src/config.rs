@@ -240,12 +240,13 @@ impl Backend {
     /// [`Job::finish_within`](crate::Job::finish_within)): half the price at
     /// the time of writing, and an answer within a day. The requests of the
     /// gateway's clients are not affected. Only for [`Engine::Anthropic`]
-    /// (its Message Batches API, for jobs in [`Api::Messages`](crate::Api));
+    /// (its Message Batches API, for jobs in [`Api::Messages`](crate::Api))
+    /// and [`Engine::OpenAi`] (its Batch API, for the other two);
     /// [`Builder::build`] refuses it on another engine.
     ///
     /// The provider keeps a batch's requests and answers until the run has
-    /// recorded them and deleted the batch (Anthropic: 29 days when nobody
-    /// does), so it is not for data under a zero data retention agreement.
+    /// recorded them and deleted the batch (Anthropic for 29 days when nobody
+    /// does, OpenAI for 30), so it is not for data under a zero data retention agreement.
     #[cfg(feature = "jobs")]
     pub fn batch(mut self, on: bool) -> Backend {
         self.batch = on;
@@ -728,10 +729,10 @@ impl Builder {
                     ));
                 }
                 #[cfg(feature = "jobs")]
-                if b.batch && b.engine != Engine::Anthropic {
+                if b.batch && !b.engine.is_cloud() {
                     return bad(format!(
-                        "model \"{}\": backend {} has batch, which is for the engine \
-                         anthropic: its engine is {}",
+                        "model \"{}\": backend {} has batch, which is for the engines \
+                         openai and anthropic: its engine is {}",
                         m.name,
                         b.url,
                         b.engine.name()

@@ -411,8 +411,9 @@ as plain text, in files only their user can read (on Unix).
 
 ### In batches, at half the price
 
-Anthropic does work that can wait up to a day for half the price of its tokens (its Message
-Batches API). A run uses it for the jobs that say they may wait and be stored there:
+Anthropic and OpenAI do work that can wait up to a day for half the price of its tokens
+(the Message Batches API and the Batch API). A run uses them for the jobs that say they may
+wait and be stored there:
 
 ```rust
 let model = Model::new("extractor")
@@ -428,27 +429,32 @@ jobs.add(Job::new(id, "extractor", Api::Messages, body)
 ```
 
 Each job takes the first lane that fits: realtime when the provider may not store it, when
-less than 2 hours are left, when its model has no backend with `batch` or it is not in the
-Messages API, or when the realtime lane is cheaper; else a batch.
+less than 2 hours are left, when its model has no backend with `batch` or the job is not in
+that provider's own API (Messages at Anthropic, Chat Completions and Responses at OpenAI),
+or when the realtime lane is cheaper; else a batch.
 
 - **Half the price is not always the lowest one.** Where jobs share a long start and the
   provider's prompt cache is in use, reading it from the cache in the realtime lane can cost
   less than half. Of 40 such jobs or more, four go realtime first, one after the other, and
-  what the last two cost decides for the rest. Only with a price, and only when the jobs have
-  a `cache_control` or the backend has `cache_hints`.
+  what the last two cost decides for the rest. Only with a price, and at Anthropic only when
+  the jobs have a `cache_control` or the backend has `cache_hints` (OpenAI's cache is always
+  on).
 - **The time is kept to.** 30 minutes before the first of its jobs is due, a batch that is not
   done is canceled; the answers it has are taken, and the rest goes realtime.
 - **No batch is sent twice.** The log has a batch before the provider does. When the process
   dies while it submits one, or the reply is lost, the run looks for it among the batches of
-  the account. Anthropic shows whose a batch is in its results alone, so each one that could
-  be it is waited for. The one exception: when a job is due and such a batch still runs, the
-  job goes realtime, and may be paid for twice.
+  the account. OpenAI shows the batch's tag there. Anthropic shows it in the results alone, so
+  each batch that could be it is waited for. The one exception: when a job is due and such a
+  batch still runs, the job goes realtime, and may be paid for twice.
 - **A batch's answers are not lost.** They stay at the provider until the run has them, so a
   crash costs nothing in this lane. An item that expired or that the run canceled uses up no
   attempt and is not charged.
 - **What the provider sees and keeps:** the requests, under a random tag and a number, never
-  your IDs. A batch is not covered by zero data retention: Anthropic keeps it for 29 days,
-  unless it is deleted, which the run does once every answer is recorded.
+  your IDs. A batch is not covered by zero data retention: Anthropic keeps it for 29 days and
+  OpenAI its files for 30, unless they are deleted, which the run does once every answer is
+  recorded. OpenAI has no way to delete the batch's own entry (tag, times, counts).
+- **A full account makes the batches smaller.** OpenAI limits the tokens an account may have
+  waiting. A batch over that limit is made again at half the size, or once another is done.
 
 A batch goes past the gateway's queue, limits, metrics and receipts. A batch the provider
 refuses as a whole is `GIONG-E4425`. Bodies are not checked when the batch is made: a request
@@ -463,8 +469,10 @@ while answers come in. All 100 end with one accepted answer, no accepted record 
 again, and the report has every token the provider charged but for those of the requests
 the kills cut off. `tests/jobs_batch.rs` has the same trial with batches: the process is
 killed while it adds the records, when the provider has the batch and the run does not know
-it yet, and while the results come in. Two batches are made in all, one of the 100 and one of
-the 15 that failed, expired or were cut short, and the report has every token charged.
+it yet, and while the results come in. Against the mock of Anthropic two batches are made in
+all, one of the 100 and one of the 15 that failed, expired or were cut short. Against that of
+OpenAI four records go realtime first, for the price, and the rest the same way. The report
+has every token charged.
 
 ## Metrics
 

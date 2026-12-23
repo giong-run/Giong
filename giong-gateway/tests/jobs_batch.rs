@@ -1,5 +1,5 @@
 //! The batch lane of runs of jobs (`Jobs`, cargo feature `jobs`) against a
-//! mock of Anthropic's Message Batches on loopback: what goes in a batch,
+//! mock of Anthropic's Message Batches and OpenAI's Batch API on loopback: what goes in a batch,
 //! what comes of each item, a batch canceled in time, one whose submission
 //! came to an unknown end, and a trial of 100 made-up customer records whose
 //! process is killed three times.
@@ -18,8 +18,8 @@ use giong_json::Value;
 
 mod jobs_common;
 use jobs_common::{
-    accepted, any, ask, check, cost, message, prompt, records, run, text_of, tokens, Dir, PRICE,
-    RECORDS,
+    accepted, any, ask, check, completion, cost, message, prompt, records, run, text_of, tokens,
+    Dir, PRICE, RECORDS,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -40,12 +40,22 @@ struct MockBatch {
     results: Vec<String>,
     canceled: bool,
     ended: bool,
+    expired: bool,
+    /// OpenAI's: what the batch was made with, and its files.
+    asked: Value,
+    output: [String; 2],
     /// Whether a list had it, running: it ends before the next.
     listed: bool,
 }
 
 /// The provider: its batches, what it did, and how it behaves.
 struct Mock {
+    engine: Engine,
+    /// OpenAI's files, by ID, and the most items a batch of its may have.
+    files: RefCell<HashMap<String, String>>,
+    room: Cell<usize>,
+    /// The next file is answered with a 500.
+    refuse_file: Cell<bool>,
     work: Box<dyn Fn(&Value) -> Outcome>,
     batches: RefCell<Vec<MockBatch>>,
     deleted: RefCell<Vec<String>>,
@@ -75,7 +85,15 @@ struct Mock {
 
 impl Mock {
     fn new(work: impl Fn(&Value) -> Outcome + 'static) -> Rc<Mock> {
+        Mock::of(Engine::Anthropic, work)
+    }
+
+    fn of(engine: Engine, work: impl Fn(&Value) -> Outcome + 'static) -> Rc<Mock> {
         Rc::new(Mock {
+            engine,
+            files: RefCell::default(),
+            room: Cell::new(usize::MAX),
+            refuse_file: Cell::new(false),
             work: Box::new(work),
             batches: RefCell::default(),
             deleted: RefCell::default(),
@@ -136,6 +154,9 @@ impl Mock {
             results: Vec::new(),
             canceled: false,
             ended: false,
+            expired: false,
+            asked: Value::Null,
+            output: Default::default(),
             listed: false,
         });
         id
@@ -144,6 +165,9 @@ impl Mock {
     /// Works on the items of `b`, all of them or the first ones.
     fn finish(&self, b: &mut MockBatch, worked_on: usize) {
         b.ended = true;
+        if self.engine == Engine::OpenAi {
+            return self.finish_openai(b, worked_on);
+        }
         for (i, (id, request)) in b.items.iter().enumerate() {
             let result = if i >= worked_on {
                 r#"{"type":"canceled"}"#.to_owned()
@@ -197,10 +221,17 @@ impl Mock {
             return match made {
                 Outcome::Message(text, t) => {
                     self.billed.borrow_mut().push((Lane::Realtime, t));
-                    Response::json(message(&text, t))
+                    Response::json(if self.engine == Engine::OpenAi {
+                        completion(&text, t)
+                    } else {
+                        message(&text, t)
+                    })
                 }
                 _ => Response::new(500).body("{}"),
             };
+        }
+        if self.engine == Engine::OpenAi {
+            return self.answer_openai(req).await;
         }
         assert_eq!(req.header_str("x-api-key"), Some("sk-test"));
         assert_eq!(req.header_str("anthropic-version"), Some("2023-06-01"));
@@ -305,6 +336,203 @@ impl Mock {
         }
     }
 
+    /// Works on the items of `b` as OpenAI does: answers in one file, errors
+    /// in another, and nothing about items a cancellation cut off.
+    fn finish_openai(&self, b: &mut MockBatch, worked_on: usize) {
+        let mut files = [String::new(), String::new()];
+        for (id, request) in b.items.iter().take(worked_on).rev() {
+            let (file, rest) = match (self.work)(request) {
+                Outcome::Message(text, t) => {
+                    self.billed.borrow_mut().push((Lane::Batch, t));
+                    let body = completion(&text, t);
+                    (
+                        0,
+                        format!(
+                            r#""response":{{"status_code":200,"request_id":"r","body":{body}}},"error":null"#
+                        ),
+                    )
+                }
+                Outcome::Error(kind) => {
+                    let status = if kind == "invalid_request_error" {
+                        400
+                    } else {
+                        500
+                    };
+                    (
+                        1,
+                        format!(
+                            r#""response":{{"status_code":{status},"request_id":"r","body":{{"error":{{"message":"about it"}}}}}},"error":null"#
+                        ),
+                    )
+                }
+                Outcome::Expired => {
+                    b.expired = true;
+                    (
+                        1,
+                        r#""response":null,"error":{"code":"batch_expired","message":"too late"}"#
+                            .to_owned(),
+                    )
+                }
+            };
+            files[file].push_str(&format!(
+                "{{\"id\":\"batch_req_1\",\"custom_id\":\"{id}\",{rest}}}\n"
+            ));
+        }
+        for (i, text) in files.into_iter().enumerate().filter(|(_, f)| !f.is_empty()) {
+            let id = self.keep(text);
+            b.output[i] = format!("\"{id}\"");
+        }
+    }
+
+    fn keep(&self, text: String) -> String {
+        let id = format!(
+            "file-{}",
+            self.asked.borrow().len() * 10 + self.files.borrow().len()
+        );
+        assert!(self.files.borrow_mut().insert(id.clone(), text).is_none());
+        id
+    }
+
+    fn describe_openai(&self, b: &MockBatch) -> String {
+        let status = match (b.ended, b.canceled) {
+            _ if b.items.len() > self.room.get() => "failed",
+            (true, true) => "cancelled",
+            (true, _) if b.expired => "expired",
+            (true, _) => "completed",
+            (_, true) => "cancelling",
+            _ => "in_progress",
+        };
+        let or_null = |s: &str| {
+            if s.is_empty() {
+                "null".to_owned()
+            } else {
+                s.to_owned()
+            }
+        };
+        let made = if b.made.starts_with("2999") {
+            32_472_144_000u64
+        } else {
+            978_307_200
+        };
+        format!(
+            r#"{{"id":"{}","object":"batch","status":"{status}","created_at":{made},"input_file_id":{},"output_file_id":{},"error_file_id":{},"metadata":{},"errors":{{"object":"list","data":[{{"code":"token_limit_exceeded","message":"full","line":null}}]}}}}"#,
+            b.id,
+            giong_json::to_string(b.asked.get("input_file_id").unwrap_or(&Value::Null)),
+            or_null(&b.output[0]),
+            or_null(&b.output[1]),
+            giong_json::to_string(b.asked.get("metadata").unwrap_or(&Value::Null)),
+        )
+    }
+
+    async fn answer_openai(self: Rc<Mock>, req: Request) -> Response {
+        assert_eq!(req.header_str("authorization"), Some("Bearer sk-test"));
+        assert_eq!(req.header_str("x-api-key"), None);
+        let (method, path) = (req.method().to_owned(), req.path().to_owned());
+        self.asked.borrow_mut().push(format!("{method} {path}"));
+        let parts: Vec<&str> = path["/v1/".len()..].split('/').collect();
+        let missing = || Response::new(404).body("{}");
+        match (method.as_str(), parts.as_slice()) {
+            ("POST", ["files"]) if self.refuse_file.take() => Response::new(500).body("{}"),
+            ("POST", ["files"]) => {
+                let kind = req.header_str("content-type").unwrap();
+                let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+                let body = std::str::from_utf8(req.body()).unwrap();
+                let end = format!("\r\n--{boundary}--\r\n");
+                let parts = body.strip_suffix(end.as_str()).unwrap();
+                let parts: Vec<_> = parts.split(&format!("--{boundary}\r\n")).collect();
+                assert_eq!(parts[0], "");
+                assert!(parts[1].contains("name=\"purpose\"\r\n\r\nbatch\r\n"));
+                let file = parts.last().unwrap();
+                assert!(file.contains("name=\"file\"; filename=\"giong-"));
+                let (_, lines) = file.split_once("\r\n\r\n").unwrap();
+                let id = self.keep(lines.to_owned());
+                Response::json(format!("{{\"id\":\"{id}\",\"object\":\"file\"}}"))
+            }
+            ("POST", ["batches"]) => {
+                let asked = giong_json::parse_bytes(req.body()).unwrap();
+                assert_eq!(asked["completion_window"], "24h");
+                let file = self.files.borrow()[asked["input_file_id"].as_str().unwrap()].clone();
+                let items = file.lines().map(|line| {
+                    let v = giong_json::parse(line).unwrap();
+                    assert_eq!(
+                        (&v["method"], &v["url"]),
+                        (&"POST".into(), &asked["endpoint"])
+                    );
+                    (
+                        v["custom_id"].as_str().unwrap().to_owned(),
+                        v["body"].clone(),
+                    )
+                });
+                let items = items.collect();
+                let (status, made) = self.submits.borrow_mut().pop().unwrap_or((200, true));
+                if made {
+                    self.add("2999-01-01T00:00:00Z", items);
+                    self.batches.borrow_mut().last_mut().unwrap().asked = asked;
+                }
+                if self.hold_submits.get() {
+                    self.held.set(self.held.get() + 1);
+                    std::future::pending::<()>().await;
+                }
+                if status == 200 {
+                    let batches = self.batches.borrow();
+                    Response::json(self.describe_openai(batches.last().unwrap()))
+                } else {
+                    Response::new(status).body(r#"{"error":{"message":"not today"}}"#)
+                }
+            }
+            ("GET", ["batches"]) => {
+                let batches = self.batches.borrow();
+                let all: Vec<_> = batches
+                    .iter()
+                    .rev()
+                    .map(|b| self.describe_openai(b))
+                    .collect();
+                Response::json(format!(
+                    r#"{{"data":[{}],"has_more":false}}"#,
+                    all.join(",")
+                ))
+            }
+            (_, ["batches", id, rest @ ..]) => {
+                let mut batches = self.batches.borrow_mut();
+                let Some(b) = batches.iter_mut().find(|b| b.id == *id) else {
+                    return missing();
+                };
+                match (rest, self.stuck_after.get()) {
+                    (["cancel"], _) => b.canceled = true,
+                    _ if b.ended || b.items.len() > self.room.get() => {}
+                    (_, Some(n)) if b.canceled => self.finish(b, n),
+                    (_, None) => self.finish(b, usize::MAX),
+                    _ => {}
+                }
+                Response::json(self.describe_openai(b))
+            }
+            ("GET", ["files", id, "content"]) => {
+                let Some(text) = self.files.borrow().get(*id).cloned() else {
+                    return missing();
+                };
+                let hold = self.hold_results.get();
+                let (tx, body) = Body::channel();
+                giong::spawn(async move {
+                    for (i, line) in text.split_inclusive('\n').enumerate() {
+                        if hold == Some(i) {
+                            self.held.set(self.held.get() + 1);
+                            std::future::pending::<()>().await;
+                        }
+                        if tx.send(line.as_bytes().to_vec()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                Response::new(200).body(body)
+            }
+            ("DELETE", ["files", id]) => match self.files.borrow_mut().remove(*id) {
+                Some(_) => Response::json("{}"),
+                None => missing(),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
     async fn submit(&self, body: &[u8]) -> Response {
         let body = giong_json::parse_bytes(body).unwrap();
         let items: Vec<(String, Value)> = body["requests"]
@@ -343,10 +571,10 @@ impl Mock {
     }
 }
 
-fn model(url: &str) -> Model {
+fn model(engine: Engine, url: &str) -> Model {
     Model::new("extractor").price(PRICE()).backend(
         Backend::url(url)
-            .engine(Engine::Anthropic)
+            .engine(engine)
             .engine_model("claude-test")
             .api_key("sk-test")
             .slots(4)
@@ -355,11 +583,28 @@ fn model(url: &str) -> Model {
 }
 
 fn gateway(url: &str) -> Gateway {
-    Gateway::builder().model(model(url)).build().unwrap()
+    gateway_to(Engine::Anthropic, url)
+}
+
+fn gateway_to(engine: Engine, url: &str) -> Gateway {
+    Gateway::builder()
+        .model(model(engine, url))
+        .build()
+        .unwrap()
 }
 
 fn job(id: &str, text: &str) -> Job {
     Job::new(id, "extractor", Api::Messages, ask(text))
+        .finish_within(DAY)
+        .provider_may_store(true)
+}
+
+/// `job` in the API of `engine`'s batches.
+fn job_to(engine: Engine, id: &str, text: &str) -> Job {
+    if engine == Engine::Anthropic {
+        return job(id, text);
+    }
+    Job::new(id, "extractor", Api::ChatCompletions, ask(text))
         .finish_within(DAY)
         .provider_may_store(true)
 }
@@ -820,26 +1065,31 @@ fn jobs_that_are_due_do_not_wait_for_a_batch_given_up() {
 #[test]
 fn a_batch_canceled_by_someone_else_uses_an_attempt() {
     run(async {
-        let dir = Dir::new("canceled");
-        let mock = Mock::echo();
-        mock.stuck_after.set(Some(1));
-        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
-        for (id, attempts) in [("a", 1), ("b", 1), ("c", 2)] {
-            jobs.add(job(id, id).max_attempts(attempts)).await.unwrap();
+        for engine in [Engine::Anthropic, Engine::OpenAi] {
+            let dir = Dir::new(&format!("canceled-{engine:?}"));
+            let mock = Mock::of(engine, |req| {
+                Outcome::Message(prompt(req), tokens(100, 0, 0, 10))
+            });
+            mock.stuck_after.set(Some(1));
+            let jobs = Jobs::open(gateway_to(engine, &mock.serve()), &dir.0).unwrap();
+            for (id, attempts) in [("a", 1), ("b", 1), ("c", 2)] {
+                let job = job_to(engine, id, id).max_attempts(attempts);
+                jobs.add(job).await.unwrap();
+            }
+            let m = mock.clone();
+            giong::spawn(async move {
+                until(|| !m.batches.borrow().is_empty()).await;
+                m.batches.borrow_mut()[0].canceled = true;
+                until(|| m.batches.borrow()[0].ended).await;
+                m.stuck_after.set(None);
+            });
+            let report = jobs.run(any).await.unwrap();
+            assert_eq!((report.accepted(), report.waiting()), (2, 0));
+            let (id, why) = &report.gave_up()[0];
+            assert_eq!((id.as_str(), report.gave_up().len()), ("b", 1));
+            assert!(why.contains("canceled"), "{why}");
+            assert_eq!(mock.prompts(), [vec!["a", "b", "c"], vec!["c"]]);
         }
-        let m = mock.clone();
-        giong::spawn(async move {
-            until(|| !m.batches.borrow().is_empty()).await;
-            m.batches.borrow_mut()[0].canceled = true;
-            until(|| m.batches.borrow()[0].ended).await;
-            m.stuck_after.set(None);
-        });
-        let report = jobs.run(any).await.unwrap();
-        assert_eq!((report.accepted(), report.waiting()), (2, 0));
-        let (id, why) = &report.gave_up()[0];
-        assert_eq!((id.as_str(), report.gave_up().len()), ("b", 1));
-        assert!(why.contains("canceled"), "{why}");
-        assert_eq!(mock.prompts(), [vec!["a", "b", "c"], vec!["c"]]);
     });
 }
 
@@ -962,6 +1212,151 @@ fn the_realtime_lane_is_taken_when_its_cache_makes_it_cheaper() {
     });
 }
 
+#[test]
+fn openais_batches_are_files_of_one_api_each() {
+    run(async {
+        let dir = Dir::new("openai");
+        let mock = Mock::of(Engine::OpenAi, |req| match prompt(req).as_str() {
+            "wrong" => Outcome::Error("invalid_request_error"),
+            text => Outcome::Message(text.to_owned(), tokens(1000, 10, 100, 50)),
+        });
+        let jobs = Jobs::open(gateway_to(Engine::OpenAi, &mock.serve()), &dir.0).unwrap();
+        let of = |id: &str, api, body: String| {
+            let job = Job::new(id, "extractor", api, body);
+            job.finish_within(DAY).provider_may_store(true)
+        };
+        // A body on more than one line is one line of the file.
+        let long = ask("chat").replace(',', ",\r\n  ");
+        for job in [
+            of("secret-1", Api::ChatCompletions, long),
+            of("secret-2", Api::Responses, ask("responses")),
+            of("secret-3", Api::ChatCompletions, ask("wrong")),
+            of("other", Api::ChatCompletions, ask("now")).provider_may_store(false),
+        ] {
+            jobs.add(job).await.unwrap();
+        }
+        let report = jobs.run(any).await.unwrap();
+        assert_eq!((report.accepted(), report.waiting()), (3, 0));
+        let (id, why) = &report.gave_up()[0];
+        assert_eq!(id, "secret-3");
+        assert!(why.contains("400: about it"), "{why}");
+        assert_eq!(report.tokens(Lane::Batch), tokens(2000, 20, 200, 100));
+        assert_eq!(report.tokens(Lane::Realtime), tokens(1000, 10, 100, 50));
+        assert_eq!(mock.prompts(), [vec!["chat", "wrong"], vec!["responses"]]);
+        for b in mock.batches.borrow().iter() {
+            let tag = b.asked["metadata"]["giong_jobs_tag"].as_str().unwrap();
+            for (id, request) in &b.items {
+                assert!(id.starts_with(tag) && !id.contains("secret"), "{id}");
+                assert_eq!(request["model"], "claude-test");
+            }
+        }
+        assert!(mock.files.borrow().is_empty(), "nothing is left there");
+    });
+}
+
+#[test]
+fn openais_lost_batch_is_known_by_its_tag_and_a_canceled_one_gives_what_it_has() {
+    run(async {
+        let dir = Dir::new("openai-lost");
+        let mock = Mock::of(Engine::OpenAi, |req| {
+            Outcome::Message(prompt(req), tokens(100, 0, 0, 10))
+        });
+        mock.stuck_after.set(Some(2));
+        mock.submits.borrow_mut().push((500, true));
+        let url = mock.serve();
+        let jobs = Rc::new(Jobs::open(gateway_to(Engine::OpenAi, &url), &dir.0).unwrap());
+        for id in ["a", "b", "c"] {
+            let job = job_to(Engine::OpenAi, id, id);
+            jobs.add(job.finish_within(Duration::from_secs(3 * 3600)))
+                .await
+                .unwrap();
+        }
+        let going = {
+            let jobs = jobs.clone();
+            giong::spawn(async move { jobs.run(any).await })
+        };
+        // Another run's, made after it: of as many jobs, and not to be taken.
+        until(|| !mock.batches.borrow().is_empty()).await;
+        let theirs = ["x", "y", "z"].map(|id| (format!("00ff-{id}"), Value::Null));
+        mock.add("2999-01-01T00:00:00Z", theirs.into());
+        mock.batches.borrow_mut()[1].asked = giong_json::parse(
+            r#"{"input_file_id":"file-theirs","metadata":{"giong_jobs_tag":"00ff"}}"#,
+        )
+        .unwrap();
+        let file = ("file-theirs".to_owned(), String::new());
+        mock.files.borrow_mut().extend([file]);
+        // Found while it still runs.
+        until(|| dir.log().contains("\"event\":\"submitted\"")).await;
+        going.abort();
+        assert!(going.await.unwrap_err().is_cancelled());
+        drop(jobs);
+        move_back(&dir, 160 * 60);
+        let jobs = Jobs::open(gateway_to(Engine::OpenAi, &url), &dir.0).unwrap();
+        let report = jobs.run(any).await.unwrap();
+        assert_eq!(report.accepted(), 3);
+        assert_eq!(report.tokens(Lane::Batch), tokens(200, 0, 0, 20));
+        assert_eq!(report.tokens(Lane::Realtime), tokens(100, 0, 0, 10));
+        assert_eq!(mock.asked("POST /v1/batches/msgbatch_0/cancel"), 1);
+        assert_eq!(mock.asked("POST /v1/batches/msgbatch_1/cancel"), 0);
+        assert_eq!(mock.batches.borrow().len(), 2);
+        let left: Vec<_> = mock.files.borrow().keys().cloned().collect();
+        assert_eq!(left, ["file-theirs"]);
+    });
+}
+
+#[test]
+fn openai_keeps_no_file_of_a_batch_it_refused() {
+    run(async {
+        let dir = Dir::new("openai-refused");
+        let mock = Mock::of(Engine::OpenAi, |req| {
+            Outcome::Message(prompt(req), tokens(1, 0, 0, 1))
+        });
+        let jobs = Jobs::open(gateway_to(Engine::OpenAi, &mock.serve()), &dir.0).unwrap();
+        jobs.add(job_to(Engine::OpenAi, "a", "a")).await.unwrap();
+        mock.submits.borrow_mut().push((400, false));
+        let e = jobs.run(any).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::BatchRefused, "{e}");
+        assert_eq!(mock.asked("POST /v1/files"), 1);
+        assert!(mock.files.borrow().is_empty());
+
+        // A file that did not arrive: no batch was asked for, so none is
+        // looked for.
+        mock.refuse_file.set(true);
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 1);
+        assert_eq!(mock.asked("POST /v1/files"), 3);
+        let lists = mock.asked.borrow();
+        assert!(!lists.iter().any(|a| a == "GET /v1/batches"));
+        assert!(mock.files.borrow().is_empty());
+    });
+}
+
+#[test]
+fn a_batch_openai_has_no_room_for_is_made_smaller() {
+    run(async {
+        let dir = Dir::new("openai-room");
+        let mock = Mock::of(Engine::OpenAi, |_| {
+            Outcome::Message("ok".into(), tokens(1, 0, 0, 1))
+        });
+        mock.room.set(2);
+        let jobs = Jobs::open(gateway_to(Engine::OpenAi, &mock.serve()), &dir.0).unwrap();
+        for i in 0..4 {
+            let job = job_to(Engine::OpenAi, &format!("{i}"), &"long ".repeat(20_000));
+            jobs.add(job).await.unwrap();
+        }
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 4);
+        let sizes: Vec<_> = mock.prompts().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [4, 2, 2]);
+        assert!(mock.files.borrow().is_empty());
+
+        // Not one job fits.
+        mock.room.set(0);
+        jobs.add(job_to(Engine::OpenAi, "x", "x")).await.unwrap();
+        let e = jobs.run(any).await.unwrap_err();
+        assert!(e.detail().contains("token_limit_exceeded: full"), "{e}");
+        assert_eq!(jobs.report().waiting(), 1);
+    });
+}
+
 // ------------------------------------------------------------- the trial
 
 /// The process of the trial that is killed: adds the 100 records and runs
@@ -973,11 +1368,15 @@ fn trial_child() {
         return;
     };
     let dir = std::env::var("GIONG_JOBS_DIR").unwrap();
+    let engine = match std::env::var("GIONG_JOBS_ENGINE").unwrap().as_str() {
+        "OpenAi" => Engine::OpenAi,
+        _ => Engine::Anthropic,
+    };
     giong::block_on(async move {
-        let jobs = Jobs::open(gateway(&url), dir).unwrap();
+        let jobs = Jobs::open(gateway_to(engine, &url), dir).unwrap();
         let records = records();
         for r in &records {
-            jobs.add(job(&r.id, &r.text)).await.unwrap();
+            jobs.add(job_to(engine, &r.id, &r.text)).await.unwrap();
         }
         let want: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), &r.want)).collect();
         jobs.run(|a| check(a, want[a.id()])).await.unwrap();
@@ -986,16 +1385,15 @@ fn trial_child() {
 
 /// Killed before the batch is submitted, once the provider has it and before
 /// the run knows, and while its results come in.
-#[test]
-fn a_hundred_records_in_batches_survive_three_kills() {
-    run(async {
-        let dir = Dir::new("batch-trial");
+fn trial(engine: Engine) {
+    run(async move {
+        let dir = Dir::new(&format!("batch-trial-{engine:?}"));
         let wants: Vec<String> = records().into_iter().map(|r| r.want).collect();
         let sent = RefCell::new(HashMap::<usize, u32>::new());
         let count = Cell::new(0);
         // Records 3, 23, ... fail once, 7, 27, ... expire once, and 11, 31,
         // ... get half an answer.
-        let mock = Mock::new(move |req| {
+        let mock = Mock::of(engine, move |req| {
             let text = prompt(req);
             assert!(!text.contains("record-"), "the ID stays here");
             let i: usize = text["Note ".len()..text.find(':').unwrap()]
@@ -1023,6 +1421,7 @@ fn a_hundred_records_in_batches_survive_three_kills() {
                 .args(["trial_child", "--exact", "--ignored", "--nocapture"])
                 .env("GIONG_JOBS_URL", &url)
                 .env("GIONG_JOBS_DIR", &dir.0)
+                .env("GIONG_JOBS_ENGINE", format!("{engine:?}"))
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap()
@@ -1061,10 +1460,10 @@ fn a_hundred_records_in_batches_survive_three_kills() {
         assert!((1..RECORDS).contains(&before.len()), "{}", before.len());
 
         // The rest, in this process.
-        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        let jobs = Jobs::open(gateway_to(engine, &url), &dir.0).unwrap();
         let records = records();
         for r in &records {
-            jobs.add(job(&r.id, &r.text)).await.unwrap();
+            jobs.add(job_to(engine, &r.id, &r.text)).await.unwrap();
         }
         let want: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), &r.want)).collect();
         let report = jobs.run(|a| check(a, want[a.id()])).await.unwrap();
@@ -1074,24 +1473,50 @@ fn a_hundred_records_in_batches_survive_three_kills() {
 
         // One batch of all, and one of the 15 that came to nothing.
         let sizes: Vec<usize> = mock.prompts().iter().map(Vec::len).collect();
-        assert_eq!(sizes, [RECORDS, 15]);
-        assert!(mock.realtime.borrow().is_empty());
-        assert_eq!(mock.deleted.borrow().len(), 2);
+        let realtime = mock.realtime.borrow().len();
+        if engine == Engine::OpenAi {
+            // Its prompt cache is always on: four records went realtime
+            // first, to compare the prices. One of them failed.
+            assert_eq!(sizes[0], RECORDS - 4);
+            assert!(sizes.len() <= 3 && realtime >= 4, "{sizes:?}, {realtime}");
+        } else {
+            assert_eq!((sizes.as_slice(), realtime), (&[RECORDS, 15][..], 0));
+        }
+        // No record was asked for again but those 15.
+        assert_eq!(sizes.iter().sum::<usize>() + realtime, RECORDS + 15);
+        match engine {
+            Engine::OpenAi => assert!(mock.files.borrow().is_empty()),
+            _ => assert_eq!(mock.deleted.borrow().len(), 2),
+        }
 
         // Every token the provider charged is in the report, once.
-        let mut sum = Tokens::default();
-        for (_, t) in mock.billed.borrow().iter() {
-            sum.input += t.input;
-            sum.cache_write += t.cache_write;
-            sum.cache_read += t.cache_read;
-            sum.output += t.output;
+        let mut want = 0.0;
+        for (lane, factor) in [(Lane::Realtime, 1.0), (Lane::Batch, 0.5)] {
+            let mut sum = Tokens::default();
+            for (_, t) in mock.billed.borrow().iter().filter(|(l, _)| *l == lane) {
+                sum.input += t.input;
+                sum.cache_write += t.cache_write;
+                sum.cache_read += t.cache_read;
+                sum.output += t.output;
+            }
+            assert_eq!(report.tokens(lane), sum);
+            want += cost(sum) * factor;
         }
-        assert_eq!(report.tokens(Lane::Batch), sum);
-        assert!((report.cost().unwrap() - cost(sum) / 2.0).abs() < 1e-9);
+        assert!((report.cost().unwrap() - want).abs() < 1e-9);
         println!(
-            "2 batches, {} answers charged, {:.6} per accepted",
+            "batches of {sizes:?}, {realtime} realtime, {} answers charged, {:.6} per accepted",
             mock.billed.borrow().len(),
             report.cost_per_accepted().unwrap()
         );
     });
+}
+
+#[test]
+fn a_hundred_records_in_batches_survive_three_kills() {
+    trial(Engine::Anthropic);
+}
+
+#[test]
+fn a_hundred_records_in_openais_batches_survive_three_kills() {
+    trial(Engine::OpenAi);
 }
