@@ -675,6 +675,44 @@ enum Failed {
     Error(Error),
 }
 
+/// `body`, a request to `path` for the model `name`, as `backend` gets it:
+/// with its own name for the model, and marked for the provider's prompt
+/// cache when the backend asks for that. Nothing else in it changes.
+pub(crate) fn for_engine(
+    backend: &Backend,
+    name: &str,
+    path: &str,
+    body: &[u8],
+    scanned: &scan::Scanned,
+) -> Vec<u8> {
+    let mut edits = Vec::new();
+    if backend.cache_hints {
+        cloud::hints(backend.engine, path, body, scanned, &mut edits);
+    }
+    let renamed = match (&backend.engine_model, &scanned.model_span) {
+        (Some(engine_model), Some(span)) if engine_model != name => {
+            Some((span.clone(), engine_model))
+        }
+        _ => None,
+    };
+    match renamed {
+        Some((span, engine_model)) if edits.is_empty() => {
+            scan::replace_model(body, span, engine_model)
+        }
+        Some((span, engine_model)) => {
+            let mut quoted = String::with_capacity(engine_model.len() + 2);
+            giong_json::write_str(&mut quoted, engine_model);
+            edits.push(scan::Edit {
+                at: span,
+                with: quoted.into_bytes(),
+            });
+            scan::apply(body, edits)
+        }
+        None if edits.is_empty() => body.to_vec(),
+        None => scan::apply(body, edits),
+    }
+}
+
 /// Sends `req` to `backend`, translated when `translate`. The outer error
 /// is the request's own fault, the same on any engine; the inner one is
 /// the engine's, and another engine may do better.
@@ -723,34 +761,7 @@ async fn send(
         };
         (body, "/v1/chat/completions")
     } else {
-        // The marks for the provider's prompt cache, when the backend asks
-        // for them: the only change to a body beyond its model's name.
-        let mut edits = Vec::new();
-        if backend.cache_hints {
-            cloud::hints(backend.engine, upstream, body, scanned, &mut edits);
-        }
-        let renamed = match (&backend.engine_model, &scanned.model_span) {
-            (Some(engine_model), Some(span)) if engine_model != name => {
-                Some((span.clone(), engine_model))
-            }
-            _ => None,
-        };
-        let body = match renamed {
-            Some((span, engine_model)) if edits.is_empty() => {
-                scan::replace_model(body, span, engine_model)
-            }
-            Some((span, engine_model)) => {
-                let mut quoted = String::with_capacity(engine_model.len() + 2);
-                giong_json::write_str(&mut quoted, engine_model);
-                edits.push(scan::Edit {
-                    at: span,
-                    with: quoted.into_bytes(),
-                });
-                scan::apply(body, edits)
-            }
-            None if edits.is_empty() => body.to_vec(),
-            None => scan::apply(body, edits),
-        };
+        let body = for_engine(backend, name, upstream, body, scanned);
         (body, upstream)
     };
     let mut url = String::with_capacity(backend.url.len() + upstream.len());
@@ -840,7 +851,7 @@ async fn translated(
 }
 
 /// Reads an answer with a length, up to [`MAX_WHOLE_ANSWER`].
-async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>, Error> {
+pub(crate) async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>, Error> {
     let mut whole = Vec::new();
     while let Some(piece) = answer.chunk().await.map_err(|e| engine_error(url, &e))? {
         if whole.len() + piece.len() > MAX_WHOLE_ANSWER {
@@ -968,7 +979,7 @@ impl Sent<'_> {
     }
 }
 
-fn engine_error(url: &str, e: &giong_http::client::Error) -> Error {
+pub(crate) fn engine_error(url: &str, e: &giong_http::client::Error) -> Error {
     match e.kind() {
         ClientErrorKind::Timeout => Error::new(
             ErrorKind::EngineTimeout,

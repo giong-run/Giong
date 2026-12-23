@@ -116,6 +116,8 @@ pub struct Backend {
     pub(crate) upstream_key: Option<crate::secret::UpstreamKey>,
     pub(crate) launch: Option<Launch>,
     pub(crate) cache_hints: bool,
+    #[cfg(feature = "jobs")]
+    pub(crate) batch: bool,
 }
 
 impl Backend {
@@ -133,6 +135,8 @@ impl Backend {
             upstream_key: None,
             launch: None,
             cache_hints: false,
+            #[cfg(feature = "jobs")]
+            batch: false,
         }
     }
 
@@ -227,6 +231,24 @@ impl Backend {
     /// does the new part of a conversation's last turn.
     pub fn cache_hints(mut self, on: bool) -> Backend {
         self.cache_hints = on;
+        self
+    }
+
+    /// Whether a run of jobs ([`Jobs`](crate::Jobs)) may use the provider's
+    /// batch API here (default `false`), for the jobs that allow it
+    /// ([`Job::provider_may_store`](crate::Job::provider_may_store),
+    /// [`Job::finish_within`](crate::Job::finish_within)): half the price at
+    /// the time of writing, and an answer within a day. The requests of the
+    /// gateway's clients are not affected. Only for [`Engine::Anthropic`]
+    /// (its Message Batches API, for jobs in [`Api::Messages`](crate::Api));
+    /// [`Builder::build`] refuses it on another engine.
+    ///
+    /// The provider keeps a batch's requests and answers until the run has
+    /// recorded them and deleted the batch (Anthropic: 29 days when nobody
+    /// does), so it is not for data under a zero data retention agreement.
+    #[cfg(feature = "jobs")]
+    pub fn batch(mut self, on: bool) -> Backend {
+        self.batch = on;
         self
     }
 }
@@ -705,6 +727,16 @@ impl Builder {
                         b.engine.name()
                     ));
                 }
+                #[cfg(feature = "jobs")]
+                if b.batch && b.engine != Engine::Anthropic {
+                    return bad(format!(
+                        "model \"{}\": backend {} has batch, which is for the engine \
+                         anthropic: its engine is {}",
+                        m.name,
+                        b.url,
+                        b.engine.name()
+                    ));
+                }
                 match &b.launch {
                     None if b.url.contains("{port}") => {
                         return bad(format!(
@@ -905,6 +937,7 @@ fn model(v: &Value, i: usize) -> Result<Model, Error> {
 #[cfg(feature = "jobs")]
 fn price(v: &Value, at: &str) -> Result<crate::Price, Error> {
     let (mut input, mut output, mut write, mut read) = (None, None, None, None);
+    let mut batch = None;
     for (k, v) in object(v, at)?.iter() {
         let here = format!("{at}.{k}");
         let into = match k.as_str() {
@@ -912,12 +945,16 @@ fn price(v: &Value, at: &str) -> Result<crate::Price, Error> {
             "output" => &mut output,
             "cache_write" => &mut write,
             "cache_read" => &mut read,
+            "batch_factor" => &mut batch,
             _ => return unknown(&here),
         };
         *into = Some(v.as_f64().ok_or_else(|| wrong(&here, "a number"))?);
     }
     let price = match (input, output) {
-        (Some(input), Some(output)) => crate::Price::per_mtok(input, output),
+        (Some(input), Some(output)) => match batch {
+            Some(f) => crate::Price::per_mtok(input, output).batch_factor(f),
+            None => crate::Price::per_mtok(input, output),
+        },
         _ => return Err(wrong(at, "an object with \"input\" and \"output\"")),
     };
     match (write, read) {
@@ -961,6 +998,8 @@ fn backend(v: &Value, at: &str) -> Result<Backend, Error> {
             "cache_hints" => {
                 b.cache_hints = v.as_bool().ok_or_else(|| wrong(&here, "true or false"))?
             }
+            #[cfg(feature = "jobs")]
+            "batch" => b.batch = v.as_bool().ok_or_else(|| wrong(&here, "true or false"))?,
             other => return unknown(&format!("{at}.{other}")),
         }
     }
@@ -1084,6 +1123,34 @@ mod tests {
         let e = from_json(bad.as_bytes()).err().unwrap();
         assert!(e.detail().contains("fifo, fair_by_key"), "{e}");
         assert_eq!(QueueOrder::default().name(), "fifo");
+    }
+
+    #[cfg(feature = "jobs")]
+    #[test]
+    fn batch_is_read_and_checked() {
+        let read = |engine: &str, batch: &str| {
+            from_json(
+                format!(
+                    r#"{{"models": [{{"name": "m", "price": {{"input": 4, "output": 20,
+                        "batch_factor": 0.4}}, "backends": [{{"url": "https://x.test",
+                        "engine": "{engine}", "batch": {batch}}}]}}]}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        let b = read("anthropic", "true").unwrap();
+        assert!(b.models[0].backends[0].batch);
+        let want = crate::Price::per_mtok(4.0, 20.0).batch_factor(0.4);
+        assert_eq!(b.models[0].price, Some(want));
+        assert!(b.build().is_ok());
+        assert!(
+            !Backend::url("https://x.test").batch,
+            "off unless asked for"
+        );
+        let e = read("vllm", "true").unwrap().build().err().unwrap();
+        assert!(e.detail().contains("has batch"), "{e}");
+        let e = read("anthropic", "1").err().unwrap();
+        assert!(e.detail().contains("true or false"), "{e}");
     }
 
     #[test]
