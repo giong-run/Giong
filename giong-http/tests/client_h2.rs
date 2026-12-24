@@ -1085,11 +1085,11 @@ fn a_window_read_after_the_connection_went_quiet_is_granted_again() {
 #[test]
 fn a_server_that_sends_beyond_the_window_loses_the_stream() {
     giong::block_on(async {
-        let sent = Rc::new(Cell::new(false));
+        let refused = Rc::new(Cell::new(None));
         let base = scripted({
-            let sent = sent.clone();
+            let refused = refused.clone();
             move |_, mut h2| {
-                let sent = sent.clone();
+                let refused = refused.clone();
                 async move {
                     let Some(stream) = h2.request().await else {
                         return;
@@ -1102,15 +1102,23 @@ fn a_server_that_sends_beyond_the_window_loses_the_stream() {
                     for _ in 0..65 {
                         h2.send(frame(DATA, 0, stream, &piece)).await;
                     }
-                    sent.set(true);
+                    while let Some(f) = h2.frame().await {
+                        if f.kind == RST_STREAM && f.stream == stream {
+                            refused.set(Some(u32::from_be_bytes(f.payload.try_into().unwrap())));
+                            break;
+                        }
+                    }
                     h2.drain().await;
                 }
             }
         });
         let client = h2c();
         let mut response = client.get(&base).send_streaming().await.unwrap();
-        eventually("the server sent it all", || sent.get()).await;
-        sleep(Duration::from_millis(50)).await;
+        // Read only once the client has all of it: what it reads sooner makes
+        // room for the last frame.
+        eventually("the client reset the stream", || refused.get().is_some()).await;
+        const FLOW_CONTROL_ERROR: u32 = 3;
+        assert_eq!(refused.get(), Some(FLOW_CONTROL_ERROR));
         let mut got = 0;
         let e = loop {
             match response.chunk().await {
