@@ -661,9 +661,12 @@ fn a_lock_with_a_long_queue_is_reported_as_busy() {
             for task in tasks {
                 task.await.unwrap();
             }
-            looks(2).await;
+            let start = Instant::now();
+            while handle.stuck_waits().iter().any(|w| !w.ended) {
+                assert!(start.elapsed() < LIMIT, "{:#?}", handle.stuck_waits());
+                looks(1).await;
+            }
             let waits = handle.stuck_waits();
-            assert!(waits.iter().all(|w| w.ended), "{waits:#?}");
             if waits.iter().any(|w| w.cause == WaitCause::Busy) {
                 return;
             }

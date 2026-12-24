@@ -2861,6 +2861,10 @@ impl Builder {
     /// waited a quarter of `after` for a mutex is woken once, to look again
     /// at who has it.
     ///
+    /// The guard looks four times in `after` and reports what two looks agree
+    /// on, so a report comes some time after the threshold, and later still on
+    /// a loaded machine.
+    ///
     /// ```no_run
     /// # fn main() -> std::io::Result<()> {
     /// use std::time::Duration;
