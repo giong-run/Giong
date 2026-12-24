@@ -1613,6 +1613,49 @@ fn a_client_that_stops_reading_loses_its_stream() {
     assert!(start.elapsed() >= Duration::from_millis(150));
 }
 
+/// A client whose windows are wider than any answer, so that its socket
+/// alone holds one back, and which has asked for `len` bytes.
+fn wide_open(server: &TestServer, len: usize) -> Client {
+    let mut c = server.client_with(&[(frame::INITIAL_WINDOW_SIZE, 1 << 30)]);
+    let mut wide = Vec::new();
+    frame::write_window_update(&mut wide, 0, 1 << 30);
+    c.stream.write_all(&wide).unwrap();
+    c.get(&format!("/bytes?n={len}"));
+    c
+}
+
+/// A client that takes nothing is let go, though its flow control would let
+/// all of the answer go out.
+#[test]
+fn a_client_that_takes_nothing_loses_its_connection() {
+    let timeout = Duration::from_secs(1);
+    let server = TestServer::start(Server::new().write_timeout(timeout));
+    let tasks = || {
+        let (tx, rx) = mpsc::channel();
+        drop(server.handle.spawn_on(0, move || async move {
+            let _ = tx.send(giong::observe::snapshot().tasks);
+        }));
+        rx.recv_timeout(READ_TIMEOUT).unwrap()
+    };
+    let before = tasks();
+    let start = Instant::now();
+    let _c = wide_open(&server, 12 << 20);
+    assert!(tasks() > before, "the connection has a task");
+    wait_until("the connection to be dropped", || tasks() == before);
+    let took = start.elapsed();
+    assert!(took >= timeout && took < 30 * timeout, "{took:?}");
+}
+
+/// A client that takes a little all the time gets its answer whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_keeps_its_connection() {
+    const LEN: usize = 6 << 20;
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout));
+    crate::slow_reader::gets_it_whole(timeout, LEN, || wide_open(&server, LEN).stream);
+}
+
 #[test]
 fn idle_connections_get_a_goaway() {
     let server = TestServer::start(Server::new().idle_timeout(Duration::from_millis(100)));

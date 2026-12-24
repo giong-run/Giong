@@ -76,6 +76,8 @@ pub fn app(state: State, log: AccessLog) -> App<State> {
 mod markdown {
     #[doc = include_str!("../../../README.md")]
     mod readme {}
+    #[doc = include_str!("../../../docs/API.md")]
+    mod api {}
     #[doc = include_str!("../../../docs/DEPLOYMENT.md")]
     mod deployment {}
     #[doc = include_str!("../../../docs/errors/README.md")]
