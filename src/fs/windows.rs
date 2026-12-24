@@ -1336,66 +1336,36 @@ fn file_too_large(have: usize, more: usize) -> io::Error {
 /// emptied and only part of `data` written.
 pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, data: B) -> io::Result<()> {
     let len = data.len();
-    if len > AT_ONCE {
+    if len > AT_ONCE || is_device_path(path.as_ref()) {
         let file = File::create(path).await?;
         file.write_all_at(data, 0).await.0?;
         return file.close().await;
     }
     let path = owned_path(path.as_ref())?;
-    let options = OpenOptions::new().write(true).create(true).truncate(true);
-    let options = options.std_options(0);
     let from = SendPtr(data.as_ptr().cast_mut());
     let call = move || {
         let from = from;
-        let file = options.open(path)?;
-        // A pipe or a console could make the write wait for its other side.
-        if !sys::is_disk_file(file.as_raw_handle()) {
-            return Ok(Some(file));
-        }
-        // SAFETY: `from` names the `len` bytes of `data`, which is kept
-        // until this returns; they are only read.
-        let written = unsafe { write_small(&file, from.0, len) };
-        sys::release_thread_event();
-        written.map(|()| None)
+        let data = match len {
+            0 => &[],
+            // SAFETY: `from` names the `len` bytes of `data`, which is kept
+            // until this returns; they are only read.
+            _ => unsafe { std::slice::from_raw_parts(from.0.cast_const(), len) },
+        };
+        std::fs::write(path, data)
     };
     // SAFETY: an `IoBuf`'s bytes stay put when it moves.
-    let (unwritten, data) = unsafe { blocking_with(data, call) }.await;
-    if let Some(file) = unwritten? {
-        let file = File::from_std_opened(file, Writes::At);
-        file.write_all_at(data, 0).await.0?;
-        file.close().await?;
-    }
-    Ok(())
+    unsafe { blocking_with(data, call) }.await.0
 }
 
-/// Writes the `len` bytes at `data` to the start of `file`, open for
-/// overlapped I/O, on this thread.
-///
-/// # Safety
-///
-/// `data` must be valid for reads of `len` bytes, at most [`AT_ONCE`].
-unsafe fn write_small(file: &std::fs::File, data: *const u8, len: usize) -> io::Result<()> {
-    let mut written = 0;
-    while written < len {
-        let rest = (len - written) as u32;
-        // SAFETY: `written < len`, so the rest lies within the caller's
-        // bytes.
-        let res = unsafe {
-            sys::write_at(
-                file.as_raw_handle(),
-                data.add(written),
-                rest,
-                written as u64,
-            )
-        };
-        match res {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => written += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+/// Whether `path` may name a pipe or a device (`\\.\pipe\name`). A write to
+/// one can wait for as long as its other side likes, which a blocking thread
+/// must not.
+fn is_device_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
 }
 
 /// Removes a file.
