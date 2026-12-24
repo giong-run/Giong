@@ -120,6 +120,13 @@ fn start(server: &Server, cores: usize, all: usize) -> Running {
     pin((1 << cores) - 1);
     let child = Command::new(&server.exe)
         .env("TOKIO_WORKER_THREADS", cores.to_string())
+        .envs(
+            server
+                .name
+                .split('+')
+                .skip(1)
+                .filter_map(|v| v.split_once(':')),
+        )
         .stdout(Stdio::null())
         .spawn()
         .unwrap_or_else(|e| panic!("cannot start {}: {e}", server.exe));

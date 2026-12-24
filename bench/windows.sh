@@ -7,6 +7,8 @@
 #
 # BASE=<checkout of giong>: measure that one too, as `giong-base`, in turns
 # with this one, to see what a change does. CORES="1 2": the server's CPUs.
+# VARIANTS="KEY:VALUE ...": this checkout's servers once more for each, with
+# that environment variable (GIONG_SPIN_WHEN_BUSY_US:20).
 # Writes raw.csv (one line per run) and summary.txt (medians; the cycles are
 # the ones to compare on a shared machine). See bench/windows/src/main.rs.
 set -euo pipefail
@@ -33,6 +35,7 @@ if [ -n "${BASE:-}" ]; then
     servers+=("giong-base=3006=$(exe "$base/giong" bench-giong)")
     locals+=("giong-base|giong|$(exe "$base/windows" bench-windows)")
 fi
+for v in ${VARIANTS:-}; do servers+=("giong+$v=3006=$(exe "$here/giong" bench-giong)"); done
 servers+=("tokio=3005=$(exe "$here/tokio-raw" bench-tokio-raw)")
 locals+=("tokio|tokio|$(exe "$here/windows" bench-windows)")
 servers+=("giong-http=3009=$(exe "$here/giong-http" bench-giong-http)")
