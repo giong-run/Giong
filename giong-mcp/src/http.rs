@@ -1,7 +1,8 @@
 //! MCP's Streamable HTTP transport, reduced to what a read-only server
 //! needs: one JSON-RPC message per `POST` to `/mcp`, answered with one JSON
-//! body. No event streams (`GET` is refused, as the transport allows) and no
-//! sessions.
+//! body. No sessions, and no event streams (`GET` is refused, as the
+//! transport allows) but the one that answers `subscriptions/listen`, which
+//! ends at once.
 //!
 //! The server lives inside the service's process, so what clients can make
 //! it hold is bounded: [`MAX_CONNECTIONS`] connections over HTTP/1.1, each
@@ -16,6 +17,7 @@ use giong_http::{Request, Response, Server};
 use giong_json::{json, Value};
 
 use crate::rpc;
+use crate::stateless::{self, Era, Header, Headers};
 use crate::tools::State;
 use crate::Listener;
 
@@ -115,22 +117,56 @@ pub(crate) async fn answer(state: &State, settings: &Settings, req: Request) -> 
     if !json_body {
         return plain(415, "the body must be application/json");
     }
-    let version = req.header_str("mcp-protocol-version");
-    if let Some(version) = version {
-        if !rpc::VERSIONS.contains(&version) {
-            return plain(400, "unsupported MCP-Protocol-Version");
-        }
-    }
+    let headers = Headers {
+        version: header(&req, "mcp-protocol-version"),
+        method: header(&req, "mcp-method"),
+        name: header(&req, "mcp-name"),
+    };
     let message: Value = match giong_json::parse_bytes(req.body()) {
         Ok(m) => m,
         Err(e) => {
-            let body = rpc::error_response(Value::Null, -32700, &format!("parse error: {e}"));
+            let why = format!("parse error: {e}");
+            let body = if headers.version == Header::One(stateless::VERSION) {
+                stateless::error(None, -32700, &why)
+            } else {
+                rpc::error_response(Value::Null, -32700, &why)
+            };
             return json_response(400, body.to_string());
         }
     };
-    match rpc::handle(state, message, version).await {
-        Some(reply) => json_response(200, reply),
-        None => Response::new(202),
+    let reply = match stateless::era(&message, &headers) {
+        Ok(Era::Handshake(version)) => {
+            return match rpc::handle(state, message, version).await {
+                Some(reply) => json_response(200, reply),
+                None => Response::new(202),
+            }
+        }
+        Ok(Era::Stateless) => stateless::answer(state, message, &headers).await,
+        Err(refusal) => refusal,
+    };
+    if reply.body.is_empty() {
+        Response::new(reply.status)
+    } else if reply.events {
+        Response::new(reply.status)
+            .header("Content-Type", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .body(reply.body)
+    } else {
+        json_response(reply.status, reply.body)
+    }
+}
+
+fn header<'a>(req: &'a Request, name: &str) -> Header<'a> {
+    let mut values = req
+        .headers()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value);
+    match (values.next(), values.next()) {
+        (None, _) => Header::Absent,
+        (Some(value), None) if value.is_ascii() => {
+            std::str::from_utf8(value).map_or(Header::Unclear, Header::One)
+        }
+        _ => Header::Unclear,
     }
 }
 

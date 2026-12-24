@@ -677,6 +677,190 @@ fn protocol_errors() {
     });
 }
 
+const STATELESS: &str = "2026-07-28";
+
+/// The body of a request as clients of MCP 2026-07-28 send it.
+fn stateless_body(method: &str, params: Value) -> Value {
+    let mut body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    body["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    body
+}
+
+/// Sends `body` with these `Mcp-*` headers; returns the status and the
+/// answer.
+fn stateless(addr: SocketAddr, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
+    let headers: Vec<_> = std::iter::once(&JSON).chain(headers).copied().collect();
+    let (status, body) = http(addr, "POST", &headers, &body.to_string());
+    (status, giong_json::parse(&body).unwrap())
+}
+
+#[test]
+fn clients_without_a_handshake() {
+    with_service(open(), |addr, _| {
+        let version = ("MCP-Protocol-Version", STATELESS);
+        let ask = |method: &str, params: Value| {
+            let headers = [version, ("Mcp-Method", method)];
+            stateless(addr, &headers, &stateless_body(method, params))
+        };
+        let server = "io.modelcontextprotocol/serverInfo";
+
+        let (status, reply) = ask("server/discover", json!({}));
+        assert_eq!(status, 200, "{reply}");
+        let found = &reply["result"];
+        assert_eq!(
+            found["supportedVersions"],
+            json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"])
+        );
+        assert_eq!(found["resultType"], "complete");
+        assert_eq!(found["_meta"][server]["name"], "giong-mcp");
+        assert!(found["capabilities"]["tools"].is_object());
+        let instructions = found["instructions"].as_str().unwrap();
+        assert!(instructions.contains("overview"));
+        assert!(found["ttlMs"].as_u64().is_some());
+        assert_eq!(found["cacheScope"], "public");
+
+        // The same tools as after a handshake.
+        let (status, reply) = ask("tools/list", json!({}));
+        assert_eq!(status, 200, "{reply}");
+        let old = rpc(addr, "tools/list", json!({}));
+        assert_eq!(reply["result"]["tools"], old["result"]["tools"]);
+        assert_eq!(reply["result"]["resultType"], "complete");
+        assert!(reply["result"]["ttlMs"].as_u64().is_some());
+
+        let call = stateless_body("tools/call", json!({ "name": "overview" }));
+        let method = ("Mcp-Method", "tools/call");
+        // The name as it is, and as a header carries one it cannot spell.
+        for name in ["overview", "=?base64?b3ZlcnZpZXc=?="] {
+            let (status, reply) = stateless(addr, &[version, method, ("Mcp-Name", name)], &call);
+            assert_eq!(status, 200, "{reply}");
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{reply}");
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(result["_meta"][server]["name"], "giong-mcp");
+            let workers = result["structuredContent"]["workers"].as_array();
+            assert_eq!(workers.unwrap().len(), 2);
+            assert!(result["ttlMs"].is_null(), "figures are never kept");
+        }
+
+        // Nothing to listen for: the stream says so and ends.
+        let body = stateless_body(
+            "subscriptions/listen",
+            json!({ "notifications": { "toolsListChanged": true } }),
+        );
+        let headers = [JSON, version, ("Mcp-Method", "subscriptions/listen")];
+        let (status, stream) = http(addr, "POST", &headers, &body.to_string());
+        assert_eq!(status, 200, "{stream}");
+        let events: Vec<Value> = stream
+            .split_terminator("\n\n")
+            .map(|e| giong_json::parse(e.strip_prefix("data: ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2, "{stream}");
+        let subscription = "io.modelcontextprotocol/subscriptionId";
+        assert_eq!(
+            events[0]["method"],
+            "notifications/subscriptions/acknowledged"
+        );
+        assert_eq!(events[0]["params"]["_meta"][subscription], 1);
+        assert_eq!(events[0]["params"]["notifications"], json!({}));
+        assert_eq!(events[1]["id"], 1);
+        assert_eq!(events[1]["result"]["_meta"][subscription], 1);
+
+        // What the version removed, and what this server never had.
+        for method in ["initialize", "ping", "resources/list"] {
+            let (status, reply) = ask(method, json!({}));
+            assert_eq!(status, 404, "{method}: {reply}");
+            assert_eq!(reply["error"]["code"], -32601, "{method}: {reply}");
+            assert_eq!(reply["id"], 1);
+        }
+    });
+}
+
+#[test]
+fn requests_without_a_handshake_that_are_refused() {
+    with_service(open(), |addr, _| {
+        let version = ("MCP-Protocol-Version", STATELESS);
+        let method = ("Mcp-Method", "tools/call");
+        let name = ("Mcp-Name", "overview");
+        let call = stateless_body("tools/call", json!({ "name": "overview" }));
+        let refused = |headers: &[(&str, &str)], body: &Value, code: i64| {
+            let (status, reply) = stateless(addr, headers, body);
+            assert_eq!(status, 400, "{headers:?} {body}: {reply}");
+            assert_eq!(reply["error"]["code"], code, "{headers:?} {body}: {reply}");
+            reply
+        };
+
+        // Headers and body must say the same, once.
+        let mismatch = -32020;
+        for headers in [
+            &[method, name][..],
+            &[("MCP-Protocol-Version", "2025-11-25"), method, name],
+            &[version, name],
+            &[version, ("Mcp-Method", "tools/list"), name],
+            &[version, ("Mcp-Method", "Tools/Call"), name],
+            &[version, method],
+            &[version, method, ("Mcp-Name", "tasks")],
+            &[version, method, ("Mcp-Name", "=?base64?dGFza3M=?=")],
+            &[version, method, ("Mcp-Name", "=?base64?!?=")],
+            &[version, method, name, ("Mcp-Name", "tasks")],
+            &[version, version, method, name],
+        ] {
+            let reply = refused(headers, &call, mismatch);
+            assert_eq!(reply["id"], 1);
+        }
+
+        // Every request carries its version and the client's capabilities.
+        for missing in ["protocolVersion", "clientCapabilities"] {
+            let mut body = call.clone();
+            let key = format!("io.modelcontextprotocol/{missing}");
+            let meta = body["params"]["_meta"].as_object_mut().unwrap();
+            meta.remove(&key).unwrap();
+            let reply = refused(&[version, method, name], &body, -32602);
+            let why = reply["error"]["message"].as_str().unwrap();
+            assert!(why.contains(&key), "{why}");
+        }
+        let bare = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        refused(&[version, ("Mcp-Method", "tools/list")], &bare, -32602);
+
+        // An unknown version is told the known ones, so that the client can
+        // pick one: with and without a handshake.
+        let unknown = ("MCP-Protocol-Version", "2099-01-01");
+        let mut body = call.clone();
+        body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01".into();
+        for body in [&body, &bare] {
+            let reply = refused(&[unknown, method, name], body, -32022);
+            assert_eq!(reply["error"]["data"]["requested"], "2099-01-01");
+            let supported = reply["error"]["data"]["supported"].as_array().unwrap();
+            assert_eq!(supported[0], STATELESS);
+        }
+
+        // One message a request, and none that answers the server. Where
+        // the id is not known there is none, not a null.
+        let batch = json!([call.clone()]);
+        let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        for body in [&batch, &answer] {
+            let reply = refused(&[version, method, name], body, -32600);
+            assert!(!reply.as_object().unwrap().contains_key("id"), "{reply}");
+        }
+
+        // A notification is taken without a word.
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }).to_string();
+        let (status, body) = http(addr, "POST", &[JSON, version], &note);
+        assert_eq!((status, body.as_str()), (202, ""));
+
+        // A call that is in order for something that does not exist is
+        // answered, not refused.
+        let body = stateless_body("tools/call", json!({ "name": "no_such_tool" }));
+        let headers = [version, method, ("Mcp-Name", "no_such_tool")];
+        let (status, reply) = stateless(addr, &headers, &body);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    });
+}
+
 #[test]
 fn only_local_callers_and_proper_requests_are_answered() {
     let token = "s3cret-0123456789abcdef";

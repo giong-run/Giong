@@ -45,6 +45,8 @@
 //!
 //! MCP's Streamable HTTP transport over HTTP/1.1, at `/mcp`: one JSON-RPC
 //! message per `POST`, answered with one JSON response (no event streams).
+//! It speaks MCP 2026-07-28, which has no handshake, and the versions with
+//! one from 2025-03-26 to 2025-11-25.
 //! Requests whose `Host` is not a loopback name, or that carry an `Origin`
 //! that is not one, are refused, which stops web pages from reaching the
 //! server through DNS rebinding.
@@ -72,6 +74,7 @@ mod proc;
 mod rpc;
 mod schema;
 mod slow;
+mod stateless;
 mod tools;
 mod watch;
 
