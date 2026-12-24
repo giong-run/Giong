@@ -1035,10 +1035,51 @@ For a service this small an edit rebuilds in under a second on both; the gap is 
 clean builds (CI, Docker without a cache, a new checkout) and disk. A larger service has
 not been measured.
 
+## Windows
+
+Against Tokio on GitHub's Windows Server runners, over loopback: shared virtual machines, so
+these compare runtimes on one machine and are not absolute numbers. HTTP/1.1, the server on
+one CPU, medians of five runs, thousands of requests per second (server CPU cycles per
+request in brackets). "Before" is giong 1.6.36.
+
+| Windows Server 2025, 1 CPU | giong | before | Tokio |
+|---|---|---|---|
+| JSON, 1 connection | 34.8 (42k) | 34.2 (44k) | **49.6** (48k) |
+| JSON, 16 connections | **122.8** (20k) | 103.8 (24k) | 87.7 (29k) |
+| JSON, 256 connections | **118.4** (21k) | 99.0 (25k) | 87.8 (29k) |
+| JSON, 2,000 connections | **56.0** (45k) | 54.4 (47k) | 52.0 (50k) |
+| 16 KiB answers | **89.7** (28k) | 72.2 (34k) | 68.4 (36k) |
+| 16 KiB uploads | **88.4** (28k) | 84.0 (29k) | 84.7 (30k) |
+| a connection per request | 12.7 (145k) | **12.8** (153k) | 10.5 (226k) |
+
+With `giong-http`, uploads of 1 MiB went from 2,967 to 6,850 a second on that machine and
+from 3,119 to 10,363 on Windows Server 2022 (axum: 1,479 and 1,392): a worker keeps the read
+buffers of large requests while uploads follow one another. `fs::read` of small files by 16
+tasks went from 34,062 to 63,994 a second (Tokio 65,630), and from 32,099 to 72,210 on
+Windows Server 2022 (57,813).
+
+Where giong is behind:
+
+- **One connection.** The median answer takes 27 us against Tokio's 19: giong's worker is
+  done sooner, sleeps, and the next request has to wake its CPU. With
+  `Builder::spin_when_busy` at 20 us (off by default) it takes 8 to 10 us, less than Tokio's
+  16 to 41 on the same machines.
+- **UDP echo** through one socket: 7 to 8% fewer datagrams a second.
+- **Answers of 1 MiB** on one CPU: level with Tokio on Windows Server 2025, 6% fewer a second
+  on 2022.
+- **Uploads of 1 MiB to the bare server** (no `giong-http`): on Windows Server 2022, 13%
+  fewer a second than Tokio on one CPU and 31% fewer on two, for a sixth of the CPU cycles or
+  less; ahead on 2025.
+- **Small files on Windows Server 2022**: 9% fewer written a second by 16 tasks, and 7% fewer
+  read by a single task. Level on 2025.
+
+Reproduce with `bench/windows.sh`; the raw data, with two CPUs too, is in
+[`bench/results/windows`](../bench/results/windows).
+
 ## What has not been measured
 
-- **macOS and Windows.** Both are correct and tested in CI, but not tuned, and no speed
-  number for them is published yet: the CI runners are shared virtual machines.
+- **Windows on hardware of our own**, over a real network, and **macOS**, which is correct and
+  tested in CI but not tuned: the CI runners are shared virtual machines.
 - **HTTP/3 end to end**, against HTTP/2 on giong and against quinn with h3 on Tokio, on bare
   metal.
 - **More than eight cores, and the other tables on a physical network.** The bare-metal

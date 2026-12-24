@@ -203,8 +203,9 @@ serves 15 to 19% more requests on one core and 10 to 17% more small answers of 1
 at 8,000 connections giong's p99 is 1.4 to 1.6 times the best runtime's; and with one
 request in twenty computing for a millisecond, the short requests' p99 on giong is 1.7 to
 1.8 times the best runtime's (Tokio's work stealing, on two cores). Uploads, 1.7 times as
-fast on Tokio at 1.0, are level now. macOS and Windows are correct but not tuned,
-and have no published speed numbers yet. The numbers below say where the design pays off
+fast on Tokio at 1.0, are level now. Windows has first numbers, from shared virtual machines
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md#windows)); macOS is correct but not tuned, and has
+none yet. The numbers below say where the design pays off
 and where it does not.
 
 ## Results at a glance
@@ -904,8 +905,10 @@ younger than both, and one service runs on it so far.
 
 ## Limitations
 
-- **Windows is correct, not tuned.** Every crate builds and passes its tests there, but no
-  speed is claimed yet. Kernel TLS is Linux's; processor groups beyond 64 CPUs are not
+- **Windows is tuned less than Linux.** Every crate builds and passes its tests there, and
+  the runtime is measured against Tokio on CI's virtual machines only: with a single
+  connection its latency is higher
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#windows)). Kernel TLS is Linux's; processor groups beyond 64 CPUs are not
   used; Unix sockets need Windows 10 version 1803 or later, and the UDP offloads for QUIC
   (segmentation, receive coalescing, ECN) are used where the running Windows has them.
   MySQL and MariaDB offer named pipes rather than Unix sockets on Windows, which
