@@ -17,6 +17,7 @@ bytes = "1.9"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1.2"
+libc = "0.2.172"
 quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 

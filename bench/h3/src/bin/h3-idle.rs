@@ -1,6 +1,9 @@
-//! Opens `N` HTTP/3 connections (default 1000), sends one GET on each, then `R` more on each
-//! (default 0), and prints `open` once every answer came. It holds the connections, silent,
-//! until its standard input ends. A client on the `h3` crate, quinn and Tokio.
+//! Opens `N` HTTP/3 connections (default 1000) with one GET each, in `WAVES` waves (default
+//! 1) 2.5 s apart, then sends `R` more requests on each (default 0), one after another, or
+//! with `PAUSE` one every so many milliseconds, those of the connections spread evenly; prints
+//! `connected` before these and `open` once every answer came. It holds the connections,
+//! silent, until its standard input ends, and then closes them. A client on the `h3` crate,
+//! quinn and Tokio.
 
 use std::sync::Arc;
 
@@ -51,7 +54,7 @@ fn count(name: &str, default: usize) -> usize {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (n, more) = (count("N", 1000), count("R", 0));
+    let (n, more, waves) = (count("N", 1000), count("R", 0), count("WAVES", 1));
     // Several sockets, so that no one receive buffer has to take every answer.
     let endpoints: Vec<_> = (0..8)
         .map(|_| {
@@ -61,6 +64,7 @@ async fn main() {
         })
         .collect();
     let mut held = Vec::with_capacity(n);
+    let mut wave = 0;
     while held.len() < n {
         let batch: Vec<_> = (held.len()..n.min(held.len() + 32))
             .map(|i| tokio::spawn(open(endpoints[i % 8].clone())))
@@ -68,12 +72,26 @@ async fn main() {
         for conn in batch {
             held.push(conn.await.expect("a connection"));
         }
+        // The next wave comes once this one has been silent for a while.
+        if held.len() * waves / n > wave && held.len() < n {
+            wave += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        }
     }
+    println!("connected");
+    let pause = std::time::Duration::from_millis(count("PAUSE", 0) as u64);
+    let start = tokio::time::Instant::now();
     let busy: Vec<_> = held
         .into_iter()
-        .map(|mut requests| {
+        .enumerate()
+        .map(|(i, mut requests)| {
             tokio::spawn(async move {
+                let mut next = start + pause + pause * i as u32 / n as u32;
                 for _ in 0..more {
+                    if !pause.is_zero() {
+                        tokio::time::sleep_until(next).await;
+                        next += pause;
+                    }
                     get(&mut requests).await;
                 }
                 requests
@@ -89,4 +107,7 @@ async fn main() {
     let wait = || std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
     tokio::task::spawn_blocking(wait).await.unwrap().unwrap();
     drop(held);
+    for endpoint in endpoints {
+        endpoint.wait_idle().await;
+    }
 }
