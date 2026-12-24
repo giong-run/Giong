@@ -35,11 +35,14 @@ fn random_and_mutated_packets_never_panic() {
             let cut = (xorshift(&mut s) as usize) % (p.len() + 1);
             p.truncate(cut);
         }
-        // Passed on only to another worker, the one its ID names.
-        let me = (xorshift(&mut s) % 4) as u16;
-        if let Some(worker) = cid::owner(&p, me) {
-            assert!(worker != me && p[0] & 0x80 == 0);
-            assert_eq!(cid::worker_of(&p[1..1 + cid::LEN]), Some(worker));
+        // Passed on only to another endpoint, the one its ID names.
+        let me = cid::Home {
+            worker: (xorshift(&mut s) % 4) as u16,
+            place: (xorshift(&mut s) % 2) as u8,
+        };
+        if let Some(home) = cid::owner(&p, me) {
+            assert!(home != me && p[0] & 0x80 == 0);
+            assert_eq!(cid::home_of(&p[1..1 + cid::LEN]), Some(home));
         }
         let cid_len = (xorshift(&mut s) % 21) as usize;
         if let Ok(h) = packet::parse(&p, cid_len) {
