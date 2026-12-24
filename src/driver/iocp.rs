@@ -296,7 +296,7 @@ struct Direct {
     swept: Option<Instant>,
     /// The pool ran out: no new ones until then.
     paused_until: Option<Instant>,
-    /// Receives whose data nobody has collected yet.
+    /// Pool buffers with data that nobody has collected yet.
     uncollected: usize,
 }
 
@@ -1373,7 +1373,7 @@ impl Iocp {
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let multi = self.multi(key);
         if let Some(data) = multi.received.take() {
-            self.direct.uncollected -= 1;
+            self.collected(&data);
             return MultiPoll::Data(data);
         }
         if let Some(res) = multi.accepted.take() {
@@ -1721,8 +1721,16 @@ impl Iocp {
     /// The data of a stream receive that nobody has collected yet.
     pub(crate) fn take_received(&mut self, key: usize) -> Option<RecvBuf> {
         let data = self.multi(key).received.take()?;
-        self.direct.uncollected -= 1;
+        self.collected(&data);
         Some(data)
+    }
+
+    /// `data`, which a receive left with its operation, leaves the driver.
+    #[inline]
+    fn collected(&mut self, data: &RecvBuf) {
+        if data.is_pooled() {
+            self.direct.uncollected -= 1;
+        }
     }
 
     /// The pool has no buffer left: moves data nobody has collected yet to
@@ -1738,7 +1746,7 @@ impl Iocp {
             // it off the list.
             Self::take_back(unsafe { &mut *record });
         }
-        if self.direct.uncollected == 0 {
+        if mem::take(&mut self.direct.uncollected) == 0 {
             return;
         }
         for slot in self.ops.iter_mut() {
@@ -2065,8 +2073,8 @@ impl Iocp {
             // SAFETY: a socket this driver accepted and still owns.
             unsafe { closesocket(socket as SOCKET) };
         }
-        if multi.received.is_some() {
-            self.direct.uncollected -= 1;
+        if let Some(data) = &multi.received {
+            self.collected(data);
         }
         if !multi.pending.is_null() {
             // SAFETY: a pending record is alive until its completion.
