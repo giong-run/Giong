@@ -781,6 +781,8 @@ struct Seen {
     /// sure ([`Lock::checked`]).
     owner: usize,
     checked: bool,
+    /// [`check`] has woken it, or has no need to ([`Wait::waker`]).
+    asked: bool,
     /// How often a wait for the lock was served, and whether one was since
     /// this one began.
     served: u64,
@@ -814,11 +816,22 @@ struct Reported {
     unnamed: Option<(usize, usize)>,
 }
 
+/// A wait that [`check`] woke and that did not read again who has the mutex.
+struct Asked {
+    ticks: u64,
+    /// Its task was polled since and left the wait alone. True from the look
+    /// after the one that saw it: what a look knows of the waits is older
+    /// than what it sees of the workers.
+    over: bool,
+}
+
 /// What the guard remembers between looks.
 #[derive(Default)]
 struct Memory {
     /// By the wait's number.
     untaken: HashMap<u64, Untaken>,
+    /// By the wait's number, for a mutex: see [`Asked`].
+    asked: HashMap<u64, Asked>,
     /// By lock: how often it was served at the last look, and when the
     /// guard saw that change last.
     served: HashMap<usize, (u64, Instant)>,
@@ -875,6 +888,7 @@ fn read(rt: &RuntimeShared) -> Vec<Seen> {
             value: e.value,
             owner: lock.map_or(UNKNOWN, |l| l.owner),
             checked: lock.is_some_and(|l| l.checked),
+            asked: e.waker.is_none(),
             served,
             changed: served != e.served,
             granted,
@@ -910,6 +924,7 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
     let now = Instant::now();
     if all.is_empty() && memory.reported.is_empty() {
         memory.untaken.clear();
+        memory.asked.clear();
         memory.served.clear();
         return;
     }
@@ -935,6 +950,7 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
     }
     let alive: HashSet<u64> = all.iter().map(|w| w.seq).collect();
     memory.untaken.retain(|seq, _| alive.contains(seq));
+    memory.asked.retain(|seq, _| alive.contains(seq));
     memory.served.retain(|lock, _| locks.contains_key(lock));
 
     // Workers that did not answer: not asked again in this look.
@@ -1036,6 +1052,24 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
         };
         memory.reported.insert(*lock, report);
     }
+
+    for wait in &all {
+        if wait.kind == WaitKind::Mutex && wait.here && wait.asked && !wait.checked {
+            let ticks = rt.pulse_of(wait.worker).ticks;
+            let asked = memory
+                .asked
+                .entry(wait.seq)
+                .or_insert(Asked { ticks, over: false });
+            asked.over |= polled_since(rt, wait.worker, asked.ticks);
+        }
+    }
+}
+
+/// Whether worker `i` has polled the tasks that were woken when it had made
+/// `ticks` turns: one with nothing to do has polled every task it had to
+/// poll, and one that made a few turns has polled those woken before.
+fn polled_since(rt: &RuntimeShared, i: usize, ticks: u64) -> bool {
+    rt.idle(i) || rt.pulse_of(i).ticks >= ticks + TURNS
 }
 
 /// A holder: its worker, its tag, and where its task was spawned, if known.
@@ -1070,9 +1104,7 @@ fn why<'a>(
             // all that is known is that it has the lock.
             return (!first.kind.only_grants()).then_some((WaitCause::Held, first, None));
         }
-        // A worker with nothing to do has polled every task it had to poll,
-        // and one that made a few turns has polled those woken before.
-        if !rt.idle(wait.worker) && rt.pulse_of(wait.worker).ticks < untaken.ticks + TURNS {
+        if !polled_since(rt, wait.worker, untaken.ticks) {
             // The worker is held up: the hang guard's to report.
             return None;
         }
@@ -1083,6 +1115,12 @@ fn why<'a>(
         ));
     }
     if first.kind.only_grants() {
+        return None;
+    }
+    let asked = || memory.asked.get(&first.seq).is_some_and(|a| a.over);
+    if first.kind == WaitKind::Mutex && !first.checked && !asked() {
+        // Who has it is still to be read again, by a worker that is held up
+        // or because the guard itself was late.
         return None;
     }
     let owner = first.owner;

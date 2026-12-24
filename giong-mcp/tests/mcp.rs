@@ -527,7 +527,9 @@ fn stuck_waits_the_guard_reported_are_in_the_overview() {
             }
         };
         let place = format!("{}:{line}:", file!());
-        let o = ask(&|o| !o["stuck_waits"][0].is_null());
+        // A machine that stops for a moment can make the guard say first that
+        // the lock is held.
+        let o = ask(&|o| o["stuck_waits"][0]["cause"] == "own-task");
         let waits = o["stuck_waits"].as_array().unwrap();
         assert_eq!(waits.len(), 1, "{o}");
         let w = &waits[0];
