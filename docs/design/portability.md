@@ -296,8 +296,8 @@ section 2.1 with one system call per ring and none per wake.
 **What kqueue keeps to itself.** A named pipe (`mkfifo`) raises no event when
 its last writer closes it, nor when a writer that waits inside one long
 `write` puts more in; a pipe from `pipe(2)` raises both. A read or write that
-waits on a named pipe is therefore also tried again on a timer, after 1 ms and
-then at growing steps up to 32 ms (`src/driver/readiness/nobufs.rs`).
+waits on a named pipe is therefore also tried again on a timer, after 50 µs
+and then at growing steps up to 32 ms (`src/driver/readiness/nobufs.rs`).
 
 Tests that cannot run on macOS are marked, not deleted:
 `tests/blocked.rs` (seccomp, capabilities, io_uring) is `cfg(linux)`;

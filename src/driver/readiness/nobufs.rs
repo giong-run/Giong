@@ -38,7 +38,7 @@
 //!
 //! A read or write on a named pipe waits here too, beside its wait for
 //! readiness: macOS does not report everything that happens to one (see
-//! [`is_named_pipe`]).
+//! [`is_named_pipe`]). Its steps begin at [`FIRST_BESIDE_EVENTS`].
 //!
 //! What this keeps lives only while an operation waits here: in a map apart
 //! from the operations, empty otherwise.
@@ -55,6 +55,9 @@ use crate::net::nobufs::ONE_CHAIN;
 pub(crate) const GIVE_UP: Duration = Duration::from_secs(2);
 /// The first wait.
 pub(crate) const FIRST: Duration = Duration::from_millis(1);
+/// The first wait beside events (see [`is_named_pipe`]): a writer in the
+/// middle of a long write fills the pipe again within microseconds of a read.
+pub(crate) const FIRST_BESIDE_EVENTS: Duration = Duration::from_micros(50);
 /// The longest wait: steps double up to it.
 pub(crate) const MOST: Duration = Duration::from_millis(32);
 
@@ -267,6 +270,10 @@ impl Retries {
     /// [`GIVE_UP`], unless it is endless: the error is then returned, and
     /// the operation is forgotten here.
     pub(super) fn schedule(&mut self, key: usize, waker: &Waker, endless: bool) -> bool {
+        self.schedule_from(FIRST, key, waker, endless)
+    }
+
+    fn schedule_from(&mut self, first: Duration, key: usize, waker: &Waker, endless: bool) -> bool {
         let now = Instant::now();
         let wait = self.ops.entry(key).or_insert(Wait {
             since: now,
@@ -282,7 +289,7 @@ impl Retries {
             return false;
         }
         wait.step = if wait.step.is_zero() {
-            FIRST
+            first
         } else {
             (wait.step * 2).min(MOST)
         };
@@ -298,7 +305,7 @@ impl Retries {
     /// Plans the next try of operation `key`, which also waits for
     /// readiness (see [`is_named_pipe`]).
     pub(super) fn schedule_beside_events(&mut self, key: usize, waker: &Waker) {
-        self.schedule(key, waker, true);
+        self.schedule_from(FIRST_BESIDE_EVENTS, key, waker, true);
         if let Some(wait) = self.ops.get_mut(&key) {
             wait.beside_events = true;
         }
@@ -516,10 +523,14 @@ mod tests {
         let waker = &Waker::from(Arc::new(Noop));
         r.schedule_beside_events(7, waker);
         assert!(!r.waiting(7, waker));
-        assert!(r.limit(None).unwrap() <= FIRST * 5 / 4);
+        assert!(r.limit(None).unwrap() <= FIRST_BESIDE_EVENTS * 5 / 4);
         r.ops.get_mut(&7).unwrap().since -= GIVE_UP;
         r.schedule_beside_events(7, waker);
-        assert_eq!(r.ops[&7].step, FIRST * 2);
+        assert_eq!(r.ops[&7].step, FIRST_BESIDE_EVENTS * 2);
+        for _ in 0..20 {
+            r.schedule_beside_events(7, waker);
+        }
+        assert_eq!(r.ops[&7].step, MOST);
         r.forget(7);
         assert!(r.is_empty());
     }

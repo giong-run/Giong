@@ -9,8 +9,8 @@
 
 ### Fixed
 
-- **giong**: on macOS a read of a named pipe (`fs::read`, `File::read_at`, `PipeReader`)
-  could wait forever: the system does not report that the last writer has gone, nor what a
-  writer adds in the middle of a long write. The read now also looks on a timer.
+- **giong**: on macOS a read of a named pipe (`fs::read`, `File::read_at`) could wait forever:
+  the system does not report that the last writer has gone, nor what a writer adds in the
+  middle of a long write. The read now also looks on a timer.
 - **giong**: `File::read_at` and `File::write_at` with more than 2 GiB failed with `EINVAL`
   on macOS; they now transfer part of it, as on Linux.
