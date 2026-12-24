@@ -1687,23 +1687,31 @@ impl Driver {
     /// be non-blocking from the start (`SOCK_NONBLOCK`), and then announced
     /// with [`nonblocking_known`](Self::nonblocking_known): the epoll
     /// driver, which would otherwise set the mode with `FIONBIO` when it
-    /// first uses the socket. io_uring needs no mode, and its sockets keep
+    /// first uses the socket, and the kqueue driver, which sets it once
+    /// where the socket is made. io_uring needs no mode, and its sockets keep
     /// the one they have always had. Not in a replay: its sockets are
     /// stand-ins that the driver never uses.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[inline]
     pub(crate) fn nonblocking_sockets(&self) -> bool {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
             return false;
         }
-        matches!(self, Driver::Epoll(_))
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(_) => false,
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(_) => true,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(_) => true,
+        }
     }
 
     /// Says that socket `fd`, which a new [`TcpStream`](crate::net::TcpStream)
     /// or datagram socket of this worker owns from now on, was made
     /// non-blocking where it was made (`SOCK_NONBLOCK` in `socket` or
-    /// `accept4`): the epoll driver registers it without `FIONBIO`. (A
+    /// `accept4`): the readiness driver registers it without `FIONBIO`. (A
     /// socket about to connect says so in its [`Io::Connect`] instead.)
     ///
     /// The fact goes with the socket object to the worker that wraps it (a
@@ -1715,10 +1723,15 @@ impl Driver {
     /// as long as the worker. So the mark never outlives the socket it was
     /// made for, and a blocking socket that gets the number later (from
     /// `from_std`, say) is still made non-blocking.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn nonblocking_known(&mut self, fd: RawSock) {
-        if let Driver::Epoll(d) = self {
-            d.nonblocking_known(fd);
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(_) => {}
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.nonblocking_known(fd),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.nonblocking_known(fd),
         }
     }
 

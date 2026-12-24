@@ -632,7 +632,7 @@ impl UdpSocket {
                     nonblocking,
                 )
             })?;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if nonblocking {
                 super::nonblocking_known(&sock);
             }
