@@ -89,29 +89,38 @@ impl Waiter {
     /// `sem`, by a wait its lock has just labelled if `labelled`. Its future
     /// calls `waits::left` before it goes.
     #[cold]
-    pub(crate) fn watch(&self, sem: *const (), labelled: bool) {
+    pub(crate) fn watch(&self, sem: *const (), labelled: bool, waker: &Waker) {
         if let Some(state) = super::shim::plain(&self.state) {
             // SAFETY: the node is pinned in its future, which calls `left`
             // when it is served or dropped; a leaked one keeps its memory.
-            // The future is being polled, so it still borrows the lock that
-            // the label names.
+            // Whenever it is polled it borrows the lock that the label names.
             unsafe {
-                crate::observe::waits::queued((self as *const Self).cast(), state, sem, labelled)
+                crate::observe::waits::queued(
+                    (self as *const Self).cast(),
+                    state,
+                    sem,
+                    labelled,
+                    waker,
+                )
             };
         }
     }
 
-    /// Stores `waker` in the node, cloning it only when it changed.
+    /// Stores `waker` in the node, cloning it only when it changed; `true`
+    /// if it did: another task polls the future now.
     ///
     /// # Safety
     ///
     /// As for [`links`](Self::links).
-    pub(crate) unsafe fn set_waker(&self, waker: &Waker) {
+    pub(crate) unsafe fn set_waker(&self, waker: &Waker) -> bool {
         // SAFETY: the caller's promise.
         let links = unsafe { self.links() };
         match &links.waker {
-            Some(w) if w.will_wake(waker) => {}
-            _ => links.waker = Some(waker.clone()),
+            Some(w) if w.will_wake(waker) => false,
+            _ => {
+                links.waker = Some(waker.clone());
+                true
+            }
         }
     }
 }

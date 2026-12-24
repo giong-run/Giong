@@ -430,6 +430,19 @@ impl RuntimeShared {
     }
 
     /// How many workers the runtime has.
+    /// Whether worker `i` of this runtime is the one with the number `uid` in
+    /// the process.
+    pub(crate) fn has(&self, i: usize, uid: usize) -> bool {
+        self.workers.get(i).is_some_and(|w| w.uid == uid)
+    }
+
+    /// Whether worker `i` sleeps and nothing has been sent to it that it has
+    /// not taken: it has polled every task that it had to poll.
+    pub(crate) fn idle(&self, i: usize) -> bool {
+        let bell = &self.workers[i].bell;
+        bell.looks_asleep() && !bell.peek()
+    }
+
     pub(crate) fn worker_count(&self) -> usize {
         self.workers.len()
     }
@@ -2843,8 +2856,10 @@ impl Builder {
     /// means to hold a lock; 5 seconds suits most services. While the guard
     /// runs, a worker notes which task it polls (some 35 instructions per
     /// turn of its loop, and a few per poll) and a wait that queues is entered
-    /// in a list that all workers share (some 600 instructions); a lock taken
-    /// at once costs what it does without a guard.
+    /// in a list that all workers share (some 700 instructions); a lock taken
+    /// at once costs what it does without a guard. A task that has
+    /// waited a quarter of `after` for a mutex is woken once, to look again
+    /// at who has it.
     ///
     /// ```no_run
     /// # fn main() -> std::io::Result<()> {

@@ -302,3 +302,57 @@ impl fmt::Display for TryLockError {
 }
 
 impl std::error::Error for TryLockError {}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A task gives the mutex back and queues for it again. Another thread
+    /// took it in between, and was stopped before it wrote its tag: the task
+    /// reads its own. The wait guard reads it again before it says why the
+    /// wait does not end.
+    #[test]
+    fn a_tag_written_late_is_read_again() {
+        let after = Duration::from_millis(100);
+        let rt = crate::Builder::new()
+            .workers(1)
+            .wait_guard(after)
+            .build()
+            .unwrap();
+        let handle = rt.handle();
+        let seen = handle.clone();
+        rt.run(move |_| {
+            let handle = handle.clone();
+            async move {
+                let lock = Arc::new(Mutex::new(0));
+                let theirs = lock.clone();
+                let holder = crate::spawn(async move {
+                    let _guard = theirs.lock().await;
+                    std::future::pending::<()>().await;
+                });
+                crate::yield_now().await;
+                let late = lock.owner.load(Ordering::Relaxed);
+                let mine = lock.clone();
+                let waiter = crate::spawn(async move {
+                    mine.owner.store(tag(), Ordering::Relaxed);
+                    drop(mine.lock().await);
+                });
+                crate::yield_now().await;
+                lock.owner.store(late, Ordering::Relaxed);
+                while handle.stuck_waits().is_empty() {
+                    crate::time::sleep(after / 10).await;
+                }
+                crate::time::sleep(after).await;
+                holder.abort();
+                waiter.await.unwrap();
+                handle.shutdown();
+            }
+        })
+        .unwrap();
+        let waits = seen.stuck_waits();
+        assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
+        assert!(!waits[0].holder.as_ref().unwrap().same_task, "{waits:#?}");
+    }
+}

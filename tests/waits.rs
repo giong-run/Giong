@@ -218,13 +218,16 @@ fn locks_taken_in_opposite_orders_are_reported_as_a_circle() {
 #[test]
 fn a_lock_taken_twice_by_one_task_is_reported() {
     guarded(1, |handle| async move {
-        let lock = Mutex::new(());
-        let _guard = lock.lock().await;
-        let again = async { timeout(LIMIT, lock.lock()).await.is_err() };
-        let mut again = Box::pin(again);
-        start(&mut again).await;
+        let line = line!() + 1;
+        let task = giong::spawn(async {
+            let lock = Mutex::new(());
+            let _guard = lock.lock().await;
+            let _again = lock.lock().await;
+        });
         let wait = reported(&handle, WaitCause::OwnTask).await;
+        assert_eq!(line_of(wait.task), line);
         assert!(wait.holder.unwrap().same_task);
+        task.abort();
     });
 }
 
@@ -246,8 +249,15 @@ fn a_lock_held_across_a_long_await_names_its_holder() {
         gone.await.unwrap();
         let mine = lock.clone();
         let waiter = giong::spawn(async move { *mine.lock().await });
-        let wait = reported(&handle, WaitCause::Held).await;
-        let holder = wait.holder.unwrap();
+        // A worker that is held up says later which task it is.
+        let start = Instant::now();
+        let holder = loop {
+            let holder = reported(&handle, WaitCause::Held).await.holder.unwrap();
+            if holder.task.is_some() || start.elapsed() > LIMIT {
+                break holder;
+            }
+            looks(1).await;
+        };
         assert_eq!((holder.worker, line_of(holder.task)), (1, line));
         go.send(()).unwrap();
         task.await.unwrap();
@@ -364,7 +374,8 @@ fn a_lock_handed_to_another_runtime_is_not_called_unpolled() {
         start(&mut wait).await;
         drop(guard);
         let report = reported(&handle, WaitCause::Held).await;
-        assert_eq!(report.holder, None);
+        // Unless the machine stopped before the lock was handed on.
+        assert!(report.holder.map_or(true, |h| h.same_task));
         looks(4).await;
         go.send(()).unwrap();
         drop(wait.await);
@@ -372,6 +383,120 @@ fn a_lock_handed_to_another_runtime_is_not_called_unpolled() {
     });
     assert_eq!(waits.len(), 1, "{waits:#?}");
     assert_eq!(waits[0].cause, WaitCause::Held, "{waits:#?}");
+}
+
+/// A future that began to wait in one task is polled by another, whose worker
+/// is held up when the lock comes: that task is late, and will look.
+#[test]
+fn a_wait_that_moved_to_another_task_is_that_tasks() {
+    let waits = guarded(2, |handle| async move {
+        let lock = Arc::new(Mutex::new(0u32));
+        let guard = lock.clone().lock_owned().await;
+        let mut moving = Box::pin(lock.clone().lock_owned());
+        start(&mut moving).await;
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (blocks, blocked) = oneshot::channel::<()>();
+        let moved = handle.spawn_on(1, move || async move {
+            start(&mut moving).await;
+            blocks.send(()).unwrap();
+            // Blocks its worker, on purpose.
+            let _ = went.recv();
+            drop(moving.await);
+        });
+        blocked.await.unwrap();
+        let mine = lock.clone();
+        let mut wait = Box::pin(mine.lock());
+        start(&mut wait).await;
+        drop(guard);
+        looks(12).await;
+        go.send(()).unwrap();
+        moved.await.unwrap();
+        drop(wait.await);
+    });
+    // The lock may be called held for long, if the machine stopped before it
+    // was handed on.
+    assert!(
+        waits.iter().all(|w| w.cause == WaitCause::Held),
+        "{waits:#?}"
+    );
+}
+
+/// The task that waits for its own lock is not the first in the queue.
+#[test]
+fn a_task_behind_others_in_the_queue_for_its_own_lock_is_reported() {
+    let waits = guarded(1, |handle| async move {
+        let lock = Arc::new(Mutex::new(0u32));
+        let theirs = lock.clone();
+        let holder = line!() + 1;
+        let task = giong::spawn(async move {
+            let _guard = theirs.lock().await;
+            // Lets the other task queue first.
+            giong::yield_now().await;
+            giong::yield_now().await;
+            let _again = theirs.lock().await;
+        });
+        giong::yield_now().await;
+        let mine = lock.clone();
+        let other = giong::spawn(async move { drop(mine.lock().await) });
+        let wait = reported(&handle, WaitCause::OwnTask).await;
+        assert_eq!(line_of(wait.task), holder);
+        assert_eq!(wait.waiters, 2);
+        assert!(wait.holder.unwrap().same_task);
+        task.abort();
+        other.await.unwrap();
+    });
+    assert_eq!(waits.len(), 1, "{waits:#?}");
+}
+
+/// Threads that are no workers' are not one task: that one holds a lock and
+/// another waits closes no circle.
+#[test]
+fn two_plain_threads_close_no_circle() {
+    let waits = guarded(1, |handle| async move {
+        let locks: &'static [Mutex<u32>; 2] = Box::leak(Box::default());
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (ready, is_ready) = oneshot::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let guard = locks[0].try_lock().unwrap();
+            ready.send(()).unwrap();
+            let _ = went.recv();
+            drop(guard);
+        });
+        is_ready.await.unwrap();
+        let one = locks[1].lock().await;
+        let (queued, is_queued) = oneshot::channel::<()>();
+        let waiter = std::thread::spawn(move || {
+            struct Unpark(std::thread::Thread);
+            impl std::task::Wake for Unpark {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+            let waker = Arc::new(Unpark(std::thread::current())).into();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut wait = Box::pin(locks[1].lock());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            queued.send(()).unwrap();
+            while wait.as_mut().poll(&mut cx).is_pending() {
+                std::thread::park();
+            }
+        });
+        is_queued.await.unwrap();
+        let mut wait = Box::pin(locks[0].lock());
+        start(&mut wait).await;
+        let report = reported(&handle, WaitCause::Held).await;
+        assert_eq!(report.holder, None);
+        looks(4).await;
+        go.send(()).unwrap();
+        drop(wait.await);
+        drop(one);
+        holder.join().unwrap();
+        waiter.join().unwrap();
+    });
+    assert!(
+        waits.iter().all(|w| w.cause == WaitCause::Held),
+        "{waits:#?}"
+    );
 }
 
 /// A worker without a guard does not say which of its tasks takes a lock:

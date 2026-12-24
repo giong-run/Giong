@@ -347,7 +347,7 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
             let list = lock(&sem.waiters);
             // Finished between the load and the lock: the lock orders us
             // after the side that finished it.
-            match this.node.state.load(Ordering::Acquire) {
+            let moved = match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
                     this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
@@ -358,8 +358,12 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
                 }
                 // SAFETY: still linked, and we hold the lock.
                 _ => unsafe { this.node.set_waker(cx.waker()) },
-            }
+            };
             drop(list);
+            if this.watched && (moved || TRIED) {
+                // SAFETY: this is the node's future, being polled.
+                unsafe { waits::polled(this.node_ptr().as_ptr() as *const (), moved) };
+            }
             return Poll::Pending;
         }
         if !TRIED {
@@ -413,7 +417,7 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
             this.watched = waits::on();
         }
         if this.watched {
-            this.node.watch(sem.address(), TRIED);
+            this.node.watch(sem.address(), TRIED, cx.waker());
         }
         Poll::Pending
     }

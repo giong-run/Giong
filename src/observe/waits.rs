@@ -22,7 +22,9 @@
 //! as it is until the future is dropped, also when it is leaked, because it
 //! is pinned. The lock it waits for is only borrowed, and can go while a
 //! leaked future still names it, so what the guard has to know of a lock
-//! (who took it last) is copied into the registry.
+//! (who took it last) is copied into the registry. A leaked future's own
+//! entry stays for good, and with it what it says of the address of its
+//! lock.
 //!
 //! # Who holds a mutex
 //!
@@ -30,6 +32,14 @@
 //! kept the thread before (it spins only for a lock held on another
 //! thread). Without a guard the tag names the worker alone; with one, the
 //! worker sets it before every poll.
+//!
+//! A task that queues can read the tag of the task that had the mutex
+//! before: it was given back, taken again at once on another thread, and that
+//! thread was stopped before its next instruction, which writes the new tag.
+//! Clearing the tag when a mutex is given back would cost every mutex, with
+//! or without a guard. So the guard wakes each wait once, early, which makes
+//! its future read the tag again, and only then says that a task waits for
+//! itself.
 
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -37,11 +47,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::task::Waker;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{Location, WorkerState};
+use super::Location;
 use crate::error::Code;
 use crate::runtime::{self, RuntimeShared};
 
@@ -63,31 +75,35 @@ const ANSWER: Duration = Duration::from_secs(1);
 /// The bits of a tag that name the task; the others name its worker.
 const TASK_BITS: u32 = if usize::BITS == 64 { 40 } else { 24 };
 const TASK_MASK: usize = (1 << TASK_BITS) - 1;
-/// The lowest bit of a tag: the lock may be held by another task than the
-/// one that took it (its guard owns the lock, and can be given away).
+/// In a lock's tag: it may be held by another task than the one that took
+/// it (its guard owns the lock, and can be given away).
 const MAY_MOVE: usize = 1;
 /// The task part of a tag when the worker does not say which task it polls.
 /// It has [`MAY_MOVE`], so nothing certain is concluded from it.
 const NO_TASK: usize = TASK_MASK;
+/// The tag of a thread that is no worker's: all of them have this one.
+const NO_WORKER: usize = NO_TASK;
+/// The owner, in the registry, of a lock that nobody is known to have.
+const UNKNOWN: usize = 0;
 
 thread_local! {
-    /// Who takes a lock on this thread now: 0 on a thread that is no
-    /// worker's.
-    static TAG: Cell<usize> = const { Cell::new(0) };
+    /// Who takes a lock on this thread now.
+    static TAG: Cell<usize> = const { Cell::new(NO_WORKER) };
 }
 
 /// A number for the worker on this thread and, under a wait guard, the task
-/// it polls. 0 outside a worker.
+/// it polls; [`NO_WORKER`] outside a worker.
 #[inline]
 pub(crate) fn tag() -> usize {
     TAG.with(Cell::get)
 }
 
 /// Whether a lock taken under tag `owner` may be held on another thread
-/// than the one `me` was read on.
+/// than the one `me` was read on, so that it can come free while this one
+/// looks.
 #[inline]
 pub(crate) fn elsewhere(owner: usize, me: usize) -> bool {
-    me == 0 || (owner ^ me) >> TASK_BITS != 0
+    (owner ^ me) >> TASK_BITS != 0 || me == NO_WORKER
 }
 
 fn worker_part(uid: usize) -> usize {
@@ -96,11 +112,8 @@ fn worker_part(uid: usize) -> usize {
 
 /// The worker `uid` starts on this thread, or has ended (0).
 pub(crate) fn set_worker(uid: usize) {
-    let tag = if uid == 0 {
-        0
-    } else {
-        worker_part(uid) | NO_TASK
-    };
+    // For 0 this is `NO_WORKER`.
+    let tag = worker_part(uid) | NO_TASK;
     let _ = TAG.try_with(|t| t.set(tag));
 }
 
@@ -131,9 +144,15 @@ pub(crate) fn may_move(tag: usize) -> usize {
     tag | MAY_MOVE
 }
 
+/// Whether the task `tag` names has the lock for certain.
+fn certain(tag: usize) -> bool {
+    tag != UNKNOWN && tag & MAY_MOVE == 0
+}
+
 /// Whether locks taken under `a` and `b` were taken by one task.
 fn same_task(a: usize, b: usize) -> bool {
-    a & TASK_MASK != NO_TASK && b & TASK_MASK != NO_TASK && (a ^ b) & !MAY_MOVE == 0
+    let known = |tag| tag != UNKNOWN && tag & TASK_MASK != NO_TASK;
+    known(a) && known(b) && (a ^ b) & !MAY_MOVE == 0
 }
 
 // -------------------------------------------------------------- registry
@@ -190,9 +209,27 @@ impl WaitKind {
 struct Label {
     kind: WaitKind,
     value: &'static str,
-    /// The lock's word that says who took it last, read once: when the wait
-    /// is entered.
-    owner: Option<*const AtomicUsize>,
+    /// The lock's word that says who took it last.
+    owner: Option<Owner>,
+}
+
+/// A pointer to a mutex's word that says who took it last. The mutex can be
+/// gone while a leaked wait still has this: it is read only while the future
+/// of the wait is polled, and so borrows the mutex.
+#[derive(Clone, Copy)]
+struct Owner(*const AtomicUsize);
+
+// SAFETY: only shared access is ever made through it, to an atomic.
+unsafe impl Send for Owner {}
+
+impl Owner {
+    /// # Safety
+    ///
+    /// The mutex is alive.
+    unsafe fn read(self) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { &*self.0 }.load(Ordering::Relaxed)
+    }
 }
 
 /// A pointer to the state of a node, which outlives its entry in the
@@ -217,7 +254,7 @@ pub(crate) fn label(kind: WaitKind, value: &'static str, owner: Option<&AtomicUs
         l.set(Some(Label {
             kind,
             value,
-            owner: owner.map(|o| o as *const AtomicUsize),
+            owner: owner.map(|o| Owner(o)),
         }))
     });
 }
@@ -239,12 +276,11 @@ struct Wait {
     grant: Grant,
     /// [`Lock::served`] when the wait began.
     served: u64,
-    /// The worker the wait is on, by its number in the process (0 on a
-    /// thread that is no worker's) and in its runtime.
-    uid: usize,
-    worker: usize,
-    tag: usize,
-    task: Option<Location>,
+    owner: Option<Owner>,
+    /// Wakes the wait's task, for a mutex that the guard has not had read
+    /// again yet.
+    waker: Option<Waker>,
+    by: Polls,
     since: Instant,
 }
 
@@ -252,9 +288,10 @@ struct Wait {
 /// changes hands only through its queue as long as they do.
 #[derive(Clone, Copy)]
 struct Lock {
-    /// The tag of who took it last; [`NO_TASK`] where that is not known, as
-    /// for an `RwLock`.
+    /// The tag of who took it last; [`UNKNOWN`] for an `RwLock`.
     owner: usize,
+    /// `owner` was read again, or written by who took the lock.
+    checked: bool,
     /// How often a wait for it was served.
     served: u64,
     /// The waits entered for it.
@@ -311,31 +348,57 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn enter(key: (usize, u64), lock: usize, label: Option<Label>, grant: Grant, plain: WaitKind) {
-    // A wait on a thread that is no worker's has no task to name, and no
-    // report of its own; it may be what others wait for.
+/// Who polls a wait.
+struct Polls {
+    /// Its worker, by its number in the process (0 on a thread that is no
+    /// worker's: such a wait has no task to name and no report of its own,
+    /// but it may be what others wait for) and in its runtime.
+    uid: usize,
+    worker: usize,
+    tag: usize,
+    task: Option<Location>,
+}
+
+/// Who polls on this thread now.
+fn polls() -> Polls {
     let (uid, worker, task) =
         runtime::try_with_worker(|w| (w.rt.uid_of(w.index), w.index, w.shared.counters.polled()))
             .unwrap_or((0, 0, None));
+    Polls {
+        uid,
+        worker,
+        tag: tag(),
+        task,
+    }
+}
+
+fn enter(
+    key: (usize, u64),
+    lock: usize,
+    label: Option<Label>,
+    grant: Grant,
+    plain: WaitKind,
+    waker: Option<Waker>,
+) {
+    let by = polls();
     let since = Instant::now();
     let mut reg = registry();
     let served = label.map_or(0, |label| {
         // SAFETY: the caller of `queued` polls the wait that it labelled, so
         // the lock is borrowed until it returns.
-        let owner = label
-            .owner
-            .map_or(NO_TASK, |o| unsafe { &*o }.load(Ordering::Relaxed));
+        let owner = label.owner.map_or(UNKNOWN, |o| unsafe { o.read() });
         let known = reg
             .locks
             .get_or_insert_with(HashMap::default)
             .entry(lock)
             .or_insert(Lock {
                 owner,
+                checked: false,
                 served: 0,
                 waits: 0,
             });
-        // Read under the registry's lock: whoever is writing the word now
-        // calls `taken` next, and corrects it.
+        // Read under the registry's lock: who waited for the lock and is
+        // writing the word now calls `taken` next, and corrects it.
         known.owner = owner;
         known.waits += 1;
         known.served
@@ -347,21 +410,22 @@ fn enter(key: (usize, u64), lock: usize, label: Option<Label>, grant: Grant, pla
         value: label.map(|l| l.value),
         grant,
         served,
-        uid,
-        worker,
-        tag: tag(),
-        task,
+        owner: label.and_then(|l| l.owner),
+        waker,
+        by,
         since,
     };
     reg.next += 1;
-    if reg
+    let before = reg
         .waits
         .get_or_insert_with(HashMap::default)
-        .insert(key, entry)
-        .is_none()
-    {
+        .insert(key, entry);
+    if before.is_none() {
         WATCHED.fetch_add(1, Ordering::Relaxed);
     }
+    // Dropping a waker can drop a future that leaves the registry.
+    drop(reg);
+    drop(before);
 }
 
 /// A future's node was queued on the semaphore at `sem`; `state` becomes
@@ -372,21 +436,24 @@ fn enter(key: (usize, u64), lock: usize, label: Option<Label>, grant: Grant, pla
 /// `node` and `state` are in pinned memory, and [`left`] is called for
 /// `node` before that memory is used for anything else. With `labelled`, the
 /// calling thread called [`label`] for this very wait, no other label since,
-/// and the lock is still borrowed.
+/// and the lock is borrowed whenever the wait's future is polled.
 #[cold]
 pub(crate) unsafe fn queued(
     node: *const (),
     state: *const AtomicUsize,
     sem: *const (),
     labelled: bool,
+    waker: &Waker,
 ) {
     let label = LABEL.with(Cell::take).filter(|_| labelled);
+    let waker = label.and_then(|l| l.owner).map(|_| waker.clone());
     enter(
         (node as usize, 0),
         sem as usize,
         label,
         Grant::Node(Word(state)),
         WaitKind::Semaphore,
+        waker,
     );
 }
 
@@ -395,6 +462,45 @@ pub(crate) unsafe fn queued(
 #[cold]
 pub(crate) fn left(node: *const (), granted: bool) {
     leave((node as usize, 0), granted);
+}
+
+/// The node's future is polled again and still waits; `moved` if another task
+/// polls it than before.
+///
+/// # Safety
+///
+/// The calling thread polls that future.
+#[cold]
+pub(crate) unsafe fn polled(node: *const (), moved: bool) {
+    let by = moved.then(polls);
+    let mut reg = registry();
+    let reg = &mut *reg;
+    let Some(wait) = reg
+        .waits
+        .as_mut()
+        .and_then(|w| w.get_mut(&(node as usize, 0)))
+    else {
+        return;
+    };
+    if let Some(by) = by {
+        wait.by = by;
+    }
+    let known = reg.locks.as_mut().and_then(|l| l.get_mut(&wait.lock));
+    if let (Some(owner), Some(known)) = (wait.owner, known) {
+        // SAFETY: the future is polled, so it borrows the mutex.
+        known.owner = unsafe { owner.read() };
+        known.checked = true;
+    }
+}
+
+/// Send `id` is polled by another task than before.
+#[cold]
+pub(crate) fn send_moved(channel: *const (), id: u64) {
+    let by = polls();
+    let key = (channel as usize, id + 1);
+    if let Some(wait) = registry().waits.as_mut().and_then(|w| w.get_mut(&key)) {
+        wait.by = by;
+    }
 }
 
 /// A task that waited for the mutex whose semaphore is at `sem` has it now,
@@ -407,6 +513,7 @@ pub(crate) fn taken(sem: *const (), owner: usize) {
         .and_then(|l| l.get_mut(&(sem as usize)))
     {
         lock.owner = owner;
+        lock.checked = true;
     }
 }
 
@@ -419,6 +526,7 @@ pub(crate) fn send_queued(channel: *const (), id: u64) {
         None,
         Grant::Told(false),
         WaitKind::Send,
+        None,
     );
 }
 
@@ -442,26 +550,26 @@ pub(crate) fn send_left(channel: *const (), id: u64) {
 
 fn leave(key: (usize, u64), granted: bool) {
     let mut reg = registry();
-    let Some(entry) = reg.waits.as_mut().and_then(|w| w.remove(&key)) else {
+    let Some(wait) = reg.waits.as_mut().and_then(|w| w.remove(&key)) else {
         return;
     };
     WATCHED.fetch_sub(1, Ordering::Relaxed);
-    if entry.kind.only_grants() {
-        return;
-    }
-    let Some(locks) = &mut reg.locks else { return };
-    if let Entry::Occupied(mut slot) = locks.entry(entry.lock) {
+    let locks = reg.locks.as_mut().filter(|_| !wait.kind.only_grants());
+    if let Some(Entry::Occupied(mut slot)) = locks.map(|l| l.entry(wait.lock)) {
         let lock = slot.get_mut();
         lock.waits -= 1;
         if granted {
             // Whoever had it has let go; `taken` says who has it now.
-            lock.owner = NO_TASK;
+            lock.owner = UNKNOWN;
             lock.served += 1;
         }
         if lock.waits == 0 {
             slot.remove();
         }
     }
+    // Dropping a waker can drop a future that leaves the registry.
+    drop(reg);
+    drop(wait);
 }
 
 // --------------------------------------------------------------- reports
@@ -536,9 +644,9 @@ impl WaitCause {
     }
 }
 
-/// Who took what a task waits for: see [`StuckWait::holder`]. The guard of
-/// [`lock_owned`](crate::sync::Mutex::lock_owned) may have been given to
-/// another task since.
+/// Who took what a task waits for: see [`StuckWait::holder`]. A guard that
+/// owns its lock ([`lock_owned`](crate::sync::Mutex::lock_owned)) or borrows
+/// it for `'static` may have been given to another task since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WaitHolder {
@@ -561,7 +669,9 @@ pub struct StuckWait {
     pub on: WaitKind,
     /// The type of the value the lock guards.
     pub value: Option<&'static str>,
-    /// The worker of the task that has waited longest.
+    /// The worker of the task that has waited longest; for
+    /// [`OwnTask`](WaitCause::OwnTask) and [`Circle`](WaitCause::Circle), of
+    /// the one that waits for itself.
     pub worker: usize,
     /// Where that task was spawned.
     pub task: Option<Location>,
@@ -667,8 +777,10 @@ struct Seen {
     lock: usize,
     kind: WaitKind,
     value: Option<&'static str>,
-    /// Of the lock, for one that has an owner to know.
+    /// Of the lock, for one that has an owner to know, and whether it is
+    /// sure ([`Lock::checked`]).
     owner: usize,
+    checked: bool,
     /// How often a wait for the lock was served, and whether one was since
     /// this one began.
     served: u64,
@@ -698,6 +810,8 @@ struct Reported {
     since: Instant,
     /// That wait was still there at the last look.
     there: bool,
+    /// The holder whose worker has not said yet where its task was spawned.
+    unnamed: Option<(usize, usize)>,
 }
 
 /// What the guard remembers between looks.
@@ -725,6 +839,9 @@ fn watch(rt: &Arc<RuntimeShared>, after: Duration, stop: &(Mutex<bool>, Condvar)
         }
         let last = *stopped;
         look(rt, after, &mut memory, last);
+        if !last {
+            check(rt, after);
+        }
         if last {
             return;
         }
@@ -756,18 +873,36 @@ fn read(rt: &RuntimeShared) -> Vec<Seen> {
             lock: e.lock,
             kind: e.kind,
             value: e.value,
-            owner: lock.map_or(NO_TASK, |l| l.owner),
+            owner: lock.map_or(UNKNOWN, |l| l.owner),
+            checked: lock.is_some_and(|l| l.checked),
             served,
             changed: served != e.served,
             granted,
-            here: e.worker < rt.worker_count() && rt.uid_of(e.worker) == e.uid,
-            worker: e.worker,
-            tag: e.tag,
-            task: e.task,
+            here: rt.has(e.by.worker, e.by.uid),
+            worker: e.by.worker,
+            tag: e.by.tag,
+            task: e.by.task,
             since: e.since,
         })
     };
     waits.values().filter_map(see).collect()
+}
+
+/// Wakes the waits for a mutex that have lasted a quarter of the threshold,
+/// once each, so that they read again who has it.
+fn check(rt: &RuntimeShared, after: Duration) {
+    let now = Instant::now();
+    let wakers: Vec<Waker> = {
+        let mut reg = registry();
+        let waits = reg.waits.iter_mut().flat_map(|w| w.values_mut());
+        waits
+            .filter(|w| rt.has(w.by.worker, w.by.uid) && now - w.since >= after / 4)
+            .filter_map(|w| w.waker.take())
+            .collect()
+    };
+    for waker in wakers {
+        waker.wake();
+    }
 }
 
 fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: bool) {
@@ -802,6 +937,9 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
     memory.untaken.retain(|seq, _| alive.contains(seq));
     memory.served.retain(|lock, _| locks.contains_key(lock));
 
+    // Workers that did not answer: not asked again in this look.
+    let mut silent = HashSet::new();
+
     // The reported locks: over once nobody waits too long there any more. A
     // long queue is one report, not one for each task in it.
     memory.reported.retain(|lock, report| {
@@ -814,6 +952,14 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
             report.wait.waited = now - report.since;
             report.there = alive.contains(&report.seq);
         }
+        if let Some((worker, tag)) = report.unnamed.filter(|_| waiting) {
+            if let Some(task) = ask(rt, worker, tag, &mut silent) {
+                report.unnamed = None;
+                if let Some(holder) = &mut report.wait.holder {
+                    holder.task = task;
+                }
+            }
+        }
         report.wait.ended = !waiting;
         rt.waits.update(report.id, &report.wait);
         if !waiting {
@@ -825,17 +971,17 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
         return;
     }
 
-    // Workers that did not answer: not asked again in this look.
-    let mut silent = HashSet::new();
     for (lock, waits) in &locks {
-        let queue = waits.iter().filter(|w| !w.granted);
-        let Some(first) = queue.clone().filter(|w| w.here).min_by_key(|w| w.since) else {
-            continue;
-        };
-        if now - first.since < after {
+        let mut late: Vec<&Seen> = waits
+            .iter()
+            .filter(|w| !w.granted && w.here && now - w.since >= after)
+            .copied()
+            .collect();
+        late.sort_by_key(|w| w.since);
+        if late.is_empty() {
             continue;
         }
-        let Some((cause, holder)) = why(rt, after, now, memory, &all, waits, first) else {
+        let Some((cause, wait, holder)) = why(rt, after, now, memory, &all, waits, &late) else {
             continue;
         };
         let before = memory.reported.get(lock);
@@ -843,36 +989,45 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
             continue;
         }
         let id = before.map(|r| r.id);
+        let mut unnamed = None;
         let holder = holder.map(|(worker, tag, task)| WaitHolder {
             worker,
-            task: task.or_else(|| ask(rt, worker, tag, &mut silent)),
-            same_task: same_task(tag, first.tag),
+            task: task.or_else(|| {
+                let answer = ask(rt, worker, tag, &mut silent);
+                if answer.is_none() {
+                    unnamed = Some((worker, tag));
+                }
+                answer.flatten()
+            }),
+            same_task: same_task(tag, wait.tag),
         });
+        let (seq, since) = (wait.seq, wait.since);
         let wait = StuckWait {
-            on: first.kind,
-            value: first.value,
-            worker: first.worker,
-            task: first.task,
+            on: wait.kind,
+            value: wait.value,
+            worker: wait.worker,
+            task: wait.task,
             began: SystemTime::now()
-                .checked_sub(now - first.since)
+                .checked_sub(now - since)
                 .unwrap_or(SystemTime::UNIX_EPOCH),
-            waited: now - first.since,
+            waited: now - since,
             ended: false,
-            waiters: queue.count(),
+            waiters: waits.iter().filter(|w| !w.granted).count(),
             cause,
             holder,
         };
         eprintln!("{}", line(&wait));
         match id {
             Some(id) => rt.waits.update(id, &wait),
-            None => rt.waits.push(first.seq, wait.clone()),
+            None => rt.waits.push(seq, wait.clone()),
         }
         let report = Reported {
-            id: id.unwrap_or(first.seq),
+            id: id.unwrap_or(seq),
             wait,
-            seq: first.seq,
-            since: first.since,
+            seq,
+            since,
             there: true,
+            unnamed,
         };
         memory.reported.insert(*lock, report);
     }
@@ -881,84 +1036,83 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
 /// A holder: its worker, its tag, and where its task was spawned, if known.
 type Holder = (usize, usize, Option<Location>);
 
-/// Why `first`, the oldest wait of those on one lock, is still waiting;
-/// `None` if there is nothing to report, or not yet.
-fn why(
+/// Why the waits of one lock that are late, oldest first, are still waiting,
+/// and which of them to name; `None` if there is nothing to report, or not
+/// yet. `waits` are all of that lock.
+fn why<'a>(
     rt: &RuntimeShared,
     after: Duration,
     now: Instant,
     memory: &Memory,
     all: &[Seen],
     waits: &[&Seen],
-    first: &Seen,
-) -> Option<(WaitCause, Option<Holder>)> {
+    late: &[&'a Seen],
+) -> Option<(WaitCause, &'a Seen, Option<Holder>)> {
+    let first = late[0];
     // Handed to a future that has not looked: is its task not going to?
     let granted = waits.iter().filter(|w| w.granted);
     let oldest = granted
         .filter_map(|w| memory.untaken.get(&w.seq).map(|u| (w, u)))
         .min_by_key(|(_, u)| u.since);
     if let Some((wait, untaken)) = oldest {
+        // Half the threshold also covers whoever granted it, should it stop
+        // before it wakes the task.
         if now - untaken.since < after / 2 {
             return None;
         }
         if !wait.here {
             // On another runtime or a plain thread, which may be held up:
             // all that is known is that it has the lock.
-            return (!first.kind.only_grants()).then_some((WaitCause::Held, None));
+            return (!first.kind.only_grants()).then_some((WaitCause::Held, first, None));
         }
-        // A worker that sleeps has polled every task it had to poll, and one
-        // that made a few turns has polled those woken before.
-        let pulse = rt.pulse_of(wait.worker);
-        if pulse.state != WorkerState::Parked && pulse.ticks < untaken.ticks + TURNS {
+        // A worker with nothing to do has polled every task it had to poll,
+        // and one that made a few turns has polled those woken before.
+        if !rt.idle(wait.worker) && rt.pulse_of(wait.worker).ticks < untaken.ticks + TURNS {
             // The worker is held up: the hang guard's to report.
             return None;
         }
         return Some((
             WaitCause::NotPolled,
+            first,
             Some((wait.worker, wait.tag, wait.task)),
         ));
     }
     if first.kind.only_grants() {
         return None;
     }
-    let holder = holder(rt, all, first.owner);
-    if first.owner & MAY_MOVE == 0 {
-        if first.owner == first.tag {
-            return Some((WaitCause::OwnTask, holder));
+    let owner = first.owner;
+    let holder = holder(rt, all, owner);
+    if first.checked && certain(owner) {
+        if let Some(own) = late.iter().find(|w| w.tag == owner) {
+            return Some((WaitCause::OwnTask, own, holder));
         }
-        if in_circle(all, first.owner, first.tag) {
-            return Some((WaitCause::Circle, holder));
+        let waited_for = waited_for(all, owner);
+        if let Some(wait) = late.iter().find(|w| waited_for.contains(&w.tag)) {
+            return Some((WaitCause::Circle, wait, holder));
         }
     }
     let quiet = memory.served.get(&first.lock).map(|s| now - s.1);
     if first.changed && quiet.is_some_and(|q| q < after / 2) {
-        return Some((WaitCause::Busy, holder));
+        return Some((WaitCause::Busy, first, holder));
     }
-    Some((WaitCause::Held, holder))
+    Some((WaitCause::Held, first, holder))
 }
 
-/// Whether task `from` waits, directly or through the tasks that took what
-/// it waits for, for a mutex that task `to` took.
-fn in_circle(all: &[Seen], from: usize, to: usize) -> bool {
-    let mut seen = HashSet::new();
-    let mut next = vec![from];
+/// The tasks whose mutexes `task` waits for, directly or through those
+/// tasks.
+fn waited_for(all: &[Seen], task: usize) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    let mut next = vec![task];
     while let Some(task) = next.pop() {
-        if !seen.insert(task) {
-            continue;
-        }
         for wait in all.iter().filter(|w| w.tag == task && !w.granted) {
-            // A mutex just handed on still names the task that had it.
+            // A mutex just handed on may still name the task that had it.
             let handed = all.iter().any(|w| w.lock == wait.lock && w.granted);
-            if handed || wait.owner & MAY_MOVE != 0 {
-                continue;
+            if !handed && wait.checked && certain(wait.owner) && found.insert(wait.owner) {
+                next.push(wait.owner);
             }
-            if wait.owner == to {
-                return true;
-            }
-            next.push(wait.owner);
         }
     }
-    false
+    found
 }
 
 /// The holder `tag` names, if it is a task of a worker of `rt`.
@@ -971,14 +1125,18 @@ fn holder(rt: &RuntimeShared, all: &[Seen], tag: usize) -> Option<Holder> {
     Some((worker, tag, task))
 }
 
-/// Asks `worker` where the task `tag` names was spawned.
+/// Asks `worker` where the task `tag` names was spawned: `None` if it does
+/// not answer in time, `Some(None)` if there is no such task.
 fn ask(
     rt: &RuntimeShared,
     worker: usize,
     tag: usize,
     silent: &mut HashSet<usize>,
-) -> Option<Location> {
-    if tag & TASK_MASK == NO_TASK || silent.contains(&worker) {
+) -> Option<Option<Location>> {
+    if tag & TASK_MASK == NO_TASK {
+        return Some(None);
+    }
+    if silent.contains(&worker) {
         return None;
     }
     let (send, answer) = std::sync::mpsc::sync_channel(1);
@@ -989,11 +1147,15 @@ fn ask(
             let _ = send.try_send(task);
         }),
     );
-    let task = answer.recv_timeout(ANSWER);
-    if task.is_err() {
-        silent.insert(worker);
+    match answer.recv_timeout(ANSWER) {
+        Ok(task) => Some(task),
+        // It has stopped, and dropped the question.
+        Err(RecvTimeoutError::Disconnected) => Some(None),
+        Err(RecvTimeoutError::Timeout) => {
+            silent.insert(worker);
+            None
+        }
     }
-    task.ok().flatten()
 }
 
 /// The JSON line that reports `wait`.
@@ -1106,7 +1268,9 @@ mod tests {
         // Nothing is concluded from a worker that does not say its task.
         let unknown = worker_part(1) | NO_TASK;
         assert!(!same_task(unknown, unknown) && unknown & MAY_MOVE != 0);
-        // A thread that is no worker's shares its lock with nobody.
-        assert!(elsewhere(a, 0));
+        // Threads that are no workers' cannot be told apart.
+        assert!(elsewhere(a, NO_WORKER) && elsewhere(NO_WORKER, NO_WORKER));
+        assert!(!same_task(NO_WORKER, NO_WORKER) && !certain(NO_WORKER));
+        assert!(!certain(UNKNOWN) && certain(a) && !certain(may_move(a)));
     }
 }

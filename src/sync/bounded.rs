@@ -292,7 +292,12 @@ impl<T> Sender<T> {
             });
             match state.wakers.get_mut(&id) {
                 Some(w) if w.will_wake(cx.waker()) => {}
-                Some(w) => *w = cx.waker().clone(),
+                Some(w) => {
+                    *w = cx.waker().clone();
+                    if waits::on() {
+                        waits::send_moved(self.shared.address(), id);
+                    }
+                }
                 None => {
                     state.wakers.insert(id, cx.waker().clone());
                 }

@@ -8,7 +8,7 @@
   for its own lock, locks taken in opposite orders, and a lock held too long, with the task
   that took it: one JSON line on stderr (`GIONG-E0029`) and `Handle::stuck_waits()`, which
   returns the last 32 as `observe::StuckWait`. Off, no measured operation takes 1% more
-  instructions; on, a TCP echo takes 6 to 8% more, and a wait that queues about 600 instructions
+  instructions; on, a TCP echo takes 6 to 8% more, and a wait that queues about 700 instructions
   ([#1138](https://github.com/giong-run/Giong/pull/1138)).
 - **giong-mcp**: `overview` lists the wait guard's reports as `stuck_waits`, with a warning
   ([#1138](https://github.com/giong-run/Giong/pull/1138)).
