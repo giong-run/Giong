@@ -112,6 +112,9 @@ pub(crate) trait Poller: Sized {
     /// until the poller reports the listener readable (see
     /// [`Readiness::accept_edge`]).
     const SKIPS_EMPTY_ACCEPT: bool = false;
+    /// The same for the receive of a datagram socket's
+    /// [`poll_multi`](Readiness::poll_multi).
+    const SKIPS_EMPTY_DATAGRAM: bool = false;
     /// Whether event `i` of the last wait reports what a receive that came
     /// back short may leave behind without a later event: urgent data
     /// (`EPOLLPRI`; a TCP receive stops at its mark, with data queued behind
@@ -302,6 +305,7 @@ fn leave_set<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd) -> bool {
     }
     if poller.unregister(fd) {
         reg.armed = false;
+        reg.dry = false;
     }
     true
 }
@@ -1919,7 +1923,26 @@ impl<P: Poller> Readiness<P> {
             self.disarm(key);
             return MultiPoll::Item(e);
         }
+        // Each task that serves a datagram asks for the next: the first that
+        // finds none has asked for all of them (`Registration::dry`, as for a
+        // listener).
+        if P::SKIPS_EMPTY_DATAGRAM {
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get(fd as usize) {
+                if reg.dry {
+                    self.wait_multi(fd, waker);
+                    return MultiPoll::Pending;
+                }
+            }
+        }
+        #[cfg(test)]
+        DATAGRAM_CALLS.with(|calls| calls.set(calls.get() + 1));
         let outcome = self.recvmsg_into_pool(key, fd, hdr);
+        if P::SKIPS_EMPTY_DATAGRAM && matches!(outcome, Some(Err(e)) if is_would_block(e)) {
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+                // Out of the poller's set, nothing would say more came.
+                reg.dry = reg.armed;
+            }
+        }
         // Not as the descriptor's one reader: single receives may wait on
         // a datagram socket beside this one.
         self.received(key, fd, outcome, waker, false)
@@ -2693,6 +2716,8 @@ pub(super) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 thread_local! {
     /// The `accept` calls this thread's driver made, for the tests.
     static ACCEPT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The receives of [`Readiness::poll_datagram`] on this thread.
+    static DATAGRAM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The receives into a caller's buffer (`Io::Recv`) it made.
     static RECV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -3202,6 +3227,52 @@ mod tests {
                 accepted.expect("found after the wait").unwrap();
                 assert_eq!(calls() - start, 5 - told);
                 drop((clients, late));
+            })
+            .unwrap();
+    }
+
+    /// The same for the tasks that receive from one datagram socket: once
+    /// one of them has found nothing, none asks again until something
+    /// comes, an empty datagram too.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    #[test]
+    fn a_datagram_receive_that_found_nothing_is_not_made_again_until_one_comes() {
+        use std::future::Future;
+        use std::task::Context;
+
+        crate::runtime::Builder::new()
+            .driver(crate::DriverKind::Kqueue)
+            .block_on(async {
+                let socket = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let calls = || DATAGRAM_CALLS.with(std::cell::Cell::get);
+                let poll_and_drop = |times: usize| {
+                    for _ in 0..times {
+                        let mut receive = std::pin::pin!(socket.recv_from());
+                        let mut cx = Context::from_waker(std::task::Waker::noop());
+                        assert!(receive.as_mut().poll(&mut cx).is_pending());
+                    }
+                };
+                // More than `QUIET_AFTER` rounds: it also leaves the
+                // poller's set and comes back.
+                for round in 0..200u32 {
+                    let start = calls();
+                    poll_and_drop(20);
+                    // Two when it has just left the set: only what was found
+                    // while in it counts.
+                    let made = calls() - start;
+                    assert!(made <= 2, "round {round}: {made}");
+                    let sent = match round % 3 {
+                        0 => &b"a datagram"[..],
+                        1 => &b""[..],
+                        _ => &[7; 1000][..],
+                    };
+                    from.send_to(sent, addr).unwrap();
+                    let got = crate::time::timeout(Duration::from_secs(10), socket.recv_from());
+                    let (got, _) = got.await.expect("what came is received").unwrap();
+                    assert_eq!(&got[..], sent, "round {round}");
+                }
             })
             .unwrap();
     }

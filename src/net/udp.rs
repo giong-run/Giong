@@ -523,7 +523,8 @@ impl std::fmt::Debug for Datagram {
 /// `sendto(2)` gives. When other tasks of the worker are waiting to run, the
 /// datagram waits for the end of that turn of the event loop and goes to the
 /// kernel with the others sent in it, in one `sendmmsg(2)`; a task that is
-/// the only one with work sends at once. Datagrams of one socket leave in
+/// the only one with work sends at once (as every task does on macOS, which
+/// has no such call). Datagrams of one socket leave in
 /// the order they were sent. Receives stay queued in the kernel's ring on
 /// io_uring and come up to 16 per `recvmmsg(2)` on epoll, so a busy server
 /// makes a fraction of a system call per datagram.

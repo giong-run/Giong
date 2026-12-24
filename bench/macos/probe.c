@@ -225,6 +225,11 @@ static void datagrams(void) {
         for (;;) { ssize_t g = recv(u1, b, 4096, 0); if (g < 0) break; ev = kevent(kq, 0, 0, &e, 1, &zero); printf(" %zd%s", g, ev > 0 ? "(event)" : ""); }
         printf("\n");
     }
+    struct timespec t = {0, 50000000};
+    printf("  an empty datagram alone:"); sendto(u2, b, 0, 0, (void *)&a, sizeof a);
+    int ev = kevent(kq, 0, 0, &e, 1, &t); printf(" %d event(s) data=%ld;", ev, ev > 0 ? (long)e.data : 0); printf(" recv %zd;", recv(u1, b, 4096, 0));
+    sendto(u2, b, 10, 0, (void *)&a, sizeof a); kevent(kq, 0, 0, &e, 1, &t); sendto(u2, b, 0, 0, (void *)&a, sizeof a);
+    ev = kevent(kq, 0, 0, &e, 1, &t); printf(" behind one of 10 bytes: %d event(s) data=%ld\n", ev, ev > 0 ? (long)e.data : 0); while (recv(u1, b, 4096, 0) >= 0) { }
 }
 int cmp(const void *a, const void *b) { uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b; return x < y ? -1 : x > y; }
-int main(int argc, char **argv) { setvbuf(stdout, 0, _IOLBF, 0); if (argc > 1 && !strcmp(argv[1], "pipes")) { pipes(); return 0; } inherit(); read_semantics(); write_events(); pipes(); datagrams(); costs(); return 0; }
+int main(int argc, char **argv) { setvbuf(stdout, 0, _IOLBF, 0); if (argc > 1) { if (!strcmp(argv[1], "pipes")) pipes(); if (!strcmp(argv[1], "udp")) datagrams(); return 0; } inherit(); read_semantics(); write_events(); pipes(); datagrams(); costs(); return 0; }

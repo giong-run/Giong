@@ -394,6 +394,8 @@ impl Poller for Kqueue {
 
     const SKIPS_EMPTY_ACCEPT: bool = true;
 
+    const SKIPS_EMPTY_DATAGRAM: bool = true;
+
     // libkqueue always says one connection.
     const COUNTS_CONNECTIONS: bool = cfg!(target_os = "macos");
 
