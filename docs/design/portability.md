@@ -193,9 +193,9 @@ What the boundary still assumes, and what was agreed with the IOCP work
 5. Multishot accept becomes a loop of `AcceptEx` on sockets created ahead;
    multishot receive becomes a `WSARecv` into a pool buffer, which at most a
    quarter of the pool may be lent to at a time. The others, and connections
-   that stayed silent while others needed a buffer, wait with a zero-byte
-   `WSARecv` (no pool buffer held) followed by a receive into a pool buffer,
-   the same "try on poll" the readiness driver does.
+   that stayed silent for a second or two, wait with a zero-byte `WSARecv`
+   (no pool buffer held) followed by a receive into a pool buffer, the same
+   "try on poll" the readiness driver does.
 6. File modes and `DirEntry::ino` are left out of a Windows build, as the
    1.0 API freeze decided. Unix sockets came to Windows in 1.5: Winsock's
    `AF_UNIX` (Windows 10 version 1803 and later), stream sockets only.
