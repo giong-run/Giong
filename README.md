@@ -1,5 +1,8 @@
 <p align="center">
-  <a href="https://giong.run"><img alt="giong, the Rust runtime built for the agent era" src="https://raw.githubusercontent.com/giong-run/Giong/main/assets/readme-banner.png" width="100%"></a>
+  <a href="https://giong.run"><picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/giong-run/Giong/main/assets/readme-banner.webp">
+    <img alt="giong, the Rust runtime built for the agent era" src="https://raw.githubusercontent.com/giong-run/Giong/main/assets/readme-banner-live.webp" width="100%">
+  </picture></a>
 </p>
 
 <p align="center">
@@ -109,8 +112,8 @@ leak, how full the pools are, where a slow route spends its time.
 event loop produces enters the kernel in one `io_uring_enter`. That is about 0.05 system calls per request at
 64 connections, where a server on epoll makes two.
 
-**Idle costs next to nothing.** An idle HTTP/1.1 connection takes 190 bytes of the process. In the
-same run Bun took 349, Node with Fastify 12,072 and Go 19,637.
+**Idle costs next to nothing.** An HTTP/1.1 connection that has been idle for a second takes 190 bytes
+of the process. In the same run Bun took 349, Node with Fastify 12,072 and Go 19,637.
 
 **Cancelling loses nothing.** Drop an I/O future halfway and its buffer is kept until the kernel
 lets go of it. A `timeout` around `recv` or `accept` loses no data and no connection.

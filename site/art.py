@@ -23,7 +23,7 @@ def text(x, y, s, cls="", anchor="start"):
     return f'<text x="{_a(x)}" y="{_a(y)}"{a}{c}>{html.escape(s)}</text>'
 
 
-def rect(x, y, w, h, cls, rx=6, extra=""):
+def rect(x, y, w, h, cls, rx=0, extra=""):
     return f'<rect x="{_a(x)}" y="{_a(y)}" width="{_a(w)}" height="{_a(h)}" rx="{rx}" class="{cls}"{extra}/>'
 
 
@@ -48,8 +48,8 @@ def svg(h, body, label, name):
 
 # ---------------------------------------------------------------- the brand's figures
 # The iron horse and its mane of nine ring segments, redrawn from assets/giong-mark.svg as
-# plain geometry in the logo's own 1024-unit space, and the bamboo of the legend. Colours
-# come from the classes h (horse), m (mane), far and near (bamboo).
+# plain geometry in the logo's own 1024-unit space. Colours come from the classes h (horse)
+# and m (mane).
 HORSE = ("M736 235 739 368 801 443V467L893 604 864 674H783L724 615 622 591 593 565 591 515Q572 547 565 583"
          "C640 653 706 748 731 836H330C299 790 292 745 304 697 322 622 396 531 491 463 448 466 405 478 366 495"
          " 440 405 540 345 652 342ZM701 428 729 468 773 479 770 460Z")
@@ -79,46 +79,73 @@ def mark():
     return horse("mark", "112 172 800 760", ' aria-hidden="true"')
 
 
-def steed(label=""):
-    """The horse of the big fields, cut off by their bottom edge."""
-    a11y = f' role="img" aria-label="{html.escape(label)}"' if label else ' aria-hidden="true"'
-    return horse("steed", "115 166 790 670", a11y + ' preserveAspectRatio="xMaxYMax meet"')
+# ---------------------------------------------------------------- the crates as a machine
+def _iso(x, y, z=0.0):
+    """A point of the drawing's floor plan, `z` up, as the page sees it."""
+    return round((x - y) * 0.866, 1), round((x + y) * 0.5 - z, 1)
 
 
-def _stalk(x, w, lean, bot, top, nodes, cls):
-    """A bamboo stalk from (x, bot) up to `top`, leaning by `lean`, in `nodes` pieces."""
-    out, seg = [], (bot - top) / nodes
-    for j in range(nodes):
-        y0 = bot - j * seg
-        y1 = y0 - seg + 6
-        x0, x1 = x + lean * (bot - y0) / (bot - top), x + lean * (bot - y1) / (bot - top)
-        half = w * (1 - 0.18 * j / nodes) / 2
-        out.append(f"M{x0 - half:.0f} {y0:.0f}L{x1 - half + 1.5:.0f} {y1:.0f}q{half:.0f} -5 {2 * half - 3:.0f} 0"
-                   f"L{x0 + half:.0f} {y0:.0f}q{-half:.0f} 5 {-2 * half:.0f} 0Z")
-    return f'<path class="{cls}" d="{"".join(out)}"/>'
+def _face(points, cls):
+    return f'<path class="{cls}" d="M{"L".join(f"{x:g} {y:g}" for x, y in points)}Z"/>'
 
 
-def _leaf(x, y, length, angle, cls):
-    n = length
-    return (f'<path class="{cls}" transform="translate({x} {y}) rotate({angle})" d="M0 0C{n * .3:.0f} {-n * .13:.0f} '
-            f'{n * .7:.0f} {-n * .1:.0f} {n} 0 {n * .7:.0f} {n * .06:.0f} {n * .3:.0f} {n * .07:.0f} 0 0Z"/>')
+def _box(x, y, z, w, d, h):
+    top = [_iso(x, y, z + h), _iso(x + w, y, z + h), _iso(x + w, y + d, z + h), _iso(x, y + d, z + h)]
+    left = [_iso(x, y + d, z + h), _iso(x + w, y + d, z + h), _iso(x + w, y + d, z), _iso(x, y + d, z)]
+    right = [_iso(x + w, y, z + h), _iso(x + w, y + d, z + h), _iso(x + w, y + d, z), _iso(x + w, y, z)]
+    return _face(left, "left") + _face(right, "right") + _face(top, "top")
 
 
-def grove(dense=True):
-    """The bamboo behind the horse, on ember. `dense` for the home page, thinner elsewhere."""
-    far = [(905, 30, 34, 5), (1010, 26, 14, 6), (1190, 32, -26, 5), (1375, 28, -40, 6)]
-    near = [(1290, 52, -52, 4), (1455, 46, -34, 4)]
-    if dense:
-        far.insert(0, (690, 24, 26, 6))
-    body = "".join(_stalk(x, w, lean, 760, -30, n, "far") for x, w, lean, n in far)
-    body += "".join(_stalk(x, w, lean, 760, -30, n, "near") for x, w, lean, n in near)
-    leaves = [(1235, 34, 190, 158, "near"), (1238, 30, 150, 118, "near"), (1420, 120, 170, 165, "near"),
-              (1022, 118, 130, 24, "far"), (1022, 118, 110, 62, "far"), (1168, 210, 140, 150, "far")]
-    if dense:
-        leaves += [(940, 250, 130, 200, "far"), (940, 250, 100, 235, "far")]
-    body += "".join(_leaf(*v) for v in leaves)
-    return (f'<svg class="grove" viewBox="0 0 1440 720" preserveAspectRatio="xMaxYMid slice" '
-            f'aria-hidden="true">{body}</svg>')
+def stack(layers):
+    """The crates as blocks on plates, one plate per layer, over io_uring's ring. `layers`
+    runs from the top down: [[crate, ...], ...]."""
+    wide, deep, rise, edge, gap = 440, 150, 108, 12, 9
+    out = [f'<g class="slab">{_box(0, 0, -16, wide, deep, 12)}</g>']
+    # the ring lies in the floor: nine segments, like the mane
+    for i in range(9):
+        a0, a1 = (math.radians(i * 40 + 3), math.radians(i * 40 + 37))
+        arc = [(a0 + (a1 - a0) * k / 8) for k in range(9)]
+        pts = [_iso(wide / 2 + 72 * math.cos(a), deep / 2 + 72 * math.sin(a), -4) for a in arc]
+        pts += [_iso(wide / 2 + 48 * math.cos(a), deep / 2 + 48 * math.sin(a), -4) for a in reversed(arc)]
+        out.append(_face(pts, "seg").replace("/>", f' style="--i:{i}"/>'))
+    for n, names in enumerate(reversed(layers)):
+        z = 84 + n * rise
+        out.append(f'<g class="slab">{_box(0, 0, z, wide, deep, 6)}</g>')
+        w, d = (wide - 2 * edge - gap * (len(names) - 1)) / len(names), deep - 2 * edge
+        for k, name in enumerate(names):
+            x, short = edge + k * (w + gap), name.replace("giong-", "")
+            if w > 90:           # the name runs along the front edge, or back from it on a narrow block
+                at, (lx, ly), size = ".866 .5 -.866 .5", _iso(x + 10, edge + d - 11, z + 24), min(21, 1.5 * w / len(short))
+            else:
+                at, (lx, ly), size = ".866 -.5 .866 .5", _iso(x + w / 2 + 6, edge + d - 9, z + 24), 17
+            out.append(f'<g class="blk{" is-core" if name == "giong" else ""}" data-crate="{name}">{_box(x, edge, z + 6, w, d, 18)}'
+                       f'<text transform="matrix({at} {lx:g} {ly:g})" font-size="{size:.1f}">{short}</text></g>')
+    x0, x1 = _iso(0, deep)[0], _iso(wide, 0)[0]
+    top, bottom = _iso(0, 0, 84 + (len(layers) - 1) * rise + 24)[1], _iso(wide, deep, -16)[1]
+    return (f'<svg class="iso" viewBox="{x0 - 4:g} {top - 18:g} {x1 - x0 + 8:g} {bottom - top + 24:g}" '
+            f'aria-hidden="true">{"".join(out)}</svg>')
+
+
+# ---------------------------------------------------------------- the figures, drawn to scale
+def ticks(count, slots, cls, height=26):
+    """`count` marks spread over `slots` places."""
+    step = slots / count
+    marks = "".join(f"M{2 * int((i + 0.5) * step):d} 0h1.1v{height}h-1.1z" for i in range(count))
+    return (f'<svg viewBox="0 0 {2 * slots} {height}" preserveAspectRatio="none" height="{height}" aria-hidden="true">'
+            f'<path class="{cls}" d="{marks}"/></svg>')
+
+
+def squares(count, cols):
+    marks = "".join(f"M{12 * (i % cols)} {12 * (i // cols)}h9v9h-9z" for i in range(count))
+    return (f'<svg viewBox="0 0 {12 * cols - 3} {12 * -(-count // cols) - 3}" aria-hidden="true">'
+            f'<path class="lit" d="{marks}"/></svg>')
+
+
+def dots(count):
+    """A field of `count` dots, in columns of 100, and of 140 on a phone. CSS draws them, so
+    twenty thousand dots cost two elements."""
+    return (f'<div class="dots" aria-hidden="true" style="--cw:{count // 100};--rw:{count % 100};--cn:{count // 140};'
+            f'--rn:{count % 140}"><i class="full"></i><i class="rest"></i></div>')
 
 
 def keyframes(name, points, extra=""):
@@ -310,7 +337,7 @@ def cancel():
     b.append(keyframes("ill-travel", [
         (0, 112, 40, 0), (6, 112, 40, 1), (26, 112, 168, 1), (40, 112, 168, 1), (54, 212, 168, 1),
         (70, 212, 168, 1), (80, 312, 168, 1), (94, 312, 30, 1), (100, 312, 30, 0)]))
-    b.append('<g class="tok anim travel"><rect x="-9" y="-6" width="18" height="12" rx="2.5" class="tok-buf"/></g>')
+    b.append('<g class="tok anim travel"><rect x="-9" y="-6" width="18" height="12" class="tok-buf"/></g>')
     return svg(216, "".join(b),
                "A read is submitted and the kernel holds its buffer. A timeout drops the future, "
                "but the driver keeps owning the buffer while the kernel may still write into it. "

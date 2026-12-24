@@ -17,7 +17,7 @@
     });
   }
 
-  // 2. The phone menu closes when a link in it is followed or Escape is pressed.
+  // 2. The phone menu closes when a link in it is followed, focus leaves it or Escape is pressed.
   var menu = document.querySelector(".menu");
   if (menu) {
     menu.addEventListener("click", function (e) { if (e.target.closest("a")) menu.open = false; });
@@ -25,6 +25,7 @@
       if (e.key === "Escape" && menu.open) { menu.open = false; menu.querySelector("summary").focus(); }
     });
     document.addEventListener("click", function (e) { if (menu.open && !menu.contains(e.target)) menu.open = false; });
+    menu.addEventListener("focusout", function (e) { if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false; });
   }
 
   // 3. Copy buttons.
@@ -112,10 +113,6 @@
     });
   }
 
-  // The documentation menu starts folded on a phone.
-  var side = document.querySelector(".side-menu");
-  if (side && window.matchMedia("(max-width: 860px)").matches) side.open = false;
-
   // 4. Code tabs. Without JavaScript every sample is shown, one under another.
   document.querySelectorAll('[role="tablist"]').forEach(function (list) {
     var tabs = Array.prototype.slice.call(list.querySelectorAll('[role="tab"]'));
@@ -181,60 +178,16 @@
     });
   }
 
-  // 7. The horse's mane is the event loop. Operations queue on its segments one by one;
-  //    then a single io_uring_enter sends them all, and the next turn starts. The line in
-  //    the hero counts along. It does so once each time the horse comes into view, and
-  //    again when the pointer reaches it, and then rests lit. Without JavaScript, or for readers who ask for reduced
-  //    motion, the mane is lit and the line says what a full turn does.
-  var hero = document.getElementById("hero");
-  var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var steed = hero && hero.querySelector(".steed");
-  if (!steed || still || !("IntersectionObserver" in window)) return;
-
-  var segs = Array.prototype.slice.call(steed.querySelectorAll(".m"));
-  var ops = hero.querySelector("[data-ops]");
-  var sys = hero.querySelector("[data-sys]");
-  var epoll = hero.querySelector("[data-epoll]");
-  var timer = null;
-  var busy = false;
-
-  function later(fn, ms) { timer = setTimeout(fn, ms); }
-  function show(queued, calls) {
-    segs.forEach(function (m, i) { m.classList.toggle("on", i < queued); });
-    ops.textContent = queued;
-    sys.textContent = calls;
-    epoll.textContent = queued;
-  }
-  function turn() {
-    // Tasks run and queue their operations: nothing has entered the kernel yet.
-    var k = 0;
-    busy = true;
-    steed.classList.remove("enter");
-    show(0, 0);
-    (function next() {
-      if (k === segs.length) return later(enter, 420);
-      k += 1;
-      show(k, 0);
-      later(next, 90 + Math.random() * 170);
-    })();
-  }
-  function enter() {
-    // One system call: everything is submitted, every completion comes back.
-    sys.textContent = 1;
-    steed.classList.add("enter");
-    later(function () { steed.classList.remove("enter"); busy = false; }, 130);
-  }
-  steed.addEventListener("pointerenter", function () { if (!busy && steed.classList.contains("is-live")) turn(); });
-  new IntersectionObserver(function (entries) {
-    // Off screen it stops: an idle runtime should cost nothing.
-    clearTimeout(timer);
-    timer = null;
-    busy = false;
-    steed.classList.remove("enter");
-    show(segs.length, 1);
-    steed.classList.toggle("is-live", entries[0].isIntersecting);
-    if (entries[0].isIntersecting) later(turn, 1600);
-  }, { threshold: 0.15 }).observe(steed);
+  // 7. The stack: pointing at a crate in the list lifts its block in the drawing.
+  document.querySelectorAll(".stack").forEach(function (stack) {
+    function mark(e, on) {
+      var a = e.target.closest && e.target.closest("[data-for]");
+      var block = a && stack.querySelector('.blk[data-crate="' + a.getAttribute("data-for") + '"]');
+      if (block) block.classList.toggle("is-hot", on);
+    }
+    ["pointerover", "focusin"].forEach(function (t) { stack.addEventListener(t, function (e) { mark(e, true); }); });
+    ["pointerout", "focusout"].forEach(function (t) { stack.addEventListener(t, function (e) { mark(e, false); }); });
+  });
 })();
 
 /* A link to something folded, a milestone on the roadmap or an older release, opens it. */
@@ -251,10 +204,14 @@
   window.addEventListener("hashchange", open);
 })();
 
-/* The roadmap's track starts scrolled to where giong is now. */
+/* The roadmap's track starts scrolled to where giong is now, by whole steps, so that one of
+   them stands where the page's text does. */
 (function () {
   "use strict";
   var here = document.querySelector('.journey [aria-current="step"]');
   var wrap = here && here.closest(".journey-wrap");
-  if (wrap) wrap.scrollLeft = Math.max(0, here.offsetLeft - wrap.clientWidth * 0.6);
+  if (!wrap) return;
+  var pad = parseFloat(getComputedStyle(here.parentNode).paddingLeft), step = here.offsetWidth;
+  var before = Math.max(0, Math.floor((wrap.clientWidth * 0.6 - pad) / step));
+  wrap.scrollLeft = Math.max(0, here.offsetLeft - pad - before * step);
 })();

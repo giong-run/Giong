@@ -247,8 +247,8 @@ HERO = dict(
 # bench/results/defer-drain (system calls, 64 connections, Linux 6.18), bench/results/dev-restarts.
 FIGURES = [
     ("2.80", "M/s", "requests on 8 cores",
-     "One small hand-written server on each runtime, over 25 Gbit/s: tuned Monoio 2.74M, raw Tokio 2.42M. "
-     "giong-http, the full server, 2.55M."),
+     "One small hand-written server on each runtime, on bare metal over 25 Gbit/s, with giong 1.5: tuned "
+     "Monoio 2.74M, raw Tokio 2.42M. giong-http, the full server, 2.55M."),
     ("190", "bytes", "per idle HTTP/1.1 connection",
      "Of the process, after a second at rest. Bun takes 349, Node with Fastify 12,072 and Go 19,637, in the same run."),
     ("0.05", "", "system calls per request",
@@ -257,6 +257,11 @@ FIGURES = [
     ("0", "failed", "requests in 100 restarts",
      "102,061 requests under constant load while `giong dev` swapped in a new build a hundred times."),
 ]
+
+# What the drawings under those figures count, from the same runs.
+IDLE_BYTES = [("giong", 190), ("Bun", 349), ("Node with Fastify", 12072), ("Go", 19637)]
+WORKERS = [("giong", 2.80, "2.80M"), ("Monoio, tuned", 2.74, "2.74M"), ("Raw Tokio, its cores not full", 2.42, "2.42M")]
+CALLS = (100, 5, 200)      # of a hundred requests: giong's system calls, about how many on epoll
 
 # The home page's first steps. The terminals are the output of the released command.
 START = dict(
@@ -365,7 +370,7 @@ NOT_YET = [
 # when lower. The losses sit next to the wins on the page.
 SCOREBOARD = dict(
     h2="Against the crates it replaces",
-    lede=("Every giong crate was written to replace one from the Tokio world, and measured against it: "
+    lede=("Most giong crates do the job of one from the Tokio world. These were measured against it: "
           "one core each, the same machine, the same load. The losses are right underneath."),
     rows=[
         ("Memory per idle HTTP/2 connection", "giong-http", "axum",
@@ -417,7 +422,7 @@ SCOREBOARD = dict(
 # service on giong-web 1.3.0 and on axum + tokio + tower-http.
 # The benchmarks page's dev kit section; every number from the folder in `src`.
 DEVKIT_BENCH = dict(
-    h2="The dev kit, measured",
+    h2="The dev\u00a0kit, measured",
     lede="What `giong dev` and a project from `giong new` cost and save.",
     tables=[
         dict(title="From a save to the new code",
@@ -431,7 +436,7 @@ DEVKIT_BENCH = dict(
              note=("`giong dev` saved 100 times while 16 clients kept opening new connections; Linux 6.18 "
                    "VM, 4 vCPU, io_uring, a small test service (November 2026)."),
              head=["Requests", "Failed", "Save to serving, median", "p90"],
-             rows=[["102,061", "0", "0.752 s", "0.789 s"]],
+             rows=[["102,061", "0", "0.752\u00a0s", "0.789\u00a0s"]],
              src="bench/results/dev-restarts/README.md"),
         dict(title="The dev profile of a new project",
              note=("`giong new shop --db postgres,redis --tls` with giong's crates taken from a checkout, "
@@ -701,10 +706,10 @@ BENCH_METHOD = ("giong is not faster than everything at everything. This page sa
 
 # The big numbers at the top of the benchmarks page: (number, small unit, headline, text).
 BENCH_FIGS = [
-    ("2.80", "M/s", "requests with 8 workers", "One small hand-written server on each runtime, on bare metal over 25 GbE. Tuned Monoio 2.74M, raw Tokio 2.42M, its cores not full. giong-http, the full server, 2.55M."),
-    ("190", "bytes", "per idle HTTP/1.1 connection", "In the process, over 10,000 connections; the kernel's socket comes on top, for every server."),
+    ("2.80", "M/s", "requests with 8 workers", "One small hand-written server on each runtime, on bare metal over 25 GbE, with giong 1.5. Tuned Monoio 2.74M, raw Tokio 2.42M, its cores not full. giong-http, the full server, 2.55M."),
+    ("190", "bytes", "per idle HTTP/1.1 connection", "In the process, after a second at rest, over 10,000 connections; the kernel's socket comes on top, for every server."),
     ("3.9", "MiB", "for a service at 2,000 requests/s", "Go 14.8, Bun 38.6, Fastify on Node 96.4, Spring Boot 283.4."),
-    ("Level", "", "with Monoio on one core", "Small answers over 64 connections, Linux 6.18. Neither is ahead by more than the noise."),
+    ("Level", "", "with Monoio on one core", "Requests per second on small answers over 64 connections, Linux 6.18: neither is ahead by more than the noise. Monoio's p99 is lower, 406 µs against 466."),
 ]
 
 CAVEATS = [

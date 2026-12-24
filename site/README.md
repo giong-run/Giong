@@ -7,14 +7,16 @@ install, no external requests: fonts and logos are served from this folder.
 site/
   build.py        generates the pages into public/ (run it, do not edit its output)
   content.py      what a person writes: the pitch, the results, code samples, FAQ
-  readme.py       writes the root README's results chart and table from content.py, and draws its banner
+  readme.py       writes the root README's results chart and table from content.py
+  pictures.py     draws the stills of the horse, the README's banner and the social preview
   md.py           the small Markdown renderer for the READMEs, guides, ROADMAP.md and CHANGELOG.md
-  art.py          the horse, the bamboo and the drawings that explain the design (inline SVG)
+  art.py          the stack of crates, the numbers drawn to scale and the diagrams (inline SVG)
   public/         the folder that is deployed
     styles.css    every style; dark by default, light from the system or the toggle
-    main.js       theme toggle, phone menu, copy buttons ("Copy for agent" too), code tabs, the lit mane
-    fonts/        Be Vietnam Pro and JetBrains Mono (SIL Open Font License), as subsets
-    assets/       the mark, favicon and social preview, copied from ../assets/
+    main.js       theme toggle, phone menu, copy buttons ("Copy for agent" too), code tabs
+    horse.js      the live horse on the home page (WebGL 2, no library)
+    fonts/        Archivo, Be Vietnam Pro and JetBrains Mono (SIL Open Font License), as subsets
+    assets/       the mark and favicon, copied from ../assets/; the stills pictures.py draws
     CNAME         giong.run, for GitHub Pages
 ```
 
@@ -23,7 +25,7 @@ site/
 | Home | `/` | `content.py`, the crates, the latest release |
 | Get started | `/docs/` | `content.py`, the crates, `docs/errors/README.md` |
 | A crate's docs | `/docs/<crate>/` | the crate's `README.md` at the release tag |
-| Guides and reference | `/docs/best-practices/`, `api/`, `architecture/`, `limits/`, `testing/`, `benchmark-tables/`, `errors/` and more | `content.py` `DOC_PAGES`: `docs/*.md` at the release tag |
+| Guides and reference | `/docs/best-practices/`, `api/`, `architecture/`, `limits/`, `testing-and-safety/`, `benchmark-tables/`, `errors/` and more | `content.py` `DOC_PAGES`: `docs/*.md` at the release tag |
 | Agent skill | `/docs/agent-skill/`, `/skills/giong.zip` | `skills/giong/SKILL.md`, with the guides and READMEs as `references/` |
 | Crates | `/crates/` | `content.py` `CRATES`, each crate's `Cargo.toml` and `src/` |
 | Benchmarks | `/benchmarks/` | `content.py` `CHARTS`, `CAVEATS`, `COMPARE` |
@@ -61,9 +63,8 @@ changes to the project reach the site without anyone touching `site/`:
   done. A milestone done in `ROADMAP.md` whose version is newer than the release shows as
   "releasing", never as shipped; one whose text starts with "Proposed" gets that badge.
   The roadmap page draws every numbered milestone on one track and gives each one that
-  has not shipped a card; the home page shows the first four of those cards.
-- **The release notes** are `CHANGELOG.md`; the newest release is announced on the
-  home page, with its milestone's name from the roadmap.
+  has not shipped a card.
+- **The release notes** are `CHANGELOG.md`; the header links the newest release.
 - **The error codes** are the tables in `docs/errors/README.md`.
 
 The build fails on a link between the site's own pages, or to an anchor, that does not
@@ -71,17 +72,34 @@ exist. `python3 scripts/release.py check` runs it in CI on every pull request.
 
 ## The look
 
-One idea carries it: Thánh Gióng's iron horse, whose mane is the event loop. Ember orange
-(`#FF6A2B`), ink (`#0A0C10`) and white, square corners, rules instead of boxes, large type in
-Be Vietnam Pro, which was drawn for Vietnamese, so the name is set as it is written. The
-tokens are at the top of `styles.css`, dark first, with the light theme's values below.
+One idea carries it: Thánh Gióng's iron horse, whose mane is the event loop. Iron and heat:
+a near-black ground (`#07080A`), steel greys, and ember orange (`#FF6A2B`) kept for what is
+giong's or what is hot, square corners, hairline rules instead of boxes. Titles and large
+numbers are set in Archivo, wide; text in Be Vietnam Pro, which was drawn for Vietnamese, so
+the name is set as it is written; code in JetBrains Mono. The tokens are at the top of
+`styles.css`, dark first, with the light theme's values below. The forged sections
+(`.forge`: the header, the home page's opening with its figures, the agents, the stack of crates,
+a page's head, the last band, the 404 page) are dark in both themes; the others follow the
+reader's.
 
-`art.py` draws everything as inline SVG: the horse, its mane (`mane()`: nine segments that
-light up one after the other) and the bamboo of the home page, and one function per idea for
+`horse.js` builds the horse from a cage of about a hundred points, smooths it and lights it, all
+in the browser. It rises out of the embers once, then acts out the loop: nine operations queue
+in the mane, one system call sends them all, and the counters under it follow. It draws only
+while it is on screen, has a Pause button, drops its resolution on a slow machine and then gives
+way to the still, which is also what a reader sees who asks for reduced motion or has no WebGL,
+and which is loaded only then. The page is painted before the horse is built.
+
+`pictures.py` draws every still from that same code, so after a change to the horse run it and
+commit what it writes. It needs Chromium (`CHROMIUM=/path/to/it`) and Pillow; nothing in the
+build does.
+
+`art.py` draws the rest as inline SVG: the seventeen crates as a stack of blocks, one dot per
+byte or one mark per restart where a number is drawn to scale, and one function per idea for
 the diagrams (thread per core, one system call per turn, provided buffers, cancel safety, a
-request's path, the benchmark setup). They take their colours from the tokens, so they follow
-the theme, and the diagrams are drawn on a 360-unit canvas so their text stays readable on a
-phone. Motion is CSS only and stops for readers who ask for reduced motion; the still picture
+request's path, the benchmark setup). A number on the home page is drawn in its true
+proportion or not at all. The drawings take their colours from the tokens, so they follow the
+theme, and the diagrams are drawn on a 360-unit canvas so their text stays readable on a phone.
+Motion in them is CSS only and stops for readers who ask for reduced motion; the still picture
 says everything on its own. If the design a diagram shows changes, change the drawing in the
 same pull request.
 

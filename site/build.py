@@ -460,8 +460,8 @@ def chart(c):
 
 
 def stack(detail=False):
-    """The crates as strata, the framework on top and Linux as the bedrock. New crates find
-    their layer by name."""
+    """The crates, drawn as blocks on plates over io_uring and listed beside the drawing. New
+    crates find their layer by name."""
     by_layer = {}
     for c in CRATES + COMING:
         by_layer.setdefault(c["layer"], []).append(c)
@@ -469,16 +469,21 @@ def stack(detail=False):
     rows = []
     for key, label in layers:
         items = "".join(
-            f'<li><a href="{"#" + c["name"] if detail else link("crates", c["name"])}"><b>{c["name"]}</b>'
+            f'<li><a href="{"#" + c["name"] if detail else link("crates", c["name"])}" data-for="{c["name"]}"><b>{c["name"]}</b>'
             f'<span>{ilm(c.get("what") or c["short"])}{" (on the roadmap)" if c.get("coming") else ""}</span></a></li>'
             for c in by_layer.get(key, []))
         if items:
             rows.append(f'<div class="stratum"><h3>{label}</h3><ul>{items}</ul></div>')
-    return f'<div class="strata">{"".join(rows)}</div>'
+    rows.append('<div class="stratum"><h3>Kernel</h3><p><b>io_uring</b><span>one thread and one ring per core; '
+                'epoll, kqueue or IOCP where there is no io_uring</span></p></div>')
+    drawing = art.stack([[c["name"] for c in by_layer[key]] for key, _ in layers if key in by_layer])
+    return f'<div class="stack"><div class="stack-art"><div class="ill-wrap">{drawing}</div></div><div class="strata">{"".join(rows)}</div></div>'
 
 
-BEDROCK = ('<div class="bedrock"><div class="wrap"><b>io_uring</b><span>one thread and one ring per core</span>'
-           '<span>epoll, kqueue or IOCP where there is no io_uring</span></div></div>')
+def shot(name, width, height, eager=False):
+    """A still of the iron horse, drawn by site/pictures.py."""
+    return (f'<img class="shot" src="{asset(f"assets/{name}.webp")}" width="{width}" height="{height}" alt="" '
+            f'{"fetchpriority=high" if eager else "loading=lazy"} decoding="async">')
 
 
 def code_window(samples, ident="code"):
@@ -513,11 +518,11 @@ def frame(page, title, desc, body, path=""):
     current = ' aria-current="page"'
     nav = "".join(f'<a href="{link(p)}"{current if p == page or (p == "docs" and page.startswith("docs/") and page not in dict(NAV)) else ""}>{label}</a>'
                   for p, label in NAV if p != "docs/agent-skill" or "agent-skill" in VERSION_SLUGS[""])
-    # Marketing pages open on the ember field, header included; a documentation page keeps
-    # its header in view.
+    # The other pages open on forged black, which runs up behind the header; a documentation
+    # page keeps its header in view.
     is_doc = page == "docs" or page.startswith("docs/")
     release_url = link("releases", LATEST["id"]) if LATEST else link("releases")
-    header = f'''<header class="hdr {"is-sticky" if is_doc else "ember"}">
+    header = f'''<header class="hdr {"is-sticky" if is_doc else "forge"}">
   <div class="wrap hdr-in">
     <a class="brand" href="{link("home")}" aria-label="giong, home">{art.mark()}<span>giong</span></a>
     <nav class="nav" aria-label="Site">{nav}</nav>
@@ -589,7 +594,7 @@ def frame(page, title, desc, body, path=""):
 <title>{html.escape(full_title)}</title>
 <meta name="description" content="{html.escape(desc)}">
 <link rel="canonical" href="{canonical}">
-<meta name="theme-color" content="{"#0A0C10" if is_doc else "#FF6A2B"}">
+<meta name="theme-color" content="#07080A">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="giong">
 <meta property="og:title" content="{html.escape(full_title)}">
@@ -598,7 +603,7 @@ def frame(page, title, desc, body, path=""):
 <meta property="og:image" content="{SITE}assets/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="The iron horse of giong's logo on an ember field: the Rust runtime built for the agent era">
+<meta property="og:image:alt" content="The iron horse of giong's logo, its mane of nine segments alight: the Rust runtime built for the agent era">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@giongrun">
 <meta name="twitter:title" content="{html.escape(full_title)}">
@@ -610,7 +615,7 @@ def frame(page, title, desc, body, path=""):
 <link rel="icon" href="{asset("assets/favicon.ico")}" sizes="any">
 <link rel="icon" href="{asset("assets/giong-icon.svg")}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="{asset("assets/giong-icon-180.png")}">
-<link rel="preload" href="{asset("fonts/be-vietnam-pro-latin-800.woff2")}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{asset("fonts/archivo-latin.woff2")}" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="{asset("fonts/be-vietnam-pro-latin-400.woff2")}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{asset("styles.css")}">
 <script>(function(d){{d.classList.add("js");try{{var t=localStorage.getItem("giong-theme");if(t==="light"||t==="dark")d.setAttribute("data-theme",t)}}catch(e){{}}}})(document.documentElement)</script>
@@ -622,7 +627,7 @@ def frame(page, title, desc, body, path=""):
 {body}
 </main>
 {footer}
-<script src="{asset("main.js")}" defer></script>
+<script src="{asset("main.js")}" defer></script>{f'<script src="{asset("horse.js")}" defer onerror="document.querySelector(&quot;[data-horse]&quot;).classList.add(&quot;is-still&quot;)"></script>' if page == "home" else ""}
 </body>
 </html>
 '''
@@ -655,11 +660,38 @@ def figures(figs):
 
 
 def page_head(h1, lede, meta="", figs=None, after=""):
-    """The ember field every page opens with, and its figures on ink."""
+    """How every page but the home page opens: the horse's head beside the title, then figures."""
     meta_html = f'<p class="page-meta">{meta}</p>' if meta else ""
-    figs_html = f'<div class="page-figs ink">{figures(figs)}</div>' if figs else ""
-    return (f'<section class="page-head ember">{art.grove(dense=False)}<div class="wrap">'
+    figs_html = f'<div class="page-figs forge">{figures(figs)}</div>' if figs else ""
+    return (f'<section class="page-head forge">{shot("horse-head", 1200, 700, eager=True)}<div class="wrap">'
             f'<h1>{h1}</h1><p class="lede">{ilm(lede)}</p>{meta_html}</div>{after}</section>{figs_html}')
+
+
+def to_scale():
+    """The home page's figures, each over a drawing in which a mark counts for one."""
+    rate, idle, calls, restarts = C.FIGURES
+    requests, ours, epoll = C.CALLS
+
+    def fig(f, drawing):
+        value, unit, h, text = f
+        return (f'<div class="fig-n"><b>{value}{f"<small>{unit}</small>" if unit else ""}</b><h2>{ilm(h)}</h2>'
+                f'<p>{ilm(text)}</p><div class="draw">{drawing}</div></div>')
+    fields = "".join(
+        f'<div class="field{" is-giong" if who == "giong" else ""}"><p><b>{n:,}</b> {who}</p>{art.dots(n)}</div>'
+        for who, n in C.IDLE_BYTES)
+    top = max(v for _, v, _ in C.WORKERS)
+    lanes = "".join(f'<li{" class=is-giong" if who == "giong" else ""} style="--v:{100 * v / top:.1f}"><span>{who}</span><b>{label}</b></li>'
+                    for who, v, label in C.WORKERS)
+    return f'''<section class="scale forge" aria-label="giong in numbers"><div class="wrap">
+  <div class="sc-bytes">
+    <b class="big">{idle[0]}</b>
+    <div class="fig-side"><h2>{idle[1]} {ilm(idle[2])}</h2><p class="lede">{ilm(idle[3])} One dot is one byte.</p></div>
+    <div class="fields">{fields}</div>
+  </div>
+  {fig(calls, f"<span>{requests} requests on giong, {ours} system calls</span>{art.ticks(ours, epoll, 'lit')}<span>The same on epoll, about {epoll}</span>{art.ticks(epoll, epoll, 'cold')}")}
+  {fig(rate, f'<ul class="lanes">{lanes}</ul>')}
+  {fig(restarts, f"{art.squares(100, 20)}<span>One square is one restart under load</span>")}
+</div></section>'''
 
 
 def source_note(files):
@@ -705,15 +737,15 @@ def build_band():
     b = C.BUILD
     rows = "".join(
         f'<li><span class="bd-what">{ilm(w)}</span>'
-        f'<span class="bd-bars"><span class="bd-bar is-giong" style="--v:{100 * gv / max(gv, av):.1f}"><i>{g}</i></span>'
-        f'<span class="bd-bar" style="--v:{100 * av / max(gv, av):.1f}"><i>{a}</i></span></span></li>'
+        f'<span class="bd-bars"><span class="bd-bar is-giong" style="--v:{100 * gv / max(gv, av):.1f}"><i>{g}<span class="vh"> giong-web</span></i></span>'
+        f'<span class="bd-bar" style="--v:{100 * av / max(gv, av):.1f}"><i>{a}<span class="vh"> axum</span></i></span></span></li>'
         for w, g, a, gv, av in b["rows"])
     return f'''<section class="band" id="build">
   <div class="wrap build">
     {head_block(b["h2"], b["lede"])}
     {terminal(b["term"], "a checkout of giong")}
     <div class="bd">
-      <p class="bd-key"><span class="is-giong">giong-web</span><span>axum + tokio + tower-http</span><span class="bd-low">lower is better</span></p>
+      <p class="bd-key" aria-hidden="true"><span class="is-giong">giong-web</span><span>axum + tokio + tower-http</span><span class="bd-low">lower is better</span></p>
       <ul class="bd-rows">{rows}</ul>
       <p class="chart-src">{ilm(b["foot"])} <a href="{BLOB}{b["src"]}">Raw output</a></p>
     </div>
@@ -753,8 +785,7 @@ def home():
     words = {n: w for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
                                         "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
     count = words.get(len(CRATES), str(len(CRATES))).capitalize()
-    body = f'''<section class="hero ember" id="hero">
-  {art.grove()}
+    body = f'''<section class="hero forge" id="hero">
   <div class="wrap">
     <h1>{t["h1"]}</h1>
     <p class="lede">{ilm(t["lede"])}</p>
@@ -763,12 +794,17 @@ def home():
       <a class="btn btn-main" href="{link("docs")}">Get started</a>
       <a class="btn" href="{link("benchmarks")}">See the benchmarks</a>
     </div>
-    <p class="tick">One turn of the event loop: operations queued <b data-ops>9</b>, system calls <b data-sys>1</b>. A server on epoll makes <b data-epoll>9</b>.</p>
   </div>
-  {art.steed("The iron horse of the legend of Thánh Gióng, its mane a ring of nine segments")}
+  <div class="steed" data-horse><img src="{asset("assets/horse.webp")}" width="1200" height="1000" loading="lazy" alt="The iron horse of the legend of Thánh Gióng, its mane a ring of nine glowing segments"></div>
+  <div class="tick"><div class="wrap">
+    <p>The mane is the event loop, slowed down: nine operations queue up, and one system call sends them all.</p>
+    <div class="is-giong"><b data-ops>9</b> <span>operations queued</span></div>
+    <div class="is-giong"><b data-sys>1</b> <span>system calls: giong</span></div>
+    <div><b data-epoll>9</b> <span>system calls: epoll</span></div>
+  </div></div>
 </section>
 
-<section class="ink" aria-label="giong in numbers">{figures(C.FIGURES)}</section>
+{to_scale()}
 
 <section class="band" id="start">
   <div class="wrap start-grid">
@@ -784,7 +820,7 @@ def home():
 
 {scoreboard()}
 
-<section class="band ink" id="agents">
+<section class="band forge" id="agents">
   <div class="wrap">
     {head_block(a["h2"], a["lede"], (link("docs", "errors"), f"All {ERROR_COUNT} error codes"))}
     <div class="duo">
@@ -813,14 +849,13 @@ def home():
   </div>
 </section>
 
-<section class="band band-alt has-bedrock" id="stack">
+<section class="band forge" id="stack">
   <div class="wrap">
-    {head_block(f"{count} crates, one version, no Tokio underneath",
+    {head_block(f"{count} crates, one version, no\u00a0Tokio underneath",
                 "The runtime at the bottom and every layer a service needs on top of it, each written for "
                 "it. Take one crate or take them all.", (link("crates"), "What each crate does"))}
     {stack()}
   </div>
-  {BEDROCK}
 </section>
 
 <section class="band" id="status">
@@ -835,8 +870,8 @@ def home():
   </div>
 </section>
 
-<section class="last ember">
-  {art.grove(dense=False)}
+<section class="last forge">
+  {shot("horse-eye", 1500, 900)}
   <div class="wrap">
     <h2>Silent for three years, then a giant</h2>
     <div class="last-act">
@@ -1098,7 +1133,9 @@ def doc_sidebar(current):
             f'{html.escape(e[1])}</a>' for e in items)
         parts.append(f'<div class="side-group"><p>{g}</p>{links}</div>')
     inner = "".join(parts)
-    return (f'<nav class="side" aria-label="Documentation"><details class="side-menu" open>'
+    # Folded on a phone before the first paint, so that the page does not jump.
+    fold = '<script>if (matchMedia("(max-width: 860px)").matches) document.currentScript.parentNode.open = false</script>'
+    return (f'<nav class="side" aria-label="Documentation"><details class="side-menu" open>{fold}'
             f'<summary>Documentation</summary><div class="side-links">{inner}</div></details></nav>')
 
 
@@ -1539,7 +1576,7 @@ def crate_versus(name):
     """The head-to-head rows of a crate, from the home page's table."""
     rows = []
     for r in C.SCOREBOARD["rows"]:
-        job, ours, theirs, verdict = r[0], r[1], r[2], r[7]
+        job, ours, theirs, verdict = r[0], r[1], r[2], r[7] + (" less" if r[-1] == "lower" else "")
         if name in [o.split("::")[0] for o in ours.split(" + ")]:
             rows.append(f'<li><b>{verdict}</b><span>against {ilm(theirs)} · {ilm(job)}</span></li>')
     return f'<ul class="crate-vs">{"".join(rows)}</ul>' if rows else ""
@@ -1576,9 +1613,9 @@ def crates():
             (str(ERROR_COUNT), "", "error codes", "Each with the cause, the fix and a page of its own.")]
     body = f'''{page_head(f"{len(CRATES)} crates, one version",
                           "The runtime at the bottom, and the layers a service needs on top of it. Each is written "
-                          "for giong rather than wrapped around a Tokio crate, and measured against the one it replaces.",
+                          "for giong rather than wrapped around a Tokio crate, and most are measured against the one they replace.",
                           figs=figs)}
-<section class="band has-bedrock"><div class="wrap">{stack(detail=True)}</div>{BEDROCK}</section>
+<section class="band forge"><div class="wrap">{stack(detail=True)}</div></section>
 <section class="band"><div class="wrap crate-list">{"".join(sections)}</div></section>'''
     return frame("crates", "Crates", "The giong crates: the runtime, HTTP and TLS, PostgreSQL, MySQL "
                  "and Redis clients, and a web framework.", body, "crates/")
@@ -1604,9 +1641,10 @@ def benchmarks():
   <div class="bench-intro">
     <div class="head-text">
       <h2>How the charts are measured</h2>
-      <p>The server gets one core and the load generator another, so they never compete. Servers take
-      turns in interleaved rounds, so a change in the machine's speed hits all of them alike. A bar is
-      the median of five rounds; the thin line under it runs from the lowest round to the highest.</p>
+      <p>The server gets one core and the load generator others. Servers take turns in interleaved
+      rounds, so a change in the machine's speed hits all of them alike. A bar is the median of five
+      rounds (seven for HTTPS, a single run for system calls); the thin line under it runs from the
+      lowest round to the highest.</p>
       <a class="more" href="{BLOB}bench/run.sh">Read bench/run.sh</a>
     </div>
     <figure class="fig ill-wrap">{art.bench_setup()}</figure>
@@ -1914,14 +1952,13 @@ def releases():
 
 
 def not_found():
-    body = f'''<section class="lost ember">
-  {art.grove()}
+    body = f'''<section class="lost forge">
   <div class="wrap">
     <h1>Nothing here, not even one system call</h1>
     <p class="lede">The page you asked for does not exist, or it has moved.</p>
     <div class="cta"><a class="btn btn-main" href="{link("home")}">Back to giong.run</a><a class="btn" href="{link("docs")}">Documentation</a></div>
   </div>
-  {art.steed()}
+  <div class="steed"><img src="{asset("assets/horse-cold.webp")}" width="1200" height="1000" alt=""></div>
 </section>'''
     return frame("404", "Not found", "This page does not exist.", body, "404").replace(
         '<link rel="canonical"', '<meta name="robots" content="noindex">\n<link rel="canonical"')
