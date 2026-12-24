@@ -31,10 +31,16 @@
 //! Windows has none, so they are "try when polled", as on the readiness
 //! drivers, with the waiting done by the port:
 //!
-//! * A stream receive first reads without blocking into a pool buffer. If
-//!   the socket is empty it starts a receive of zero bytes, which holds no
-//!   buffer and completes when data (or the end of the stream) is there.
-//!   An idle connection therefore pins no pool buffer.
+//! * A TCP receive is one overlapped receive into a pool buffer: data that
+//!   is there comes back from the call itself, later data comes with the
+//!   completion, and neither takes a second call. Such a receive holds its
+//!   buffer while it waits, so a worker has at most a quarter of its
+//!   buffers in them (see [`Direct`]).
+//! * Beyond that, and on a Unix socket, a stream receive that finds the
+//!   socket empty waits with a receive of zero bytes, which holds no buffer
+//!   and completes when data (or the end of the stream) is there. The next
+//!   poll reads it. An idle connection therefore ends up holding no pool
+//!   buffer.
 //! * An accept keeps one `AcceptEx` in flight, on a socket created ahead.
 //!
 //! # Results
@@ -65,7 +71,7 @@ use windows_sys::Win32::Networking::WinSock::{
     LPFN_CONNECTEX, LPFN_WSARECVMSG, MSG_PEEK, MSG_TRUNC, SIO_GET_EXTENSION_FUNCTION_POINTER,
     SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_STORAGE, SOCKET, SOCK_STREAM, SOL_SOCKET,
     SO_TYPE, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, WSABUF, WSAECONNABORTED,
-    WSAECONNRESET, WSAEINVAL, WSAEMSGSIZE, WSAENOTCONN, WSAEOPNOTSUPP, WSAESHUTDOWN,
+    WSAECONNRESET, WSAEINVAL, WSAEMSGSIZE, WSAENOBUFS, WSAENOTCONN, WSAEOPNOTSUPP, WSAESHUTDOWN,
     WSAEWOULDBLOCK, WSAID_ACCEPTEX, WSAID_CONNECTEX, WSAID_WSARECVMSG, WSAMSG,
     WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
@@ -103,6 +109,16 @@ const BATCH: usize = 256;
 /// send to finish (see [`Iocp::close_sock`]). A peer that has stopped
 /// reading then gets a reset, as before, instead of holding the socket.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
+
+/// The room of a receive that waits with a pool buffer, until one brings
+/// that much: a page, which holds nearly every request. The kernel locks
+/// the pages it receives into, so an idle connection keeps one resident,
+/// not a whole buffer.
+const FIRST_ROOM: usize = 4096;
+
+/// How long a receive may wait with a pool buffer once others need one: a
+/// connection silent for this long waits without (see [`Direct`]).
+const DIRECT_IDLE: Duration = Duration::from_secs(1);
 
 /// The completion port. Closed when the driver and every wake handle are
 /// gone.
@@ -241,9 +257,47 @@ struct Record {
     /// A stream receive cancelled because the socket's reading side was
     /// shut (see [`Iocp::end_reads`]): it reports the end of the stream.
     read_shut: bool,
+    /// The pool buffer that a stream receive waits with (see [`Direct`]).
+    buffer: Option<Lent>,
     /// A blocking job's flag, which a job that has not started yet checks.
     cancel: Option<Arc<super::blocking::Cancel>>,
     accepting: Option<Box<Accepting>>,
+}
+
+/// A pool buffer lent to a stream receive in flight.
+struct Lent {
+    bid: u16,
+    /// Bytes the receive may write.
+    room: u32,
+    /// Where the record stands in [`Direct::records`].
+    place: usize,
+    /// It waited already when `Iocp::sweep` last looked.
+    seen: bool,
+    /// Cancelled to get the buffer back (see `Iocp::take_back`): the
+    /// connection goes on waiting without one.
+    taken_back: bool,
+    /// Cancelled to end the wait (`end_reads`, `stop_recv`): the readers
+    /// are woken.
+    stopped: bool,
+}
+
+/// The stream receives that wait with a pool buffer.
+///
+/// They save the call that reads the data after a wait, but an idle
+/// connection must not keep a buffer from the others. So there are at most
+/// `max` at a time, and when a connection finds them all taken, those that
+/// have waited since the last look, [`DIRECT_IDLE`] ago or more, give up
+/// their buffers and go on waiting with a receive of zero bytes. When the
+/// pool runs out of buffers, all of them do.
+struct Direct {
+    records: Vec<*mut Record>,
+    max: usize,
+    /// When `Iocp::sweep` last looked.
+    swept: Option<Instant>,
+    /// The pool ran out: no new ones until then.
+    paused_until: Option<Instant>,
+    /// Receives whose data nobody has collected yet.
+    uncollected: usize,
 }
 
 /// Whether an overlapped call that returned `code` ended at once with a
@@ -348,11 +402,18 @@ struct Multi {
     /// The tasks that wait for it: several may receive on one socket, and
     /// each of them is woken when something arrives.
     wakers: Vec<Waker>,
-    /// The zero-byte receive or `AcceptEx` in flight; null if none.
+    /// The receive that waits or `AcceptEx` in flight; null if none.
     pending: *mut Record,
     /// An accept that completed and was not collected yet, or the error
     /// that ended a receive.
     accepted: Option<i32>,
+    /// What a receive into a pool buffer brought, not collected yet.
+    received: Option<RecvBuf>,
+    /// How many bytes the last receive brought.
+    last_len: u32,
+    /// The last look found the socket empty, or emptied it: a receive that
+    /// waits comes next, not one that only looks.
+    empty: bool,
     /// Set by [`Iocp::finish_multi`]: nothing new is started.
     last: bool,
 }
@@ -398,6 +459,9 @@ pub(crate) struct Iocp {
     /// Stream sockets given up while their sends run, each with when it is
     /// closed at the latest (see `close_sock`).
     closing: HashMap<usize, Instant>,
+    direct: Direct,
+    /// Set by `shutdown`: nothing new is started.
+    stopping: bool,
     accept_ex: LPFN_ACCEPTEX,
     connect_ex: LPFN_CONNECTEX,
     recv_msg: LPFN_WSARECVMSG,
@@ -448,6 +512,14 @@ impl Iocp {
             events: vec![unsafe { mem::zeroed() }; BATCH],
             ready: 0,
             registered: HashMap::new(),
+            direct: Direct {
+                records: Vec::new(),
+                max: usize::from(pool.count() / 4),
+                swept: None,
+                paused_until: None,
+                uncollected: 0,
+            },
+            stopping: false,
             pool,
             graveyard: Vec::new(),
             orphans: HashSet::new(),
@@ -671,6 +743,7 @@ impl Iocp {
             holds_close: false,
             reading: false,
             read_shut: false,
+            buffer: None,
             cancel: None,
             accepting: None,
         }))
@@ -1205,6 +1278,9 @@ impl Iocp {
             wakers: Vec::new(),
             pending: ptr::null_mut(),
             accepted: None,
+            received: None,
+            last_len: 0,
+            empty: false,
             last: false,
         }))
     }
@@ -1241,8 +1317,8 @@ impl Iocp {
     /// The reading side of stream `socket` was shut. Windows leaves the
     /// receives that wait on it waiting, where Unix ends them, so they are
     /// cancelled here: a one-off receive then completes with the end of
-    /// the stream (`read_shut`), and the zero-byte receive of the multishot
-    /// receive wakes its readers, whose next read meets the shut side
+    /// the stream (`read_shut`), and the one the multishot receive waits
+    /// with wakes its readers, whose next read meets the shut side
     /// (`WSAESHUTDOWN`) and reports the end of the stream too.
     pub(crate) fn end_reads(&mut self, socket: SOCKET) {
         for slot in self.ops.iter_mut() {
@@ -1267,6 +1343,9 @@ impl Iocp {
             if matches!(rec.state, State::Waiting(_)) {
                 rec.read_shut = true;
             }
+            if let Some(lent) = &mut rec.buffer {
+                lent.stopped = true;
+            }
             if matches!(rec.state, State::Waiting(_) | State::Multi(_)) {
                 Self::cancel(rec);
             }
@@ -1287,6 +1366,10 @@ impl Iocp {
 
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
         let multi = self.multi(key);
+        if let Some(data) = multi.received.take() {
+            self.direct.uncollected -= 1;
+            return MultiPoll::Data(data);
+        }
         if let Some(res) = multi.accepted.take() {
             let accepting = matches!(multi.io, Some(MultiIo::Accept { .. }));
             if !(accepting && connection_gone(res)) {
@@ -1317,7 +1400,7 @@ impl Iocp {
         }
         match io {
             MultiIo::Accept { fd } => self.poll_accept(key, fd, waker),
-            MultiIo::Recv { fd, .. } => self.poll_recv(key, fd, waker),
+            MultiIo::Recv { fd, tcp, .. } => self.poll_recv(key, fd, tcp, waker),
             MultiIo::RecvMsg { fd, hdr } => {
                 // SAFETY: the header of a multishot receive outlives it.
                 let (name_len, control) = unsafe { ((*hdr).namelen, (*hdr).Control.len) };
@@ -1326,84 +1409,343 @@ impl Iocp {
         }
     }
 
-    fn poll_recv(&mut self, key: usize, socket: SOCKET, waker: &Waker) -> MultiPoll {
+    fn poll_recv(&mut self, key: usize, socket: SOCKET, tcp: bool, waker: &Waker) -> MultiPoll {
         if let Err(e) = self.register(socket as HANDLE, true) {
             self.disarm(key);
             return MultiPoll::Item(e);
         }
+        // A Unix socket never waits with a buffer: a receive that does can
+        // miss the end of the stream there (seen with blocking ones, which
+        // wait the same way). It asks before every wait, too.
+        if tcp && self.may_wait_with_buffer() {
+            if let Some(poll) = self.recv_direct(key, socket, waker) {
+                return poll;
+            }
+        }
         // At most twice: a zero-byte receive that completes inside its
         // call says there is data now.
         for _ in 0..2 {
-            let Some((bid, buf, len)) = self.pool.next_free() else {
-                // No pool buffer: the caller waits for one, then arms again.
-                self.disarm(key);
-                return MultiPoll::NeedArm;
-            };
-            // SAFETY: `buf` is a free pool buffer of `len` bytes; the
-            // socket is non-blocking, so the call returns at once.
-            let n = unsafe { recv(socket, buf, len.min(i32::MAX as usize) as i32, 0) };
-            if n > 0 {
-                self.pool.take_next();
-                return MultiPoll::Data(RecvBuf::pooled(self.pool.clone(), bid, 0, n as u32));
-            }
-            if n == 0 {
-                // End of stream: no buffer. Every later poll reports it
-                // again.
-                return MultiPoll::Item(0);
-            }
-            let err = wsa_error();
-            if err == WSAESHUTDOWN {
-                // The reading side was shut here (see `end_reads`): the end
-                // of the stream, as a receive on Unix reports it.
-                return MultiPoll::Item(0);
-            }
-            if err != WSAEWOULDBLOCK {
-                self.disarm(key);
-                return MultiPoll::Item(-err);
+            if !(tcp && self.multi(key).empty) {
+                if let Some(poll) = self.recv_now(key, socket) {
+                    return poll;
+                }
             }
             // Empty: wait with a receive of zero bytes, which holds no
             // buffer.
-            let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
-            let wsabuf = WSABUF {
-                len: 0,
-                buf: ptr::null_mut(),
-            };
-            let (mut transferred, mut flags) = (0u32, 0u32);
-            // SAFETY: a length of 0 touches no memory; the record lives
-            // until its completion.
-            let rc = unsafe {
-                WSARecv(
-                    socket,
-                    &wsabuf,
-                    1,
-                    &mut transferred,
-                    &mut flags,
-                    record.cast(),
-                    None,
-                )
-            };
-            match wsa(rc) {
-                ref r if self.reported_later(socket as HANDLE, r) => {
-                    self.inflight += 1;
-                    let multi = self.multi(key);
-                    multi.pending = record;
-                    multi.wait(waker);
+            match self.wait_empty(key, socket) {
+                Ok(true) => {
+                    self.multi(key).wait(waker);
                     return MultiPoll::Pending;
                 }
-                done => {
-                    // SAFETY: nothing is in flight for this record.
-                    drop(unsafe { Box::from_raw(record) });
-                    if let Err(code) = done {
-                        self.disarm(key);
-                        return MultiPoll::Item(-code);
-                    }
-                    // Data arrived in between: read it.
+                // Data arrived in between: read it.
+                Ok(false) => {}
+                Err(code) => {
+                    self.disarm(key);
+                    return MultiPoll::Item(-code);
                 }
             }
         }
         // Readable twice and empty twice: another reader took the data.
         waker.wake_by_ref();
         MultiPoll::Pending
+    }
+
+    /// Reads what `socket` holds into a pool buffer without waiting; `None`
+    /// if it holds nothing.
+    fn recv_now(&mut self, key: usize, socket: SOCKET) -> Option<MultiPoll> {
+        let Some((bid, buf, len)) = self.pool.next_free() else {
+            // No pool buffer: the caller waits for one, then arms again.
+            self.disarm(key);
+            return Some(MultiPoll::NeedArm);
+        };
+        // SAFETY: `buf` is a free pool buffer of `len` bytes; the socket is
+        // non-blocking, so the call returns at once.
+        let n = unsafe { recv(socket, buf, len.min(i32::MAX as usize) as i32, 0) };
+        if n > 0 {
+            self.pool.take_next();
+            return Some(self.received(key, bid, n as u32, len));
+        }
+        if n == 0 {
+            // End of stream: no buffer. Every later poll reports it again.
+            return Some(MultiPoll::Item(0));
+        }
+        let err = wsa_error();
+        if err == WSAEWOULDBLOCK {
+            return None;
+        }
+        Some(self.recv_failed(key, err))
+    }
+
+    /// Data for the caller: `n` bytes in buffer `bid`, taken from the pool,
+    /// from a receive with room for `room`.
+    fn received(&mut self, key: usize, bid: u16, n: u32, room: usize) -> MultiPoll {
+        let multi = self.multi(key);
+        multi.last_len = n;
+        multi.empty = (n as usize) < room;
+        MultiPoll::Data(RecvBuf::pooled(self.pool.clone(), bid, 0, n))
+    }
+
+    /// A stream receive failed with `err`.
+    fn recv_failed(&mut self, key: usize, err: i32) -> MultiPoll {
+        if err == WSAESHUTDOWN {
+            // The reading side was shut here (see `end_reads`): the end of
+            // the stream, as a receive on Unix reports it.
+            return MultiPoll::Item(0);
+        }
+        self.disarm(key);
+        MultiPoll::Item(-err)
+    }
+
+    /// Starts the receive of zero bytes that waits for data on `socket`.
+    /// `true` if it is in flight, `false` if there is data (or the end of
+    /// the stream) already, or the Winsock error.
+    fn wait_empty(&mut self, key: usize, socket: SOCKET) -> Result<bool, i32> {
+        // Whatever ends the wait, the next look reads.
+        self.multi(key).empty = false;
+        let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
+        let wsabuf = WSABUF {
+            len: 0,
+            buf: ptr::null_mut(),
+        };
+        let (mut transferred, mut flags) = (0u32, 0u32);
+        // SAFETY: a length of 0 touches no memory; the record lives until
+        // its completion.
+        let rc = unsafe {
+            WSARecv(
+                socket,
+                &wsabuf,
+                1,
+                &mut transferred,
+                &mut flags,
+                record.cast(),
+                None,
+            )
+        };
+        let result = wsa(rc);
+        if self.reported_later(socket as HANDLE, &result) {
+            self.inflight += 1;
+            self.multi(key).pending = record;
+            return Ok(true);
+        }
+        // SAFETY: nothing is in flight for this record.
+        drop(unsafe { Box::from_raw(record) });
+        result.map(|()| false)
+    }
+
+    /// Whether one more receive may wait with a pool buffer (see
+    /// [`Direct`]).
+    #[inline]
+    fn may_wait_with_buffer(&mut self) -> bool {
+        if self.direct.records.len() < self.direct.max && self.direct.paused_until.is_none() {
+            return true;
+        }
+        self.make_room()
+    }
+
+    /// [`may_wait_with_buffer`](Self::may_wait_with_buffer) when all are
+    /// taken, or the pool ran out a moment ago.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self) -> bool {
+        if self.direct.max == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(until) = self.direct.paused_until {
+            if now < until {
+                return false;
+            }
+            self.direct.paused_until = None;
+        } else if self.direct.swept.map_or(true, |at| now - at >= DIRECT_IDLE) {
+            self.direct.swept = Some(now);
+            for &record in &self.direct.records {
+                // SAFETY: a record is alive until its completion, which
+                // takes it off the list.
+                let rec = unsafe { &mut *record };
+                let lent = rec.buffer.as_mut().expect("a receive with a buffer");
+                if mem::replace(&mut lent.seen, true) {
+                    Self::take_back(rec);
+                }
+            }
+        }
+        // Those cancelled give their place back when they are reported.
+        self.direct.records.len() < self.direct.max
+    }
+
+    /// Cancels a receive that waits with a buffer. Its completion gives the
+    /// buffer back and has the connection wait without one (see
+    /// `buffer_returned`), unless data came first.
+    fn take_back(rec: &mut Record) {
+        let lent = rec.buffer.as_mut().expect("a receive with a buffer");
+        if !mem::replace(&mut lent.taken_back, true) {
+            Self::cancel(rec);
+        }
+    }
+
+    /// Receives on `socket` into a pool buffer, now or as soon as data
+    /// comes; `None` if there is no buffer, or the kernel will not lock
+    /// one for the wait.
+    fn recv_direct(&mut self, key: usize, socket: SOCKET, waker: &Waker) -> Option<MultiPoll> {
+        let (bid, buf, len) = self.pool.next_free()?;
+        // A connection that brings more than a page at a time gets the
+        // whole buffer.
+        let room = match self.multi(key).last_len as usize {
+            n if n < FIRST_ROOM => len.min(FIRST_ROOM),
+            _ => len.min(i32::MAX as usize),
+        };
+        let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
+        // SAFETY: just made, and no other reference to it exists.
+        unsafe {
+            (*record).buffer = Some(Lent {
+                bid,
+                room: room as u32,
+                place: self.direct.records.len(),
+                seen: false,
+                taken_back: false,
+                stopped: false,
+            });
+        }
+        let wsabuf = WSABUF {
+            len: room as u32,
+            buf,
+        };
+        let (mut transferred, mut flags) = (0u32, 0u32);
+        // SAFETY: `buf` is a free pool buffer of at least `room` bytes. If
+        // the receive stays in flight, the buffer is taken from the pool
+        // below and goes back when the port reports the receive; the pool
+        // outlives that (`shutdown`). The record lives as long.
+        let rc = unsafe {
+            WSARecv(
+                socket,
+                &wsabuf,
+                1,
+                &mut transferred,
+                &mut flags,
+                record.cast(),
+                None,
+            )
+        };
+        let result = wsa(rc);
+        if self.reported_later(socket as HANDLE, &result) {
+            self.inflight += 1;
+            self.pool.take_next();
+            self.direct.records.push(record);
+            let multi = self.multi(key);
+            multi.pending = record;
+            multi.wait(waker);
+            return Some(MultiPoll::Pending);
+        }
+        // SAFETY: nothing is in flight for this record.
+        drop(unsafe { Box::from_raw(record) });
+        match result {
+            // End of stream: no buffer. Every later poll reports it again.
+            Ok(()) if transferred == 0 => Some(MultiPoll::Item(0)),
+            Ok(()) => {
+                self.pool.take_next();
+                Some(self.received(key, bid, transferred, room))
+            }
+            // No room to lock the buffer's pages: wait without one.
+            Err(WSAENOBUFS) => None,
+            Err(code) => Some(self.recv_failed(key, code)),
+        }
+    }
+
+    /// The port reported a receive that waited with a buffer. Leaves the
+    /// data with the operation under `key`, or gives the buffer back.
+    /// `true` if its readers have something to look at.
+    fn buffer_returned(&mut self, key: usize, socket: SOCKET, lent: &Lent, res: i32) -> bool {
+        if res > 0 {
+            let n = res as u32;
+            let data = RecvBuf::pooled(self.pool.clone(), lent.bid, 0, n);
+            let multi = self.multi(key);
+            multi.last_len = n;
+            multi.empty = n < lent.room;
+            multi.received = Some(data);
+            self.direct.uncollected += 1;
+            return true;
+        }
+        self.pool.release(lent.bid);
+        // The next look reads the end of the stream again.
+        self.multi(key).empty = false;
+        if res == 0 {
+            return true;
+        }
+        if res != -(ERROR_OPERATION_ABORTED as i32) {
+            self.multi(key).accepted = Some(res);
+            return true;
+        }
+        // Cancelled: for its buffer, to wait on without one, or to end the
+        // wait, which the readers look into.
+        let go_on = lent.taken_back && !lent.stopped && !self.stopping;
+        !(go_on && self.wait_empty(key, socket) == Ok(true))
+    }
+
+    /// Takes a record that the port reported off the list of receives that
+    /// wait with a buffer.
+    fn leave_direct(&mut self, place: usize) {
+        self.direct.records.swap_remove(place);
+        if let Some(&moved) = self.direct.records.get(place) {
+            // SAFETY: a record is alive until its completion, which takes
+            // it off the list.
+            let rec = unsafe { &mut *moved };
+            rec.buffer.as_mut().expect("a receive with a buffer").place = place;
+        }
+    }
+
+    /// Stops the stream receive `key` if it waits with a buffer, which
+    /// would take data from the socket that its owner wants to read
+    /// otherwise (`recv_into`): `true` while it is still in the kernel. Its
+    /// completion then wakes `waker`; poll again for what it brought.
+    pub(crate) fn stop_recv(&mut self, key: usize, waker: &Waker) -> bool {
+        let multi = self.multi(key);
+        if multi.pending.is_null() {
+            return false;
+        }
+        // SAFETY: a pending record is alive until its completion.
+        let rec = unsafe { &mut *multi.pending };
+        let Some(lent) = &mut rec.buffer else {
+            return false;
+        };
+        lent.stopped = true;
+        multi.wait(waker);
+        Self::cancel(rec);
+        true
+    }
+
+    /// The data of a stream receive that nobody has collected yet.
+    pub(crate) fn take_received(&mut self, key: usize) -> Option<RecvBuf> {
+        let data = self.multi(key).received.take()?;
+        self.direct.uncollected -= 1;
+        Some(data)
+    }
+
+    /// The pool has no buffer left: moves data nobody has collected yet to
+    /// the heap, and takes back the buffers of the receives that wait with
+    /// one, which come when the kernel has let go of them.
+    pub(crate) fn evacuate(&mut self) {
+        if self.direct.max == 0 {
+            return;
+        }
+        self.direct.paused_until = Some(Instant::now() + DIRECT_IDLE);
+        for &record in &self.direct.records {
+            // SAFETY: a record is alive until its completion, which takes
+            // it off the list.
+            Self::take_back(unsafe { &mut *record });
+        }
+        if self.direct.uncollected == 0 {
+            return;
+        }
+        for slot in self.ops.iter_mut() {
+            if let Slot::Multi(Multi {
+                received: Some(data),
+                ..
+            }) = slot
+            {
+                if data.is_pooled() {
+                    *data = RecvBuf::heap(data.to_vec());
+                }
+            }
+        }
     }
 
     /// The next datagram of `socket`, in front of it the header and the
@@ -1691,6 +2033,9 @@ impl Iocp {
             // SAFETY: a socket this driver accepted and still owns.
             unsafe { closesocket(socket as SOCKET) };
         }
+        if multi.received.is_some() {
+            self.direct.uncollected -= 1;
+        }
         if !multi.pending.is_null() {
             // SAFETY: a pending record is alive until its completion.
             let rec = unsafe { &mut *multi.pending };
@@ -1834,6 +2179,10 @@ impl Iocp {
                 -err
             }
         };
+        let lent = rec.buffer.take();
+        if let Some(lent) = &lent {
+            self.leave_direct(lent.place);
+        }
         match mem::replace(&mut rec.state, State::Done(res)) {
             State::Waiting(waker) => {
                 if res >= 0 {
@@ -1850,6 +2199,9 @@ impl Iocp {
                 // Nobody waits. The resources go now that the kernel is
                 // done with them, outside the driver (`park` returns them).
                 self.graveyard.extend(data);
+                if let Some(lent) = lent {
+                    self.pool.release(lent.bid);
+                }
                 self.orphans.remove(&(record as usize));
                 if rec.holds_close {
                     self.send_finished(rec.handle as usize);
@@ -1876,6 +2228,12 @@ impl Iocp {
                 if let Some(res) = accepted {
                     multi.accepted = Some(res);
                 }
+                if let Some(lent) = lent {
+                    if !self.buffer_returned(key, record.handle as SOCKET, &lent, res) {
+                        return;
+                    }
+                }
+                let multi = self.multi(key);
                 for waker in multi.wakers.drain(..) {
                     waker.wake();
                 }
@@ -1889,6 +2247,7 @@ impl Iocp {
     /// Cancels what is left and waits for it. `false` means the kernel may
     /// still use the driver's memory: the caller must leak it.
     pub(crate) fn shutdown(&mut self) -> bool {
+        self.stopping = true;
         // Completions that `has_completions` collected and nobody
         // processed: the waits below would overwrite them.
         for i in 0..mem::take(&mut self.ready) {

@@ -1088,6 +1088,12 @@ impl RecvBuf {
         Self { inner: Inner::Eof }
     }
 
+    /// Whether the data is in a buffer of the pool.
+    #[cfg(windows)]
+    pub(crate) fn is_pooled(&self) -> bool {
+        matches!(self.inner, Inner::Pooled(..))
+    }
+
     /// `true` for the end-of-stream marker [`eof`](Self::eof) makes.
     #[cfg(feature = "unstable-record")]
     pub(crate) fn is_eof(&self) -> bool {
