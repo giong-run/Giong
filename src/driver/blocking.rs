@@ -25,11 +25,11 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::runtime::lock;
 
@@ -50,12 +50,25 @@ const STALL: Duration = Duration::from_millis(100);
 /// How long a thread waits for work before it ends.
 const IDLE: Duration = Duration::from_secs(10);
 
+/// How many threads that ran out of work look for more for [`LOOK`] before
+/// they sleep. A file operation whose data is cached takes less than one
+/// microsecond, and waking a thread for the next takes macOS five, of which
+/// the worker that asks pays two. epoll reads what is cached without a
+/// thread (`driver::read_cached`), so there a job is worth a wake-up.
+const LOOKERS: usize = if cfg!(target_os = "macos") { 2 } else { 0 };
+
+/// How long such a thread looks: about what waking it would cost.
+const LOOK: Duration = Duration::from_micros(5);
+
 type Job = Box<dyn FnOnce() + Send>;
 
 struct State {
     jobs: VecDeque<Job>,
     threads: usize,
+    /// Asleep, or told to wake up.
     idle: usize,
+    /// Awake with nothing to do, and looking for a job (see [`LOOKERS`]).
+    looking: usize,
     /// Jobs finished so far, so that the watcher can tell stuck threads
     /// from busy ones.
     done: u64,
@@ -66,32 +79,53 @@ struct State {
 struct Pool {
     state: Mutex<State>,
     work: Condvar,
+    /// Counts the jobs left to the threads that look, which watch it.
+    news: AtomicU32,
+    /// [`LOOKERS`], but for tests.
+    lookers: usize,
+}
+
+impl Pool {
+    fn new(lookers: usize) -> Self {
+        Pool {
+            state: Mutex::new(State {
+                jobs: VecDeque::new(),
+                threads: 0,
+                idle: 0,
+                looking: 0,
+                done: 0,
+                watching: false,
+            }),
+            work: Condvar::new(),
+            news: AtomicU32::new(0),
+            lookers,
+        }
+    }
 }
 
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        state: Mutex::new(State {
-            jobs: VecDeque::new(),
-            threads: 0,
-            idle: 0,
-            done: 0,
-            watching: false,
-        }),
-        work: Condvar::new(),
-    })
+    POOL.get_or_init(|| Pool::new(LOOKERS))
 }
 
 /// Runs `job` on a blocking thread, or on the calling thread if no thread
 /// can be started and none exists.
 pub(super) fn spawn(job: Job) {
-    let pool = pool();
+    spawn_on(pool(), job);
+}
+
+fn spawn_on(pool: &'static Pool, job: Job) {
     let mut state = lock(&pool.state);
     state.jobs.push_back(job);
     // Each queued job needs a thread of its own. An idle thread is counted
     // as idle until it runs again, so jobs queued before it wakes up must not
-    // all count on it: one that blocks would hold up the rest.
-    if state.jobs.len() <= state.idle {
+    // all count on it: one that blocks would hold up the rest. The same goes
+    // for a thread that looks: it takes one job before it sleeps or blocks.
+    if state.jobs.len() <= state.looking {
+        pool.news.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if state.jobs.len() <= state.idle + state.looking {
         drop(state);
         pool.work.notify_one();
         return;
@@ -104,7 +138,7 @@ pub(super) fn spawn(job: Job) {
             drop(state);
             let started = crate::runtime::spawn_helper(
                 thread::Builder::new().name("giong-blocking-watch".into()),
-                || watch(self::pool()),
+                move || watch(pool),
             );
             if started.is_err() {
                 lock(&pool.state).watching = false;
@@ -140,12 +174,27 @@ fn start(pool: &'static Pool) -> bool {
 
 fn work(pool: &'static Pool) {
     let mut state = lock(&pool.state);
+    // A thread that has just looked, or slept, for nothing sleeps.
+    let mut look = false;
     loop {
         if let Some(job) = state.jobs.pop_front() {
             drop(state);
             job();
             state = lock(&pool.state);
             state.done += 1;
+            look = true;
+            continue;
+        }
+        if look && state.looking < pool.lookers {
+            look = false;
+            state.looking += 1;
+            // Read under the lock: a job that comes from here on changes it.
+            let seen = pool.news.load(Ordering::Relaxed);
+            drop(state);
+            look_for_news(pool, seen);
+            state = lock(&pool.state);
+            state.looking -= 1;
+            // Whatever ended the look, a job left to it is still there.
             continue;
         }
         state.idle += 1;
@@ -157,6 +206,22 @@ fn work(pool: &'static Pool) {
         state.idle -= 1;
         if timeout.timed_out() && state.jobs.is_empty() {
             state.threads -= 1;
+            return;
+        }
+    }
+}
+
+/// Returns once [`Pool::news`] is no longer `seen`, or after [`LOOK`].
+fn look_for_news(pool: &Pool, seen: u32) {
+    let start = Instant::now();
+    loop {
+        for _ in 0..32 {
+            if pool.news.load(Ordering::Relaxed) != seen {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() >= LOOK {
             return;
         }
     }
@@ -180,7 +245,7 @@ fn watch(pool: &'static Pool) {
             // a few jobs behind stuck ones wait one stall, not one each; at
             // most as many as run already, so that a long queue on a slow
             // but working disk grows the pool by doubling, not in one step.
-            let more = (state.jobs.len().saturating_sub(state.idle))
+            let more = (state.jobs.len().saturating_sub(state.idle + state.looking))
                 .min(state.threads.max(1))
                 .min(LIMIT.saturating_sub(state.threads));
             state.threads += more;
@@ -315,5 +380,50 @@ impl Cancel {
 
     pub(super) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// With threads that look for work before they sleep, every job runs,
+    /// whenever it comes, and none waits behind one that blocks.
+    #[test]
+    fn a_thread_that_looks_for_work_takes_every_job_left_to_it() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new(2)));
+        let (tell, told) = mpsc::channel();
+        let rounds = if cfg!(miri) { 20 } else { 5_000 };
+        let mut seed = 0x2545_f491_u32;
+        for round in 0..rounds {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let jobs = 1 + seed as usize % 4;
+            // All of them hold their thread until all of them have started.
+            let started = Arc::new(std::sync::Barrier::new(jobs));
+            for _ in 0..jobs {
+                let (tell, started) = (tell.clone(), started.clone());
+                spawn_on(
+                    pool,
+                    Box::new(move || {
+                        started.wait();
+                        tell.send(()).unwrap();
+                    }),
+                );
+            }
+            for _ in 0..jobs {
+                told.recv_timeout(Duration::from_secs(20))
+                    .unwrap_or_else(|_| panic!("round {round}: a job was left behind"));
+            }
+            // Up to twice the time a thread looks.
+            let pause = Duration::from_nanos(u64::from(seed >> 8) % 10_000);
+            let start = Instant::now();
+            while start.elapsed() < pause {
+                std::hint::spin_loop();
+            }
+        }
+        assert!(lock(&pool.state).jobs.is_empty());
     }
 }
