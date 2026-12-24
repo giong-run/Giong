@@ -2655,18 +2655,21 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             slot.allow_idle();
         }
 
-        // The client's preface, within the request timeout.
-        let preface_deadline = Instant::now() + cfg.request_timeout;
-        while input.len() < PREFACE.len() {
-            if !PREFACE.starts_with(&input) {
-                break;
-            }
-            let left = preface_deadline.saturating_duration_since(Instant::now());
-            // On the heap, like the write below: over TLS this receive is
-            // larger than any state of the loop that follows.
-            match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
-                Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
-                _ => return,
+        // The client's preface, within the request timeout. In a block, or the
+        // deadline would take 16 bytes for as long as the connection lives.
+        {
+            let preface_deadline = Instant::now() + cfg.request_timeout;
+            while input.len() < PREFACE.len() {
+                if !PREFACE.starts_with(&input) {
+                    break;
+                }
+                let left = preface_deadline.saturating_duration_since(Instant::now());
+                // On the heap, like the write below: over TLS this receive is
+                // larger than any state of the loop that follows.
+                match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
+                    Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
+                    _ => return,
+                }
             }
         }
         if !input.starts_with(PREFACE) {
