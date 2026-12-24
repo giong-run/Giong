@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.37] - 2026-12-24
+
 This release fixes three faults of `giong-quic` servers, HTTP/3 included, two of them security
 holes: take it soon if you serve either. One client could hold all 1,024 places for new
 connections for as long as it liked, and keep everyone else out: a handshake now has 30 seconds,
@@ -21,6 +23,76 @@ the default of 30 seconds, one that read a 12 MB answer at 40 KB/s lost it after
 mcp` and `giong-mcp` speak MCP 2026-07-28 beside the versions before it. And the gateway's job
 queue measures a first batch before it takes batches for the cheaper way, where the provider's
 prompt cache could make the realtime lane cheaper.
+
+### Added
+
+- **giong-cli**: `giong mcp` speaks MCP 2026-07-28, the version without an `initialize`
+  handshake, beside 2025-06-18 and older. An agent that speaks only the new version could not
+  use it before.
+- **giong-mcp**: speaks MCP 2026-07-28, the version without an `initialize` handshake, beside
+  2025-11-25, 2025-06-18 and 2025-03-26 on the same address. A client that speaks only the new
+  version could not connect before. `server/discover`, `tools/list` and `tools/call` answer as
+  that version asks, and a request whose `Mcp-*` headers do not say what its body says is
+  refused.
+
+### Changed
+
+- **giong-gateway**: `Jobs` no longer takes it that a batch reads nothing from the provider's
+  prompt cache. Where the realtime lane with the cache would cost less than such a batch, a
+  quarter of the jobs (16 to 1,000) now goes in a first batch, and the rest waits for it and
+  takes the lane that cost less. Measured at Anthropic, a batch that read from the cache cost
+  less than half of the realtime lane the run would have taken. Only with the feature `jobs`,
+  `Backend::batch` and `Model::price`.
+- **giong-mcp**: a request with more than one `MCP-Protocol-Version` header, or one that is not
+  ASCII, gets `400` with `-32020`. Of several, the first one counted before.
+- **giong-mcp**: a request with an `MCP-Protocol-Version` the server does not speak still gets
+  `400`, now with a JSON-RPC error (`-32022`) that lists the versions it does speak, instead of
+  `{"error": "unsupported MCP-Protocol-Version"}`.
+- **giong-quic**: endpoints of one `ServerConfig` at several addresses have a stateless reset
+  key each. `ServerConfig::stateless_reset_key` is that of the first address bound, the others
+  are made from it and from how many addresses came before: bind them in the same order on
+  every server that shares the key, and after a restart. See Security below.
+
+### Fixed
+
+- **giong-http**: `Server::write_timeout` no longer cuts off a client that reads slowly but
+  steadily over TCP on Linux. The server took the socket becoming writable for the sign that
+  the client had taken something, and Linux reports that only once about a third of what the
+  socket holds has gone, which can be more than a megabyte. With the default of 30 seconds, a
+  client that read a 12 MB answer at 40 KB/s lost it after 5.5 MB. Before a write is given up,
+  the server now asks the kernel what the client has acknowledged, over HTTP/1.1 and HTTP/2,
+  plain and TLS, and so does the HTTP/2 client for what it uploads. Where the system keeps no
+  such count (macOS, Windows, gVisor), only the socket's own news counts, as before: there a
+  client slow enough can still lose its answer. A client that takes nothing is dropped up to an
+  eighth of the timeout later than before. The timeout sets no minimum rate, as documented: a
+  client that takes a few bytes within each one now keeps its connection, where it could lose
+  it before. `Server::max_connections_per_ip` limits how many of those one client can have
+  ([#1105](https://github.com/giong-run/Giong/issues/1105)).
+- **giong-quic**: a service may bind its new `Endpoint` before it drops the old one on the
+  same worker. The kernel spreads the old one's clients over both sockets, and the new
+  endpoint answered their packets with a stateless reset, which cut about half of the live
+  connections of a server with one worker. The old endpoint also refused new clients for as
+  long as its last connections went on. Connection IDs now say which of a worker's endpoints
+  they belong to, each passes on what is the other's, and a closed endpoint passes new clients
+  on to an open one.
+
+### Security
+
+- **giong-http**: the client's error for a URL it cannot use (E1101) no longer repeats a user
+  name and password written in the URL: it shows `https://***@host/`. Such errors often end up
+  in logs.
+- **giong-quic**: one client can no longer keep all others out of a server. An endpoint holds
+  1,024 connections its application has not accepted yet, handshakes included, and refused
+  every client past them. Each packet of an unfinished handshake started its idle timeout
+  again, so one machine could hold every place for as long as it liked. A handshake now has 30
+  seconds, whatever the client sends. When no place is free, a connection that is over gives
+  way first, then one of the address or network that holds the most places, then a handshake
+  more than three seconds old. This is in the default engine; the native one
+  (`unstable-native-quic`) does not have it yet.
+- **giong-quic**: endpoints of one `ServerConfig` bound to different addresses no longer give
+  away each other's stateless reset tokens. Who saw a client's packets could send one to
+  another address of the server and use the answer to end the connection (RFC 9000, section
+  21.11).
 
 ## [1.6.36] - 2026-12-24
 
@@ -7772,7 +7844,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.36...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.37...HEAD
+[1.6.37]: https://github.com/giong-run/Giong/compare/v1.6.36...v1.6.37
 [1.6.36]: https://github.com/giong-run/Giong/compare/v1.6.35...v1.6.36
 [1.6.35]: https://github.com/giong-run/Giong/compare/v1.6.34...v1.6.35
 [1.6.34]: https://github.com/giong-run/Giong/compare/v1.6.33...v1.6.34
