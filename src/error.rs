@@ -206,6 +206,15 @@ codes! {
     /// task on the worker waited. Reported on stderr and in
     /// [`Handle::hangs`](crate::Handle::hangs), never returned as an error.
     WorkerBlocked = 27, TimedOut, "a worker was blocked";
+    /// A task waited for a lock, a permit or a channel's free slot of
+    /// [`giong::sync`](crate::sync) longer than the wait guard's threshold
+    /// ([`Builder::wait_guard`](crate::Builder::wait_guard)), and the guard
+    /// found why: it was handed to a future that nobody polls, the task holds
+    /// the lock itself, tasks wait for each other in a circle, or the lock is
+    /// held or taken for too long. Reported on stderr and in
+    /// [`Handle::stuck_waits`](crate::Handle::stuck_waits), never returned as
+    /// an error.
+    WaitStuck = 29, TimedOut, "a task was stuck waiting for a lock";
 
     // -------------------------------------------------------------- macOS
     /// macOS had no network buffer for a send or connect (`ENOBUFS`), for

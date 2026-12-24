@@ -52,6 +52,7 @@ when it is no longer raised.
 | [GIONG-E0025](E0025.md) | `ScopeCancelled` | the scope was cancelled |
 | [GIONG-E0026](E0026.md) | `ScopeAlreadyRunning` | the scope is already running |
 | [GIONG-E0027](E0027.md) | `WorkerBlocked` | a worker was blocked |
+| [GIONG-E0029](E0029.md) | `WaitStuck` | a task was stuck waiting for a lock |
 | [GIONG-E0040](E0040.md) | `RecordFailed` | the recording could not be written |
 | [GIONG-E0041](E0041.md) | `RecordingInvalid` | not a recording giong can read |
 | [GIONG-E0042](E0042.md) | `ReplayDiverged` | the replay diverged from the recording |

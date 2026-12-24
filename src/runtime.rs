@@ -2796,13 +2796,22 @@ impl Builder {
     }
 
     /// Reports tasks that wait in [`giong::sync`](crate::sync) for `after`
-    /// or longer, with the reason. Off by default. **A prototype: the name
-    /// and the shape of the reports may change.**
+    /// or longer, with the reason. Off by default.
     ///
-    /// A thread of the runtime, `giong-wait-guard`, looks four times per
-    /// `after` and writes one JSON line on stderr per stuck lock, and
-    /// another when nobody is stuck there any more;
-    /// [`Handle::stuck_waits`] lists the last ones. `cause` is one of:
+    /// No thread is blocked and no task computes while a task waits for a
+    /// lock that never comes, so the [hang guard](Self::hang_guard) sees
+    /// nothing. A thread of the runtime, `giong-wait-guard`, looks four times
+    /// per `after` and writes one JSON line on stderr per stuck lock, and
+    /// another when nobody is stuck there any more:
+    ///
+    /// ```json
+    /// {"giong":"stuck-wait","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":5003,"worker":0,"task":"src/main.rs:40:9","waiters":1,"value":"my_app::Cache","holder":{"worker":0,"task":"src/main.rs:40:9","same_task":true},"fix":"...","docs":"..."}
+    /// {"giong":"stuck-wait-end","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":9120,"worker":0,"task":"src/main.rs:40:9"}
+    /// ```
+    ///
+    /// [`Handle::stuck_waits`] lists the last ones, and giong-mcp's
+    /// `overview` shows them. `cause` is one of
+    /// ([`GIONG-E0029`](crate::error::Code::WaitStuck)):
     ///
     /// - `not-polled`, a *futurelock*: the lock, the permit or the free slot
     ///   of a bounded channel was handed to a future that its task keeps and
@@ -2819,7 +2828,11 @@ impl Builder {
     ///
     /// `after` is at least 20 ms and at most ten minutes; `Duration::ZERO`
     /// turns the guard off. Choose more than the longest time the program
-    /// means to hold a lock; 5 seconds suits most services.
+    /// means to hold a lock; 5 seconds suits most services. While the guard
+    /// runs, a worker notes which task it polls (some 35 instructions per
+    /// turn of its loop, and a few per poll) and a wait that queues is entered
+    /// in a list that all workers share (some 450 instructions); a lock taken
+    /// at once costs what it does without a guard.
     ///
     /// ```no_run
     /// # fn main() -> std::io::Result<()> {
@@ -4146,6 +4159,24 @@ impl Handle {
     /// The waits the runtime's wait guard has reported (see
     /// [`Builder::wait_guard`]), oldest first: the last 32, those in
     /// progress included. Empty without a wait guard.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// let rt = giong::Builder::new()
+    ///     .wait_guard(Duration::from_secs(5))
+    ///     .build()?;
+    /// let handle = rt.handle();
+    /// rt.run(|_| async {
+    ///     giong::shutdown_signal().await;
+    /// })?;
+    /// for wait in handle.stuck_waits() {
+    ///     println!("{:?} waited {:?} for {:?}: {:?}", wait.task, wait.waited, wait.on, wait.cause);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn stuck_waits(&self) -> Vec<observe::StuckWait> {
         self.rt.waits.list()
     }

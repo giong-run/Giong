@@ -26,12 +26,14 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{Location, WorkerState};
+use crate::error::Code;
 use crate::runtime::{self, RuntimeShared};
 
 /// The shortest threshold the guard takes.
@@ -207,8 +209,36 @@ struct Entry {
     since: Instant,
 }
 
+/// Hashes the registry's keys, an address and a count, with one
+/// multiplication each: nobody outside the process chooses them.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b.into());
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        // The high half of the product goes into the low bits, which choose
+        // the bucket.
+        let mixed = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
 struct Registry {
-    waits: Option<HashMap<(usize, u64), Entry>>,
+    waits: Option<HashMap<(usize, u64), Entry, BuildHasherDefault<KeyHasher>>>,
     next: u64,
 }
 
@@ -254,7 +284,7 @@ fn enter(key: (usize, u64), lock: usize, label: Option<Label>, grant: Grant, pla
     reg.next += 1;
     if reg
         .waits
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(HashMap::default)
         .insert(key, entry)
         .is_none()
     {
@@ -822,8 +852,9 @@ fn ask(rt: &RuntimeShared, worker: usize, tag: usize) -> Option<Location> {
 /// The JSON line that reports `wait`.
 fn line(wait: &StuckWait) -> String {
     let mut line = format!(
-        "{{\"giong\":\"stuck-wait\",\"cause\":\"{}\",\"on\":\"{}\",\"waited_ms\":{},\
-         \"worker\":{},\"task\":{},\"waiters\":{}",
+        "{{\"giong\":\"stuck-wait\",\"code\":\"{}\",\"cause\":\"{}\",\"on\":\"{}\",\
+         \"waited_ms\":{},\"worker\":{},\"task\":{},\"waiters\":{}",
+        Code::WaitStuck,
         wait.cause.name(),
         wait.on.name(),
         wait.waited.as_millis(),
@@ -845,16 +876,18 @@ fn line(wait: &StuckWait) -> String {
     }
     let _ = write!(
         line,
-        ",\"fix\":{}}}",
-        crate::sandbox::json_string(wait.cause.fix())
+        ",\"fix\":{},\"docs\":{}}}",
+        crate::sandbox::json_string(wait.cause.fix()),
+        crate::sandbox::json_string(&Code::WaitStuck.url()),
     );
     line
 }
 
 fn ended_line(wait: &StuckWait) -> String {
     format!(
-        "{{\"giong\":\"stuck-wait-end\",\"cause\":\"{}\",\"on\":\"{}\",\"waited_ms\":{},\
-         \"worker\":{},\"task\":{}}}",
+        "{{\"giong\":\"stuck-wait-end\",\"code\":\"{}\",\"cause\":\"{}\",\"on\":\"{}\",\
+         \"waited_ms\":{},\"worker\":{},\"task\":{}}}",
+        Code::WaitStuck,
         wait.cause.name(),
         wait.on.name(),
         wait.waited.as_millis(),
@@ -869,5 +902,60 @@ fn place(task: Option<Location>) -> String {
             crate::sandbox::json_string(&format!("{}:{}:{}", l.file(), l.line(), l.column()))
         }
         None => "null".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stuck(value: Option<&'static str>, holder: Option<WaitHolder>) -> StuckWait {
+        StuckWait {
+            on: WaitKind::Mutex,
+            value,
+            worker: 2,
+            task: None,
+            began: SystemTime::UNIX_EPOCH,
+            waited: Duration::from_millis(5003),
+            ended: false,
+            waiters: 4,
+            cause: WaitCause::Held,
+            holder,
+        }
+    }
+
+    #[test]
+    fn a_report_is_one_json_line() {
+        let holder = WaitHolder {
+            worker: 1,
+            task: None,
+            same_task: false,
+        };
+        let line = line(&stuck(Some("alloc::string::String"), Some(holder)));
+        assert!(!line.contains('\n'));
+        assert!(
+            line.starts_with(
+                "{\"giong\":\"stuck-wait\",\"code\":\"GIONG-E0029\",\"cause\":\"held\",\
+                 \"on\":\"Mutex::lock\",\"waited_ms\":5003,\"worker\":2,\"task\":null,\
+                 \"waiters\":4,\"value\":\"alloc::string::String\",\
+                 \"holder\":{\"worker\":1,\"task\":null,\"same_task\":false},\"fix\":\"the holder"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with("E0029.md\"}"), "{line}");
+        assert_eq!(
+            ended_line(&stuck(None, None)),
+            "{\"giong\":\"stuck-wait-end\",\"code\":\"GIONG-E0029\",\"cause\":\"held\",\
+             \"on\":\"Mutex::lock\",\"waited_ms\":5003,\"worker\":2,\"task\":null}"
+        );
+    }
+
+    #[test]
+    fn a_tag_names_its_worker_and_task() {
+        let (a, b) = (worker_part(1) | 7, worker_part(2) | 7);
+        assert!(names(a, 7) && !names(a, 8));
+        assert!(elsewhere(a, b) && !elsewhere(a, worker_part(1) | NO_TASK));
+        // A thread that is no worker's shares its lock with nobody.
+        assert!(elsewhere(a, 0));
     }
 }

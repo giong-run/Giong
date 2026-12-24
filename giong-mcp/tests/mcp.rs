@@ -506,6 +506,54 @@ fn hangs_the_guard_reported_are_in_the_overview() {
 }
 
 #[test]
+fn stuck_waits_the_guard_reported_are_in_the_overview() {
+    let builder = giong::Builder::new().wait_guard(Duration::from_millis(50));
+    with_service_on(builder, open(), |addr, handle| {
+        // A task that waits for a lock it holds, until it is aborted.
+        let line = line!() + 1;
+        let stuck = handle.spawn_on(1, || async {
+            let lock = giong::sync::Mutex::new(7_u32);
+            let _first = lock.lock().await;
+            let _second = lock.lock().await;
+        });
+        let ask = |done: &dyn Fn(&Value) -> bool| {
+            let start = std::time::Instant::now();
+            loop {
+                let o = tool(addr, "overview", json!({}));
+                if done(&o) || start.elapsed() > Duration::from_secs(10) {
+                    return o;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let place = format!("{}:{line}:", file!());
+        let o = ask(&|o| !o["stuck_waits"][0].is_null());
+        let waits = o["stuck_waits"].as_array().unwrap();
+        assert_eq!(waits.len(), 1, "{o}");
+        let w = &waits[0];
+        assert_eq!(w["cause"], "own-task", "{o}");
+        assert_eq!(w["on"], "Mutex::lock", "{o}");
+        assert_eq!(w["value"], "u32", "{o}");
+        assert_eq!(w["worker"], 1, "{o}");
+        assert_eq!(w["ended"], false, "{o}");
+        assert!(w["task"].as_str().unwrap().contains(&place), "{o}");
+        assert_eq!(w["holder"]["same_task"], true, "{o}");
+        assert_eq!(w["holder"]["task"], w["task"], "{o}");
+        let warnings = not_about_the_driver(&o);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("the wait guard reported 1 stuck wait(s)")),
+            "{o}"
+        );
+
+        stuck.abort();
+        let o = ask(&|o| o["stuck_waits"][0]["ended"] == true);
+        assert_eq!(o["stuck_waits"][0]["ended"], true, "{o}");
+    });
+}
+
+#[test]
 fn the_memory_limit_and_its_stage_are_in_the_overview() {
     // One page: less than the process holds, so the runtime refuses new
     // work at once; giong-mcp's own server keeps answering.

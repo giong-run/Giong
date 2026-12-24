@@ -227,7 +227,7 @@ To find out why a giong service is slow, stuck or leaking, ask it rather than gu
 `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` (16 characters or more), and connect with
 `claude mcp add --transport http giong http://127.0.0.1:7777/mcp --header "Authorization: Bearer $GIONG_MCP_TOKEN"`.
 Tools: `overview` (memory, threads, open descriptors, container limits and why this many
-workers, the hang guard's reports, the memory limit's stage, warnings such as a blocked
+workers, the hang and wait guards' reports, the memory limit's stage, warnings such as a blocked
 worker), `workers`, `tasks` (live tasks by the line that
 spawned them), `sources` (database pools, giong-gateway's models and engines), `profile` (where the workers spent a time window)
 and `slow_requests` (per route, where the time of the slowest requests went: pool waits,

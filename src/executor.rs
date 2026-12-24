@@ -1424,10 +1424,13 @@ impl Worker {
     /// test for all of them.
     #[inline(never)]
     fn run_long_or_measured(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
-        // The slot and nothing else: no other mode to look at. Both calls
-        // are tail calls, so that this test is all a turn pays here.
+        // The slot, or a wait guard, and nothing else: no other mode to look
+        // at. The calls are tail calls, so that these tests are all a turn
+        // pays here.
         if mode == runtime::LIFO_SLOT {
             self.run_lifo_turn(poll_main, budget);
+        } else if mode == runtime::WATCHING {
+            self.run_watched_turn(poll_main, budget);
         } else {
             self.run_modes(poll_main, mode, budget);
         }
@@ -1441,8 +1444,15 @@ impl Worker {
         self.run_lifo::<false, false, false>(poll_main, 0, budget);
     }
 
+    /// [`run_batch`](Self::run_batch) for a turn with a wait guard and no
+    /// other mode.
+    #[inline(never)]
+    fn run_watched_turn(&self, poll_main: &mut dyn FnMut(), budget: usize) {
+        self.run_batch::<true, false, false, false, 0>(poll_main, runtime::WATCHING, budget);
+    }
+
     /// [`run_long_or_measured`](Self::run_long_or_measured) for every mode
-    /// but the slot alone.
+    /// but the slot or a wait guard alone.
     #[inline(never)]
     fn run_modes(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
         // With `Builder::max_send_delay`, in a turn of several tasks a long
