@@ -8,6 +8,22 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+A connection that waits for long on io_uring now takes 600 bytes less, whoever reads it. 1.6.34
+did this for the idle connections that `giong-http` parks and for silent WebSockets; now the
+driver finds the others by itself: HTTP/2 and gRPC connections, and every `TcpStream` or
+`UnixStream` read with `recv`. A stream that has waited 15 to 30 seconds waits in the kernel with
+a poll request instead of a receive. With 8,000 idle connections a plain TCP connection takes 904
+bytes in all, process and kernel together, instead of 1,503 (epoll: 776), and an HTTP/2
+connection 2,686 instead of 3,285 (epoll: 2,557). There is nothing to turn on, no timer for each
+connection, and an idle worker still sleeps. The price is CPU, for connections with long pauses
+only: 5 to 7 µs more for a request that ends such a pause, and 6 to 12 µs once, the first time.
+When 8,000 connections went to rest together, the median request of the busy ones beside them
+took about 2 µs longer, and the p99 about 30 µs, for half a second. Connections that receive
+something at least every 15 seconds cost what they did. Above about 16,000 connections per worker
+some keep the receive, and Linux 6.0 and 6.1.0 to 6.1.6, which can lose a poll request, wait as
+before. The rest is tests: those that took a short sleep for a pause of the worker now wait for
+the pause itself.
+
 ## [1.6.35] - 2026-12-23
 
 `giong-gateway` gets a queue for AI work in bulk: `Jobs`, behind the new cargo feature `jobs`,
