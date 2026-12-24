@@ -81,6 +81,8 @@ struct Mock {
     /// The next results end after this many lines, as if that was all.
     cut_results: Cell<Option<usize>>,
     held: Cell<usize>,
+    /// Batches read nothing from the prompt cache.
+    no_cache_in_batches: Cell<bool>,
 }
 
 impl Mock {
@@ -108,6 +110,7 @@ impl Mock {
             hold_results: Cell::new(None),
             cut_results: Cell::new(None),
             held: Cell::new(0),
+            no_cache_in_batches: Cell::new(false),
         })
     }
 
@@ -162,6 +165,15 @@ impl Mock {
         id
     }
 
+    /// What an answer in a batch is charged for.
+    fn bill(&self, mut t: Tokens) -> Tokens {
+        if self.no_cache_in_batches.get() {
+            t = tokens(t.input + t.cache_write + t.cache_read, 0, 0, t.output);
+        }
+        self.billed.borrow_mut().push((Lane::Batch, t));
+        t
+    }
+
     /// Works on the items of `b`, all of them or the first ones.
     fn finish(&self, b: &mut MockBatch, worked_on: usize) {
         b.ended = true;
@@ -174,7 +186,7 @@ impl Mock {
             } else {
                 match (self.work)(request) {
                     Outcome::Message(text, t) => {
-                        self.billed.borrow_mut().push((Lane::Batch, t));
+                        let t = self.bill(t);
                         format!(r#"{{"type":"succeeded","message":{}}}"#, message(&text, t))
                     }
                     Outcome::Error(kind) => format!(
@@ -347,8 +359,7 @@ impl Mock {
         for (id, request) in b.items.iter().take(worked_on).rev() {
             let (file, rest) = match (self.work)(request) {
                 Outcome::Message(text, t) => {
-                    self.billed.borrow_mut().push((Lane::Batch, t));
-                    let body = completion(&text, t);
+                    let body = completion(&text, self.bill(t));
                     (
                         0,
                         format!(
@@ -1181,38 +1192,269 @@ fn a_batch_has_jobs_due_within_an_hour_and_32_mib_at_most() {
     });
 }
 
-#[test]
-fn the_realtime_lane_is_taken_when_its_cache_makes_it_cheaper() {
-    run(async {
-        // The answers' tokens decide: 1,000 of the prompt are read from the
-        // cache in the realtime lane after the first request.
-        for (name, output, batches) in [("cheaper", 10, 0), ("dearer", 1000, 1)] {
-            let dir = Dir::new(name);
-            let calls = Cell::new(0);
-            let mock = Mock::new(move |req| {
-                calls.set(calls.get() + 1);
-                let t = match calls.get() {
-                    1 => tokens(0, 1000, 0, output),
-                    _ => tokens(0, 0, 1000, output),
-                };
-                Outcome::Message(prompt(req), t)
-            });
-            let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
-            for i in 0..50 {
-                let body = ask(&format!("{i}")).replace(
-                    "{\"max_tokens\"",
-                    "{\"cache_control\":{\"type\":\"ephemeral\"},\"max_tokens\"",
-                );
-                let job = Job::new(format!("{i}"), "extractor", Api::Messages, body);
-                jobs.add(job.finish_within(DAY).provider_may_store(true))
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
-            assert_eq!(mock.prompts().len(), batches, "{name}");
-            let realtime = mock.realtime.borrow().len();
-            assert_eq!(realtime, if batches == 0 { 50 } else { 4 }, "{name}");
+/// Answers every prompt with itself: the first writes 1,000 tokens to the
+/// prompt cache, and the others read them, but for the first after four
+/// realtime ones: a batch has to write them too. The jobs `expire` expire
+/// once.
+fn caching(engine: Engine, output: u64, expire: std::ops::Range<usize>) -> Rc<Mock> {
+    let calls = Cell::new(0);
+    let expired = RefCell::new(HashSet::new());
+    Mock::of(engine, move |req| {
+        let text = prompt(req);
+        if expire.contains(&text.parse().unwrap()) && expired.borrow_mut().insert(text.clone()) {
+            return Outcome::Expired;
         }
+        calls.set(calls.get() + 1);
+        let t = match calls.get() {
+            1 | 5 => tokens(0, 1000, 0, output),
+            _ => tokens(0, 0, 1000, output),
+        };
+        Outcome::Message(text, t)
+    })
+}
+
+/// Jobs `n`, with `left` to finish, whose shared start is marked for the
+/// prompt cache.
+async fn add_marked(jobs: &Jobs, n: std::ops::Range<usize>, left: Duration) {
+    add_marked_to(jobs, |_| "extractor", n, left).await;
+}
+
+/// The same, each for the model that `model` names.
+async fn add_marked_to(
+    jobs: &Jobs,
+    model: impl Fn(usize) -> &'static str,
+    n: std::ops::Range<usize>,
+    left: Duration,
+) {
+    for i in n {
+        let body = ask(&format!("{i}")).replace(
+            "{\"max_tokens\"",
+            "{\"cache_control\":{\"type\":\"ephemeral\"},\"max_tokens\"",
+        );
+        let job = Job::new(format!("{i}"), model(i), Api::Messages, body);
+        jobs.add(job.finish_within(left).provider_may_store(true))
+            .await
+            .unwrap();
+    }
+}
+
+/// How many jobs each batch had.
+fn sizes(mock: &Mock) -> Vec<usize> {
+    mock.prompts().iter().map(Vec::len).collect()
+}
+
+#[test]
+fn the_lane_is_the_one_whose_cache_makes_it_cheaper() {
+    // The answers' tokens decide: 1,000 of the prompt are read from the cache
+    // after the first request. A first batch of 16 shows what batches read
+    // when the realtime lane could be the cheaper one. In it are the jobs 4
+    // to 19.
+    let cases = [
+        ("batches-read-it", 10, true, 0..0, &[16, 30][..], 4),
+        ("batches-do-not", 10, false, 0..0, &[16], 34),
+        ("some-of-it-expired", 10, true, 4..6, &[16, 32], 4),
+        ("some-expired-unread", 10, false, 4..6, &[16], 36),
+        ("all-of-it-expired", 10, true, 4..20, &[16], 50),
+        ("dearer", 1000, false, 0..0, &[46], 4),
+    ];
+    for (name, output, cached, expire, batches, realtime) in cases {
+        run(async move {
+            let dir = Dir::new(name);
+            let mock = |expire| {
+                let mock = caching(Engine::Anthropic, output, expire);
+                mock.no_cache_in_batches.set(!cached);
+                mock
+            };
+            let first = mock(expire);
+            let jobs = Jobs::open(gateway(&first.serve()), &dir.0).unwrap();
+            add_marked(&jobs, 0..50, DAY).await;
+            assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+            assert_eq!(sizes(&first), batches, "{name}");
+            assert_eq!(first.realtime.borrow().len(), realtime, "{name}");
+            drop(jobs);
+
+            // The process died right after the first batch: the next run
+            // comes to the same from the log.
+            let log = dir.log();
+            let end = log.find("{\"event\":\"ended\"").unwrap();
+            let end = end + log[end..].find('\n').unwrap() + 1;
+            std::fs::write(dir.0.join("jobs.jsonl"), &log[..end]).unwrap();
+            let then = mock(0..0);
+            let jobs = Jobs::open(gateway(&then.serve()), &dir.0).unwrap();
+            assert_eq!(jobs.run(any).await.unwrap().accepted(), 50, "{name}");
+            assert_eq!(sizes(&then), batches[1..], "{name}");
+            assert_eq!(then.realtime.borrow().len(), realtime - 4, "{name}");
+        });
+    }
+}
+
+#[test]
+fn the_first_batch_is_waited_for_also_by_the_next_run() {
+    run(async {
+        let dir = Dir::new("first-batch");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        mock.stuck_after.set(Some(0));
+        let url = mock.serve();
+        let jobs = Rc::new(Jobs::open(gateway(&url), &dir.0).unwrap());
+        add_marked(&jobs, 0..50, DAY).await;
+        let looks = || mock.asked("GET /v1/messages/batches/msgbatch_0");
+        for _ in 0..2 {
+            let before = looks();
+            let run = {
+                let jobs = jobs.clone();
+                giong::spawn(async move { jobs.run(any).await })
+            };
+            until(|| looks() >= before + 2).await;
+            run.abort();
+            assert!(run.await.unwrap_err().is_cancelled());
+            assert_eq!((sizes(&mock), mock.realtime.borrow().len()), (vec![16], 4));
+        }
+        mock.stuck_after.set(None);
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        assert_eq!(
+            (sizes(&mock), mock.realtime.borrow().len()),
+            (vec![16, 30], 4)
+        );
+    });
+}
+
+#[test]
+fn jobs_whose_time_gets_short_do_not_wait_for_the_first_batch() {
+    run(async {
+        let dir = Dir::new("first-batch-late");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        mock.stuck_after.set(Some(0));
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        // Under 2 hours are left in 6 seconds.
+        let left = Duration::from_secs(2 * 3600 + 6);
+        add_marked(&jobs, 0..50, left).await;
+        let started = std::time::Instant::now();
+        let run = giong::spawn(async move { jobs.run(any).await });
+        until(|| mock.realtime.borrow().len() == 34).await;
+        // The realtime lane is told: by itself it looks once a minute.
+        assert!(started.elapsed() < Duration::from_secs(40));
+        run.abort();
+        assert_eq!(sizes(&mock), [16]);
+    });
+}
+
+#[test]
+fn the_first_batch_has_a_quarter_of_the_jobs() {
+    run(async {
+        let dir = Dir::new("first-batch-quarter");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        // An earlier batch as small as this says too little.
+        add_marked(&jobs, 0..3, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 3);
+        add_marked(&jobs, 3..127, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 127);
+        assert_eq!(sizes(&mock), [3, 30, 90]);
+    });
+}
+
+#[test]
+fn a_model_has_one_first_batch_under_all_its_names() {
+    run(async {
+        let dir = Dir::new("first-batch-alias");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        let gateway = Gateway::builder()
+            .model(model(Engine::Anthropic, &mock.serve()).alias("a"))
+            .build()
+            .unwrap();
+        let jobs = Jobs::open(gateway, &dir.0).unwrap();
+        let name = |i| if i % 2 == 0 { "extractor" } else { "a" };
+        add_marked_to(&jobs, name, 0..90, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 90);
+        // A batch has jobs of one name.
+        assert_eq!(sizes(&mock), [21, 22, 43]);
+        assert_eq!(mock.realtime.borrow().len(), 4);
+    });
+}
+
+#[test]
+fn models_that_wait_for_their_first_batches_leave_each_other_asleep() {
+    run(async {
+        let dir = Dir::new("first-batches");
+        let mocks = [(); 2].map(|()| caching(Engine::Anthropic, 10, 0..0));
+        let urls = mocks.each_ref().map(|mock| {
+            mock.stuck_after.set(Some(0));
+            mock.serve()
+        });
+        let other = Model::new("other").price(PRICE()).backend(
+            Backend::url(&urls[1])
+                .engine(Engine::Anthropic)
+                .api_key("sk-test")
+                .batch(true),
+        );
+        let gateway = Gateway::builder()
+            .model(model(Engine::Anthropic, &urls[0]))
+            .model(other)
+            .build()
+            .unwrap();
+        let jobs = Jobs::open(gateway, &dir.0).unwrap();
+        let name = |i| if i % 2 == 0 { "extractor" } else { "other" };
+        add_marked_to(&jobs, name, 0..100, DAY).await;
+        let run = giong::spawn(async move { jobs.run(any).await });
+        until(|| mocks.iter().all(|mock| sizes(mock).len() == 1)).await;
+        // They look at their batches after a second, two and four, and do
+        // nothing else: some 10 polls of tasks for each look.
+        let polls = || giong::handle().pulse(0).polls;
+        let before = polls();
+        giong::time::sleep(Duration::from_secs(2)).await;
+        let polls = polls() - before;
+        assert!(polls < 1000, "{polls} polls while nothing happened");
+        for mock in &mocks {
+            assert_eq!((sizes(mock), mock.realtime.borrow().len()), (vec![16], 4));
+        }
+        run.abort();
+    });
+}
+
+#[test]
+fn a_first_batch_that_was_never_taken_is_sent_again() {
+    run(async {
+        let dir = Dir::new("first-batch-lost");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        add_marked(&jobs, 0..50, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        drop(jobs);
+        // The process died between the log's line and the request.
+        let log = dir.log();
+        let end = log.find("{\"event\":\"submitting\"").unwrap();
+        let end = end + log[end..].find('\n').unwrap() + 1;
+        // The cache is still warm.
+        let then = Mock::of(Engine::Anthropic, |req| {
+            Outcome::Message(prompt(req), tokens(0, 0, 1000, 10))
+        });
+        let url = then.serve();
+        let first = giong_json::parse(log[..end].lines().last().unwrap()).unwrap();
+        let log = log[..end].replace(first["url"].as_str().unwrap(), &url);
+        std::fs::write(dir.0.join("jobs.jsonl"), log).unwrap();
+        move_back(&dir, 130);
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        assert_eq!(
+            (sizes(&then), then.realtime.borrow().len()),
+            (vec![16, 30], 0)
+        );
+    });
+}
+
+#[test]
+fn a_first_batch_that_comes_to_nothing_leaves_the_realtime_lane() {
+    run(async {
+        let dir = Dir::new("first-batch-refused");
+        let mock = caching(Engine::OpenAi, 10, 0..0);
+        mock.room.set(10);
+        let jobs = Jobs::open(gateway_to(Engine::OpenAi, &mock.serve()), &dir.0).unwrap();
+        for i in 0..50 {
+            let job = job_to(Engine::OpenAi, &format!("{i}"), &format!("{i}"));
+            jobs.add(job).await.unwrap();
+        }
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        assert_eq!((sizes(&mock), mock.realtime.borrow().len()), (vec![16], 50));
     });
 }
 

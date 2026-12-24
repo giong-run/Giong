@@ -298,7 +298,8 @@ fn find(s: &str, byte: u8) -> Option<usize> {
 fn parse(input: &str, lenient: bool) -> Result<Url, String> {
     let Some(at) = scheme_end(input.as_bytes()) else {
         return Err(format!(
-            "{input:?} is not an absolute URL; it must start with http:// or https://"
+            "{} is not an absolute URL; it must start with http:// or https://",
+            shown(input)
         ));
     };
     let (scheme, rest) = (&input[..at], &input[at + 3..]);
@@ -308,7 +309,8 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
         false
     } else {
         return Err(format!(
-            "{input:?} has the scheme {scheme:?}; only http and https URLs are supported"
+            "{} has another scheme; only http and https URLs are supported",
+            shown(input)
         ));
     };
     // One pass over the authority: where it ends (the path, the query or
@@ -332,22 +334,26 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
     let target = &target[..find(target, b'#').unwrap_or(target.len())];
     if user {
         return Err(format!(
-            "{input:?} has a user name or password in it; they are not sent from a URL: \
-             set an Authorization header instead"
+            "{} has a user name or password in it; they are not sent from a URL: \
+             set an Authorization header instead",
+            shown(input)
         ));
     }
+    let wrong = |what: fmt::Arguments<'_>| wrong_authority(input, what);
     let (host, port) = if let Some(after) = authority.strip_prefix('[') {
         let (v6, after) = after
             .split_once(']')
-            .ok_or_else(|| format!("{input:?} has an IPv6 address without its closing ]"))?;
+            .ok_or_else(|| wrong(format_args!("has an IPv6 address without its closing ]")))?;
         let addr: Ipv6Addr = v6.parse().map_err(|_| {
-            format!("{input:?} has {v6:?} in brackets, which is not an IPv6 address")
+            wrong(format_args!(
+                "has {v6:?} in brackets, which is not an IPv6 address"
+            ))
         })?;
         let port = match after {
             "" => None,
             p => Some(
                 p.strip_prefix(':')
-                    .ok_or_else(|| format!("{input:?} has {p:?} after the IPv6 address"))?,
+                    .ok_or_else(|| wrong(format_args!("has {p:?} after the IPv6 address")))?,
             ),
         };
         (Rc::from(addr.to_string()), port)
@@ -357,7 +363,7 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
             None => (authority, None),
         };
         if host.is_empty() {
-            return Err(format!("{input:?} has no host"));
+            return Err(wrong(format_args!("has no host")));
         }
         // One pass over the host too: not ASCII, not a host name, or
         // upper case to lower.
@@ -368,14 +374,14 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
             upper |= b.is_ascii_uppercase();
         }
         if wide {
-            return Err(format!(
-                "{input:?} has a host name that is not ASCII; use its punycode form (xn--...)"
-            ));
+            return Err(wrong(format_args!(
+                "has a host name that is not ASCII; use its punycode form (xn--...)"
+            )));
         }
         if bad {
-            return Err(format!(
-                "{input:?} has {host:?} as its host, which is not a host name or an IPv4 address"
-            ));
+            return Err(wrong(format_args!(
+                "has {host:?} as its host, which is not a host name or an IPv4 address"
+            )));
         }
         let host = if upper {
             Rc::from(host.to_ascii_lowercase())
@@ -395,9 +401,9 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
         Some(p) => match port_number(p) {
             Some(n) => n,
             None => {
-                return Err(format!(
-                    "{input:?} has {p:?} as its port; it must be 1 to 65535"
-                ))
+                return Err(wrong(format_args!(
+                    "has {p:?} as its port; it must be 1 to 65535"
+                )))
             }
         },
     };
@@ -423,6 +429,33 @@ fn parse(input: &str, lenient: bool) -> Result<Url, String> {
         port,
         target,
     })
+}
+
+/// `input` for an error's text, which ends up in logs: without what may be a
+/// user name and a password, which is anything before an `@`.
+#[cold]
+fn shown(input: &str) -> String {
+    let Some(at) = input.rfind('@') else {
+        return format!("{input:?}");
+    };
+    let scheme = input[..at].find("://").map_or("", |i| &input[..i + 3]);
+    let scheme = if scheme.contains('@') { "" } else { scheme };
+    format!("{:?}", format!("{scheme}***{}", &input[at..]))
+}
+
+/// The error for an authority that is `what` and has no `@`. When one comes
+/// later in `input`, the authority may be a user name and the start of a
+/// password with a `/`, `?` or `#` in it: then the text does not repeat it.
+#[cold]
+fn wrong_authority(input: &str, what: fmt::Arguments<'_>) -> String {
+    if input.contains('@') {
+        return format!(
+            "{} has no valid host and port; if there is a user name or password in it, they are \
+             not sent from a URL: set an Authorization header instead",
+            shown(input)
+        );
+    }
+    format!("{input:?} {what}")
 }
 
 /// Where the first `://` starts, looked for from each colon.
@@ -461,7 +494,8 @@ fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
         Some(at) => (&input[..at], &input[at + 3..]),
         None => {
             return Err(format!(
-                "{input:?} is not an absolute URL; it must start with http:// or https://"
+                "{} is not an absolute URL; it must start with http:// or https://",
+                shown(input)
             ))
         }
     };
@@ -471,7 +505,8 @@ fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
         false
     } else {
         return Err(format!(
-            "{input:?} has the scheme {scheme:?}; only http and https URLs are supported"
+            "{} has another scheme; only http and https URLs are supported",
+            shown(input)
         ));
     };
     let rest = &rest[..find(rest, b'#').unwrap_or(rest.len())];
@@ -482,22 +517,26 @@ fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
     let (authority, target) = rest.split_at(end);
     if find(authority, b'@').is_some() {
         return Err(format!(
-            "{input:?} has a user name or password in it; they are not sent from a URL: \
-             set an Authorization header instead"
+            "{} has a user name or password in it; they are not sent from a URL: \
+             set an Authorization header instead",
+            shown(input)
         ));
     }
+    let wrong = |what: fmt::Arguments<'_>| wrong_authority(input, what);
     let (host, port) = if let Some(after) = authority.strip_prefix('[') {
         let (v6, after) = after
             .split_once(']')
-            .ok_or_else(|| format!("{input:?} has an IPv6 address without its closing ]"))?;
+            .ok_or_else(|| wrong(format_args!("has an IPv6 address without its closing ]")))?;
         let addr: Ipv6Addr = v6.parse().map_err(|_| {
-            format!("{input:?} has {v6:?} in brackets, which is not an IPv6 address")
+            wrong(format_args!(
+                "has {v6:?} in brackets, which is not an IPv6 address"
+            ))
         })?;
         let port = match after {
             "" => None,
             p => Some(
                 p.strip_prefix(':')
-                    .ok_or_else(|| format!("{input:?} has {p:?} after the IPv6 address"))?,
+                    .ok_or_else(|| wrong(format_args!("has {p:?} after the IPv6 address")))?,
             ),
         };
         (Rc::from(addr.to_string()), port)
@@ -507,20 +546,20 @@ fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
             None => (authority, None),
         };
         if host.is_empty() {
-            return Err(format!("{input:?} has no host"));
+            return Err(wrong(format_args!("has no host")));
         }
         if !host.is_ascii() {
-            return Err(format!(
-                "{input:?} has a host name that is not ASCII; use its punycode form (xn--...)"
-            ));
+            return Err(wrong(format_args!(
+                "has a host name that is not ASCII; use its punycode form (xn--...)"
+            )));
         }
         if !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         {
-            return Err(format!(
-                "{input:?} has {host:?} as its host, which is not a host name or an IPv4 address"
-            ));
+            return Err(wrong(format_args!(
+                "has {host:?} as its host, which is not a host name or an IPv4 address"
+            )));
         }
         (lowercase(host), port)
     };
@@ -535,9 +574,9 @@ fn parse_reference(input: &str, lenient: bool) -> Result<Url, String> {
         Some(p) => match p.parse::<u16>() {
             Ok(n) if n > 0 && p.bytes().all(|b| b.is_ascii_digit()) => n,
             _ => {
-                return Err(format!(
-                    "{input:?} has {p:?} as its port; it must be 1 to 65535"
-                ))
+                return Err(wrong(format_args!(
+                    "has {p:?} as its port; it must be 1 to 65535"
+                )))
             }
         },
     };
@@ -628,6 +667,56 @@ mod tests {
             let e = Url::parse(input).unwrap_err();
             assert!(e.contains(says), "{input}: {e}");
         }
+    }
+
+    /// An error's text ends up in logs.
+    #[test]
+    fn errors_do_not_repeat_a_password() {
+        for (input, shows) in [
+            (
+                "https://user:hunter2@example.com/x",
+                "\"https://***@example.com/x\"",
+            ),
+            (
+                "https://hunter2@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "https://user:hun@ter2@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "https://user:hunter2/@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "https://user:hunter2?@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "https://us er:1#hunter2@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "https://[hunter2/@example.com/",
+                "\"https://***@example.com/\"",
+            ),
+            (
+                "ftp://user:hunter2@example.com/",
+                "\"ftp://***@example.com/\"",
+            ),
+            ("user:hunter2@example.com/", "\"***@example.com/\""),
+            ("hunter2@http://example.com/", "\"***@http://example.com/\""),
+        ] {
+            for lenient in [false, true] {
+                let e = parse(input, lenient).unwrap_err();
+                assert!(e.starts_with(shows), "{e}");
+                assert!(!e.contains("hun") && !e.contains("ter2"), "{e}");
+            }
+        }
+        // Nothing to hide: the whole URL, to find it by.
+        let e = Url::parse("https://example.com/@me and you").unwrap_err();
+        assert!(e.contains("https://example.com/@me and you"), "{e}");
     }
 
     #[test]

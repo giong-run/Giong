@@ -23,7 +23,7 @@ def text(x, y, s, cls="", anchor="start"):
     return f'<text x="{_a(x)}" y="{_a(y)}"{a}{c}>{html.escape(s)}</text>'
 
 
-def rect(x, y, w, h, cls, rx=6, extra=""):
+def rect(x, y, w, h, cls, rx=0, extra=""):
     return f'<rect x="{_a(x)}" y="{_a(y)}" width="{_a(w)}" height="{_a(h)}" rx="{rx}" class="{cls}"{extra}/>'
 
 
@@ -44,6 +44,108 @@ def arrow(x1, y1, x2, y2, cls="mut", head=6.0, extra=""):
 def svg(h, body, label, name):
     return (f'<svg class="ill ill-{name}" viewBox="0 0 {W} {h}" role="img" aria-label="{html.escape(label)}">'
             f'{body}</svg>')
+
+
+# ---------------------------------------------------------------- the brand's figures
+# The iron horse and its mane of nine ring segments, redrawn from assets/giong-mark.svg as
+# plain geometry in the logo's own 1024-unit space. Colours come from the classes h (horse)
+# and m (mane).
+HORSE = ("M736 235 739 368 801 443V467L893 604 864 674H783L724 615 622 591 593 565 591 515Q572 547 565 583"
+         "C640 653 706 748 731 836H330C299 790 292 745 304 697 322 622 396 531 491 463 448 466 405 478 366 495"
+         " 440 405 540 345 652 342ZM701 428 729 468 773 479 770 460Z")
+
+
+def mane(n=9, cx=502.0, cy=557.0, r_out=371.0, r_in=289.0, start=226.0, step=18.4, gap=3.4):
+    """The mane: n segments of a ring, clockwise from the lower left up to the ear."""
+    out = []
+    for i in range(n):
+        a0 = math.radians(start + i * step + gap / 2)
+        a1 = math.radians(start + (i + 1) * step - gap / 2)
+
+        def pt(r, a):
+            return f"{cx + r * math.sin(a):.1f} {cy - r * math.cos(a):.1f}"
+        out.append(f'<path class="m" d="M{pt(r_out, a0)}A{r_out:g} {r_out:g} 0 0 1 {pt(r_out, a1)}'
+                   f'L{pt(r_in, a1)}A{r_in:g} {r_in:g} 0 0 0 {pt(r_in, a0)}Z"/>')
+    return "".join(out)
+
+
+def horse(cls, box, extra=""):
+    return (f'<svg class="{cls}" viewBox="{box}"{extra}>{mane()}'
+            f'<path class="h" fill-rule="evenodd" d="{HORSE}"/></svg>')
+
+
+def mark():
+    """The logo, small: in the header and the footer."""
+    return horse("mark", "112 172 800 760", ' aria-hidden="true"')
+
+
+# ---------------------------------------------------------------- the crates as a machine
+def _iso(x, y, z=0.0):
+    """A point of the drawing's floor plan, `z` up, as the page sees it."""
+    return round((x - y) * 0.866, 1), round((x + y) * 0.5 - z, 1)
+
+
+def _face(points, cls):
+    return f'<path class="{cls}" d="M{"L".join(f"{x:g} {y:g}" for x, y in points)}Z"/>'
+
+
+def _box(x, y, z, w, d, h):
+    top = [_iso(x, y, z + h), _iso(x + w, y, z + h), _iso(x + w, y + d, z + h), _iso(x, y + d, z + h)]
+    left = [_iso(x, y + d, z + h), _iso(x + w, y + d, z + h), _iso(x + w, y + d, z), _iso(x, y + d, z)]
+    right = [_iso(x + w, y, z + h), _iso(x + w, y + d, z + h), _iso(x + w, y + d, z), _iso(x + w, y, z)]
+    return _face(left, "left") + _face(right, "right") + _face(top, "top")
+
+
+def stack(layers):
+    """The crates as blocks on plates, one plate per layer, over io_uring's ring. `layers`
+    runs from the top down: [[crate, ...], ...]."""
+    wide, deep, rise, edge, gap = 440, 150, 108, 12, 9
+    out = [f'<g class="slab">{_box(0, 0, -16, wide, deep, 12)}</g>']
+    # the ring lies in the floor: nine segments, like the mane
+    for i in range(9):
+        a0, a1 = (math.radians(i * 40 + 3), math.radians(i * 40 + 37))
+        arc = [(a0 + (a1 - a0) * k / 8) for k in range(9)]
+        pts = [_iso(wide / 2 + 72 * math.cos(a), deep / 2 + 72 * math.sin(a), -4) for a in arc]
+        pts += [_iso(wide / 2 + 48 * math.cos(a), deep / 2 + 48 * math.sin(a), -4) for a in reversed(arc)]
+        out.append(_face(pts, "seg").replace("/>", f' style="--i:{i}"/>'))
+    for n, names in enumerate(reversed(layers)):
+        z = 84 + n * rise
+        out.append(f'<g class="slab">{_box(0, 0, z, wide, deep, 6)}</g>')
+        w, d = (wide - 2 * edge - gap * (len(names) - 1)) / len(names), deep - 2 * edge
+        for k, name in enumerate(names):
+            x, short = edge + k * (w + gap), name.replace("giong-", "")
+            if w > 90:           # the name runs along the front edge, or back from it on a narrow block
+                at, (lx, ly), size = ".866 .5 -.866 .5", _iso(x + 10, edge + d - 11, z + 24), min(21, 1.5 * w / len(short))
+            else:
+                at, (lx, ly), size = ".866 -.5 .866 .5", _iso(x + w / 2 + 6, edge + d - 9, z + 24), 17
+            out.append(f'<g class="blk{" is-core" if name == "giong" else ""}" data-crate="{name}">{_box(x, edge, z + 6, w, d, 18)}'
+                       f'<text transform="matrix({at} {lx:g} {ly:g})" font-size="{size:.1f}">{short}</text></g>')
+    x0, x1 = _iso(0, deep)[0], _iso(wide, 0)[0]
+    top, bottom = _iso(0, 0, 84 + (len(layers) - 1) * rise + 24)[1], _iso(wide, deep, -16)[1]
+    return (f'<svg class="iso" viewBox="{x0 - 4:g} {top - 18:g} {x1 - x0 + 8:g} {bottom - top + 24:g}" '
+            f'aria-hidden="true">{"".join(out)}</svg>')
+
+
+# ---------------------------------------------------------------- the figures, drawn to scale
+def ticks(count, slots, cls, height=26):
+    """`count` marks spread over `slots` places."""
+    step = slots / count
+    marks = "".join(f"M{2 * int((i + 0.5) * step):d} 0h1.1v{height}h-1.1z" for i in range(count))
+    return (f'<svg viewBox="0 0 {2 * slots} {height}" preserveAspectRatio="none" height="{height}" aria-hidden="true">'
+            f'<path class="{cls}" d="{marks}"/></svg>')
+
+
+def squares(count, cols):
+    marks = "".join(f"M{12 * (i % cols)} {12 * (i // cols)}h9v9h-9z" for i in range(count))
+    return (f'<svg viewBox="0 0 {12 * cols - 3} {12 * -(-count // cols) - 3}" aria-hidden="true">'
+            f'<path class="lit" d="{marks}"/></svg>')
+
+
+def dots(count):
+    """A field of `count` dots, in columns of 100, and of 140 on a phone. CSS draws them, so
+    twenty thousand dots cost two elements."""
+    return (f'<div class="dots" aria-hidden="true" style="--cw:{count // 100};--rw:{count % 100};--cn:{count // 140};'
+            f'--rn:{count % 140}"><i class="full"></i><i class="rest"></i></div>')
 
 
 def keyframes(name, points, extra=""):
@@ -235,7 +337,7 @@ def cancel():
     b.append(keyframes("ill-travel", [
         (0, 112, 40, 0), (6, 112, 40, 1), (26, 112, 168, 1), (40, 112, 168, 1), (54, 212, 168, 1),
         (70, 212, 168, 1), (80, 312, 168, 1), (94, 312, 30, 1), (100, 312, 30, 0)]))
-    b.append('<g class="tok anim travel"><rect x="-9" y="-6" width="18" height="12" rx="2.5" class="tok-buf"/></g>')
+    b.append('<g class="tok anim travel"><rect x="-9" y="-6" width="18" height="12" class="tok-buf"/></g>')
     return svg(216, "".join(b),
                "A read is submitted and the kernel holds its buffer. A timeout drops the future, "
                "but the driver keeps owning the buffer while the kernel may still write into it. "

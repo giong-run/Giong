@@ -20,6 +20,9 @@ use giong_http::{Handler, Request, Response, Server};
 mod pauses;
 #[path = "support/quiet_panics.rs"]
 mod quiet_panics;
+#[cfg(target_os = "linux")]
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
 use pauses::Pauses;
 use quiet_panics::quiet_expected_panics;
 
@@ -2081,6 +2084,23 @@ fn the_write_timeout_counts_from_the_last_progress() {
         }
     }
     assert!(got < LEN, "a stalled client got the whole answer");
+}
+
+/// A client that takes a little all the time gets its answer whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_is_not_cut_off() {
+    const LEN: usize = 6 << 20;
+    async fn large(_req: Request) -> Response {
+        Response::new(200).body(vec![b'x'; LEN])
+    }
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout), large);
+    slow_reader::gets_it_whole(timeout, LEN, || {
+        let mut c = server.client();
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        c.stream
+    });
 }
 
 /// A blocking client of a Unix socket, as another program would connect:

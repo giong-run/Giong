@@ -603,6 +603,12 @@ fn not_about_the_driver(overview: &Value) -> Vec<&str> {
 #[test]
 fn profile_finds_the_busy_task() {
     with_service(open(), |addr, handle| {
+        // One that hardly runs, to tell the busy one from.
+        let light = handle.spawn_on(0, || async {
+            loop {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         let line = line!() + 1;
         let busy = handle.spawn_on(0, || async {
             loop {
@@ -611,20 +617,27 @@ fn profile_finds_the_busy_task() {
                 giong::yield_now().await;
             }
         });
-        let p = tool(addr, "profile", json!({ "duration_ms": 300 }));
-        let top = &p["total"][0];
-        assert!(
-            top["location"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("{}:{line}:", file!())),
-            "{p}"
+        let here = format!("{}:{line}:", file!());
+        let p = on_a_running_machine(
+            || tool(addr, "profile", json!({ "duration_ms": 300 })),
+            |p| {
+                let top = &p["total"][0];
+                if !top["location"].as_str().unwrap().contains(&here) {
+                    return Err("another task is at the top");
+                }
+                if top["share_of_all_workers"].as_f64().unwrap() <= 0.2 {
+                    return Err("the busy task had little of the workers' time");
+                }
+                if p["workers"][0]["busy"].as_f64().unwrap() <= 0.5 {
+                    return Err("its worker was idle");
+                }
+                Ok(())
+            },
         );
-        assert!(top["share_of_all_workers"].as_f64().unwrap() > 0.2, "{p}");
-        assert!(p["workers"][0]["busy"].as_f64().unwrap() > 0.5, "{p}");
         assert!(p["duration_ms"].as_f64().unwrap() >= 300.0);
         assert!(!handle.is_profiling(), "profiling is turned off again");
         busy.abort();
+        light.abort();
 
         // Bad arguments are the tool's error, for the agent to fix.
         let reply = rpc(
@@ -674,6 +687,196 @@ fn protocol_errors() {
         let replies: Value = giong_json::parse(&body).unwrap();
         assert_eq!(replies.as_array().unwrap().len(), 2);
         assert_eq!(replies[1]["id"], "b");
+    });
+}
+
+const STATELESS: &str = "2026-07-28";
+
+/// The body of a request as clients of MCP 2026-07-28 send it.
+fn stateless_body(method: &str, params: Value) -> Value {
+    let mut body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    body["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    body
+}
+
+/// Sends `body` with these `Mcp-*` headers; returns the status and the
+/// answer.
+fn stateless(addr: SocketAddr, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
+    let headers: Vec<_> = std::iter::once(&JSON).chain(headers).copied().collect();
+    let (status, body) = http(addr, "POST", &headers, &body.to_string());
+    (status, giong_json::parse(&body).unwrap())
+}
+
+#[test]
+fn clients_without_a_handshake() {
+    with_service(open(), |addr, _| {
+        let version = ("MCP-Protocol-Version", STATELESS);
+        let ask = |method: &str, params: Value| {
+            let headers = [version, ("Mcp-Method", method)];
+            stateless(addr, &headers, &stateless_body(method, params))
+        };
+        let server = "io.modelcontextprotocol/serverInfo";
+
+        let (status, reply) = ask("server/discover", json!({}));
+        assert_eq!(status, 200, "{reply}");
+        let found = &reply["result"];
+        assert_eq!(
+            found["supportedVersions"],
+            json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"])
+        );
+        assert_eq!(found["resultType"], "complete");
+        assert_eq!(found["_meta"][server]["name"], "giong-mcp");
+        assert!(found["capabilities"]["tools"].is_object());
+        let instructions = found["instructions"].as_str().unwrap();
+        assert!(instructions.contains("overview"));
+        assert!(found["ttlMs"].as_u64().is_some());
+        assert_eq!(found["cacheScope"], "public");
+
+        // The same tools as after a handshake.
+        let (status, reply) = ask("tools/list", json!({}));
+        assert_eq!(status, 200, "{reply}");
+        let old = rpc(addr, "tools/list", json!({}));
+        assert_eq!(reply["result"]["tools"], old["result"]["tools"]);
+        assert_eq!(reply["result"]["resultType"], "complete");
+        assert!(reply["result"]["ttlMs"].as_u64().is_some());
+
+        let call = stateless_body("tools/call", json!({ "name": "overview" }));
+        let method = ("Mcp-Method", "tools/call");
+        // The name as it is, and as a header carries one it cannot spell.
+        for name in ["overview", "=?base64?b3ZlcnZpZXc=?="] {
+            let (status, reply) = stateless(addr, &[version, method, ("Mcp-Name", name)], &call);
+            assert_eq!(status, 200, "{reply}");
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{reply}");
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(result["_meta"][server]["name"], "giong-mcp");
+            let workers = result["structuredContent"]["workers"].as_array();
+            assert_eq!(workers.unwrap().len(), 2);
+            assert!(result["ttlMs"].is_null(), "figures are never kept");
+        }
+
+        // Nothing to listen for: the stream says so and ends.
+        let body = stateless_body(
+            "subscriptions/listen",
+            json!({ "notifications": { "toolsListChanged": true } }),
+        );
+        let headers = [JSON, version, ("Mcp-Method", "subscriptions/listen")];
+        let (status, stream) = http(addr, "POST", &headers, &body.to_string());
+        assert_eq!(status, 200, "{stream}");
+        let events: Vec<Value> = stream
+            .split_terminator("\n\n")
+            .map(|e| giong_json::parse(e.strip_prefix("data: ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2, "{stream}");
+        let subscription = "io.modelcontextprotocol/subscriptionId";
+        assert_eq!(
+            events[0]["method"],
+            "notifications/subscriptions/acknowledged"
+        );
+        assert_eq!(events[0]["params"]["_meta"][subscription], 1);
+        assert_eq!(events[0]["params"]["notifications"], json!({}));
+        assert_eq!(events[1]["id"], 1);
+        assert_eq!(events[1]["result"]["_meta"][subscription], 1);
+
+        // What the version removed, and what this server never had.
+        for method in ["initialize", "ping", "resources/list"] {
+            let (status, reply) = ask(method, json!({}));
+            assert_eq!(status, 404, "{method}: {reply}");
+            assert_eq!(reply["error"]["code"], -32601, "{method}: {reply}");
+            assert_eq!(reply["id"], 1);
+        }
+    });
+}
+
+#[test]
+fn requests_without_a_handshake_that_are_refused() {
+    with_service(open(), |addr, _| {
+        let version = ("MCP-Protocol-Version", STATELESS);
+        let method = ("Mcp-Method", "tools/call");
+        let name = ("Mcp-Name", "overview");
+        let call = stateless_body("tools/call", json!({ "name": "overview" }));
+        let refused = |headers: &[(&str, &str)], body: &Value, code: i64| {
+            let (status, reply) = stateless(addr, headers, body);
+            assert_eq!(status, 400, "{headers:?} {body}: {reply}");
+            assert_eq!(reply["error"]["code"], code, "{headers:?} {body}: {reply}");
+            reply
+        };
+
+        // Headers and body must say the same, once.
+        let mismatch = -32020;
+        for headers in [
+            &[method, name][..],
+            &[("MCP-Protocol-Version", "2025-11-25"), method, name],
+            &[version, name],
+            &[version, ("Mcp-Method", "tools/list"), name],
+            &[version, ("Mcp-Method", "Tools/Call"), name],
+            &[version, method],
+            &[version, method, ("Mcp-Name", "tasks")],
+            &[version, method, ("Mcp-Name", "=?base64?dGFza3M=?=")],
+            &[version, method, ("Mcp-Name", "=?base64?!?=")],
+            &[version, method, name, ("Mcp-Name", "tasks")],
+            &[version, version, method, name],
+        ] {
+            let reply = refused(headers, &call, mismatch);
+            assert_eq!(reply["id"], 1);
+        }
+
+        // Every request carries its version and the client's capabilities.
+        for missing in ["protocolVersion", "clientCapabilities"] {
+            let mut body = call.clone();
+            let key = format!("io.modelcontextprotocol/{missing}");
+            let meta = body["params"]["_meta"].as_object_mut().unwrap();
+            meta.remove(&key).unwrap();
+            let reply = refused(&[version, method, name], &body, -32602);
+            let why = reply["error"]["message"].as_str().unwrap();
+            assert!(why.contains(&key), "{why}");
+        }
+        let mut body = call.clone();
+        body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = "all".into();
+        refused(&[version, method, name], &body, -32602);
+        let bare = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        refused(&[version, ("Mcp-Method", "tools/list")], &bare, -32602);
+
+        // An unknown version is told the known ones, so that the client can
+        // pick one: with and without a handshake.
+        let unknown = ("MCP-Protocol-Version", "2099-01-01");
+        let mut body = call.clone();
+        body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01".into();
+        for body in [&body, &bare] {
+            let reply = refused(&[unknown, method, name], body, -32022);
+            assert_eq!(reply["error"]["data"]["requested"], "2099-01-01");
+            let supported = reply["error"]["data"]["supported"].as_array().unwrap();
+            assert_eq!(supported[0], STATELESS);
+        }
+
+        // One message a request, and none that answers the server. Where
+        // the id is not known there is none, not a null.
+        let batch = json!([call.clone()]);
+        let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        for body in [&batch, &answer] {
+            let reply = refused(&[version, method, name], body, -32600);
+            assert!(!reply.as_object().unwrap().contains_key("id"), "{reply}");
+        }
+
+        // A notification is taken without a word.
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }).to_string();
+        let (status, body) = http(addr, "POST", &[JSON, version], &note);
+        assert_eq!((status, body.as_str()), (202, ""));
+        // Unless its header names another one.
+        let note = giong_json::parse(&note).unwrap();
+        refused(&[version, method], &note, mismatch);
+
+        // A call that is in order for something that does not exist is
+        // answered, not refused.
+        let body = stateless_body("tools/call", json!({ "name": "no_such_tool" }));
+        let headers = [version, method, ("Mcp-Name", "no_such_tool")];
+        let (status, reply) = stateless(addr, &headers, &body);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
     });
 }
 
@@ -1374,6 +1577,97 @@ fn load(
     })
 }
 
+/// The answer of `measure` that `right` finds nothing wrong with.
+///
+/// A machine that stands still while a window is measured adds time that
+/// nothing in the service took, and the answer rightly says so (#1107: on a
+/// macOS runner the slowest requests took 390 ms, 80 of them behind a hold).
+/// A thread that only sleeps is late when the machine is, and Linux counts how
+/// long each thread waited for a processor ([`waited_for_a_cpu`]): a window
+/// with a wrong answer is measured again if one of the two says so, twenty
+/// times at most. (On a processor taken away for half of the time, six windows in
+/// ten have a wrong answer.)
+fn on_a_running_machine(
+    mut measure: impl FnMut() -> Value,
+    right: impl Fn(&Value) -> Result<(), &'static str>,
+) -> Value {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{mpsc, Arc};
+    let stop = Arc::new(AtomicBool::new(false));
+    // How late the thread was, after every sleep. The next one counts from
+    // the end of the last: the machine can stop between the two as well.
+    let (tell, slept) = mpsc::channel();
+    let witness = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            const TICK: Duration = Duration::from_millis(10);
+            let mut from = Instant::now();
+            while !stop.load(Relaxed) {
+                thread::sleep(TICK);
+                let to = Instant::now();
+                let over = (to - from).saturating_sub(TICK);
+                let _ = tell.send((from, to, over));
+                from = to;
+            }
+        })
+    };
+    let mut windows = 0;
+    let (answer, found) = loop {
+        windows += 1;
+        let waited = waited_for_a_cpu();
+        let begun = Instant::now();
+        let answer = measure();
+        let ended = Instant::now();
+        let found = right(&answer);
+        // Up to the first sleep that began after the window: one the window
+        // ended in may not be over, and is the late one if the machine
+        // stood still at the end.
+        let mut late = Duration::ZERO;
+        for (from, to, over) in &slept {
+            if from > ended {
+                break;
+            }
+            if to > begun {
+                late = late.max(over);
+            }
+        }
+        for (thread, wait) in waited_for_a_cpu() {
+            let before = waited.get(&thread).copied().unwrap_or_default();
+            late = late.max(wait.saturating_sub(before));
+        }
+        // A quarter of the shortest wait or hold these tests look for: less
+        // cannot outweigh it.
+        if found.is_ok() || late <= Duration::from_millis(8) || windows == 20 {
+            break (answer, found);
+        }
+        eprintln!("window {windows}: {found:?}, the machine {late:?} late, once more");
+    };
+    stop.store(true, Relaxed);
+    witness.join().unwrap();
+    if let Err(wrong) = found {
+        panic!("{wrong}: {answer}");
+    }
+    answer
+}
+
+/// How long each thread of this process has waited for a processor so far.
+/// When something else takes the processor, a thread that mostly sleeps still
+/// gets its turn within 2 ms while one that is always busy gets none for
+/// 300 ms: only this shows it. Empty where the system does not say.
+fn waited_for_a_cpu() -> std::collections::HashMap<std::ffi::OsString, Duration> {
+    let threads = std::fs::read_dir("/proc/self/task");
+    let waited = |thread: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+        let ns = stat.split(' ').nth(1)?.parse().ok()?;
+        Some((thread.file_name(), Duration::from_nanos(ns)))
+    };
+    threads
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| waited(thread.ok()?))
+        .collect()
+}
+
 /// A one-worker service answering HTTP/1.1 with `handler` on a loopback
 /// port, and an MCP server, until the closure returns.
 ///
@@ -1431,6 +1725,69 @@ fn route<'a>(answer: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no route {name} in {answer}"))
 }
 
+/// Whether a `slow_requests` answer blames the waits for a connection for
+/// the slowest `POST /checkout` requests; otherwise what is wrong with it.
+fn blames_the_pool(answer: &Value) -> Result<(), &'static str> {
+    let check = |right: bool, wrong| if right { Ok(()) } else { Err(wrong) };
+    let checkout = route(answer, "POST /checkout");
+    let verdict = &checkout["verdict"];
+    check(
+        checkout["requests"].as_u64().unwrap() > 50,
+        "few requests were served",
+    )?;
+    check(
+        checkout["p50_ms"].as_f64().unwrap() < 20.0,
+        "half of the requests were slow",
+    )?;
+    check(
+        verdict["cause"] == "pool_wait",
+        "the cause is not pool_wait",
+    )?;
+    check(verdict["confidence"] != "low", "the confidence is low")?;
+    // What the verdict is built from: the phase that grew most from the
+    // faster half to the tail, by the whole 30 ms wait. Not its share
+    // of the excess: a stall of the runner (47 ms on macOS, #387) grows
+    // the tail's query and blocked time too, and with a dozen requests
+    // in the tail it took the share from about 0.95 to 0.67.
+    check(verdict["phase"] == "pool", "the phase is not pool")?;
+    let grew = |phase: &str| {
+        let key = format!("{phase}_ms");
+        checkout["tail"][&key].as_f64().unwrap() - checkout["faster_half"][&key].as_f64().unwrap()
+    };
+    // Most of the 30 ms wait, not all of it: the tail is cut at a
+    // latency bucket, so it also holds a few requests that waited for
+    // no connection and were slow for another reason (a runner stall).
+    // On macOS 116 tail requests averaged 28.6 ms of pool wait, one of
+    // them slow at 63 ms with none. Pool still grew the most of any
+    // phase.
+    check(grew("pool") >= 25.0, "the tail waited little for the pool")?;
+    for phase in [
+        "read", "poll", "query", "upstream", "other", "write", "blocked",
+    ] {
+        check(grew("pool") > grew(phase), "another phase grew more")?;
+    }
+    // The slow request the verdict comes from: the one that waited
+    // longest for a connection. Not necessarily the slowest of all: on a
+    // loaded runner (Windows Server schedules threads in long slices) a
+    // request can be slowest because the system did not run the worker
+    // at all, which no wait explains (as in the blocker test below).
+    let waited = |s: &Value| s["pool"]["longest_ms"].as_f64().unwrap_or(-1.0);
+    let worst = checkout["slowest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .max_by(|a, b| waited(a).total_cmp(&waited(b)))
+        .unwrap();
+    check(
+        worst["pool"]["what"] == "postgres",
+        "the longest wait is not for postgres",
+    )?;
+    check(
+        waited(worst) >= 29.0,
+        "the longest wait for the pool is short",
+    )
+}
+
 #[test]
 fn slow_requests_blame_a_pool_that_makes_requests_wait() {
     use giong::observe::{Route, Wait};
@@ -1469,10 +1826,15 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
         // stall while another task polls is blocked time for every request
         // in flight; at p99 a few stalls of 65 ms (macOS, with timers late
         // too) filled the eleven-request tail and made "worker_blocked" win.
-        let answer = tool(
-            mcp,
-            "slow_requests",
-            json!({ "duration_ms": 1500, "quantile": 0.95 }),
+        let answer = on_a_running_machine(
+            || {
+                tool(
+                    mcp,
+                    "slow_requests",
+                    json!({ "duration_ms": 1500, "quantile": 0.95 }),
+                )
+            },
+            blames_the_pool,
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let served: usize = clients.into_iter().map(|c| c.join().unwrap()).sum();
@@ -1483,53 +1845,11 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
         let checkout = route(&answer, "POST /checkout");
-        assert!(checkout["requests"].as_u64().unwrap() > 50, "{answer}");
         assert!(checkout["p99_ms"].as_f64().unwrap() >= 30.0, "{answer}");
-        assert!(checkout["p50_ms"].as_f64().unwrap() < 20.0, "{answer}");
-        let verdict = &checkout["verdict"];
-        assert_eq!(verdict["cause"], "pool_wait", "{answer}");
-        assert_ne!(verdict["confidence"], "low", "{answer}");
-        // What the verdict is built from: the phase that grew most from the
-        // faster half to the tail, by the whole 30 ms wait. Not its share
-        // of the excess: a stall of the runner (47 ms on macOS, #387) grows
-        // the tail's query and blocked time too, and with a dozen requests
-        // in the tail it took the share from about 0.95 to 0.67.
-        assert_eq!(verdict["phase"], "pool", "{answer}");
-        let grew = |phase: &str| {
-            let key = format!("{phase}_ms");
-            checkout["tail"][&key].as_f64().unwrap()
-                - checkout["faster_half"][&key].as_f64().unwrap()
-        };
-        // Most of the 30 ms wait, not all of it: the tail is cut at a
-        // latency bucket, so it also holds a few requests that waited for
-        // no connection and were slow for another reason (a runner stall).
-        // On macOS 116 tail requests averaged 28.6 ms of pool wait, one of
-        // them slow at 63 ms with none. Pool still grew the most of any
-        // phase.
-        assert!(grew("pool") >= 25.0, "{answer}");
-        for phase in [
-            "read", "poll", "query", "upstream", "other", "write", "blocked",
-        ] {
-            assert!(grew("pool") > grew(phase), "{phase}: {answer}");
-        }
-        assert!(verdict["suggestion"]
+        assert!(checkout["verdict"]["suggestion"]
             .as_str()
             .unwrap()
             .contains("postgres pool"));
-        // The slow request the verdict comes from: the one that waited
-        // longest for a connection. Not necessarily the slowest of all: on a
-        // loaded runner (Windows Server schedules threads in long slices) a
-        // request can be slowest because the system did not run the worker
-        // at all, which no wait explains (as in the blocker test below).
-        let waited = |s: &Value| s["pool"]["longest_ms"].as_f64().unwrap_or(-1.0);
-        let worst = checkout["slowest"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .max_by(|a, b| waited(a).total_cmp(&waited(b)))
-            .unwrap();
-        assert_eq!(worst["pool"]["what"], "postgres", "{answer}");
-        assert!(waited(worst) >= 29.0, "{answer}");
         assert_eq!(checkout["slowest"][0]["protocol"], "http/1.1", "{answer}");
         assert!(answer["summary"]
             .as_str()
@@ -1650,26 +1970,6 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             .map(|_| load(addr, "/fast", Duration::ZERO, stop.clone()))
             .collect();
         let report = load(addr, "/report", Duration::from_millis(100), stop.clone());
-        // A machine that stands still during the window (#1107, a macOS
-        // runner: the slowest requests took 390 ms, 80 of them behind a
-        // hold) adds time no task held, or makes another task's poll the
-        // longest hold, and the answer rightly says so. This thread only
-        // sleeps, so it is late when the machine is: then a window with the
-        // wrong answer is measured again.
-        let late = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let witness = {
-            let (late, stop) = (late.clone(), stop.clone());
-            thread::spawn(move || {
-                const TICK: Duration = Duration::from_millis(10);
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let begun = Instant::now();
-                    thread::sleep(TICK);
-                    let over = begun.elapsed().saturating_sub(TICK);
-                    let mut late = late.lock().unwrap();
-                    *late = over.max(*late);
-                }
-            })
-        };
         thread::sleep(Duration::from_millis(100));
         // The tail is sized to this runner: about 8 requests. The holds
         // delay only the few `/fast` requests in flight when one starts
@@ -1685,33 +1985,24 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
         let rate = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed) - counted;
         let expected = (rate * 5).max(1) as f64;
         let quantile = (1.0 - 8.0 / expected).clamp(0.99, 0.999);
-        let mut windows = 0;
-        let (answer, found) = loop {
-            windows += 1;
-            *late.lock().unwrap() = Duration::ZERO;
-            let answer = tool(
-                mcp,
-                "slow_requests",
-                json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
-            );
-            let late = *late.lock().unwrap();
-            let found = names_the_report(&answer);
-            // A quarter of a hold: less cannot outweigh it.
-            if found.is_ok() || late <= Duration::from_millis(10) || windows == 10 {
-                break (answer, found);
-            }
-            eprintln!("window {windows}: {found:?}, the machine {late:?} late, once more");
-        };
+        let answer = on_a_running_machine(
+            || {
+                tool(
+                    mcp,
+                    "slow_requests",
+                    json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
+                )
+            },
+            names_the_report,
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in fast {
             c.join().unwrap();
         }
         report.join().unwrap();
-        witness.join().unwrap();
 
         if std::env::var_os("SHOW_ANSWER").is_some() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
-        assert_eq!(found, Ok(()), "window {windows}: {answer}");
     });
 }

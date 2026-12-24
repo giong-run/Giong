@@ -228,7 +228,7 @@ comparisons and harnesses that are never published.
 - **Error codes**: a line of work that will add several `GIONG-E` codes reserves a range
   in its tracking issue or draft pull request before it uses them, so that two branches do
   not take the same number. Codes are never renumbered once merged.
-- **Numbers in READMEs** (test counts, benchmark results) change only in the pull request
+- **Numbers in READMEs** (benchmark results) change only in the pull request
   that measured them. On a conflict, measure or count again; do not add the two sides up
   by hand.
 - **Lock files**: the release bumps the workspace crates in every `Cargo.lock`

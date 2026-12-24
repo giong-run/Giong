@@ -24,8 +24,9 @@ pub struct EndpointConfig {
     pub conn: Config,
     /// A server's TLS configuration; `None` for a client endpoint.
     pub server: Option<Arc<rustls::ServerConfig>>,
-    /// The worker the endpoint runs on, named in its connection IDs.
-    pub worker: u16,
+    /// Where the endpoint is, named in its connection IDs: its worker, and
+    /// its place among the endpoints that worker has at the address.
+    pub home: cid::Home,
     /// Stateless reset tokens; endpoints on one address share it, so that
     /// any of them can reset a connection another one lost.
     pub reset_key: Arc<ResetKey>,
@@ -61,7 +62,7 @@ impl EndpointConfig {
         EndpointConfig {
             conn,
             server,
-            worker,
+            home: cid::Home { worker, place: 0 },
             reset_key: Arc::new(ResetKey::random()),
             token_key: Arc::new(TokenKey::random()),
             retry_above: 64,
@@ -193,11 +194,11 @@ impl Endpoint {
         }
     }
 
-    /// A connection ID of this worker's not in use.
+    /// A connection ID of this endpoint's not in use.
     fn new_cid(&self) -> ConnectionId {
         loop {
             let id =
-                ConnectionId::new(&cid::issue(self.config.worker, random())).expect("eight bytes");
+                ConnectionId::new(&cid::issue(self.config.home, random())).expect("eight bytes");
             if !self.cids.contains_key(&id) {
                 return id;
             }
@@ -476,7 +477,7 @@ impl Endpoint {
         // reset at all for a datagram too short to hide one in.
         let len = datagram.len().saturating_sub(1).min(out.len()).min(64);
         if dcid.len() < cid::LEN
-            || cid::worker_of(dcid).is_none()
+            || cid::home_of(dcid).is_none()
             || len < packet::MIN_STATELESS_RESET
             || self.last_reset.is_some_and(|t| now < t + RESET_INTERVAL)
         {
@@ -624,6 +625,18 @@ impl Endpoint {
     /// No new connections: clients that try are refused.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// Whether a datagram is from a client that this endpoint has no
+    /// connection with: a first Initial packet, or 0-RTT ahead of it.
+    pub fn is_new_client(&self, datagram: &[u8]) -> bool {
+        let Ok(h) = packet::parse(datagram, cid::LEN) else {
+            return false;
+        };
+        let to = ConnectionId::new(h.dcid);
+        let known =
+            to.is_some_and(|d| self.cids.contains_key(&d) || self.initials.contains_key(&d));
+        matches!(h.kind, Kind::Initial | Kind::ZeroRtt) && !known
     }
 
     /// The connections, by slot.
@@ -979,7 +992,7 @@ mod tests {
         assert_eq!(n.server.conn(s).local_cids().count(), 4);
         for id in n.server.conn(s).local_cids().copied().collect::<Vec<_>>() {
             assert_eq!(n.server.cids.get(&id), Some(&s));
-            assert_eq!(cid::worker_of(&id), Some(1));
+            assert_eq!(cid::home_of(&id), Some(n.server.config.home));
         }
         // The client's first Destination Connection ID is no longer
         // routed once the handshake is over.
@@ -1137,7 +1150,7 @@ mod tests {
             Received::Dropped
         );
         let mut d = vec![0x40; 60];
-        d[1..9].copy_from_slice(&cid::issue(1, [7; 8]));
+        d[1..9].copy_from_slice(&cid::issue(n.server.config.home, [7; 8]));
         n.now += Duration::from_secs(1);
         assert!(matches!(
             n.server.handle(n.now, n.client_at, &mut d.clone(), None, &mut out),

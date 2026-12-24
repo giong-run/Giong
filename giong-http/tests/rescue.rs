@@ -13,6 +13,9 @@ use giong::net::TcpListener;
 use giong::DriverKind;
 use giong_http::{Handler, Request, Response, Server};
 
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
+
 /// Whether io_uring works here, and if it does, whether `rescue_after`
 /// does anything with it: not on a kernel whose io_uring can lose a wait on
 /// a descriptor two threads read from (Linux 6.0, and 6.1 before 6.1.7).
@@ -49,10 +52,14 @@ const QUIET: Duration = Duration::from_millis(400);
 /// its deadline is kept, and compared, in whole milliseconds (`Parking`).
 const PARKED_CLOCK: Duration = Duration::from_millis(2);
 
+/// What `/large` answers with.
+const LARGE: usize = 6 << 20;
+
 /// `/who`: the worker that answers. `/task`: the same, and where the task
 /// that answers was spawned. `/block/<ms>`: the worker, after blocking its
-/// thread for that long. `/stream` reads its body as it arrives. Anything
-/// else with a body: the worker and the body.
+/// thread for that long. `/large`: the worker, then `LARGE` bytes. `/stream`
+/// reads its body as it arrives. Anything else with a body: the worker and
+/// the body.
 #[derive(Clone)]
 struct App;
 
@@ -68,6 +75,11 @@ impl Handler for App {
             // The task the worker is polling is the one that runs this.
             let at = giong::handle().pulse(worker).polling.unwrap();
             return Response::text(format!("{worker} {at}"));
+        }
+        if req.path() == "/large" {
+            let mut body = format!("{worker} ").into_bytes();
+            body.resize(body.len() + LARGE, b'x');
+            return Response::text(body);
         }
         if let Some(ms) = req.path().strip_prefix("/block/") {
             std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
@@ -99,18 +111,17 @@ struct TestServer {
 impl TestServer {
     /// A server with `workers` workers, each serving the same port.
     fn start(kind: DriverKind, workers: usize, server: Server) -> Self {
-        // A port that was free a moment ago: every worker binds it. Not
-        // while another test of this process picks one: it could pick the
-        // same port before these workers hold it, and the workers of two
-        // servers of one process share a port without a word (the process
-        // holds it already), each server then answering some of the
-        // other's connections (#959).
-        static PICKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let picking = PICKING.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
+        // A port that every worker binds. A socket that does not listen
+        // holds it until they have: a port that was only free a moment ago
+        // may be another process's by then, or another test's (#959). The
+        // workers' listeners set `SO_REUSEADDR` too, and may bind beside
+        // it; the kernel gives the port to nobody else.
+        use socket2::{Domain, Socket, Type};
+        let port = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        port.set_reuse_address(true).unwrap();
+        port.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
+        let addr = port.local_addr().unwrap().as_socket().unwrap();
         let rt = giong::Builder::new()
             .driver(kind)
             .workers(workers)
@@ -134,7 +145,7 @@ impl TestServer {
         for _ in 0..workers {
             rx.recv_timeout(Duration::from_secs(10)).unwrap();
         }
-        drop(picking);
+        drop(port);
         Self {
             addr,
             handle,
@@ -571,6 +582,35 @@ fn a_request_behind_a_held_up_worker_is_answered_by_another_worker() {
         hold.end();
         server.own_again(&mut other, home);
     }
+}
+
+/// A client that takes a little all the time gets its answer whole, from
+/// its connection's own worker and from another one.
+#[test]
+fn a_client_that_takes_a_little_all_the_time_is_not_cut_off() {
+    let timeout = Duration::from_millis(1500);
+    std::thread::scope(|s| {
+        for kind in drivers() {
+            for elsewhere in [false, true] {
+                s.spawn(move || {
+                    let server = TestServer::start(kind, 2, rescuing().write_timeout(timeout));
+                    let mut hold = None;
+                    slow_reader::gets_it_whole(timeout, LARGE, || {
+                        // The worker of the try before, if there was one.
+                        if let Some(hold) = hold.take() {
+                            Hold::end(hold);
+                        }
+                        let (_spare, mut c, home) = server.two_of_one_worker();
+                        if elsewhere {
+                            hold = Some(server.hold_up(home));
+                        }
+                        c.get("/large");
+                        c.stream
+                    });
+                });
+            }
+        }
+    });
 }
 
 /// Without `rescue_after`, the same request waits for its worker: what the

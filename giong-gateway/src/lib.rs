@@ -211,12 +211,17 @@ pub(crate) struct ModelState {
     price: Option<Price>,
 }
 
+impl ModelState {
+    /// Whether `name` is its name or an alias.
+    fn is_named(&self, name: &str) -> bool {
+        self.name == name || self.aliases.iter().any(|a| a == name)
+    }
+}
+
 impl Inner {
     /// The model served under `name` (its name or an alias).
     fn model(&self, name: &str) -> Option<&ModelState> {
-        self.models
-            .iter()
-            .find(|m| m.name == name || m.aliases.iter().any(|a| a == name))
+        self.models.iter().find(|m| m.is_named(name))
     }
 
     /// Every name and alias, in the order they were given.

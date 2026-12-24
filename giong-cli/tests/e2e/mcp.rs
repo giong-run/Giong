@@ -121,6 +121,144 @@ fn it_initializes_and_lists_a_tool_for_every_command() {
     }
 }
 
+/// A request that names its version itself, as MCP 2026-07-28 has it.
+fn stateless(id: u64, version: &str, method: &str, params: Value) -> Value {
+    let mut m = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    m["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    m
+}
+
+/// MCP 2026-07-28 has no `initialize`: every request names its version, on
+/// the same input as the messages of older clients.
+#[test]
+fn clients_without_a_handshake() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-stateless");
+    let message = stateless;
+    let new = |id, method: &str, params| message(id, "2026-07-28", method, params);
+    let mut bare = new(8, "tools/list", json!({}));
+    bare["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    let mut null_id = new(12, "tools/list", json!({}));
+    null_id["id"] = Value::Null;
+    let lines = [
+        new(1, "server/discover", json!({})),
+        new(2, "tools/list", json!({})),
+        new(
+            3,
+            "tools/call",
+            json!({"name": "explain", "arguments": {"code": "E0102"}}),
+        ),
+        new(4, "tools/call", json!({"name": "no_such_tool"})),
+        new(5, "initialize", json!({"protocolVersion": "2026-07-28"})),
+        message(6, "2099-01-01", "tools/list", json!({})),
+        new(
+            7,
+            "subscriptions/listen",
+            json!({"notifications": {"toolsListChanged": true}}),
+        ),
+        bare,
+        json!([new(9, "tools/list", json!({}))]),
+        // The old and the new on one input.
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}),
+        message(11, "2025-06-18", "ping", json!({})),
+        null_id,
+    ]
+    .map(|m| m.to_string());
+    let (out, msgs) = session(dir.path(), &lines);
+    out.expect_code(0);
+    // One for each line, and the acknowledgement of request 7.
+    assert_eq!(msgs.len(), lines.len() + 1, "{msgs:#?}");
+
+    let server = "io.modelcontextprotocol/serverInfo";
+    let found = &by_id(&msgs, 1)["result"];
+    assert_eq!(found["supportedVersions"][0], "2026-07-28", "{found:#}");
+    assert_eq!(found["_meta"][server]["version"], VERSION);
+    assert!(found["capabilities"]["tools"].is_object());
+    assert!(!found["instructions"].as_str().unwrap().is_empty());
+
+    let list = &by_id(&msgs, 2)["result"];
+    assert_eq!(list["tools"], by_id(&msgs, 10)["result"]["tools"]);
+    for result in [found, list] {
+        assert_eq!(result["resultType"], "complete");
+        assert!(result["ttlMs"].as_u64().is_some());
+        assert_eq!(result["cacheScope"], "public");
+    }
+
+    let call = &by_id(&msgs, 3)["result"];
+    assert_eq!(call["isError"], false, "{call:#}");
+    assert_eq!(call["resultType"], "complete");
+    assert!(call["ttlMs"].is_null());
+
+    let code = |id| by_id(&msgs, id)["error"]["code"].as_i64();
+    assert_eq!(code(4), Some(-32602));
+    assert_eq!(code(5), Some(-32601), "the version has no initialize");
+    assert_eq!(code(6), Some(-32022));
+    let data = &by_id(&msgs, 6)["error"]["data"];
+    assert_eq!(data["requested"], "2099-01-01");
+    assert_eq!(data["supported"], found["supportedVersions"]);
+    assert_eq!(code(8), Some(-32602));
+    assert_eq!(by_id(&msgs, 11)["result"], json!({}));
+
+    // Nothing to listen for: said at once, and that this is all.
+    let subscription = "io.modelcontextprotocol/subscriptionId";
+    let at = msgs.iter().position(|m| m["id"] == 7).unwrap();
+    let first = &msgs[at - 1];
+    assert_eq!(first["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(first["params"]["_meta"][subscription], 7);
+    assert_eq!(first["params"]["notifications"], json!({}));
+    assert_eq!(msgs[at]["result"]["_meta"][subscription], 7);
+
+    // The version has no batches, and no null ids.
+    for refused in [&msgs[at + 2], msgs.last().unwrap()] {
+        assert_eq!(refused["error"]["code"], -32600, "{refused:#}");
+        assert!(!refused.as_object().unwrap().contains_key("id"));
+    }
+}
+
+/// A client that names its version in each request writes only where the
+/// server was started with `--allow-writes`, like one with a handshake.
+#[test]
+fn a_client_without_a_handshake_needs_allow_writes_too() {
+    if !has_command("mcp") || !has_command("env") {
+        return;
+    }
+    let dir = TempDir::new("mcp-stateless-writes");
+    new_package(&dir, "mcpsw", "");
+    dir.write(".env.example", "PORT=3000\n");
+    let made = dir.path().join(".env");
+    let init = stateless(
+        1,
+        "2026-07-28",
+        "tools/call",
+        json!({"name": "env", "arguments": {"action": "init"}}),
+    )
+    .to_string();
+    let answer = |flags: &[&str]| {
+        let (_, msgs) = session_with(dir.path(), flags, std::slice::from_ref(&init));
+        by_id(&msgs, 1).clone()
+    };
+
+    let m = answer(&[]);
+    assert!(
+        m["error"].is_object() || m["result"]["isError"] == true,
+        "{m:#}"
+    );
+    assert!(m.to_string().contains("--allow-writes"), "{m:#}");
+    assert!(!made.exists(), "a read-only server wrote .env: {m:#}");
+
+    let m = answer(&["--allow-writes"]);
+    assert_eq!(m["result"]["isError"], false, "{m:#}");
+    assert!(made.exists(), "{m:#}");
+}
+
 /// The tool answers with the command's own report, which follows the same
 /// contract as `giong <command> --json`.
 #[test]
