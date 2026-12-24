@@ -37,9 +37,14 @@ pub const MAX_RANGES: usize = 1024;
 pub struct Assembler {
     /// Everything below has been handed to the reader.
     read: u64,
-    /// The bytes received above `read`, by offset: disjoint and not
-    /// touching (touching ranges are joined).
-    ranges: BTreeMap<u64, VecDeque<u8>>,
+    /// The bytes received above `read`, as ranges that are disjoint and do
+    /// not touch (touching ranges are joined). This is the highest one,
+    /// with its offset, empty if there is none: with nothing lost or
+    /// reordered it is the only one, and the map below stays empty, which
+    /// saves its 456-byte node per stream.
+    last: (u64, VecDeque<u8>),
+    /// The other ranges, by offset.
+    below: BTreeMap<u64, VecDeque<u8>>,
     /// Bytes received and not yet read.
     buffered: usize,
 }
@@ -80,9 +85,10 @@ impl Assembler {
 
     /// The highest offset received plus one (0 if nothing came).
     pub fn received_end(&self) -> u64 {
-        self.ranges
-            .last_key_value()
-            .map_or(self.read, |(&s, b)| (s + b.len() as u64).max(self.read))
+        match &self.last {
+            (_, b) if b.is_empty() => self.read,
+            (s, b) => s + b.len() as u64,
+        }
     }
 
     /// Bytes buffered and not yet read.
@@ -105,39 +111,62 @@ impl Assembler {
             return Ok(());
         }
         let new = |from: u64, to: u64| &data[(from - offset) as usize..(to - offset) as usize];
-        // In order, the common case: the piece extends the last range.
-        if let Some(mut last) = self.ranges.last_entry() {
-            if *last.key() + last.get().len() as u64 == start {
-                last.get_mut().extend(new(start, end));
-                self.buffered += (end - start) as usize;
-                return Ok(());
-            }
+        // In order, the common case: the piece extends the last range, or
+        // is the only one.
+        let (at, last) = &mut self.last;
+        if last.is_empty() {
+            *at = start;
         }
+        if *at + last.len() as u64 == start {
+            last.extend(new(start, end));
+            self.buffered += (end - start) as usize;
+            return Ok(());
+        }
+        // Anything else looks at every range alike.
+        let last = std::mem::take(&mut self.last);
+        self.below.insert(last.0, last.1);
+        let added = self.join(start, end, new);
+        self.last = self.below.pop_last().expect("a range was put in above");
+        if self.below.is_empty() {
+            // An emptied map keeps its node.
+            self.below = BTreeMap::new();
+        }
+        self.buffered += added?;
+        Ok(())
+    }
+
+    /// Stores what is new of `start..end` with every range in `below`, and
+    /// returns how many bytes that is.
+    fn join<'a>(
+        &mut self,
+        start: u64,
+        end: u64,
+        new: impl Fn(u64, u64) -> &'a [u8],
+    ) -> Result<usize, Refused> {
         // The ranges touching or overlapping start..end: those starting at
         // or before `end`, back to the first that ends before `start`.
         let mut first = None;
-        for (&s, b) in self.ranges.range(..=end).rev() {
+        for (&s, b) in self.below.range(..=end).rev() {
             if s + (b.len() as u64) < start {
                 break;
             }
             first = Some(s);
         }
         let Some(first) = first else {
-            if self.ranges.len() >= MAX_RANGES {
+            if self.below.len() >= MAX_RANGES {
                 return Err(Refused::Fragmented);
             }
-            self.ranges
+            self.below
                 .insert(start, new(start, end).iter().copied().collect());
-            self.buffered += (end - start) as usize;
-            return Ok(());
+            return Ok((end - start) as usize);
         };
         // The new range, in order: the ranges held, and between and around
         // them the parts of the piece not received before.
-        let keys: Vec<u64> = self.ranges.range(first..=end).map(|(&s, _)| s).collect();
+        let keys: Vec<u64> = self.below.range(first..=end).map(|(&s, _)| s).collect();
         let mut parts = Vec::with_capacity(2 * keys.len() + 1);
         let mut at = start;
         for s in keys {
-            let held = self.ranges.remove(&s).expect("a key just listed");
+            let held = self.below.remove(&s).expect("a key just listed");
             if s > at {
                 parts.push(Part::New(new(at, s)));
             }
@@ -147,7 +176,7 @@ impl Assembler {
         if at < end {
             parts.push(Part::New(new(at, end)));
         }
-        self.buffered += parts
+        let added = parts
             .iter()
             .filter(|p| matches!(p, Part::New(_)))
             .map(Part::len)
@@ -175,21 +204,20 @@ impl Assembler {
                 Part::New(b) => joined.extend(b.iter()),
             }
         }
-        self.ranges.insert(first.min(start), joined);
-        Ok(())
+        self.below.insert(first.min(start), joined);
+        Ok(added)
     }
 
     /// Hands the bytes that are next in order to `f`, piece by piece, and
     /// returns how many.
     pub fn read(&mut self, mut f: impl FnMut(&[u8])) -> usize {
-        let Some(first) = self.ranges.first_entry() else {
-            return 0;
+        let bytes = match self.below.first_entry() {
+            Some(first) if *first.key() == self.read => first.remove(),
+            None if self.last.0 == self.read && !self.last.1.is_empty() => {
+                std::mem::take(&mut self.last.1)
+            }
+            _ => return 0,
         };
-        if *first.key() != self.read {
-            debug_assert!(*first.key() > self.read);
-            return 0;
-        }
-        let bytes = first.remove();
         let (a, b) = bytes.as_slices();
         f(a);
         if !b.is_empty() {
@@ -197,6 +225,10 @@ impl Assembler {
         }
         self.read += bytes.len() as u64;
         self.buffered -= bytes.len();
+        if self.below.is_empty() {
+            // An emptied map keeps its node.
+            self.below = BTreeMap::new();
+        }
         bytes.len()
     }
 
@@ -263,6 +295,11 @@ mod tests {
                 let e = (s + (rnd() % 300) as usize).min(msg.len());
                 a.insert(s as u64, &msg[s..e], u64::MAX).unwrap();
                 covered[s..e].iter_mut().for_each(|c| *c = true);
+                let end = covered.iter().rposition(|c| *c).map_or(0, |i| i + 1);
+                assert_eq!(a.received_end(), end as u64);
+                let read = a.read_offset() as usize;
+                let waiting = covered[read..].iter().filter(|c| **c).count();
+                assert_eq!(a.buffered(), waiting);
                 if rnd() % 3 == 0 {
                     a.read(|p| out.extend_from_slice(p));
                 }
@@ -293,7 +330,7 @@ mod tests {
     fn gaps_take_no_room() {
         let mut a = Assembler::new();
         a.insert(1_000_000, &[1], u64::MAX).unwrap();
-        let held: usize = a.ranges.values().map(VecDeque::capacity).sum();
+        let held = a.last.1.capacity();
         assert!(held < 64, "{held} bytes held for one");
         assert_eq!(a.received_end(), 1_000_001);
     }
@@ -308,7 +345,7 @@ mod tests {
         for i in (0..n).rev() {
             a.insert(i, &[i as u8], u64::MAX).unwrap();
         }
-        assert_eq!(a.ranges.len(), 1);
+        assert_eq!(a.below.len(), 0);
         let out = a.read_vec();
         assert_eq!(out.len(), 2 * n as usize);
         assert!(out[..n as usize]

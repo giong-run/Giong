@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -105,7 +106,9 @@ struct Slot {
 
 pub struct Endpoint {
     config: EndpointConfig,
-    slots: Vec<Option<Slot>>,
+    /// `config.conn`, as its connections share it.
+    conn_config: Rc<Config>,
+    slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
     /// Every connection ID of ours a peer may address, to its slot.
     cids: HashMap<ConnectionId, usize>,
@@ -180,6 +183,7 @@ impl Endpoint {
     pub fn new(mut config: EndpointConfig) -> Endpoint {
         config.conn.reset_key = Some(config.reset_key.clone());
         Endpoint {
+            conn_config: Rc::new(config.conn.clone()),
             config,
             slots: Vec::new(),
             free: Vec::new(),
@@ -211,13 +215,13 @@ impl Endpoint {
         initial: Option<ConnectionId>,
     ) -> usize {
         let local = *conn.local_cid();
-        let slot = Slot {
+        let slot = Box::new(Slot {
             conn,
             unaccepted,
             initial,
             token: None,
             tokens_for: None,
-        };
+        });
         let h = match self.free.pop() {
             Some(h) => {
                 self.slots[h] = Some(slot);
@@ -244,8 +248,8 @@ impl Endpoint {
         server_name: rustls::pki_types::ServerName<'static>,
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
-        let config = self.config.conn.clone();
-        self.connect_with(now, tls, config, server_name, to)
+        let config = self.conn_config.clone();
+        self.connect_shared(now, tls, config, server_name, to)
     }
 
     /// [`connect`](Self::connect) with a configuration of its own (its
@@ -259,6 +263,17 @@ impl Endpoint {
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
         config.reset_key = Some(self.config.reset_key.clone());
+        self.connect_shared(now, tls, Rc::new(config), server_name, to)
+    }
+
+    fn connect_shared(
+        &mut self,
+        now: Instant,
+        tls: Arc<rustls::ClientConfig>,
+        config: Rc<Config>,
+        server_name: rustls::pki_types::ServerName<'static>,
+        to: SocketAddr,
+    ) -> Result<usize, TransportError> {
         let local = self.new_cid();
         // The server's Initial keys come from this one; at least 8 bytes
         // of it are random (RFC 9000, 7.2).
@@ -367,7 +382,7 @@ impl Endpoint {
         if self.closed || self.unaccepted >= self.config.max_unaccepted {
             // Refused at once rather than left to its timeout.
             let Ok(mut c) =
-                Connection::accept(tls, self.config.conn.clone(), local, dcid, scid, now)
+                Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now)
             else {
                 return Received::Dropped;
             };
@@ -415,14 +430,14 @@ impl Endpoint {
         let conn = match retried {
             Some(original) => Connection::accept_retried(
                 tls,
-                self.config.conn.clone(),
+                self.conn_config.clone(),
                 local,
                 dcid,
                 scid,
                 original,
                 now,
             ),
-            None => Connection::accept(tls, self.config.conn.clone(), local, dcid, scid, now),
+            None => Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now),
         };
         let Ok(mut conn) = conn else {
             return Received::Dropped;

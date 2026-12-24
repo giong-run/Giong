@@ -879,12 +879,14 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
             pieces += 1;
         }
         eprintln!("one-byte CRYPTO pieces, {name}: closed after {pieces}");
-        assert_eq!(
-            p.server_closed_with(),
-            Some(code::CRYPTO_BUFFER_EXCEEDED),
-            "{name}"
-        );
-        assert_eq!(pieces, cap + 1, "{name}");
+        // After the handshake a client has nothing to say in TLS: the first
+        // piece is one too many.
+        let (closed_with, at) = match space {
+            SpaceId::Data => (code::CRYPTO_ERROR + 10, 1),
+            _ => (code::CRYPTO_BUFFER_EXCEEDED, cap + 1),
+        };
+        assert_eq!(p.server_closed_with(), Some(closed_with), "{name}");
+        assert_eq!(pieces, at, "{name}");
         // s2n-quic's test asks for the close within an eighth of the
         // buffer: the cap on pieces ends it, not the cap on bytes.
         assert!(
@@ -924,6 +926,28 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
     assert_eq!(p.server_closed_with(), None);
     // 200 x 1,023 pieces, each a map entry and a buffer of its own.
     m.within(32 * MIB, 1_000 * MS, "one-byte pieces, 200 streams");
+}
+
+/// The client's last Handshake packet may hold its Finished first and an ACK
+/// after it: the first confirms the handshake and frees what the second is
+/// about, in the middle of the packet.
+#[test]
+fn an_ack_right_after_the_frame_that_confirms_the_handshake() {
+    let mut p = Pair::established(Config::default());
+    for (space, kind) in [
+        (SpaceId::Initial, Kind::Initial),
+        (SpaceId::Handshake, Kind::Handshake),
+    ] {
+        let mut payload = Vec::new();
+        fr(&mut payload, 0x02, &[0, 0, 0, 0], b"");
+        p.inject_in(space, kind, PN, &payload);
+        assert_eq!(p.server_closed_with(), None);
+    }
+    // Nothing is excused where the numbers are still known.
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x02, &[PN, 0, 0, 0], b"");
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), Some(code::PROTOCOL_VIOLATION));
 }
 
 /// The other place RUSTSEC-2026-0676's shape fits: the ranges of packet
