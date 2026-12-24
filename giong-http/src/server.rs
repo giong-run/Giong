@@ -874,7 +874,11 @@ impl Server {
     /// open, and keeps its header compression tables and flow-control
     /// windows too: @PLAIN@ bytes instead of 2.4 KiB, and @TLS@ KiB instead of
     /// 3.7 KiB over TLS. When the client sends its next request (or closes),
-    /// a new task serves the connection as the old one would have. The idle
+    /// a new task serves the connection as the old one would have. An
+    /// HTTP/2 connection whose client came back within 8 times
+    /// `park_idle_after` of its last park waits 10 times as long before the
+    /// next: one with a request every few seconds is not parked and woken
+    /// for each. The idle
     /// timeout is unchanged. A connection that receives a request at least
     /// once per `park_idle_after` never parks, so busy connections pay
     /// nothing for it; a parked one pays for a task spawn when it wakes up.

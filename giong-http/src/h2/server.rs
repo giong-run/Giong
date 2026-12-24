@@ -161,6 +161,11 @@ const BACK_SOON: u32 = 8;
 /// at regular times is then either parked for `BACK_SOON` in every pause or
 /// in none.
 const PATIENT_PARK: u32 = 10;
+/// Connections park at the end of the 64th of `park_after` their time falls
+/// in, so that those of one worker park together: a worker with little to do
+/// would wake up for each otherwise, which took more CPU than the parks. No
+/// longer steps: the rest of the worker waits while they park.
+const PARK_TOGETHER: u32 = 64;
 
 /// The larger of `max_body_size` and 1 MiB: what one connection may hold of
 /// request bodies, and of responses not sent yet (over HTTP/3 too).
@@ -2962,7 +2967,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             let deadline = [
                 s.next_deadline(),
                 write_deadline,
-                rest_at(cfg, &s, idle, heard, told),
+                rest_at(&s, slot, idle, heard, told),
             ]
             .into_iter()
             .flatten()
@@ -3005,12 +3010,12 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 }
                 s.on_timer(now);
                 let idle = write.is_none() && s.open_streams() == 0;
-                if rest_at(cfg, &s, idle, heard, told).is_some_and(|at| at <= now) {
+                if rest_at(&s, slot, idle, heard, told).is_some_and(|at| at <= now) {
                     if !told {
                         told = true;
                         io.idle();
                     }
-                    if rest_at(cfg, &s, idle, heard, told).is_some_and(|at| at <= now) {
+                    if rest_at(&s, slot, idle, heard, told).is_some_and(|at| at <= now) {
                         heard = None;
                         let slot = slot.filter(|_| input.is_empty());
                         match went_idle::<T, _>(&s, slot, recv.as_mut()) {
@@ -3093,15 +3098,22 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
 /// future, which lives as long as the connection, does not grow for it.
 #[inline(always)]
 fn rest_at(
-    cfg: &Config,
     s: &Session,
+    slot: Option<&Slot>,
     idle: bool,
     heard: Option<Instant>,
     told: bool,
 ) -> Option<Instant> {
-    let heard = heard.filter(|_| idle && !cfg.park_after.is_zero())?;
+    let after = s.cfg.park_after;
+    let heard = heard.filter(|_| idle && !after.is_zero())?;
     let times = if s.patient && told { PATIENT_PARK } else { 1 };
-    Some(heard.max(s.idle_since) + cfg.park_after.saturating_mul(times))
+    let at = heard.max(s.idle_since) + after.saturating_mul(times);
+    let step = (after / PARK_TOGETHER).as_nanos() as u64;
+    let Some(parking) = slot.and_then(Slot::parking).filter(|_| step > 0) else {
+        return Some(at);
+    };
+    let past = at.saturating_duration_since(parking.epoch()).as_nanos() as u64 % step;
+    Some(at + Duration::from_nanos(step - past))
 }
 
 /// What became of an idle connection at its time to park.
