@@ -189,7 +189,7 @@ Timeouts are the same as for HTTP/1.1: `request_timeout` for a request's head an
 
 ### Checked
 
-- [h2spec](https://github.com/summerwind/h2spec) passes all 147 cases over TLS in strict mode; CI runs it on every pull request, over TLS and on the plain port.
+- [h2spec](https://github.com/summerwind/h2spec) passes all 147 cases over TLS in strict mode; CI runs it on every change before it merges, over TLS and on the plain port.
 - Two fuzz targets run every night: `hpack` decodes header blocks, encodes them again and compares, and does the same for Huffman codes; `h2` plays whole connections from a client that mostly follows the protocol and checks every frame the server writes against RFC 9113 and the client's flow control. The same checks run in `cargo test` on 100,000 header blocks and 3,000 connections.
 - 22 end-to-end tests on real sockets, with a client that writes its frames by hand: requests with and without bodies, trailers, `100 Continue`, streamed bodies both ways, file bodies (and a file shorter than announced, which resets its stream), the client's flow control, the body budget (also before the client acknowledges the settings, and the worker's budget shared with other connections), the response budget, a handler that panics, a reset that drops its handler, every limit in the table, a client's WINDOW_UPDATEs for data already sent, idle connections, graceful shutdown, HTTP/1.1 and HTTP/2 on one port. 22 unit tests of frames, HPACK (every example in RFC 7541), requests, and the memory a connection keeps for its streams.
 
@@ -333,10 +333,11 @@ async fn serve() -> std::io::Result<()> {
   `giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])` to trust
   the machine's certificate authorities. With early data on in `quic`, only GET, HEAD and
   OPTIONS requests without a body go in 0-RTT. Not through a proxy.
-- **Checked** with `h3spec` in CI: 85 of 86 cases pass and none fails (the other needs
-  0-RTT, which the example leaves off). `cargo run --release -p giong-http --features
+- **Checked** with `h3spec` in CI: all 86 cases pass (with 0-RTT on, `GIONG_EARLY_DATA=1`,
+  which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
-- **Not measured yet** end to end; the QUIC layer underneath is in
+- **Measured** on bare metal with one worker: 396k requests/s against 308k for h3 on quinn, and
+  1.37M against 816k with four. What giong-quic loses to quinn is beside it, in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
 
 ## WebSocket

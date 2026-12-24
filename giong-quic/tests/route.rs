@@ -1,7 +1,9 @@
-//! A server with one endpoint per worker, and a client whose address
-//! changes: the kernel hands its packets to whichever worker the new
-//! address hashes to, and that worker passes them on to the one that owns
-//! the connection.
+//! Servers with more than one endpoint. With one per worker, and a client
+//! whose address changes, the kernel hands its packets to whichever worker
+//! the new address hashes to, and that worker passes them on to the one that
+//! owns the connection. Two on one worker, the new one bound before the old
+//! one is dropped, do the same for each other. Two at different addresses
+//! know nothing of each other's connections, and give nothing away.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -205,4 +207,269 @@ fn a_client_that_changes_address_keeps_its_connection() {
     server.join().unwrap();
     // One connection: one worker had it from the first packet to the last.
     assert_eq!(served.lock().unwrap().len(), 1);
+}
+
+/// Longer than any answer over loopback takes.
+const LONG: Duration = Duration::from_secs(10);
+
+fn configs() -> (ServerConfig, ClientConfig) {
+    let (server, client) = tls();
+    (
+        ServerConfig::new(server).unwrap(),
+        ClientConfig::new(client).unwrap(),
+    )
+}
+
+/// A service binds its new endpoint before it lets go of the old one, on the
+/// same worker and address. The kernel spreads the datagrams over both
+/// sockets from then on: the old one's clients stay connected, and new ones
+/// reach the new endpoint, also while the old one drains.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_endpoint_on_the_worker_leaves_the_firsts_connections_alone() {
+    async fn asks(conn: &giong_quic::Connection) -> std::io::Result<()> {
+        let exchange = async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(b"hello").await?;
+            send.finish()?;
+            assert_eq!(recv.read_to_end(64).await?, b"hello");
+            Ok(())
+        };
+        let answer = giong::time::timeout(LONG, exchange).await;
+        answer.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    }
+    async fn echo(server: Endpoint) {
+        while let Some(conn) = server.accept().await {
+            giong::spawn(async move {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let asked = recv.read_to_end(64).await.unwrap();
+                    let _ = send.write_all(&asked).await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    }
+    giong::Builder::new()
+        .workers(1)
+        .block_on(async {
+            let (server, client) = configs();
+            // A port of its own: one bound as port 0 is not shared.
+            let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = free.local_addr().unwrap();
+            drop(free);
+            // Each client is an address of its own, for the kernel to hash.
+            let connect = || async {
+                let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                let conn = endpoint.connect(addr, "localhost", &client).await?;
+                asks(&conn).await?;
+                std::io::Result::Ok((endpoint, conn))
+            };
+            let old = Endpoint::server(addr, server.clone()).unwrap();
+            let serving = giong::spawn(echo(old));
+            let mut clients = Vec::new();
+            for _ in 0..12 {
+                clients.push(connect().await.unwrap());
+            }
+            let new = Endpoint::server(addr, server).unwrap();
+            giong::spawn(echo(new));
+            for when in ["beside the new one", "closed"] {
+                for (i, (_, conn)) in clients.iter().enumerate() {
+                    asks(conn)
+                        .await
+                        .unwrap_or_else(|e| panic!("client {i} of the old endpoint, {when}: {e}"));
+                }
+                // The service lets go of the old endpoint. Its connections
+                // go on.
+                serving.abort();
+            }
+            for i in 0..12 {
+                if let Err(e) = connect().await {
+                    panic!("new client {i}, while the old endpoint drains: {e}");
+                }
+            }
+        })
+        .unwrap();
+}
+
+/// Two endpoints of one configuration (0.0.0.0:443 and [::]:443, or two
+/// ports). Who sees a client's packets, and cannot hold them back, asks one
+/// about a connection of the other's: the stateless reset it may get does
+/// not end the connection (RFC 9000, 21.11).
+#[test]
+fn an_endpoint_resets_no_connection_of_another_one() {
+    let (server, client) = configs();
+    giong::block_on(async {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let mine = Endpoint::server(any, server.clone()).unwrap();
+        let other = Endpoint::server(any, server).unwrap();
+        let (at, other_at) = (mine.local_addr().unwrap(), other.local_addr().unwrap());
+        // The path: it passes everything on, and once the client sends a
+        // short packet asks `other` about its connection ID and gives the
+        // client the answer.
+        let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = wire.local_addr().unwrap();
+        // The client has the answer; the exchange is over.
+        let (told, over) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let (tell, end) = (told.clone(), over.clone());
+        let path = std::thread::spawn(move || {
+            let (mut buf, mut client) = (vec![0; 65_536], None);
+            let mut answer = None;
+            let turn = Some(Duration::from_millis(50));
+            wire.set_read_timeout(turn).unwrap();
+            while !end.load(Ordering::SeqCst) {
+                let Ok((n, from)) = wire.recv_from(&mut buf) else {
+                    continue;
+                };
+                if from == at {
+                    wire.send_to(&buf[..n], client.unwrap()).unwrap();
+                    continue;
+                }
+                client = Some(from);
+                wire.send_to(&buf[..n], at).unwrap();
+                if buf[0] & 0x80 == 0 && answer.is_none() {
+                    let mut ask = [0x5a; 60];
+                    ask[1..9].copy_from_slice(&buf[1..9]);
+                    let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    me.set_read_timeout(Some(LONG)).unwrap();
+                    me.send_to(&ask, other_at).unwrap();
+                    let n = me.recv(&mut buf).unwrap_or(0);
+                    wire.send_to(&buf[..n], from).unwrap();
+                    answer = Some(n);
+                    tell.store(true, Ordering::SeqCst);
+                }
+            }
+            answer
+        });
+        let endpoint = Endpoint::client(any).unwrap();
+        let conn = endpoint.connect(to, "localhost", &client).await.unwrap();
+        let served = mine.accept().await.unwrap();
+        while !told.load(Ordering::SeqCst) && !path.is_finished() {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Time for a client that is told so to end its connection.
+        giong::time::sleep(Duration::from_millis(50)).await;
+        let sent = async {
+            let mut send = conn.open_uni().await?;
+            send.write_all(b"still here").await?;
+            served.accept_uni().await?.read().await
+        };
+        let r = giong::time::timeout(LONG, sent).await;
+        over.store(true, Ordering::SeqCst);
+        while !path.is_finished() {
+            giong::time::sleep(Duration::from_millis(20)).await;
+        }
+        let answer = path.join().unwrap();
+        // It answers as for any connection it does not know: with nothing,
+        // this would prove nothing.
+        assert!(answer.is_some_and(|n| n > 0), "{answer:?}");
+        assert!(
+            matches!(&r, Ok(Ok(Some(b))) if &b[..] == b"still here"),
+            "the other endpoint answered with {answer:?} bytes: {r:?}"
+        );
+    });
+}
+
+/// Clients get a Retry from an endpoint that is closed when they come back.
+/// The connection ID they were given names that one, and still the new one
+/// has them, whichever socket the kernel gives their packets to.
+#[cfg(target_os = "linux")]
+#[test]
+fn clients_sent_back_by_an_endpoint_that_closed_reach_the_new_one() {
+    /// Between a client and `addr`: whether it has seen a Retry, after which
+    /// it keeps what the client sends until `go`.
+    struct Gate {
+        inside: SocketAddr,
+        retried: Arc<AtomicBool>,
+    }
+    fn gate(addr: SocketAddr, go: Arc<AtomicBool>, over: Arc<AtomicBool>) -> Gate {
+        let (near, far) = [(); 2]
+            .map(|()| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .into();
+        let gate = Gate {
+            inside: near.local_addr().unwrap(),
+            retried: Arc::default(),
+        };
+        let retried = gate.retried.clone();
+        near.set_nonblocking(true).unwrap();
+        let turn = Some(Duration::from_millis(1));
+        far.set_read_timeout(turn).unwrap();
+        std::thread::spawn(move || {
+            let (mut buf, mut client) = (vec![0; 65_536], None);
+            while !over.load(Ordering::SeqCst) {
+                let held = retried.load(Ordering::SeqCst) && !go.load(Ordering::SeqCst);
+                while let Some((n, from)) = (!held).then(|| near.recv_from(&mut buf).ok()).flatten()
+                {
+                    client = Some(from);
+                    far.send_to(&buf[..n], addr).unwrap();
+                }
+                if let (Ok(n), Some(client)) = (far.recv(&mut buf), client) {
+                    // A long header of the type Retry (RFC 9000, 17.2.5).
+                    if buf[0] & 0xb0 == 0xb0 {
+                        retried.store(true, Ordering::SeqCst);
+                    }
+                    near.send_to(&buf[..n], client).unwrap();
+                }
+            }
+        });
+        gate
+    }
+    giong::block_on(async {
+        let (server, client) = configs();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let (go, over) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let old = Endpoint::server(addr, server.clone()).unwrap();
+        // As many handshakes as an endpoint has before it asks clients to
+        // prove their address: nothing it answers reaches these.
+        let any = "127.0.0.1:0".parse().unwrap();
+        let busy = std::rc::Rc::new(Endpoint::client(any).unwrap());
+        let void = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = void.local_addr().unwrap();
+        for _ in 0..64 {
+            let (busy, client) = (busy.clone(), client.clone());
+            giong::spawn(async move {
+                let _ = busy.connect(to, "localhost", &client).await;
+            });
+        }
+        let out = UdpSocket::bind("127.0.0.1:0").unwrap();
+        void.set_nonblocking(true).unwrap();
+        let mut buf = vec![0; 65_536];
+        let mut passed = 0;
+        while passed < 64 {
+            giong::time::sleep(Duration::from_millis(1)).await;
+            while let Ok(n) = void.recv(&mut buf) {
+                out.send_to(&buf[..n], addr).unwrap();
+                passed += 1;
+            }
+        }
+        // These come next, one address each.
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            let gate = gate(addr, go.clone(), over.clone());
+            let (inside, client) = (gate.inside, client.clone());
+            let connected = giong::spawn(async move {
+                let endpoint = Endpoint::client(any).unwrap();
+                endpoint.connect(inside, "localhost", &client).await
+            });
+            clients.push((gate, connected));
+        }
+        while !clients
+            .iter()
+            .all(|(g, _)| g.retried.load(Ordering::SeqCst))
+        {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _new = Endpoint::server(addr, server).unwrap();
+        drop(old);
+        go.store(true, Ordering::SeqCst);
+        for (i, (_, connected)) in clients.into_iter().enumerate() {
+            let connected = giong::time::timeout(LONG, connected).await;
+            let connected = connected.expect("no answer").unwrap();
+            if let Err(e) = connected {
+                panic!("client {i}: {e}");
+            }
+        }
+        over.store(true, Ordering::SeqCst);
+    });
 }

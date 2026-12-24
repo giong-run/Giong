@@ -17,12 +17,15 @@
     });
   }
 
-  // 2. The phone menu closes when a link in it is followed or Escape is pressed.
+  // 2. The phone menu closes when a link in it is followed, focus leaves it or Escape is pressed.
   var menu = document.querySelector(".menu");
   if (menu) {
     menu.addEventListener("click", function (e) { if (e.target.closest("a")) menu.open = false; });
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape") menu.open = false; });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && menu.open) { menu.open = false; menu.querySelector("summary").focus(); }
+    });
     document.addEventListener("click", function (e) { if (menu.open && !menu.contains(e.target)) menu.open = false; });
+    menu.addEventListener("focusout", function (e) { if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false; });
   }
 
   // 3. Copy buttons.
@@ -105,12 +108,10 @@
   var ver = document.querySelector(".ver-menu");
   if (ver) {
     document.addEventListener("click", function (e) { if (ver.open && !ver.contains(e.target)) ver.open = false; });
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape") ver.open = false; });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && ver.open) { ver.open = false; ver.querySelector("summary").focus(); }
+    });
   }
-
-  // The documentation menu starts folded on a phone.
-  var side = document.querySelector(".side-menu");
-  if (side && window.matchMedia("(max-width: 860px)").matches) side.open = false;
 
   // 4. Code tabs. Without JavaScript every sample is shown, one under another.
   document.querySelectorAll('[role="tablist"]').forEach(function (list) {
@@ -151,97 +152,45 @@
     Object.keys(links).forEach(function (id) { var el = document.getElementById(id); if (el) spy.observe(el); });
   }
 
-  // 6. The drawings move only while they are on screen.
+  // 6. The drawings move only while they are on screen, and any of their buttons stops them all.
   if ("IntersectionObserver" in window) {
     var live = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) { e.target.setAttribute("data-live", e.isIntersecting ? "1" : "0"); });
     });
     document.querySelectorAll(".ill-wrap").forEach(function (el) { live.observe(el); });
   }
-
-  // 7. The tick. Operations queue on the ring; one io_uring_enter submits them
-  //    all and reaps their completions. The second row counts what the same
-  //    work costs when every operation is its own system call.
-  var tick = document.getElementById("tick");
-  var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (!tick || still) return;
-
-  var segs = Array.prototype.slice.call(tick.querySelectorAll(".seg"));
-  var epoll = Array.prototype.slice.call(tick.querySelectorAll("[data-marks-epoll] i"));
-  var giong = tick.querySelector("[data-marks-giong] i");
-  var ops = tick.querySelector("[data-ops]");
-  var sys = tick.querySelector("[data-sys]");
-  var unit = tick.querySelector("[data-unit]");
-  var nGiong = tick.querySelector("[data-n-giong]");
-  var nEpoll = tick.querySelector("[data-n-epoll]");
-  var N = segs.length;
-  var head = 14;          // the page ships with segments 0..13 lit
-  var timer = null;
-
-  function show(queued, calls) {
-    ops.textContent = queued;
-    sys.textContent = calls;
-    unit.textContent = tick.getAttribute(calls === 1 ? "data-unit1" : "data-unitn");
-    nGiong.textContent = calls;
-    nEpoll.textContent = queued;
-    giong.classList.toggle("on", calls > 0);
-    epoll.forEach(function (m, i) { m.classList.toggle("on", i < queued); });
-  }
-  function later(fn, ms) { timer = setTimeout(fn, ms); }
-
-  function fill(start, want) {
-    // Tasks run and queue their operations: nothing has entered the kernel.
-    var k = 0;
-    (function next() {
-      if (k === want) return later(function () { enter(start, want); }, 420);
-      segs[(start + k) % N].className.baseVal = "seg on";
-      k += 1;
-      show(k, 0);
-      later(next, 70 + Math.random() * 130);
-    })();
-  }
-  function enter(start, count) {
-    // One system call: everything is submitted, every completion comes back.
-    tick.classList.add("enter");
-    show(count, 1);
-    for (var k = 0; k < count; k++) segs[(start + k) % N].className.baseVal = "seg done";
-    later(function () { drain(start, count); }, 900);
-  }
-  function drain(start, count) {
-    var k = 0;
-    (function next() {
-      if (k === count) {
-        tick.classList.remove("enter");
-        head = (start + count) % N;
-        return later(run, 500);
-      }
-      segs[(start + k) % N].className.baseVal = "seg";
-      k += 1;
-      later(next, 28);
-    })();
-  }
-  function run() {
-    show(0, 0);
-    fill(head, 8 + Math.floor(Math.random() * 13));   // 8 to 20 operations a tick
+  if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    var stops = Array.prototype.map.call(document.querySelectorAll(".ill-wrap"), function (el) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ill-stop";
+      btn.textContent = "Pause";
+      btn.setAttribute("aria-label", "Pause the drawings");
+      btn.addEventListener("click", function () {
+        var off = document.documentElement.classList.toggle("no-motion");
+        stops.forEach(function (b) {
+          b.textContent = off ? "Play" : "Pause";
+          b.setAttribute("aria-label", off ? "Play the drawings" : "Pause the drawings");
+        });
+      });
+      el.appendChild(btn);
+      return btn;
+    });
   }
 
-  // Start from the state the page ships with: hold it, then flush it.
-  var io = "IntersectionObserver" in window ? new IntersectionObserver(function (entries) {
-    var visible = entries[0].isIntersecting;
-    if (visible && timer === null) later(function () { enter(0, 14); }, 1800);
-    if (!visible && timer !== null && !tick.classList.contains("enter")) {
-      // Off screen: stop spending CPU. An idle runtime should cost nothing.
-      clearTimeout(timer);
-      timer = null;
-      segs.forEach(function (s, i) { s.className.baseVal = i < 14 ? "seg on" + (i < 3 ? " a" + (i + 1) : "") : "seg"; });
-      head = 14;
-      show(14, 1);
+  // 7. The stack: pointing at a crate in the list lifts its block in the drawing.
+  document.querySelectorAll(".stack").forEach(function (stack) {
+    function mark(e, on) {
+      var a = e.target.closest && e.target.closest("[data-for]");
+      var block = a && stack.querySelector('.blk[data-crate="' + a.getAttribute("data-for") + '"]');
+      if (block) block.classList.toggle("is-hot", on);
     }
-  }, { threshold: 0.2 }) : null;
-  if (io) io.observe(tick); else later(function () { enter(0, 14); }, 1800);
+    ["pointerover", "focusin"].forEach(function (t) { stack.addEventListener(t, function (e) { mark(e, true); }); });
+    ["pointerout", "focusout"].forEach(function (t) { stack.addEventListener(t, function (e) { mark(e, false); }); });
+  });
 })();
 
-/* A link to a folded milestone on the roadmap (#05--http2-and-adapters-done) opens it. */
+/* A link to something folded, a milestone on the roadmap or an older release, opens it. */
 (function () {
   function open() {
     var id = decodeURIComponent(location.hash.slice(1));
@@ -255,61 +204,14 @@
   window.addEventListener("hashchange", open);
 })();
 
-/* Bars that grow when they come into view, the terminal that types the measured build,
-   and the roadmap's track scrolled to where giong is now. Without JavaScript, or for
-   readers who ask for reduced motion, everything is shown as it is. */
+/* The roadmap's track starts scrolled to where giong is now, by whole steps, so that one of
+   them stands where the page's text does. */
 (function () {
   "use strict";
-  var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var watch = "IntersectionObserver" in window;
-
-  var reveal = document.querySelectorAll("[data-reveal]");
-  if (!watch || still) {
-    reveal.forEach(function (el) { el.classList.add("in"); });
-  } else {
-    var seen = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) {
-        if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); }
-      });
-    }, { threshold: 0.25 });
-    reveal.forEach(function (el) { seen.observe(el); });
-  }
-
-  var term = document.getElementById("typed");
-  if (term && watch && !still) {
-    var lines = Array.prototype.slice.call(term.querySelectorAll(".tl"));
-    term.classList.add("armed");
-    var started = false;
-    var t = new IntersectionObserver(function (entries) {
-      if (!entries[0].isIntersecting || started) return;
-      started = true;
-      t.disconnect();
-      var i = 0;
-      (function next() {
-        if (i >= lines.length) return;
-        var line = lines[i++];
-        var text = line.querySelector(".tl-t");
-        line.classList.add("shown");
-        if (!text) return setTimeout(next, line.classList.contains("ok") ? 650 : 140);
-        var full = text.textContent;
-        var n = 0;
-        text.textContent = "";
-        line.classList.add("typing");
-        (function type() {
-          if (n < full.length) {
-            n += 1;
-            text.textContent = full.slice(0, n);
-            return setTimeout(type, 18 + Math.random() * 40);
-          }
-          line.classList.remove("typing");
-          setTimeout(next, 380);
-        })();
-      })();
-    }, { threshold: 0.5 });
-    t.observe(term);
-  }
-
   var here = document.querySelector('.journey [aria-current="step"]');
   var wrap = here && here.closest(".journey-wrap");
-  if (wrap) wrap.scrollLeft = Math.max(0, here.offsetLeft - wrap.clientWidth * 0.6);
+  if (!wrap) return;
+  var pad = parseFloat(getComputedStyle(here.parentNode).paddingLeft), step = here.offsetWidth;
+  var before = Math.max(0, Math.floor((wrap.clientWidth * 0.6 - pad) / step));
+  wrap.scrollLeft = Math.max(0, here.offsetLeft - pad - before * step);
 })();

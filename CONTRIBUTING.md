@@ -168,9 +168,10 @@ epoll driver, a file operation running on a blocking thread does the same.
   time with a coded error; every behaviour code relies on is documented; a release only
   adds, and never changes what existing code means. A breaking change needs an issue first and an entry in the changelog that
   says how to migrate.
-- The Rust samples in the READMEs, `docs/DEPLOYMENT.md` and `docs/errors/README.md` are
-  compiled by `cargo test -p rest-api --doc`, and run unless marked `no_run`; a change to
-  the API changes them in the same pull request.
+- The Rust samples in the root README, `docs/API.md`, `docs/DEPLOYMENT.md`, `docs/errors/README.md` and
+  the crate READMEs listed in `examples/rest-api/src/lib.rs` are compiled by
+  `cargo test -p rest-api --doc`, and run unless marked `no_run`; a change to the API changes
+  them in the same pull request.
 
 ## Commits
 
@@ -235,7 +236,7 @@ and a pull request title in the commit convention, since both feed the release n
 
 Contributors are credited by their GitHub handle: the changelog entry for the change ends
 with `thanks to [@name](https://github.com/name)`, which puts the name in the release's
-thank-you line, and the README lists everyone under *Contributors*. When a maintainer
+thank-you line, and the README lists everyone under *Contributing*. When a maintainer
 finishes a contribution in a pull request of their own, the original commits keep their
 author and the squash commit names them with a `Co-authored-by:` trailer.
 
