@@ -1027,6 +1027,7 @@ giong-mysql/    the MySQL client crate (client/server protocol, authentication, 
 giong-redis/    the Redis client crate (RESP3, pipelining across tasks, Pub/Sub, Pool)
 giong-web/      routing, middleware and JSON on giong-http (Router, App, Req, Error, middleware/)
 giong-mcp/      the MCP server for agents: Streamable HTTP, tools over giong::observe
+giong-mcp-server/ a library for writing MCP servers: tools as async fns (in the workspace, not published yet)
 giong-compat/   Compat: the Tokio and futures-io I/O traits for giong's streams
 giong-proto/    Protocol Buffers as views over the receive buffer (new in 1.1)
 giong-grpc-build/ code generation from .proto files at build time, no protoc (new in 1.1)
