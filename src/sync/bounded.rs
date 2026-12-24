@@ -10,6 +10,7 @@ use std::task::{Poll, Waker};
 
 use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
 use super::shim::{Mutex, MutexGuard};
+use crate::observe::waits;
 
 struct State<T> {
     queue: VecDeque<T>,
@@ -36,20 +37,23 @@ impl<T> State<T> {
     /// Gives free slots to the senders that have waited longest. Returns the
     /// wakers to call once the lock is released.
     #[inline]
-    fn grant(&mut self, wake: &mut Vec<Waker>) {
+    fn grant(&mut self, wake: &mut Vec<Waker>, channel: *const ()) {
         // Nobody waiting, the common case: nothing to do, without a call.
         if !self.order.is_empty() {
-            self.grant_waiting(wake);
+            self.grant_waiting(wake, channel);
         }
     }
 
-    fn grant_waiting(&mut self, wake: &mut Vec<Waker>) {
+    fn grant_waiting(&mut self, wake: &mut Vec<Waker>, channel: *const ()) {
         while self.room() {
             let Some(id) = self.order.pop_front() else {
                 return;
             };
             if let Some(waker) = self.wakers.remove(&id) {
                 self.granted.push(id);
+                if waits::on() {
+                    waits::send_granted(channel, id);
+                }
                 wake.push(waker);
             }
         }
@@ -65,6 +69,11 @@ struct Shared<T> {
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What names this channel to the wait guard.
+    fn address(&self) -> *const () {
+        (self as *const Self).cast()
     }
 }
 
@@ -201,6 +210,9 @@ struct Waiting<'a, T> {
 impl<T> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         let Some(id) = self.id else { return };
+        if waits::on() {
+            waits::send_left(self.shared.address(), id);
+        }
         let mut wake = Vec::new();
         {
             let mut state = self.shared.lock();
@@ -212,7 +224,7 @@ impl<T> Drop for Waiting<'_, T> {
             } else if let Some(i) = state.granted.iter().position(|&g| g == id) {
                 // Granted a slot it will not use: pass it on.
                 state.granted.swap_remove(i);
-                state.grant(&mut wake);
+                state.grant(&mut wake, self.shared.address());
             }
         }
         wake_all(wake);
@@ -247,6 +259,9 @@ impl<T> Sender<T> {
                 Some(id) => match state.granted.iter().position(|&g| g == id) {
                     Some(i) => {
                         state.granted.swap_remove(i);
+                        if waits::on() {
+                            waits::send_left(self.shared.address(), id);
+                        }
                         true
                     }
                     None => false,
@@ -270,6 +285,9 @@ impl<T> Sender<T> {
                 let id = state.next_id;
                 state.next_id += 1;
                 state.order.push_back(id);
+                if waits::on() {
+                    waits::send_queued(self.shared.address(), id);
+                }
                 id
             });
             match state.wakers.get_mut(&id) {
@@ -375,7 +393,7 @@ impl<T> Receiver<T> {
                     return Poll::Pending;
                 }
                 let value = state.queue.pop_front();
-                state.grant(&mut wake);
+                state.grant(&mut wake, self.shared.address());
                 // The last value: store the waker already, so that the next
                 // receive can wait without the lock.
                 if state.queue.is_empty() && state.senders > 0 {
@@ -414,7 +432,7 @@ impl<T> Receiver<T> {
             let mut state = self.shared.lock();
             match state.queue.pop_front() {
                 Some(value) => {
-                    state.grant(&mut wake);
+                    state.grant(&mut wake, self.shared.address());
                     Ok(value)
                 }
                 None if state.senders == 0 => Err(TryRecvError::Closed),

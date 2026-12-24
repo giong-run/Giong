@@ -85,6 +85,22 @@ impl Waiter {
         self.links.with_mut(|l| unsafe { &mut *l })
     }
 
+    /// Tells the wait guard that this node was queued on the semaphore at
+    /// `sem`, by a wait its lock has just labelled if `labelled`. Its future
+    /// calls `waits::left` before it goes.
+    #[cold]
+    pub(crate) fn watch(&self, sem: *const (), labelled: bool) {
+        if let Some(state) = super::shim::plain(&self.state) {
+            // SAFETY: the node is pinned in its future, which borrows the
+            // semaphore (and the mutex around it, which the label names),
+            // and calls `left` when it is served or dropped, before either
+            // can go.
+            unsafe {
+                crate::observe::waits::queued((self as *const Self).cast(), state, sem, labelled)
+            };
+        }
+    }
+
     /// Stores `waker` in the node, cloning it only when it changed.
     ///
     /// # Safety

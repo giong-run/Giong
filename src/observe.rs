@@ -78,6 +78,7 @@ mod hang;
 mod memory;
 mod panic_hook;
 mod requests;
+pub(crate) mod waits;
 
 pub(crate) use requests::{clear_entered, set_on as set_request_tracing_here, Requests};
 pub use requests::{
@@ -95,6 +96,10 @@ pub use memory::MemoryGauge;
 pub use memory::{Memory, MemoryStage};
 pub(crate) use memory::{State as MemoryState, Watcher as MemoryWatcher};
 pub use panic_hook::install_panic_hook;
+pub(crate) use waits::{
+    Guard as WaitGuard, Reports as WaitReports, MAX_AFTER as WAIT_MAX, MIN_AFTER as WAIT_MIN,
+};
+pub use waits::{StuckWait, WaitCause, WaitHolder, WaitKind};
 
 /// Where a task was spawned: a file, a line and a column.
 pub type Location = &'static panic::Location<'static>;
@@ -525,6 +530,12 @@ impl Counters {
             Ordering::Relaxed,
         );
         Self::bump(&self.polls, 1);
+    }
+
+    /// Where the task being polled was spawned, if one is.
+    pub(crate) fn polled(&self) -> Option<Location> {
+        // SAFETY: the pointer is null or came from a `&'static Location`.
+        unsafe { self.polling.load(Ordering::Relaxed).as_ref() }
     }
 
     /// A batch of tasks is being polled.

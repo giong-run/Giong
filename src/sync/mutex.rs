@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::semaphore::Sem;
 use super::shim::{const_unless_loom, AtomicUsize, Ordering};
+use crate::observe::waits::{self, elsewhere, tag, WaitKind};
 
 /// How many times a `lock` looks at a mutex held on another thread before it
 /// queues and its task waits: about a microsecond. A lock held for a few
@@ -15,16 +16,6 @@ use super::shim::{const_unless_loom, AtomicUsize, Ordering};
 /// microseconds on a virtual machine), which a strictly ordered queue
 /// otherwise pays on every turn once two threads take turns.
 const SPINS: u32 = if cfg!(all(loom, test)) { 0 } else { 64 };
-
-/// A number that tells this thread from the others: the address of one of
-/// its thread-locals.
-#[inline]
-fn thread_id() -> usize {
-    thread_local! {
-        static ID: u8 = const { 0 };
-    }
-    ID.with(|id| id as *const u8 as usize)
-}
 
 /// A mutual-exclusion lock for data shared between tasks, whose
 /// [`lock`](Self::lock) waits without blocking the worker thread.
@@ -66,9 +57,9 @@ fn thread_id() -> usize {
 /// ```
 pub struct Mutex<T: ?Sized> {
     sem: Sem,
-    /// The thread that took the lock last (`thread_id`), a hint: `lock`
-    /// does not spin for a lock held on its own thread, which cannot come
-    /// free while it spins.
+    /// Who took the lock last ([`tag`]), a hint: `lock` does not spin for a
+    /// lock held on its own thread, which cannot come free while it spins,
+    /// and the wait guard names the task that holds it.
     owner: AtomicUsize,
     value: UnsafeCell<T>,
 }
@@ -106,8 +97,8 @@ impl<T: ?Sized> Mutex<T> {
     pub async fn lock(&self) -> MutexGuard<'_, T> {
         if !self.try_take() {
             // A mutex is never closed, so the wait cannot fail.
-            let _ = self.sem.acquire(1).await;
-            self.owner.store(thread_id(), Ordering::Relaxed);
+            let _ = self.sem.wait(1, self.watch()).await;
+            self.owner.store(tag(), Ordering::Relaxed);
         }
         MutexGuard { lock: self }
     }
@@ -117,14 +108,29 @@ impl<T: ?Sized> Mutex<T> {
     /// [`SPINS`] looks.
     #[inline]
     fn try_take(&self) -> bool {
-        let me = thread_id();
+        let me = tag();
         if self.sem.try_acquire_only()
-            || (self.owner.load(Ordering::Relaxed) != me && self.sem.spin_acquire_only(SPINS))
+            || (elsewhere(self.owner.load(Ordering::Relaxed), me)
+                && self.sem.spin_acquire_only(SPINS))
         {
             self.owner.store(me, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    /// Whether a wait guard is to hear of the wait that begins now; tells it
+    /// what the wait is for.
+    #[inline]
+    fn watch(&self) -> bool {
+        waits::on() && {
+            waits::label(
+                WaitKind::Mutex,
+                std::any::type_name::<T>(),
+                super::shim::plain(&self.owner),
+            );
+            true
+        }
     }
 
     /// [`lock`](Self::lock) for a guard that holds the mutex through the
@@ -133,8 +139,8 @@ impl<T: ?Sized> Mutex<T> {
     /// Cancel safe, as [`lock`](Self::lock).
     pub async fn lock_owned(self: Arc<Self>) -> OwnedMutexGuard<T> {
         if !self.try_take() {
-            let _ = self.sem.acquire(1).await;
-            self.owner.store(thread_id(), Ordering::Relaxed);
+            let _ = self.sem.wait(1, self.watch()).await;
+            self.owner.store(tag(), Ordering::Relaxed);
         }
         OwnedMutexGuard { lock: self }
     }
@@ -143,7 +149,7 @@ impl<T: ?Sized> Mutex<T> {
     /// waiting.
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
         if self.sem.try_acquire_only() {
-            self.owner.store(thread_id(), Ordering::Relaxed);
+            self.owner.store(tag(), Ordering::Relaxed);
             Ok(MutexGuard { lock: self })
         } else {
             Err(TryLockError(()))
