@@ -30,9 +30,9 @@ pub(crate) struct Slab<T> {
     /// table big).
     trim_wait: u32,
     trim_backoff: u32,
-    /// A bit set in a flag when the table grows past [`TRIM_MIN`] (see
-    /// [`watch_growth`](Slab::watch_growth)).
-    on_grow: Option<(NonNull<Cell<u8>>, u8)>,
+    /// A bit set in a flag when the table grows to this many slots or more
+    /// (see [`watch_growth`](Slab::watch_growth)).
+    on_grow: Option<(NonNull<Cell<u8>>, u8, usize)>,
     /// A bit set in an atomic flag while the table has at least this many
     /// slots (see [`watch_size`](Slab::watch_size)).
     on_size: Option<(NonNull<AtomicU8>, u8, usize)>,
@@ -58,16 +58,28 @@ impl<T> Slab<T> {
         }
     }
 
-    /// Sets `bit` in `flag` whenever the table grows past a few thousand
-    /// slots, so that an event loop reads one flag it reads anyway, not
-    /// every table, before it sleeps (see [`trim`](Self::trim)).
+    /// Sets `bit` in `flag` whenever the table grows and then has `mark`
+    /// slots or more, so that an event loop reads one flag it reads anyway,
+    /// not every table, before it sleeps. For [`trim`](Self::trim), see
+    /// [`watch_trims`](Self::watch_trims).
     ///
     /// # Safety
     ///
     /// `flag` outlives the slab and stays where it is: both are fields of
     /// one value that does not move (a worker, in an `Rc`).
-    pub(crate) unsafe fn watch_growth(&mut self, flag: &Cell<u8>, bit: u8) {
-        self.on_grow = Some((NonNull::from(flag), bit));
+    pub(crate) unsafe fn watch_growth(&mut self, flag: &Cell<u8>, bit: u8, mark: usize) {
+        self.on_grow = Some((NonNull::from(flag), bit, mark));
+    }
+
+    /// [`watch_growth`](Self::watch_growth) from the size at which
+    /// [`trim`](Self::trim) may be due one day.
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub(crate) unsafe fn watch_trims(&mut self, flag: &Cell<u8>, bit: u8) {
+        // SAFETY: passed on from the caller.
+        unsafe { self.watch_growth(flag, bit, TRIM_MIN) };
     }
 
     /// Sets `bit` in `flag` once the table grows to `mark` slots, and
@@ -211,7 +223,9 @@ impl<T> Slab<T> {
             self.trim_below = n / 4;
             self.trim_wait = 0;
             self.trim_backoff = 0;
-            if let Some((flag, bit)) = self.on_grow {
+        }
+        if let Some((flag, bit, mark)) = self.on_grow {
+            if n >= mark {
                 // SAFETY: the caller of `watch_growth` keeps the flag alive
                 // and in place for as long as the slab.
                 let flag = unsafe { flag.as_ref() };
@@ -308,6 +322,12 @@ impl<T> Slab<T> {
     /// The table's length in slots, occupied or not.
     pub(crate) fn slots(&self) -> usize {
         self.entries.capacity()
+    }
+
+    /// Every key in use is below this.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keys_end(&self) -> usize {
+        self.entries.len()
     }
 
     pub(crate) fn remove(&mut self, key: usize) -> Option<T> {

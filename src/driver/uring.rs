@@ -326,6 +326,11 @@ struct Multi {
     deferred: bool,
     /// Whether the stream is at rest (see [`Uring::rest_multi`]).
     rest: Rest,
+    /// How long the receive has brought nothing (see
+    /// [`Uring::rest_long_waits`]).
+    quiet: Quiet,
+    /// The socket of the stream receive armed last.
+    fd: RawFd,
     /// The turn of the park that submits the receive, for a single-shot
     /// stream receive (see [`Uring::note_busy`]). While the receive is
     /// `deferred`, its sequence number in [`Uring::starved_recvs`] instead
@@ -413,6 +418,56 @@ impl Rest {
     fn pending(self) -> bool {
         matches!(self, Rest::Woken | Rest::Rested | Rest::Expected)
     }
+}
+
+/// What [`Uring::rest_long_waits`] knows of a receive's wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quiet {
+    /// Data came, or the receive was armed, since the last look.
+    No,
+    /// Nothing came between the last look and now.
+    Seen,
+    /// It has waited for long and keeps its receive: too many wait (see
+    /// [`Searches`]). Not asked again before something comes.
+    Kept,
+}
+
+/// The looks for receives that have waited for long (see
+/// [`Uring::rest_long_waits`]).
+struct Looks {
+    /// When the next one is due, on `observe::clock_ns`; 0 when none is.
+    due: u64,
+    /// The keys below this are still to be looked at: it takes several
+    /// sleeps. 0 between two looks.
+    ///
+    /// From the last key down: the kernel finds the request to cancel
+    /// sooner the later it was armed (see [`Searches`]), and connections
+    /// that came in a row have theirs in that order.
+    below: usize,
+    /// It found a receive that the next one may put at rest.
+    again: bool,
+    /// The submission queue's tail when it began, moved on by what it
+    /// submitted itself. With no look due, a different tail says that
+    /// something was submitted since.
+    tail: u32,
+}
+
+impl Looks {
+    /// From one look to the next: a receive that brings nothing for this
+    /// long, and for twice as long at most, goes to rest.
+    #[cfg(not(test))]
+    const EVERY: u64 = 15_000_000_000;
+    #[cfg(test)]
+    const EVERY: u64 = 50_000_000;
+    /// Between two parts of one look.
+    const PAUSE: u64 = 1_000_000;
+    /// Receives put at rest in a part, at 4 to 7 us each, and operations
+    /// looked at.
+    const RESTS: usize = 16;
+    const LOOKS: usize = 1024;
+    /// A driver that never had this many operations at once does not look:
+    /// all their receives together hold less than 80 KiB.
+    const FROM: usize = 128;
 }
 
 /// A single-shot stream receive that waits for a whole pool buffer: the
@@ -600,6 +655,8 @@ pub(crate) struct Uring {
     rests: bool,
     /// What it may cost to put them at rest.
     searches: Searches,
+    /// When to look for them.
+    looks: Looks,
     /// Streams whose next arming is not simply a receive
     /// ([`Rest::pending`]).
     rested: usize,
@@ -1677,6 +1734,12 @@ impl Uring {
             rested: 0,
             rests: tracks_every_poll(),
             searches: Searches::new(ring.params().cq_entries()),
+            looks: Looks {
+                due: 0,
+                below: 0,
+                again: false,
+                tail: ring.sq_pushed(),
+            },
             cancels_at_once: ring.params().flags() & uring::setup::DEFER_TASKRUN == 0,
             zero_copy_min,
             send_to,
@@ -1979,6 +2042,8 @@ impl Uring {
             orphan: false,
             deferred: false,
             rest: Rest::No,
+            quiet: Quiet::No,
+            fd: -1,
             armed_turn: 0,
         }))
     }
@@ -2032,6 +2097,7 @@ impl Uring {
         }
         let stream_ring = self.stream_ring();
         let datagrams = matches!(io, MultiIo::RecvMsg { .. });
+        let (MultiIo::Accept { fd } | MultiIo::Recv { fd, .. } | MultiIo::RecvMsg { fd, .. }) = io;
         let io = match io {
             // Readers are not keeping up and their data is piling up on the
             // heap: take no more than the reader asks for.
@@ -2093,6 +2159,8 @@ impl Uring {
                 // Submitted by the next park, which counts one turn more.
                 m.armed_turn = self.turn.wrapping_add(1) as u32;
                 m.bundle = bundle;
+                m.quiet = Quiet::No;
+                m.fd = fd;
             }
             _ => panic!("giong: arming an invalid multishot operation"),
         }
@@ -2142,6 +2210,8 @@ impl Uring {
                 m.datagrams = false;
                 m.multishot = false;
                 m.bundle = false;
+                m.quiet = Quiet::No;
+                m.fd = fd;
                 m.armed_turn = self.starved_recvs.push(key, fd);
             }
             _ => panic!("giong: arming an invalid multishot operation"),
@@ -2302,6 +2372,97 @@ impl Uring {
         self.watch(key, fd);
     }
 
+    /// See `Driver::watch_waits`.
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub(crate) unsafe fn watch_waits(&mut self, flag: &std::cell::Cell<u8>, bit: u8) {
+        if self.rests {
+            // SAFETY: passed on from the caller.
+            unsafe { self.ops.watch_growth(flag, bit, Looks::FROM) };
+        }
+    }
+
+    /// Puts streams at rest ([`rest_multi`](Self::rest_multi)) whose receive
+    /// has brought nothing for [`Looks::EVERY`], whoever reads them: the
+    /// layers above need not say that a connection is idle. Called before a
+    /// sleep, with the time `now`; `Some` is when to call again even if
+    /// nothing else ends that sleep.
+    ///
+    /// A look marks every receive that waits, and puts at rest those the
+    /// look before had marked, unless data came in between. So a wait costs
+    /// nothing while it lasts less than that, and no connection needs a
+    /// timer: a timer per wait cost HTTP/2 connections with a request every
+    /// three seconds a third more CPU than the memory was worth. A look with
+    /// much to do is spread over many sleeps ([`Looks::RESTS`]). Once no
+    /// receive is left that a further look could put at rest, and nothing
+    /// is submitted, there is none: an idle worker sleeps on.
+    pub(crate) fn rest_long_waits(&mut self, now: u64) -> Option<u64> {
+        if self.looks.due == 0 {
+            if self.closing || self.looks.tail == self.ring.sq_pushed() {
+                return None;
+            }
+            self.looks.due = now.saturating_add(Looks::EVERY);
+        }
+        if now >= self.looks.due {
+            self.look(now);
+        }
+        Some(self.looks.due).filter(|&due| due != 0)
+    }
+
+    /// One part of a look.
+    #[cold]
+    #[inline(never)]
+    fn look(&mut self, now: u64) {
+        if self.looks.below == 0 {
+            self.looks.below = self.ops.keys_end();
+            self.looks.again = false;
+            self.looks.tail = self.ring.sq_pushed();
+        }
+        let stop = self.looks.below.saturating_sub(Looks::LOOKS);
+        let mut rests = 0;
+        while self.looks.below > stop && rests < Looks::RESTS {
+            self.looks.below -= 1;
+            let key = self.looks.below;
+            let Some(OpState::Multi(m)) = self.ops.get_mut(key) else {
+                continue;
+            };
+            if m.kind != MultiKind::Recv || m.datagrams || m.orphan || m.rest == Rest::Resting {
+                continue;
+            }
+            match m.quiet {
+                _ if !m.armed && m.rest != Rest::Watching => {}
+                Quiet::Kept => {}
+                Quiet::No => {
+                    m.quiet = Quiet::Seen;
+                    self.looks.again = true;
+                }
+                Quiet::Seen => {
+                    let fd = m.fd;
+                    let before = self.ring.sq_pushed();
+                    self.rest_multi(key, fd);
+                    let pushed = self.ring.sq_pushed().wrapping_sub(before);
+                    self.looks.tail = self.looks.tail.wrapping_add(pushed);
+                    rests += usize::from(pushed != 0);
+                    if let Some(OpState::Multi(m)) = self.ops.get_mut(key) {
+                        if m.rest != Rest::Resting {
+                            m.quiet = Quiet::Kept;
+                        }
+                    }
+                }
+            }
+        }
+        self.looks.due = if self.looks.below != 0 {
+            now.saturating_add(Looks::PAUSE)
+        } else if self.looks.again || self.looks.tail != self.ring.sq_pushed() {
+            // (What was submitted while it went on it may have missed.)
+            now.saturating_add(Looks::EVERY)
+        } else {
+            0
+        };
+    }
+
     /// Submits the poll request of stream `key` on `fd`.
     fn watch(&mut self, key: usize, fd: RawFd) {
         let events = (libc::POLLIN | libc::POLLRDHUP) as u32;
@@ -2418,6 +2579,7 @@ impl Uring {
             Some(Queued::Raw(res)) => return MultiPoll::Item(res),
             Some(Queued::Piece { bid, off, len, .. }) => {
                 let stream = !m.datagrams;
+                m.quiet = Quiet::No;
                 self.pooled_queued -= 1;
                 let pool = self.pool.clone();
                 if self.once_now && stream {
@@ -5813,6 +5975,34 @@ mod tests {
             });
             assert!(waited.await.is_err(), "received what nobody sent");
         }
+        settled().await;
+    }
+
+    /// Waits until the kernel has all that was queued and no receive is left
+    /// whose cancellation is under way. A few milliseconds of sleep do not
+    /// promise that: on a machine that stands still at the wrong moment they
+    /// are over at their first poll, and the worker never parked (#1123).
+    async fn settled() {
+        until("the kernel has what was queued", || {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                crate::driver::Driver::Uring(u) => {
+                    let going = |op: &OpState| matches!(op, OpState::Multi(m) if m.pausing || m.rest == Rest::Resting && m.armed);
+                    u.ring.sq_is_empty() && !u.ops.iter().any(going)
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        })
+        .await;
+    }
+
+    /// Sleeps a little at a time until `done`, for ten seconds at most.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "not so: {what}");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// A stream at rest has a poll request in the kernel instead of its
@@ -5857,6 +6047,328 @@ mod tests {
                 assert_eq!(the_rest().0, Rest::No);
             }
         });
+    }
+
+    /// Has the driver look for receives that have waited for long, at `now`.
+    fn rest_long_waits(now: u64) -> Option<u64> {
+        crate::runtime::with_worker(|w| w.driver.borrow_mut().rest_long_waits(now))
+    }
+
+    /// A receive that brings nothing from one look to the next goes to rest
+    /// at the second, unasked; one that brings something in between stays a
+    /// receive; and there is no further look once none would find anything.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_receive_that_waits_for_long_goes_to_rest_by_itself() {
+        use std::io::Write as _;
+        const EVERY: u64 = Looks::EVERY;
+        at_rest(|stream, mut peer| async move {
+            wait_a_while(&stream, false).await;
+            // A clock of the test's own: this worker has too few operations
+            // to look by itself.
+            let mut now = EVERY;
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            assert_eq!(rest_long_waits(now + EVERY - 1), Some(now + EVERY));
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            assert_eq!(the_rest(), (Rest::No, true));
+            // Something came since: as if it had just been armed.
+            peer.write_all(b"one").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"one");
+            wait_a_while(&stream, false).await;
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            assert_eq!(the_rest(), (Rest::No, true));
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), None);
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::Resting, false));
+            assert_eq!(rest_long_waits(now + 9 * EVERY), None);
+            peer.write_all(b"two").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"two");
+            // The next wait starts as a poll request, and is found to be
+            // long the same way.
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::Watching, false));
+            for left in [2, 1] {
+                now += EVERY;
+                assert_eq!(rest_long_waits(now), Some(now + EVERY), "{left}");
+                assert_eq!(the_rest(), (Rest::Watching, false));
+            }
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), None);
+            assert_eq!(the_rest(), (Rest::Resting, false));
+            peer.write_all(b"three").unwrap();
+            assert_eq!(&stream.recv().await.unwrap()[..], b"three");
+        });
+    }
+
+    /// Streams at rest, their receives gone.
+    fn streams_at_rest() -> usize {
+        crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+            crate::driver::Driver::Uring(u) => {
+                let at_rest = |op: &&OpState| matches!(op, OpState::Multi(m) if m.rest == Rest::Resting && !m.armed);
+                u.ops.iter().filter(at_rest).count()
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        })
+    }
+
+    /// A look puts [`Looks::RESTS`] streams at rest and leaves the others to
+    /// the next sleeps. What is submitted behind it while it goes on gets a
+    /// look of its own.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_look_puts_a_few_streams_at_rest_at_a_time() {
+        use crate::net::TcpStream;
+        use std::io::Write as _;
+        const EVERY: u64 = Looks::EVERY;
+        const PAUSE: u64 = Looks::PAUSE;
+        const RESTS: usize = Looks::RESTS;
+        at_rest(|stream, peer| async move {
+            let mut pairs = vec![(stream, peer)];
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            for _ in 1..2 * RESTS + 2 {
+                let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let stream = TcpStream::from_std(listener.accept().unwrap().0);
+                pairs.push((stream, peer));
+            }
+            for (stream, _) in &pairs {
+                wait_a_while(stream, false).await;
+            }
+            let mut now = EVERY;
+            for _ in 0..2 {
+                assert_eq!(rest_long_waits(now), Some(now + EVERY));
+                now += EVERY;
+            }
+            for part in 1..3 {
+                assert_eq!(rest_long_waits(now), Some(now + PAUSE));
+                assert_eq!(rest_long_waits(now + PAUSE - 1), Some(now + PAUSE));
+                settled().await;
+                assert_eq!(streams_at_rest(), part * RESTS);
+                now += PAUSE;
+            }
+            // The stream that armed last was looked at first. It receives
+            // and waits again, where this look does not come by any more.
+            let (last, peer) = pairs.last_mut().unwrap();
+            peer.write_all(b"one").unwrap();
+            assert_eq!(&last.recv().await.unwrap()[..], b"one");
+            wait_a_while(last, false).await;
+            assert_eq!(streams_at_rest(), 2 * RESTS - 1);
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            wait_a_while(last, false).await;
+            assert_eq!(streams_at_rest(), 2 * RESTS + 1);
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), None);
+            assert_eq!(streams_at_rest(), 2 * RESTS + 2);
+        });
+    }
+
+    /// A wait that begins after `recv_into` took the stream over is a new
+    /// one, though no `recv` returned anything in between.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_receive_armed_after_recv_into_has_not_waited_yet() {
+        use std::io::Write as _;
+        const EVERY: u64 = Looks::EVERY;
+        at_rest(|stream, mut peer| async move {
+            wait_a_while(&stream, false).await;
+            let mut now = EVERY;
+            for _ in 0..2 {
+                assert_eq!(rest_long_waits(now), Some(now + EVERY));
+                now += EVERY;
+            }
+            peer.write_all(b"one").unwrap();
+            let (res, buf) = stream.recv_into(Vec::with_capacity(3)).await;
+            assert_eq!((res.unwrap(), &buf[..]), (3, &b"one"[..]));
+            wait_a_while(&stream, false).await;
+            assert_eq!(rest_long_waits(now), Some(now + EVERY));
+            assert_eq!(the_rest(), (Rest::No, true));
+            now += EVERY;
+            assert_eq!(rest_long_waits(now), None);
+            wait_a_while(&stream, false).await;
+            assert_eq!(the_rest(), (Rest::Resting, false));
+        });
+    }
+
+    /// A stream whose very first receive had to wait for a pool buffer goes
+    /// to rest like any other.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_receive_that_first_waited_for_a_buffer_goes_to_rest() {
+        use crate::net::{TcpListener, TcpStream};
+        use crate::time::timeout;
+
+        fn starved_and_resting() -> (usize, usize) {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                crate::driver::Driver::Uring(u) => {
+                    let resting =
+                        |op: &&OpState| matches!(op, OpState::Multi(m) if m.rest == Rest::Resting);
+                    (u.starved_recvs.live, u.ops.iter().filter(resting).count())
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        }
+
+        if !tracks_every_poll() {
+            eprintln!("skipped: this kernel can lose a poll request");
+            return;
+        }
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .recv_buffers(2, 1024)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut held = Vec::new();
+                let mut streams = Vec::new();
+                for i in 0..3u8 {
+                    let c = TcpStream::connect(addr).await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    // `recv_into` first: the stream's receives take whole
+                    // buffers from now on.
+                    c.write_all(vec![i; 8]).await.0.unwrap();
+                    s.recv_into(Vec::with_capacity(8)).await.0.unwrap();
+                    if i < 2 {
+                        // Two readers keep both buffers.
+                        c.write_all(vec![i; 100]).await.0.unwrap();
+                        held.push(s.recv().await.unwrap());
+                    }
+                    streams.push((c, s));
+                }
+                let (peer, stream) = &streams[2];
+                let short = Duration::from_millis(5);
+                let mut looks = (1..).map(|n| rest_long_waits(n * Looks::EVERY));
+                for round in 0..2 {
+                    assert!(timeout(short, stream.recv()).await.is_err());
+                    until("it waits for a buffer", || starved_and_resting() == (1, 0)).await;
+                    held.clear();
+                    assert!(timeout(short, stream.recv()).await.is_err());
+                    until("it has one", || starved_and_resting() == (0, 0)).await;
+                    if round == 0 {
+                        // Two looks, the second of which marks the wait. Then
+                        // `recv_into` takes the stream over and the readers
+                        // the buffers: the wait after that is a new one.
+                        looks.by_ref().take(2).for_each(drop);
+                        peer.write_all(b"one".to_vec()).await.0.unwrap();
+                        stream.recv_into(Vec::with_capacity(8)).await.0.unwrap();
+                        for (c, s) in &streams[..2] {
+                            c.write_all(b"full".to_vec()).await.0.unwrap();
+                            held.push(s.recv().await.unwrap());
+                        }
+                    }
+                }
+                assert!(looks.next().unwrap().is_some());
+                assert!(timeout(short, stream.recv()).await.is_err());
+                assert_eq!(starved_and_resting(), (0, 0));
+                looks.next();
+                assert!(timeout(short, stream.recv()).await.is_err());
+                assert_eq!(starved_and_resting(), (0, 1));
+                peer.write_all(b"at last".to_vec()).await.0.unwrap();
+                assert_eq!(&stream.recv().await.unwrap()[..], b"at last");
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
+            other => other.unwrap(),
+        }
+    }
+
+    /// A worker with many streams puts those that wait for long at rest
+    /// while it has nothing else to do, a few per sleep, then sleeps on.
+    /// They all receive afterwards.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn an_idle_worker_puts_its_streams_at_rest_and_sleeps_on() {
+        idle_worker(None, |resting| resting == IDLE_STREAMS);
+    }
+
+    /// The same where the kernel's searches for the receives are long, and
+    /// not all are paid for: the streams that keep theirs are not asked
+    /// again and again.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn an_idle_worker_sleeps_on_when_not_all_its_streams_may_rest() {
+        idle_worker(Some(1), |resting| (1..IDLE_STREAMS).contains(&resting));
+    }
+
+    const IDLE_STREAMS: usize = 2 * Looks::FROM;
+
+    /// Many streams that wait, on a worker with nothing to do, until it
+    /// plans no further look; `right` says whether the number at rest is
+    /// then. `lists` is how many lists the kernel is taken to have.
+    fn idle_worker(lists: Option<usize>, right: fn(usize) -> bool) {
+        use crate::net::{TcpListener, TcpStream};
+
+        /// Whether another look is planned, and the worker's parks so far.
+        fn planned() -> (bool, u64) {
+            crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+                crate::driver::Driver::Uring(u) => (u.looks.due != 0, u.turn),
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            })
+        }
+
+        if !tracks_every_poll() {
+            eprintln!("skipped: this kernel can lose a poll request");
+            return;
+        }
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                if let Some(lists) = lists {
+                    crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                        crate::driver::Driver::Uring(u) => u.searches.lists = lists,
+                        #[allow(unreachable_patterns)]
+                        _ => unreachable!(),
+                    });
+                }
+                let mut peers = Vec::new();
+                let mut readers = Vec::new();
+                for _ in 0..IDLE_STREAMS {
+                    peers.push(TcpStream::connect(addr).await.unwrap());
+                    let stream = listener.accept().await.unwrap();
+                    readers.push(crate::spawn(async move {
+                        let data = stream.recv().await.unwrap();
+                        (stream, data.to_vec())
+                    }));
+                }
+                // This task sleeps for long, so that the looks themselves
+                // have to end the worker's sleeps. They take about 150 ms in
+                // all; the second time is for a machine that stood still, and
+                // two wake-ups by this task alone are too few for them.
+                for _ in 0..2 {
+                    crate::time::sleep(Duration::from_secs(2)).await;
+                    if !planned().0 {
+                        break;
+                    }
+                }
+                let resting = streams_at_rest();
+                assert!(!planned().0, "another look planned, {resting} at rest");
+                assert!(right(resting), "{resting} at rest");
+                // Then it sleeps on; looks that went on would end about 20
+                // sleeps in this second.
+                let before = planned().1;
+                crate::time::sleep(Duration::from_secs(1)).await;
+                let parks = planned().1 - before;
+                assert!(parks < 8, "{parks} parks in a second with nothing to do");
+                for (i, peer) in peers.iter().enumerate() {
+                    peer.write_all(i.to_be_bytes().to_vec()).await.0.unwrap();
+                }
+                for (i, reader) in readers.into_iter().enumerate() {
+                    let (_stream, data) = reader.await.unwrap();
+                    assert_eq!(data, i.to_be_bytes());
+                }
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
+            other => other.unwrap(),
+        }
     }
 
     /// The end of the stream and a reset reach a stream at rest.
@@ -5914,20 +6426,20 @@ mod tests {
                         }
                     }
                     drop(stream);
-                    for _ in 0..1000 {
-                        // (First: the socket is closed by the next park.)
-                        crate::time::sleep(Duration::from_millis(1)).await;
-                        if crate::observe::worker_stats().tracked_ops == 0 {
-                            break;
+                    until("the driver has forgotten it", || {
+                        crate::observe::worker_stats().tracked_ops == 0
+                    })
+                    .await;
+                    // (A park closes the socket.)
+                    peer.set_nonblocking(true).unwrap();
+                    until("the socket is closed", || match (&peer).read(&mut [0; 8]) {
+                        Ok(n) => {
+                            assert_eq!(n, 0, "nobody wrote to the peer");
+                            true
                         }
-                    }
-                    assert_eq!(crate::observe::worker_stats().tracked_ops, 0);
-                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                    match peer.read(&mut [0; 8]) {
-                        Ok(0) => {}
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                        other => panic!("the socket is still open: {other:?}"),
-                    }
+                        Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+                    })
+                    .await;
                 });
             }
         }
@@ -6027,8 +6539,7 @@ mod tests {
                 #[allow(unreachable_patterns)]
                 _ => unreachable!(),
             });
-            crate::time::sleep(Duration::from_millis(3)).await;
-            assert_eq!(the_rest(), (Rest::Rested, false));
+            until("its rest is over", || the_rest() == (Rest::Rested, false)).await;
             // Nothing to read: it waits with a receive.
             wait_a_while(&stream, false).await;
             assert_eq!(the_rest(), (Rest::No, true));

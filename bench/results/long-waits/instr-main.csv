@@ -1,0 +1,56 @@
+# scripts/instr.py, 3 rounds, 2000 operations after 500 of warm-up, 2000 idle connections
+# rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
+# valgrind: valgrind-3.22.0
+# kernel: 6.18.44-fc-v5705
+# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
+# driver epoll: epoll (named by GIONG_DRIVER)
+# cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+round,driver,case,metric,value
+1,io_uring,tcp-echo,instructions,3048.061
+1,io_uring,tcp-echo,allocations,1.000
+1,io_uring,conn-churn,instructions,8822.933
+1,io_uring,conn-churn,allocations,8.000
+1,io_uring,http1,instructions,6216.600
+1,io_uring,http1,allocations,0.000
+1,io_uring,web,instructions,8704.861
+1,io_uring,web,allocations,2.000
+1,epoll,tcp-echo,instructions,3637.389
+1,epoll,tcp-echo,allocations,1.000
+1,epoll,conn-churn,instructions,7898.044
+1,epoll,conn-churn,allocations,7.000
+1,epoll,http1,instructions,6787.039
+1,epoll,http1,allocations,0.000
+1,epoll,web,instructions,9271.469
+1,epoll,web,allocations,2.000
+2,io_uring,tcp-echo,instructions,3048.061
+2,io_uring,tcp-echo,allocations,1.000
+2,io_uring,conn-churn,instructions,8824.440
+2,io_uring,conn-churn,allocations,8.000
+2,io_uring,http1,instructions,6216.233
+2,io_uring,http1,allocations,0.000
+2,io_uring,web,instructions,8710.854
+2,io_uring,web,allocations,2.000
+2,epoll,tcp-echo,instructions,3637.389
+2,epoll,tcp-echo,allocations,1.000
+2,epoll,conn-churn,instructions,7899.301
+2,epoll,conn-churn,allocations,7.000
+2,epoll,http1,instructions,6783.627
+2,epoll,http1,allocations,0.000
+2,epoll,web,instructions,9272.977
+2,epoll,web,allocations,2.000
+3,io_uring,tcp-echo,instructions,3048.061
+3,io_uring,tcp-echo,allocations,1.000
+3,io_uring,conn-churn,instructions,8823.558
+3,io_uring,conn-churn,allocations,8.000
+3,io_uring,http1,instructions,6216.423
+3,io_uring,http1,allocations,0.000
+3,io_uring,web,instructions,8706.175
+3,io_uring,web,allocations,2.000
+3,epoll,tcp-echo,instructions,3637.389
+3,epoll,tcp-echo,allocations,1.000
+3,epoll,conn-churn,instructions,7895.521
+3,epoll,conn-churn,allocations,7.000
+3,epoll,http1,instructions,6786.857
+3,epoll,http1,allocations,0.000
+3,epoll,web,instructions,9271.144
+3,epoll,web,allocations,2.000

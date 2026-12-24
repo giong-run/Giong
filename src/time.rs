@@ -422,14 +422,14 @@ impl Timers {
         self.entries.hurry_trim();
     }
 
-    /// See [`Slab::watch_growth`].
+    /// See [`Slab::watch_trims`].
     ///
     /// # Safety
     ///
-    /// As for [`Slab::watch_growth`].
-    pub(crate) unsafe fn watch_growth(&mut self, flag: &std::cell::Cell<u8>, bit: u8) {
+    /// As for [`Slab::watch_trims`].
+    pub(crate) unsafe fn watch_trims(&mut self, flag: &std::cell::Cell<u8>, bit: u8) {
         // SAFETY: passed on from the caller.
-        unsafe { self.entries.watch_growth(flag, bit) };
+        unsafe { self.entries.watch_trims(flag, bit) };
     }
 
     /// When the event loop must wake up next for timers: at the earliest

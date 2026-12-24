@@ -1,0 +1,13 @@
+variant,round,conns,open_and_park_cpu_us,close_cpu_us
+up,0,8000,33.25,9.47
+down,0,8000,34.26,10.32
+main,0,8000,24.08,9.19
+down,1,8000,32.03,10.31
+main,1,8000,25.97,11.43
+up,1,8000,34.02,10.17
+main,2,8000,25.71,13.04
+up,2,8000,36.64,10.74
+down,2,8000,30.15,9.37
+# median up: open_and_park_cpu_us 34.0, close_cpu_us 10.2
+# median down: open_and_park_cpu_us 32.0, close_cpu_us 10.3
+# median main: open_and_park_cpu_us 25.7, close_cpu_us 11.4

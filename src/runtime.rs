@@ -793,7 +793,8 @@ pub(crate) struct Worker {
     /// What to do before the event loop sleeps, one bit each: probes to
     /// arm ([`PARK_PROBES`]: `probes` is not empty, read in the spin loop
     /// without borrowing it), tables to trim ([`PARK_TRIM`]), memory to
-    /// give back after a quiet second ([`PARK_QUIET`]). One flag, so that
+    /// give back after a quiet second ([`PARK_QUIET`]), receives to put at
+    /// rest ([`PARK_REST`]). One flag, so that
     /// a worker with none reads one byte.
     park_work: Cell<u8>,
     /// When an idle sleep last cut the trims' wait short (see
@@ -980,6 +981,9 @@ const PARK_QUIET: u8 = 4;
 /// A bit of `Worker::park_work`: wake-ups wait in `Worker::owed`, and the
 /// worker does not sleep on them (set and cleared with [`WAKES_OWED`]).
 const PARK_OWED: u8 = 8;
+/// A bit of `Worker::park_work`: the driver has had many operations at once,
+/// and receives that wait for long may go to rest (`Driver::rest_long_waits`).
+const PARK_REST: u8 = 16;
 
 /// See [`Worker::wake_owed`].
 #[derive(Default)]
@@ -1162,8 +1166,9 @@ impl Worker {
         // stays in its `Rc` until it is dropped, tables and all.
         unsafe {
             let flag = &worker.park_work;
-            worker.tasks.borrow_mut().watch_growth(flag, PARK_TRIM);
-            worker.timers.borrow_mut().watch_growth(flag, PARK_TRIM);
+            worker.tasks.borrow_mut().watch_trims(flag, PARK_TRIM);
+            worker.timers.borrow_mut().watch_trims(flag, PARK_TRIM);
+            worker.driver.borrow_mut().watch_waits(flag, PARK_REST);
             worker
                 .tasks
                 .borrow_mut()
@@ -1690,9 +1695,33 @@ impl Worker {
         if work & PARK_QUIET != 0 {
             self.quiet_wait(wait);
         }
+        if work & PARK_REST != 0 {
+            self.rest_long_waits(wait);
+        }
         // Wake-ups to pass on, with nothing left to run: the end of the
         // next turn does it, without a sleep before.
         (work & PARK_PROBES != 0 && self.fire_probes(true)) || work & PARK_OWED != 0
+    }
+
+    /// Lets the driver put receives at rest that have waited for long, and
+    /// ends the sleep when it wants to look again.
+    fn rest_long_waits(&self, wait: &mut Park) {
+        // Not while recording: a replay has no clock to look by.
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return;
+        }
+        // The turn's clock: a turn late at worst, for waits of seconds.
+        let now = self.clock_ns();
+        let Some(due) = self.driver.borrow_mut().rest_long_waits(now) else {
+            return;
+        };
+        let left = Duration::from_nanos(due.saturating_sub(now));
+        match wait {
+            Park::Wait(Some(d)) if *d <= left => {}
+            Park::Wait(_) => *wait = Park::Wait(Some(left)),
+            Park::Poll => {}
+        }
     }
 
     /// Gives back the task table, run queue and timer table a burst of

@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.35"
+version = "1.6.36"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "giong-quic"
-version = "1.6.35"
+version = "1.6.36"
 dependencies = [
  "bytes",
  "giong",
