@@ -4,8 +4,9 @@
     python3 scripts/release.py check
         Repository invariants that CI enforces on every pull request: the
         crates share one version, README images use absolute URLs that exist,
-        CHANGELOG.md and the entries in changelog.d/ are well formed, and
-        site/build.py builds the site with no broken link.
+        CHANGELOG.md and the entries in changelog.d/ are well formed,
+        every fuzz target runs every night, and site/build.py builds the site
+        with no broken link.
 
     python3 scripts/release.py unreleased
         Print the "Unreleased" section as the next release will get it: the
@@ -372,9 +373,32 @@ def check_toolchain_pins():
     return problems
 
 
+def fuzz_targets():
+    """Every fuzz target in the repository, as (crate, target); `giong` is the core crate."""
+    return {("giong" if d == ROOT / "fuzz" else d.parent.name, f.stem)
+            for d in [ROOT / "fuzz", *ROOT.glob("giong-*/fuzz")] for f in (d / "fuzz_targets").glob("*.rs")}
+
+
+def check_fuzz_targets():
+    """fuzz.yml runs every fuzz target there is, and the documents that say how many
+    say the right number. A target missing from the workflow never runs, and nothing
+    else shows it."""
+    rel = ".github/workflows/fuzz.yml"
+    listed = re.findall(r'^\s*\{ "crate": "([^"]+)",.*?"target": "([^"]+)"', read(rel), re.M)
+    have = fuzz_targets()
+    problems = [f"{rel}: {crate}'s fuzz target {target} is not in the list, so it never runs"
+                for crate, target in sorted(have - set(listed))]
+    problems += [f"{rel}: {crate} has no fuzz target {target}" for crate, target in sorted(set(listed) - have)]
+    for doc in ("README.md", "docs/TESTING.md"):
+        for n in re.findall(r"\b(\d+)\s+fuzz\s+targets\b", read(doc)):
+            if int(n) != len(have):
+                problems.append(f"{doc}: says {n} fuzz targets, there are {len(have)}")
+    return problems
+
+
 def cmd_check(_args):
     problems = (check_versions() + check_readmes() + check_changelog() + check_fragments() + check_site()
-                + check_toolchain_pins())
+                + check_toolchain_pins() + check_fuzz_targets())
     for p in problems:
         print(("::error::" if _in_actions() else "") + p)
     if problems:

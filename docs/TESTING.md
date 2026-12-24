@@ -8,7 +8,7 @@ What runs before a change lands, what runs every night, and what none of it can 
 |---|---|
 | Every pull request that changes code | formatting, clippy, the documentation build, Rust 1.80, every test once on io_uring and once on epoll, the constant-time check, instruction counts of the hot paths, and the new tests again and again on a machine made slow and crowded; one minute of each fuzz target of the crates it changes |
 | Every change, before it reaches `main` | all of the above except the repeated new tests and the short fuzz runs, and also six real kernels, Docker's default profile, gVisor, musl and arm64, macOS 15 and 26, Windows Server 2022 and 2025, ThreadSanitizer, Miri, `loom`, Kani and Verus, `h2spec` and `h3spec`, `cargo-semver-checks`; when their crates change, the protobuf conformance suite and gRPC's interoperability cases; when its endpoint or the runner changes, or by hand, the QUIC interop runner |
-| Every night | 84 fuzz targets for ten minutes each, AddressSanitizer and LeakSanitizer over the whole workspace, two-hour soaks of the runtime and of TLS, and years of simulated uptime under faults ([sim/](../sim/README.md)) |
+| Every night | 85 fuzz targets for ten minutes each, AddressSanitizer and LeakSanitizer over the whole workspace, two-hour soaks of the runtime and of TLS, and years of simulated uptime under faults ([sim/](../sim/README.md)) |
 
 `cargo test --workspace --all-features` runs the tests on your machine. The Rust samples of the root README, [API.md](API.md), [DEPLOYMENT.md](DEPLOYMENT.md), the [error index](errors/README.md) and the crate READMEs listed in `examples/rest-api/src/lib.rs` are tests too: they are compiled, and run where they need no server.
 

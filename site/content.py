@@ -347,11 +347,12 @@ AGENTS = dict(
            "attached to). See https://github.com/giong-run/Giong/blob/v{version}/docs/errors/E0102.md"),
 )
 
+# {fuzz} is filled in: the number of fuzz targets in the repository.
 CHECKED = [
     "More than 3,900 tests, on every io_uring setup, on epoll, on macOS and on Windows",
     "Six real kernels from Linux 5.15 to 6.18, Docker's default profile, gVisor, musl and arm64, before a change lands",
     "ThreadSanitizer, AddressSanitizer, Miri and `loom`; proofs with Kani and Verus of the parts a test cannot settle",
-    "84 fuzz targets, ten minutes each, every night, and a two-hour soak",
+    "{fuzz} fuzz targets, ten minutes each, every night, and a two-hour soak",
     "Every case of `h2spec` and `h3spec`, and every binary case of Google's protobuf conformance suite; Autobahn, by hand",
     "[A test for every attack](https://github.com/giong-run/Giong/blob/main/docs/ATTACKS.md) published against HTTP, "
     "QUIC, TLS and DNS since 2023 that applies, with a bound on memory and CPU",
