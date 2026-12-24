@@ -176,8 +176,9 @@ fn connect(port: u16) -> TcpStream {
         match TcpStream::connect(addr) {
             Ok(stream) => break stream,
             // Every port this side may use is taken: closed connections give
-            // theirs back in a moment.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // theirs back in a moment. Or Windows is short of socket buffers
+            // for one (WSAENOBUFS).
+            Err(e) if [10048, 10055].contains(&e.raw_os_error().unwrap_or(0)) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(e) => panic!("connect: {e}"),

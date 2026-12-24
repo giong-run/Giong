@@ -414,10 +414,6 @@ struct Multi {
     /// The last look found the socket empty, or emptied it: a receive that
     /// waits comes next, not one that only looks.
     empty: bool,
-    /// Datagrams received since the last wait, and whether the wait before
-    /// that one brought a single one.
-    since_wait: u32,
-    single: bool,
     /// Set by [`Iocp::finish_multi`]: nothing new is started.
     last: bool,
 }
@@ -1285,8 +1281,6 @@ impl Iocp {
             received: None,
             last_len: 0,
             empty: false,
-            since_wait: 0,
-            single: false,
             last: false,
         }))
     }
@@ -1774,10 +1768,6 @@ impl Iocp {
     /// receive cost every idle socket its own, and every wait an
     /// allocation.
     ///
-    /// Where datagrams come one at a time, the read that would only find
-    /// the socket empty is left out: if the last wait brought one datagram
-    /// and nothing behind it, the next wait starts after one datagram too.
-    ///
     /// With `control` bytes of room for control messages (ECN, the local
     /// address, the URO segment size), between the address field and the
     /// payload, the read is a `WSARecvMsg`. The wait is the same peek.
@@ -1805,14 +1795,6 @@ impl Iocp {
             None
         };
         let overhead = DATAGRAM_HEADER + name_len + control;
-        let multi = self.multi(key);
-        let one_at_a_time = mem::take(&mut multi.single) && multi.since_wait == 1;
-        if one_at_a_time && self.wait_datagram(key, socket) {
-            let multi = self.multi(key);
-            multi.single = true;
-            multi.wait(waker);
-            return MultiPoll::Pending;
-        }
         // At most twice: a wait that completes inside its call says a
         // datagram is there now.
         for _ in 0..2 {
@@ -1880,8 +1862,6 @@ impl Iocp {
                 return match unsafe { finish_datagram(buf, from_len, control_len, res, room) } {
                     Ok(payload) => {
                         self.pool.take_next();
-                        let multi = self.multi(key);
-                        multi.since_wait = multi.since_wait.saturating_add(1);
                         let len = (overhead + payload) as u32;
                         MultiPoll::Data(RecvBuf::pooled(self.pool.clone(), bid, 0, len))
                     }
@@ -1892,65 +1872,53 @@ impl Iocp {
                 };
             }
             // Nothing there: wait in the kernel for the next datagram.
-            let multi = self.multi(key);
-            multi.single = multi.since_wait == 1;
-            if self.wait_datagram(key, socket) {
-                self.multi(key).wait(waker);
-                return MultiPoll::Pending;
+            let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
+            let wsabuf = WSABUF {
+                len: 0,
+                buf: ptr::null_mut(),
+            };
+            let (mut transferred, mut flags) = (0u32, MSG_PEEK as u32);
+            // SAFETY: a length of 0 touches no memory; the record lives
+            // until its completion.
+            let rc = unsafe {
+                WSARecv(
+                    socket,
+                    &wsabuf,
+                    1,
+                    &mut transferred,
+                    &mut flags,
+                    record.cast(),
+                    None,
+                )
+            };
+            match wsa(rc) {
+                ref r if self.reported_later(socket as HANDLE, r) => {
+                    self.inflight += 1;
+                    let multi = self.multi(key);
+                    multi.pending = record;
+                    multi.wait(waker);
+                    return MultiPoll::Pending;
+                }
+                // A datagram longer than nothing, there now: the peek ended
+                // inside the call with a warning status, which may still
+                // queue a packet, so the record lingers until it comes.
+                Err(code) if ended_with_a_warning(code) => {
+                    // SAFETY: the call has ended; the kernel no longer
+                    // writes to the record.
+                    unsafe { (*record).state = State::Lingering };
+                    self.lingering.insert(record as usize);
+                }
+                // A datagram (of zero bytes) arrived in between, or the
+                // socket has an error, which the read that follows reports.
+                _ => {
+                    // SAFETY: nothing is in flight for this record.
+                    drop(unsafe { Box::from_raw(record) });
+                }
             }
         }
         // Ready twice and empty twice: another reader took the datagram.
         waker.wake_by_ref();
         MultiPoll::Pending
-    }
-
-    /// Starts the receive of zero bytes that waits for a datagram and leaves
-    /// it in the socket. `false` if there is something to read already: a
-    /// datagram, or the error that the read reports.
-    fn wait_datagram(&mut self, key: usize, socket: SOCKET) -> bool {
-        self.multi(key).since_wait = 0;
-        let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
-        let wsabuf = WSABUF {
-            len: 0,
-            buf: ptr::null_mut(),
-        };
-        let (mut transferred, mut flags) = (0u32, MSG_PEEK as u32);
-        // SAFETY: a length of 0 touches no memory; the record lives until
-        // its completion.
-        let rc = unsafe {
-            WSARecv(
-                socket,
-                &wsabuf,
-                1,
-                &mut transferred,
-                &mut flags,
-                record.cast(),
-                None,
-            )
-        };
-        match wsa(rc) {
-            ref r if self.reported_later(socket as HANDLE, r) => {
-                self.inflight += 1;
-                self.multi(key).pending = record;
-                return true;
-            }
-            // A datagram longer than nothing, there now: the peek ended
-            // inside the call with a warning status, which may still queue
-            // a packet, so the record lingers until it comes.
-            Err(code) if ended_with_a_warning(code) => {
-                // SAFETY: the call has ended; the kernel no longer writes
-                // to the record.
-                unsafe { (*record).state = State::Lingering };
-                self.lingering.insert(record as usize);
-            }
-            // A datagram (of zero bytes) arrived in between, or the socket
-            // has an error, which the read that follows reports.
-            _ => {
-                // SAFETY: nothing is in flight for this record.
-                drop(unsafe { Box::from_raw(record) });
-            }
-        }
-        false
     }
 
     fn poll_accept(&mut self, key: usize, listener: SOCKET, waker: &Waker) -> MultiPoll {
