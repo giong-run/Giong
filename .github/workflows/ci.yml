@@ -61,9 +61,11 @@ jobs:
   # the merge queue runs the full set on main with the change merged before main moves:
   # nothing with code in it lands without every job.
   # If this job fails, every job that needs it is skipped and `all-checks` fails.
+  # A run dispatched on a branch waits here for its turn at the runners, an hour at most
+  # (Workflow v3.2); a release's, dispatched by the bot, does not.
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 5 }}
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
       heavy: ${{ steps.plan.outputs.heavy }}
@@ -80,6 +82,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+      - name: Wait until the merge queue has the runners it needs
+        if: github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/ci-gate.py turn --run-id "$GITHUB_RUN_ID"
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -248,10 +255,11 @@ jobs:
   test:
     name: test (round ${{ matrix.rounds }})
     needs: [plan, build]
-    # A required check that is skipped counts as passed, and a job is skipped
-    # when one it needs fails: this one always runs, and fails by itself. It is
-    # skipped on purpose only for a pull request that `plan` found to change no code.
-    if: always() && needs.plan.outputs.scope != 'docs'
+    # A job is skipped when one it needs fails, and `all-checks` accepts a skipped job on a
+    # pull request: this one runs then too, and fails by itself. It is skipped on purpose
+    # only for a change that `plan` found to hold no code. Not `always()`, which goes on, and
+    # keeps its runners, in a run that was cancelled.
+    if: ${{ !cancelled() && needs.plan.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:

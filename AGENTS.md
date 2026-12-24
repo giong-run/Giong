@@ -108,8 +108,10 @@ tests on io_uring and on epoll, `instr`, the constant-time check, the burn-in of
 The merge queue runs every job with every repetition on `main` with the change merged, and
 merges only if all pass. So Miri, Kani, ThreadSanitizer, the kernels, macOS and Windows see
 a change first in the queue, and a failure there ejects it: for a change to the unsafe core,
-a driver or the scheduler, dispatch CI on the branch first. Push a finished step, not each
-edit: a push cancels the run in progress.
+a driver or the scheduler, dispatch CI on the branch first, once the pull request's own checks
+are green. Such a run lets the merge queue go first and may wait an hour before most of its
+jobs start: leave it, and do not start another. Push a finished step, not each edit: a push
+cancels the run in progress.
 
 ## Rules that are checked in review
 
