@@ -6,7 +6,14 @@
 //! Over TCP that can be megabytes, and minutes of a client's reading at 20
 //! KB/s. So before a write is given up, the kernel is asked how much the peer
 //! has taken ([`taken`]). On other systems, and over Unix sockets (whose
-//! buffer is a fraction of a megabyte), only the write's own news counts.
+//! buffer is a fraction of a megabyte), only the write's own news counts. So it
+//! does under gVisor, whose network stack leaves the count at zero.
+//!
+//! Without a count, a look must not come often: to look is to poll the write,
+//! which fills the socket up again, and the kernel then has no news until as
+//! much has gone once more. Looks closer together than that would leave no
+//! news to hear, and a client that reads all the time would be given up. So
+//! after the first look that finds no count, the write gets a whole timeout.
 
 use std::time::{Duration, Instant};
 
@@ -14,10 +21,9 @@ use std::time::{Duration, Instant};
 const LOOKS: u8 = 8;
 
 /// Watches one write that waits. A peer that takes nothing is given up a
-/// timeout after it was first seen to hold still: up to an eighth of the
-/// timeout late, and never early. Nothing is asked of the kernel before the
-/// first look, so a write that waits for a moment, as most do, costs no
-/// system call.
+/// timeout after the first look: an eighth of the timeout late, and never
+/// early. Nothing is asked of the kernel before the first look, so a write
+/// that waits for a moment, as most do, costs no system call.
 pub(crate) struct Stall {
     /// When to look next.
     look: Instant,
@@ -26,7 +32,8 @@ pub(crate) struct Stall {
     /// would make every HTTP/2 connection 8 bytes larger.)
     taken: u32,
     known: bool,
-    /// Looks in a row that found the same number.
+    /// Looks in a row that found the same number; or 1 after a look that found
+    /// none.
     still: u8,
 }
 
@@ -49,11 +56,19 @@ impl Stall {
     /// The look at `now`: whether the peer took nothing for `timeout`. If
     /// not, there is a next look to wait for.
     pub(crate) fn given_up(&mut self, now: Instant, timeout: Duration, taken: Option<u32>) -> bool {
-        if taken == self.known.then_some(self.taken) {
+        let Some(taken) = taken else {
+            // The second such look in a row: a whole timeout without news.
+            let given_up = !self.known && self.still > 0;
+            self.known = false;
+            self.still = 1;
+            self.look = now + timeout;
+            return given_up;
+        };
+        if self.known && taken == self.taken {
             self.still += 1;
         } else {
-            self.known = taken.is_some();
-            self.taken = taken.unwrap_or(0);
+            self.known = true;
+            self.taken = taken;
             self.still = 0;
         }
         self.look = now + timeout / u32::from(LOOKS);
@@ -63,7 +78,9 @@ impl Stall {
 
 /// How many bytes the peer of the TCP connection `fd` has taken so far, in
 /// the low 32 bits: what its side of the connection acknowledged. `None`
-/// where the system does not say. Not what the socket still holds: that is
+/// where the system does not say, or says 0: gVisor always does, and a peer
+/// that has taken nothing yet needs no count to be told from a slow one. Not
+/// what the socket still holds: that is
 /// the same again whenever the write filled it up in between.
 #[cfg(target_os = "linux")]
 pub(crate) fn taken(fd: i32) -> Option<u32> {
@@ -87,7 +104,7 @@ pub(crate) fn taken(fd: i32) -> Option<u32> {
         return None;
     }
     let acked = u64::from_ne_bytes(info[AT..].try_into().expect("8 bytes"));
-    Some(acked as u32)
+    (acked != 0).then_some(acked as u32)
 }
 
 #[cfg(test)]
@@ -116,7 +133,41 @@ mod tests {
         let still = given_up_after([Some(1000); 100]).unwrap();
         assert_eq!(still, TIMEOUT + TIMEOUT / 8);
         // Where the system does not say, only the write's own news counts.
-        assert_eq!(given_up_after([None; 100]), Some(TIMEOUT));
+        assert_eq!(given_up_after([None; 100]), Some(TIMEOUT * 9 / 8));
+        // It said nothing until the peer took its first bytes.
+        let late = [None, Some(1), Some(1)];
+        assert_eq!(given_up_after(late), None);
+    }
+
+    /// Without a count, a look at the write must not hide the news that it
+    /// moved: gVisor reports a socket writable once about 2 MB have gone, and
+    /// each look fills it up again.
+    #[test]
+    fn looks_do_not_hide_the_news_of_a_write_that_moves() {
+        // How long after the last poll of the write the kernel has news.
+        let given_up_with = |news: Duration| {
+            let start = Instant::now();
+            let mut stall = Stall::new(start, TIMEOUT);
+            let mut polled = start;
+            while polled - start < TIMEOUT * 100 {
+                let look = stall.look_at();
+                if polled + news < look {
+                    polled += news;
+                    stall = Stall::new(polled, TIMEOUT);
+                } else {
+                    polled = look;
+                    if stall.given_up(look, TIMEOUT, None) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        for sixteenths in 1..16 {
+            let news = TIMEOUT * sixteenths / 16;
+            assert!(!given_up_with(news), "news every {news:?}");
+        }
+        assert!(given_up_with(TIMEOUT * 17 / 16));
     }
 
     #[test]
