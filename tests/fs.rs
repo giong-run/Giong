@@ -250,6 +250,49 @@ fn a_named_pipe_is_read_and_written_whole() {
     assert!(reader.join().unwrap() == data);
 }
 
+/// A reader that waits on a named pipe gets what comes late, a wait given up
+/// takes nothing, and it learns that the last writer has gone.
+#[cfg(unix)]
+#[test]
+fn a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end() {
+    let dir = TempDir::new("late");
+    let path = dir.0.join("fifo");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let from = path.clone();
+    let (go, told) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(from).unwrap();
+        pipe.write_all(b"one").unwrap();
+        for late in ["two", "three", ""] {
+            told.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            pipe.write_all(late.as_bytes()).unwrap();
+        }
+    });
+    giong::block_on(async {
+        let pipe = File::open(&path).await.unwrap();
+        for expected in ["one", "two", "three", ""] {
+            let read = timeout(
+                Duration::from_secs(20),
+                pipe.read_at(Vec::with_capacity(64), 0),
+            );
+            let (res, buf) = read.await.expect("an answer");
+            assert_eq!(res.unwrap(), expected.len());
+            assert_eq!(buf, expected.as_bytes());
+            if !expected.is_empty() {
+                let nothing = pipe.read_at(Vec::with_capacity(64), 0);
+                assert!(timeout(Duration::from_millis(10), nothing).await.is_err());
+            }
+            // The writer is gone after the last one.
+            let _ = go.send(());
+        }
+    });
+    writer.join().unwrap();
+}
+
 /// A read with more room than one system call takes (macOS refuses more
 /// than 2 GiB) reads what is there.
 #[cfg(all(unix, target_pointer_width = "64"))]

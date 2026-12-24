@@ -22,6 +22,10 @@ const SKIP: &[(&str, &str)] = &[
         "a FIFO blocks in the real kernel",
     ),
     (
+        "fs::a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end",
+        "a FIFO blocks in the real kernel",
+    ),
+    (
         "blocked::a_runtime_that_requires_io_uring_says_why_it_cannot_start",
         "io_uring only",
     ),

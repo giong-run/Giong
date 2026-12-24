@@ -389,6 +389,11 @@ struct Registration {
     /// is still to be reported.
     #[cfg(any(target_os = "macos", giong_libkqueue))]
     left: u32,
+    /// A named pipe, about which macOS does not tell everything: what waits
+    /// for it is also tried again on the timer (see
+    /// [`nobufs::is_named_pipe`]).
+    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+    named_pipe: bool,
 }
 
 impl Registration {
@@ -1000,6 +1005,8 @@ impl<P: Poller> Readiness<P> {
             writing,
             #[cfg(any(target_os = "macos", giong_libkqueue))]
             left: 0,
+            #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+            named_pipe: false,
         });
         match self.fds.get_mut(i) {
             // The mark holds nothing to drop: no call to drop it.
@@ -1046,6 +1053,10 @@ impl<P: Poller> Readiness<P> {
             _ => false,
         };
         if streams && self.register_now(i, fd).is_ok() {
+            #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(i) {
+                reg.named_pipe = nobufs::is_named_pipe(fd);
+            }
             return true;
         }
         self.set_slot(i, Slot::Blocking);
@@ -1469,6 +1480,8 @@ impl<P: Poller> Readiness<P> {
                     connecting,
                     at,
                 });
+                #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+                self.retry_named_pipe(key, io, waker);
                 Start::Submitted(key)
             }
         }
@@ -1594,7 +1607,9 @@ impl<P: Poller> Readiness<P> {
                     was = *at;
                 }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
-                self.retries.forget(key);
+                if !self.retry_named_pipe(key, &io, waker) {
+                    self.retries.forget(key);
+                }
                 let at = self.wait(fd, dir, waker, key as u32, was);
                 // Nearly always where it was (the first, or in its place).
                 if at != was {
@@ -1625,6 +1640,24 @@ impl<P: Poller> Readiness<P> {
         }
         self.retries.forget(key);
         false
+    }
+
+    /// Operation `key` is about to wait for readiness: on a named pipe
+    /// (`true`) it is tried again on the timer as well, whichever comes
+    /// first (see [`nobufs::is_named_pipe`]).
+    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+    #[inline(always)]
+    fn retry_named_pipe(&mut self, key: usize, io: &Io, waker: &Waker) -> bool {
+        let (Io::Read { fd, .. } | Io::Write { fd, .. }) = *io else {
+            return false;
+        };
+        match self.fds.get(fd as usize) {
+            Some(Some(Slot::Pollable(reg))) if reg.named_pipe => {
+                self.retries.schedule_beside_events(key, waker);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn cancel_op(
@@ -2826,6 +2859,8 @@ mod tests {
                     writing: Writing::Always,
                     #[cfg(any(target_os = "macos", giong_libkqueue))]
                     left: 0,
+                    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+                    named_pipe: false,
                     gen: 0,
                     readers: Readers::default(),
                     first_reader: NO_OP,
