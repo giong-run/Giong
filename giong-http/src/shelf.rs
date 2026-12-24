@@ -143,6 +143,26 @@ mod tests {
         }
     }
 
+    /// One in the middle is not taken off the shelf, but keeps no memory.
+    #[test]
+    fn an_empty_chunk_among_others_has_no_bytes() {
+        let mut shelves = Shelves::default();
+        let record = [7; 100];
+        let (shelf, size) = shelf_of(record.len());
+        let n = per_chunk(size);
+        let mut places: Vec<Place> = (0..3 * n).map(|_| shelves.put(&record)).collect();
+        for place in places.drain(n..2 * n) {
+            shelves.take(place, &mut Vec::new());
+        }
+        let held = |shelves: &Shelves| -> Vec<usize> {
+            let chunks = shelves.0[shelf].chunks.iter();
+            chunks.map(|chunk| chunk.bytes.len()).collect()
+        };
+        assert_eq!(held(&shelves), [n * size, 0, n * size]);
+        places.push(shelves.put(&record));
+        assert_eq!(held(&shelves), [n * size; 3]);
+    }
+
     #[test]
     fn records_come_back_as_they_were_and_empty_chunks_go() {
         let mut shelves = Shelves::default();

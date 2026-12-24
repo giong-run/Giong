@@ -2131,6 +2131,16 @@ fn a_frame_in_two_pieces_with_a_park_time_between_is_read_whole() {
         c.write(&ping[cut..]);
         assert_eq!(c.frame().unwrap().payload, b"12345678", "cut at {cut}");
         server.all_parked(base);
+        // One that has not parked yet would do so sooner than one that came
+        // back from it.
+        let mut new = server.client();
+        assert_eq!(new.request("GET", "/", &[], b"").status, 200);
+        new.write(&ping[..cut]);
+        std::thread::sleep(Duration::from_millis(80));
+        new.write(&ping[cut..]);
+        assert_eq!(new.frame().unwrap().payload, b"12345678", "cut at {cut}");
+        drop(new);
+        server.all_parked(base);
     }
 }
 

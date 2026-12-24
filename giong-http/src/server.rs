@@ -4995,6 +4995,167 @@ mod tests {
         assert_eq!(BUFFERS.with(|pool| pool.borrow().buffers.len()), 1);
     }
 
+    /// What the client of a [`Scripted`] transport does next.
+    enum Step {
+        Sends(Vec<u8>),
+        /// It sends that in the very poll with which its connection would
+        /// park: the one with another waker than its task's.
+        SendsAsItParks(Vec<u8>),
+        Waits,
+    }
+
+    /// An HTTP/2 client that takes its steps, and then closes. The loop it is
+    /// served by holds connections like it, but none may get there.
+    struct Scripted {
+        steps: RefCell<std::vec::IntoIter<Step>>,
+        written: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl Scripted {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: RefCell::new(steps.into_iter()),
+                written: Rc::default(),
+            }
+        }
+
+        /// The preface, SETTINGS, that it took the server's, and request 1.
+        fn start() -> Vec<u8> {
+            let mut start = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            for flags in [0, 1] {
+                start.extend_from_slice(&[0, 0, 0, 4, flags, 0, 0, 0, 0]);
+            }
+            start.extend_from_slice(&Self::get(1));
+            start
+        }
+
+        /// GET / of `http://t`, as request `id`.
+        fn get(id: u8) -> Vec<u8> {
+            vec![0, 0, 6, 1, 5, 0, 0, 0, id, 0x82, 0x86, 0x84, 0x01, 1, b't']
+        }
+    }
+
+    impl Transport for Scripted {
+        type Chunk = Vec<u8>;
+
+        async fn recv(&self) -> io::Result<Vec<u8>> {
+            let step = self.steps.borrow_mut().next();
+            let late = match step {
+                None => return Ok(Vec::new()),
+                Some(Step::Sends(bytes)) => return Ok(bytes),
+                Some(Step::SendsAsItParks(bytes)) => Some(bytes),
+                Some(Step::Waits) => None,
+            };
+            let mut task: Option<Waker> = None;
+            poll_fn(|cx| {
+                let task = task.get_or_insert_with(|| cx.waker().clone());
+                match &late {
+                    Some(bytes) if !cx.waker().will_wake(task) => Poll::Ready(Ok(bytes.clone())),
+                    _ => Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+            self.written.borrow_mut().extend_from_slice(&buf);
+            (Ok(()), buf)
+        }
+
+        async fn close_write(&self) {}
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            Some("[2001:db8::1]:4433".parse().unwrap())
+        }
+    }
+
+    impl Parkable for Scripted {
+        fn parked(&mut self, _: &Waker) {
+            panic!("in the loop's list");
+        }
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        const KIND: u8 = 0;
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        async fn detach(self) -> Result<crate::handoff::Outgoing, Self> {
+            Err(self)
+        }
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        fn attach(
+            _: std::os::fd::OwnedFd,
+            _: crate::handoff::Secret,
+        ) -> io::Result<(Self, Vec<u8>)> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// The place of a connection in a loop that parks those idle for 5 ms.
+    async fn parking_place() -> (Slot, Rc<Config>) {
+        let mut slots = Slots::new(1, 0);
+        let revive: Revive<Scripted> = Box::new(|_, _, _, _| panic!("never parked"));
+        slots.parking = Some(Parking::start(
+            Duration::ZERO,
+            revive,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            None,
+        ));
+        let mut cfg = Server::new().cfg;
+        cfg.park_after = Duration::from_millis(5);
+        (Rc::new(slots).take(false).await, Rc::new(cfg))
+    }
+
+    #[test]
+    fn a_request_that_comes_as_its_http2_connection_parks_is_answered() {
+        let served = giong::block_on(async {
+            let (slot, cfg) = parking_place().await;
+            let stream = Scripted::new(vec![
+                Step::Sends(Scripted::start()),
+                Step::SendsAsItParks(Scripted::get(3)),
+            ]);
+            let written = stream.written.clone();
+            let handler = Rc::new(|_: Request| async { Response::new(204) });
+            let conn = serve_h2(stream, cfg, None, handler, slot, Was::Http1(Vec::new()));
+            let served = giong::time::timeout(Duration::from_secs(20), conn).await;
+            served.expect("the request was lost");
+            written.take()
+        });
+        // The streams of the HEADERS frames.
+        let (mut at, mut answered) = (0, Vec::new());
+        while let Some(&[a, b, c, kind, _, _, _, _, id]) = served.get(at..at + 9) {
+            if kind == 1 {
+                answered.push(id);
+            }
+            at += 9 + u32::from_be_bytes([0, a, b, c]) as usize;
+        }
+        assert_eq!(answered, [1, 3]);
+    }
+
+    /// The place it parks in has room for an IPv4 address only: another one
+    /// is asked for again.
+    #[test]
+    fn an_http2_connection_that_parked_knows_its_ipv6_client() {
+        let peers = giong::block_on(async {
+            let (slot, cfg) = parking_place().await;
+            let (tx, mut rx) = giong::sync::mpsc::unbounded();
+            let handler = Rc::new(move |req: Request| {
+                tx.send(req.peer_addr()).unwrap();
+                async { Response::new(204) }
+            });
+            let before = Scripted::new(vec![Step::Sends(Scripted::start()), Step::Waits]);
+            let peer = before.peer_addr();
+            let (place, input) = (Some(&slot), Vec::new());
+            let conn = crate::h2::serve(&before, &cfg, &peer, &*handler, input, false, place);
+            let served = giong::time::timeout(Duration::from_secs(20), conn).await;
+            let (_, rested) = served.expect("it parks").expect("it parks");
+            let after = Scripted::new(vec![Step::Sends(Scripted::get(3))]);
+            revive_conn(after, slot, None, Was::Http2(rested), &cfg, &handler);
+            [rx.recv().await, rx.recv().await]
+        });
+        assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);
+    }
+
     /// A shared handler answers through the handler it shares, and keeps its
     /// choice of streaming: a closure around it would lose that.
     #[test]
