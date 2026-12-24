@@ -8,6 +8,8 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.36] - 2026-12-24
+
 A connection that waits for long on io_uring now takes 600 bytes less, whoever reads it. 1.6.34
 did this for the idle connections that `giong-http` parks and for silent WebSockets; now the
 driver finds the others by itself: HTTP/2 and gRPC connections, and every `TcpStream` or
@@ -23,6 +25,17 @@ something at least every 15 seconds cost what they did. Above about 16,000 conne
 some keep the receive, and Linux 6.0 and 6.1.0 to 6.1.6, which can lose a poll request, wait as
 before. The rest is tests: those that took a short sleep for a pause of the worker now wait for
 the pause itself.
+
+### Changed
+
+- **giong**: on io_uring, a stream that has waited for data for 15 to 30 seconds (`recv` on a
+  `TcpStream` or `UnixStream`, and so HTTP/2 and gRPC connections) waits in the kernel with a poll
+  request instead of a receive, as connections parked by giong-http already did. With 8,000 idle
+  connections a plain TCP connection takes 904 bytes in all, process and kernel, instead of 1,503,
+  and an HTTP/2 connection 2,686 instead of 3,285. Connections that receive something at least
+  every 15 seconds cost what they did; the others 5 to 7 µs more of CPU per wake-up, and 6 to 12 µs
+  once, the first time. Above about 16,000 connections per worker some keep the receive. Not on
+  Linux 6.0 and 6.1.0 to 6.1.6 (`bench/results/long-waits`).
 
 ## [1.6.35] - 2026-12-23
 
@@ -7745,7 +7758,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.35...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.36...HEAD
+[1.6.36]: https://github.com/giong-run/Giong/compare/v1.6.35...v1.6.36
 [1.6.35]: https://github.com/giong-run/Giong/compare/v1.6.34...v1.6.35
 [1.6.34]: https://github.com/giong-run/Giong/compare/v1.6.33...v1.6.34
 [1.6.33]: https://github.com/giong-run/Giong/compare/v1.6.32...v1.6.33
