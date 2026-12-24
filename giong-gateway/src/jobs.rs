@@ -299,6 +299,15 @@ impl Tokens {
         self.output += t.output;
     }
 
+    /// The same tokens, had there been no cache.
+    fn uncached(&self) -> Tokens {
+        Tokens {
+            input: self.input + self.cache_write + self.cache_read,
+            output: self.output,
+            ..Tokens::default()
+        }
+    }
+
     /// From the `usage` of an answer in either API. OpenAI's prompt count
     /// includes what the cache was read and written for; Anthropic's does
     /// not.
@@ -421,12 +430,13 @@ impl Price {
     /// prompt cache, cost less than they would in a batch that reads
     /// nothing from it.
     fn realtime_is_cheaper(&self, t: &Tokens) -> bool {
-        let uncached = Tokens {
-            input: t.input + t.cache_write + t.cache_read,
-            output: t.output,
-            ..Tokens::default()
-        };
-        self.of(Lane::Realtime, t) < self.of(Lane::Batch, &uncached)
+        self.of(Lane::Realtime, t) < self.of(Lane::Batch, &t.uncached())
+    }
+
+    /// What `t` cost in `lane`, as a part of what they cost realtime and
+    /// without a cache: this compares lanes that had different jobs.
+    fn part(&self, lane: Lane, t: &Tokens) -> f64 {
+        self.of(lane, t) / self.of(Lane::Realtime, &t.uncached())
     }
 }
 
@@ -555,8 +565,11 @@ impl Report {
 /// OpenAI always; at Anthropic when the jobs have a `cache_control`, or the
 /// backend has [`cache_hints`](crate::Backend::cache_hints)). Of 40 such jobs or more
 /// of a model with a [`price`](crate::Model::price), the first four are
-/// sent realtime, one after the other, and what the last two cost decides
-/// for the others.
+/// sent realtime, one after the other. When the last two cost less than in
+/// a batch that reads nothing from the cache, a quarter of the others (16 to
+/// 1,000) goes in a first batch, to see what a batch does read, and the rest
+/// waits for it and takes the lane that cost less. A job that comes to have
+/// less than 2 hours left meanwhile goes realtime.
 ///
 /// `run` then waits for the batches, asking after them every minute at
 /// most. Dropped or killed meanwhile, the batches go on at the provider and
@@ -989,6 +1002,10 @@ struct Line<'a> {
     batching: Cell<bool>,
     /// Whether the realtime lane was found the cheaper one.
     realtime_is_cheaper: Cell<bool>,
+    /// The batch that shows it, and the name of the model whose jobs are
+    /// compared.
+    sample: Cell<batch::Sample>,
+    compared: RefCell<Option<Arc<str>>>,
     /// Jobs to send, each not before its time.
     queue: RefCell<VecDeque<(usize, Instant)>>,
     pause: RefCell<Pause>,
@@ -1006,6 +1023,8 @@ impl<'a> Line<'a> {
             open: RefCell::default(),
             batching: Cell::new(false),
             realtime_is_cheaper: Cell::new(false),
+            sample: Cell::default(),
+            compared: RefCell::default(),
             queue: RefCell::default(),
             pause: RefCell::default(),
             failed: RefCell::default(),

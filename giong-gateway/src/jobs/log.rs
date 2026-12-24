@@ -172,15 +172,19 @@ struct Batch {
     id: Option<Arc<str>>,
     ended: bool,
     deleted: bool,
+    /// How many jobs it was made with.
+    size: usize,
 }
 
-/// The realtime answers of one model: how many, and the tokens of the last
-/// two.
+/// The answers of one model: how many came realtime, and the tokens of the
+/// last two; how many in batches, and the tokens of all.
 #[derive(Debug)]
 struct Seen {
     model: Arc<str>,
     answers: u32,
     last: [Tokens; 2],
+    batched: u32,
+    batch: Tokens,
 }
 
 /// The run as its log has it.
@@ -286,9 +290,7 @@ impl State {
                 let model = e.model.clone();
                 match tokens {
                     Some(t) => {
-                        if lane == Lane::Realtime {
-                            self.see(&model, t);
-                        }
+                        self.see(&model, lane, t);
                         self.spend(model, lane, t);
                     }
                     None => self.unmetered += 1,
@@ -330,6 +332,7 @@ impl State {
                     places.push(self.by_id[id.as_str()]);
                 }
                 self.batches.push(Batch {
+                    size: places.len(),
                     tag: tag.into(),
                     model: model.into(),
                     url: url.into(),
@@ -360,17 +363,30 @@ impl State {
         Ok(())
     }
 
-    fn see(&mut self, model: &Arc<str>, t: Tokens) {
-        match self.seen.iter_mut().find(|s| s.model == *model) {
-            Some(s) => {
+    fn see(&mut self, model: &Arc<str>, lane: Lane, t: Tokens) {
+        let i = match self.seen.iter().position(|s| s.model == *model) {
+            Some(i) => i,
+            None => {
+                self.seen.push(Seen {
+                    model: model.clone(),
+                    answers: 0,
+                    last: Default::default(),
+                    batched: 0,
+                    batch: Tokens::default(),
+                });
+                self.seen.len() - 1
+            }
+        };
+        let s = &mut self.seen[i];
+        match lane {
+            Lane::Realtime => {
                 s.answers = s.answers.saturating_add(1);
                 s.last = [s.last[1], t];
             }
-            None => self.seen.push(Seen {
-                model: model.clone(),
-                answers: 1,
-                last: [Tokens::default(), t],
-            }),
+            Lane::Batch => {
+                s.batched = s.batched.saturating_add(1);
+                s.batch.add(t);
+            }
         }
     }
 
@@ -385,6 +401,19 @@ impl State {
             }
             None => (0, Tokens::default()),
         }
+    }
+
+    /// Whether the provider is done with a batch of `size` jobs or more of
+    /// the model `model`.
+    pub(super) fn had_batch(&self, model: &str, size: usize) -> bool {
+        let had = |b: &Batch| b.ended && b.id.is_some() && b.size >= size && *b.model == *model;
+        self.batches.iter().any(had)
+    }
+
+    /// How many answers of `model` came in batches, and their tokens.
+    pub(super) fn batch_answers(&self, model: &str) -> (u32, Tokens) {
+        let seen = self.seen.iter().find(|s| *s.model == *model);
+        seen.map_or_else(Default::default, |s| (s.batched, s.batch))
     }
 
     /// The batches the run is not done with.

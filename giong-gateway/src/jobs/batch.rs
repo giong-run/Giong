@@ -55,6 +55,23 @@ const GROUP_BYTES: usize = 4 << 20;
 /// and how many there must be for that.
 const PROBE: u32 = 4;
 const PROBE_FROM: usize = 40;
+/// The jobs of the batch that shows what the cache makes of the price there:
+/// a quarter of those that wait, within these.
+const SAMPLE_MIN: usize = 16;
+const SAMPLE_MAX: usize = 1000;
+
+/// How far a line is with the batch that shows whether a batch, too, reads
+/// from the prompt cache.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Sample {
+    /// None is needed.
+    #[default]
+    No,
+    /// It is the next batch.
+    Next,
+    /// It is at the provider, and the other jobs wait for what it costs.
+    Out,
+}
 
 /// Whether the batches of `engine` take jobs in `api`.
 pub(super) fn takes(engine: Engine, api: Api) -> bool {
@@ -225,13 +242,20 @@ impl Jobs {
         F: Fn(&Answer) -> Result<(), String>,
     {
         let mut watches = self.take_up(line)?;
-        self.compare_lanes(inner, line, halt, accept).await?;
+        // One of an earlier run shows what batches read from the cache too.
+        let out = watches
+            .iter()
+            .any(|w| w.works() && w.open.jobs.len() >= SAMPLE_MIN);
+        self.compare_lanes(inner, line, halt, accept, out).await?;
         let mut submits = Pause::default();
         let mut lost = 0;
         while !halt.stopped() {
             // First, since what it finds may go in the next batch.
             self.look_at_all(line, halt, accept, &mut watches, &mut submits)
                 .await?;
+            if line.sample.get() == Sample::Out && !watches.iter().any(Watch::works) {
+                self.choose_lane(line, halt);
+            }
             if submits.is_over() {
                 let started = Instant::now();
                 match self.fill(line, halt, &mut watches, &mut lost).await {
@@ -256,7 +280,8 @@ impl Jobs {
                 let e = watches.into_iter().find_map(|w| w.given_up);
                 return e.map_or(Ok(()), Err);
             }
-            let submit = waiting.then(|| submits.until.unwrap_or_else(Instant::now));
+            let submit = (waiting && line.sample.get() != Sample::Out)
+                .then(|| submits.until.unwrap_or_else(Instant::now));
             let look = watches.iter().map(|w| w.due).min();
             let Some(until) = submit.into_iter().chain(look).min() else {
                 return Ok(());
@@ -276,6 +301,12 @@ impl Jobs {
         lost: &mut u32,
     ) -> Result<(), Fault> {
         while !halt.stopped() {
+            if line.sample.get() == Sample::Out {
+                // Jobs whose time gets short wait no longer.
+                let waiting = line.to_batch.take();
+                self.sort_into_lanes(line, halt, waiting);
+                break;
+            }
             let jobs = self.next_batch(line, halt);
             let Some(&first) = jobs.first() else {
                 break;
@@ -285,6 +316,9 @@ impl Jobs {
                 break;
             };
             watches.push(self.submit(line, backend, api, jobs, lost).await?);
+            if line.sample.get() == Sample::Next {
+                line.sample.set(Sample::Out);
+            }
         }
         Ok(())
     }
@@ -321,7 +355,7 @@ impl Jobs {
                     if watches.iter().any(Watch::works) {
                         // Room comes when one of these is done.
                         submits.hit(started, Instant::now(), Some(MAX_PAUSE));
-                    } else if !line.halve_batches() {
+                    } else if line.sample.get() != Sample::Out && !line.halve_batches() {
                         return Err(e);
                     }
                 }
@@ -398,14 +432,17 @@ impl Jobs {
     }
 
     /// Finds out whether the realtime lane is the cheaper one, when it can
-    /// be: with the prompt cache in use, by sending a few jobs that way.
-    /// They then all go there.
+    /// be: with the prompt cache in use, by sending a few jobs that way. When
+    /// they cost less than in a batch that reads nothing from the cache, a
+    /// small batch shows what it does read, unless earlier ones have, or
+    /// one that is `out` will.
     async fn compare_lanes<F>(
         &self,
         inner: &Inner,
         line: &Line<'_>,
         halt: &Halt,
         accept: &F,
+        out: bool,
     ) -> Result<(), Error>
     where
         F: Fn(&Answer) -> Result<(), String>,
@@ -417,10 +454,17 @@ impl Jobs {
         let (Some(price), Some(first)) = (line.model.price, first) else {
             return Ok(());
         };
-        if jobs < PROBE_FROM || !price.cache_can_win() {
+        let (order, seen, shown) = {
+            let state = self.log.state();
+            let order = state.order(first);
+            let (seen, _) = state.realtime_answers(&order.model);
+            (order, seen, state.had_batch(&line.model.name, SAMPLE_MIN))
+        };
+        // Few jobs are not worth it, unless it was begun with more.
+        let few = jobs < PROBE_FROM && !(seen >= PROBE && (shown || out));
+        if few || !price.cache_can_win() {
             return Ok(());
         }
-        let order = self.log.state().order(first);
         // OpenAI's prompt cache needs no one to ask for it.
         let backends = &line.model.backends;
         let on = |b: &Backend| b.cache_hints || b.engine == Engine::OpenAi;
@@ -432,7 +476,6 @@ impl Jobs {
         if !cached {
             return Ok(());
         }
-        let (seen, _) = self.log.state().realtime_answers(&order.model);
         for _ in seen..PROBE {
             if halt.stopped() {
                 return Ok(());
@@ -443,13 +486,38 @@ impl Jobs {
             self.one(inner, line, job, accept).await?;
             halt.changed.notify_waiters();
         }
-        let (seen, last) = self.log.state().realtime_answers(&order.model);
+        let state = self.log.state();
+        let (seen, last) = state.realtime_answers(&order.model);
         if seen >= 2 && price.realtime_is_cheaper(&last) {
+            line.compared.replace(Some(order.model.clone()));
+            drop(state);
+            match (shown, out) {
+                (true, _) => self.choose_lane(line, halt),
+                (_, true) => line.sample.set(Sample::Out),
+                _ => line.sample.set(Sample::Next),
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the realtime lane for the jobs that wait, unless the batches so
+    /// far cost less, each lane against its own tokens' price without a cache.
+    fn choose_lane(&self, line: &Line<'_>, halt: &Halt) {
+        line.sample.set(Sample::No);
+        let realtime = {
+            let (compared, state) = (line.compared.borrow(), self.log.state());
+            let (Some(price), Some(model)) = (line.model.price, compared.as_deref()) else {
+                return;
+            };
+            let (_, realtime) = state.realtime_answers(model);
+            let (batched, batch) = state.batch_answers(model);
+            batched == 0 || price.part(Lane::Realtime, &realtime) < price.part(Lane::Batch, &batch)
+        };
+        if realtime {
             line.realtime_is_cheaper.set(true);
             let jobs = line.to_batch.take();
             self.sort_into_lanes(line, halt, jobs);
         }
-        Ok(())
     }
 
     /// Puts jobs in the queue of the lane each takes now.
@@ -491,8 +559,12 @@ impl Jobs {
         };
         let last = deadline(first).saturating_add(SPREAD);
         let first_kind = kind(first);
+        let most = match line.sample.get() {
+            Sample::No => MAX_JOBS,
+            _ => (waiting.len() / 4).clamp(SAMPLE_MIN, SAMPLE_MAX),
+        };
         let (mut n, mut bytes) = (0, 0);
-        for &job in waiting.iter().take(MAX_JOBS) {
+        for &job in waiting.iter().take(most) {
             let more = bytes + state.order(job).added.len;
             let fits = more <= line.batch_bytes.get() && deadline(job) <= last;
             if job != first && !(fits && kind(job) == first_kind) {
