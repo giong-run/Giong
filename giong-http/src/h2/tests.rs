@@ -133,6 +133,7 @@ impl App {
                     req.header_str("x-a").unwrap_or("-"),
                 ))
             }
+            "/peer" => Response::text(format!("{:?}", req.peer_addr())),
             "/bytes" => Response::new(200).body(pattern(query_number(&req, "n"))),
             "/file" | "/file-range" | "/file-short" => {
                 let file = giong::fs::File::open(file_path()).await.unwrap();
@@ -285,6 +286,21 @@ impl TestServer {
         let mut client = Client::connect(self.addr);
         client.handshake(settings);
         client
+    }
+
+    /// How many tasks the worker runs, counting the one that counts them.
+    fn tasks(&self) -> usize {
+        let (tx, rx) = mpsc::channel();
+        drop(self.handle.spawn_on(0, move || async move {
+            let _ = tx.send(giong::observe::snapshot().tasks);
+        }));
+        rx.recv_timeout(READ_TIMEOUT).unwrap()
+    }
+
+    /// Waits until every connection has parked: the worker runs `base`
+    /// tasks, as before there was one.
+    fn all_parked(&self, base: usize) {
+        wait_until("the connections to park", || self.tasks() == base);
     }
 
     fn stop(&mut self) {
@@ -1868,4 +1884,238 @@ fn a_streamed_body_that_keeps_the_minimum_rate_is_not_cut() {
     }
     c.send_body(id, &[], true);
     assert_eq!(c.reply(id).unwrap().text(), "read 2000");
+}
+
+/// A server whose connections park after 20 ms.
+fn parking_server() -> Server {
+    Server::new().park_idle_after(Duration::from_millis(20))
+}
+
+/// The header tables of both sides, the windows, the client's address and
+/// settings, and the last stream are after a park as they were before it.
+#[test]
+fn a_parked_connection_goes_on_where_it_was() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = server.client_with(&[(frame::INITIAL_WINDOW_SIZE, 1 << 20)]);
+    c.auto_window = false;
+    let extra = [("x-a", "a value for the header table"), ("cookie", "k=v")];
+    let info = c.request("GET", "/info", &extra, b"");
+    assert!(info
+        .text()
+        .ends_with("cookie=k=v x-a=a value for the header table"));
+    let first = c.request("GET", "/bytes?n=40000", &[], b"");
+    assert_eq!(first.body, pattern(40_000));
+    server.all_parked(base);
+
+    let me = c.stream.local_addr().ok();
+    assert_eq!(
+        c.request("GET", "/peer", &[], b"").text(),
+        format!("{me:?}")
+    );
+    server.all_parked(base);
+
+    // The names and values it has seen are sent as indexes of its table.
+    let id = c.open("GET", "/info", &extra, true);
+    let again = c.reply(id).unwrap();
+    assert_eq!(again.text(), info.text());
+    server.all_parked(base);
+
+    // The stream's window would let all of it go; the connection's has what
+    // the answers before the park left of it (`frame` checks that no more
+    // comes).
+    let id = c.get("/bytes?n=60000");
+    let left = c.conn_window as usize;
+    assert!(left < 60_000);
+    while c.replies.get(&id).map_or(0, |r| r.body.len()) < left {
+        c.frame().unwrap();
+    }
+    assert!(c.frames_within(Duration::from_millis(50)).is_empty());
+    let mut more = Vec::new();
+    frame::write_window_update(&mut more, 0, 60_000);
+    c.conn_window += 60_000;
+    c.write(&more);
+    assert_eq!(c.reply(id).unwrap().body, pattern(60_000));
+
+    // A window update while it is parked counts.
+    server.all_parked(base);
+    c.conn_window += 100_000;
+    more.clear();
+    frame::write_window_update(&mut more, 0, 100_000);
+    c.write(&more);
+    server.all_parked(base);
+    let id = c.get("/bytes?n=90000");
+    assert_eq!(c.reply(id).unwrap().body, pattern(90_000));
+
+    // And a stream below the last one is still an error.
+    server.all_parked(base);
+    c.next_id = 1;
+    c.get("/");
+    let Ended::GoAway(code, _) = c.goaway() else {
+        panic!("no GOAWAY");
+    };
+    assert_ne!(code, 0);
+}
+
+/// What the client may send on the connection is granted back although it
+/// parks between its uploads: each leaves part of the window to grant.
+#[test]
+fn uploads_between_parks_get_their_window_back() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = server.client();
+    let body = pattern(200_000);
+    for _ in 0..10 {
+        assert_eq!(c.request("POST", "/echo", &[], &body).body, body);
+        server.all_parked(base);
+    }
+}
+
+/// Frames still on their way on a stream the server reset are ignored after
+/// a park too, and those on a stream the client had ended are not.
+#[test]
+fn late_frames_after_a_park_are_told_apart() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = server.client();
+    // Answered before its body came: reset by the server.
+    let ours = c.open("POST", "/panic-deciding", &[], false);
+    while !c.resets.contains_key(&ours) {
+        c.frame().unwrap();
+    }
+    let theirs = c.get("/");
+    c.reply(theirs).unwrap();
+    c.resets.clear();
+    server.all_parked(base);
+    c.send(frame::DATA, 0, ours, b"late");
+    c.send(frame::DATA, 0, theirs, b"too late");
+    let id = c.get("/");
+    assert_eq!(c.reply(id).unwrap().text(), "hello");
+    assert!(!c.resets.contains_key(&ours));
+    assert_eq!(c.resets[&theirs], Reason::StreamClosed as u32);
+}
+
+/// A PING is answered by a parked connection, which parks again and is no
+/// less idle for it: its idle timeout counts from its last answer.
+#[test]
+fn a_parked_connection_answers_pings_and_ends_at_its_idle_timeout() {
+    let idle = Duration::from_secs(1);
+    let server = TestServer::start(parking_server().idle_timeout(idle));
+    let base = server.tasks();
+    // Until the machine is quick enough for a try to show it.
+    for _ in 0..20 {
+        let mut c = server.client();
+        let start = Instant::now();
+        assert_eq!(c.request("GET", "/", &[], b"").status, 200);
+        let mut ping = Vec::new();
+        frame::write_ping(&mut ping, false, b"12345678");
+        let mut last_ping = start;
+        let mut in_time = true;
+        // Two PINGs: after them it parks once more, for most of the time
+        // that is left.
+        for _ in 0..2 {
+            if !in_time {
+                break;
+            }
+            server.all_parked(base);
+            last_ping = Instant::now();
+            in_time = c.try_write(&ping)
+                && c.frame().is_some_and(|f| f.head.kind == frame::PING)
+                && start.elapsed() < idle;
+        }
+        // (Not in time: the connection may have closed under the PING.)
+        let end = c.goaway();
+        assert!(start.elapsed() >= idle);
+        in_time &= last_ping.elapsed() < idle;
+        server.all_parked(base);
+        if in_time {
+            assert_eq!(end, Ended::GoAway(0, String::new()));
+            assert!(c.read_frame().is_none());
+            return;
+        }
+    }
+    panic!("the idle timeout counts from the last PING, or the machine was too slow for every try");
+}
+
+#[test]
+fn shutdown_tells_the_clients_of_parked_connections() {
+    let mut server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut clients: Vec<Client> = (0..3).map(|_| server.client()).collect();
+    for c in &mut clients[1..] {
+        assert_eq!(c.request("GET", "/", &[], b"").status, 200);
+    }
+    server.all_parked(base);
+    server.stop();
+    for (c, last) in clients.iter_mut().zip([0, 1, 1]) {
+        assert_eq!(c.goaway(), Ended::GoAway(0, String::new()));
+        assert_eq!(c.goaway.as_ref().unwrap().0, last);
+        assert!(c.read_frame().is_none());
+    }
+}
+
+/// At the connection limit the parked connection idle longest makes room,
+/// and says so.
+#[cfg(unix)]
+#[test]
+fn at_the_limit_a_parked_connection_makes_room_with_a_goaway() {
+    let server = TestServer::start(parking_server().max_connections(2));
+    let base = server.tasks();
+    let mut first = server.client();
+    assert_eq!(first.request("GET", "/", &[], b"").status, 200);
+    let mut second = server.client();
+    assert_eq!(second.request("GET", "/", &[], b"").status, 200);
+    server.all_parked(base);
+    let mut third = server.client();
+    assert_eq!(third.request("GET", "/", &[], b"").status, 200);
+    assert_eq!(first.goaway(), Ended::GoAway(0, String::new()));
+    assert_eq!(second.request("GET", "/", &[], b"").status, 200);
+}
+
+/// Part of a frame is no state to park with: it waits for the rest.
+#[test]
+fn a_frame_in_two_pieces_with_a_park_time_between_is_read_whole() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = server.client();
+    assert_eq!(c.request("GET", "/", &[], b"").status, 200);
+    server.all_parked(base);
+    let mut ping = Vec::new();
+    frame::write_ping(&mut ping, false, b"12345678");
+    for cut in [3, 9, 12] {
+        c.write(&ping[..cut]);
+        std::thread::sleep(Duration::from_millis(80));
+        c.write(&ping[cut..]);
+        assert_eq!(c.frame().unwrap().payload, b"12345678", "cut at {cut}");
+        server.all_parked(base);
+    }
+}
+
+/// A connection whose client comes back soon after it parked stays in its
+/// task over the next pauses as long, and parks in a much longer one.
+#[test]
+fn a_connection_that_comes_back_soon_waits_longer_to_park() {
+    let park = Duration::from_millis(50);
+    let server = TestServer::start(Server::new().park_idle_after(park));
+    let base = server.tasks();
+    // Until the machine is quick enough for a try to show it.
+    for _ in 0..100 {
+        let mut c = server.client();
+        let first = Instant::now();
+        assert_eq!(c.request("GET", "/", &[], b"").status, 200);
+        server.all_parked(base);
+        // Parked for less than eight times `park`.
+        assert_eq!(c.request("GET", "/", &[], b"").status, 200);
+        let soon = first.elapsed() < park * 8;
+        let second = Instant::now();
+        std::thread::sleep(park * 3);
+        let tasks = server.tasks();
+        let looked = second.elapsed() < park * 9;
+        server.all_parked(base);
+        if soon && looked {
+            assert_eq!(tasks, base + 1, "parked again at once");
+            return;
+        }
+    }
+    panic!("the machine was too slow for every try");
 }
