@@ -15,6 +15,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
 use crate::receipts::base64;
 
+const BOOLEAN: u8 = 0x01;
 const SEQUENCE: u8 = 0x30;
 const SET: u8 = 0x31;
 const INTEGER: u8 = 0x02;
@@ -34,6 +35,9 @@ const PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01
 const COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
 /// `id-ce-subjectAltName` (2.5.29.17).
 const SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+
+/// `id-pe-acmeIdentifier` (1.3.6.1.5.5.7.1.31, RFC 8737).
+const ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
 
 /// One DER value: the tag, the length in its shortest form, the content.
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -128,6 +132,33 @@ pub fn self_signed(
     now: SystemTime,
     valid_for: Duration,
 ) -> io::Result<(String, String)> {
+    signed(names, now, valid_for, &[])
+}
+
+/// The certificate that answers an ACME server's TLS-ALPN-01 check of
+/// `name`: as [`self_signed`], with `digest` (the SHA-256 of the key
+/// authorization) in the critical extension RFC 8737 gives it.
+pub(crate) fn acme_challenge(
+    name: &str,
+    digest: &[u8; 32],
+    now: SystemTime,
+    valid_for: Duration,
+) -> io::Result<(String, String)> {
+    let extension = sequence(&[
+        ACME_IDENTIFIER,
+        &tlv(BOOLEAN, &[0xff]),
+        &tlv(OCTET_STRING, &tlv(OCTET_STRING, digest)),
+    ]);
+    signed(&[name], now, valid_for, &extension)
+}
+
+/// [`self_signed`] with `extra` extensions, already in DER.
+fn signed(
+    names: &[&str],
+    now: SystemTime,
+    valid_for: Duration,
+    extra: &[u8],
+) -> io::Result<(String, String)> {
     let Some(subject) = names.first() else {
         return Err(failed("no name was given"));
     };
@@ -166,10 +197,13 @@ pub fn self_signed(
     let alt_names: Vec<u8> = names.iter().flat_map(|n| tlv(0x82, n.as_bytes())).collect();
     let extensions = tlv(
         0xa3,
-        &sequence(&[&sequence(&[
-            SUBJECT_ALT_NAME,
-            &tlv(OCTET_STRING, &tlv(SEQUENCE, &alt_names)),
-        ])]),
+        &sequence(&[
+            &sequence(&[
+                SUBJECT_ALT_NAME,
+                &tlv(OCTET_STRING, &tlv(SEQUENCE, &alt_names)),
+            ]),
+            extra,
+        ]),
     );
     let to_be_signed = sequence(&[
         // Version 3.

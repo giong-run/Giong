@@ -252,6 +252,8 @@ when it is no longer raised.
 | [GIONG-E2016](E2016.md) | `TlsNotPostQuantum` | the peer has no post-quantum key exchange |
 | [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
 | [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
+| [GIONG-E2044](E2044.md) | `AcmeNoCertificate` | no certificate has been issued yet |
+| [GIONG-E2045](E2045.md) | `AcmeCheck` | a check by the certificate authority |
 
 ## giong-postgres
 

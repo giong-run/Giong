@@ -2909,6 +2909,39 @@ The private key lives in a separate process, which signs each full handshake for
 
 [All error codes](README.md)
 "#),
+    (2044, r#"# GIONG-E2044: no certificate has been issued yet
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeNoCertificate`.
+
+## What happened
+
+A client connected before the first certificate was issued. The server has nothing to prove its name with, so it refused the handshake. The client sees a TLS alert, not a self-signed certificate it would have to be told to trust.
+
+This happens in the first seconds of a server's first start. Later starts read the certificate from the state directory. The authority's own check is answered during this time: it needs no certificate.
+
+## How to fix it
+
+- Wait for `Renewer::ready` before announcing the server (a load balancer's health check, a DNS change).
+- If it lasts, no certificate is being issued. `Renewer::status` has the last error, and stderr a line for each failed attempt.
+- Keep the state directory on storage that outlives the container. Without it, every start waits for a new certificate.
+
+[All error codes](README.md)
+"#),
+    (2045, r#"# GIONG-E2045: a check by the certificate authority
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeCheck`.
+
+## What happened
+
+Nothing is wrong. The authority connected to see that this server answers for the name it asked a certificate for (TLS-ALPN-01, RFC 8737). giong-tls answered during the handshake and closed the connection, which never carries data, so there is no stream to return. An authority usually connects several times for each name, from several places.
+
+## How to fix it
+
+- Go on accepting, as after any failed handshake. `giong_http::Server::serve_tls` does.
+- A server that calls `accept` itself and logs its errors can leave this code out.
+
+[All error codes](README.md)
+"#),
     (3001, r#"# GIONG-E3001: invalid PostgreSQL configuration
 
 Raised by giong-postgres, building a `Config` or parsing a URL. In code: `giong::error::Code::PostgresConfig`.

@@ -767,6 +767,13 @@ codes! {
     /// for a handshake: it exited, was killed, or did not answer in time. The
     /// handshake failed.
     KeyProcessLost = 2031, BrokenPipe, "the key process stopped answering";
+    /// A client connected to a server whose certificates come from an ACME
+    /// authority (giong-http's `acme` feature) before the first one was
+    /// issued. The handshake was refused.
+    AcmeNoCertificate = 2044, NotConnected, "no certificate has been issued yet";
+    /// This connection was the certificate authority checking a name of the
+    /// server (TLS-ALPN-01). It has been answered and carries no data.
+    AcmeCheck = 2045, ConnectionAborted, "a check by the certificate authority";
 
     // ---------------------------------------------------- giong-postgres
     /// The configuration or connection URL is not valid.
