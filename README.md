@@ -176,8 +176,9 @@ Against the Tokio crate that each giong crate replaces, one core per side:
   against 488k on one bare-metal core.
 - Bun holds an idle WebSocket in less memory (0.99 KB against 1.25) and broadcasts bursts about
   twice as fast.
-- Quinn moves bulk data over QUIC faster: 14.8 Gbit/s against 10.5 on one bare-metal core, measured
-  with a test server on giong's sockets before giong-quic could send without a copy.
+- Quinn is faster over QUIC on one bare-metal core: 14.8 Gbit/s against 10.5 in bulk, and 680k small
+  requests/s against 498k. That was a test server on giong's sockets, before giong-quic could send
+  without a copy; giong-quic itself has been measured in a VM only.
 
 Most of these runs are from November 2026, before 1.6, on a 4-vCPU cloud VM, or on an 8-core AMD
 EPYC 4345P where a row says bare metal. They compare designs and are not a promise about the
