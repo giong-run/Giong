@@ -287,6 +287,17 @@ section 2.1 with one system call per ring and none per wake.
   `KEVENT_FLAG_IMMEDIATE` returns at once.
 - The blocking threads ring the worker's own user event, once for all the
   results the worker has not taken.
+- Of the tasks that receive from one datagram socket, the first that finds it
+  empty has asked for all of them. The byte count of the event is no help
+  there: it leaves out empty datagrams.
+- There is no `sendmmsg` or `recvmmsg` (`sendmsg_x` is private), so a turn's
+  datagrams are not queued for one call: each is sent by its task.
+
+**What kqueue keeps to itself.** A named pipe (`mkfifo`) raises no event when
+its last writer closes it, nor when a writer that waits inside one long
+`write` puts more in; a pipe from `pipe(2)` raises both. A read or write that
+waits on a named pipe is therefore also tried again on a timer, after 1 ms and
+then at growing steps up to 32 ms (`src/driver/readiness/nobufs.rs`).
 
 Tests that cannot run on macOS are marked, not deleted:
 `tests/blocked.rs` (seccomp, capabilities, io_uring) is `cfg(linux)`;
@@ -314,8 +325,9 @@ RUSTFLAGS="--cfg giong_libkqueue" GIONG_DRIVER=kqueue \
 It is a test aid for the poller's logic only: libkqueue's own edge cases
 are not macOS's. It takes one filter a descriptor (its second `epoll_ctl`
 for the same one fails), so nothing that waits to write is woken there, and
-sockets are registered at once instead of with the wait. The real test is the `macos-15` and `macos-26` runners
-(`.github/workflows/macos.yml`, on the branch only).
+sockets are registered at once instead of with the wait. The real test is the
+`macos-15` and `macos-26` runners (`.github/workflows/macos.yml`, on the
+branch only).
 
 Cross-checking the whole workspace for macOS from Linux also works for
 `cargo check` and `cargo clippy` (no linking), given a C compiler for
