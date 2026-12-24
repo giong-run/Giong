@@ -3218,7 +3218,8 @@ mod tests {
         // Whatever is not kept holds it back. The limits on resets and on
         // frames that do no work above all: a client that waits for its
         // connection to park would have them whole again.
-        let busy: [(&str, fn(&mut Session)); 9] = [
+        type Busy = (&'static str, fn(&mut Session));
+        let busy: [Busy; 9] = [
             ("SETTINGS to come", |s| s.settings_seen = false),
             ("SETTINGS not acknowledged", |s| s.settings_acked = false),
             ("resets", |s| assert!(s.resets.take())),
