@@ -20,6 +20,9 @@ use giong_http::{Handler, Request, Response, Server};
 mod pauses;
 #[path = "support/quiet_panics.rs"]
 mod quiet_panics;
+#[cfg(target_os = "linux")]
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
 use pauses::Pauses;
 use quiet_panics::quiet_expected_panics;
 
@@ -2083,37 +2086,7 @@ fn the_write_timeout_counts_from_the_last_progress() {
     assert!(got < LEN, "a stalled client got the whole answer");
 }
 
-/// Reads an answer of `len` bytes and its head from `stream`: some 480 KB a
-/// second for 6 s, then the rest at once. Gives how much came, and the
-/// reader's longest pause: a machine that stops the reader for long makes it
-/// a client that takes nothing.
-#[cfg(target_os = "linux")]
-fn read_slowly(stream: &mut TcpStream, len: usize) -> (usize, Duration) {
-    let start = Instant::now();
-    let (mut got, mut longest) = (0, Duration::ZERO);
-    let mut buf = vec![0; 48 * 1024];
-    loop {
-        let before = Instant::now();
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => got += n,
-        }
-        if got > len {
-            break;
-        }
-        if start.elapsed() < Duration::from_secs(6) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        longest = longest.max(before.elapsed());
-    }
-    (got, longest)
-}
-
-/// A client that takes a little all the time never goes a whole timeout
-/// without taking any, so it gets its answer whole. The server cannot see
-/// that by its writes alone: Linux lets it write again only once about a
-/// third of what it holds for the client has gone, and this client takes
-/// longer than the timeout for that (#1105).
+/// A client that takes a little all the time gets its answer whole.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_client_that_takes_a_little_all_the_time_is_not_cut_off() {
@@ -2123,17 +2096,11 @@ fn a_client_that_takes_a_little_all_the_time_is_not_cut_off() {
     }
     let timeout = Duration::from_millis(1500);
     let server = TestServer::start(Server::new().write_timeout(timeout), large);
-    for _ in 0..5 {
+    slow_reader::gets_it_whole(timeout, LEN, || {
         let mut c = server.client();
         c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-        let (got, pause) = read_slowly(&mut c.stream, LEN);
-        if got > LEN {
-            return;
-        }
-        assert!(pause > timeout / 3, "cut after {got} bytes");
-        eprintln!("cut after {got} bytes: the reader stood still for {pause:?}");
-    }
-    panic!("the machine stopped the reader each time");
+        c.stream
+    });
 }
 
 /// A blocking client of a Unix socket, as another program would connect:

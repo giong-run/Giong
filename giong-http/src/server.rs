@@ -977,6 +977,12 @@ impl Server {
     /// before the connection is dropped (default: 30 s). It counts from the
     /// last progress, so a large response to a slow client may take longer
     /// in all, as long as the client keeps reading.
+    ///
+    /// It sets no minimum rate: a client that takes a few bytes within each
+    /// timeout keeps its connection. What bounds such clients is how many
+    /// connections they may open
+    /// ([`max_connections_per_ip`](Self::max_connections_per_ip)) and, over
+    /// HTTP/2, how many response bytes a connection may hold.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.write_timeout = crate::bounded(timeout);
         self
