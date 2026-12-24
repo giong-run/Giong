@@ -1,13 +1,18 @@
 # giong's documentation
 
-The [README](../README.md) is the place to start: what giong is for, the platforms, the
-API at a glance, the design and the limitations. The same, page by page with a copy button
-for agents, is on [giong.run/docs](https://giong.run/docs/). Each crate has a README of its own, linked
+The [README](../README.md) is the place to start: what giong is for, a first service, the
+results, the crates and the platforms. These pages, one by one with a copy button for agents,
+are on [giong.run/docs](https://giong.run/docs/). Each crate has a README of its own, linked
 from the root one. The API reference is on [docs.rs](https://docs.rs/giong).
 
 | Page | For |
 |---|---|
 | [BEST_PRACTICES.md](BEST_PRACTICES.md) | How to build a service on giong: the shape of a service, state, blocking, timeouts, buffers, errors, databases, HTTP clients, observing, deploying, testing, upgrading, and a checklist before you finish. |
+| [API.md](API.md) | The runtime's API at a glance, area by area: tasks, sockets, files, timers, channels, shutdown, the builder's settings, with samples. |
+| [guides/](guides/) | [Which crate for which job](guides/choosing-crates.md), [coming from Tokio](guides/from-tokio.md), databases, testing, shipping, local models, working with a coding agent. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How it works inside: a worker's turn, the drivers, buffers, and the design next to Monoio's and Glommio's. |
+| [LIMITS.md](LIMITS.md) | What giong does not do, and where another tool fits better. |
+| [TESTING.md](TESTING.md) | What is tested, on what and how often: suites, sanitizers, proofs, kernels, fuzzing, and what none of it proves. |
 | [BENCHMARKS.md](BENCHMARKS.md) | Every benchmark with its method, machine and raw output: throughput, latency, memory, bare metal, HTTPS, databases, gRPC, QUIC, the benchmark lab, and what has not been measured. |
 | [STABILITY.md](STABILITY.md) | What the 1.x promise covers: the API with its documented behaviour (cancel safety included), error codes, environment variables, log format; what it leaves out; the MSRV and kernel rules. |
 | [errors/](errors/README.md) | Every `GIONG-Exxxx` code: what went wrong and how to fix it. An error message names its page. |

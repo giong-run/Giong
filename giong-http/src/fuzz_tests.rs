@@ -354,7 +354,12 @@ fn http2_connections_answer_with_well_formed_frames_whatever_the_client_sends() 
 fn the_http2_client_stays_within_its_windows_whatever_the_server_sends() {
     use crate::client::fuzzing::check_h2_client;
 
-    const ROUNDS: usize = 3_000;
+    // The rounds copy 2 MB each on average, 5.8 GB in all. ThreadSanitizer
+    // made that 45 s instead of 1.5, half of it in the kernel, which hands
+    // out and takes back the shadow memory of buffers that large; on a CI
+    // machine it once took over 25 minutes (#951). One thread runs all of
+    // it, so there is no race to find in the other rounds.
+    const ROUNDS: usize = if cfg!(giong_tsan) { 300 } else { 3_000 };
     let seed = std::env::var("GIONG_FUZZ_SEED")
         .ok()
         .and_then(|s| s.parse().ok());
