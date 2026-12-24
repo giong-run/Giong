@@ -2088,6 +2088,9 @@ impl Worker {
         if let Some(job) = self.rt.take_job() {
             #[cfg(feature = "unstable-record")]
             crate::record::foreign(crate::record::FOREIGN_JOB);
+            if observe::waits::on() {
+                observe::waits::no_task();
+            }
             // Like an injected job: a panic building the future must not
             // take the worker down.
             drop(panic::catch_unwind(panic::AssertUnwindSafe(job)));
@@ -2114,6 +2117,9 @@ impl Worker {
                     #[cfg(feature = "unstable-record")]
                     crate::record::foreign(crate::record::FOREIGN_RUN);
                     self.rt.received(self.index);
+                    if observe::waits::on() {
+                        observe::waits::no_task();
+                    }
                     drop(panic::catch_unwind(panic::AssertUnwindSafe(f)));
                 }
                 Inject::Shutdown => self.wake_shutdown_waiters(),
@@ -2817,10 +2823,16 @@ impl Builder {
     ///   of a bounded channel was handed to a future that its task keeps and
     ///   does not poll, such as the `&mut` arm of a `select!` while another
     ///   arm awaits. Everybody behind it waits, often the task itself.
-    /// - `own-task`: the task waits for a mutex it holds.
-    /// - `circle`: tasks that hold a mutex each wait for each other's.
-    /// - `held`: another task has held the lock all this time.
+    /// - `own-task`: the task waits for a mutex it took itself.
+    /// - `circle`: tasks that took a mutex each wait for each other's.
+    /// - `held`: the lock has been held all this time.
     /// - `busy`: the lock changes hands, but the queue is long.
+    ///
+    /// The first three seldom end by themselves. The guard knows tasks, not
+    /// the branches of one: under `join!` or in a
+    /// [`Scope`](crate::task::Scope), the branch that has the lock can still
+    /// let it go. If the reason changes to a worse one, the report changes
+    /// with it and is written again.
     ///
     /// A long wait for a semaphore or a channel is ordinary (idle workers
     /// waiting for jobs, a slow receiver), so for those only `not-polled` is
@@ -2831,7 +2843,7 @@ impl Builder {
     /// means to hold a lock; 5 seconds suits most services. While the guard
     /// runs, a worker notes which task it polls (some 35 instructions per
     /// turn of its loop, and a few per poll) and a wait that queues is entered
-    /// in a list that all workers share (some 450 instructions); a lock taken
+    /// in a list that all workers share (some 600 instructions); a lock taken
     /// at once costs what it does without a guard.
     ///
     /// ```no_run
@@ -4157,8 +4169,8 @@ impl Handle {
     }
 
     /// The waits the runtime's wait guard has reported (see
-    /// [`Builder::wait_guard`]), oldest first: the last 32, those in
-    /// progress included. Empty without a wait guard.
+    /// [`Builder::wait_guard`]), oldest first: the last 32, of which those
+    /// that are over give way first. Empty without a wait guard.
     ///
     /// ```no_run
     /// # fn main() -> std::io::Result<()> {

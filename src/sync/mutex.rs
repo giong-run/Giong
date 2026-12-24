@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::semaphore::Sem;
 use super::shim::{const_unless_loom, AtomicUsize, Ordering};
-use crate::observe::waits::{self, elsewhere, tag, WaitKind};
+use crate::observe::waits::{self, elsewhere, may_move, tag, WaitKind};
 
 /// How many times a `lock` looks at a mutex held on another thread before it
 /// queues and its task waits: about a microsecond. A lock held for a few
@@ -95,28 +95,41 @@ impl<T: ?Sized> Mutex<T> {
     /// Cancel safe: a dropped call leaves the queue, and hands the lock on
     /// if it had already been given it; it loses its place in the queue.
     pub async fn lock(&self) -> MutexGuard<'_, T> {
-        if !self.try_take() {
+        if !self.try_take::<false>() {
             // A mutex is never closed, so the wait cannot fail.
-            let _ = self.sem.wait(1, self.watch()).await;
-            self.owner.store(tag(), Ordering::Relaxed);
+            let watched = self.watch();
+            let _ = self.sem.wait(1, watched).await;
+            self.waited(tag());
         }
         MutexGuard { lock: self }
     }
 
     /// Takes the lock without queueing: at once if it is free, or, while it
     /// is held on another thread and nobody waits, if it comes free within
-    /// [`SPINS`] looks.
+    /// [`SPINS`] looks. `OWNED` for a guard that can go to another task.
     #[inline]
-    fn try_take(&self) -> bool {
+    fn try_take<const OWNED: bool>(&self) -> bool {
         let me = tag();
         if self.sem.try_acquire_only()
             || (elsewhere(self.owner.load(Ordering::Relaxed), me)
                 && self.sem.spin_acquire_only(SPINS))
         {
+            let me = if OWNED { may_move(me) } else { me };
             self.owner.store(me, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    /// Notes who took the lock after waiting for it. A call, which keeps
+    /// [`lock`](Self::lock)'s own registers few enough to need no stack: 2
+    /// instructions less for a lock that is free.
+    #[inline(never)]
+    fn waited(&self, me: usize) {
+        self.owner.store(me, Ordering::Relaxed);
+        if waits::on() {
+            waits::taken(self.sem.address(), me);
+        }
     }
 
     /// Whether a wait guard is to hear of the wait that begins now; tells it
@@ -138,9 +151,10 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// Cancel safe, as [`lock`](Self::lock).
     pub async fn lock_owned(self: Arc<Self>) -> OwnedMutexGuard<T> {
-        if !self.try_take() {
-            let _ = self.sem.wait(1, self.watch()).await;
-            self.owner.store(tag(), Ordering::Relaxed);
+        if !self.try_take::<true>() {
+            let watched = self.watch();
+            let _ = self.sem.wait(1, watched).await;
+            self.waited(may_move(tag()));
         }
         OwnedMutexGuard { lock: self }
     }

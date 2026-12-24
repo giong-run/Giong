@@ -91,10 +91,10 @@ impl Waiter {
     #[cold]
     pub(crate) fn watch(&self, sem: *const (), labelled: bool) {
         if let Some(state) = super::shim::plain(&self.state) {
-            // SAFETY: the node is pinned in its future, which borrows the
-            // semaphore (and the mutex around it, which the label names),
-            // and calls `left` when it is served or dropped, before either
-            // can go.
+            // SAFETY: the node is pinned in its future, which calls `left`
+            // when it is served or dropped; a leaked one keeps its memory.
+            // The future is being polled, so it still borrows the lock that
+            // the label names.
             unsafe {
                 crate::observe::waits::queued((self as *const Self).cast(), state, sem, labelled)
             };

@@ -460,6 +460,12 @@ impl<T> Drop for Receiver<T> {
             let mut state = self.shared.lock();
             state.rx_alive = false;
             state.rx_waker = None;
+            if waits::on() {
+                // Their waits are over: they fail once they are polled.
+                for &id in &state.order {
+                    waits::send_left(self.shared.address(), id);
+                }
+            }
             state.order.clear();
             let wake: Vec<Waker> = state.wakers.drain().map(|(_, w)| w).collect();
             (std::mem::take(&mut state.queue), wake)

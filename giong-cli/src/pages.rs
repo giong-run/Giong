@@ -442,15 +442,17 @@ Reported by the wait guard (`Builder::wait_guard`), on stderr as one JSON line a
 
 ## What happened
 
-A task has waited for the guard's threshold or longer for something in `giong::sync`: a `Mutex`, an `RwLock`, a `Semaphore` permit, or room in a bounded `mpsc` channel. `task` is where the task that has waited longest was spawned, `on` the call it waits in, `value` the type the lock guards, and `waiters` how many tasks waited there when the line was written. `holder` is the task that holds what they wait for, where that is known: not for an `RwLock` held by a guard, nor for a mutex taken outside a worker. A `task` of `null` is a task that has ended, or one whose worker did not answer.
+A task has waited for the guard's threshold or longer for something in `giong::sync`: a `Mutex`, an `RwLock`, a `Semaphore` permit, or room in a bounded `mpsc` channel. `task` is where the task that has waited longest was spawned, `on` the call it waits in, `value` the type the lock guards, and `waiters` how many tasks waited there when the line was written. `holder` is the task that took what they wait for, where that is known: not for an `RwLock` held by a guard, nor for a mutex taken outside a worker of this runtime. The guard of `lock_owned` may have been given to another task since. A `task` of `null` is a task that has ended, or one whose worker did not answer.
 
-`cause` says why the wait does not end. The first three never end by themselves:
+`cause` says why the wait does not end. The first three seldom end by themselves, and are reported in place of the others as soon as they are seen:
 
-- **`not-polled`**: the lock, the permit or the free slot was handed to a future that its task keeps but no longer polls (a *futurelock*). `holder` is that task, often the one that waits (`same_task`).
-- **`own-task`**: the task waits for a mutex it holds already.
-- **`circle`**: tasks hold a mutex each, and each waits for one another of them holds.
-- **`held`**: another task has held the lock all this time.
+- **`not-polled`**: the lock, the permit or the free slot was handed to a future that its task keeps but no longer polls (a *futurelock*). `holder` is that task, often the one that waits (`same_task`). It ends only if the task returns to that future or drops it.
+- **`own-task`**: the task waits for a mutex it took itself.
+- **`circle`**: tasks took a mutex each, and each waits for one another of them took.
+- **`held`**: the lock has been held all this time: by another task, or by this one with an `RwLock` guard or the guard of `lock_owned`.
 - **`busy`**: the lock changes hands, but the queue for it is long.
+
+The guard knows tasks, not the branches of one. Under `join!`, in a `giong::task::Scope` or in a `FuturesUnordered`, one branch can hold the mutex another waits for (`own-task`, or a link of a `circle`) and still let it go.
 
 A long wait for a permit or for room in a channel is ordinary (idle workers waiting for jobs, a slow receiver), so for those only `not-polled` is reported.
 
@@ -467,9 +469,9 @@ A long wait for a permit or for room in a channel is ordinary (idle workers wait
   ```
 
   Drop the future before awaiting anything else (`tokio::select!` does that with a future it is given by value), or give it a task of its own: `let mut first = giong::spawn(update(lock.clone()))`. The same happens to a `send` on a full bounded channel, and to futures kept in a `FuturesUnordered` or a stream while the loop's body awaits.
-- **`own-task`**: drop the first guard before locking again, or pass the guard to the function that needs it. Under `join!`, the branches are one task: a guard one branch keeps across an await stops the others.
+- **`own-task`**: drop the first guard before locking again, or pass the guard to the function that needs it. Under `join!` or in a `Scope`, the branches are one task: a guard one branch keeps across a long await stops the others.
 - **`circle`**: take the locks in the same order everywhere, or drop the first before waiting for the second.
-- **`held`**: the holder awaits something slow with the guard alive. Copy out what it needs and drop the guard before that await.
+- **`held`**: the holder awaits something slow with the guard alive. Copy out what it needs and drop the guard before that await. An `RwLock` has no upgrade: a task that keeps its read guard and awaits `write()` waits for itself.
 - **`busy`**: hold the lock for less time, or split what it guards (a lock per key, one copy per worker).
 - A program that means to hold a lock for longer than the threshold is reported as `held`: raise the threshold above that time.
 

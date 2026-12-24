@@ -314,12 +314,12 @@ impl<const TRIED: bool> Acquire<'_, TRIED> {
         NonNull::from(&self.node)
     }
 
-    /// The node has left the queue for good.
+    /// The node has left the queue for good, in the state `state`.
     #[inline]
-    fn leave(&mut self) {
+    fn leave(&mut self, state: usize) {
         self.queued = false;
         if self.watched {
-            waits::left(self.node_ptr().as_ptr() as *const ());
+            waits::left(self.node_ptr().as_ptr() as *const (), state == wait::DONE);
         }
     }
 }
@@ -335,11 +335,11 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
         if this.queued {
             match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
-                    this.leave();
+                    this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
                 }
                 wait::CLOSED => {
-                    this.leave();
+                    this.leave(wait::CLOSED);
                     return Poll::Ready(Err(AcquireError(())));
                 }
                 _ => {}
@@ -349,11 +349,11 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
             // after the side that finished it.
             match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
-                    this.leave();
+                    this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
                 }
                 wait::CLOSED => {
-                    this.leave();
+                    this.leave(wait::CLOSED);
                     return Poll::Ready(Err(AcquireError(())));
                 }
                 // SAFETY: still linked, and we hold the lock.
@@ -424,9 +424,10 @@ impl<const TRIED: bool> Drop for Acquire<'_, TRIED> {
         if !self.queued {
             return;
         }
-        self.leave();
+        let state = self.node.state.load(Ordering::Acquire);
+        self.leave(state);
         let sem = self.sem;
-        if self.node.state.load(Ordering::Acquire) == wait::DONE {
+        if state == wait::DONE {
             // Given the permits, but the caller never saw them.
             sem.release(self.need);
             return;

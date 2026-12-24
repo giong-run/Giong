@@ -47,14 +47,17 @@ where
     handle.stuck_waits()
 }
 
-/// Waits until the guard has reported something, and returns it.
-async fn reported(handle: &Handle) -> StuckWait {
+/// Waits until the guard gives `cause` as the reason of its last report, and
+/// returns the report. A machine that stops for a moment can make it say
+/// first that a lock is held for long, which it is.
+async fn reported(handle: &Handle, cause: WaitCause) -> StuckWait {
     let start = Instant::now();
     loop {
-        if let Some(wait) = handle.stuck_waits().pop() {
-            return wait;
+        let waits = handle.stuck_waits();
+        if let Some(wait) = waits.last().filter(|w| w.cause == cause) {
+            return wait.clone();
         }
-        assert!(start.elapsed() < LIMIT, "nothing was reported");
+        assert!(start.elapsed() < LIMIT, "not {cause:?}: {waits:#?}");
         sleep(Duration::from_millis(10)).await;
     }
 }
@@ -98,8 +101,7 @@ fn a_lock_handed_to_a_future_nobody_polls_is_reported() {
         );
         giong::yield_now().await;
         drop(guard);
-        let wait = reported(&handle).await;
-        assert_eq!(wait.cause, WaitCause::NotPolled, "{wait:?}");
+        let wait = reported(&handle, WaitCause::NotPolled).await;
         assert_eq!(wait.on, WaitKind::Mutex);
         assert!(wait.value.unwrap().ends_with("String"), "{wait:?}");
         assert_eq!(line_of(wait.task), line);
@@ -136,8 +138,7 @@ fn a_channel_slot_given_to_a_send_nobody_polls_is_reported() {
         giong::yield_now().await;
         assert_eq!(rx.recv().await, Some(0));
         // The channel is empty and a sender waits for room, for ever.
-        let wait = reported(&handle).await;
-        assert_eq!(wait.cause, WaitCause::NotPolled, "{wait:?}");
+        let wait = reported(&handle, WaitCause::NotPolled).await;
         assert_eq!(wait.on, WaitKind::Send);
         assert_eq!(line_of(wait.task), waiter);
         let held = wait.holder.expect("the grant names its task");
@@ -162,8 +163,7 @@ fn a_semaphore_permit_nobody_takes_is_reported() {
         let second = giong::spawn(async move { theirs.acquire().await.map(|p| p.forget()) });
         giong::yield_now().await;
         sem.add_permits(1);
-        let wait = reported(&handle).await;
-        assert_eq!(wait.cause, WaitCause::NotPolled, "{wait:?}");
+        let wait = reported(&handle, WaitCause::NotPolled).await;
         assert_eq!(wait.on, WaitKind::Semaphore);
         drop(first);
         second.await.unwrap().unwrap();
@@ -193,7 +193,12 @@ fn locks_taken_in_opposite_orders_are_reported_as_a_circle() {
                 let _a = theirs.0.lock().await;
             });
             let start = Instant::now();
-            while handle.stuck_waits().len() < 2 {
+            // One may be reported as held for long before the other waits.
+            let circles = |waits: &[StuckWait]| {
+                let circles = waits.iter().filter(|w| w.cause == WaitCause::Circle);
+                circles.count()
+            };
+            while circles(&handle.stuck_waits()) < 2 {
                 assert!(start.elapsed() < LIMIT, "{:#?}", handle.stuck_waits());
                 looks(1).await;
             }
@@ -218,8 +223,7 @@ fn a_lock_taken_twice_by_one_task_is_reported() {
         let again = async { timeout(LIMIT, lock.lock()).await.is_err() };
         let mut again = Box::pin(again);
         start(&mut again).await;
-        let wait = reported(&handle).await;
-        assert_eq!(wait.cause, WaitCause::OwnTask, "{wait:?}");
+        let wait = reported(&handle, WaitCause::OwnTask).await;
         assert!(wait.holder.unwrap().same_task);
     });
 }
@@ -242,8 +246,7 @@ fn a_lock_held_across_a_long_await_names_its_holder() {
         gone.await.unwrap();
         let mine = lock.clone();
         let waiter = giong::spawn(async move { *mine.lock().await });
-        let wait = reported(&handle).await;
-        assert_eq!(wait.cause, WaitCause::Held, "{wait:?}");
+        let wait = reported(&handle, WaitCause::Held).await;
         let holder = wait.holder.unwrap();
         assert_eq!((holder.worker, line_of(holder.task)), (1, line));
         go.send(()).unwrap();
@@ -259,15 +262,160 @@ fn a_writer_behind_a_reader_is_reported() {
         let reader = lock.read().await;
         let theirs = lock.clone();
         let writer = giong::spawn(async move { *theirs.write().await = 1 });
-        let wait = reported(&handle).await;
-        assert_eq!(
-            (wait.on, wait.cause),
-            (WaitKind::RwLockWrite, WaitCause::Held)
-        );
+        let wait = reported(&handle, WaitCause::Held).await;
+        assert_eq!(wait.on, WaitKind::RwLockWrite);
         assert_eq!(wait.value, Some("u32"));
         drop(reader);
         writer.await.unwrap();
     });
+}
+
+/// The guard of `lock_owned` can go to another task, so the task that took it
+/// is not said to wait for itself.
+#[test]
+fn a_guard_given_away_is_not_the_waiting_tasks_own() {
+    let waits = guarded(1, |handle| async move {
+        let lock = Arc::new(Mutex::new(0u32));
+        let (go, went) = oneshot::channel::<()>();
+        let guard = lock.clone().lock_owned().await;
+        let holder = giong::spawn(async move {
+            let _ = went.await;
+            drop(guard);
+        });
+        let mine = lock.clone();
+        let mut wait = Box::pin(mine.lock());
+        start(&mut wait).await;
+        let report = reported(&handle, WaitCause::Held).await;
+        assert!(report.holder.unwrap().same_task, "it did take the lock");
+        go.send(()).unwrap();
+        holder.await.unwrap();
+        drop(wait.await);
+    });
+    assert_eq!(waits.len(), 1, "{waits:#?}");
+}
+
+/// What `spawn_on` runs to build a task belongs to no task, whichever was
+/// polled last.
+#[test]
+fn a_lock_taken_while_a_task_is_built_is_not_the_last_polled_tasks() {
+    let waits = guarded(1, |handle| async move {
+        let lock: &'static Mutex<u32> = Box::leak(Box::new(Mutex::new(0)));
+        let (go, went) = oneshot::channel::<()>();
+        let holder = handle.spawn_on(0, move || {
+            let guard = lock.try_lock().unwrap();
+            async move {
+                let _ = went.await;
+                drop(guard);
+            }
+        });
+        while lock.try_lock().is_ok() {
+            giong::yield_now().await;
+        }
+        let mut wait = Box::pin(lock.lock());
+        start(&mut wait).await;
+        reported(&handle, WaitCause::Held).await;
+        go.send(()).unwrap();
+        holder.await.unwrap();
+        drop(wait.await);
+    });
+    assert_eq!(waits.len(), 1, "{waits:#?}");
+}
+
+/// A future that is leaked while it waits never says that it is gone, and
+/// the lock it waited for may go before the guard next looks.
+#[test]
+fn a_leaked_wait_does_not_outlive_its_lock_in_the_guard() {
+    guarded(1, |_| async move {
+        // Large, so that its memory goes back to the system at once.
+        let lock = Box::new(Mutex::new([0u8; 1 << 18]));
+        let guard = lock.lock().await;
+        let mut wait = Box::pin(lock.lock());
+        start(&mut wait).await;
+        std::mem::forget(wait);
+        drop(guard);
+        drop(lock);
+        looks(8).await;
+    });
+}
+
+/// A lock handed to a task on another runtime, whose worker is held up: the
+/// guard cannot tell whether that task still looks, and does not say so.
+#[test]
+fn a_lock_handed_to_another_runtime_is_not_called_unpolled() {
+    let waits = guarded(1, |handle| async move {
+        let lock = Arc::new(Mutex::new(0u32));
+        let guard = lock.clone().lock_owned().await;
+        let theirs = lock.clone();
+        let (queued, is_queued) = oneshot::channel::<()>();
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            giong::block_on(async move {
+                let mut wait = Box::pin(theirs.lock());
+                start(&mut wait).await;
+                queued.send(()).unwrap();
+                // Blocks its worker, on purpose.
+                let _ = went.recv();
+                drop(wait.await);
+            });
+        });
+        is_queued.await.unwrap();
+        let mine = lock.clone();
+        let mut wait = Box::pin(mine.lock());
+        start(&mut wait).await;
+        drop(guard);
+        let report = reported(&handle, WaitCause::Held).await;
+        assert_eq!(report.holder, None);
+        looks(4).await;
+        go.send(()).unwrap();
+        drop(wait.await);
+        other.join().unwrap();
+    });
+    assert_eq!(waits.len(), 1, "{waits:#?}");
+    assert_eq!(waits[0].cause, WaitCause::Held, "{waits:#?}");
+}
+
+/// A worker without a guard does not say which of its tasks takes a lock:
+/// they are not taken for one task that closes a circle.
+#[test]
+fn two_tasks_of_a_worker_without_a_guard_close_no_circle() {
+    let waits = guarded(1, |handle| async move {
+        // `mine` holds locks[0] and waits for [1]; `next` holds [1] and waits
+        // for [2]; there one task holds [2] and another waits for [0].
+        let locks: &'static [Mutex<u32>; 3] = Box::leak(Box::default());
+        let (ready, is_ready) = oneshot::channel::<()>();
+        let (go, went) = oneshot::channel::<()>();
+        let mine = locks[0].lock().await;
+        let other = std::thread::spawn(move || {
+            giong::block_on(async move {
+                let two = locks[2].lock().await;
+                let waiter = giong::spawn(async { drop(locks[0].lock().await) });
+                giong::yield_now().await;
+                ready.send(()).unwrap();
+                let _ = went.await;
+                drop(two);
+                waiter.await.unwrap();
+            });
+        });
+        is_ready.await.unwrap();
+        let next = giong::spawn(async {
+            let _one = locks[1].lock().await;
+            drop(locks[2].lock().await);
+        });
+        giong::yield_now().await;
+        let mut wait = Box::pin(locks[1].lock());
+        start(&mut wait).await;
+        reported(&handle, WaitCause::Held).await;
+        looks(4).await;
+        go.send(()).unwrap();
+        next.await.unwrap();
+        drop(wait.await);
+        drop(mine);
+        other.join().unwrap();
+    });
+    assert!(
+        waits.iter().all(|w| w.cause == WaitCause::Held),
+        "{waits:#?}"
+    );
 }
 
 /// Idle workers wait for a permit or for room for as long as it takes, and
