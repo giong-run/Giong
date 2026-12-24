@@ -83,6 +83,12 @@ pub fn check_request(data: &[u8]) {
     assert!(body.len() <= rpc::MAX_ANSWER, "{} bytes", body.len());
     if status == 202 {
         assert!(body.is_empty());
+    } else if response.get_header("content-type") == Some("text/event-stream") {
+        let stream = std::str::from_utf8(body).expect("the stream is UTF-8");
+        for event in stream.split_terminator("\n\n") {
+            let data = event.strip_prefix("data: ").expect("an event of one line");
+            giong_json::parse(data).expect("the event is JSON");
+        }
     } else {
         let parsed: Value = giong_json::parse_bytes(body).expect("the body is JSON");
         assert!(parsed.is_object() || parsed.is_array(), "{parsed}");
@@ -113,6 +119,10 @@ mod tests {
         let json = "Content-Type: application/json\r\n";
         let auth = format!("{json}Authorization: Bearer {TOKEN}\r\n");
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workers"}}"#;
+        let stateless = format!(
+            "{json}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n"
+        );
+        let listen = r#"{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"notifications":{}}}"#;
         for (flags, headers, body) in [
             (0, json, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
             (1, json, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
@@ -124,6 +134,7 @@ mod tests {
             ),
             (0, json, r#"{"jsonrpc":"2.0","id":5}"#),
             (0, "", "x"),
+            (0, stateless.as_str(), listen),
         ] {
             check_request(&request(flags, headers, body));
         }

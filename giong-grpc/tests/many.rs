@@ -4,7 +4,7 @@ mod common;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use giong_grpc::{CallOptions, Channel};
@@ -38,8 +38,16 @@ fn every_stream_of_a_connection_makes_progress() {
                 })
             })
             .collect();
-        giong::time::sleep(Duration::from_millis(500)).await;
-        let seen: Vec<u32> = counts.iter().map(|c| c.get()).collect();
+        // Until they made a number of round trips together, not for a time: a
+        // machine that stands still while the connection opens would leave
+        // none of that time (#1137). 2,500 each are more than 4 MiB of
+        // answers, the window of the client's connection.
+        let seen = || counts.iter().map(|c| c.get()).collect::<Vec<u32>>();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen().iter().sum::<u32>() < 2_500 * 16 && Instant::now() < deadline {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        let seen = seen();
         for task in tasks {
             task.abort();
         }
