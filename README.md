@@ -203,8 +203,10 @@ serves 15 to 19% more requests on one core and 10 to 17% more small answers of 1
 at 8,000 connections giong's p99 is 1.4 to 1.6 times the best runtime's; and with one
 request in twenty computing for a millisecond, the short requests' p99 on giong is 1.7 to
 1.8 times the best runtime's (Tokio's work stealing, on two cores). Uploads, 1.7 times as
-fast on Tokio at 1.0, are level now. macOS and Windows are correct but not tuned,
-and have no published speed numbers yet. The numbers below say where the design pays off
+fast on Tokio at 1.0, are level now. On an M4 Mac giong is level with Tokio or ahead with one
+worker, and about 5% behind with four on a full machine
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md#macos)); Windows is correct but not tuned, and has no
+published speed numbers yet. The numbers below say where the design pays off
 and where it does not.
 
 ## Results at a glance
@@ -909,9 +911,9 @@ younger than both, and one service runs on it so far.
   (segmentation, receive coalescing, ECN) are used where the running Windows has them.
   MySQL and MariaDB offer named pipes rather than Unix sockets on Windows, which
   giong-mysql does not speak: it connects over TCP there.
-- **macOS is for development.** Correct and tested on every change, not tuned: files run on
-  a pool of blocking threads, CPU pinning is skipped, kernel TLS and UDP segmentation
-  offloads are Linux only, and the listen backlog is macOS's 128.
+- **macOS is for development.** Correct and tested on every change, tuned less than Linux:
+  files run on a pool of blocking threads, CPU pinning is skipped, kernel TLS and UDP
+  segmentation offloads are Linux only, and the listen backlog is macOS's 128.
 - **Record and replay may still change, and replay one worker at a time.** They are behind
   the `unstable-record` feature, outside the 1.x stability promise until stabilised (API and
   file format). Replay recreates what a worker does on its own: work sent to it from another

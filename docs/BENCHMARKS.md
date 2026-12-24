@@ -1035,10 +1035,48 @@ For a service this small an edit rebuilds in under a second on both; the gap is 
 clean builds (CI, Docker without a cache, a new checkout) and disk. A larger service has
 not been measured.
 
+## macOS
+
+Against Tokio on an iMac (M4, 4 fast and 4 slow cores, macOS 15.6.1) in use as a desktop, over
+loopback, the load generator on the same machine. Medians of five runs, thousands per second.
+"Before" is giong 1.6.36.
+
+| | giong | before | Tokio |
+|---|---|---|---|
+| raw TCP, 1 worker, 1 connection | **71.9** | 71.2 | 69.9 |
+| raw TCP, 1 worker, 64 connections | 346.4 | 317.1 | **349.5** |
+| raw TCP, 4 workers, 64 connections | 231.9 | 234.7 | **244.5** |
+| raw TCP, 1 worker, 16 KB answers | **246.1** | 223.5 | 244.3 |
+| raw TCP, 1 worker, 64 KB uploads | **197.5** | 186.3 | 196.5 |
+| `giong-http` against axum, 1 worker, 64 connections | **315.1** | 288.5 | 245.2 |
+| `giong-http` against axum, 4 workers, 64 connections | 233.1 | 234.7 | **235.8** |
+| a connection per request, 1 worker | 46.4 | **46.9** | 42.1 |
+| a connection per request, 4 workers | **48.4** | 46.2 | 42.6 |
+| UDP echo, 1 worker, 1 client | **79.3** | 76.9 | 62.1 |
+| UDP echo, 1 worker, 16 clients | 314.4 | 309.9 | **318.5** |
+| UDP echo, 4 workers, 16 clients | 189.0 | 182.5 | **196.6** |
+| 4 KB reads of an open file, 1 task | **339.3** | 208.5 | 221.2 |
+| 4 KB reads of an open file, 64 tasks | **602.7** | 477.9 | 221.8 |
+| `fs::read` of a 4 KB file, 1 task | **74.0** | 38.8 | 72.7 |
+| `fs::read` of a 4 KB file, 64 tasks | **184.6** | 118.1 | 151.1 |
+
+Differences below 2 or 3% are within what the rounds differ by. Where giong is behind:
+
+- **Four workers on a full machine**: about 5% fewer answers on raw TCP than Tokio, and 0.5 to
+  1.3% fewer than giong 1.6.36. macOS runs giong's workers on the slow cores more often than
+  Tokio's. With two workers the gap to Tokio is 1 to 2%.
+- **UDP from many clients**: 1 to 4% fewer datagrams.
+- **Sleeps shorter than a millisecond**: a loop that sleeps 200 µs turns 800 times a second,
+  on Tokio 1,000. `Builder::precise_timers` (off by default) is there for them.
+
+Reproduce with `bench/macos.py`; the raw data is in
+[`bench/results/macos`](../bench/results/macos).
+
 ## What has not been measured
 
-- **macOS and Windows.** Both are correct and tested in CI, but not tuned, and no speed
-  number for them is published yet: the CI runners are shared virtual machines.
+- **Windows.** Correct and tested in CI, but not tuned, and no speed number for it is
+  published yet: the CI runners are shared virtual machines.
+- **macOS over a real network**, and on any Mac but one M4.
 - **HTTP/3 end to end**, against HTTP/2 on giong and against quinn with h3 on Tokio, on bare
   metal.
 - **More than eight cores, and the other tables on a physical network.** The bare-metal
