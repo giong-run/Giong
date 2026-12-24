@@ -58,6 +58,21 @@ fn app() -> App<Rc<State>> {
                 )))
             },
         )
+        .tool(
+            Tool::new("outlived", "Answers before its task ends"),
+            |call: Call<Rc<State>>, _: ()| async move {
+                call.progress(1.0, None, "").await;
+                giong::spawn(async move {
+                    let mut done = 1.0;
+                    loop {
+                        done += 1.0;
+                        call.progress(done, None, "").await;
+                        giong::yield_now().await;
+                    }
+                });
+                Ok(Output::text("answered"))
+            },
+        )
         .tool(Tool::new("fails", "Fails"), |_, _: ()| async {
             Err(std::io::Error::other("the \"database\" is away").into())
         })
@@ -197,6 +212,18 @@ fn what_runs_when_the_input_ends_is_answered() {
     assert_eq!(answers.len(), 2, "{rest}");
 }
 
+/// A task that still has the call says nothing about it any more.
+fn nothing_follows_the_answer() {
+    let mut client = Client::start();
+    client.call(1, "outlived");
+    while client.next()["id"] != 1 {}
+    for id in 2..20 {
+        client.call(id, "counts");
+        assert_eq!(client.text(id), "0 0");
+    }
+    client.end();
+}
+
 fn too_many_calls() {
     let mut client = Client::start();
     for id in 0..256 {
@@ -241,13 +268,14 @@ fn main() -> std::io::Result<()> {
     if std::env::args().any(|a| a == "--server") {
         return giong::block_on(async { app().serve_stdio().await });
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("both_kinds_of_clients", both_kinds_of_clients),
         ("calls_side_by_side", calls_side_by_side),
         (
             "what_runs_when_the_input_ends_is_answered",
             what_runs_when_the_input_ends_is_answered,
         ),
+        ("nothing_follows_the_answer", nothing_follows_the_answer),
         ("too_many_calls", too_many_calls),
         (
             "why_a_tool_failed_goes_to_the_log",

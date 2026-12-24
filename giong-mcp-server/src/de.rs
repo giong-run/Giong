@@ -162,6 +162,25 @@ fn unexpected(value: &Value) -> Unexpected<'_> {
     }
 }
 
+/// JSON Schema's `integer` takes `3.0` too, and so does a type of integers.
+macro_rules! whole_numbers {
+    ($($method:ident)*) => {$(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            match self.value {
+                Value::Number(n) if n.as_u64().is_none() && n.as_i64().is_none() => {
+                    let n = n.as_f64();
+                    // Past this, a float does not say which integer it is.
+                    if n.trunc() == n && n.abs() < 9_007_199_254_740_992.0 {
+                        return visitor.visit_i64(n as i64);
+                    }
+                }
+                _ => {}
+            }
+            self.deserialize_any(visitor)
+        }
+    )*};
+}
+
 impl<'de> de::Deserializer<'de> for De<'de> {
     type Error = Error;
 
@@ -239,8 +258,13 @@ impl<'de> de::Deserializer<'de> for De<'de> {
         }
     }
 
+    whole_numbers! {
+        deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_i128
+        deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 deserialize_u128
+    }
+
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        bool f32 f64 char str string bytes byte_buf
         unit unit_struct seq tuple tuple_struct map identifier
     }
 }
@@ -453,7 +477,7 @@ mod tests {
     fn a_value_becomes_the_type() {
         let ask: Ask = from_value(&json!({
             "town": "Hanoi",
-            "days": 3,
+            "days": 3.0,
             "units": ["celsius", { "within": { "degrees": 2 } }, { "pair": [1, 2] }],
             "nested": { "city": "Hue" },
             "by_day": { "7": true },

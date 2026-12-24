@@ -345,9 +345,11 @@ impl<S> Call<S> {
     }
 
     /// Tells the client how far the work is: `done` of `total`, in any unit,
-    /// and what is happening. Does nothing when the client did not ask.
+    /// and what is happening. Does nothing when the client did not ask, and
+    /// once the call has its answer.
     ///
-    /// `done` grows with each call; one that does not is not sent.
+    /// `done` grows with each call; one that does not is not sent. Several
+    /// tasks of a handler may tell, by sharing the `Call` in an `Rc`.
     ///
     /// Cancel safe: dropped early, the message may not be sent.
     pub async fn progress(&self, done: f64, total: Option<f64>, message: &str) {

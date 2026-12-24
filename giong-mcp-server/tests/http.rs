@@ -710,6 +710,82 @@ fn progress_and_a_client_that_leaves() {
     });
 }
 
+/// Tasks of a handler tell of its progress side by side, and one that goes on
+/// after the answer holds nothing up.
+#[test]
+fn progress_from_other_tasks() {
+    giong::block_on(async {
+        let stop = Rc::new(Cell::new(false));
+        let stopped = stop.clone();
+        let app = Mcp::new("t", "0")
+            .tool(
+                Tool::new("two", "Two tasks"),
+                |call: Call<()>, _: ()| async move {
+                    let (call, done) = (Rc::new(call), Rc::new(Cell::new(0)));
+                    let tasks = [(); 2].map(|()| {
+                        let (call, done) = (call.clone(), done.clone());
+                        giong::spawn(async move {
+                            for _ in 0..50 {
+                                done.set(done.get() + 1);
+                                call.progress(done.get().into(), None, "").await;
+                            }
+                        })
+                    });
+                    for task in tasks {
+                        task.await.unwrap();
+                    }
+                    Ok(Output::text("done"))
+                },
+            )
+            .tool(
+                Tool::new("outlived", "Answers before its task ends"),
+                move |call: Call<()>, _: ()| {
+                    let stopped = stopped.clone();
+                    async move {
+                        giong::spawn(async move {
+                            let mut done = 0.0;
+                            while !stopped.get() {
+                                done += 1.0;
+                                call.progress(done, None, "").await;
+                                giong::yield_now().await;
+                            }
+                        });
+                        giong::yield_now().await;
+                        Ok(Output::text("done"))
+                    }
+                },
+            )
+            .build(());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = giong::spawn(async move { Server::new().serve(listener, app).await });
+        let client = Client::new();
+        let call = |name: &str| {
+            let params = json!({ "name": name, "_meta": { "progressToken": 7 } });
+            let request = client
+                .post(&url)
+                .json(body("tools/call", params).to_string())
+                .header("MCP-Protocol-Version", NEW)
+                .header("Mcp-Method", "tools/call")
+                .header("Mcp-Name", name);
+            async move {
+                let response = giong::time::timeout(Duration::from_secs(20), request.send()).await;
+                let response = response.expect("the answer does not come").unwrap();
+                events(response.body())
+            }
+        };
+        let two = call("two").await;
+        assert_eq!(two.len(), 101);
+        assert_eq!(text(&two[100]["result"]), "done");
+        let outlived = call("outlived").await;
+        assert_eq!(text(&outlived[outlived.len() - 1]["result"]), "done");
+        let answers = outlived.iter().filter(|e| e.get("result").is_some());
+        assert_eq!(answers.count(), 1);
+        stop.set(true);
+        server.abort();
+    });
+}
+
 fn refused(declare: impl FnOnce() + std::panic::UnwindSafe) -> String {
     let payload = std::panic::catch_unwind(declare).expect_err("declared");
     *payload.downcast::<String>().unwrap()

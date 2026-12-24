@@ -2,8 +2,11 @@
 //! one JSON body, or with an event stream when its client wants to hear of
 //! progress. No sessions, and `GET` is refused, as the transport allows.
 
+use std::future::{poll_fn, Future};
 use std::net::IpAddr;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use giong::time::timeout;
@@ -185,19 +188,31 @@ impl<S: 'static> App<S> {
         let sender = Rc::new(sender);
         let app = self.clone();
         giong::spawn(async move {
-            let to_client = sender.clone();
+            // Dropped with the answer: a task that keeps its `Call` has
+            // nothing to say after it, and must not keep the stream open.
+            let open = Rc::new(sender.clone());
+            let to_client = Rc::downgrade(&open);
             let origin = Origin {
                 caller,
                 notify: Some(Rc::new(move |message: Value| {
                     let to_client = to_client.clone();
-                    Box::pin(async move {
-                        // A client that left is `left`'s to notice.
-                        let _ = to_client.send(event(&message.to_string())).await;
-                    })
+                    let event = event(&message.to_string());
+                    Box::pin(poll_fn(move |cx| {
+                        let Some(to_client) = to_client.upgrade() else {
+                            return Poll::Ready(());
+                        };
+                        // Begun anew each time, so that no waiting future
+                        // holds the stream either. A client that left is
+                        // `left`'s to notice.
+                        let sent = pin!(to_client.send(event.as_str())).poll(cx);
+                        sent.map(drop)
+                    }))
                 })),
             };
             let answer = app.0.answer(era, &method, params, origin);
-            if let Ok(answer) = until(answer, left(&sender)).await {
+            let answer = until(answer, left(&sender)).await;
+            drop(open);
+            if let Ok(answer) = answer {
                 let _ = sender.send(event(&answer_text(id, era, answer))).await;
             }
         });

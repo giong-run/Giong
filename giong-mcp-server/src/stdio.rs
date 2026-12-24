@@ -140,12 +140,18 @@ impl<S: 'static> App<S> {
         let call = giong::spawn({
             let id = id.clone();
             async move {
-                let progress = to_client.clone();
+                // A task that keeps its `Call` has nothing to say after the
+                // answer.
+                let open = Rc::new(to_client.clone());
+                let progress = Rc::downgrade(&open);
                 let notify: Notify = Rc::new(move |message| {
                     let progress = progress.clone();
                     Box::pin(async move {
+                        let Some(to_client) = progress.upgrade().map(|p| Rc::clone(&p)) else {
+                            return;
+                        };
                         // The loop over the input learns of an error.
-                        let _ = progress.send(message).await;
+                        let _ = to_client.send(message).await;
                     })
                 });
                 let origin = Origin {
@@ -153,6 +159,7 @@ impl<S: 'static> App<S> {
                     notify: Some(notify),
                 };
                 let answer = app.0.answer(era, &method, params, origin).await;
+                drop(open);
                 let _ = to_client.line(answer_text(id, era, answer)).await;
             }
         });
