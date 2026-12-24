@@ -423,7 +423,7 @@ pub(crate) enum Io {
         addr: *const SockAddr,
         len: SockLen,
         /// The socket was made non-blocking where it was made (see
-        /// [`Driver::nonblocking_sockets`]): the epoll driver registers it
+        /// [`Driver::nonblocking_sockets`]): a readiness driver registers it
         /// without `FIONBIO`, and, since nothing can have been received on
         /// a socket that has not begun to connect, starts it dry (see
         /// `readiness::Registration::dry`). Always `false` elsewhere.
@@ -436,7 +436,7 @@ pub(crate) enum Io {
         buf: *mut u8,
         len: u32,
         /// A TCP stream's, where a receive that comes back short found the
-        /// socket empty: the epoll driver then makes no receive on it until
+        /// socket empty: a readiness driver then makes no receive on it until
         /// the poller reports data (see `readiness::Registration::dry`).
         /// `false` for every other socket, and where a short receive can
         /// leave data behind (kernel TLS stops at the end of a record).
@@ -1466,8 +1466,7 @@ impl Driver {
     }
 
     /// Stream receive `key` can come back short with more data queued (see
-    /// `Readiness::recv_stops_short`). Only the epoll driver skips receives
-    /// after a short one.
+    /// `Readiness::recv_stops_short`): kernel TLS, so Linux only.
     pub(crate) fn recv_stops_short(&mut self, key: usize) {
         match self {
             #[cfg(target_os = "linux")]
@@ -1480,8 +1479,7 @@ impl Driver {
     }
 
     /// The caller's own non-blocking receive on stream `fd` came back short
-    /// (see `Readiness::recv_came_short`). Only the epoll driver keeps
-    /// track of empty sockets.
+    /// (see `Readiness::recv_came_short`). Linux only, as its callers are.
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_came_short(&mut self, fd: i32) {
         if let Driver::Epoll(d) = self {

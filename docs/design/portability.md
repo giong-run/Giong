@@ -147,7 +147,7 @@ Everything outside the drivers that differs per OS, one function each:
 | `ring` / `drain` | 8-byte write / read | 1-byte write / read until empty | - |
 | `errno_location` | `__errno_location` | `__error` | `GetLastError` |
 | `allowed_cpus`, `pin_to_cpu`, `CAN_PIN` | `sched_{get,set}affinity` | all CPUs; no pinning | processor groups |
-| `accept` | `accept4(SOCK_CLOEXEC\|SOCK_NONBLOCK)` | `accept` + `FD_CLOEXEC` + `FIONBIO` | `AcceptEx` |
+| `accept` | `accept4(SOCK_CLOEXEC\|SOCK_NONBLOCK)` | `accept` + `FD_CLOEXEC`; `O_NONBLOCK` comes from the listener (checked once a process) | `AcceptEx` |
 | `MSG_NOSIGNAL` | `MSG_NOSIGNAL` | 0 (`SO_NOSIGPIPE`, set by socket2) | n/a |
 | `pread` / `pwrite` | `pread64` / `pwrite64` | `pread` / `pwrite` | overlapped `ReadFile` |
 | `StatBuf`, `stat_at`, `stat_fields` | `statx` (io_uring fills the same struct) | `fstatat`, `fstat` for an empty path | `GetFileInformationByHandleEx` |
@@ -217,13 +217,15 @@ What the boundary still assumes, and what was agreed with the IOCP work
 
 ## 4. macOS: what passes, and the real semantic gaps
 
-macOS is a development platform: correct, not tuned, no speed claim.
+macOS is a development platform. What its kernel makes cheap is used (see
+"What the kqueue driver saves" below); the numbers against Tokio are in
+`bench/results/macos/`.
 Differences that remain, by area (each is either a later item of the 1.2
 plan or a limit of macOS itself):
 
 | Area | Linux | macOS prototype | Kind |
 |---|---|---|---|
-| Files | io_uring, or blocking pool on epoll | blocking pool (as epoll) | macOS has no usable async file I/O |
+| Files | io_uring, or blocking pool on epoll | blocking pool (as epoll), a whole file (`fs::read`, `fs::write`, `Root::read`) in one job | macOS has no usable async file I/O |
 | `sync_all`/`sync_data` | `fsync`/`fdatasync` | `F_FULLFSYNC` for both | slower but durable; macOS has no `fdatasync` |
 | `allocate` | `fallocate` | `F_PREALLOCATE` + `ftruncate` | emulated; same visible result |
 | TCP port shared by workers | `SO_REUSEPORT` spreads connections by a hash of their addresses | one listening socket, duplicated for each worker (`src/net/share.rs`): whichever worker accepts first gets the connection; every worker waiting in `accept` is woken for each connection (a herd: all but one find nothing), and balanced listeners judge the other workers by their work alone, since being awake says nothing there | different spread, same API; `SO_REUSEPORT` on macOS would send every connection to one socket; one acceptor at a time is a 1.2.x item |
@@ -262,6 +264,30 @@ its next `kevent`, any number of triggers collapse into one event, and
 there is nothing to drain, so it keeps the `WakeHandle` contract of
 section 2.1 with one system call per ring and none per wake.
 
+**What the kqueue driver saves.** Checked on macOS 15.6 with
+`bench/macos/probe.c`, which prints what each point stands on:
+
+- A read event (`EV_CLEAR`) counts what is there: bytes on a stream (urgent
+  data and what is behind it included), connections on a listener. Whatever
+  arrives later raises an event of its own, also when a receive took it
+  before the event was collected. So a receive that came back short after
+  taking all that was counted, and the accept that took the last connection
+  counted, leave nothing behind, and the call that would find nothing is not
+  made (`Registration::dry`, `left`). A stream whose event said "end"
+  (`EV_EOF`) is always asked.
+- `EVFILT_WRITE` reports each acknowledgement from the peer, whether or not
+  anyone waits for room. It is added (`EV_ONESHOT`) only when an operation has
+  to wait, and reports at once if there is room by then.
+- `kevent` takes changes with its wait, so new sockets are registered in the
+  call that waits, not each in a call of its own. A registration that fails
+  comes back as an event (`Poller::refused`): the next operation registers
+  the socket itself and gets the error.
+- `kevent` with a zero timeout and nothing to report sleeps until a timer
+  that has run out wakes it: 12 µs on an M4. `kevent64` with
+  `KEVENT_FLAG_IMMEDIATE` returns at once.
+- The blocking threads ring the worker's own user event, once for all the
+  results the worker has not taken.
+
 Tests that cannot run on macOS are marked, not deleted:
 `tests/blocked.rs` (seccomp, capabilities, io_uring) is `cfg(linux)`;
 two tests that send a Linux `SO_TIMESTAMPING` control message are
@@ -286,7 +312,9 @@ RUSTFLAGS="--cfg giong_libkqueue" GIONG_DRIVER=kqueue \
 ```
 
 It is a test aid for the poller's logic only: libkqueue's own edge cases
-are not macOS's. The real test is the `macos-15` and `macos-26` runners
+are not macOS's. It takes one filter a descriptor (its second `epoll_ctl`
+for the same one fails), so nothing that waits to write is woken there, and
+sockets are registered at once instead of with the wait. The real test is the `macos-15` and `macos-26` runners
 (`.github/workflows/macos.yml`, on the branch only).
 
 Cross-checking the whole workspace for macOS from Linux also works for
