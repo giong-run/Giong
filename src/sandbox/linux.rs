@@ -333,8 +333,8 @@ pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<Laye
 
 /// How a probe for per-task restrictions went.
 enum TaskSupport {
-    /// The kernel has them, and these opcodes (if the probe worked).
-    Yes(Option<Supported>),
+    /// The kernel has them.
+    Yes,
     /// The thread has them already, from the thread that started it.
     AlreadyRestricted,
     /// No ring can be created here at all: a seccomp profile (Docker's
@@ -349,13 +349,18 @@ enum TaskSupport {
 /// (or `EACCES` without `no_new_privs`) where one that does not fails with
 /// `EINVAL` (blind registration but no restrictions) or `EBADF` (no blind
 /// registration, before 6.13).
+///
+/// No ring is created to ask. Every thread of the runtime asks, and the
+/// kernel interrupts a thread once more when it frees a ring that thread
+/// had, some milliseconds after the close: a blocking socket read with a
+/// timeout in [`spawn_blocking`](crate::spawn_blocking) then failed with
+/// `EINTR` (issue #1157).
 fn task_support() -> TaskSupport {
-    let supported = match scratch_ring_ops() {
-        Err(()) => return TaskSupport::Blocked,
-        Ok(supported) => supported,
-    };
+    if rings_blocked() {
+        return TaskSupport::Blocked;
+    }
     match register(-1, REGISTER_RESTRICTIONS, std::ptr::null(), 1) {
-        Err(libc::EFAULT | libc::EACCES) => TaskSupport::Yes(supported),
+        Err(libc::EFAULT | libc::EACCES) => TaskSupport::Yes,
         Err(libc::EPERM) => TaskSupport::AlreadyRestricted,
         Err(e) => TaskSupport::No(e),
         // A kernel that accepted a null array: nothing to go on.
@@ -363,33 +368,25 @@ fn task_support() -> TaskSupport {
     }
 }
 
-/// Creates a ring of one entry and probes the opcodes the kernel has, then
-/// closes it. `Err` when `io_uring_setup` is refused to this thread
-/// (`EPERM`, `EACCES` or `ENOSYS`): io_uring is blocked for it.
-fn scratch_ring_ops() -> Result<Option<Supported>, ()> {
-    // `struct io_uring_params` (120 bytes), all zero: no flags.
-    let mut params = [0u64; 15];
-    // SAFETY: `params` is as large as, and as aligned as, the
-    // `io_uring_params` the kernel reads and writes; the descriptor
-    // returned is closed below.
-    let fd = unsafe {
+/// Whether `io_uring_setup` is refused to this thread (`EPERM`, `EACCES` or
+/// `ENOSYS`). Asked with null parameters: a kernel that would create a ring
+/// fails with `EFAULT` when it reads them, after its checks of who may have
+/// one.
+fn rings_blocked() -> bool {
+    // SAFETY: the kernel reads the parameters before anything else it does
+    // with them, and fails on the null pointer; no ring is created.
+    let ret = unsafe {
         libc::syscall(
             libc::SYS_io_uring_setup,
             1u32,
-            params.as_mut_ptr().cast::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_void>(),
         )
     };
-    if fd < 0 {
-        return match io::Error::last_os_error().raw_os_error() {
-            Some(libc::EPERM | libc::EACCES | libc::ENOSYS) => Err(()),
-            _ => Ok(None),
-        };
-    }
-    let fd = fd as RawFd;
-    let supported = probe_ops(fd);
-    // SAFETY: the ring descriptor is ours, and closed once.
-    unsafe { libc::close(fd) };
-    Ok(supported)
+    ret < 0
+        && matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
+        )
 }
 
 /// Applies per-task restrictions (and, for read-only access, the open
@@ -462,7 +459,7 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
                 ),
             ];
         }
-        TaskSupport::Yes(supported) => restrict_task(files, supported.as_ref()),
+        TaskSupport::Yes => restrict_task(files),
     };
     let filters = filters(&task);
     #[cfg(feature = "unstable-grants")]
@@ -484,7 +481,7 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
     lines
 }
 
-fn restrict_task(files: FileAccess, supported: Option<&Supported>) -> LayerReport {
+fn restrict_task(files: FileAccess) -> LayerReport {
     // SAFETY: plain prctl with integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return line(
@@ -496,7 +493,9 @@ fn restrict_task(files: FileAccess, supported: Option<&Supported>) -> LayerRepor
             ),
         );
     }
-    let res = restrictions(files, TASK_REGISTER_OPS, supported);
+    // Every kernel with per-task restrictions knows every opcode giong
+    // submits, so none has to be left out (`opcodes_are_older_than_task_restrictions`).
+    let res = restrictions(files, TASK_REGISTER_OPS, None);
     let mut task = TaskRestriction {
         flags: 0,
         nr_res: res.len() as u16,
@@ -900,6 +899,16 @@ mod tests {
         ] {
             assert!(restrictions(files, TASK_REGISTER_OPS, None).len() <= MAX_RESTRICTIONS);
         }
+    }
+
+    /// `restrict_task` names every opcode without asking the kernel, which
+    /// refuses the whole list for one it does not know. The last opcode of
+    /// Linux 7.0, the first with per-task restrictions, is 64
+    /// (`IORING_OP_URING_CMD128`).
+    #[test]
+    fn opcodes_are_older_than_task_restrictions() {
+        let newest = allowed_ops(FileAccess::ReadWrite).into_iter().max();
+        assert!(newest.unwrap() <= 64, "{newest:?}");
     }
 
     #[test]
