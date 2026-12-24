@@ -2,6 +2,7 @@
 //!
 //!   bench-windows http <out.csv> <rounds> <secs> <cores> <name=port=exe>...
 //!   bench-windows local <giong|tokio> <workload> <operations>
+//!   bench-windows memory <giong|tokio> <connections> <bytes>
 //!
 //! `http` starts each server in turn, pinned to the first `cores` CPUs, loads
 //! it from the last two, and writes one line for each workload: requests per
@@ -14,12 +15,15 @@
 //! connections, then reads the answers in the same order.
 //!
 //! `local` runs one workload inside this process: files and UDP
-//! (bench/windows.sh turns its lines into a table).
+//! (bench/windows.sh turns its lines into a table). `memory` measures idle
+//! connections (see memory.rs).
 
 #[cfg(windows)]
 mod http;
 #[cfg(windows)]
 mod local;
+#[cfg(windows)]
+mod memory;
 #[cfg(windows)]
 mod win;
 
@@ -29,10 +33,12 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("http") => http::main(&args[2..]),
         Some("local") => local::main(&args[2..]),
+        Some("memory") => memory::main(&args[2..]),
         _ => {
             eprintln!(
                 "usage: bench-windows http <out.csv> <rounds> <secs> <cores> <name=port=exe>...\n\
-                 \x20      bench-windows local <giong|tokio> <workload> <operations>"
+                 \x20      bench-windows local <giong|tokio> <workload> <operations>\n\
+                 \x20      bench-windows memory <giong|tokio> <connections> <bytes>"
             );
             std::process::exit(2);
         }

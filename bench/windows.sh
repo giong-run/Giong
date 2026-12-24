@@ -8,7 +8,9 @@
 # BASE=<checkout of giong>: measure that one too, as `giong-base`, in turns
 # with this one, to see what a change does. CORES="1 2": the server's CPUs.
 # VARIANTS="KEY:VALUE ...": this checkout's servers once more for each, with
-# that environment variable (GIONG_SPIN_WHEN_BUSY_US:20).
+# that environment variable (GIONG_SPIN_WHEN_BUSY_US:20). MEMORY="100:16384 ...":
+# the memory of that many idle connections that each sent that many bytes, in
+# memory.csv.
 # Writes raw.csv (one line per run) and summary.txt (medians; the cycles are
 # the ones to compare on a shared machine). See bench/windows/src/main.rs.
 set -euo pipefail
@@ -53,6 +55,19 @@ for round in $(seq "$ROUNDS"); do
         done
     done
 done
+MEMORY=${MEMORY-"100:100 100:16384 2000:100 2000:16384"}
+if [ -n "$MEMORY" ]; then
+    mem=$OUT/memory.csv
+    echo "connections,bytes,runtime,after,idle,committed" >"$mem"
+    for round in $(seq "$ROUNDS"); do
+        for w in $MEMORY; do
+            for ((i = 0; i < ${#locals[@]}; i++)); do
+                IFS='|' read -r name runtime path <<<"${locals[(i + round) % ${#locals[@]}]}"
+                NAME=$name "$path" memory "$runtime" "${w%:*}" "${w#*:}" | tr -d '\r' >>"$mem"
+            done
+        done
+    done
+fi
 [ -n "${LOADS-x}" ] || unset LOADS
 for cores in $CORES; do
     "$bench" http "$(cygpath -m "$raw")" "$ROUNDS" "$SECS" "$cores" "${servers[@]}"

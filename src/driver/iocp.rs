@@ -271,7 +271,7 @@ struct Lent {
     room: u32,
     /// Where the record stands in [`Direct::records`].
     place: usize,
-    /// It waited already when `Iocp::sweep` last looked.
+    /// It waited already when `Iocp::look_for_idle` last looked.
     seen: bool,
     /// Cancelled to get the buffer back (see `Iocp::take_back`): the
     /// connection goes on waiting without one.
@@ -284,15 +284,16 @@ struct Lent {
 /// The stream receives that wait with a pool buffer.
 ///
 /// They save the call that reads the data after a wait, but an idle
-/// connection must not keep a buffer from the others. So there are at most
-/// `max` at a time, and when a connection finds them all taken, those that
-/// have waited since the last look, [`DIRECT_IDLE`] ago or more, give up
-/// their buffers and go on waiting with a receive of zero bytes. When the
-/// pool runs out of buffers, all of them do.
+/// connection must not keep a buffer. So there are at most `max` at a time,
+/// and those that have waited since the last look, [`DIRECT_IDLE`] ago or
+/// more, give up their buffers, memory and all, and go on waiting with a
+/// receive of zero bytes. The worker looks before it sleeps, and wakes up
+/// for it while there are any; and when a connection finds all `max` taken.
+/// When the pool runs out of buffers, all of them give theirs up.
 struct Direct {
     records: Vec<*mut Record>,
     max: usize,
-    /// When `Iocp::sweep` last looked.
+    /// When `Iocp::look_for_idle` last looked.
     swept: Option<Instant>,
     /// The pool ran out: no new ones until then.
     paused_until: Option<Instant>,
@@ -685,17 +686,19 @@ impl Iocp {
     }
 
     /// `mode`, with a wait that ends by the time the first socket waiting
-    /// to close is due.
-    fn until_overdue(&self, mode: Park) -> Park {
-        let Some(&due) = self.closing.values().min() else {
+    /// to close is due, or the next look for idle receives.
+    fn until_due(&mut self, mode: Park) -> Park {
+        let Park::Wait(wait) = mode else {
             return mode;
         };
-        let left = due.saturating_duration_since(Instant::now());
-        match mode {
-            Park::Poll => Park::Poll,
-            Park::Wait(None) => Park::Wait(Some(left)),
-            Park::Wait(Some(d)) => Park::Wait(Some(d.min(left))),
+        if self.closing.is_empty() && self.direct.records.is_empty() {
+            return mode;
         }
+        let now = Instant::now();
+        let close = self.closing.values().min();
+        let close = close.map(|&due| due.saturating_duration_since(now));
+        let look = (!self.direct.records.is_empty()).then(|| self.look_for_idle(now));
+        Park::Wait([wait, close, look].into_iter().flatten().min())
     }
 
     /// A function a socket's provider hands out (`AcceptEx`, `ConnectEx`,
@@ -1556,20 +1559,44 @@ impl Iocp {
                 return false;
             }
             self.direct.paused_until = None;
-        } else if self.direct.swept.map_or(true, |at| now - at >= DIRECT_IDLE) {
-            self.direct.swept = Some(now);
-            for &record in &self.direct.records {
-                // SAFETY: a record is alive until its completion, which
-                // takes it off the list.
-                let rec = unsafe { &mut *record };
-                let lent = rec.buffer.as_mut().expect("a receive with a buffer");
-                if mem::replace(&mut lent.seen, true) {
-                    Self::take_back(rec);
-                }
-            }
+        } else {
+            self.look_for_idle(now);
         }
         // Those cancelled give their place back when they are reported.
         self.direct.records.len() < self.direct.max
+    }
+
+    /// Takes the buffers back from the receives that have waited since the
+    /// last look, if that was [`DIRECT_IDLE`] ago. Returns how long until
+    /// the next.
+    fn look_for_idle(&mut self, now: Instant) -> Duration {
+        if let Some(at) = self.direct.swept {
+            let left = (at + DIRECT_IDLE).saturating_duration_since(now);
+            if !left.is_zero() {
+                return left;
+            }
+        }
+        self.direct.swept = Some(now);
+        for &record in &self.direct.records {
+            // SAFETY: a record is alive until its completion, which takes
+            // it off the list.
+            let rec = unsafe { &mut *record };
+            let lent = rec.buffer.as_mut().expect("a receive with a buffer");
+            if mem::replace(&mut lent.seen, true) {
+                Self::take_back(rec);
+            }
+        }
+        DIRECT_IDLE
+    }
+
+    /// Gives a lent buffer back to the pool. One that lay idle gives its
+    /// memory back too: the pool hands out the buffer used last first, so
+    /// the memory a worker holds stays close to what its traffic needs.
+    fn give_back(&self, lent: &Lent) {
+        if lent.seen {
+            self.pool.discard(lent.bid);
+        }
+        self.pool.release(lent.bid);
     }
 
     /// Cancels a receive that waits with a buffer. Its completion gives the
@@ -1664,7 +1691,7 @@ impl Iocp {
             self.direct.uncollected += 1;
             return true;
         }
-        self.pool.release(lent.bid);
+        self.give_back(lent);
         // The next look reads the end of the stream again.
         self.multi(key).empty = false;
         if res == 0 {
@@ -2048,6 +2075,10 @@ impl Iocp {
             // SAFETY: a pending record is alive until its completion.
             let rec = unsafe { &mut *multi.pending };
             rec.state = State::Orphan(None);
+            if let Some(lent) = &mut rec.buffer {
+                // Its socket may close before it is reported.
+                lent.taken_back = true;
+            }
             Self::cancel(rec);
         }
     }
@@ -2087,7 +2118,7 @@ impl Iocp {
     }
 
     pub(crate) fn park(&mut self, mode: Park) -> Vec<Box<dyn Any>> {
-        let mode = self.until_overdue(mode);
+        let mode = self.until_due(mode);
         let mut n = if self.ready > 0 {
             mem::take(&mut self.ready)
         } else {
@@ -2207,8 +2238,8 @@ impl Iocp {
                 // Nobody waits. The resources go now that the kernel is
                 // done with them, outside the driver (`park` returns them).
                 self.graveyard.extend(data);
-                if let Some(lent) = lent {
-                    self.pool.release(lent.bid);
+                if let Some(lent) = &lent {
+                    self.give_back(lent);
                 }
                 self.orphans.remove(&(record as usize));
                 if rec.holds_close {

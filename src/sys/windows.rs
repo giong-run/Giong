@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Console::{
     CTRL_SHUTDOWN_EVENT,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    DiscardVirtualMemory, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_READWRITE,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::{
@@ -343,6 +344,22 @@ pub(crate) fn map_pool(len: usize) -> *mut u8 {
             PAGE_READWRITE,
         )
         .cast()
+    }
+}
+
+/// Gives the physical memory of whole pages from [`map_pool`] back; they
+/// stay committed, and hold anything when they are next touched. A failure
+/// changes nothing.
+///
+/// # Safety
+///
+/// `ptr` and `len` name bytes of a region `map_pool` returned, whose
+/// contents nobody needs and which the kernel does not use.
+pub(crate) unsafe fn discard(ptr: *mut u8, len: usize) {
+    const PAGE: usize = 4096;
+    if ptr as usize % PAGE == 0 && len % PAGE == 0 && len > 0 {
+        // SAFETY: the caller hands committed memory with nothing in it.
+        unsafe { DiscardVirtualMemory(ptr.cast(), len) };
     }
 }
 

@@ -88,6 +88,130 @@ fn idle_connections_end_up_holding_no_buffer() {
 }
 
 #[test]
+fn a_worker_with_nothing_but_idle_connections_holds_no_buffer() {
+    runtime(64)
+        .block_on(async {
+            let (l, addr) = listener();
+            let mut clients = Vec::new();
+            let mut tasks = Vec::new();
+            for i in 0..10u8 {
+                let (c, s) = pair(&l, addr).await;
+                clients.push(c);
+                tasks.push(giong::spawn(async move {
+                    // Longer than a page first, then short.
+                    for len in [4096, 3] {
+                        let mut got = 0;
+                        while got < len {
+                            let data = s.recv().await.unwrap();
+                            assert!(!data.is_empty() && data.iter().all(|&b| b == i));
+                            got += data.len();
+                        }
+                        assert_eq!(got, len);
+                    }
+                }));
+            }
+            for (i, c) in clients.iter().enumerate() {
+                c.write_all(vec![i as u8; 4096]).await.0.unwrap();
+            }
+            sleep(Duration::from_millis(2500)).await;
+            let stats = worker_stats();
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+            for (i, c) in clients.iter().enumerate() {
+                c.write_all(vec![i as u8; 3]).await.0.unwrap();
+            }
+            for task in tasks {
+                timeout(LONG, task).await.expect("woken").unwrap();
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn data_that_comes_as_the_pool_runs_dry_is_not_lost() {
+    use std::io::Write;
+    const READERS: usize = 12;
+    for round in 0..20u64 {
+        runtime(64)
+            .block_on(async {
+                let (l, addr) = listener();
+                let mut clients = Vec::new();
+                let mut tasks = Vec::new();
+                for i in 0..READERS {
+                    let client = std::net::TcpStream::connect(addr).unwrap();
+                    client.set_nodelay(true).unwrap();
+                    clients.push(client);
+                    let s = l.accept().await.unwrap();
+                    tasks.push(giong::spawn(async move {
+                        let mut got = Vec::new();
+                        loop {
+                            let data = s.recv().await.unwrap();
+                            if data.is_empty() {
+                                break;
+                            }
+                            got.extend_from_slice(&data);
+                        }
+                        assert_eq!(got, [i as u8, 1, 2, 3], "reader {i}");
+                    }));
+                }
+                // User code holds what the readers left of the pool.
+                let (c, s) = pair(&l, addr).await;
+                let (_silent, other) = pair(&l, addr).await;
+                let mut held = Vec::new();
+                while worker_stats().free_recv_buffers > 0 && held.len() < 64 {
+                    held.push(pass(&c, &s, 9).await);
+                }
+                // Data comes for some readers before the next receive finds
+                // the pool empty, and this worker cannot have seen it yet;
+                // for the others it comes at about the same time.
+                let mut late = clients.split_off(READERS / 2);
+                for (i, client) in clients.iter_mut().enumerate() {
+                    client.write_all(&[i as u8]).unwrap();
+                }
+                let writer = std::thread::spawn(move || {
+                    for (i, client) in late.iter_mut().enumerate() {
+                        client.write_all(&[(READERS / 2 + i) as u8]).unwrap();
+                    }
+                    late
+                });
+                std::thread::sleep(Duration::from_micros(round * 20));
+                let _ = timeout(Duration::from_millis(1), other.recv()).await;
+                drop(held);
+                clients.extend(writer.join().unwrap());
+                for client in &mut clients {
+                    client.write_all(&[1, 2, 3]).unwrap();
+                }
+                drop(clients);
+                for task in tasks {
+                    timeout(LONG, task).await.expect("the end").unwrap();
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_waiting_receive_ends_when_the_reading_side_is_shut() {
+    runtime(16)
+        .block_on(async {
+            let (l, addr) = listener();
+            for _ in 0..20 {
+                let (_c, s) = pair(&l, addr).await;
+                let s = Rc::new(s);
+                let reader = s.clone();
+                let waiting = giong::spawn(async move { reader.recv().await.unwrap().len() });
+                sleep(Duration::from_millis(1)).await;
+                s.shutdown(std::net::Shutdown::Read).unwrap();
+                let got = timeout(LONG, waiting).await.expect("woken").unwrap();
+                assert_eq!(got, 0);
+            }
+            sleep(Duration::from_millis(20)).await;
+            let stats = worker_stats();
+            assert_eq!(stats.free_recv_buffers, stats.recv_buffers, "{stats:?}");
+        })
+        .unwrap();
+}
+
+#[test]
 fn waiting_receives_give_their_buffers_to_those_that_have_data() {
     const BUFFERS: usize = 16;
     runtime(BUFFERS)

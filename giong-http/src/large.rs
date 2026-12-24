@@ -7,11 +7,15 @@
 //! a page of zeros, for memory that the body is about to overwrite. That
 //! was nine tenths of the server's CPU time for uploads of 1 MiB. So there
 //! a worker keeps the buffers while uploads follow one another, and gives
-//! them back [`IDLE`] after the last. Other systems' allocators keep such
-//! blocks themselves.
+//! them back [`IDLE`] after the last, or as soon as memory runs short. Other
+//! systems' allocators keep such blocks themselves.
 
 use std::cell::RefCell;
 use std::time::Duration;
+
+use giong::observe::MemoryStage;
+
+use crate::{memlimit, memory};
 
 /// Whether this system's buffers are kept.
 const ENABLED: bool = cfg!(windows);
@@ -83,10 +87,13 @@ fn take(room: usize) -> Option<Vec<u8>> {
 }
 
 /// Keeps `buf`, which is empty, if uploads are under way and there is room;
-/// it is freed if not.
+/// it is freed if not. When memory runs short, the others go with it.
 pub(crate) fn give(buf: Vec<u8>) {
     if !ENABLED {
         return;
+    }
+    if memory_is_short() {
+        return let_go();
     }
     // Not while the thread ends.
     let _ = KEPT.try_with(|kept| {
@@ -99,18 +106,29 @@ pub(crate) fn give(buf: Vec<u8>) {
     });
 }
 
+/// The runtime's memory limit is near, or the process or the machine has
+/// little left.
+fn memory_is_short() -> bool {
+    memlimit::stage() != MemoryStage::Normal || memory::low(memory::auto_reserve())
+}
+
+/// Frees what is kept.
+fn let_go() {
+    let _ = KEPT.try_with(|kept| {
+        let mut kept = kept.borrow_mut();
+        kept.bytes = 0;
+        kept.buffers = Vec::new();
+    });
+}
+
 /// Lets the buffers go when it is dropped: the uploads have stopped, or
 /// the worker ends.
 struct Keeper;
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        let _ = KEPT.try_with(|kept| {
-            let mut kept = kept.borrow_mut();
-            kept.keeper = false;
-            kept.bytes = 0;
-            kept.buffers = Vec::new();
-        });
+        let _ = KEPT.try_with(|kept| kept.borrow_mut().keeper = false);
+        let_go();
     }
 }
 
@@ -119,6 +137,9 @@ async fn keeper(_kept: Keeper) {
         giong::time::sleep(IDLE).await;
         if !KEPT.with(|kept| std::mem::replace(&mut kept.borrow_mut().used, false)) {
             return;
+        }
+        if memory_is_short() {
+            let_go();
         }
     }
 }
@@ -172,6 +193,14 @@ mod tests {
             }
             give(Vec::with_capacity(MAX_BUFFER + 1));
             assert_eq!(kept(), (8, 8 * MIB));
+
+            // Not near the runtime's memory limit.
+            memlimit::FORCED.with(|stage| stage.set(Some(MemoryStage::Pause)));
+            give(Vec::with_capacity(MIB));
+            assert_eq!(kept(), (0, 0));
+            memlimit::FORCED.with(|stage| stage.set(None));
+            give(Vec::with_capacity(MIB));
+            assert_eq!(kept(), (1, MIB));
 
             giong::time::sleep(IDLE * 5 / 2).await;
             assert_eq!(kept(), (0, 0));
