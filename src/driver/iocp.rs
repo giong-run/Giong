@@ -257,20 +257,48 @@ struct Record {
     /// A stream receive cancelled because the socket's reading side was
     /// shut (see [`Iocp::end_reads`]): it reports the end of the stream.
     read_shut: bool,
+    extra: Extra,
+}
+
+/// What only some operations need. Every idle connection has a record, so
+/// these share their room.
+enum Extra {
+    None,
     /// The pool buffer that a stream receive waits with (see [`Direct`]).
-    buffer: Option<Lent>,
+    Lent(Lent),
     /// A blocking job's flag, which a job that has not started yet checks.
-    cancel: Option<Arc<super::blocking::Cancel>>,
-    accepting: Option<Box<Accepting>>,
+    Cancel(Arc<super::blocking::Cancel>),
+    Accepting(Box<Accepting>),
+}
+
+const _: () = assert!(mem::size_of::<Extra>() == 2 * mem::size_of::<usize>());
+
+impl Record {
+    /// The buffer of a record in [`Direct::records`].
+    fn lent(&mut self) -> &mut Lent {
+        match &mut self.extra {
+            Extra::Lent(lent) => lent,
+            _ => unreachable!("giong: a receive on the list without a buffer"),
+        }
+    }
+
+    /// The socket of an accept.
+    fn accepting(&mut self) -> &mut Accepting {
+        match &mut self.extra {
+            Extra::Accepting(accepting) => accepting,
+            _ => unreachable!("giong: an accept without a socket"),
+        }
+    }
 }
 
 /// A pool buffer lent to a stream receive in flight.
+#[derive(Clone, Copy)]
 struct Lent {
     bid: u16,
-    /// Bytes the receive may write.
-    room: u32,
+    /// The receive may fill the whole buffer, not only [`FIRST_ROOM`].
+    whole: bool,
     /// Where the record stands in [`Direct::records`].
-    place: usize,
+    place: u32,
     /// It waited already when `Iocp::look_for_idle` last looked.
     seen: bool,
     /// Cancelled to get the buffer back (see `Iocp::take_back`): the
@@ -297,9 +325,31 @@ struct Direct {
     swept: Option<Instant>,
     /// The pool ran out: no new ones until then.
     paused_until: Option<Instant>,
-    /// Pool buffers with data that nobody has collected yet.
+    /// Pool buffers with data that nobody has collected yet
+    /// ([`Came::Data`]).
     uncollected: usize,
+    /// The data of each [`Came::Moved`], by the operation's key.
+    moved: HashMap<usize, Vec<u8>>,
 }
+
+/// What a multishot operation has for its owner.
+#[derive(Clone, Copy)]
+enum Came {
+    Nothing,
+    /// A socket accepted, or the error that ended an accept or a receive.
+    Result(i32),
+    /// What a receive that waited with a buffer brought.
+    Data {
+        bid: u16,
+        len: u32,
+    },
+    /// The same, moved to the heap when the pool ran dry (see
+    /// [`Direct::moved`]).
+    Moved,
+}
+
+// Every connection has one.
+const _: () = assert!(mem::size_of::<Came>() == 8);
 
 /// Whether an overlapped call that returned `code` ended at once with a
 /// warning status, not an error: a datagram or pipe message longer than
@@ -405,13 +455,10 @@ struct Multi {
     wakers: Vec<Waker>,
     /// The receive that waits or `AcceptEx` in flight; null if none.
     pending: *mut Record,
-    /// An accept that completed and was not collected yet, or the error
-    /// that ended a receive.
-    accepted: Option<i32>,
-    /// What a receive into a pool buffer brought, not collected yet.
-    received: Option<RecvBuf>,
-    /// How many bytes the last receive brought.
-    last_len: u32,
+    /// What completed and was not collected yet.
+    came: Came,
+    /// The last receive brought [`FIRST_ROOM`] bytes or more.
+    big: bool,
     /// The last look found the socket empty, or emptied it: a receive that
     /// waits comes next, not one that only looks.
     empty: bool,
@@ -519,6 +566,7 @@ impl Iocp {
                 swept: None,
                 paused_until: None,
                 uncollected: 0,
+                moved: HashMap::new(),
             },
             stopping: false,
             pool,
@@ -746,9 +794,7 @@ impl Iocp {
             holds_close: false,
             reading: false,
             read_shut: false,
-            buffer: None,
-            cancel: None,
-            accepting: None,
+            extra: Extra::None,
         }))
     }
 
@@ -790,7 +836,7 @@ impl Iocp {
                 let record = Self::record(ptr::null_mut(), false, State::Waiting(waker.clone()), 0);
                 let cancel = super::blocking::Cancel::new();
                 // SAFETY: the record was just made and is ours.
-                unsafe { (*record).cancel = Some(cancel.clone()) };
+                unsafe { (*record).extra = Extra::Cancel(cancel.clone()) };
                 self.inflight += 1;
                 let (port, job, at) = (self.port.clone(), SendJob(job), record as usize);
                 super::blocking::spawn(Box::new(move || {
@@ -1262,7 +1308,7 @@ impl Iocp {
     /// Asks the kernel to cancel one operation. Its completion arrives
     /// either way: aborted, or with the result if it had finished already.
     fn cancel(rec: &Record) {
-        if let Some(cancel) = &rec.cancel {
+        if let Extra::Cancel(cancel) = &rec.extra {
             // A blocking job: it reports either way.
             cancel.cancel();
             return;
@@ -1280,9 +1326,8 @@ impl Iocp {
             io: None,
             wakers: Vec::new(),
             pending: ptr::null_mut(),
-            accepted: None,
-            received: None,
-            last_len: 0,
+            came: Came::Nothing,
+            big: false,
             empty: false,
             last: false,
         }))
@@ -1346,7 +1391,7 @@ impl Iocp {
             if matches!(rec.state, State::Waiting(_)) {
                 rec.read_shut = true;
             }
-            if let Some(lent) = &mut rec.buffer {
+            if let Extra::Lent(lent) = &mut rec.extra {
                 lent.stopped = true;
             }
             if matches!(rec.state, State::Waiting(_) | State::Multi(_)) {
@@ -1361,19 +1406,22 @@ impl Iocp {
     pub(crate) fn take_accepted(&mut self, key: usize) -> Option<i32> {
         let multi = self.multi(key);
         multi.last = true;
-        match multi.accepted {
-            Some(socket) if socket >= 0 => multi.accepted.take(),
+        match multi.came {
+            Came::Result(socket) if socket >= 0 => {
+                multi.came = Came::Nothing;
+                Some(socket)
+            }
             _ => None,
         }
     }
 
     pub(crate) fn poll_multi(&mut self, key: usize, waker: &Waker) -> MultiPoll {
-        let multi = self.multi(key);
-        if let Some(data) = multi.received.take() {
-            self.collected(&data);
+        if let Some(data) = self.take_received(key) {
             return MultiPoll::Data(data);
         }
-        if let Some(res) = multi.accepted.take() {
+        let multi = self.multi(key);
+        if let Came::Result(res) = multi.came {
+            multi.came = Came::Nothing;
             let accepting = matches!(multi.io, Some(MultiIo::Accept { .. }));
             if !(accepting && connection_gone(res)) {
                 if res < 0 {
@@ -1483,7 +1531,7 @@ impl Iocp {
     /// from a receive with room for `room`.
     fn received(&mut self, key: usize, bid: u16, n: u32, room: usize) -> MultiPoll {
         let multi = self.multi(key);
-        multi.last_len = n;
+        multi.big = n as usize >= FIRST_ROOM;
         multi.empty = (n as usize) < room;
         MultiPoll::Data(RecvBuf::pooled(self.pool.clone(), bid, 0, n))
     }
@@ -1581,8 +1629,7 @@ impl Iocp {
             // SAFETY: a record is alive until its completion, which takes
             // it off the list.
             let rec = unsafe { &mut *record };
-            let lent = rec.buffer.as_mut().expect("a receive with a buffer");
-            if mem::replace(&mut lent.seen, true) {
+            if mem::replace(&mut rec.lent().seen, true) {
                 Self::take_back(rec);
             }
         }
@@ -1603,10 +1650,14 @@ impl Iocp {
     /// buffer back and has the connection wait without one (see
     /// `buffer_returned`), unless data came first.
     fn take_back(rec: &mut Record) {
-        let lent = rec.buffer.as_mut().expect("a receive with a buffer");
-        if !mem::replace(&mut lent.taken_back, true) {
+        if !mem::replace(&mut rec.lent().taken_back, true) {
             Self::cancel(rec);
         }
+    }
+
+    /// How much of a buffer of `len` bytes a receive may fill.
+    fn room(whole: bool, len: usize) -> usize {
+        len.min(if whole { i32::MAX as usize } else { FIRST_ROOM })
     }
 
     /// Receives on `socket` into a pool buffer, now or as soon as data
@@ -1616,17 +1667,15 @@ impl Iocp {
         let (bid, buf, len) = self.pool.next_free()?;
         // A connection that brings more than a page at a time gets the
         // whole buffer.
-        let room = match self.multi(key).last_len as usize {
-            n if n < FIRST_ROOM => len.min(FIRST_ROOM),
-            _ => len.min(i32::MAX as usize),
-        };
+        let whole = self.multi(key).big || len <= FIRST_ROOM;
+        let room = Self::room(whole, len);
         let record = Self::record(socket as HANDLE, true, State::Multi(key), 0);
         // SAFETY: just made, and no other reference to it exists.
         unsafe {
-            (*record).buffer = Some(Lent {
+            (*record).extra = Extra::Lent(Lent {
                 bid,
-                room: room as u32,
-                place: self.direct.records.len(),
+                whole,
+                place: self.direct.records.len() as u32,
                 seen: false,
                 taken_back: false,
                 stopped: false,
@@ -1683,11 +1732,14 @@ impl Iocp {
     fn buffer_returned(&mut self, key: usize, socket: SOCKET, lent: &Lent, res: i32) -> bool {
         if res > 0 {
             let n = res as u32;
-            let data = RecvBuf::pooled(self.pool.clone(), lent.bid, 0, n);
+            let room = Self::room(lent.whole, self.pool.buf_len());
             let multi = self.multi(key);
-            multi.last_len = n;
-            multi.empty = n < lent.room;
-            multi.received = Some(data);
+            multi.big = n as usize >= FIRST_ROOM;
+            multi.empty = (n as usize) < room;
+            multi.came = Came::Data {
+                bid: lent.bid,
+                len: n,
+            };
             self.direct.uncollected += 1;
             return true;
         }
@@ -1698,7 +1750,7 @@ impl Iocp {
             return true;
         }
         if res != -(ERROR_OPERATION_ABORTED as i32) {
-            self.multi(key).accepted = Some(res);
+            self.multi(key).came = Came::Result(res);
             return true;
         }
         // Cancelled: for its buffer, to wait on without one, or to end the
@@ -1709,13 +1761,13 @@ impl Iocp {
 
     /// Takes a record that the port reported off the list of receives that
     /// wait with a buffer.
-    fn leave_direct(&mut self, place: usize) {
-        self.direct.records.swap_remove(place);
-        if let Some(&moved) = self.direct.records.get(place) {
+    fn leave_direct(&mut self, place: u32) {
+        self.direct.records.swap_remove(place as usize);
+        if let Some(&moved) = self.direct.records.get(place as usize) {
             // SAFETY: a record is alive until its completion, which takes
             // it off the list.
             let rec = unsafe { &mut *moved };
-            rec.buffer.as_mut().expect("a receive with a buffer").place = place;
+            rec.lent().place = place;
         }
     }
 
@@ -1730,7 +1782,7 @@ impl Iocp {
         }
         // SAFETY: a pending record is alive until its completion.
         let rec = unsafe { &mut *multi.pending };
-        let Some(lent) = &mut rec.buffer else {
+        let Extra::Lent(lent) = &mut rec.extra else {
             return false;
         };
         lent.stopped = true;
@@ -1741,17 +1793,18 @@ impl Iocp {
 
     /// The data of a stream receive that nobody has collected yet.
     pub(crate) fn take_received(&mut self, key: usize) -> Option<RecvBuf> {
-        let data = self.multi(key).received.take()?;
-        self.collected(&data);
+        let data = match mem::replace(&mut self.multi(key).came, Came::Nothing) {
+            Came::Data { bid, len } => {
+                self.direct.uncollected -= 1;
+                RecvBuf::pooled(self.pool.clone(), bid, 0, len)
+            }
+            Came::Moved => RecvBuf::heap(self.direct.moved.remove(&key).expect("moved data")),
+            other => {
+                self.multi(key).came = other;
+                return None;
+            }
+        };
         Some(data)
-    }
-
-    /// `data`, which a receive left with its operation, leaves the driver.
-    #[inline]
-    fn collected(&mut self, data: &RecvBuf) {
-        if data.is_pooled() {
-            self.direct.uncollected -= 1;
-        }
     }
 
     /// The pool has no buffer left: moves data nobody has collected yet to
@@ -1770,15 +1823,14 @@ impl Iocp {
         if mem::take(&mut self.direct.uncollected) == 0 {
             return;
         }
-        for slot in self.ops.iter_mut() {
-            if let Slot::Multi(Multi {
-                received: Some(data),
-                ..
-            }) = slot
-            {
-                if data.is_pooled() {
-                    *data = RecvBuf::heap(data.to_vec());
-                }
+        for (key, slot) in self.ops.iter_keyed_mut() {
+            let Slot::Multi(multi) = slot else {
+                continue;
+            };
+            if let Came::Data { bid, len } = multi.came {
+                let data = RecvBuf::pooled(self.pool.clone(), bid, 0, len);
+                self.direct.moved.insert(key, data.to_vec());
+                multi.came = Came::Moved;
             }
         }
     }
@@ -2012,11 +2064,11 @@ impl Iocp {
         // and the socket live in it until the completion.
         let ok = unsafe {
             (*record).after = After::Accepted { listener };
-            (*record).accepting = Some(Box::new(Accepting {
+            (*record).extra = Extra::Accepting(Box::new(Accepting {
                 socket,
                 addrs: [0; 2 * ACCEPT_ADDR_LEN],
             }));
-            let addrs = (*record).accepting.as_mut().unwrap().addrs.as_mut_ptr();
+            let addrs = (*record).accepting().addrs.as_mut_ptr();
             accept_ex(
                 listener,
                 socket,
@@ -2047,8 +2099,9 @@ impl Iocp {
     /// Turns the record of a successful `AcceptEx` into the accepted
     /// socket, which the caller then owns.
     fn accepted(record: &mut Record) -> Result<i32, i32> {
-        let accepting = record.accepting.as_mut().expect("an accept's socket");
-        match Self::finish(record.after, accepting.socket) {
+        let after = record.after;
+        let accepting = record.accepting();
+        match Self::finish(after, accepting.socket) {
             0 => {}
             err => return Err(err),
         }
@@ -2063,19 +2116,24 @@ impl Iocp {
         let Some(Slot::Multi(multi)) = self.ops.remove(key) else {
             return;
         };
-        if let Some(socket) = multi.accepted.filter(|&s| s >= 0) {
-            // Accepted for an owner that is gone.
-            // SAFETY: a socket this driver accepted and still owns.
-            unsafe { closesocket(socket as SOCKET) };
-        }
-        if let Some(data) = &multi.received {
-            self.collected(data);
+        match multi.came {
+            Came::Result(socket) if socket >= 0 => {
+                // Accepted for an owner that is gone.
+                // SAFETY: a socket this driver accepted and still owns.
+                unsafe { closesocket(socket as SOCKET) };
+            }
+            Came::Result(_) | Came::Nothing => {}
+            Came::Data { bid, .. } => {
+                self.direct.uncollected -= 1;
+                self.pool.release(bid);
+            }
+            Came::Moved => drop(self.direct.moved.remove(&key)),
         }
         if !multi.pending.is_null() {
             // SAFETY: a pending record is alive until its completion.
             let rec = unsafe { &mut *multi.pending };
             rec.state = State::Orphan(None);
-            if let Some(lent) = &mut rec.buffer {
+            if let Extra::Lent(lent) = &mut rec.extra {
                 // Its socket may close before it is reported.
                 lent.taken_back = true;
             }
@@ -2218,7 +2276,10 @@ impl Iocp {
                 -err
             }
         };
-        let lent = rec.buffer.take();
+        let lent = match rec.extra {
+            Extra::Lent(lent) => Some(lent),
+            _ => None,
+        };
         if let Some(lent) = &lent {
             self.leave_direct(lent.place);
         }
@@ -2252,7 +2313,7 @@ impl Iocp {
             State::Multi(key) => {
                 // SAFETY: as above.
                 let mut record = unsafe { Box::from_raw(record) };
-                let accepted = record.accepting.is_some().then(|| {
+                let accepted = matches!(record.extra, Extra::Accepting(_)).then(|| {
                     if res < 0 {
                         res
                     } else {
@@ -2265,7 +2326,7 @@ impl Iocp {
                 // the read that follows meets the same error and reports
                 // it.
                 if let Some(res) = accepted {
-                    multi.accepted = Some(res);
+                    multi.came = Came::Result(res);
                 }
                 if let Some(lent) = lent {
                     if !self.buffer_returned(key, record.handle as SOCKET, &lent, res) {
