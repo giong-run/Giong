@@ -88,6 +88,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "acme")]
+pub mod acme;
 mod body;
 mod budget;
 mod chunked;

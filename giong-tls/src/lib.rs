@@ -136,6 +136,7 @@ pub use vault::KeyVault;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::acme::check_hello;
+    pub use crate::acme::order::check_certificate;
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
     pub use crate::pq::{
         check_key_shares, mldsa_signing, mldsa_verify, mlkem1024, mlkem768, p384_signing,
@@ -179,6 +180,10 @@ pub mod sibling {
     /// What giong-http's `acme` feature uses.
     pub mod acme {
         pub use crate::acme::certificates;
+        pub use crate::acme::order::{
+            base64url, certificate_request, dns_name, from_base64url, hmac_sha256,
+            read_certificate, sha256, utc, AccountKey, Issued, Request,
+        };
     }
 }
 

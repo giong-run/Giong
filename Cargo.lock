@@ -565,6 +565,7 @@ dependencies = [
  "futures-util",
  "giong",
  "giong-flate",
+ "giong-json",
  "giong-quic",
  "giong-tls",
  "h3",

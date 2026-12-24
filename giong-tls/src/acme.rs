@@ -10,6 +10,8 @@
 //!
 //! None of this runs for a set made from PEM.
 
+pub(crate) mod order;
+
 use std::borrow::Cow;
 use std::io;
 use std::panic::{RefUnwindSafe, UnwindSafe};
