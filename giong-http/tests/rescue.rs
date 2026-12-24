@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -99,18 +100,10 @@ struct TestServer {
 impl TestServer {
     /// A server with `workers` workers, each serving the same port.
     fn start(kind: DriverKind, workers: usize, server: Server) -> Self {
-        // A port that was free a moment ago: every worker binds it. Not
-        // while another test of this process picks one: it could pick the
-        // same port before these workers hold it, and the workers of two
-        // servers of one process share a port without a word (the process
-        // holds it already), each server then answering some of the
-        // other's connections (#959).
-        static PICKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let picking = PICKING.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // The first worker takes a port the system gives it, the others
+        // share that one. Not a port found free before the workers bind it:
+        // another program, or another test, can take it in between.
+        let port = Arc::new(Mutex::new(None));
         let rt = giong::Builder::new()
             .driver(kind)
             .workers(workers)
@@ -122,21 +115,27 @@ impl TestServer {
         let serving = server.clone();
         let thread = std::thread::spawn(move || {
             rt.run(move |_| {
-                let (tx, server) = (tx.clone(), serving.clone());
+                let (tx, server, port) = (tx.clone(), serving.clone(), port.clone());
                 async move {
-                    let listener = TcpListener::bind(addr).unwrap();
-                    tx.send(()).unwrap();
+                    let listener = {
+                        let mut port = port.lock().unwrap();
+                        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+                        let listener = TcpListener::bind(port.unwrap_or(any)).unwrap();
+                        *port = Some(listener.local_addr().unwrap());
+                        listener
+                    };
+                    tx.send(listener.local_addr().unwrap()).unwrap();
                     server.serve(listener, App).await;
                 }
             })
             .unwrap();
         });
+        let mut addr = None;
         for _ in 0..workers {
-            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            addr = Some(rx.recv_timeout(Duration::from_secs(10)).unwrap());
         }
-        drop(picking);
         Self {
-            addr,
+            addr: addr.expect("a worker"),
             handle,
             thread: Some(thread),
             kind,

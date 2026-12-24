@@ -611,17 +611,23 @@ fn profile_finds_the_busy_task() {
                 giong::yield_now().await;
             }
         });
-        let p = tool(addr, "profile", json!({ "duration_ms": 300 }));
-        let top = &p["total"][0];
-        assert!(
-            top["location"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("{}:{line}:", file!())),
-            "{p}"
+        let here = format!("{}:{line}:", file!());
+        let p = on_a_running_machine(
+            || tool(addr, "profile", json!({ "duration_ms": 300 })),
+            |p| {
+                let top = &p["total"][0];
+                if !top["location"].as_str().unwrap().contains(&here) {
+                    return Err("another task is at the top");
+                }
+                if top["share_of_all_workers"].as_f64().unwrap() <= 0.2 {
+                    return Err("the busy task had little of the workers' time");
+                }
+                if p["workers"][0]["busy"].as_f64().unwrap() <= 0.5 {
+                    return Err("its worker was idle");
+                }
+                Ok(())
+            },
         );
-        assert!(top["share_of_all_workers"].as_f64().unwrap() > 0.2, "{p}");
-        assert!(p["workers"][0]["busy"].as_f64().unwrap() > 0.5, "{p}");
         assert!(p["duration_ms"].as_f64().unwrap() >= 300.0);
         assert!(!handle.is_profiling(), "profiling is turned off again");
         busy.abort();
@@ -1558,6 +1564,58 @@ fn load(
     })
 }
 
+/// The answer of `measure` that `right` finds nothing wrong with.
+///
+/// A machine that stands still while a window is measured adds time that
+/// nothing in the service took, and the answer rightly says so (#1107: on a
+/// macOS runner the slowest requests took 390 ms, 80 of them behind a hold).
+/// A thread that only sleeps is late when the machine is: a window with a
+/// wrong answer is measured again if that thread was late in it, twenty times
+/// at most. (On a processor taken away for half of the time, six windows in
+/// ten have a wrong answer.)
+fn on_a_running_machine(
+    mut measure: impl FnMut() -> Value,
+    right: impl Fn(&Value) -> Result<(), &'static str>,
+) -> Value {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    let late = Arc::new(Mutex::new(Duration::ZERO));
+    let stop = Arc::new(AtomicBool::new(false));
+    let witness = {
+        let (late, stop) = (late.clone(), stop.clone());
+        thread::spawn(move || {
+            const TICK: Duration = Duration::from_millis(10);
+            while !stop.load(Relaxed) {
+                let begun = Instant::now();
+                thread::sleep(TICK);
+                let over = begun.elapsed().saturating_sub(TICK);
+                let mut late = late.lock().unwrap();
+                *late = over.max(*late);
+            }
+        })
+    };
+    let mut windows = 0;
+    let (answer, found) = loop {
+        windows += 1;
+        *late.lock().unwrap() = Duration::ZERO;
+        let answer = measure();
+        let late = *late.lock().unwrap();
+        let found = right(&answer);
+        // A quarter of the shortest wait or hold these tests look for: less
+        // cannot outweigh it.
+        if found.is_ok() || late <= Duration::from_millis(8) || windows == 20 {
+            break (answer, found);
+        }
+        eprintln!("window {windows}: {found:?}, the machine {late:?} late, once more");
+    };
+    stop.store(true, Relaxed);
+    witness.join().unwrap();
+    if let Err(wrong) = found {
+        panic!("{wrong}: {answer}");
+    }
+    answer
+}
+
 /// A one-worker service answering HTTP/1.1 with `handler` on a loopback
 /// port, and an MCP server, until the closure returns.
 ///
@@ -1615,6 +1673,69 @@ fn route<'a>(answer: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no route {name} in {answer}"))
 }
 
+/// Whether a `slow_requests` answer blames the waits for a connection for
+/// the slowest `POST /checkout` requests; otherwise what is wrong with it.
+fn blames_the_pool(answer: &Value) -> Result<(), &'static str> {
+    let check = |right: bool, wrong| if right { Ok(()) } else { Err(wrong) };
+    let checkout = route(answer, "POST /checkout");
+    let verdict = &checkout["verdict"];
+    check(
+        checkout["requests"].as_u64().unwrap() > 50,
+        "few requests were served",
+    )?;
+    check(
+        checkout["p50_ms"].as_f64().unwrap() < 20.0,
+        "half of the requests were slow",
+    )?;
+    check(
+        verdict["cause"] == "pool_wait",
+        "the cause is not pool_wait",
+    )?;
+    check(verdict["confidence"] != "low", "the confidence is low")?;
+    // What the verdict is built from: the phase that grew most from the
+    // faster half to the tail, by the whole 30 ms wait. Not its share
+    // of the excess: a stall of the runner (47 ms on macOS, #387) grows
+    // the tail's query and blocked time too, and with a dozen requests
+    // in the tail it took the share from about 0.95 to 0.67.
+    check(verdict["phase"] == "pool", "the phase is not pool")?;
+    let grew = |phase: &str| {
+        let key = format!("{phase}_ms");
+        checkout["tail"][&key].as_f64().unwrap() - checkout["faster_half"][&key].as_f64().unwrap()
+    };
+    // Most of the 30 ms wait, not all of it: the tail is cut at a
+    // latency bucket, so it also holds a few requests that waited for
+    // no connection and were slow for another reason (a runner stall).
+    // On macOS 116 tail requests averaged 28.6 ms of pool wait, one of
+    // them slow at 63 ms with none. Pool still grew the most of any
+    // phase.
+    check(grew("pool") >= 25.0, "the tail waited little for the pool")?;
+    for phase in [
+        "read", "poll", "query", "upstream", "other", "write", "blocked",
+    ] {
+        check(grew("pool") > grew(phase), "another phase grew more")?;
+    }
+    // The slow request the verdict comes from: the one that waited
+    // longest for a connection. Not necessarily the slowest of all: on a
+    // loaded runner (Windows Server schedules threads in long slices) a
+    // request can be slowest because the system did not run the worker
+    // at all, which no wait explains (as in the blocker test below).
+    let waited = |s: &Value| s["pool"]["longest_ms"].as_f64().unwrap_or(-1.0);
+    let worst = checkout["slowest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .max_by(|a, b| waited(a).total_cmp(&waited(b)))
+        .unwrap();
+    check(
+        worst["pool"]["what"] == "postgres",
+        "the longest wait is not for postgres",
+    )?;
+    check(
+        waited(worst) >= 29.0,
+        "the longest wait for the pool is short",
+    )
+}
+
 #[test]
 fn slow_requests_blame_a_pool_that_makes_requests_wait() {
     use giong::observe::{Route, Wait};
@@ -1653,10 +1774,15 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
         // stall while another task polls is blocked time for every request
         // in flight; at p99 a few stalls of 65 ms (macOS, with timers late
         // too) filled the eleven-request tail and made "worker_blocked" win.
-        let answer = tool(
-            mcp,
-            "slow_requests",
-            json!({ "duration_ms": 1500, "quantile": 0.95 }),
+        let answer = on_a_running_machine(
+            || {
+                tool(
+                    mcp,
+                    "slow_requests",
+                    json!({ "duration_ms": 1500, "quantile": 0.95 }),
+                )
+            },
+            blames_the_pool,
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let served: usize = clients.into_iter().map(|c| c.join().unwrap()).sum();
@@ -1667,53 +1793,11 @@ fn slow_requests_blame_a_pool_that_makes_requests_wait() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
         let checkout = route(&answer, "POST /checkout");
-        assert!(checkout["requests"].as_u64().unwrap() > 50, "{answer}");
         assert!(checkout["p99_ms"].as_f64().unwrap() >= 30.0, "{answer}");
-        assert!(checkout["p50_ms"].as_f64().unwrap() < 20.0, "{answer}");
-        let verdict = &checkout["verdict"];
-        assert_eq!(verdict["cause"], "pool_wait", "{answer}");
-        assert_ne!(verdict["confidence"], "low", "{answer}");
-        // What the verdict is built from: the phase that grew most from the
-        // faster half to the tail, by the whole 30 ms wait. Not its share
-        // of the excess: a stall of the runner (47 ms on macOS, #387) grows
-        // the tail's query and blocked time too, and with a dozen requests
-        // in the tail it took the share from about 0.95 to 0.67.
-        assert_eq!(verdict["phase"], "pool", "{answer}");
-        let grew = |phase: &str| {
-            let key = format!("{phase}_ms");
-            checkout["tail"][&key].as_f64().unwrap()
-                - checkout["faster_half"][&key].as_f64().unwrap()
-        };
-        // Most of the 30 ms wait, not all of it: the tail is cut at a
-        // latency bucket, so it also holds a few requests that waited for
-        // no connection and were slow for another reason (a runner stall).
-        // On macOS 116 tail requests averaged 28.6 ms of pool wait, one of
-        // them slow at 63 ms with none. Pool still grew the most of any
-        // phase.
-        assert!(grew("pool") >= 25.0, "{answer}");
-        for phase in [
-            "read", "poll", "query", "upstream", "other", "write", "blocked",
-        ] {
-            assert!(grew("pool") > grew(phase), "{phase}: {answer}");
-        }
-        assert!(verdict["suggestion"]
+        assert!(checkout["verdict"]["suggestion"]
             .as_str()
             .unwrap()
             .contains("postgres pool"));
-        // The slow request the verdict comes from: the one that waited
-        // longest for a connection. Not necessarily the slowest of all: on a
-        // loaded runner (Windows Server schedules threads in long slices) a
-        // request can be slowest because the system did not run the worker
-        // at all, which no wait explains (as in the blocker test below).
-        let waited = |s: &Value| s["pool"]["longest_ms"].as_f64().unwrap_or(-1.0);
-        let worst = checkout["slowest"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .max_by(|a, b| waited(a).total_cmp(&waited(b)))
-            .unwrap();
-        assert_eq!(worst["pool"]["what"], "postgres", "{answer}");
-        assert!(waited(worst) >= 29.0, "{answer}");
         assert_eq!(checkout["slowest"][0]["protocol"], "http/1.1", "{answer}");
         assert!(answer["summary"]
             .as_str()
@@ -1834,26 +1918,6 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             .map(|_| load(addr, "/fast", Duration::ZERO, stop.clone()))
             .collect();
         let report = load(addr, "/report", Duration::from_millis(100), stop.clone());
-        // A machine that stands still during the window (#1107, a macOS
-        // runner: the slowest requests took 390 ms, 80 of them behind a
-        // hold) adds time no task held, or makes another task's poll the
-        // longest hold, and the answer rightly says so. This thread only
-        // sleeps, so it is late when the machine is: then a window with the
-        // wrong answer is measured again.
-        let late = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let witness = {
-            let (late, stop) = (late.clone(), stop.clone());
-            thread::spawn(move || {
-                const TICK: Duration = Duration::from_millis(10);
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let begun = Instant::now();
-                    thread::sleep(TICK);
-                    let over = begun.elapsed().saturating_sub(TICK);
-                    let mut late = late.lock().unwrap();
-                    *late = over.max(*late);
-                }
-            })
-        };
         thread::sleep(Duration::from_millis(100));
         // The tail is sized to this runner: about 8 requests. The holds
         // delay only the few `/fast` requests in flight when one starts
@@ -1869,33 +1933,24 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
         let rate = FAST_DONE.load(std::sync::atomic::Ordering::Relaxed) - counted;
         let expected = (rate * 5).max(1) as f64;
         let quantile = (1.0 - 8.0 / expected).clamp(0.99, 0.999);
-        let mut windows = 0;
-        let (answer, found) = loop {
-            windows += 1;
-            *late.lock().unwrap() = Duration::ZERO;
-            let answer = tool(
-                mcp,
-                "slow_requests",
-                json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
-            );
-            let late = *late.lock().unwrap();
-            let found = names_the_report(&answer);
-            // A quarter of a hold: less cannot outweigh it.
-            if found.is_ok() || late <= Duration::from_millis(10) || windows == 10 {
-                break (answer, found);
-            }
-            eprintln!("window {windows}: {found:?}, the machine {late:?} late, once more");
-        };
+        let answer = on_a_running_machine(
+            || {
+                tool(
+                    mcp,
+                    "slow_requests",
+                    json!({ "duration_ms": 1500, "route": "/fast", "quantile": quantile }),
+                )
+            },
+            names_the_report,
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in fast {
             c.join().unwrap();
         }
         report.join().unwrap();
-        witness.join().unwrap();
 
         if std::env::var_os("SHOW_ANSWER").is_some() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
-        assert_eq!(found, Ok(()), "window {windows}: {answer}");
     });
 }
