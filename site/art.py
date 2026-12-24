@@ -46,6 +46,81 @@ def svg(h, body, label, name):
             f'{body}</svg>')
 
 
+# ---------------------------------------------------------------- the brand's figures
+# The iron horse and its mane of nine ring segments, redrawn from assets/giong-mark.svg as
+# plain geometry in the logo's own 1024-unit space, and the bamboo of the legend. Colours
+# come from the classes h (horse), m (mane), far and near (bamboo).
+HORSE = ("M736 235 739 368 801 443V467L893 604 864 674H783L724 615 622 591 593 565 591 515Q572 547 565 583"
+         "C640 653 706 748 731 836H330C299 790 292 745 304 697 322 622 396 531 491 463 448 466 405 478 366 495"
+         " 440 405 540 345 652 342ZM701 428 729 468 773 479 770 460Z")
+
+
+def mane(n=9, cx=502.0, cy=557.0, r_out=371.0, r_in=289.0, start=226.0, step=18.4, gap=3.4):
+    """The mane: n segments of a ring, clockwise from the lower left up to the ear."""
+    out = []
+    for i in range(n):
+        a0 = math.radians(start + i * step + gap / 2)
+        a1 = math.radians(start + (i + 1) * step - gap / 2)
+
+        def pt(r, a):
+            return f"{cx + r * math.sin(a):.1f} {cy - r * math.cos(a):.1f}"
+        out.append(f'<path class="m" d="M{pt(r_out, a0)}A{r_out:g} {r_out:g} 0 0 1 {pt(r_out, a1)}'
+                   f'L{pt(r_in, a1)}A{r_in:g} {r_in:g} 0 0 0 {pt(r_in, a0)}Z"/>')
+    return "".join(out)
+
+
+def horse(cls, box, extra=""):
+    return (f'<svg class="{cls}" viewBox="{box}"{extra}>{mane()}'
+            f'<path class="h" fill-rule="evenodd" d="{HORSE}"/></svg>')
+
+
+def mark():
+    """The logo, small: in the header and the footer."""
+    return horse("mark", "112 172 800 760", ' aria-hidden="true"')
+
+
+def steed(label=""):
+    """The horse of the big fields, cut off by their bottom edge."""
+    a11y = f' role="img" aria-label="{html.escape(label)}"' if label else ' aria-hidden="true"'
+    return horse("steed", "115 166 790 670", a11y + ' preserveAspectRatio="xMaxYMax meet"')
+
+
+def _stalk(x, w, lean, bot, top, nodes, cls):
+    """A bamboo stalk from (x, bot) up to `top`, leaning by `lean`, in `nodes` pieces."""
+    out, seg = [], (bot - top) / nodes
+    for j in range(nodes):
+        y0 = bot - j * seg
+        y1 = y0 - seg + 6
+        x0, x1 = x + lean * (bot - y0) / (bot - top), x + lean * (bot - y1) / (bot - top)
+        half = w * (1 - 0.18 * j / nodes) / 2
+        out.append(f"M{x0 - half:.0f} {y0:.0f}L{x1 - half + 1.5:.0f} {y1:.0f}q{half:.0f} -5 {2 * half - 3:.0f} 0"
+                   f"L{x0 + half:.0f} {y0:.0f}q{-half:.0f} 5 {-2 * half:.0f} 0Z")
+    return f'<path class="{cls}" d="{"".join(out)}"/>'
+
+
+def _leaf(x, y, length, angle, cls):
+    n = length
+    return (f'<path class="{cls}" transform="translate({x} {y}) rotate({angle})" d="M0 0C{n * .3:.0f} {-n * .13:.0f} '
+            f'{n * .7:.0f} {-n * .1:.0f} {n} 0 {n * .7:.0f} {n * .06:.0f} {n * .3:.0f} {n * .07:.0f} 0 0Z"/>')
+
+
+def grove(dense=True):
+    """The bamboo behind the horse, on ember. `dense` for the home page, thinner elsewhere."""
+    far = [(905, 30, 34, 5), (1010, 26, 14, 6), (1190, 32, -26, 5), (1375, 28, -40, 6)]
+    near = [(1290, 52, -52, 4), (1455, 46, -34, 4)]
+    if dense:
+        far.insert(0, (690, 24, 26, 6))
+    body = "".join(_stalk(x, w, lean, 760, -30, n, "far") for x, w, lean, n in far)
+    body += "".join(_stalk(x, w, lean, 760, -30, n, "near") for x, w, lean, n in near)
+    leaves = [(1235, 34, 190, 158, "near"), (1238, 30, 150, 118, "near"), (1420, 120, 170, 165, "near"),
+              (1022, 118, 130, 24, "far"), (1022, 118, 110, 62, "far"), (1168, 210, 140, 150, "far")]
+    if dense:
+        leaves += [(940, 250, 130, 200, "far"), (940, 250, 100, 235, "far")]
+    body += "".join(_leaf(*v) for v in leaves)
+    return (f'<svg class="grove" viewBox="0 0 1440 720" preserveAspectRatio="xMaxYMid slice" '
+            f'aria-hidden="true">{body}</svg>')
+
+
 def keyframes(name, points, extra=""):
     """A CSS animation that moves an element through `points` [(percent, x, y), ...]."""
     steps = []

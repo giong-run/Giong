@@ -11,7 +11,7 @@
 //! (default: one per CPU the process may run on).
 //!
 //! The same three routes are implemented by the servers in `bench/`, which is
-//! what the benchmark numbers in the README compare.
+//! what the benchmark numbers in docs/BENCHMARKS.md compare.
 
 use std::cell::RefCell;
 use std::hint::black_box;

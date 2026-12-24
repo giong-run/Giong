@@ -14,9 +14,13 @@ same everywhere.
 | `giong-mark-light.svg` | Mark only, transparent, for light backgrounds |
 | `giong-mark-dark.svg` | Mark on a dark tile |
 | `giong-icon.svg`, `giong-icon-180.png`, `giong-icon-512.png`, `favicon.ico` | App icon, avatar, favicon |
-| `social-preview.png` | GitHub social preview, 1280×640 |
+| `readme-banner.png` | The picture at the top of the README, 1280×420 at twice the size |
+| `readme-results-light.svg`, `readme-results-dark.svg` | The README's results chart; the reader's colour scheme picks one |
+| `social-preview.png` | GitHub social preview and giong.run's link preview, 1280×640 |
 
-The README picks the light or dark logo from the reader's colour scheme.
+`python3 site/readme.py` writes the charts from the numbers in `site/content.py`, and
+`python3 site/readme.py --cards` draws the banner and the social preview with Chromium, in the
+site's fonts and from its drawings.
 
 To use the social preview, upload `social-preview.png` in the repository's
 Settings → General → Social preview.
