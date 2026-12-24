@@ -309,9 +309,9 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   Anthropic's OpenAI compatibility endpoint, which has no caching). The cost: by its
   price list of December 2026, Anthropic charges a prompt written to its cache 1.25
   times the input price and one read from it a tenth to a fortieth, by the model (Claude
-  Opus 5.6: a twentieth). A prompt sent only once is never marked and costs the same; one sent exactly twice costs more with marks than without
-  (the second request writes it and none reads it), and so does the new part of a
-  conversation's last turn.
+  Opus 5.6: a twentieth). A prompt sent only once is never marked and costs the same; one
+  sent exactly twice costs more with marks than without (the second request writes it and
+  none reads it), and so does the new part of a conversation's last turn.
   Measured at the providers' own APIs on 2026-12-20, in tokens at the full input price
   (a cache write counted 1.25 times, a read a tenth; `bench/gateway-cloud-cache.sh`, raw
   data in `bench/results/gateway/2026-12-20-cloud-cache*`). Anthropic, `claude-opus-5-5`:
@@ -435,13 +435,16 @@ or when the realtime lane is cheaper; else a batch.
 
 - **Half the price is not always the lowest one.** Where jobs share a long start and the
   provider's prompt cache is in use, reading it from the cache in the realtime lane can cost
-  less than half. Of 40 such jobs or more, four go realtime first, one after the other, and
-  what the last two cost decides for the rest. Only with a price, and at Anthropic only when
-  the jobs have a `cache_control` or the backend has `cache_hints` (OpenAI's cache is always
-  on). The comparison takes it that a batch reads nothing from the cache. One that reads from
-  it for nearly all of its requests, as in the measurement below, costs less than either: if
-  your batches do (`Report::tokens` of the batch lane shows it), leave out `Model::price`, and
-  every job that may wait goes in a batch. The report then has the tokens, and no cost.
+  less than half. A batch may read from the cache as well, or not: Anthropic calls it best
+  effort. So the run measures both. Of 40 such jobs or more, four go realtime first, one
+  after the other. When the last two cost less than in a batch without the cache, a quarter of
+  the rest (16 to 1,000 jobs) goes in a first batch. The others wait for it and take the lane
+  that cost less, but for those that come to have less than 2 hours left: they go realtime.
+  This is measured only with a price, and at Anthropic only when the jobs have a
+  `cache_control` or the backend has `cache_hints` (OpenAI's cache is always on). It costs
+  time: the jobs take that of two batches in place of one, or of a batch and the realtime
+  lane. Anthropic says that most batches are done within an hour, and none may take more than
+  24. Without a price every job that may wait goes in a batch at once.
 - **The time is kept to.** 30 minutes before the first of its jobs is due, a batch that is not
   done is canceled; the answers it has are taken, and the rest goes realtime.
 - **No batch is sent twice.** The log has a batch before the provider does. When the process

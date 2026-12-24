@@ -9,7 +9,7 @@ What a person writes lives in content.py. Everything the repository already know
 read from it here, so the site follows the project without an edit:
 
     the version and the crates   Cargo.toml files (through scripts/release.py)
-    lines of code                each crate's src/
+    lines of code, tests         each crate's src/ and tests/
     runtime dependencies         [dependencies] of the root Cargo.toml
     the roadmap                  ROADMAP.md
     the release notes            CHANGELOG.md
@@ -21,7 +21,6 @@ Python 3.8 or newer, nothing to install.
 import datetime
 import html
 import json
-import math
 import re
 import subprocess
 import sys
@@ -35,6 +34,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import art  # noqa: E402
 import content as C  # noqa: E402
 import md  # noqa: E402
+import readme as root_readme  # noqa: E402
 import release  # noqa: E402
 
 REPO = "https://github.com/giong-run/Giong"
@@ -57,8 +57,6 @@ def read(rel):
 VERSION = release.workspace_version()
 TAG = "v" + VERSION
 SITE_TAG = TAG          # the header always names the newest release
-# What the site says about platforms follows the released version (content.apply_version).
-C.apply_version(tuple(int(x) for x in VERSION.split("-")[0].split(".")[:3]))
 MINOR = ".".join(VERSION.split(".")[:2])
 # The documentation as released: what `cargo add` installs is what the tag
 # holds, while main may already describe the next version.
@@ -78,11 +76,38 @@ def git(*args):
 TAG_HERE = git("rev-parse", "--verify", "--quiet", TAG + "^{commit}") is not None
 
 
+class Blobs:
+    """Files of any tag, read through one `git cat-file --batch`: a site is a few thousand
+    reads, and a git process for each made the build take minutes."""
+
+    def __init__(self):
+        self.proc, self.seen = None, {}
+
+    def read(self, name):
+        if name not in self.seen:
+            if self.proc is None:
+                self.proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT,
+                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.proc.stdin.write(name.encode("utf-8") + b"\n")
+            self.proc.stdin.flush()
+            head = self.proc.stdout.readline().split()
+            # "<id> blob <size>", or "<name> missing"
+            if len(head) == 3 and head[1] in (b"blob", b"tree", b"commit", b"tag"):
+                data = self.proc.stdout.read(int(head[2]))
+                self.proc.stdout.read(1)
+                self.seen[name] = data.decode("utf-8") if head[1] == b"blob" else None
+            else:
+                self.seen[name] = None
+        return self.seen[name]
+
+
+BLOBS = Blobs()
+
+
 def released(path):
     """`path` as the release tag has it, or None if it has no such file."""
     if TAG_HERE:
-        out = git("show", f"{TAG}:{path}")
-        return None if out is None else out.decode("utf-8")
+        return BLOBS.read(f"{TAG}:{path}")
     f = ROOT / path
     return f.read_text(encoding="utf-8") if f.is_file() else None
 
@@ -113,30 +138,33 @@ def count_lines(d):
     return sum(f.read_text(encoding="utf-8").count("\n") for f in (ROOT / d / "src").rglob("*.rs"))
 
 
+def count_tests(d):
+    """The test functions in a crate's src/ and tests/ (not doctests or fuzz targets)."""
+    return sum(len(re.findall(r"^\s*#\[test\]", f.read_text(encoding="utf-8"), re.M))
+               for part in ("src", "tests") for f in (ROOT / d / part).rglob("*.rs"))
+
+
 def about(n):
     """8,812 -> 'about 8,800'; under 1,000 to the nearest ten."""
     step = 100 if n >= 1000 else 10
     return f"about {round(n / step) * step:,}"
 
 
-def runtime_deps():
-    deps = release.section(read("Cargo.toml"), "dependencies") or ""
-    return [m.group(1) for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=(.*)$", deps, re.M)
-            if "optional = true" not in m.group(2)]
 
-
+# In the order content.py has them (the crate most readers look for first), then the rest.
 CRATES = []
-for _name, _dir in CRATE_DIRS.items():
+_order = {name: n for n, name in enumerate(C.CRATES)}
+for _name, _dir in sorted(CRATE_DIRS.items(), key=lambda c: _order.get(c[0], len(_order))):
     _c = dict(C.CRATES.get(_name, {}))
-    _c.update(name=_name, dir=_dir, lines=count_lines(_dir), description=cargo_field(_dir, "description"))
+    _c.update(name=_name, dir=_dir, lines=count_lines(_dir), tests=count_tests(_dir),
+              description=cargo_field(_dir, "description"))
     _c.setdefault("layer", "more")
     _c.setdefault("short", _c["description"])
     _c.setdefault("lede", _c["description"])
     _c.setdefault("items", [])
     CRATES.append(_c)
 COMING = [dict(v, name=k, coming=True) for k, v in C.COMING.items() if k not in CRATE_DIRS]
-TOTAL_TESTS = sum(c.get("tests", 0) for c in CRATES)
-DEPS = runtime_deps()
+TOTAL_TESTS = sum(c["tests"] for c in CRATES)
 
 
 # ---------------------------------------------------------------- ROADMAP.md
@@ -334,26 +362,6 @@ def shell(src):
     return "\n".join(lines)
 
 
-def ring(lit=14, start=225.0, n=24, gap=3.0, r_out=190.0, r_in=152.0, c=200.0):
-    """The submission ring: n segments, clockwise, the first `lit` of them on.
-    The oldest three wear the fading tones of the mane in the logo."""
-    step = 360.0 / n
-    paths = []
-    for i in range(n):
-        a0 = math.radians(start + i * step + gap / 2)
-        a1 = math.radians(start + (i + 1) * step - gap / 2)
-
-        def pt(r, a):
-            return f"{c + r * math.sin(a):.1f} {c - r * math.cos(a):.1f}"
-        d = (f"M{pt(r_out, a0)}A{r_out:g} {r_out:g} 0 0 1 {pt(r_out, a1)}"
-             f"L{pt(r_in, a1)}A{r_in:g} {r_in:g} 0 0 0 {pt(r_in, a0)}Z")
-        cls = "seg"
-        if i < lit:
-            cls += " on" + (f" a{i + 1}" if i < 3 else "")
-        paths.append(f'<path class="{cls}" d="{d}"/>')
-    return "".join(paths)
-
-
 ICONS = {
     "github": ('<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 '
                '5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-'
@@ -388,11 +396,35 @@ NAV = [("docs", "Docs"), ("crates", "Crates"), ("benchmarks", "Benchmarks"),
        ("roadmap", "Roadmap"), ("releases", "Releases"), ("docs/agent-skill", "Agent skill")]
 
 
-def head_block(eyebrow, h2, lede="", more=None):
-    m = f'<a class="more" href="{more[0]}">{more[1]} <span aria-hidden="true">→</span></a>' if more else ""
-    lede_html = f'<p class="head-lede">{ilm(lede)}</p>' if lede else ""
-    return (f'<header class="head"><div class="head-text"><p class="eyebrow">{eyebrow}</p><h2>{h2}</h2>'
-            f'{lede_html}</div>{m}</header>')
+def apostrophes(text):
+    """The big type shows a straight apostrophe for what it is."""
+    return text.replace("'", "\u2019")
+
+
+def head_block(h2, lede="", more=None):
+    """A band's heading: the claim on the left, one paragraph and a link on the right."""
+    m = f'<a class="more" href="{more[0]}">{more[1]}</a>' if more else ""
+    side = (f'<div class="head-side">{f"<p>{ilm(lede)}</p>" if lede else ""}{m}</div>') if lede or m else ""
+    return f'<header class="head{"" if side else " is-solo"}"><h2>{apostrophes(h2)}</h2>{side}</header>'
+
+
+def terminal(lines, caption="", wrap=True):
+    """A terminal, as text: [(kind, text), ...]. `cmd` gets a prompt; `out`, `note`, `err`
+    and `ok` are output, a comment, what went wrong and what fixes it."""
+    out = []
+    for kind, text in lines:
+        t = html.escape(text.replace("{version}", VERSION), quote=False)
+        if kind == "cmd":
+            out.append(f'<span class="p">$</span> <span class="i">{t}</span>')
+        elif kind == "gap":
+            out.append("")
+        else:
+            cls = {"note": "c", "err": "e", "ok": "ok"}.get(kind)
+            out.append(f'<span class="{cls}">{t}</span>' if cls else t)
+    cap = f"<figcaption>{caption}</figcaption>" if caption else ""
+    body = "\n".join(out)
+    return (f'<figure class="term{" is-wrap" if wrap else ""}">{cap}'
+            f'<pre tabindex="0"><code>{body}</code></pre></figure>')
 
 
 def copy_cmd(ident, cmd):
@@ -401,7 +433,7 @@ def copy_cmd(ident, cmd):
 
 
 # ================================================================ components
-def chart(c, home=False):
+def chart(c):
     rows = []
     for row in c["rows"]:
         if isinstance(row, str):
@@ -419,41 +451,39 @@ def chart(c, home=False):
             f'<li class="{cls}"><span class="bar-name">{C.NAMES[key]}</span>'
             f'<span class="bar-track"><span class="bar-fill" style="--v:{pct(value)}"></span>{rng}</span>'
             f'<span class="bar-val">{label}</span></li>')
-    note = c.get("short", c["note"]) if home else c["note"]
     src = " · ".join(f'<a href="{BLOB}{s}">{s}</a>' for s in c["src"])
     return (f'<figure class="chart" id="{c["id"]}"><figcaption class="chart-head"><h3>{c["title"]}</h3>'
             f'<p class="chart-sub">{ilm(c["sub"])}</p></figcaption>'
             f'<ol class="bars">{"".join(rows)}</ol>'
-            f'<p class="chart-note">{ilm(note)}</p>'
+            f'<p class="chart-note">{ilm(c["note"])}</p>'
             f'<p class="chart-src">{src}</p></figure>')
 
 
 def stack(detail=False):
-    """The crates as layers: what sits on what. New crates find their layer by name."""
+    """The crates, drawn as blocks on plates over io_uring and listed beside the drawing. New
+    crates find their layer by name."""
     by_layer = {}
     for c in CRATES + COMING:
         by_layer.setdefault(c["layer"], []).append(c)
     layers = list(C.LAYERS) + ([("more", "More")] if "more" in by_layer else [])
     rows = []
     for key, label in layers:
-        items = by_layer.get(key)
-        if not items:
-            continue
-        tiles = []
-        for c in items:
-            if c.get("coming"):
-                tiles.append(f'<div class="tile is-coming"><b>{c["name"]}</b><span>{ilm(c["short"])}</span>'
-                             f'<i>on the roadmap</i></div>')
-                continue
-            href = link("crates", c["name"]) if not detail else f"#{c['name']}"
-            tiles.append(f'<a class="tile{" is-runtime" if key == "runtime" else ""}" href="{href}">'
-                         f'<b>{c["name"]}</b><span>{ilm(c["short"])}</span></a>')
-        rows.append(f'<div class="layer is-{key}"><p class="layer-name">{label}</p>'
-                    f'<div class="layer-tiles">{"".join(tiles)}</div></div>')
-    base = ('<div class="layer is-kernel"><p class="layer-name">Linux</p><div class="layer-tiles">'
-            '<div class="kernel"><span>io_uring</span><span>one thread and one ring per core</span>'
-            '<span>kernel 6.0+</span></div></div></div>')
-    return f'<div class="stack">{"".join(rows)}{base}</div>'
+        items = "".join(
+            f'<li><a href="{"#" + c["name"] if detail else link("crates", c["name"])}" data-for="{c["name"]}"><b>{c["name"]}</b>'
+            f'<span>{ilm(c.get("what") or c["short"])}{" (on the roadmap)" if c.get("coming") else ""}</span></a></li>'
+            for c in by_layer.get(key, []))
+        if items:
+            rows.append(f'<div class="stratum"><h3>{label}</h3><ul>{items}</ul></div>')
+    rows.append('<div class="stratum"><h3>Kernel</h3><p><b>io_uring</b><span>one thread and one ring per core; '
+                'epoll, kqueue or IOCP where there is no io_uring</span></p></div>')
+    drawing = art.stack([[c["name"] for c in by_layer[key]] for key, _ in layers if key in by_layer])
+    return f'<div class="stack"><div class="stack-art"><div class="ill-wrap">{drawing}</div></div><div class="strata">{"".join(rows)}</div></div>'
+
+
+def shot(name, width, height, eager=False):
+    """A still of the iron horse, drawn by site/pictures.py."""
+    return (f'<img class="shot" src="{asset(f"assets/{name}.webp")}" width="{width}" height="{height}" alt="" '
+            f'{"fetchpriority=high" if eager else "loading=lazy"} decoding="async">')
 
 
 def code_window(samples, ident="code"):
@@ -468,7 +498,7 @@ def code_window(samples, ident="code"):
         f'<p class="panel-foot">{ilm(s["foot"])}</p></div>'
         for n, s in enumerate(samples))
     return (f'<div class="codewin"><div class="codewin-bar"><div class="tabs" role="tablist" '
-            f'aria-label="Code samples">{tabs}</div><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>'
+            f'aria-label="Code samples">{tabs}</div></div>'
             f'<div class="panels">{panels}</div></div>')
 
 
@@ -488,12 +518,13 @@ def frame(page, title, desc, body, path=""):
     current = ' aria-current="page"'
     nav = "".join(f'<a href="{link(p)}"{current if p == page or (p == "docs" and page.startswith("docs/") and page not in dict(NAV)) else ""}>{label}</a>'
                   for p, label in NAV if p != "docs/agent-skill" or "agent-skill" in VERSION_SLUGS[""])
-    mark = (f'<picture><source media="(prefers-color-scheme: light)" srcset="{asset("assets/giong-mark-light.svg")}">'
-            f'<img src="{asset("assets/giong-mark.svg")}" alt="" width="28" height="28"></picture>')
+    # The other pages open on forged black, which runs up behind the header; a documentation
+    # page keeps its header in view.
+    is_doc = page == "docs" or page.startswith("docs/")
     release_url = link("releases", LATEST["id"]) if LATEST else link("releases")
-    header = f'''<header class="hdr">
+    header = f'''<header class="hdr {"is-sticky" if is_doc else "forge"}">
   <div class="wrap hdr-in">
-    <a class="brand" href="{link("home")}" aria-label="giong, home">{mark}<span>giong</span></a>
+    <a class="brand" href="{link("home")}" aria-label="giong, home">{art.mark()}<span>giong</span></a>
     <nav class="nav" aria-label="Site">{nav}</nav>
     <div class="hdr-side">
       <a class="ver" href="{release_url}" title="Release notes for {SITE_TAG}">{SITE_TAG}</a>
@@ -511,14 +542,13 @@ def frame(page, title, desc, body, path=""):
     </div>
   </div>
 </header>'''
-    mark_sm = mark.replace('width="28" height="28"', 'width="22" height="22"')
     docs_rs = f"https://docs.rs/giong/{VERSION}/giong/"
     footer = f'''<footer class="ftr">
   <div class="wrap">
     <div class="ftr-grid">
       <div class="ftr-brand">
-        <a class="brand" href="{link("home")}" aria-label="giong, home">{mark_sm}<span>giong</span></a>
-        <p>A thread-per-core async runtime for Rust, built on io_uring and made for the code agents write.</p>
+        <a class="brand" href="{link("home")}" aria-label="giong, home">{art.mark()}<span>giong</span></a>
+        <p>The thread-per-core Rust runtime on io_uring, made for the code agents write.</p>
         <p class="ftr-social">
           <a class="icon-btn" href="{REPO}" aria-label="GitHub">{ICONS["github"]}</a>
           <a class="icon-btn" href="{X_URL}" aria-label="X">{ICONS["x"]}</a>
@@ -552,7 +582,6 @@ def frame(page, title, desc, body, path=""):
     </div>
     <div class="ftr-base">
       <span>© 2026 <a href="{AUTHOR_URL}">{AUTHOR}</a> and the giong contributors. MIT or Apache-2.0.</span>
-      <span class="ramp" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     </div>
   </div>
 </footer>'''
@@ -565,7 +594,7 @@ def frame(page, title, desc, body, path=""):
 <title>{html.escape(full_title)}</title>
 <meta name="description" content="{html.escape(desc)}">
 <link rel="canonical" href="{canonical}">
-<meta name="theme-color" content="#0A0C10">
+<meta name="theme-color" content="#07080A">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="giong">
 <meta property="og:title" content="{html.escape(full_title)}">
@@ -574,7 +603,7 @@ def frame(page, title, desc, body, path=""):
 <meta property="og:image" content="{SITE}assets/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="The giong logo: a segmented ember ring">
+<meta property="og:image:alt" content="The iron horse of giong's logo, its mane of nine segments alight: the Rust runtime built for the agent era">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@giongrun">
 <meta name="twitter:title" content="{html.escape(full_title)}">
@@ -586,7 +615,8 @@ def frame(page, title, desc, body, path=""):
 <link rel="icon" href="{asset("assets/favicon.ico")}" sizes="any">
 <link rel="icon" href="{asset("assets/giong-icon.svg")}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="{asset("assets/giong-icon-180.png")}">
-<link rel="preload" href="{asset("fonts/inter-latin.woff2")}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{asset("fonts/archivo-latin.woff2")}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{asset("fonts/be-vietnam-pro-latin-400.woff2")}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{asset("styles.css")}">
 <script>(function(d){{d.classList.add("js");try{{var t=localStorage.getItem("giong-theme");if(t==="light"||t==="dark")d.setAttribute("data-theme",t)}}catch(e){{}}}})(document.documentElement)</script>
 </head>
@@ -597,7 +627,7 @@ def frame(page, title, desc, body, path=""):
 {body}
 </main>
 {footer}
-<script src="{asset("main.js")}" defer></script>
+<script src="{asset("main.js")}" defer></script>{f'<script src="{asset("horse.js")}" defer onerror="document.querySelector(&quot;[data-horse]&quot;).classList.add(&quot;is-still&quot;)"></script>' if page == "home" else ""}
 </body>
 </html>
 '''
@@ -606,7 +636,7 @@ def frame(page, title, desc, body, path=""):
 def json_ld(page, title, desc, url):
     author = {"@type": "Person", "name": AUTHOR, "url": AUTHOR_URL}
     graph = [{
-        "@type": "SoftwareSourceCode", "name": "giong", "description": C.HERO["lede"], "url": SITE,
+        "@type": "SoftwareSourceCode", "name": "giong", "description": C.HERO["about"], "url": SITE,
         "codeRepository": REPO, "programmingLanguage": "Rust", "runtimePlatform": C.RUNTIME_PLATFORM,
         "version": VERSION, "author": author, "maintainer": author,
         "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
@@ -623,16 +653,45 @@ def json_ld(page, title, desc, url):
 
 
 def figures(figs):
-    """Big numbers in a row, the first in ember: [(value, what it counts), ...]."""
-    return ('<div class="rm-figs">' + "".join(
-        f'<div class="rm-fig"><b>{v}</b><span>{ilm(d)}</span></div>' for v, d in figs) + "</div>")
+    """Big numbers in a row: [(value, small unit, headline, text), ...]."""
+    return '<div class="wrap figs">' + "".join(
+        f'<div class="fig-n"><b>{v}{f"<small>{unit}</small>" if unit else ""}</b><h2>{ilm(h)}</h2>'
+        + (f"<p>{ilm(d)}</p>" if d else "") + "</div>" for v, unit, h, d in figs) + "</div>"
 
 
-def page_head(eyebrow, h1, lede, meta="", figs=None):
+def page_head(h1, lede, meta="", figs=None, after=""):
+    """How every page but the home page opens: the horse's head beside the title, then figures."""
     meta_html = f'<p class="page-meta">{meta}</p>' if meta else ""
-    figs_html = figures(figs) if figs else ""
-    return (f'<section class="page-head"><div class="wrap"><p class="eyebrow">{eyebrow}</p>'
-            f'<h1>{h1}</h1><p class="lede">{ilm(lede)}</p>{figs_html}{meta_html}</div></section>')
+    figs_html = f'<div class="page-figs forge">{figures(figs)}</div>' if figs else ""
+    return (f'<section class="page-head forge">{shot("horse-head", 1200, 700, eager=True)}<div class="wrap">'
+            f'<h1>{h1}</h1><p class="lede">{ilm(lede)}</p>{meta_html}</div>{after}</section>{figs_html}')
+
+
+def to_scale():
+    """The home page's figures, each over a drawing in which a mark counts for one."""
+    rate, idle, calls, restarts = C.FIGURES
+    requests, ours, epoll = C.CALLS
+
+    def fig(f, drawing):
+        value, unit, h, text = f
+        return (f'<div class="fig-n"><b>{value}{f"<small>{unit}</small>" if unit else ""}</b><h2>{ilm(h)}</h2>'
+                f'<p>{ilm(text)}</p><div class="draw">{drawing}</div></div>')
+    fields = "".join(
+        f'<div class="field{" is-giong" if who == "giong" else ""}"><p><b>{n:,}</b> {who}</p>{art.dots(n)}</div>'
+        for who, n in C.IDLE_BYTES)
+    top = max(v for _, v, _ in C.WORKERS)
+    lanes = "".join(f'<li{" class=is-giong" if who == "giong" else ""} style="--v:{100 * v / top:.1f}"><span>{who}</span><b>{label}</b></li>'
+                    for who, v, label in C.WORKERS)
+    return f'''<section class="scale forge" aria-label="giong in numbers"><div class="wrap">
+  <div class="sc-bytes">
+    <b class="big">{idle[0]}</b>
+    <div class="fig-side"><h2>{idle[1]} {ilm(idle[2])}</h2><p class="lede">{ilm(idle[3])} One dot is one byte.</p></div>
+    <div class="fields">{fields}</div>
+  </div>
+  {fig(calls, f"<span>{requests} requests on giong, {ours} system calls</span>{art.ticks(ours, epoll, 'lit')}<span>The same on epoll, about {epoll}</span>{art.ticks(epoll, epoll, 'cold')}")}
+  {fig(rate, f'<ul class="lanes">{lanes}</ul>')}
+  {fig(restarts, f"{art.squares(100, 20)}<span>One square is one restart under load</span>")}
+</div></section>'''
 
 
 def source_note(files):
@@ -641,87 +700,55 @@ def source_note(files):
 
 
 # ================================================================ pages
-def scoreboard():
-    """Each giong crate against the Tokio crate it replaces: two bars per row, the
-    longer one full width, and the losses underneath."""
+def scoreboard(full=False):
+    """Each giong crate against the Tokio crate it replaces: two bars per row, the longer
+    one full width, and the losses underneath. `full` names each row's script."""
     sb = C.SCOREBOARD
     rows = []
     for r in sb["rows"]:
         job, ours, theirs, g, o, gl, ol, verdict, unit, src = r[:10]
         lower = len(r) > 10 and r[10] == "lower"
         top = max(g, o)
+
+        def bar(value, label, who, cls=""):
+            return (f'<p class="vs-bar{cls}"><span class="vs-fill" style="--v:{100 * value / top:.1f}"></span>'
+                    f'<b>{label}</b> <span>{ilm(who)}</span></p>')
+        name = "raw results" if src.endswith("README.md") else src
+        source = f' · <a href="{BLOB}{src}">{name}</a>' if full else ""
         rows.append(
-            f'<li class="vs-item{" is-lower" if lower else ""}"><div class="vs-head"><h3>{ilm(job)}</h3>'
-            f'<b class="vs-x">{verdict}</b></div>'
-            f'<p class="vs-bar is-giong"><span class="vs-who">{ilm(ours)}</span>'
-            f'<span class="vs-track"><span class="vs-fill" style="--v:{100 * g / top:.1f}"></span></span>'
-            f'<span class="vs-num">{gl}</span></p>'
-            f'<p class="vs-bar"><span class="vs-who">{ilm(theirs)}</span>'
-            f'<span class="vs-track"><span class="vs-fill" style="--v:{100 * o / top:.1f}"></span></span>'
-            f'<span class="vs-num">{ol}</span></p>'
-            f'<p class="vs-unit">{ilm(unit)} · <a href="{BLOB}{src}">{src}</a></p></li>')
+            f'<li class="vs-item"><div><h3>{ilm(job)}</h3><p class="vs-unit">{ilm(unit)}{source}</p></div>'
+            f'<div class="vs-bars">{bar(g, gl, ours, " is-giong")}{bar(o, ol, theirs)}</div>'
+            f'<p class="vs-x">{verdict}{"<small>less</small>" if lower else ""}</p></li>')
     losses = "".join(f"<li>{ilm(x)}</li>" for x in sb["losses"])
-    return f'''<section class="band" id="versus">
+    tables = "docs/benchmark-tables" if "benchmark-tables" in VERSION_SLUGS[""] else "benchmarks"
+    more_link = (link(tables), "Every table, with its raw output") if full else (link("benchmarks"), "All benchmarks")
+    return f'''<section class="band{"" if full else " band-alt"}" id="versus">
   <div class="wrap">
-    {head_block("head to head", sb["h2"], sb["lede"], (link("docs/benchmark-tables") if "benchmark-tables" in VERSION_SLUGS[""] else link("benchmarks"), "Every table"))}
-    <ol class="vs-grid" data-reveal>{"".join(rows)}</ol>
+    {head_block(sb["h2"], sb["lede"], more_link)}
+    <ol class="vs">{"".join(rows)}</ol>
     <div class="losses"><h3>Where giong loses</h3><ul>{losses}</ul></div>
-    <p class="chart-src">{ilm(sb["foot"])}</p>
+    <p class="foot-note">{ilm(sb["foot"])}</p>
   </div>
 </section>'''
 
 
 def build_band():
-    """The measured build of a small service, typed out in a terminal, and the table."""
+    """The measured build of a small service: the commands, and the table."""
     b = C.BUILD
-    lines = []
-    for kind, text in b["term"]:
-        t = html.escape(text)
-        if kind == "cmd":
-            lines.append(f'<span class="tl" data-cmd><span class="p">$</span> <span class="tl-t">{t}</span></span>')
-        elif kind == "note":
-            lines.append(f'<span class="tl c">{t}</span>')
-        elif kind == "ok":
-            lines.append(f'<span class="tl ok">{t}</span>')
-        else:
-            lines.append(f'<span class="tl">{t}</span>')
     rows = "".join(
         f'<li><span class="bd-what">{ilm(w)}</span>'
-        f'<span class="bd-bars"><span class="bd-bar is-giong" style="--v:{100 * gv / max(gv, av):.1f}"><i>{g}</i></span>'
-        f'<span class="bd-bar" style="--v:{100 * av / max(gv, av):.1f}"><i>{a}</i></span></span></li>'
+        f'<span class="bd-bars"><span class="bd-bar is-giong" style="--v:{100 * gv / max(gv, av):.1f}"><i>{g}<span class="vh"> giong-web</span></i></span>'
+        f'<span class="bd-bar" style="--v:{100 * av / max(gv, av):.1f}"><i>{a}<span class="vh"> axum</span></i></span></span></li>'
         for w, g, a, gv, av in b["rows"])
-    return f'''<section class="band band-alt" id="build">
+    return f'''<section class="band" id="build">
   <div class="wrap build">
-    {head_block("build", b["h2"], b["lede"])}
-    <figure class="term term-typed" id="typed">
-      <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>a checkout of giong</span></div>
-      <pre><code>{"".join(lines)}</code></pre>
-    </figure>
+    {head_block(b["h2"], b["lede"])}
+    {terminal(b["term"], "a checkout of giong")}
     <div class="bd">
-      <p class="bd-key"><span class="is-giong">giong-web</span><span>axum + tokio + tower-http</span><span class="bd-low">lower is better</span></p>
-      <ul class="bd-rows" data-reveal>{rows}</ul>
-      <p class="chart-src">{ilm(b["foot"])} <a href="{BLOB}{b["src"]}">{b["src"]}</a></p>
+      <p class="bd-key" aria-hidden="true"><span class="is-giong">giong-web</span><span>axum + tokio + tower-http</span><span class="bd-low">lower is better</span></p>
+      <ul class="bd-rows">{rows}</ul>
+      <p class="chart-src">{ilm(b["foot"])} <a href="{BLOB}{b["src"]}">Raw output</a></p>
     </div>
-  </div>
-</section>'''
-
-
-def devkit_band():
-    """The giong command on the home page, once a release has it: three steps and a fact."""
-    if not any(e[0] == "cli" for e in DOCS):
-        return ""
-    d = C.DEVKIT
-    steps = "".join(
-        f'<article class="nx nx-mini dk-step"><header class="nx-top"><span class="nx-badge">{n + 1}</span>'
-        f'<b class="nx-ver">{html.escape(title)}</b></header>{copy_cmd(f"dk-{n}", cmd)}'
-        f'<p class="nx-line">{ilm(text)}</p></article>'
-        for n, (title, cmd, text) in enumerate(d["steps"]))
-    facts = "".join(f'<li><span>{ilm(t)}</span></li>' for t in d["facts"])
-    return f'''<section class="band" id="devkit">
-  <div class="wrap">
-    {head_block("dev kit", d["h2"], d["lede"], (link("docs/cli"), "Every command"))}
-    <div class="nexts nexts-3">{steps}</div>
-    <ul class="nx-points dk-facts">{facts}</ul>
   </div>
 </section>'''
 
@@ -740,227 +767,126 @@ def devkit_bench():
             f'<div class="table-scroll" tabindex="0" role="region" aria-label="{html.escape(t["title"])}">'
             f'<table class="cmp"><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
             f'<p class="chart-src">Method and raw data: <a href="{BLOB}{t["src"]}">{t["src"]}</a></p>')
-    return f'''<section class="band" id="devkit"><div class="wrap dk-bench">
-  {head_block("dev kit", d["h2"], d["lede"])}
+    return f'''<section class="band band-alt" id="devkit"><div class="wrap dk-bench">
+  {head_block(d["h2"], d["lede"])}
   {"".join(blocks)}
 </div></section>'''
 
 
-def next_band():
-    """Where the next releases are going: the first milestones that have not shipped."""
-    ahead = [m for m in MILESTONES if m["state"] != "done" and m["ver"]][:4]
-    if not ahead:
-        return ""
-    n = C.NEXT
-    cards = []
-    for m in ahead:
-        kind, badge = ms_kind(m)
-        pts = "".join(f'<li class="is-{k}">{ICONS["spark"] if k == "section" else ""}<span>{t}</span></li>'
-                      for k, t in ms_points(m, 2))
-        cards.append(
-            f'<a class="nx nx-mini is-{kind}" href="{link("roadmap", m["id"])}">'
-            f'<header class="nx-top"><span class="nx-badge">{badge}</span><b class="nx-ver">{ms_label(m)}</b></header>'
-            f'<h3>{ms_name(m)}</h3><p class="nx-line">{ms_tagline(m)}</p><ul class="nx-points">{pts}</ul></a>')
-    return f'''<section class="band" id="next">
-  <div class="wrap">
-    {head_block("roadmap", n["h2"], n["lede"], (link("roadmap"), "The whole roadmap"))}
-    <div class="nexts nexts-4">{"".join(cards)}</div>
-  </div>
-</section>'''
-
-
 def home():
-    t = C.HERO
-    sys_rows = {r[0]: r for r in next(c for c in C.CHARTS if c["id"] == "syscalls")["rows"] if not isinstance(r, str)}
-    marks_e = "".join('<i class="on"></i>' if n < 14 else "<i></i>" for n in range(20))
-    marks_g = '<i class="on"></i>' + "<i></i>" * 19
-    announce = ""
-    if LATEST:
-        name = milestone_name(LATEST["version"])
-        # One line at every width: the version never shrinks, a long release name ends in
-        # an ellipsis (the full text stays in the title), the date drops on small screens.
-        label = f'giong {LATEST["version"]}' + (f' “{name}”' if name else "") + " is out"
-        name_html = f'<span class="announce-name">{html.escape(name)}</span>' if name else ""
-        announce = (f'<a class="announce" href="{link("releases", LATEST["id"])}" title="{html.escape(label)}"><b>New</b>'
-                    f'<span class="announce-ver">giong {LATEST["version"]} is out</span>{name_html}'
-                    f'<span class="announce-date">{nice_date(LATEST["date"])}</span>'
-                    f'<span class="announce-go" aria-hidden="true">→</span></a>')
-    stats = [
-        (sys_rows["giong"][2], f"system calls per request on `/json`; raw Tokio makes {sys_rows['tokio'][2]}"),
-        (str(len(CRATES)), "crates on one version: the runtime and what a service needs on top"),
-        (str(ERROR_COUNT), "error codes, each with the cause, the fix and a page of its own"),
-        (f"{TOTAL_TESTS:,}", "tests, run on three io_uring setups, on epoll and on real 5.15, 6.0 and 6.1 kernels"),
-    ]
-    stats_html = "".join(f'<div class="stat"><b>{v}</b><span>{ilm(d)}</span></div>' for v, d in stats)
-    drawn = {"One syscall per tick": art.syscalls, "Idle connections hold no buffer": art.buffers,
-             "Cancel safe by construction": art.cancel, "Shared nothing": art.cores}
+    t, st, a = C.HERO, C.START, C.AGENTS
+    notes = "".join(f"<li>{ilm(x)}</li>" for x in st["notes"])
+    points = "".join(f"<li><h3>{h}</h3><p>{ilm(p)}</p></li>" for h, p in a["points"])
     how = "".join(
-        f'<article class="how-card"><div class="ill-wrap">{drawn[h]()}</div>'
-        f'<div class="how-text"><p class="tag">{tag}</p><h3>{h}</h3><p>{ilm(p)}</p></div></article>'
-        for tag, h, p in C.PILLARS if h in drawn)
-    pillars = "".join(
-        f'<article class="pillar"><p class="tag">{tag}</p><h3>{h}</h3><p>{ilm(p)}</p></article>'
-        for tag, h, p in C.PILLARS if h not in drawn)
-    charts = "".join(chart(c, home=True) for c in C.CHARTS if c.get("home"))
-    a = C.AGENTS
-    points = "".join(f'<li><h3>{h}</h3><p>{ilm(p)}</p></li>' for h, p in a["points"])
-    m = C.MCP
-    mcp_steps = "\n".join(f'<span class="c"># {i}. {html.escape(h)}</span>\n'
-                          + ("" if cmd.startswith("let ") else '<span class="p">$</span> ')
-                          + html.escape(cmd) + "\n"
-                          for i, (h, cmd) in enumerate(m["setup"], 1))
-    mcp_tools = "".join(f'<li><h3><code>{h}</code></h3><p>{ilm(p)}</p></li>' for h, p in m["tools"])
+        f'<article class="how-item"><div class="ill-wrap">{getattr(art, drawing)()}</div>'
+        f'<div class="how-text"><h3>{apostrophes(h)}</h3><p>{ilm(p)}</p></div></article>' for drawing, h, p in C.HOW)
     checked = "".join(f"<li>{ilm(x)}</li>" for x in C.CHECKED)
     not_yet = "".join(f"<li>{ilm(x)}</li>" for x in C.NOT_YET)
-    body = f'''<section class="hero">
-  <div class="wrap hero-grid">
-    <div class="hero-copy">
-      {announce}
-      <h1>{t["h1"]}</h1>
-      <p class="lede">{ilm(t["lede"])}</p>
-      <div class="cta">
-        <a class="btn btn-main" href="{link("docs")}">Get started</a>
-        <a class="btn" href="{link("benchmarks")}">See the benchmarks</a>
-      </div>
-      {copy_cmd("hero-cmd", C.DEVKIT["hero"] if any(e[0] == "cli" for e in DOCS) else "cargo add giong")}
-      <p class="meta"><span>{C.RUNTIME_PLATFORM}</span><span>Rust 1.80+</span><span>MIT or Apache-2.0</span></p>
+    words = {n: w for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                                        "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+    count = words.get(len(CRATES), str(len(CRATES))).capitalize()
+    body = f'''<section class="hero forge" id="hero">
+  <div class="wrap">
+    <h1>{t["h1"]}</h1>
+    <p class="lede">{ilm(t["lede"])}</p>
+    {copy_cmd("hero-cmd", t["install"])}
+    <div class="cta">
+      <a class="btn btn-main" href="{link("docs")}">Get started</a>
+      <a class="btn" href="{link("benchmarks")}">See the benchmarks</a>
     </div>
-    <figure class="tick" id="tick" data-unit1="syscall this tick" data-unitn="syscalls this tick">
-      <div class="tick-ring" role="img" aria-label="Illustration: the operations of one turn of the event loop enter the kernel in one system call.">
-        <svg viewBox="0 0 400 400" aria-hidden="true">{ring()}</svg>
-        <div class="tick-core" aria-hidden="true">
-          <span class="tick-ops"><b data-ops>14</b> operations queued</span>
-          <span class="tick-num" data-sys>1</span>
-          <span class="tick-unit" data-unit>syscall this tick</span>
-        </div>
-      </div>
-      <div class="vs" aria-hidden="true">
-        <div class="vs-row is-giong"><span>giong</span><span class="vs-marks" data-marks-giong>{marks_g}</span><b data-n-giong>1</b></div>
-        <div class="vs-row"><span>epoll style</span><span class="vs-marks" data-marks-epoll>{marks_e}</span><b data-n-epoll>14</b></div>
-      </div>
-      <figcaption>One turn of the event loop, drawn to explain the mechanism.</figcaption>
-    </figure>
+  </div>
+  <div class="steed" data-horse><img src="{asset("assets/horse.webp")}" width="1200" height="1000" loading="lazy" alt="The iron horse of the legend of Thánh Gióng, its mane a ring of nine glowing segments"></div>
+  <div class="tick"><div class="wrap">
+    <p>The mane is the event loop, slowed down: nine operations queue up, and one system call sends them all.</p>
+    <div class="is-giong"><b data-ops>9</b> <span>operations queued</span></div>
+    <div class="is-giong"><b data-sys>1</b> <span>system calls: giong</span></div>
+    <div><b data-epoll>9</b> <span>system calls: epoll</span></div>
+  </div></div>
+</section>
+
+{to_scale()}
+
+<section class="band" id="start">
+  <div class="wrap start-grid">
+    <div class="start-copy">
+      <h2>{st["h2"]}</h2>
+      <p class="lede">{ilm(st["lede"])}</p>
+      <ul class="notes">{notes}</ul>
+      <a class="more" href="{link("docs")}">The whole walk-through</a>
+    </div>
+    {terminal(st["term"], "a new project, start to finish")}
   </div>
 </section>
-
-<section class="stats-band" aria-label="giong in numbers">
-  <div class="wrap stats">{stats_html}</div>
-</section>
-
-{devkit_band()}
 
 {scoreboard()}
 
-{build_band()}
-
-<section class="band" id="agents">
-  <div class="wrap agents">
-    {head_block("agent-first", a["h2"], a["lede"])}
-    <div class="agents-side">
-      <figure class="term">
-        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>cargo run</span></div>
-        <pre><code><span class="p">$</span> cargo run
-<span class="c">   Running `target/debug/shop`</span>
-Error: <span class="e">{html.escape(a["error"].replace("{version}", VERSION))}</span></code></pre>
-      </figure>
-      <div class="files">
-        <a href="{BLOB}AGENTS.md"><b>AGENTS.md</b><span>how to build, test and change giong</span></a>
-        <a href="{asset("llms.txt")}"><b>llms.txt</b><span>where a model finds the docs</span></a>
-        <a href="{link("docs", "errors")}"><b>{ERROR_COUNT} error codes</b><span>each with a page: cause and fix</span></a>
-      </div>
+<section class="band forge" id="agents">
+  <div class="wrap">
+    {head_block(a["h2"], a["lede"], (link("docs", "errors"), f"All {ERROR_COUNT} error codes"))}
+    <div class="duo">
+      {terminal(a["check"], "before the change ships")}
+      {terminal(a["ask"], "while the service runs")}
     </div>
-    <ol class="points points-5">{points}</ol>
+    <ul class="rows">{points}</ul>
   </div>
 </section>
 
-<section class="band band-alt" id="mcp">
-  <div class="wrap agents">
-    {head_block("giong-mcp", m["h2"], m["lede"], (f"{BLOB}giong-mcp/README.md", "giong-mcp README"))}
-    <div class="agents-side">
-      <figure class="term">
-        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>three steps</span></div>
-        <pre><code>{mcp_steps}</code></pre>
-      </figure>
-      <figure class="term">
-        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>overview → warnings</span></div>
-        <pre><code><span class="e">{html.escape(m["warning"])}</span></code></pre>
-      </figure>
-    </div>
-    <ol class="points {'points-3' if len(m['tools']) % 3 == 0 else 'points-5'}">{mcp_tools}</ol>
-    <p class="head-lede mcp-foot">{ilm(m["foot"])}</p>
-  </div>
-</section>
-
-<section class="band" id="why">
+<section class="band band-alt" id="code">
   <div class="wrap">
-    {head_block("why giong", "Built around the kernel's own queue",
-                "giong commits to io_uring and to one thread per core, and to nothing else. These are the six things that buys.")}
-    <div class="how">{how}</div>
-    <div class="pillars pillars-2">{pillars}</div>
-  </div>
-</section>
-
-<section class="band band-alt" id="stack">
-  <div class="wrap">
-    {head_block("the stack", "A whole service, without Tokio underneath",
-                f"{len(CRATES)} crates, one version number. The runtime at the bottom, and every layer a service needs on top of it, written for it.",
-                (link("crates"), "All crates"))}
-    {stack()}
-  </div>
-</section>
-
-<section class="band" id="code">
-  <div class="wrap">
-    {head_block("code", "What the code looks like",
-                "Plain `async fn`s and a builder. No macros. Every worker binds its own listener on the same port and the kernel spreads connections across cores.",
-                (link("docs"), "Get started"))}
+    {head_block("Plain functions, no macros",
+                "A handler is an `async fn`, and a builder starts one worker per core. Each worker binds its own "
+                "listener on the same port, and the kernel spreads the connections.",
+                (link("docs", "first"), "A first server"))}
     {code_window(C.CODE)}
   </div>
 </section>
 
-<section class="band band-alt" id="numbers">
+<section class="band" id="how">
   <div class="wrap">
-    {head_block("benchmarks", "Measured, with the script next to every number",
-                "One core per server, loopback, medians of five rounds on a 4-vCPU virtual machine. Small responses at 50 connections are a tie with tuned Monoio and raw Tokio; these charts show where the design does pay off.",
-                (link("benchmarks"), "All results and caveats"))}
-    <div class="charts charts-3">{charts}</div>
+    {head_block("Built around the kernel's own queue",
+                "giong commits to io_uring and to one thread per core. These are the four things that buys.")}
+    <div class="how">{how}</div>
   </div>
 </section>
 
-<section class="band band-alt" id="status">
+<section class="band forge" id="stack">
   <div class="wrap">
-    {head_block("status", "Where giong stands",
-                f"Version {MINOR} is complete enough to write real services, and it is checked hard. It is also young, tuned for Linux first, and narrow on purpose.",
-                (link("docs", "limits"), "When giong is the wrong choice"))}
+    {head_block(f"{count} crates, one version, no\u00a0Tokio underneath",
+                "The runtime at the bottom and every layer a service needs on top of it, each written for "
+                "it. Take one crate or take them all.", (link("crates"), "What each crate does"))}
+    {stack()}
+  </div>
+</section>
+
+<section class="band" id="status">
+  <div class="wrap">
+    {head_block("Checked hard, and still young",
+                f"Version {MINOR} is complete enough to write real services. This is what stands behind it, "
+                "and what does not yet.", (link("docs", "limits"), "When giong is the wrong choice"))}
     <div class="status">
-      <div><h3>Checked</h3><ul class="checks">{checked}</ul></div>
-      <div><h3>Not yet</h3><ul class="gaps">{not_yet}</ul></div>
+      <div><h3>Checked</h3><ul>{checked}</ul></div>
+      <div><h3>Not yet</h3><ul>{not_yet}</ul></div>
     </div>
   </div>
 </section>
 
-{next_band()}
-
-<section class="band start-band">
-  <div class="wrap start">
-    <div>
-      <p class="eyebrow">get started</p>
-      <h2>Start with one command</h2>
-      <p class="head-lede">The crates are on crates.io. Add the runtime, then the layers you need.</p>
-      <div class="start-cmds">{copy_cmd("start-cmd", "cargo add giong giong-web")}</div>
+<section class="last forge">
+  {shot("horse-eye", 1500, 900)}
+  <div class="wrap">
+    <h2>Silent for three years, then a giant</h2>
+    <div class="last-act">
+      <p class="legend">Thánh Gióng, the child of Vietnamese legend, did not speak until his country needed him.
+      Then he rose a giant on an iron horse. giong costs next to nothing while idle, and uses every core the
+      moment load arrives.</p>
+      {copy_cmd("last-cmd", "giong new api")}
       <div class="cta">
-        <a class="btn btn-main" href="{link("docs")}">Read the guide</a>
-        <a class="btn" href="{docs_rs_link()}">API reference</a>
+        <a class="btn btn-main" href="{link("docs")}">Get started</a>
         <a class="btn" href="{REPO}">{ICONS["github"]}<span>Star on GitHub</span></a>
       </div>
     </div>
-    <p class="legend">Named after <strong>Thánh Gióng</strong>, the child of Vietnamese legend who lay
-    silent for three years and then rose a giant. giong costs next to nothing while idle and uses
-    every core the moment load arrives.</p>
   </div>
 </section>'''
-    return frame("home", "giong: the Rust async runtime built for the agent era",
-                 C.HERO["lede"], body)
+    return frame("home", "giong: the Rust async runtime built for the agent era", C.HERO["about"], body)
 
 
 def docs_rs_link(name="giong"):
@@ -1197,7 +1123,9 @@ def doc_sidebar(current):
         groups.setdefault(e[4], []).append(e)
     parts = []
     for g in C.DOC_GROUPS:
-        items = groups.get(g)
+        # The page of each giong command is listed only among the commands: the menu stays
+        # short enough to show every group at once, and the overview links them all.
+        items = [e for e in groups.get(g, []) if not e[0].startswith("cli/") or current.startswith("cli")]
         if not items:
             continue
         links = "".join(
@@ -1205,7 +1133,9 @@ def doc_sidebar(current):
             f'{html.escape(e[1])}</a>' for e in items)
         parts.append(f'<div class="side-group"><p>{g}</p>{links}</div>')
     inner = "".join(parts)
-    return (f'<nav class="side" aria-label="Documentation"><details class="side-menu" open>'
+    # Folded on a phone before the first paint, so that the page does not jump.
+    fold = '<script>if (matchMedia("(max-width: 860px)").matches) document.currentScript.parentNode.open = false</script>'
+    return (f'<nav class="side" aria-label="Documentation"><details class="side-menu" open>{fold}'
             f'<summary>Documentation</summary><div class="side-links">{inner}</div></details></nav>')
 
 
@@ -1256,7 +1186,7 @@ def doc_page(entry):
     body = f'''<div class="wrap docs-layout">
   {doc_sidebar(slug)}
   <article class="doc-page prose">
-    <header class="doc-head"><p class="eyebrow">{group}</p><h1>{html.escape(title)}</h1>{lede_html}
+    <header class="doc-head"><p class="crumb">{group}</p><h1>{html.escape(title)}</h1>{lede_html}
       <div class="doc-bar">{version_menu(slug)}{doc_actions(slug, title, "md-prompt", "md-page")}</div>{meta}</header>
     {extra}{intro_html}{"".join(sections)}
     <p class="src-note">giong {VERSION} · from <a href="{REL_BLOB}{path}">{path}</a> at {TAG}</p>
@@ -1295,6 +1225,7 @@ def skill_install():
     <button class="btn" type="button" data-md="md-skill" data-done="copied">Copy SKILL.md</button>
     <button class="btn" type="button" data-md="md-skill-prompt" data-done="copied">Copy prompt</button>
   </div>
+  <h2>Install it</h2>
   <div class="skill-grid">
     <div><h3>Claude Code, for every project</h3>
       <div class="code-copy"><pre class="code" tabindex="0"><code id="skill-user">{shell(s["claude_user"])}</code></pre>
@@ -1304,7 +1235,7 @@ def skill_install():
       <button class="copy" type="button" data-copy="skill-project" data-done="copied">copy</button></div>
       <p class="hint">Commit <code>.claude/skills/giong/</code> so every agent on the repository has it.</p></div>
     <div><h3>Other agents</h3><p>{ilm(s["other"])}</p></div>
-    <div><h3>What is inside</h3><pre class="code sm"><code>{html.escape(tree)}</code></pre>
+    <div><h3>What is inside</h3><pre class="code sm" tabindex="0"><code>{html.escape(tree)}</code></pre>
       <p class="hint">Built from giong {VERSION}; download it again after an upgrade.</p></div>
   </div>
   {md_script("md-skill", SKILL_MD)}
@@ -1435,10 +1366,10 @@ def old_index():
                + "".join(f"- [{e[1]}]({SITE}{md_file(e[0])}): {re.sub(r'[`*]', '', e[5])}\n"
                          for e in DOCS if e[0] != "get-started"))
     body = (f'<div class="wrap docs-layout">{doc_sidebar("get-started")}'
-            f'<article class="doc-page"><header class="doc-head"><p class="eyebrow">docs · {TAG}</p>'
+            f'<article class="doc-page"><header class="doc-head"><p class="crumb">Documentation of {TAG}</p>'
             f'<h1>giong {DOC_PREFIX} documentation</h1><p class="lede">{ilm(lede)}</p>'
             f'<div class="doc-bar">{version_menu("get-started")}</div></header>'
-            f'{version_banner("get-started")}<div class="doc"><section class="md-sec">{cards}</section></div>'
+            f'{version_banner("get-started")}<div class="doc"><section class="md-sec"><h2>Pages</h2>{cards}</section></div>'
             f'</article></div>')
     page = frame(doc_page_name("get-started"), f"Docs {DOC_PREFIX}",
                  f"The giong {DOC_PREFIX} documentation: every crate and guide as released in {TAG}.",
@@ -1483,12 +1414,12 @@ def docs():
     http = next(s for s in C.CODE if s["crate"] == "giong-http")
     examples = "".join(
         f'<article class="ex"><h3><a href="{BLOB}examples/{name}.rs">examples/{name}.rs</a></h3>'
-        f'<p>{ilm(desc)}</p><pre class="code sm"><code>{html.escape(cmd)}'
+        f'<p>{ilm(desc)}</p><pre class="code sm" tabindex="0"><code>{html.escape(cmd)}'
         + (f'\n<span class="c">{html.escape(then)}</span>' if then else "")
         + "</code></pre></article>" for name, desc, cmd, then in C.EXAMPLES)
     folder, sdesc, scmd = C.SERVICE
     examples = (f'<article class="ex"><h3><a href="{TREE}examples/{folder}">examples/{folder}/</a></h3>'
-                f'<p>{ilm(sdesc)}</p><pre class="code sm"><code>{html.escape(scmd)}</code></pre></article>') + examples
+                f'<p>{ilm(sdesc)}</p><pre class="code sm" tabindex="0"><code>{html.escape(scmd)}</code></pre></article>') + examples
     groups = {}
     for e in DOCS:
         if e[0] != "get-started":
@@ -1507,7 +1438,7 @@ def docs():
         f'<a class="api" href="https://docs.rs/{c["name"]}/{VERSION}"><b>{c["name"]}</b><span>{ilm(c["short"])}</span></a>'
         for c in CRATES if not c.get("binary"))
     errs = "".join(
-        f'<details class="errs"{" open" if n == 0 else ""}><summary><b>{html.escape(g["name"])}</b>'
+        f'<details class="errs"{" open" if n == 0 else ""}><summary><b>{ilm(g["name"])}{" (not published yet)" if g["name"] == "giong-durable" else ""}</b>'
         f'<span>{len(g["rows"])} code{"" if len(g["rows"]) == 1 else "s"}</span></summary><table><tbody>'
         + "".join(f'<tr><td><a href="{doc_link(r["file"], "docs/errors")}">{r["code"]}</a></td>'
                   f'<td><code>{html.escape(r["variant"])}</code></td><td>{ilm(r["meaning"])}</td></tr>'
@@ -1516,7 +1447,8 @@ def docs():
     limits = "".join(f'<article class="limit"><h3>{h}</h3><p>{ilm(p)}</p></article>' for h, p in C.LIMITS)
     elsewhere = "".join(f"<p>{ilm(p)}</p>" for p in C.ELSEWHERE)
     faq = "".join(f'<details class="qa"><summary>{q}</summary><p>{ilm(a)}</p></details>' for q, a in C.FAQ)
-    install = "cargo add giong\ncargo add giong-web serde --features serde/derive   # routing, middleware, JSON"
+    install = ("cargo add giong giong-http                    # the first server below\n"
+               "cargo add giong-web serde --features serde/derive,giong-web/serde   # routing, middleware, JSON")
     err_sample = C.AGENTS["error"].replace("{version}", VERSION)
     doc_list_md = "".join(
         f"\n### {g}\n\n" + "".join(f"- [{e[1]}]({SITE}{md_file(e[0])}): {re.sub(r'[`*]', '', e[5])}\n"
@@ -1585,7 +1517,7 @@ def docs():
         ("errors", "Error codes",
          "<p>Every error giong raises starts with a code, says what went wrong and how to fix it, and "
          f"links to its page. {ERROR_COUNT} codes so far. Match on <code>giong::error::code(&amp;err)</code>, "
-         f'never on the message.</p><pre class="code sm"><code>{html.escape(err_sample)}</code></pre>{errs}'
+         f'never on the message.</p><pre class="code sm" tabindex="0"><code>{html.escape(err_sample)}</code></pre>{errs}'
          f'<p class="src-note">{source_note(["docs/errors/README.md"])}</p>',
          "Every error giong raises starts with a code, says what went wrong and how to fix it, and links "
          f"to its page. Match on `giong::error::code(&err)`, never on the message.\n\n```text\n{err_sample}\n```\n\n"
@@ -1628,7 +1560,7 @@ def docs():
     scripts.append(md_script("md-prompt", prompt_for("giong", SITE + md_file("get-started"), page_md)))
     toc_html = "".join(f'<a href="#{i}">{h}</a>' for i, h, _, _ in secs)
     body = (f'<div class="wrap docs-layout">{doc_sidebar("get-started")}'
-            f'<article class="doc-page"><header class="doc-head"><p class="eyebrow">docs · {TAG}</p>'
+            f'<article class="doc-page"><header class="doc-head"><p class="crumb">Documentation of {TAG}</p>'
             f'<h1>Get started with giong</h1><p class="lede">{ilm(lede)}</p>'
             f'<div class="doc-bar">{version_menu("get-started")}'
             f'{doc_actions("get-started", "giong", "md-prompt", "md-page")}</div></header>'
@@ -1644,7 +1576,7 @@ def crate_versus(name):
     """The head-to-head rows of a crate, from the home page's table."""
     rows = []
     for r in C.SCOREBOARD["rows"]:
-        job, ours, theirs, verdict = r[0], r[1], r[2], r[7]
+        job, ours, theirs, verdict = r[0], r[1], r[2], r[7] + (" less" if r[-1] == "lower" else "")
         if name in [o.split("::")[0] for o in ours.split(" + ")]:
             rows.append(f'<li><b>{verdict}</b><span>against {ilm(theirs)} · {ilm(job)}</span></li>')
     return f'<ul class="crate-vs">{"".join(rows)}</ul>' if rows else ""
@@ -1655,8 +1587,8 @@ def crates():
     for c in CRATES:
         items = "".join(f"<li>{ilm(x)}</li>" for x in c["items"])
         facts = [f"<b>{about(c['lines'])}</b> lines"]
-        if c.get("tests"):
-            facts.append(f"<b>{c['tests']}</b> tests")
+        if c["tests"]:
+            facts.append(f"<b>{c['tests']:,}</b> tests")
         if c.get("fact"):
             facts.append(ilm(c["fact"]))
         sections.append(
@@ -1675,15 +1607,16 @@ def crates():
             f'<div class="crate-main"><p class="crate-lede">{ilm(c["short"])}</p>'
             f'<p class="crate-facts"><a href="{link("roadmap")}">See the roadmap</a></p></div></article>')
     total_lines = sum(c["lines"] for c in CRATES)
-    figs = [(str(len(CRATES)), "crates on one version number"),
-            (about(total_lines).replace("about ", "~"), "lines of Rust, counted from the sources"),
-            (f"{TOTAL_TESTS:,}", "tests"),
-            ("3", "dependencies of the runtime crate at most, on any system")]
-    body = f'''{page_head("crates", f"{len(CRATES)} crates, <em>one version</em>",
-                          f"Version {VERSION} of each. The runtime at the bottom, and the layers a service needs on top of it, each written for giong rather than wrapped around a Tokio crate, and each measured against the crate it replaces.",
-                          "Line counts are read from the sources when the site is built.", figs)}
-<section class="band band-tight"><div class="wrap">{stack(detail=True)}</div></section>
-<section class="band band-alt"><div class="wrap crate-list">{"".join(sections)}</div></section>'''
+    figs = [(f"{total_lines / 1000:.0f}k", "", "lines of Rust", "Counted from the sources when this page was built, tests inside them included."),
+            (f"{TOTAL_TESTS:,}", "", "test functions", "On top of them: doctests, 84 fuzz targets, simulations and proofs."),
+            ("1", "", "dependency under the runtime", "`libc` on Linux and macOS, `windows-sys` on Windows."),
+            (str(ERROR_COUNT), "", "error codes", "Each with the cause, the fix and a page of its own.")]
+    body = f'''{page_head(f"{len(CRATES)} crates, one version",
+                          "The runtime at the bottom, and the layers a service needs on top of it. Each is written "
+                          "for giong rather than wrapped around a Tokio crate, and most are measured against the one they replace.",
+                          figs=figs)}
+<section class="band forge"><div class="wrap">{stack(detail=True)}</div></section>
+<section class="band"><div class="wrap crate-list">{"".join(sections)}</div></section>'''
     return frame("crates", "Crates", "The giong crates: the runtime, HTTP and TLS, PostgreSQL, MySQL "
                  "and Redis clients, and a web framework.", body, "crates/")
 
@@ -1701,19 +1634,18 @@ def benchmarks():
         + "</tr>" for row in C.COMPARE)
     scripts = sorted({s for c in C.CHARTS for s in c["src"]} | {"bench/web.sh", "bench/workers.sh"})
     runs = "".join(f'<a href="{BLOB}{s}"><code>{s}</code></a>' for s in scripts)
-    body = f'''{page_head("benchmarks", "Measured, <em>losses included</em>", C.BENCH_METHOD,
-                          f'Full tables and raw output: {tables} · <a href="{TREE}bench/results">bench/results/</a>', C.BENCH_FIGS)}
-{scoreboard()}
-<section class="band band-alt"><div class="wrap">
+    body = f'''{page_head("Measured, losses included", C.BENCH_METHOD,
+                          f'Full tables and raw output: {tables}, <a href="{TREE}bench/results">bench/results/</a>', C.BENCH_FIGS)}
+{scoreboard(full=True)}
+<section class="band band-alt" id="method"><div class="wrap">
   <div class="bench-intro">
     <div class="head-text">
-      <p class="eyebrow">method</p>
-      <h2>How each number is measured</h2>
-      <p class="head-lede">The server gets one core and the load generator another, so they never
-      compete. Servers take turns in interleaved rounds, so a change in the machine's speed hits all
-      of them alike. A bar is the median of five rounds; the thin line under it runs from the lowest
-      round to the highest.</p>
-      <a class="more" href="{BLOB}bench/run.sh">bench/run.sh <span aria-hidden="true">→</span></a>
+      <h2>How the charts are measured</h2>
+      <p>The server gets one core and the load generator others. Servers take turns in interleaved
+      rounds, so a change in the machine's speed hits all of them alike. A bar is the median of five
+      rounds (seven for HTTPS, a single run for system calls); the thin line under it runs from the
+      lowest round to the highest.</p>
+      <a class="more" href="{BLOB}bench/run.sh">Read bench/run.sh</a>
     </div>
     <figure class="fig ill-wrap">{art.bench_setup()}</figure>
   </div>
@@ -1726,14 +1658,14 @@ def benchmarks():
   <ul>{caveats}</ul>
 </div></section>
 <section class="band band-alt" id="compare"><div class="wrap">
-  {head_block("compare", "Compared with Monoio and Glommio",
-              "The other io_uring runtimes for Rust, as they stood when the benchmarks ran. Monoio and Glommio are mature projects with wider ecosystems; this table is about how each one is built, not a ranking.")}
+  {head_block("Next to Monoio and Glommio",
+              "The other io_uring runtimes for Rust, as they stood when the benchmarks ran. Both are mature projects with wider ecosystems; this table is about how each one is built, not a ranking.")}
   <div class="table-scroll" tabindex="0" role="region" aria-label="Comparison with Monoio and Glommio">
     <table class="cmp"><thead><tr>{cmp_head}</tr></thead><tbody>{cmp_rows}</tbody></table>
   </div>
 </div></section>
 <section class="band" id="reproduce"><div class="wrap">
-  {head_block("reproduce", "Run them yourself",
+  {head_block("Run them yourself",
               "Each script builds the servers, runs the load generator and writes its summary to `bench/results/`. Run them on a quiet Linux machine; they take minutes, not seconds.")}
   <div class="runs">{runs}</div>
 </div></section>'''
@@ -1786,8 +1718,9 @@ def unlink(src):
 
 def ms_tagline(m):
     paras = split_intro(m["body"])[0].split("\n\n")
-    if m["state"] != "done" and len(paras) > 1 and paras[0].startswith("Released as"):
-        paras = paras[1:]     # not out yet: say what it is, not that it shipped
+    if paras[0].startswith("Released as"):
+        # What it is, not that it shipped: the row says when.
+        paras = paras[1:] or [""]
     intro = re.sub(r"\s+", " ", unlink(paras[0])).strip()
     intro = re.sub(r"^Proposed(?::.*?\.(?=\s+[A-Z])|\.)\s*", "", intro)
     s = re.match(r"^(.+?[.:])(?:\s+[A-Z(`]|$)", intro)
@@ -1834,7 +1767,7 @@ def roadmap():
         else:
             meta = "details"
         notes = (f'<p class="mr-links"><a href="{link("releases", rel["id"])}">Release notes for '
-                 f'{rel["version"]} <span aria-hidden="true">→</span></a></p>') if rel else ""
+                 f'{rel["version"]}</a></p>') if rel else ""
         line = ms_tagline(m)
         return (f'<details class="mr is-{m["state"]}" id="{m["id"]}"><summary>'
                 f'<b class="mr-ver{"" if m["ver"] else " is-word"}">{ms_label(m)}</b>'
@@ -1884,8 +1817,8 @@ def roadmap():
 
     nexts = ""
     if upcoming:
-        nexts = f'''<section class="band band-alt" id="next"><div class="wrap">
-  {head_block("the road ahead", "Up next",
+        nexts = f'''<section class="band" id="next"><div class="wrap">
+  {head_block("Up next",
               "In the order they are planned. Proposed milestones are settled when the one before them ships; nothing here is a promise of a date.")}
   <div class="nexts">{"".join(card(m) for m in upcoming)}</div>
 </div></section>'''
@@ -1895,8 +1828,8 @@ def roadmap():
         older = shipped[shown_shipped:]
         done_rows += more(f"Show {len(older)} earlier milestones",
                           f'<div class="mrs">{"".join(row(m) for m in older)}</div>', "more-box mrs-older")
-    done = f'''<section class="band" id="shipped"><div class="wrap rm-col">
-  <h2 class="rm-h">Shipped</h2>
+    done = f'''<section class="band band-alt" id="shipped"><div class="wrap rm-col">
+  <h2>Shipped</h2>
   <p class="rm-sub">Newest first. Every change is in the <a href="{link("releases")}">release notes</a>.</p>
   <div class="mrs">{done_rows}</div>
 </div></section>'''
@@ -1908,26 +1841,22 @@ def roadmap():
                   f'<div class="prose">{doc_md(a_rest, heading_ids=False)}</div>') if a_rest else ""
     published = [r for r in RELEASES if r["version"] != "Unreleased" and r["date"]]
     first = published[-1] if published else None
-    figs = [(str(len(shipped)), "milestones shipped"),
-               (str(len(published)), "releases" + (f", the first on {nice_date(first['date'])}" if first else "")),
-               (str(len(CRATES)), "crates on one version"),
-               (str(len(upcoming)), "milestones ahead")]
-    body = f'''<section class="page-head rm-head"><div class="wrap">
-  <p class="eyebrow">roadmap</p>
-  <h1>The road to the <em>best Rust runtime</em></h1>
-  <p class="lede">Every milestone so far and every one planned, in order and with no dates: a milestone is done when its exit criteria are met, and a release ships only what is done.</p>
-  {figures(figs)}
-  <p class="page-meta">{source_note(["ROADMAP.md"])}</p>
-</div>
-{journey}
-</section>
+    figs = [(str(len(shipped)), "", "milestones shipped", ""),
+            (str(len(published)), "", "releases" + (f", the first on {nice_date(first['date'])}" if first else ""), ""),
+            (str(len(CRATES)), "", "crates on one version", ""),
+            (str(len(upcoming)), "", "milestones ahead", "")]
+    head = page_head("The road to the best Rust runtime",
+                     "Every milestone so far and every one planned, in order and with no dates: a milestone is done "
+                     "when its exit criteria are met, and a release ships only what is done.",
+                     source_note(["ROADMAP.md"]), figs, after=journey)
+    body = f'''{head}
 {nexts}
 {done}
-<section class="band band-alt"><div class="wrap goal">
+<section class="band"><div class="wrap goal">
   <div class="prose prose-lg"><h2 id="goal">Goal</h2>{doc_md(named.get("Goal", ""), heading_ids=False)}</div>
   <div class="prose"><h2 id="agent-first">Agent-first</h2>{doc_md(a_intro, heading_ids=False)}{a_more}</div>
 </div></section>
-<section class="band" id="non-goals"><div class="wrap nongoals">
+<section class="band band-alt" id="non-goals"><div class="wrap nongoals">
   <h2>Deliberate non-goals</h2>
   <div class="prose">{doc_md(named.get("Non-goals", ""), heading_ids=False)}</div>
 </div></section>'''
@@ -1935,13 +1864,29 @@ def roadmap():
                  "next, what marks each one done, and the deliberate non-goals.", body, "roadmap/")
 
 
+def headline(intro):
+    """A release's introduction as (what matters most, the rest): the changelog opens every
+    entry with it. A long first sentence is cut at its colon."""
+    first, _, later = intro.partition("\n\n")
+    flat = re.sub(r"\s+", " ", first).strip()
+    m = re.match(r"^(.+?(?<!e\.g)(?<!i\.e)[.!?])(?=\s|$)", flat)
+    head = m.group(1) if m else flat
+    if len(head) > 170 and ": " in head[40:200]:
+        head = head[:head.index(": ", 40) + 1]
+    if len(head) > 330:
+        return "", intro
+    rest = flat[len(head):].strip()
+    return head.rstrip(".:"), "\n\n".join(x for x in (rest[:1].upper() + rest[1:], later) if x)
+
+
 def releases():
-    items, side = [], []
+    recent = 12
+    items, side, older = [], [], {}
+    published = [r for r in RELEASES if r["version"] != "Unreleased" and r["date"]]
     for r in RELEASES:
         unreleased = r["version"] == "Unreleased"
         if unreleased and not r["body"].strip():
             continue
-        name = "" if unreleased else milestone_name(r["version"])
         title = "Coming next" if unreleased else r["version"]
         meta = []
         if unreleased:
@@ -1951,50 +1896,70 @@ def releases():
             meta.append(f'<a href="{REPO}/releases/tag/v{r["version"]}">GitHub release</a>')
         if r["compare"]:
             meta.append(f'<a href="{r["compare"]}">every commit</a>')
-        latest = r is LATEST
-        badge = '<span class="badge">latest</span>' if latest else ""
+        badge = '<span class="badge">latest</span>' if r is LATEST else ""
         # A release's introduction runs to its first "### " heading, lists included
         # (the breaking changes by crate, say); the entries below it are folded away.
         intro = "" if unreleased else r["intro"]
+        name, text = headline(intro) if intro else ("", "")
         rest = r["body"][len(intro):].strip()
         count = len(re.findall(r"^- ", rest, re.M))
-        notes = f'<div class="prose">{doc_md(intro, heading_ids=False)}</div>' if intro else ""
-        if rest:
+        # The newest release is told in full; an earlier one is a headline until it is opened.
+        shown = r is LATEST or not name
+        notes = f'<div class="prose">{doc_md(text, heading_ids=False)}</div>' if text and shown else ""
+        if rest or (text and not shown):
             label = (f"Show the {count} entries waiting for the next release" if unreleased
-                     else f'Show {"the " + str(count) + " changes" if count > 1 else "the change"} in {r["version"]}')
-            notes += more(label, f'<div class="prose">{doc_md(rest, heading_ids=False)}</div>', "more-box next")
-        items.append(
-            f'<article class="rel{" is-next" if unreleased else ""}" id="{r["id"]}">'
-            f'<header class="rel-head"><h2>{title}{badge}</h2>'
-            + (f'<p class="rel-name">{html.escape(name)}</p>' if name else "")
-            + f'<p class="rel-meta">{" · ".join(meta)}</p></header>{notes}</article>')
-        side.append(f'<a href="#{r["id"]}">{title}<span>{nice_date(r["date"]) if r["date"] else "main"}</span></a>')
-    published = [r for r in RELEASES if r["version"] != "Unreleased" and r["date"]]
+                     else f'Show {"the " + str(count) + " changes" if count > 1 else "the change"} in {r["version"]}'
+                     if shown else "Read what changed")
+            folded = rest if shown else "\n\n".join(x for x in (text, rest) if x)
+            notes += more(label, f'<div class="prose">{doc_md(folded, heading_ids=False)}</div>', "more-box next")
+        item = (f'<article class="rel{" is-next" if unreleased else ""}" id="{r["id"]}">'
+                f'<header class="rel-head"><h2>{title}{badge}</h2>'
+                + (f'<p class="rel-name">{ilm(name)}</p>' if name else "")
+                + f'<p class="rel-meta">{" · ".join(meta)}</p></header>{notes}</article>')
+        if unreleased or r in published[:recent]:
+            items.append(item)
+            side.append(f'<a href="#{r["id"]}">{title}<span>{short_date(r["date"]) if r["date"] else "main"}</span></a>')
+        else:
+            older.setdefault(".".join(r["version"].split(".")[:2]), []).append((r, item))
+    # Older releases are folded by minor version; a link to one opens its group (main.js).
+    groups = []
+    for minor, found in older.items():
+        dates = [r["date"] for r, _ in found if r["date"]]
+        name = milestone_name(minor + ".0")
+        span = f"{nice_date(dates[-1])} to {nice_date(dates[0])}" if len(dates) > 1 else nice_date(dates[0]) if dates else ""
+        count = f"{len(found)} release{'' if len(found) == 1 else 's'}"
+        earlier = "earlier " if any(r["version"].startswith(minor + ".") for r in published[:recent]) else ""
+        groups.append(
+            f'<details class="more-box rel-older" id="v{minor.replace(".", "-")}"><summary>'
+            f'<b>{earlier.capitalize()}{minor}{f", {html.escape(name)}" if name and not earlier else ""}</b>'
+            f'<span>{count}{", " + span if span else ""}</span></summary>{"".join(x for _, x in found)}</details>')
+        side.append(f'<a href="#v{minor.replace(".", "-")}">{earlier}{minor}<span>{len(found)}</span></a>')
     since_1 = [r for r in published if re.match(r"^1\.\d+\.\d+$", r["version"]) and r["version"] != "1.0.0"]
-    figs = [(str(len(published)), "releases" + (f", the first on {nice_date(published[-1]['date'])}" if published else ""))]
+    figs = [(str(len(published)), "", "releases" + (f" since {nice_date(published[-1]['date'])}" if published else ""), "")]
     if LATEST:
-        name = milestone_name(LATEST["version"])
-        figs.append((LATEST["version"], "the newest" + (f", “{html.escape(name)}”" if name else "")))
-    figs.append((str(len(since_1)), "releases since 1.0.0, and none needs a code change to upgrade"))
-    body = f'''{page_head("releases", "Every release, <em>newest first</em>",
-                          "What changed in each version. Every crate shares the version number. Since 1.0 a release only adds: the API is frozen, and `cargo-semver-checks` guards it on every change.",
-                          source_note(["CHANGELOG.md"]) + f' · <a href="{REPO}/releases.atom">feed</a>', figs)}
+        figs.append((LATEST["version"], "", f"the newest, from {nice_date(LATEST['date'])}", ""))
+    figs.append((str(len(since_1)), "", "releases since 1.0.0", ""))
+    figs.append(("0", "", "of them need a code change to upgrade", ""))
+    body = f'''{page_head("Every release, newest first",
+                          "Every crate shares the version number. Since 1.0 a release only adds: the API is frozen, and `cargo-semver-checks` guards it on every change.",
+                          source_note(["CHANGELOG.md"]) + f', <a href="{REPO}/releases.atom">also as a feed</a>', figs)}
 <div class="wrap doc-grid">
   <nav class="toc" aria-label="Versions"><p>Versions</p><div class="toc-links">{"".join(side)}</div></nav>
-  <div class="releases">{"".join(items)}</div>
+  <div class="releases">{"".join(items)}{"".join(groups)}</div>
 </div>'''
     return frame("releases", "Releases", "Release notes for every version of giong, from CHANGELOG.md.",
                  body, "releases/")
 
 
 def not_found():
-    body = f'''<section class="lost"><div class="wrap">
-  <svg class="lost-ring" viewBox="0 0 400 400" aria-hidden="true">{ring(lit=0)}</svg>
-  <p class="eyebrow">404</p>
-  <h1>Nothing here, <em>not even one syscall.</em></h1>
-  <p class="lede">The page you asked for does not exist. Thánh Gióng lay silent for three years before he rose; this page is not coming back.</p>
-  <div class="cta"><a class="btn btn-main" href="{link("home")}">Back to giong.run</a><a class="btn" href="{link("docs")}">Docs</a></div>
-</div></section>'''
+    body = f'''<section class="lost forge">
+  <div class="wrap">
+    <h1>Nothing here, not even one system call</h1>
+    <p class="lede">The page you asked for does not exist, or it has moved.</p>
+    <div class="cta"><a class="btn btn-main" href="{link("home")}">Back to giong.run</a><a class="btn" href="{link("docs")}">Documentation</a></div>
+  </div>
+  <div class="steed"><img src="{asset("assets/horse-cold.webp")}" width="1200" height="1000" alt=""></div>
+</section>'''
     return frame("404", "Not found", "This page does not exist.", body, "404").replace(
         '<link rel="canonical"', '<meta name="robots" content="noindex">\n<link rel="canonical"')
 
@@ -2032,7 +1997,8 @@ def llms():
         examples = (f"- [examples/{folder}]({REL_BLOB}examples/{folder}/README.md): "
                     f"{re.sub(r'[`*]', '', desc)}\n") + examples
     mcp = ("- To let an agent look inside a running service (which task blocks a worker, which line\n"
-           "  spawned the tasks that leak, how full the pools are), add giong-mcp and keep\n"
+           "  spawned the tasks that leak, how full the pools are, where a slow route spends its\n"
+           "  time: `slow_requests`), add giong-mcp and keep\n"
            "  `let _mcp = giong_mcp::start_from_env(&handle);` alive (no `?`: it never fails the\n"
            "  service). It serves MCP on the address in `GIONG_MCP`; a TCP address also needs a\n"
            "  token of 16 characters or more in `GIONG_MCP_TOKEN`, which the client sends as\n"
@@ -2052,9 +2018,10 @@ def llms():
             "  borrow local data and must all finish (or all stop at the first error), use\n"
             "  `let scope = Scope::new(); scope.run(async { scope.spawn(..); .. }).await`.\n"
             "- A task's life: calling an `async fn` runs nothing until it is awaited or spawned. An\n"
-            "  `.await` whose future is ready does not yield, and no budget forces a yield as Tokio's\n"
-            "  does: a loop that never waits calls `giong::yield_now().await`. Dropping a `JoinHandle`\n"
-            "  detaches the task; it runs until its worker's main future ends (plus\n"
+            "  `.await` whose future is ready does not yield; after 128 operations in one poll that\n"
+            "  were ready at once (I/O, channels), the next one does. A loop that only computes never\n"
+            "  yields: call `giong::yield_now().await` in it, or move it to `giong::spawn_compute`.\n"
+            "  Dropping a `JoinHandle` detaches the task; it runs until its worker's main future ends (plus\n"
             "  `Builder::shutdown_grace`) and is then dropped. A panic stays in its task: the\n"
             "  `JoinHandle` reports it and the worker goes on. Cancelling is dropping the future at an\n"
             "  `.await`, with no error delivered, so cleanup goes in `Drop`; only shutdown is announced\n"
@@ -2081,6 +2048,11 @@ def llms():
         more_crates += " gRPC: `giong-grpc` (code from `giong-grpc-build`, no `protoc`), not tonic; Protocol Buffers: `giong-proto`, not prost;"
     if "giong-quic" in names:
         more_crates += " HTTP/3: `giong-http` feature `http3` (Rust 1.85), not quinn or h3;"
+    if "giong-json" in names:
+        more_crates += " JSON: `giong-json` (with or without serde); gzip and deflate: `giong-flate`, not flate2;"
+    if "giong-gateway" in names:
+        more_crates += (" one address in front of model engines or OpenAI's and Anthropic's APIs: the"
+                        " `giong-gateway` command (`giong serve model.gguf`);")
     bench_ref = (f"{SITE}docs/benchmark-tables.md" if "benchmark-tables" in have
                  else "the README's Benchmarks section")
     guides = ""
@@ -2126,7 +2098,7 @@ def llms():
 > An async runtime for Rust services, built for code that AI agents write: a strict API
 > meant to stay on major version 1 for many years, errors with a stable code, the cause
 > and the fix, and its own crates for a whole service (HTTP{extra_protocols}, TLS{grpc},
-> PostgreSQL, MySQL, Redis, DNS) with no Tokio underneath. Thread per core on io_uring:
+> PostgreSQL, MySQL, Redis), with DNS in the runtime and no Tokio underneath. Thread per core on io_uring:
 > every worker owns its ring, tasks and buffers; tasks never move between threads, so
 > futures need not be `Send`. Version {VERSION}; every link below is to the documentation
 > of that release, which is what `cargo add` installs.
@@ -2164,8 +2136,8 @@ Facts that are easy to get wrong:
   `giong-http` with feature `client`, not reqwest; TLS: `giong-tls`; PostgreSQL:
   `giong-postgres`, not sqlx or tokio-postgres; MySQL: `giong-mysql`; Redis: `giong-redis`,
   not redis-rs;{more_crates} files: `giong::fs`; names: `giong::net::lookup_host`; timers: `giong::time`.
-  Measured against those Tokio crates on Tokio, one core each, they serve 1.1 to 5.1 times
-  the requests, statements or commands, and file reads at an offset 5.5 to 8 times; over one
+  Measured against those Tokio crates on Tokio, one core each, they serve 1.3 to 5.1 times
+  the requests, statements or commands, and cached file reads 8 times; over one
   PostgreSQL connection shared by every task giong-postgres is behind tokio-postgres,
   so use a `Pool` ({bench_ref} has each table and the exceptions). Next, crates that need no runtime (serde, rustls) work as
   they are. {websocket}Only for a protocol giong has no crate for, a crate generic
@@ -2188,7 +2160,9 @@ Facts that are easy to get wrong:
   to do yourself: `Builder::shutdown_on_signals(true)` so that `SIGTERM` stops process 1;
   and in Kubernetes without a CPU limit, set `Builder::workers` from the CPU request.
   examples/rest-api has a Dockerfile and a compose.yaml.
-{protect}{task}{pools}{mcp}- Install with `cargo add giong` (and `giong-http`, `giong-web`, ...). Libraries need Rust 1.80.
+{protect}{task}{pools}{mcp}- Install with `cargo add giong` (and `giong-http`, `giong-web`, ...). giong-web's `json`,
+  `Req::json` and `Req::query` need its `serde` feature: `cargo add giong-web --features serde`. The
+  libraries need Rust 1.80; the SQLite project `giong new` writes needs 1.89.
 {cli}
 ## Docs
 
@@ -2241,7 +2215,8 @@ def llms_full():
     docs += [(f"{d}/README.md", d) for _, d in released_crates() if d != "."]
     docs.insert(1, ("docs/BEST_PRACTICES.md", "docs"))
     docs += [(f"examples/{C.SERVICE[0]}/README.md", f"examples/{C.SERVICE[0]}")]
-    docs += [(e[2], e[3]) for e in DOCS if e[4] == "Guides"]
+    docs += [(e[2], e[3]) for e in DOCS
+             if e[4] == "Guides" or e[0] in ("api", "architecture", "limits")]
     docs += [("docs/DEPLOYMENT.md", "docs"), ("docs/errors/README.md", "docs/errors")]
     index = released("docs/errors/README.md") or ""
     docs += [(f"docs/errors/{page}", "docs/errors")
@@ -2289,6 +2264,9 @@ def check_links(out, files):
 
 
 def build(out):
+    old = root_readme.stale()
+    if old:
+        sys.exit("these say something else than site/content.py, run python3 site/readme.py:\n  " + "\n  ".join(old))
     out.mkdir(parents=True, exist_ok=True)
     docs_html, docs_md = docs()
     files = {

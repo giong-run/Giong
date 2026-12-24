@@ -24,13 +24,15 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use giong::net::{SendOptions, UdpSocket};
 use quinn_proto::{
-    ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, EndpointConfig, Event,
-    ReadError, StreamEvent, StreamId, WriteError,
+    ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, EndpointConfig,
+    EndpointEvent, Event, ReadError, StreamEvent, StreamId, WriteError,
 };
 
 use crate::engine::Sid;
 use crate::error;
-use crate::route::{self, Forwarded, Inbox, Member};
+use crate::native::cid::Home;
+use crate::native::waiting::{Stage, Waiting, HANDSHAKE_TIMEOUT};
+use crate::route::{self, Door, Forwarded, Inbox, Member};
 
 /// Datagrams quinn-proto may put in one GSO send. quinn uses 10.
 const GSO_SEGMENTS: usize = 10;
@@ -40,7 +42,8 @@ const RECV_BATCH: usize = 64;
 /// with `accept` yet, handshakes included. More are refused
 /// (CONNECTION_REFUSED), so that a flood of handshakes, or an application
 /// that stopped accepting (`max_connections` reached), cannot make the
-/// endpoint hold connections without bound.
+/// endpoint hold connections without bound. Before that, one of them may
+/// have to make room ([`Waiting::gives_way`]).
 const MAX_UNACCEPTED: usize = 1024;
 /// Past this many connections not yet accepted, a client whose address is
 /// not validated gets a Retry (RFC 9000, section 8.1.2) before it costs a
@@ -50,6 +53,8 @@ const RETRY_ABOVE: usize = 64;
 
 pub(crate) struct Shared {
     sock: UdpSocket,
+    /// A server endpoint's, to close.
+    door: Option<Door>,
     st: RefCell<State>,
 }
 
@@ -103,9 +108,13 @@ struct Conn {
     closing: Arc<AtomicBool>,
     /// Server: the peer opened a stream in 0-RTT data.
     saw_early: bool,
-    /// Handed over early (0-RTT) and its handshake not over yet: the
-    /// client's address is not validated (counted in `State::unvalidated`).
-    unvalidated: bool,
+    /// Server: when the client must be done with its handshake, until it
+    /// is.
+    handshake_until: Option<Instant>,
+    /// Closed by this side without a hand to hold it: it goes with its
+    /// CONNECTION_CLOSE, not after quinn-proto's closing period, in which a
+    /// client that opens one after another would pile them up.
+    given_up: bool,
     /// The deadline of this connection's live entry in `State::timers`.
     armed: Option<Instant>,
     /// Sending halves neither finished nor reset, of the streams handed out
@@ -179,13 +188,18 @@ struct State {
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
     closed: bool,
-    /// Incoming connections the application has not taken yet.
-    unaccepted: usize,
-    /// Connections handed over early whose clients' addresses are not
-    /// validated yet. They count with `unaccepted` towards Retry and
-    /// refusal: a recorded 0-RTT flight replayed from spoofed addresses
-    /// would otherwise take connections without a limit.
-    unvalidated: usize,
+    /// Incoming connections the application has not taken yet, or took
+    /// (0-RTT) before their handshake is done. Those clients' addresses
+    /// are not validated yet: a recorded 0-RTT flight replayed from
+    /// spoofed addresses would otherwise take connections without a limit.
+    unaccepted: Waiting,
+    /// How many there may be: [`MAX_UNACCEPTED`].
+    places: usize,
+    /// New clients that came while this endpoint is closed, for the driver
+    /// to pass on to an open one.
+    late: Vec<Forwarded>,
+    /// There is none: they are refused.
+    refuses: bool,
     /// Server: the TLS configuration accepts early data.
     early_data: bool,
     scratch: Vec<u8>,
@@ -293,15 +307,19 @@ impl State {
         &mut self,
         ch: ConnectionHandle,
         c: quinn_proto::Connection,
-        incoming: bool,
+        incoming: Option<Instant>,
         early: bool,
         closing: Arc<AtomicBool>,
     ) -> usize {
-        self.unaccepted += usize::from(incoming);
         let slot = self.free.pop().unwrap_or_else(|| {
             self.conns.push(None);
             self.conns.len() - 1
         });
+        if let Some(now) = incoming {
+            self.unaccepted.push(slot, now);
+        }
+        let handshake_until = incoming.and_then(|now| now.checked_add(HANDSHAKE_TIMEOUT));
+        let incoming = incoming.is_some();
         if self.slots.len() <= ch.0 {
             self.slots.resize(ch.0 + 1, usize::MAX);
         }
@@ -324,7 +342,8 @@ impl State {
             early_bi: VecDeque::new(),
             closing,
             saw_early: false,
-            unvalidated: false,
+            handshake_until,
+            given_up: false,
             armed: None,
             sending: 0,
             flushed: Vec::new(),
@@ -389,19 +408,42 @@ impl State {
     ) {
         {
             self.scratch.clear();
-            match self
+            // Closed: what a new client sends is kept as it came, for an
+            // endpoint that is open.
+            let ty = one.first().copied().unwrap_or(0);
+            let copy = (self.closed && !self.refuses && ty & 0x80 != 0).then(|| one.clone());
+            let event = self
                 .ep
-                .handle(now, from, local, ecn, one, &mut self.scratch)
-            {
+                .handle(now, from, local, ecn, one, &mut self.scratch);
+            let event = match (event, copy) {
+                (Some(DatagramEvent::NewConnection(inc)), Some(data)) => {
+                    self.ep.ignore(inc);
+                    return self.turn_away(data, from, local, ecn);
+                }
+                // The 0-RTT packets after its Initial: no connection here
+                // took them.
+                (None, Some(data)) if ty & 0xb0 == 0x90 => {
+                    return self.turn_away(data, from, local, ecn);
+                }
+                (event, _) => event,
+            };
+            match event {
                 Some(DatagramEvent::NewConnection(inc)) => {
                     self.scratch.clear();
-                    let pending = self.unaccepted + self.unvalidated;
+                    let pending = self.unaccepted.len();
+                    let unproven = pending >= RETRY_ABOVE && !inc.remote_address_validated();
+                    // Whose place it gets when there is none: only once its
+                    // address is known to be its own.
+                    let gives_way = (pending >= self.places && !unproven)
+                        .then(|| self.gives_way(now, inc.remote_address()))
+                        .flatten();
+                    let full = pending >= self.places && !unproven && gives_way.is_none();
                     // A closed endpoint, still draining its connections,
                     // refuses at once rather than leave the client to its
                     // timeout.
-                    let answer = if self.closed || pending >= MAX_UNACCEPTED {
+                    let answer = if self.closed || full {
                         Some(self.ep.refuse(inc, &mut self.scratch))
-                    } else if pending >= RETRY_ABOVE && !inc.remote_address_validated() {
+                    } else if unproven {
                         match self.ep.retry(inc, &mut self.scratch) {
                             Ok(t) => Some(t),
                             Err(e) => {
@@ -420,7 +462,10 @@ impl State {
                         match accepted {
                             Ok((ch, c)) => {
                                 let early = self.early_data;
-                                self.insert(ch, c, true, early, closing);
+                                self.insert(ch, c, Some(now), early, closing);
+                                if let Some(old) = gives_way {
+                                    self.give_up(old, now, "too many clients at once");
+                                }
                                 None
                             }
                             Err(response) => response,
@@ -454,6 +499,59 @@ impl State {
         }
     }
 
+    /// Has the driver pass on a datagram of a client that this endpoint,
+    /// which is closed, has no connection with.
+    fn turn_away(
+        &mut self,
+        data: BytesMut,
+        from: SocketAddr,
+        local: Option<IpAddr>,
+        ecn: Option<EcnCodepoint>,
+    ) {
+        self.late.push(Forwarded {
+            data,
+            from,
+            ecn: ecn.map_or(0, |e| e as u8),
+            segment: None,
+            local,
+        });
+        self.mark(usize::MAX);
+    }
+
+    /// The connection that makes room for a client at `from`.
+    #[cold]
+    fn gives_way(&self, now: Instant, from: SocketAddr) -> Option<usize> {
+        self.unaccepted.gives_way(now, from.ip(), |i| {
+            let c = self.conns[i].as_ref()?;
+            // Asked of the connection: what this batch of datagrams did
+            // to it is not among its events here yet.
+            let stage = if c.lost.is_some() || c.c.is_closed() {
+                Stage::Over
+            } else if c.c.is_handshaking() {
+                Stage::Handshake
+            } else {
+                Stage::Done
+            };
+            Some((stage, c.c.remote_address().ip()))
+        })
+    }
+
+    /// Ends a server connection the application has not taken, or whose
+    /// handshake is not done.
+    #[cold]
+    fn give_up(&mut self, i: usize, now: Instant, why: &'static str) {
+        let Some(c) = self.conns[i].as_mut() else {
+            return;
+        };
+        self.unaccepted.remove(i);
+        c.handshake_until = None;
+        c.c.close(now, 0u32.into(), Bytes::from_static(why.as_bytes()));
+        // With early data the application may have it.
+        c.lose(ConnectionError::TimedOut);
+        c.given_up = true;
+        self.mark(i);
+    }
+
     /// Timers, events and transmits of every connection that needs it.
     /// Returns the next deadline.
     fn process(&mut self, now: Instant) -> Option<Instant> {
@@ -474,6 +572,14 @@ impl State {
                 continue;
             }
             c.armed = None;
+            if c.handshake_until.is_some_and(|t| t <= now) {
+                if c.c.is_handshaking() || c.c.is_closed() {
+                    self.give_up(i, now, "the handshake took too long");
+                    continue;
+                }
+                // Done, by a datagram that just came.
+                c.handshake_until = None;
+            }
             if c.dirty && c.closing.load(Ordering::Relaxed) {
                 // Closed since the last turn: the peer is told first. The
                 // timers may be over already, after a turn that was long in
@@ -514,7 +620,8 @@ impl State {
         };
         #[cfg(test)]
         tests::LOOKS.with(|n| n.set(n.get() + 1));
-        let Some(at) = c.c.poll_timeout() else {
+        let at = c.c.poll_timeout().into_iter().chain(c.handshake_until);
+        let Some(at) = at.min() else {
             return;
         };
         if c.armed.is_some_and(|armed| armed <= at) {
@@ -570,16 +677,13 @@ impl State {
                             &mut self.accept_waker,
                             now,
                         );
-                        if conn.handed && !conn.connected && !conn.unvalidated {
-                            conn.unvalidated = true;
-                            self.unvalidated += 1;
-                        }
                     }
                     Event::Connected => {
                         conn.connected = true;
-                        if conn.unvalidated {
-                            conn.unvalidated = false;
-                            self.unvalidated -= 1;
+                        conn.handshake_until = None;
+                        if conn.handed && !conn.queued {
+                            // Taken before, in its early data.
+                            self.unaccepted.remove(i);
                         }
                         if conn.incoming && !conn.handed {
                             hand_over(
@@ -667,17 +771,19 @@ impl State {
             // clients out nor come out of `accept`.
             conn.queued = false;
             conn.refs -= 1;
-            self.unaccepted -= 1;
+            self.unaccepted.remove(i);
             if let Some(at) = self.accepted.iter().position(|&h| h == i) {
                 self.accepted.remove(at);
             }
         }
-        if conn.c.is_drained() && conn.refs == 0 {
-            if conn.incoming && !conn.handed {
-                self.unaccepted -= 1;
+        let gone = conn.c.is_drained();
+        if (gone || conn.given_up) && conn.refs == 0 {
+            if !gone {
+                // Told of its end; quinn-proto's endpoint forgets it now.
+                self.ep.handle_event(ch, EndpointEvent::drained());
             }
-            if conn.unvalidated {
-                self.unvalidated -= 1;
+            if conn.incoming {
+                self.unaccepted.remove(i);
             }
             self.conns[i] = None;
             self.free.push(i);
@@ -709,6 +815,18 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
     let mut alarm = giong::time::Alarm::new();
     loop {
         let now = Instant::now();
+        let late = std::mem::take(&mut sh.st.borrow_mut().late);
+        for d in late {
+            // It named this endpoint (a client that got a Retry here), or
+            // another one took this for open and passed it on.
+            let passed = member.as_mut().is_some_and(|m| m.pass_new(&d));
+            if !passed {
+                let mut st = sh.st.borrow_mut();
+                st.refuses = true;
+                st.handle(now, d.from, d.local, d.ecn, d.data, d.segment);
+                st.refuses = false;
+            }
+        }
         let (deadline, sends, done) = {
             let mut st = sh.st.borrow_mut();
             let deadline = st.process(now);
@@ -794,7 +912,13 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
                 let (seg, ecn, local) = (dg.segment_size(), dg.ecn(), dg.local_ip());
                 match member.as_mut() {
                     Some(member) => {
-                        deliver(&sh, member, now, (from, local), ecn, dg.as_slice(), seg);
+                        // Handled here, or passed on to the endpoint that
+                        // owns its connection (see [`route`]).
+                        member.deliver(dg.as_slice(), seg, (from, local), ecn, |data, seg| {
+                            let data = BytesMut::from(data);
+                            let mut st = sh.st.borrow_mut();
+                            st.handle(now, from, local, ecn, data, seg);
+                        });
                     }
                     None => {
                         let data = BytesMut::from(dg.as_slice());
@@ -859,63 +983,11 @@ async fn send(sh: Rc<Shared>, s: Send) {
     sh.st.borrow_mut().spare.push(v);
 }
 
-/// A receive of a server endpoint: handled here, or passed on to the
-/// worker that owns its connection (see [`route`]).
-fn deliver(
-    sh: &Shared,
-    member: &mut Member,
-    now: Instant,
-    (from, local): (SocketAddr, Option<IpAddr>),
-    ecn: u8,
-    data: &[u8],
-    seg: Option<usize>,
-) {
-    let me = member.worker();
-    // Where the kernel does not keep a client on one worker (macOS), the
-    // handshake's packets go where their connection is too.
-    #[cfg(not(target_os = "linux"))]
-    if let Some(worker) = member.long_owner(data) {
-        if member.forward(worker, data, from, ecn, seg, local) {
-            return;
-        }
-    }
-    let whole = seg.unwrap_or(data.len()).max(1);
-    // Datagrams received as one mostly go the same way; when they do not,
-    // each goes its own.
-    let (step, seg) = match route::owner_of_all(data, whole, me) {
-        Ok(None) => {
-            let data = BytesMut::from(data);
-            sh.st.borrow_mut().handle(now, from, local, ecn, data, seg);
-            return;
-        }
-        Ok(Some(_)) => (data.len().max(1), seg),
-        Err(route::Mixed) => (whole, None),
-    };
-    for part in data.chunks(step) {
-        let mut here = Some(part);
-        if let Some(worker) = crate::native::cid::owner(part, me) {
-            // Kept here when no endpoint of that worker is there: the
-            // packet is then answered as any that is not known.
-            if member.forward(worker, part, from, ecn, seg, local) {
-                here = None;
-            }
-        }
-        if let Some(part) = here {
-            let data = BytesMut::from(part);
-            sh.st.borrow_mut().handle(now, from, local, ecn, data, seg);
-        }
-    }
-}
-
 pub(crate) fn bind(
     addr: SocketAddr,
-    server: Option<(Arc<quinn_proto::ServerConfig>, [u8; 32])>,
-    early_data: bool,
+    server: Option<&crate::ServerConfig>,
 ) -> io::Result<Rc<Shared>> {
-    let (server, reset_key) = match server {
-        Some((config, key)) => (Some(config), Some(key)),
-        None => (None, None),
-    };
+    let config = server.map(|s| s.to_proto()).transpose()?;
     let sock = UdpSocket::bind(addr)?;
     // GRO needs 64 KiB receive buffers; without them datagrams come one by
     // one, which is correct, only slower.
@@ -940,24 +1012,27 @@ pub(crate) fn bind(
     } else {
         1
     };
-    // Connection IDs name this worker, so that another worker that gets
-    // one of this endpoint's packets knows where it belongs.
+    // Connection IDs name this endpoint, so that another one that gets one
+    // of its packets knows where it belongs.
     let worker = giong::worker_id() as u16;
-    let mut config = match reset_key {
-        Some(key) => EndpointConfig::new(Arc::new(ring::hmac::Key::new(
-            ring::hmac::HMAC_SHA256,
-            &key,
-        ))),
-        None => EndpointConfig::default(),
+    let (mut endpoint, route) = match server {
+        Some(s) => {
+            let at = sock.local_addr()?;
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &s.reset_key.at(at));
+            let member = Member::join(at, worker, &s.token_key);
+            (EndpointConfig::new(Arc::new(key)), Some(member))
+        }
+        None => (EndpointConfig::default(), None),
     };
-    config.cid_generator(move || Box::new(route::WorkerCids { worker }));
-    let route = match &server {
-        Some(_) => Some(Member::join(sock.local_addr()?, worker)),
-        None => None,
+    let home = match &route {
+        Some((member, _)) => member.home(),
+        None => Home { worker, place: 0 },
     };
-    let ep = quinn_proto::Endpoint::new(Arc::new(config), server, true, None);
+    endpoint.cid_generator(move || Box::new(route::HomeCids(home)));
+    let ep = quinn_proto::Endpoint::new(Arc::new(endpoint), config.map(Arc::new), true, None);
     let sh = Rc::new(Shared {
         sock,
+        door: route.as_ref().map(|(member, _)| member.door()),
         st: RefCell::new(State {
             ep,
             conns: Vec::new(),
@@ -969,9 +1044,11 @@ pub(crate) fn bind(
             driver_waker: None,
             wake: false,
             closed: false,
-            unaccepted: 0,
-            unvalidated: 0,
-            early_data,
+            unaccepted: Waiting::default(),
+            places: MAX_UNACCEPTED,
+            late: Vec::new(),
+            refuses: false,
+            early_data: server.is_some_and(|s| s.early_data),
             scratch: Vec::with_capacity(65_536),
             sends: Vec::new(),
             segments,
@@ -1026,13 +1103,17 @@ impl Shared {
     }
 
     pub(crate) fn close(&self) {
+        // Its socket still gets clients that would open a connection.
+        if let Some(door) = &self.door {
+            door.close();
+        }
         let mut st = self.st.borrow_mut();
         st.closed = true;
         // Connections no one will accept now are closed, instead of being
         // held until their peers time out.
         let now = Instant::now();
         while let Some(h) = st.accepted.pop_front() {
-            st.unaccepted -= 1;
+            st.unaccepted.remove(h);
             let c = st.conn(h);
             c.queued = false;
             c.refs -= 1;
@@ -1052,8 +1133,11 @@ impl Shared {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             if let Some(h) = st.accepted.pop_front() {
-                st.unaccepted -= 1;
-                st.conn(h).queued = false;
+                let c = st.conn(h);
+                c.queued = false;
+                if c.connected {
+                    st.unaccepted.remove(h);
+                }
                 return Poll::Ready(Some(h));
             }
             if st.closed {
@@ -1081,7 +1165,7 @@ impl Shared {
                 Closable::building_for(&closing, || st.ep.connect(Instant::now(), cfg, to, name))
                     .map_err(error::connect)?;
             let early = early && c.has_0rtt();
-            let h = st.insert(ch, c, false, early, closing);
+            let h = st.insert(ch, c, None, early, closing);
             if early {
                 return Ok(h);
             }
@@ -1704,9 +1788,9 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_waker, handshake_end, Arc, Waker};
+    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waker};
     use std::cell::Cell;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Driver turns of both endpoints for one stream round trip, at most.
     const TURNS_A_ROUND_TRIP: u64 = 4;
@@ -1864,6 +1948,260 @@ mod tests {
         add_waker(&mut list, &b);
         add_waker(&mut list, &b);
         assert_eq!(list.len(), 2);
+    }
+
+    /// A server on this worker with `places`, and a client's configuration
+    /// for it; the idle timeout does not end what either leaves.
+    fn server_with(places: usize) -> (Rc<Shared>, crate::ClientConfig) {
+        let (server_tls, client_tls) = tls();
+        let patient = crate::TransportConfig::default().idle_timeout(Duration::from_secs(600));
+        let sc = crate::ServerConfig::new(server_tls).unwrap();
+        let sc = sc.transport(patient.clone()).early_data(true);
+        let cc = crate::ClientConfig::new(client_tls).unwrap();
+        let sh = server_at("127.0.0.1:0".parse().unwrap(), &sc);
+        sh.st.borrow_mut().places = places;
+        (sh, cc.transport(patient).early_data(true))
+    }
+
+    fn server_at(addr: SocketAddr, sc: &crate::ServerConfig) -> Rc<Shared> {
+        super::bind(addr, Some(sc)).unwrap()
+    }
+
+    /// A client without a socket: its packets are given to the server by
+    /// hand, as from any address and at any moment.
+    struct Peer {
+        ep: quinn_proto::Endpoint,
+        c: quinn_proto::Connection,
+        ch: quinn_proto::ConnectionHandle,
+        from: SocketAddr,
+    }
+
+    impl Peer {
+        fn new(sh: &Shared, cc: &crate::ClientConfig, from: &str) -> Peer {
+            let config = Arc::new(quinn_proto::EndpointConfig::default());
+            let mut ep = quinn_proto::Endpoint::new(config, None, true, None);
+            let (now, to) = (Instant::now(), sh.local_addr().unwrap());
+            let client = ep.connect(now, cc.to_proto().unwrap(), to, "localhost");
+            let (ch, c) = client.unwrap();
+            let from = from.parse().unwrap();
+            Peer { ep, c, ch, from }
+        }
+
+        /// What it has to send, a datagram each.
+        fn flight(&mut self) -> Vec<bytes::BytesMut> {
+            let (mut flight, mut buf) = (Vec::new(), Vec::new());
+            while let Some(t) = self.c.poll_transmit(Instant::now(), 1, &mut buf) {
+                flight.push(bytes::BytesMut::from(&buf[..t.size]));
+                buf.clear();
+            }
+            flight
+        }
+
+        /// Its flight reaches `sh`.
+        fn send(&mut self, sh: &Shared) {
+            for datagram in self.flight() {
+                let mut st = sh.st.borrow_mut();
+                st.handle(Instant::now(), self.from, None, 0, datagram, None);
+            }
+        }
+
+        /// A datagram of the server's reaches it.
+        fn receive(&mut self, sh: &Shared, data: &[u8]) {
+            use quinn_proto::DatagramEvent::ConnectionEvent;
+            let (now, server) = (Instant::now(), sh.local_addr().unwrap());
+            let mut out = Vec::new();
+            if let Some(ConnectionEvent(ch, ev)) =
+                self.ep
+                    .handle(now, server, None, None, data.into(), &mut out)
+            {
+                assert_eq!(ch, self.ch);
+                self.c.handle_event(ev);
+            }
+            while let Some(ev) = self.c.poll_endpoint_events() {
+                if let Some(ev) = self.ep.handle_event(self.ch, ev) {
+                    self.c.handle_event(ev);
+                }
+            }
+            while self.c.poll().is_some() {}
+        }
+
+        /// Its first flight, and what the server answers with; the server
+        /// sees the end of the handshake with the next flight.
+        fn starts(&mut self, sh: &Shared) {
+            self.send(sh);
+            sh.st.borrow_mut().process(Instant::now());
+            let sends = std::mem::take(&mut sh.st.borrow_mut().sends);
+            let from = self.from;
+            for s in sends.iter().filter(|s| s.to == from) {
+                let size = if s.segment > 0 {
+                    s.segment
+                } else {
+                    s.data.len()
+                };
+                s.data.chunks(size).for_each(|d| self.receive(sh, d));
+            }
+            assert!(!self.c.is_handshaking());
+        }
+    }
+
+    /// The first flight of a client that sends nothing more reaches `sh`.
+    fn first_flight(sh: &Shared, cc: &crate::ClientConfig, from: &str) {
+        Peer::new(sh, cc, from).send(sh);
+    }
+
+    /// A client over the network gets one of the server's places, which are
+    /// all taken.
+    async fn gets_a_place(sh: &Rc<Shared>, cc: &crate::ClientConfig) -> crate::Connection {
+        let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = sh.local_addr().unwrap();
+        let conn = client.connect(to, "localhost", cc).await.unwrap();
+        let st = sh.st.borrow();
+        assert!(st.unaccepted.len() <= st.places);
+        assert!(st.conns.iter().flatten().count() <= st.places);
+        assert!(st.ep.open_connections() <= st.places);
+        conn
+    }
+
+    /// Clients that never finish their handshakes hold every place. One
+    /// from elsewhere gets one all the same, and who lost it leaves
+    /// nothing behind.
+    #[test]
+    fn unfinished_handshakes_give_way_to_a_client_from_elsewhere() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            for port in 1..=6 {
+                first_flight(&sh, &cc, &format!("203.0.113.66:{port}"));
+            }
+            assert_eq!(sh.st.borrow().unaccepted.len(), 4);
+            let _conn = gets_a_place(&sh, &cc).await;
+            assert!(sh.accept().await.is_some());
+            let st = sh.st.borrow();
+            assert_eq!(st.unaccepted.len(), 3);
+            assert_eq!(st.conns.iter().flatten().count(), 4);
+        });
+    }
+
+    /// Clients that close in their first packet: each connection is over
+    /// but waits for its idle timeout. None of them needs its place.
+    #[test]
+    fn connections_that_failed_at_once_give_way() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            for port in 1..=6 {
+                let mut peer = Peer::new(&sh, &cc, &format!("127.0.0.1:{port}"));
+                peer.c
+                    .close(Instant::now(), 0u32.into(), Default::default());
+                peer.send(&sh);
+            }
+            let held = sh.st.borrow().unaccepted.len();
+            assert_eq!(held, 4, "not what this test is about");
+            let _conn = gets_a_place(&sh, &cc).await;
+        });
+    }
+
+    /// Clients that finish their handshakes while the application takes no
+    /// connection: the last of them makes room.
+    #[test]
+    fn connections_no_one_takes_give_way() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let mut first = None;
+            for port in 1..=4 {
+                let mut peer = Peer::new(&sh, &cc, &format!("203.0.113.66:{port}"));
+                peer.starts(&sh);
+                peer.send(&sh);
+                sh.st.borrow_mut().process(Instant::now());
+                first = first.or(sh.st.borrow().accepted.back().copied());
+            }
+            assert_eq!(sh.st.borrow().accepted.len(), 4);
+            let _conn = gets_a_place(&sh, &cc).await;
+            // Who waited longest is still the next.
+            assert_eq!(sh.accept().await, first);
+            assert_eq!(sh.st.borrow().unaccepted.len(), 3);
+        });
+    }
+
+    /// With early data the application has a connection before its
+    /// handshake is done. It counts until then, and gives way as others do.
+    #[test]
+    fn early_connections_that_go_no_further_give_way() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = sh.local_addr().unwrap();
+            let mut taken = Vec::new();
+            for port in 1..=4 {
+                // A connection, for its ticket, and one that uses it.
+                let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+                let h = sh.accept().await.unwrap();
+                taken.push(h);
+                let from = format!("203.0.113.66:{port}");
+                let mut peer = Peer::new(&sh, &cc, &from);
+                while !(peer.c.has_0rtt() && sh.st.borrow_mut().conn(h).connected) {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                    if !peer.c.has_0rtt() {
+                        peer = Peer::new(&sh, &cc, &from);
+                    }
+                }
+                peer.send(&sh);
+                taken.push(sh.accept().await.unwrap());
+                assert_eq!(sh.st.borrow().unaccepted.len(), port);
+            }
+            let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+            // The oldest of them ended, for the application too.
+            let mut st = sh.st.borrow_mut();
+            assert!(st.conn(taken[1]).lost.is_some());
+            assert!(st.conn(taken[3]).lost.is_none());
+        });
+    }
+
+    /// A handshake that a datagram of the same receive finished is done.
+    #[test]
+    fn a_handshake_just_finished_does_not_give_way() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            let mut done = Peer::new(&sh, &cc, "203.0.113.66:1");
+            done.starts(&sh);
+            first_flight(&sh, &cc, "203.0.113.66:2");
+            done.send(&sh);
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            let mut st = sh.st.borrow_mut();
+            st.process(Instant::now());
+            assert_eq!(st.unaccepted.len(), 2);
+            assert_eq!(st.accepted.len(), 1);
+            drop(st);
+            // Nor does it end when its time is over.
+            let (sh, cc) = server_with(1);
+            let mut late = Peer::new(&sh, &cc, "203.0.113.66:1");
+            late.starts(&sh);
+            late.send(&sh);
+            let mut st = sh.st.borrow_mut();
+            st.process(Instant::now() + crate::native::waiting::HANDSHAKE_TIMEOUT);
+            assert_eq!(st.accepted.len(), 1);
+        });
+    }
+
+    /// Without an idle timeout, or with a client that keeps it from ending
+    /// (every packet starts it again), a handshake still has an end.
+    #[test]
+    fn a_handshake_ends_whatever_the_client_does() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = sh.local_addr().unwrap();
+            let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+            assert!(sh.accept().await.is_some());
+            let mut st = sh.st.borrow_mut();
+            let end = Instant::now() + crate::native::waiting::HANDSHAKE_TIMEOUT;
+            st.process(end - Duration::from_secs(2));
+            assert_eq!(st.unaccepted.len(), 1);
+            st.process(end);
+            assert_eq!(st.unaccepted.len(), 0);
+            // The one that finished its own is there, and stays.
+            assert_eq!(st.conns.iter().flatten().count(), 1);
+            assert_eq!(st.ep.open_connections(), 1);
+        });
     }
 
     #[test]

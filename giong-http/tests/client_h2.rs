@@ -15,6 +15,10 @@ use giong_http::client::{Client, ErrorKind};
 use giong_http::{Request, Response, Server, Version};
 use giong_tls::{ktls_stats, Certificates, Ktls, TlsAcceptor, TlsConnector};
 
+#[cfg(target_os = "linux")]
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
+
 // ------------------------------------------------------------------ harness
 
 /// Starts `server` with `handler` on this worker; returns its base URL.
@@ -663,6 +667,64 @@ fn bodies_larger_than_every_window_go_both_ways() {
     });
 }
 
+/// Starts an upload of `len` bytes on a thread of its own, by a client whose
+/// timeout is `timeout`, for a request that may take a minute. Gives the
+/// server's socket, not read from (a giong server would take the bytes in by
+/// itself), whose HTTP/2 windows let all of them come at once, and what
+/// becomes of the upload.
+fn upload(
+    timeout: Duration,
+    len: usize,
+) -> (
+    std::net::TcpStream,
+    std::thread::JoinHandle<Result<u16, giong_http::client::Error>>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let sent = std::thread::spawn(move || {
+        giong::block_on(async {
+            let client = Client::builder()
+                .http2_prior_knowledge(true)
+                .timeout(timeout)
+                .build();
+            let request = client.post(&url).timeout(Duration::from_secs(60));
+            let response = request.body(vec![b'x'; len]).send().await;
+            response.map(|r| r.status())
+        })
+    });
+    let (mut tcp, _) = listener.accept().unwrap();
+    tcp.read_exact(&mut [0; PREFACE.len()]).unwrap();
+    // SETTINGS_INITIAL_WINDOW_SIZE is 4.
+    let mut out = frame(SETTINGS, 0, 0, &[0, 4, 0x40, 0, 0, 0]);
+    out.extend(frame(WINDOW_UPDATE, 0, 0, &(1u32 << 30).to_be_bytes()));
+    tcp.write_all(&out).unwrap();
+    (tcp, sent)
+}
+
+/// A server that takes nothing: the connection is given up after the
+/// client's timeout, though the request may take longer.
+#[test]
+fn a_server_that_takes_nothing_loses_the_connection() {
+    let timeout = Duration::from_secs(1);
+    let start = Instant::now();
+    let (_tcp, sent) = upload(timeout, 32 << 20);
+    let e = sent.join().unwrap().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+    assert!(e.to_string().contains("did not read"), "{e}");
+    let took = start.elapsed();
+    assert!(took >= timeout && took < 20 * timeout, "{took:?}");
+}
+
+/// A server that takes a little all the time gets the upload whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_that_takes_a_little_all_the_time_gets_the_upload() {
+    const LEN: usize = 6 << 20;
+    let timeout = Duration::from_millis(1500);
+    slow_reader::gets_it_whole(timeout, LEN, || upload(timeout, LEN).0);
+}
+
 #[test]
 fn requests_wait_for_room_when_the_server_allows_few_streams() {
     giong::block_on(async {
@@ -1085,11 +1147,11 @@ fn a_window_read_after_the_connection_went_quiet_is_granted_again() {
 #[test]
 fn a_server_that_sends_beyond_the_window_loses_the_stream() {
     giong::block_on(async {
-        let sent = Rc::new(Cell::new(false));
+        let refused = Rc::new(Cell::new(None));
         let base = scripted({
-            let sent = sent.clone();
+            let refused = refused.clone();
             move |_, mut h2| {
-                let sent = sent.clone();
+                let refused = refused.clone();
                 async move {
                     let Some(stream) = h2.request().await else {
                         return;
@@ -1102,15 +1164,23 @@ fn a_server_that_sends_beyond_the_window_loses_the_stream() {
                     for _ in 0..65 {
                         h2.send(frame(DATA, 0, stream, &piece)).await;
                     }
-                    sent.set(true);
+                    while let Some(f) = h2.frame().await {
+                        if f.kind == RST_STREAM && f.stream == stream {
+                            refused.set(Some(u32::from_be_bytes(f.payload.try_into().unwrap())));
+                            break;
+                        }
+                    }
                     h2.drain().await;
                 }
             }
         });
         let client = h2c();
         let mut response = client.get(&base).send_streaming().await.unwrap();
-        eventually("the server sent it all", || sent.get()).await;
-        sleep(Duration::from_millis(50)).await;
+        // Read only once the client has all of it: what it reads sooner makes
+        // room for the last frame.
+        eventually("the client reset the stream", || refused.get().is_some()).await;
+        const FLOW_CONTROL_ERROR: u32 = 3;
+        assert_eq!(refused.get(), Some(FLOW_CONTROL_ERROR));
         let mut got = 0;
         let e = loop {
             match response.chunk().await {

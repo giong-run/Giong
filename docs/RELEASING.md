@@ -92,8 +92,8 @@ request; everything else is automated and safe to re-run.
 
 4. **Check it.** The run's summary shows the notes and the attestations. Look at the
    [Release](https://github.com/giong-run/Giong/releases/latest) (five archives of `giong` and five of
-   `giong-gateway`, each with a `.sha256` and a `.cdx.json`), the crate pages on crates.io (the README, including the
-   dark-mode logo) and https://giong.run. Any download can be checked with
+   `giong-gateway`, each with a `.sha256` and a `.cdx.json`), the crate pages on crates.io (the README, including
+   the banner and the results chart in dark mode) and https://giong.run. Any download can be checked with
    `gh attestation verify <file> --repo giong-run/Giong --signer-workflow
    giong-run/Giong/.github/workflows/release.yml`.
 

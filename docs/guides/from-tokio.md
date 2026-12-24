@@ -6,7 +6,7 @@ What changes when a Tokio service moves to giong: the runtime model, the names, 
 
 - **Thread per core.** Each worker owns its ring, its tasks and its buffers. A task never moves to another thread, so futures need not be `Send`.
 - **State per worker.** Build listeners, routers, pools and clients inside each worker's future. Per-worker state is an `Rc<RefCell<T>>`, never borrowed across an `.await`, rather than an `Arc<Mutex<T>>`.
-- **Never block a worker.** One blocked call stops every task on that worker. Use `giong::fs`, `giong::net` and `giong::time`; heavy work goes to `std::thread::spawn` and comes back through `giong::sync::oneshot`.
+- **Never block a worker.** One blocked call stops every task on that worker. Use `giong::fs`, `giong::net` and `giong::time`; calls that wait go to `giong::spawn_blocking`, and work that keeps a CPU busy to `giong::spawn_compute`.
 - **Buffers by value.** The kernel uses a buffer after the call, so it is passed in and handed back: `stream.write_all(buf).await` returns `(io::Result<()>, buf)`.
 
 ## How a task starts, ends and is cancelled
@@ -29,16 +29,25 @@ What follows for a port: code that relied on Tokio's budget to interleave a busy
 
 ## Name for name
 
-| Tokio | giong |
+| With Tokio | On giong |
 |---|---|
-| `#[tokio::main]` | `giong::Builder::new().build()?.run(\|_\| async { .. })` or `giong::block_on` |
-| `tokio::spawn` | `giong::spawn` (stays on the worker; no `Send`); `Handle::spawn_on` or `spawn_balanced` for other workers |
-| `tokio::join!`, `select!` | `futures::join!`, `futures::select!` |
-| `spawn_blocking` | `std::thread::spawn` + `giong::sync::oneshot` |
-| `Arc<Mutex<T>>` in handlers | `Rc<RefCell<T>>` per worker, or a channel |
-| `tokio::time::interval` | `giong::time::interval(period)`; missed ticks are skipped by default (`MissedTickBehavior::Burst` for Tokio's behaviour) |
-| `tokio::signal::ctrl_c()` | `Builder::shutdown_on_signals(true)` + `giong::shutdown_signal().await` |
-| `read(&mut buf)` / `write_all(&buf)` | `recv()` lends a buffer; `write_all(buf)` returns `(result, buf)` |
+| `#[tokio::main]` | `giong::block_on(fut)` for one thread; `Builder::new().workers(n).build()?.run(\|i\| async { .. })` runs the closure's future on every worker |
+| `tokio::spawn(fut)` | `giong::spawn(fut)`: the task stays on the worker that spawned it, so the future need not be `Send`. From another thread or for another worker: `Handle::spawn_on`, `Handle::spawn_balanced` |
+| `JoinHandle`, `abort()` | the same: `handle.await` is `Err` for a task that panicked or was aborted |
+| `tokio::join!`, `tokio::select!` | `futures::join!` and `futures::select!` from the `futures` crate, which need no runtime |
+| `spawn_blocking(f).await` | `giong::spawn_blocking(f).await` for calls that wait, and `giong::spawn_compute(f).await` for work that keeps a CPU busy: compute threads run below the workers' priority, so network work keeps its latency. A worker that blocks holds up every connection it owns |
+| `Arc<Mutex<T>>` shared by handlers | state per worker in an `Rc<RefCell<T>>`, built inside `run(\|_\| async { .. })` and not borrowed across an `.await`. What every worker must see goes through atomics or a channel |
+| `tokio::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}`, the same shape; the differences are under the table |
+| `tokio::time::{sleep, sleep_until, timeout}` | `giong::time::{sleep, sleep_until, timeout}` |
+| `tokio::time::interval` | `giong::time::interval`. Missed ticks are skipped by default; `set_missed_tick_behavior(MissedTickBehavior::Burst)` for Tokio's default |
+| `tokio::signal::ctrl_c()` | `Builder::shutdown_on_signals(true)`, then `giong::shutdown_signal().await`, or `giong::until_shutdown(fut)` around a wait |
+| `tokio::signal::unix::signal(SignalKind::hangup())` | `giong::signal::listen(SignalKind::HANGUP)?`, then `.recv().await` |
+| `tokio::process::Command` | `giong::process::Command`: the same builder, `spawn`, `status().await`, `output().await`; a child's pipes are `PipeReader` / `PipeWriter`, read and written with owned buffers |
+| `tokio::io::{stdin, stdout}` | `giong::process::{stdin, stdout}` |
+| `stream.read(&mut buf)`, `stream.write_all(&buf)` | `stream.recv().await?` lends a buffer from the worker's pool; a write takes its buffer by value and hands it back: `let (result, buf) = stream.write_all(buf).await;` |
+| tonic and prost | `giong-grpc` with `giong-grpc-build` in `build.rs` (no `protoc`), messages as `giong-proto` views |
+| quinn, h3 | `giong-quic`; giong-http's `http3` feature for HTTP/3 |
+| sqlx, tokio-postgres, redis-rs, reqwest, axum | `giong-postgres`, `giong-mysql`, `giong-redis`, `giong-http`'s client, `giong-web`. Crates that are handed a stream (h2, tokio-rustls, tokio-tungstenite) run through `giong_compat::Compat::new(stream)`; see [Choose a crate for the job](choosing-crates.md) |
 | `TcpListener::bind("localhost:8080")` | `TcpListener::bind("127.0.0.1:8080")`: IP addresses only (`GIONG-E0100`) |
 
 `giong::sync` has what Tokio's `sync` module has: `mpsc`, `oneshot`, `broadcast` and `watch` channels, and `Mutex`, `RwLock`, `Semaphore` and `Notify`, which wait as tasks, serve every worker and plain threads, and are 1.2 to 2.5 times as fast as Tokio's within a worker (level across threads). Two differences on purpose: `watch::Receiver::borrow()` returns an `Arc<T>` snapshot rather than a read guard, and `watch::Sender::send` always stores the value, even with no receiver. `try_acquire_many` and mapped guards are not there.
