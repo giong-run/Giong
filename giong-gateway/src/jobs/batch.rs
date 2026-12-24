@@ -20,7 +20,7 @@ use giong_http::client::StreamingResponse;
 use giong_json::Value;
 
 use super::log::{unix_now, OpenBatch};
-use super::{Answer, Api, Halt, Jobs, Lane, Line, Pause, MAX_PAUSE, OUTAGE};
+use super::{Answer, Api, Halt, Jobs, Lane, Line, Pause, BATCH_NEEDS, MAX_PAUSE, OUTAGE};
 use crate::error::{Error, ErrorKind};
 use crate::front::{self, client, engine_error, read_whole};
 use crate::{cloud, route, scan, Backend, Engine, Inner};
@@ -254,7 +254,11 @@ impl Jobs {
             self.look_at_all(line, halt, accept, &mut watches, &mut submits)
                 .await?;
             if line.sample.get() == Sample::Out && !watches.iter().any(Watch::works) {
-                self.choose_lane(line, halt);
+                if self.log.state().last_batch_was_lost(&line.model.name) {
+                    line.sample.set(Sample::Next);
+                } else {
+                    self.choose_lane(line, halt);
+                }
             }
             if submits.is_over() {
                 let started = Instant::now();
@@ -303,8 +307,9 @@ impl Jobs {
         while !halt.stopped() {
             if line.sample.get() == Sample::Out {
                 // Jobs whose time gets short wait no longer.
-                let waiting = line.to_batch.take();
-                self.sort_into_lanes(line, halt, waiting);
+                if line.nearest.get() < unix_now() + BATCH_NEEDS {
+                    self.sort_again(line, halt);
+                }
                 break;
             }
             let jobs = self.next_batch(line, halt);
@@ -457,7 +462,7 @@ impl Jobs {
         let (order, seen, shown) = {
             let state = self.log.state();
             let order = state.order(first);
-            let (seen, _) = state.realtime_answers(&order.model);
+            let (seen, _) = state.realtime_answers(|name| line.model.is_named(name));
             (order, seen, state.had_batch(&line.model.name, SAMPLE_MIN))
         };
         // Few jobs are not worth it, unless it was begun with more.
@@ -486,11 +491,9 @@ impl Jobs {
             self.one(inner, line, job, accept).await?;
             halt.changed.notify_waiters();
         }
-        let state = self.log.state();
-        let (seen, last) = state.realtime_answers(&order.model);
+        let named = |name: &str| line.model.is_named(name);
+        let (seen, last) = self.log.state().realtime_answers(named);
         if seen >= 2 && price.realtime_is_cheaper(&last) {
-            line.compared.replace(Some(order.model.clone()));
-            drop(state);
             match (shown, out) {
                 (true, _) => self.choose_lane(line, halt),
                 (_, true) => line.sample.set(Sample::Out),
@@ -504,33 +507,49 @@ impl Jobs {
     /// far cost less, each lane against its own tokens' price without a cache.
     fn choose_lane(&self, line: &Line<'_>, halt: &Halt) {
         line.sample.set(Sample::No);
-        let realtime = {
-            let (compared, state) = (line.compared.borrow(), self.log.state());
-            let (Some(price), Some(model)) = (line.model.price, compared.as_deref()) else {
-                return;
-            };
-            let (_, realtime) = state.realtime_answers(model);
-            let (batched, batch) = state.batch_answers(model);
-            batched == 0 || price.part(Lane::Realtime, &realtime) < price.part(Lane::Batch, &batch)
+        let Some(price) = line.model.price else {
+            return;
         };
-        if realtime {
+        let named = |name: &str| line.model.is_named(name);
+        let (_, realtime) = self.log.state().realtime_answers(named);
+        let (batched, batch) = self.log.state().batch_answers(named);
+        if batched == 0 || price.part(Lane::Realtime, &realtime) < price.part(Lane::Batch, &batch) {
             line.realtime_is_cheaper.set(true);
-            let jobs = line.to_batch.take();
-            self.sort_into_lanes(line, halt, jobs);
+            self.sort_again(line, halt);
         }
+    }
+
+    /// Puts the jobs that wait for a batch in the queue of the lane each
+    /// takes now.
+    fn sort_again(&self, line: &Line<'_>, halt: &Halt) {
+        let waiting = line.to_batch.take();
+        line.nearest.set(u64::MAX);
+        self.sort_into_lanes(line, halt, waiting);
     }
 
     /// Puts jobs in the queue of the lane each takes now.
     fn sort_into_lanes(&self, line: &Line<'_>, halt: &Halt, jobs: impl IntoIterator<Item = usize>) {
         let now = Instant::now();
         let state = self.log.state();
+        let mut realtime = false;
         for job in jobs {
             match line.lane(&state, job) {
-                Lane::Realtime => line.queue.borrow_mut().push_back((job, now)),
-                Lane::Batch => line.to_batch.borrow_mut().push(job),
+                Lane::Realtime => {
+                    line.queue.borrow_mut().push_back((job, now));
+                    realtime = true;
+                }
+                Lane::Batch => {
+                    line.to_batch.borrow_mut().push(job);
+                    let due = state.terms(job).deadline().unwrap_or(0);
+                    line.nearest.set(line.nearest.get().min(due));
+                }
             }
         }
-        halt.changed.notify_waiters();
+        // Not for the batches: the lines of two models that both wait would
+        // wake each other without end.
+        if realtime {
+            halt.changed.notify_waiters();
+        }
     }
 
     /// The jobs of the next batch, with deadlines near each other; none when
@@ -540,8 +559,7 @@ impl Jobs {
             return Vec::new();
         }
         // Time went by since they were put there.
-        let waiting = line.to_batch.take();
-        self.sort_into_lanes(line, halt, waiting);
+        self.sort_again(line, halt);
         let state = self.log.state();
         let mut waiting = line.to_batch.borrow_mut();
         let deadline = |job: usize| state.terms(job).deadline().unwrap_or(0);

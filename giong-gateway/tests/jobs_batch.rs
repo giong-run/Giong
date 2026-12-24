@@ -1216,12 +1216,22 @@ fn caching(engine: Engine, output: u64, expire: std::ops::Range<usize>) -> Rc<Mo
 /// Jobs `n`, with `left` to finish, whose shared start is marked for the
 /// prompt cache.
 async fn add_marked(jobs: &Jobs, n: std::ops::Range<usize>, left: Duration) {
+    add_marked_to(jobs, |_| "extractor", n, left).await;
+}
+
+/// The same, each for the model that `model` names.
+async fn add_marked_to(
+    jobs: &Jobs,
+    model: impl Fn(usize) -> &'static str,
+    n: std::ops::Range<usize>,
+    left: Duration,
+) {
     for i in n {
         let body = ask(&format!("{i}")).replace(
             "{\"max_tokens\"",
             "{\"cache_control\":{\"type\":\"ephemeral\"},\"max_tokens\"",
         );
-        let job = Job::new(format!("{i}"), "extractor", Api::Messages, body);
+        let job = Job::new(format!("{i}"), model(i), Api::Messages, body);
         jobs.add(job.finish_within(left).provider_may_store(true))
             .await
             .unwrap();
@@ -1318,8 +1328,11 @@ fn jobs_whose_time_gets_short_do_not_wait_for_the_first_batch() {
         // Under 2 hours are left in 6 seconds.
         let left = Duration::from_secs(2 * 3600 + 6);
         add_marked(&jobs, 0..50, left).await;
+        let started = std::time::Instant::now();
         let run = giong::spawn(async move { jobs.run(any).await });
         until(|| mock.realtime.borrow().len() == 34).await;
+        // The realtime lane is told: by itself it looks once a minute.
+        assert!(started.elapsed() < Duration::from_secs(40));
         run.abort();
         assert_eq!(sizes(&mock), [16]);
     });
@@ -1337,6 +1350,95 @@ fn the_first_batch_has_a_quarter_of_the_jobs() {
         add_marked(&jobs, 3..127, DAY).await;
         assert_eq!(jobs.run(any).await.unwrap().accepted(), 127);
         assert_eq!(sizes(&mock), [3, 30, 90]);
+    });
+}
+
+#[test]
+fn a_model_has_one_first_batch_under_all_its_names() {
+    run(async {
+        let dir = Dir::new("first-batch-alias");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        let gateway = Gateway::builder()
+            .model(model(Engine::Anthropic, &mock.serve()).alias("a"))
+            .build()
+            .unwrap();
+        let jobs = Jobs::open(gateway, &dir.0).unwrap();
+        let name = |i| if i % 2 == 0 { "extractor" } else { "a" };
+        add_marked_to(&jobs, name, 0..90, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 90);
+        // A batch has jobs of one name.
+        assert_eq!(sizes(&mock), [21, 22, 43]);
+        assert_eq!(mock.realtime.borrow().len(), 4);
+    });
+}
+
+#[test]
+fn models_that_wait_for_their_first_batches_leave_each_other_asleep() {
+    run(async {
+        let dir = Dir::new("first-batches");
+        let mocks = [(); 2].map(|()| caching(Engine::Anthropic, 10, 0..0));
+        let urls = mocks.each_ref().map(|mock| {
+            mock.stuck_after.set(Some(0));
+            mock.serve()
+        });
+        let other = Model::new("other").price(PRICE()).backend(
+            Backend::url(&urls[1])
+                .engine(Engine::Anthropic)
+                .api_key("sk-test")
+                .batch(true),
+        );
+        let gateway = Gateway::builder()
+            .model(model(Engine::Anthropic, &urls[0]))
+            .model(other)
+            .build()
+            .unwrap();
+        let jobs = Jobs::open(gateway, &dir.0).unwrap();
+        let name = |i| if i % 2 == 0 { "extractor" } else { "other" };
+        add_marked_to(&jobs, name, 0..100, DAY).await;
+        let run = giong::spawn(async move { jobs.run(any).await });
+        until(|| mocks.iter().all(|mock| sizes(mock).len() == 1)).await;
+        // They look at their batches after a second, two and four, and do
+        // nothing else: some 10 polls of tasks for each look.
+        let polls = || giong::handle().pulse(0).polls;
+        let before = polls();
+        giong::time::sleep(Duration::from_secs(2)).await;
+        let polls = polls() - before;
+        assert!(polls < 1000, "{polls} polls while nothing happened");
+        for mock in &mocks {
+            assert_eq!((sizes(mock), mock.realtime.borrow().len()), (vec![16], 4));
+        }
+        run.abort();
+    });
+}
+
+#[test]
+fn a_first_batch_that_was_never_taken_is_sent_again() {
+    run(async {
+        let dir = Dir::new("first-batch-lost");
+        let mock = caching(Engine::Anthropic, 10, 0..0);
+        let jobs = Jobs::open(gateway(&mock.serve()), &dir.0).unwrap();
+        add_marked(&jobs, 0..50, DAY).await;
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        drop(jobs);
+        // The process died between the log's line and the request.
+        let log = dir.log();
+        let end = log.find("{\"event\":\"submitting\"").unwrap();
+        let end = end + log[end..].find('\n').unwrap() + 1;
+        // The cache is still warm.
+        let then = Mock::of(Engine::Anthropic, |req| {
+            Outcome::Message(prompt(req), tokens(0, 0, 1000, 10))
+        });
+        let url = then.serve();
+        let first = giong_json::parse(log[..end].lines().last().unwrap()).unwrap();
+        let log = log[..end].replace(first["url"].as_str().unwrap(), &url);
+        std::fs::write(dir.0.join("jobs.jsonl"), log).unwrap();
+        move_back(&dir, 130);
+        let jobs = Jobs::open(gateway(&url), &dir.0).unwrap();
+        assert_eq!(jobs.run(any).await.unwrap().accepted(), 50);
+        assert_eq!(
+            (sizes(&then), then.realtime.borrow().len()),
+            (vec![16, 30], 0)
+        );
     });
 }
 

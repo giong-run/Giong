@@ -176,13 +176,14 @@ struct Batch {
     size: usize,
 }
 
-/// The answers of one model: how many came realtime, and the tokens of the
-/// last two; how many in batches, and the tokens of all.
+/// The answers under one name of a model: how many came realtime, and the
+/// tokens of the last two, each with its place among all realtime answers;
+/// how many in batches, and the tokens of all.
 #[derive(Debug)]
 struct Seen {
     model: Arc<str>,
     answers: u32,
-    last: [Tokens; 2],
+    last: [(u64, Tokens); 2],
     batched: u32,
     batch: Tokens,
 }
@@ -197,6 +198,8 @@ pub(super) struct State {
     /// Answers without a usage.
     unmetered: u64,
     seen: Vec<Seen>,
+    /// How many realtime answers all of them had.
+    realtime: u64,
     batches: Vec<Batch>,
 }
 
@@ -380,8 +383,9 @@ impl State {
         let s = &mut self.seen[i];
         match lane {
             Lane::Realtime => {
+                self.realtime += 1;
                 s.answers = s.answers.saturating_add(1);
-                s.last = [s.last[1], t];
+                s.last = [s.last[1], (self.realtime, t)];
             }
             Lane::Batch => {
                 s.batched = s.batched.saturating_add(1);
@@ -390,17 +394,19 @@ impl State {
         }
     }
 
-    /// How many realtime answers `model` gave, and the tokens of the last
-    /// two of them together.
-    pub(super) fn realtime_answers(&self, model: &str) -> (u32, Tokens) {
-        match self.seen.iter().find(|s| *s.model == *model) {
-            Some(s) => {
-                let mut t = s.last[0];
-                t.add(s.last[1]);
-                (s.answers, t)
-            }
-            None => (0, Tokens::default()),
+    /// How many realtime answers the model `named` gave, and the tokens of
+    /// the last two of them together.
+    pub(super) fn realtime_answers(&self, named: impl Fn(&str) -> bool) -> (u32, Tokens) {
+        let (mut n, mut last) = (0u32, [(0, Tokens::default()); 2]);
+        for s in self.seen.iter().filter(|s| named(&s.model)) {
+            n = n.saturating_add(s.answers);
+            let mut all = [last[0], last[1], s.last[0], s.last[1]];
+            all.sort_by_key(|&(at, _)| at);
+            last = [all[2], all[3]];
         }
+        let mut t = last[0].1;
+        t.add(last[1].1);
+        (n, t)
     }
 
     /// Whether the provider is done with a batch of `size` jobs or more of
@@ -410,10 +416,21 @@ impl State {
         self.batches.iter().any(had)
     }
 
-    /// How many answers of `model` came in batches, and their tokens.
-    pub(super) fn batch_answers(&self, model: &str) -> (u32, Tokens) {
-        let seen = self.seen.iter().find(|s| *s.model == *model);
-        seen.map_or_else(Default::default, |s| (s.batched, s.batch))
+    /// Whether the last batch of the model `model` never came to be.
+    pub(super) fn last_batch_was_lost(&self, model: &str) -> bool {
+        let last = self.batches.iter().rfind(|b| *b.model == *model);
+        last.is_some_and(|b| b.ended && b.id.is_none())
+    }
+
+    /// How many answers of the model `named` came in batches, and their
+    /// tokens.
+    pub(super) fn batch_answers(&self, named: impl Fn(&str) -> bool) -> (u32, Tokens) {
+        let (mut n, mut t) = (0u32, Tokens::default());
+        for s in self.seen.iter().filter(|s| named(&s.model)) {
+            n = n.saturating_add(s.batched);
+            t.add(s.batch);
+        }
+        (n, t)
     }
 
     /// The batches the run is not done with.

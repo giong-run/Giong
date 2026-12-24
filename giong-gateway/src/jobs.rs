@@ -1002,10 +1002,10 @@ struct Line<'a> {
     batching: Cell<bool>,
     /// Whether the realtime lane was found the cheaper one.
     realtime_is_cheaper: Cell<bool>,
-    /// The batch that shows it, and the name of the model whose jobs are
-    /// compared.
+    /// The batch that shows it.
     sample: Cell<batch::Sample>,
-    compared: RefCell<Option<Arc<str>>>,
+    /// No job in `to_batch` is due before this, in seconds since 1970.
+    nearest: Cell<u64>,
     /// Jobs to send, each not before its time.
     queue: RefCell<VecDeque<(usize, Instant)>>,
     pause: RefCell<Pause>,
@@ -1024,7 +1024,7 @@ impl<'a> Line<'a> {
             batching: Cell::new(false),
             realtime_is_cheaper: Cell::new(false),
             sample: Cell::default(),
-            compared: RefCell::default(),
+            nearest: Cell::new(0),
             queue: RefCell::default(),
             pause: RefCell::default(),
             failed: RefCell::default(),
