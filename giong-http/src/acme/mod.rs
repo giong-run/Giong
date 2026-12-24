@@ -67,11 +67,8 @@ mod schedule;
 mod store;
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::Poll;
 use std::time::{Duration, SystemTime};
 use std::{fmt, io};
 
@@ -198,7 +195,7 @@ impl Acme {
     }
 
     /// Loads the certificates in the state directory, and starts a task on
-    /// worker 0 of `runtime` that gets the missing ones and renews all of
+    /// a worker of `runtime` that gets the missing ones and renews all of
     /// them until the runtime shuts down. It goes on when the [`Renewer`]
     /// is dropped.
     ///
@@ -271,13 +268,6 @@ impl Acme {
             .into_iter()
             .map(|names| Entry::new(&self.directory_url, self.profile.as_deref(), names))
             .collect();
-        let mut client = Client::builder()
-            .redirects(0)
-            .http2(false)
-            .max_response_size(1024 * 1024);
-        if let Some(tls) = self.tls {
-            client = client.tls(tls);
-        }
         let shared = Arc::new(Shared {
             certificates: kept,
             ready: watch::channel(false).0,
@@ -290,6 +280,7 @@ impl Acme {
             directory_url: self.directory_url,
             directory_id,
             profile: self.profile,
+            tls: self.tls,
             account: Account {
                 contact: self.contact,
                 external,
@@ -302,7 +293,7 @@ impl Acme {
             entry.take(found.map_err(in_dir)?);
         }
         task.publish();
-        drop(runtime.spawn_on(0, move || task.run(client.build())));
+        Placed::start(runtime.clone(), 0, task);
         Ok(Renewer { shared })
     }
 
@@ -656,6 +647,44 @@ fn usable(pem: &[u8]) -> Option<Issued> {
     read_certificate(pem).ok()
 }
 
+/// A [`Task`] on a worker of the runtime. A worker whose main future has
+/// returned ends while the others go on serving, so the task moves on when
+/// this is dropped: by a worker that had ended before it came, by one that
+/// ends with the task unfinished, or when [`Task::run`] saw the end coming.
+/// A worker that has ended does not come back, so the way is only up.
+struct Placed {
+    runtime: Handle,
+    worker: usize,
+    task: Option<Task>,
+}
+
+impl Placed {
+    fn start(runtime: Handle, worker: usize, task: Task) {
+        let mut placed = Self {
+            runtime: runtime.clone(),
+            worker,
+            task: Some(task),
+        };
+        drop(runtime.spawn_on(worker, move || async move {
+            if let Some(task) = &mut placed.task {
+                task.run().await;
+            }
+        }));
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        let next = self.worker + 1;
+        if self.runtime.is_shutdown() || next >= self.runtime.workers() {
+            return;
+        }
+        if let Some(task) = self.task.take() {
+            Self::start(self.runtime.clone(), next, task);
+        }
+    }
+}
+
 /// The task that renews.
 struct Task {
     shared: Arc<Shared>,
@@ -664,6 +693,7 @@ struct Task {
     directory_url: String,
     directory_id: String,
     profile: Option<String>,
+    tls: Option<TlsConnector>,
     account: Account,
     entries: Vec<Entry>,
     started: SystemTime,
@@ -721,19 +751,24 @@ impl Task {
         *lock(&self.shared.status) = status.collect();
     }
 
-    async fn run(mut self, client: Client) {
-        let mut shutdown = pin!(giong::shutdown_signal());
-        let mut work = pin!(self.keep(&client));
-        // The work is dropped wherever it stands: the lock is released, and
-        // an order whose certificate was asked for is taken up at the next
-        // start.
-        std::future::poll_fn(|cx| {
-            if shutdown.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(());
-            }
-            work.as_mut().poll(cx).map(|never| match never {})
-        })
-        .await;
+    fn client(&self) -> Client {
+        let client = Client::builder()
+            .redirects(0)
+            .http2(false)
+            .max_response_size(1024 * 1024);
+        match &self.tls {
+            Some(tls) => client.tls(tls.clone()),
+            None => client,
+        }
+        .build()
+    }
+
+    /// Renews until the worker it runs on ends.
+    async fn run(&mut self) {
+        let client = self.client();
+        // Dropped wherever it stands: the lock is released, and an order
+        // whose certificate was asked for is taken up again.
+        giong::until_shutdown(self.keep(&client)).await;
     }
 
     async fn keep(&mut self, client: &Client) -> std::convert::Infallible {

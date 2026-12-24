@@ -76,7 +76,13 @@ struct Site {
 
 impl Site {
     fn start(acme: Acme) -> Self {
-        let runtime = giong::Builder::new().workers(2).build().unwrap();
+        Self::start_on(acme, 0)
+    }
+
+    /// The server runs on `worker` of three; the main futures of the others
+    /// return at once.
+    fn start_on(acme: Acme, serves: usize) -> Self {
+        let runtime = giong::Builder::new().workers(3).build().unwrap();
         let handle = runtime.handle();
         let renewer = acme.start(&handle).unwrap();
         let acceptor = TlsAcceptor::with_certificates(renewer.certificates()).unwrap();
@@ -86,7 +92,7 @@ impl Site {
                 .run(move |worker| {
                     let (acceptor, tell) = (acceptor.clone(), tell.clone());
                     async move {
-                        if worker == 0 {
+                        if worker == serves {
                             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                             tell.send(listener.local_addr().unwrap().port()).unwrap();
                             let hello = |_: Request| async { Response::text("hello") };
@@ -221,6 +227,18 @@ fn a_certificate_is_renewed_when_the_authority_says_while_clients_connect() {
     assert_eq!(orders[0]["profile"], "classic");
     assert!(orders[0]["replaces"].is_null());
     assert!(orders[1]["replaces"].as_str().unwrap().contains('.'));
+}
+
+#[test]
+fn renewal_goes_on_when_workers_end() {
+    let ca = Ca::start(Behaviour::default());
+    let dir = Dir::new();
+    let site = Site::start_on(acme(&ca, &dir), 2);
+    // Long after workers 0 and 1 have ended.
+    std::thread::sleep(Duration::from_millis(300));
+    ca.change(|b| b.ports = vec![site.port]);
+    site.ready();
+    assert_eq!(ca.issued(), 1);
 }
 
 #[test]
