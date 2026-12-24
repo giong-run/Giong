@@ -633,3 +633,58 @@ async fn get(client: &Client, url: &str) -> Result<Response> {
         Err(failure(url, &response))
     }
 }
+
+/// Reads any bytes as each thing an authority sends (see the fuzz target
+/// `acme`).
+#[cfg(any(test, fuzzing))]
+pub fn check_answer(data: &[u8]) {
+    if let Ok(v) = giong_json::parse_bytes(data) {
+        let said = problem(&v);
+        assert!(!said.contains(char::is_control) && said.chars().count() < 6 * 900);
+        if let Ok(directory) = Directory::read("https://localhost/", &v) {
+            assert!(directory.new_order.starts_with("https://"));
+        }
+    }
+    let text = String::from_utf8_lossy(data);
+    let _ = (retry_after(&text, SystemTime::now()), rfc3339(&text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_authority_says_becomes_one_line() {
+        let v = json!({
+            "type": "urn:ietf:params:acme:error:compound",
+            "detail": "several\nproblems",
+            "subproblems": [
+                {"identifier": {"type": "dns", "value": "a.example"}, "detail": "no address"},
+                {"identifier": 7},
+            ],
+        });
+        assert_eq!(
+            problem(&v),
+            "compound: several problems [a.example: no address] [?: no detail]"
+        );
+        assert_eq!(problem(&Value::Null), "no type given");
+        assert_eq!(quote(&"é".repeat(500)).chars().count(), 403);
+    }
+
+    #[test]
+    fn a_directory_has_https_links() {
+        let good = json!({"newNonce": "https://a/1", "newAccount": "https://a/2",
+            "newOrder": "https://a/3", "renewalInfo": "http://a/4"});
+        let directory = Directory::read("https://a/", &good).unwrap();
+        // Advice over plain HTTP is no advice.
+        assert_eq!(directory.renewal_info, None);
+        let mut bad = good.clone();
+        bad["newOrder"] = json!("http://a/3");
+        let error = Directory::read("https://a/", &bad).unwrap_err().error;
+        assert_eq!(error.code(), Code::AcmeRefused);
+        for seed in ["directory", "problem", "time", "retry-after"] {
+            let path = format!("{}/fuzz/seeds/acme/{seed}", env!("CARGO_MANIFEST_DIR"));
+            check_answer(&std::fs::read(path).unwrap());
+        }
+    }
+}

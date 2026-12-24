@@ -79,6 +79,9 @@
 //! `http/1.1` through ALPN, so browsers get HTTP/2; with
 //! [`Server::http2(false)`](Server::http2) it offers only `http/1.1`.
 //!
+//! With the `acme` feature, `giong_http::acme` gets the certificates from
+//! Let's Encrypt, or another authority that speaks ACME, and renews them.
+//!
 //! ## Client
 //!
 //! With the `client` feature, `giong_http::client::Client` sends requests,
@@ -144,6 +147,8 @@ pub(crate) fn bounded(timeout: std::time::Duration) -> std::time::Duration {
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
+    #[cfg(feature = "acme")]
+    pub use crate::acme::check_answer as check_acme_answer;
     #[cfg(all(feature = "client", feature = "http3"))]
     pub use crate::client::fuzzing::check_alt_svc;
     /// Hostile HTTP/3 servers for the `h3_client` target.

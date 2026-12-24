@@ -84,6 +84,9 @@ use giong_tls::sibling::acme::{
 };
 use giong_tls::{Certificates, TlsConnector};
 
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use self::authority::check_answer;
 use self::authority::{refused, Account, Advice, Failure, Session, Steps};
 use self::schedule::{backoff, latest, lifetime, moment_in, next_check, without_advice, DAY, HOUR};
 use self::store::{fingerprint, Pending, Renewal, Store};

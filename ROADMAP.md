@@ -602,6 +602,9 @@ handlers.
 - [ ] Automatic HTTPS: certificates from Let's Encrypt or any ACME server (RFC 8555,
       TLS-ALPN-01), renewed in the background, and one call that serves HTTP/1.1, HTTP/2
       and HTTP/3 for a domain. Tested against Pebble, Let's Encrypt's test server.
+      *Status (after 1.6.36):* `giong_http::acme` (feature `acme`) gets and renews
+      certificates for HTTP/1.1 and HTTP/2, with ACME Renewal Information (RFC 9773), and
+      Pebble runs in CI. HTTP/3 is left: its server takes its certificate once.
 - [ ] Tested with h3spec, the QUIC interop runner and browsers (Chromium and Firefox in
       CI), with packet loss and reordering injected; benchmarked on bare metal against
       HTTP/2 on giong and against quinn with h3 on Tokio.

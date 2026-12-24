@@ -117,6 +117,7 @@ jobs:
           { "crate": "giong-http", "target": "h2" }
           { "crate": "giong-http", "target": "h2_client" }
           { "crate": "giong-http", "target": "h3" }
+          { "crate": "giong-http", "target": "acme" }
           { "crate": "giong-http", "target": "h3_server" }
           { "crate": "giong-http", "target": "h3_client" }
           { "crate": "giong-postgres", "target": "messages" }

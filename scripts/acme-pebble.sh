@@ -3,7 +3,8 @@
 # authority of Let's Encrypt: a first certificate, its renewal on the authority's advice,
 # and an authority that wants an external account.
 #
-#   scripts/acme-pebble.sh
+#   scripts/acme-pebble.sh          run
+#   scripts/acme-pebble.sh fetch    only fetch and build Pebble
 #
 # Needs Go 1.24 or newer and ports 5001, 8053, 8055, 14000 and 15000. Pebble comes from the
 # Go module proxy, whose sum database checks it, into PEBBLE_GOPATH (default
@@ -20,6 +21,10 @@ for tool in pebble pebble-challtestsrv; do
             go install "github.com/letsencrypt/pebble/v2/cmd/$tool@$version"
     fi
 done
+
+if [ "${1:-}" = fetch ]; then
+    exit 0
+fi
 
 work="$(mktemp -d)"
 pids=()
