@@ -57,11 +57,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
+use giong::shelf::{Place, Shelves};
 use giong::time::{Alarm, Rang};
 
 use crate::h2::Rested;
 use crate::server::{give_buffer, take_buffer, Slot};
-use crate::shelf::{Place, Shelves};
 
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 use crate::handoff;

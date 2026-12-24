@@ -5,6 +5,8 @@
 //! acknowledged raises the size; one lost three times lowers the search's
 //! ceiling. Lost probes are not a sign of congestion (RFC 9000, 14.4).
 
+use super::pack::Pack;
+
 /// The search stops when the bounds are this close: a few bytes more per
 /// datagram are not worth more probes.
 const DONE_WITHIN: usize = 20;
@@ -26,6 +28,23 @@ pub struct MtuSearch {
 }
 
 impl MtuSearch {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let MtuSearch {
+            current,
+            high,
+            in_flight,
+            fails,
+            started,
+        } = self;
+        p.usize(current);
+        p.usize(high);
+        p.option(in_flight, 0, Pack::usize);
+        let mut n = u32::from(*fails);
+        p.u32(&mut n);
+        *fails = n as u8;
+        p.flags([started]);
+    }
+
     /// `base` is the size every datagram may have (1,200 for QUIC v1),
     /// `max` the largest the local side will try.
     pub fn new(base: usize, max: usize) -> MtuSearch {

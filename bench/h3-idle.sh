@@ -3,15 +3,18 @@
 # core: giong-http on the default QUIC engine and on Gióng's own, and the `h3` crate on quinn
 # and Tokio. Each case: a fresh server, N connections (default 1000) with one GET each, then
 # silence; the memory is the growth of its anonymous pages (RssAnon) 6 s later. Then a fresh
-# server again, and R more requests (default 3000) on each of 32 connections.
+# server again, and R more requests (default 3000) on each of HELD connections (default 32).
 #
 #   ROUNDS=3 ENGINES="quinn native tokio" bash bench/h3-idle.sh [name=directory-with-the-binaries ...]
 #
 # prints CSV: round, build, engine, bytes per connection, CPU ns per request. With no
-# argument it builds this checkout. The order of the cases turns with every round.
+# argument it builds this checkout. The order of the cases turns with every round, and the
+# client is the last build's. WAVES=8 lets the N connections come in waves 2.5 s apart, not
+# at once; PAUSE=12000 HELD=1000 R=3 sends a request on each connection every 12 s.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 N=${N:-1000} R=${R:-3000} ROUNDS=${ROUNDS:-3} SERVER_CPU=${SERVER_CPU:-0} CLIENT_CPUS=${CLIENT_CPUS:-1}
+HELD=${HELD:-32}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -29,6 +32,7 @@ if [ $# = 0 ]; then
         python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
 fi
 
+last=${!#}
 port_free() { ! grep -q ':0BC4 ' /proc/net/udp; } # 3012
 anon() { awk '/^RssAnon/ { print $2 * 1024 }' "/proc/$1/status"; }
 # The time its threads have run, in ns.
@@ -45,12 +49,17 @@ start() {
     sleep 0.3
 }
 
-# client DIR N R: the client, up to the last answer. It holds the connections until `leave`.
+# client N R [WAVES]: the client, up to its first request on every connection.
+# It holds the connections until `leave`.
 client() {
-    coproc CLIENT { N=$2 R=$3 exec taskset -c "$CLIENT_CPUS" "$1/h3-idle"; }
+    coproc CLIENT { N=$1 R=$2 WAVES=${3:-1} exec taskset -c "$CLIENT_CPUS" "${last#*=}/h3-idle"; }
+    says connected
+}
+# says WORD: the client got that far.
+says() {
     local said
     read -r said <&"${CLIENT[0]}"
-    [ "$said" = open ]
+    [ "$said" = "$1" ]
 }
 leave() {
     local pid=$CLIENT_PID
@@ -62,7 +71,7 @@ cases=()
 for engine in ${ENGINES:-quinn native tokio}; do
     for build in "$@"; do
         # The same program in every build.
-        [ "$engine" = tokio ] && [ "$build" != "${!#}" ] && continue
+        [ "$engine" = tokio ] && [ "$build" != "$last" ] && continue
         cases+=("$build $engine")
     done
 done
@@ -74,18 +83,16 @@ for ((round = 1; round <= ROUNDS; round++)); do
         dir=${build#*=}
         start "$dir" "$engine"
         before=$(anon "$server")
-        client "$dir" "$N" 0
+        client "$N" 0 "${WAVES:-1}"
+        says open
         sleep "${QUIET:-6}"
         bytes=$((($(anon "$server") - before) / N))
         leave
         start "$dir" "$engine"
-        client "$dir" 32 0
-        # The same again with requests: the difference is theirs.
+        client "$HELD" "$R"
         opening=$(ran "$server")
-        leave
-        start "$dir" "$engine"
-        client "$dir" 32 "$R"
-        cpu=$((($(ran "$server") - opening) / (32 * R)))
+        says open
+        cpu=$((($(ran "$server") - opening) / (HELD * R)))
         leave
         echo "$round,${build%%=*},$engine,$bytes,$cpu"
     done

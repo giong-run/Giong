@@ -30,7 +30,10 @@ async fn report() {
 
 fn main() {
     let reports = std::env::var_os("REPORT").is_some();
-    let config = giong_quic::ServerConfig::new(bench_h3::server_tls()).expect("a QUIC server configuration");
+    let pem = |name| std::fs::read(std::env::var(name).expect(name)).expect(name);
+    let config = giong_quic::ServerConfig::from_pem(&pem("TLS_CERT"), &pem("TLS_KEY"))
+        .expect("a QUIC server configuration")
+        .alpn(&[b"h3"]);
     let addr = bench_h3::addr();
     bench_h3::users();
     let rt = giong::Builder::new()

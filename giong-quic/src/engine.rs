@@ -44,7 +44,7 @@ pub(crate) enum Engine {
 
 /// Whether endpoints bound now get the native engine.
 #[cfg(feature = "unstable-native-quic")]
-fn native() -> bool {
+pub(crate) fn native() -> bool {
     std::env::var_os("GIONG_QUIC_ENGINE").is_some_and(|v| v == "native")
 }
 

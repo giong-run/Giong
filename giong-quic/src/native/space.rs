@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::frame::{Ack, Ecn};
+use super::pack::Pack;
 use super::ranges::RangeSet;
 use super::recovery::EcnCodepoint;
 
@@ -141,6 +142,41 @@ impl Space {
             eliciting_in_flight: 0,
             loss_time: None,
         }
+    }
+
+    /// Whether nothing sent waits for its acknowledgement and nothing
+    /// received for ours.
+    pub fn is_quiet(&self) -> bool {
+        self.sent.is_empty()
+            && self.unacked_eliciting == 0
+            && self.ack_deadline.is_none()
+            && !self.ack_now
+            && self.loss_time.is_none()
+    }
+
+    /// The space of a connection at rest ([`Space::is_quiet`]).
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Space {
+            id: _,
+            next_pn,
+            largest_acked,
+            sent: _,
+            received,
+            floor,
+            largest_received_time,
+            unacked_eliciting: _,
+            ack_deadline: _,
+            ack_now: _,
+            ecn_received: Ecn { ect0, ect1, ce },
+            last_eliciting,
+            eliciting_in_flight: _,
+            loss_time: _,
+        } = self;
+        p.u64s([next_pn, floor, ect0, ect1, ce]);
+        p.option_u64(largest_acked);
+        p.ranges(received);
+        p.option_instant(largest_received_time);
+        p.option_instant(last_eliciting);
     }
 
     /// The number the next packet gets.
@@ -497,6 +533,24 @@ mod tests {
         match frame::parse(buf).unwrap().0 {
             Frame::Ack(a) => a,
             f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn a_space_that_owes_or_waits_is_not_quiet() {
+        let now = Instant::now();
+        let waits: [fn(&mut Space, Instant); 5] = [
+            |s, now| _ = s.on_sent(now, 1200, true, true, 0, false),
+            |s, _| s.unacked_eliciting = 1,
+            |s, now| s.ack_deadline = Some(now),
+            |s, _| s.ack_now = true,
+            |s, now| s.loss_time = Some(now),
+        ];
+        assert!(Space::new(SpaceId::Data).is_quiet());
+        for (i, wait) in waits.into_iter().enumerate() {
+            let mut s = Space::new(SpaceId::Data);
+            wait(&mut s, now);
+            assert!(!s.is_quiet(), "{i}");
         }
     }
 

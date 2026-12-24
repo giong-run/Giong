@@ -132,6 +132,69 @@ impl std::fmt::Debug for ConnectionId {
     }
 }
 
+/// The connection IDs one side issued and has not retired, by sequence
+/// number, each with `T` (its stateless reset token). A handful, looked at
+/// only when one is issued or retired: a sorted list, of a third of the
+/// memory a map takes for them.
+#[derive(Debug)]
+pub struct Issued<T>(Vec<(u64, ConnectionId, T)>);
+
+impl<T> Default for Issued<T> {
+    fn default() -> Self {
+        Issued(Vec::new())
+    }
+}
+
+impl<T: Copy> Issued<T> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// In the order of their numbers.
+    pub fn iter(&self) -> impl Iterator<Item = &(u64, ConnectionId, T)> {
+        self.0.iter()
+    }
+
+    /// Whether `id` is among them.
+    pub fn has(&self, id: &ConnectionId) -> bool {
+        self.0.iter().any(|(_, c, _)| c == id)
+    }
+
+    pub fn get(&self, seq: u64) -> Option<(ConnectionId, T)> {
+        let at = self.0.binary_search_by_key(&seq, |x| x.0).ok()?;
+        Some((self.0[at].1, self.0[at].2))
+    }
+
+    /// The lowest number above `seq`, and its ID.
+    pub fn after(&self, seq: u64) -> Option<(u64, ConnectionId)> {
+        let at = self.0.partition_point(|x| x.0 <= seq);
+        self.0.get(at).map(|x| (x.0, x.1))
+    }
+
+    /// The one with the lowest number.
+    pub fn first(&self) -> Option<(u64, ConnectionId)> {
+        self.0.first().map(|x| (x.0, x.1))
+    }
+
+    /// Adds one, or replaces the one of that number.
+    pub fn insert(&mut self, seq: u64, id: ConnectionId, with: T) {
+        match self.0.binary_search_by_key(&seq, |x| x.0) {
+            Ok(at) => self.0[at] = (seq, id, with),
+            Err(at) => self.0.insert(at, (seq, id, with)),
+        }
+    }
+
+    /// Takes one out; returns whether it was there.
+    pub fn remove(&mut self, seq: u64) -> bool {
+        let at = self.0.binary_search_by_key(&seq, |x| x.0);
+        at.map(|at| self.0.remove(at)).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

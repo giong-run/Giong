@@ -1,11 +1,14 @@
-//! Small records of a few sizes, packed next to each other.
+//! Records of what is at rest, packed next to each other.
 //!
-//! What an idle HTTP/2 connection keeps is a few hundred bytes. On the heap,
-//! each such block would lie between the tasks of the connections, some 1.7
-//! KiB each, that end as the connections park: the allocator gives memory
-//! back in whole pages, so two hundred bytes left in every page kept all
-//! of it. Here the records of many connections share a chunk, and a
-//! chunk goes as soon as its last record does.
+//! What an idle connection keeps is some hundred bytes. On the heap, each such
+//! block would lie between what the connections freed as they went idle, ten
+//! times as much: the allocator gives memory back in whole pages, so two
+//! hundred bytes left in every page kept all of it. Here the records of many
+//! connections share a chunk, and a chunk goes as soon as its last record
+//! does: bytes on [`Shelves`], values of one type on a [`Rack`].
+//!
+//! For the crates of this workspace (idle HTTP/2 connections of giong-http,
+//! silent connections of giong-quic), not part of the API.
 
 use std::collections::BTreeSet;
 
@@ -19,11 +22,11 @@ const SMALLEST: usize = 64;
 /// Records by size: those of up to an eighth more than another share its
 /// chunks.
 #[derive(Default)]
-pub(crate) struct Shelves(Vec<Shelf>);
+pub struct Shelves(Vec<Shelf>);
 
 /// Where a record is.
 #[derive(Debug)]
-pub(crate) struct Place {
+pub struct Place {
     /// The chunk of its shelf, times [`PER_CHUNK`], and its place in it.
     at: u32,
     shelf: u16,
@@ -47,6 +50,20 @@ struct Chunk {
     used: u32,
 }
 
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.used != 0 {
+            wipe(&mut self.bytes);
+        }
+    }
+}
+
+/// Overwrites `bytes`, which nothing reads again.
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
 /// The shelf for records of `len` bytes, and the room each has there.
 fn shelf_of(len: usize) -> (usize, usize) {
     let len = len.max(SMALLEST);
@@ -65,7 +82,7 @@ fn per_chunk(size: usize) -> usize {
 
 impl Shelves {
     /// Keeps `record`, of less than 64 KiB.
-    pub(crate) fn put(&mut self, record: &[u8]) -> Place {
+    pub fn put(&mut self, record: &[u8]) -> Place {
         let len = u16::try_from(record.len()).expect("a record below 64 KiB");
         let (index, size) = shelf_of(record.len());
         if self.0.len() <= index {
@@ -99,14 +116,17 @@ impl Shelves {
         }
     }
 
-    /// Takes the record at `place` out, onto the end of `into`.
-    pub(crate) fn take(&mut self, place: Place, into: &mut Vec<u8>) {
+    /// Takes the record at `place` out, onto the end of `into`. No copy of it
+    /// stays here: it may hold secrets.
+    pub fn take(&mut self, place: Place, into: &mut Vec<u8>) {
         let len = usize::from(place.len);
         let (_, size) = shelf_of(len);
         let shelf = &mut self.0[usize::from(place.shelf)];
         let (at, place) = (place.at / PER_CHUNK as u32, place.at as usize % PER_CHUNK);
         let chunk = &mut shelf.chunks[at as usize];
-        into.extend_from_slice(&chunk.bytes[place * size..][..len]);
+        let record = &mut chunk.bytes[place * size..][..len];
+        into.extend_from_slice(record);
+        wipe(record);
         chunk.used &= !(1 << place);
         shelf.room.insert(at);
         if chunk.used == 0 {
@@ -116,6 +136,81 @@ impl Shelves {
                 shelf.room.remove(&(shelf.chunks.len() as u32));
             }
         }
+    }
+}
+
+/// Values of one type, `PER_CHUNK` to a chunk. They never move while they
+/// are here, so that no copy of one stays behind.
+#[derive(Debug)]
+pub struct Rack<T> {
+    chunks: Vec<Option<Box<Bay<T>>>>,
+    /// The chunks that are not full; the first takes the next value.
+    room: BTreeSet<u32>,
+}
+
+type Bay<T> = [Option<T>; PER_CHUNK];
+
+/// Where a value is on its [`Rack`].
+#[derive(Debug)]
+pub struct Spot(u32);
+
+impl Spot {
+    fn at(&self) -> (usize, usize) {
+        let at = self.0 as usize;
+        (at / PER_CHUNK, at % PER_CHUNK)
+    }
+}
+
+impl<T> Default for Rack<T> {
+    fn default() -> Self {
+        Rack {
+            chunks: Vec::new(),
+            room: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T> Rack<T> {
+    pub fn put(&mut self, value: T) -> Spot {
+        let at = match self.room.first() {
+            Some(&at) => at,
+            None => {
+                let at = u32::try_from(self.chunks.len()).expect("fewer than 2^32 chunks");
+                self.chunks.push(None);
+                self.room.insert(at);
+                at
+            }
+        };
+        let empty = || Box::new([const { None }; PER_CHUNK]);
+        let bay = self.chunks[at as usize].get_or_insert_with(empty);
+        let mut free = (0..PER_CHUNK).filter(|&i| bay[i].is_none());
+        let place = free.next().expect("a chunk with room");
+        if free.next().is_none() {
+            self.room.remove(&at);
+        }
+        bay[place] = Some(value);
+        Spot(at * PER_CHUNK as u32 + place as u32)
+    }
+
+    pub fn get(&self, spot: &Spot) -> &T {
+        let (at, place) = spot.at();
+        let bay = self.chunks[at].as_ref().expect("a chunk in use");
+        bay[place].as_ref().expect("a value put here")
+    }
+
+    pub fn take(&mut self, spot: Spot) -> T {
+        let (at, place) = spot.at();
+        let bay = self.chunks[at].as_mut().expect("a chunk in use");
+        let value = bay[place].take().expect("a value put here");
+        self.room.insert(at as u32);
+        if bay.iter().all(Option::is_none) {
+            self.chunks[at] = None;
+            while self.chunks.last().is_some_and(Option::is_none) {
+                self.chunks.pop();
+                self.room.remove(&(self.chunks.len() as u32));
+            }
+        }
+        value
     }
 }
 
@@ -196,5 +291,49 @@ mod tests {
         for shelf in &shelves.0 {
             assert!(shelf.chunks.is_empty() && shelf.room.is_empty());
         }
+    }
+
+    #[test]
+    fn a_record_taken_out_leaves_nothing_behind() {
+        let mut shelves = Shelves::default();
+        let kept = shelves.put(&[1; 100]);
+        let place = shelves.put(&[0xaa; 100]);
+        let mut out = Vec::new();
+        shelves.take(place, &mut out);
+        assert_eq!(out, [0xaa; 100]);
+        let holds = |s: &Shelves, b: u8| {
+            let mut chunks = s.0.iter().flat_map(|shelf| &shelf.chunks);
+            chunks.any(|chunk| chunk.bytes.contains(&b))
+        };
+        assert!(holds(&shelves, 1) && !holds(&shelves, 0xaa));
+        shelves.take(kept, &mut out);
+        assert!(!holds(&shelves, 1));
+    }
+
+    #[test]
+    fn values_stay_where_they_are_put_and_empty_chunks_go() {
+        let mut rack = Rack::default();
+        let mut kept: Vec<(Spot, Box<usize>, *const Box<usize>)> = Vec::new();
+        let mut rng = 1usize;
+        for round in 0..20_000usize {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let grow = if round / 2_000 % 2 == 0 { 3 } else { 1 };
+            if (rng >> 33) % 4 < grow {
+                let spot = rack.put(Box::new(round));
+                let at: *const _ = rack.get(&spot);
+                kept.push((spot, Box::new(round), at));
+            } else if !kept.is_empty() {
+                let (spot, value, at) = kept.swap_remove((rng >> 35) % kept.len());
+                assert_eq!(rack.get(&spot) as *const _, at);
+                assert_eq!(rack.take(spot), value);
+            }
+            let chunks = rack.chunks.iter().flatten().count();
+            assert!(chunks <= kept.len());
+        }
+        for (spot, value, at) in kept {
+            assert_eq!(rack.get(&spot) as *const _, at);
+            assert_eq!(rack.take(spot), value);
+        }
+        assert!(rack.chunks.is_empty() && rack.room.is_empty());
     }
 }

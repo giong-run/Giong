@@ -12,6 +12,7 @@ use bytes::Bytes;
 
 use super::assemble::{Assembler, Refused};
 use super::frame::{code, MAX_STREAMS};
+use super::pack::Pack;
 use super::ranges::RangeSet;
 use super::varint;
 
@@ -88,6 +89,20 @@ pub struct SendBuf {
 }
 
 impl SendBuf {
+    /// The buffer of a connection at rest, everything in it acknowledged.
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let SendBuf {
+            chunks: _,
+            base,
+            end,
+            next,
+            acked: _,
+            lost: _,
+        } = self;
+        p.u64(base);
+        (*end, *next) = (*base, *base);
+    }
+
     pub fn push(&mut self, data: Bytes) {
         if !data.is_empty() {
             self.end += data.len() as u64;
@@ -300,6 +315,34 @@ impl SendQueue {
 }
 
 impl Send {
+    /// Whether nothing waits to be sent or acknowledged.
+    pub fn is_quiet(&self) -> bool {
+        self.buf.all_acked() && self.fin_acked == self.fin && !self.queued
+    }
+
+    /// The half of a connection at rest ([`Send::is_quiet`]).
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Send {
+            buf,
+            max_data,
+            fin,
+            fin_sent,
+            fin_acked,
+            reset,
+            stop_requested,
+            blocked_at,
+            priority,
+            queued: _,
+        } = self;
+        buf.pack(p);
+        p.u64(max_data);
+        p.flags([fin, fin_sent, fin_acked]);
+        for v in [reset, stop_requested, blocked_at] {
+            p.option_u64(v);
+        }
+        p.i32(priority);
+    }
+
     pub fn new(max_data: u64) -> Send {
         Send {
             max_data,
@@ -346,6 +389,29 @@ pub struct Recv {
 }
 
 impl Recv {
+    /// Whether everything received was read.
+    pub fn is_quiet(&self) -> bool {
+        self.asm.buffered() == 0
+    }
+
+    /// The half of a connection at rest ([`Recv::is_quiet`]).
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Recv {
+            asm,
+            max_data,
+            window,
+            final_size,
+            reset,
+            max_data_due,
+            stopped,
+        } = self;
+        asm.pack(p);
+        p.u64s([max_data, window]);
+        p.option_u64(final_size);
+        p.option_u64(reset);
+        p.flags([max_data_due, stopped]);
+    }
+
     pub fn new(window: u64) -> Recv {
         Recv {
             asm: Assembler::new(),
@@ -476,6 +542,20 @@ pub struct ConnFlow {
 }
 
 impl ConnFlow {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let ConnFlow {
+            send_max,
+            sent,
+            recv_max,
+            received,
+            consumed,
+            window,
+            max_data_due,
+        } = self;
+        p.u64s([send_max, sent, recv_max, received, consumed, window]);
+        p.flags([max_data_due]);
+    }
+
     pub fn new(send_max: u64, window: u64) -> ConnFlow {
         ConnFlow {
             send_max,
@@ -538,6 +618,21 @@ pub struct Limits {
 }
 
 impl Limits {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Limits {
+            local_max,
+            local_opened,
+            remote_max,
+            remote_opened,
+            remote_closed,
+            remote_window,
+            max_streams_due,
+        } = self;
+        p.u64s([local_max, local_opened, remote_max]);
+        p.u64s([remote_opened, remote_closed, remote_window]);
+        p.flags([max_streams_due]);
+    }
+
     pub fn new(local_max: u64, remote_window: u64) -> Limits {
         Limits {
             local_max,

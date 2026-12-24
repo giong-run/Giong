@@ -27,6 +27,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::pack::Pack;
+
 /// The most disjoint ranges received above the read offset. A sender of
 /// whole packets has at most one gap per packet lost or reordered while
 /// the data is in flight, far below this for any window a stream gets;
@@ -76,6 +78,17 @@ impl Part<'_> {
 impl Assembler {
     pub fn new() -> Assembler {
         Assembler::default()
+    }
+
+    /// The assembler of a connection at rest, with nothing buffered.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Assembler {
+            read,
+            last: _,
+            below: _,
+            buffered: _,
+        } = self;
+        p.u64(read);
     }
 
     /// Offset of the next byte the reader gets.

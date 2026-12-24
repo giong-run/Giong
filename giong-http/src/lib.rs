@@ -123,7 +123,6 @@ mod request;
 mod rescue;
 mod response;
 mod server;
-mod shelf;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/slow_reader.rs"]
 mod slow_reader;

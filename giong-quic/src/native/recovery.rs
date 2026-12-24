@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use super::frame::Ecn;
+use super::pack::Pack;
 
 /// RFC 9002's kInitialRtt: the RTT assumed before the first sample.
 pub const INITIAL_RTT: Duration = Duration::from_millis(333);
@@ -48,6 +49,21 @@ impl Default for Rtt {
 }
 
 impl Rtt {
+    /// For a connection at rest ([`super::pack`]), as every `pack` here.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Rtt {
+            latest,
+            smoothed,
+            var,
+            min,
+            first_sample,
+        } = self;
+        for d in [latest, smoothed, var, min] {
+            p.duration(d);
+        }
+        p.option_instant(first_sample);
+    }
+
     /// Takes a sample (RFC 9002, 5.3). `ack_delay` is the peer's, already
     /// decoded (zero for Initial and Handshake packets): clamped to the
     /// peer's `max_ack_delay` once the handshake is confirmed, taken as is
@@ -113,6 +129,18 @@ pub struct NewReno {
 }
 
 impl NewReno {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let NewReno {
+            max_datagram,
+            window,
+            ssthresh,
+            acked_in_ca,
+            recovery_start,
+        } = self;
+        p.u64s([max_datagram, window, ssthresh, acked_in_ca]);
+        p.option_instant(recovery_start);
+    }
+
     pub fn new(max_datagram: usize) -> NewReno {
         let max_datagram = max_datagram as u64;
         NewReno {
@@ -207,6 +235,25 @@ const CUBIC_C: f64 = 0.4;
 const CUBIC_BETA: f64 = 0.7;
 
 impl Cubic {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let Cubic {
+            max_datagram,
+            window,
+            ssthresh,
+            recovery_start,
+            w_max,
+            k,
+            epoch,
+            w_est,
+        } = self;
+        p.u64s([max_datagram, window, ssthresh]);
+        p.option_instant(recovery_start);
+        p.f64(w_max);
+        p.duration(k);
+        p.option_instant(epoch);
+        p.f64(w_est);
+    }
+
     pub fn new(max_datagram: usize) -> Cubic {
         let max_datagram = max_datagram as u64;
         Cubic {
@@ -331,6 +378,14 @@ pub enum Controller {
 }
 
 impl Controller {
+    /// The kind stays the connection's configured one.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        match self {
+            Controller::Cubic(c) => c.pack(p),
+            Controller::NewReno(c) => c.pack(p),
+        }
+    }
+
     pub fn new(kind: Congestion, max_datagram: usize) -> Controller {
         match kind {
             Congestion::Cubic => Controller::Cubic(Cubic::new(max_datagram)),
@@ -387,6 +442,12 @@ pub const PACING_MAX_BURST: u64 = 256;
 const PACING_MIN_RTT: Duration = Duration::from_micros(1);
 
 impl Pacer {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Pacer { tokens, last } = self;
+        p.u64(tokens);
+        p.option_instant(last);
+    }
+
     pub fn new() -> Pacer {
         Pacer {
             tokens: 0,
@@ -554,6 +615,31 @@ pub struct EcnValidation {
 }
 
 impl EcnValidation {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let EcnValidation {
+            phase,
+            tested,
+            unvalidated,
+            unvalidated_lost,
+            sent,
+            reported,
+        } = self;
+        const PHASES: [EcnPhase; 4] = [
+            EcnPhase::Testing,
+            EcnPhase::Unknown,
+            EcnPhase::Capable,
+            EcnPhase::Failed,
+        ];
+        let mut at = PHASES.iter().position(|x| x == phase).expect("one of them");
+        p.usize(&mut at);
+        *phase = PHASES[at];
+        p.u32(tested);
+        p.u64s([unvalidated, unvalidated_lost]);
+        for (sent, Ecn { ect0, ect1, ce }) in sent.iter_mut().zip(reported) {
+            p.u64s([sent, ect0, ect1, ce]);
+        }
+    }
+
     pub fn new(enabled: bool) -> EcnValidation {
         EcnValidation {
             phase: if enabled {

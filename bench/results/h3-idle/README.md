@@ -19,7 +19,7 @@ with this change's `bench/h3`. The order of the cases turned with every round.
 | giong-http, default engine | 35.6 KB | **33.2 KB** | -7% |
 | `h3` + quinn + Tokio | | 48.4 KB | |
 
-No case moved by more than 2% between rounds.
+No case moved by more than 2.4% between rounds.
 
 ## CPU
 
@@ -50,5 +50,27 @@ answered. After an idle timeout without clients, a round of 2 minutes and one of
 | Gióng's engine, io_uring | 28,391 | 13,716 | as new | 2.5 MB | 3.0 MB |
 | Gióng's engine, epoll | 27,361 | 13,339 | as new | 2.5 MB | 2.7 MB |
 
-The 7.3 MB more of the first came in one second, 10 minutes in, when it first held more than
-2,000 tasks; for the 23 minutes after it the heap at the same number of tasks stayed where it was.
+The 7.3 MB more of the first came in one second, 10 minutes in, when it held the most tasks
+(1,923 in the line after it); for the 23 minutes after that the heap at the same number of tasks
+stayed where it was.
+
+## Silent connections put away
+
+A later change, on Gióng's own engine only: a server connection that nobody has used for one to
+two seconds is packed into some hundred bytes until its next datagram (`base` is the engine
+without it, `rest` with it; same machine, on the evening of the same day). With
+`N=4000 WAVES=8`, 4 rounds (`rest-memory.csv`), median per connection: 14.69 KB before, **6.34 KB** after,
+-57%, no round more than 1% off.
+
+A request to such a connection has to unpack it, derive its packet keys again and find its
+memory cold. Server CPU per request, median (`rest-cpu.csv`):
+
+| Requests on a connection | Connections | Rounds | Before | After | |
+|---|---:|---:|---:|---:|---:|
+| one after the other | 32 | 12 | 9.0 µs | 9.4 µs | level: rounds from 7.9 to 10.1 |
+| every 3 s (`PAUSE=3000 HELD=1000 R=5`) | 1,000 | 6 | 167.5 µs | 177.4 µs | +6% |
+| every 12 s (`PAUSE=12000 HELD=1000 R=3`) | 1,000 | 9 | 278.6 µs | 325.1 µs | +17% |
+
+Every 3 s a connection is put away once, and after that it stays: it came back too soon. Every
+12 s it is put away and brought back for every request. For 1,000 such connections that is 0.4%
+of one core more, and 8.4 MB less.
