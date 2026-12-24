@@ -24,6 +24,7 @@ use crate::body::{Next, StreamBody};
 use crate::chunked::{Decoder, Progress};
 use crate::parse::find_head_end;
 use crate::trailers::Trailers;
+use crate::Transport;
 
 /// The socket under a connection.
 pub(crate) enum Stream {
@@ -66,6 +67,12 @@ impl Stream {
             Stream::Tcp(s) => s.write_all(buf).await,
             Stream::Tls(s) => s.write_all(buf).await,
         }
+    }
+
+    /// How many bytes the server's side has taken so far (the low 32 bits),
+    /// if the system says.
+    pub(crate) fn taken(&self) -> Option<u32> {
+        Transport::taken(self.tcp())
     }
 
     /// Ends our side of the connection: `close_notify` over TLS.

@@ -856,6 +856,10 @@ impl Transport for Shared {
         }
     }
 
+    fn taken(&self) -> Option<u32> {
+        Transport::taken(&self.stream)
+    }
+
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
         self.stream.write_all(buf)
     }
@@ -1000,6 +1004,10 @@ impl Transport for Rescued {
         if !self.back.replace(true) {
             self.release(unread, false);
         }
+    }
+
+    fn taken(&self) -> Option<u32> {
+        Transport::taken(self.stream())
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {

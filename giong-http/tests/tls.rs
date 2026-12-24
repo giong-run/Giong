@@ -15,6 +15,10 @@ use giong_tls::{Certificates, TlsAcceptor};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
+#[cfg(target_os = "linux")]
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
+
 // ------------------------------------------------------------------ harness
 
 struct TestServer {
@@ -357,6 +361,23 @@ fn large_bodies_survive_in_both_directions_over_tls() {
     let mut expected = body;
     expected.reverse();
     assert!(r.body == expected);
+}
+
+/// A client that takes a little all the time gets its answer whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_is_not_cut_off_over_tls() {
+    const LEN: usize = 6 << 20;
+    async fn large(_req: Request) -> Response {
+        Response::new(200).body(vec![b'x'; LEN])
+    }
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout), large);
+    slow_reader::gets_it_whole(timeout, LEN, || {
+        let mut c = server.client();
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        c.stream
+    });
 }
 
 #[test]

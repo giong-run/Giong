@@ -32,6 +32,7 @@ use crate::body::{Next, StreamBody};
 use crate::h2::frame::{self, Head, Reason, PREFACE};
 use crate::h2::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use crate::parse::{is_field_value, is_token_str};
+use crate::stall::Stall;
 use crate::trailers::Trailers;
 
 /// The window each stream starts with: how much of a response the server
@@ -1846,7 +1847,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
     let mut input: Vec<u8> = Vec::new();
     let mut recv = pin!(Some(socket.recv()));
     let mut write = pin!(None);
-    let mut write_deadline: Option<Instant> = None;
+    let mut write_stall: Option<Stall> = None;
     // Armed from one wait to the next: a deadline that moves later is noted
     // in its entry, where a `Sleep` reset left the wheel and joined it again
     // (twice a request: the write's deadline, then the idle one).
@@ -1883,14 +1884,14 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         };
         if let Some(out) = out {
             write.set(Some(socket.write_all_back(out)));
-            write_deadline = Some(turn_clock() + settings.write_timeout);
+            write_stall = Some(Stall::new(turn_clock(), settings.write_timeout));
         }
         if over && write.is_none() {
             break;
         }
 
         let idle_deadline = idle_since.map(|t| t + settings.idle_timeout);
-        let deadline = [idle_deadline, write_deadline]
+        let deadline = [idle_deadline, write_stall.as_ref().map(Stall::look_at)]
             .into_iter()
             .flatten()
             .min()
@@ -1925,7 +1926,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         match woke {
             Wake::Wrote((Ok(()), mut buf)) => {
                 write.set(None);
-                write_deadline = None;
+                write_stall = None;
                 if buf.capacity() <= KEEP_OUT {
                     buf.clear();
                     inner.state.borrow_mut().spare = buf;
@@ -1962,7 +1963,11 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             Wake::Timer => {
                 let now = Instant::now();
                 let mut st = inner.state.borrow_mut();
-                if write_deadline.is_some_and(|d| d <= now) {
+                let given_up = write_stall
+                    .as_mut()
+                    .filter(|s| s.look_at() <= now)
+                    .is_some_and(|s| s.given_up(now, settings.write_timeout, socket.taken()));
+                if given_up {
                     st.end(
                         format!(
                             "the server did not read what the client sent for {:?}",

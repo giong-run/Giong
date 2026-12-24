@@ -131,6 +131,34 @@ at 60 or less, and ejections by a test under three days old at none. Splitting c
 time, since each job sets itself up: if a queue run takes more than 15% more runner time
 than v2.5's, a split that saves little is undone.
 
+### v3, measured
+
+30 pull requests, 2026-12-22 to 2026-12-24 ([data](workflow/data/v3/README.md)): better than
+v2.5 on every row that counts, and three of the four goals missed, two of them narrowly.
+
+| Per pull request | v2.5 | v3 | Goal |
+|---|---|---|---|
+| ready to merged, median | 108 min | 66 min | 60 min, missed |
+| ready to merged, p90 | 262 min | 91 min | |
+| time in the merge queue, median | 67 min | 46 min | |
+| a passing queue run of every job, median | 66 min | 37 min | 35 min, missed |
+| ejections per 100 merges | 24 | 20 | |
+| ejections by a test under three days old | | 2 | none, missed |
+| runner time of a queue run | 13.6 h | 14.5 h (+7%) | at most +15%, met |
+
+Part of the first two rows is a habit and not v3: more pull requests stay drafts until their
+own CI is green.
+
+What v3 did not see coming: a run that is not one long chain any more needs twice the
+machines at once, and the 60 Linux runners are shared with everything else. Alone, a queue
+run takes 34 minutes, beside other full runs 42 to 47, and up to 100 when all runners are
+taken. Full runs dispatched on branches used 26% of the Linux hours and the short fuzz runs
+after each merge 8%, and both can wait where the queue cannot. That is what comes next.
+
+Ejections hardly fell: old tests still turn out flaky in the queue, one at a time, and the
+burn-in only sees tests that a pull request adds or edits. Each of the four had its issue
+from the gate within two minutes and its fix within five hours.
+
 ## Workflow v3.1
 
 A queue run used to go to its end whatever happened to it. `scripts/ci-gate.py watch`, one
