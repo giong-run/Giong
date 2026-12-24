@@ -19,11 +19,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run of the push before it. A run
-# on main is never cancelled (each has a group of its own): in a cancelled run
-# `fallback` and `tsan` report a failure, as they must on a pull request, where
-# a skipped required check would count as passed, and main would look broken
-# when it is not.
+# A new push to a pull request cancels the run of the push before it, and waits until
+# every job of that run has ended. So no job may go on in a cancelled run: the jobs that
+# run although one before them failed say `!cancelled()`, not `always()`. What is skipped
+# that way passes nothing: the required check, the CI gate, goes by the run, which ends as
+# cancelled. A run on main is never cancelled (each has a group of its own).
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
@@ -686,11 +686,11 @@ jobs:
       # The locked-memory limit is lifted as in the test job.
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
-  # The required check: every tier above passed. It always runs, because a
-  # skipped required check counts as passed.
+  # Every tier above passed. It runs when one of them failed too: skipped, it would count
+  # as passed in `all-checks` on a pull request.
   fallback:
     needs: [plan, fallback-tiers]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -934,10 +934,10 @@ jobs:
           if [ "${{ matrix.driver }}" = epoll ]; then export GIONG_DRIVER=epoll; fi
           ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan "${{ matrix.part }}"
 
-  # The required check: every ThreadSanitizer job above passed.
+  # Every ThreadSanitizer job above passed.
   tsan:
     needs: [plan, tsan-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -971,10 +971,10 @@ jobs:
           components: miri, rust-src
       - run: scripts/check.sh miri ${{ matrix.part }}
 
-  # The required check: every Miri part above passed.
+  # Every Miri part above passed.
   miri:
     needs: [plan, miri-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1497,7 +1497,7 @@ jobs:
   # merge group with code every job must.
   all-checks:
     needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # For the commit status below; the job checks nothing out.

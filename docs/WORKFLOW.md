@@ -211,8 +211,9 @@ Soaks and the long fuzz runs do not take turns yet.
 
 **Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time: for some
 runs GitHub answers a page of 100 with 502 every time, which blinded both for 25 minutes on
-2026-12-23. And the tests of a run that was stopped now stop with it; they used to run to
-their end, for up to 19 minutes.
+2026-12-23. And no job goes on in a run that was stopped: the tests used to start or run to
+their end, for up to 19 minutes, and the jobs that only collect results still asked for a
+runner each, which also held back the run of a newer push.
 
 ## Workflow v2.2
 
@@ -399,8 +400,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 ## Changelog
 
 - **v3.2** (2026-12-24): a run of CI dispatched on a branch waits, an hour at most, until the
-  merge queue has the runners it needs and no earlier dispatched run is going on; the tests of
-  a stopped run stop with it; the gate reads a run's jobs in pages GitHub does answer.
+  merge queue has the runners it needs and no earlier dispatched run is going on; no job
+  goes on in a stopped run; the gate reads a run's jobs in pages GitHub does answer.
 - **v3.1** (2026-12-22): queue runs that have failed for good, or whose group is gone, are
   stopped (`.github/workflows/queue-watch.yml`).
 - **v3** (2026-12-22): the release build in four jobs, the rounds of the tests in three, the
