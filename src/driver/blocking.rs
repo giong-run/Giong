@@ -98,7 +98,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(lookers: usize, short: Duration) -> Self {
+    const fn new(lookers: usize, short: Duration) -> Self {
         Pool {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
@@ -423,7 +423,8 @@ mod tests {
     /// whenever it comes, and none waits behind one that blocks.
     #[test]
     fn a_thread_that_looks_for_work_takes_every_job_left_to_it() {
-        let pool: &'static Pool = Box::leak(Box::new(Pool::new(2, Duration::MAX)));
+        static POOL: Pool = Pool::new(2, Duration::MAX);
+        let pool = &POOL;
         let (tell, told) = mpsc::channel();
         let rounds = if cfg!(miri) { 20 } else { 5_000 };
         let mut seed = 0x2545_f491_u32;
