@@ -99,18 +99,15 @@ struct TestServer {
 impl TestServer {
     /// A server with `workers` workers, each serving the same port.
     fn start(kind: DriverKind, workers: usize, server: Server) -> Self {
-        // A port that was free a moment ago: every worker binds it. Not
-        // while another test of this process picks one: it could pick the
-        // same port before these workers hold it, and the workers of two
-        // servers of one process share a port without a word (the process
-        // holds it already), each server then answering some of the
-        // other's connections (#959).
+        // A free port, held until every worker has bound it too: no other
+        // process can take it in between. Not while another test of this
+        // process picks one: the workers of two servers of one process
+        // share a port without a word (the process holds it already), each
+        // server then answering some of the other's connections (#959).
         static PICKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let picking = PICKING.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
         let rt = giong::Builder::new()
             .driver(kind)
             .workers(workers)
@@ -134,6 +131,7 @@ impl TestServer {
         for _ in 0..workers {
             rx.recv_timeout(Duration::from_secs(10)).unwrap();
         }
+        drop(held);
         drop(picking);
         Self {
             addr,
