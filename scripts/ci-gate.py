@@ -76,6 +76,7 @@ macOS and Windows `*-checks`) fail with them and are rerun with them; they decid
 here.
 """
 import argparse
+import calendar
 import json
 import os
 import re
@@ -92,8 +93,13 @@ MAX_ATTEMPTS = 3
 # Seconds between two looks of `watch`, and how long one job of it lasts at most.
 LOOK = 60
 WATCH = 5 * 3600
-# Seconds a dispatched run waits at most for its `turn`.
+# Seconds a dispatched run waits at most for its `turn`, and between two of its looks. Every
+# workflow of the repository shares the 1,000 requests an hour of GITHUB_TOKEN.
 TURN = 3600
+TURN_LOOK = 180
+# Seconds after which a run that has not ended is not waited for: no run lasts so long, and
+# GitHub leaves some as "queued" for good (one of 2026-12-07 still was on 2026-12-24).
+STALE = 6 * 3600
 
 # Steps that GitHub or an action runs to set a job up or tear it down. A failure there
 # is the platform's (a git fetch, a toolchain download, the cache or artifact service).
@@ -370,11 +376,15 @@ class Api:
     def __init__(self, repo, token):
         self.repo = repo
         self.token = token
+        # What GitHub said last of the requests left this hour, and the runs whose jobs it
+        # does not list 100 at a time.
+        self.left = "unknown"
+        self.small_pages = set()
 
-    def call(self, method, path, body=None, raw=False):
+    def call(self, method, path, body=None, raw=False, tries=5):
         url = path if path.startswith("https://") else f"https://api.github.com/repos/{self.repo}/{path}"
         data = json.dumps(body).encode() if body is not None else None
-        for attempt in range(5):
+        for attempt in range(tries):
             req = urllib.request.Request(url, data=data, method=method)
             req.add_header("Accept", "application/vnd.github+json")
             req.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -385,25 +395,39 @@ class Api:
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     out = resp.read()
+                    if "x-ratelimit-remaining" in resp.headers:
+                        self.left = f"{resp.headers['x-ratelimit-remaining']} of {resp.headers['x-ratelimit-limit']}"
                     if raw:
                         return out.decode("utf-8", "replace")
                     return json.loads(out) if out else None
             except urllib.error.HTTPError as e:
-                if e.code in (404, 409, 422) or attempt == 4:
+                if e.code in (404, 409, 422) or attempt == tries - 1:
                     raise
             except (urllib.error.URLError, TimeoutError):
-                if attempt == 4:
+                if attempt == tries - 1:
                     raise
             time.sleep(5 * 2**attempt)
 
     def jobs(self, run_id, attempt):
-        # 50 a page: some runs' pages of 100 get a 502 every time they are asked for (one
-        # blinded the gate and `watch` for 25 minutes on 2026-12-23).
+        # 100 a page takes the fewest requests. But some runs' pages of 100 get a 502 every
+        # time they are asked for (one blinded the gate and `watch` for 25 minutes on
+        # 2026-12-23), and never one of 50.
+        if run_id not in self.small_pages:
+            try:
+                return self.pages_of_jobs(run_id, attempt, 100, 2)
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    raise
+                self.small_pages.add(run_id)
+        return self.pages_of_jobs(run_id, attempt, 50, 5)
+
+    def pages_of_jobs(self, run_id, attempt, size, tries):
         out, page = [], 1
         while True:
-            got = self.call("GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50&page={page}")
+            got = self.call("GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page={size}&page={page}",
+                            tries=tries)
             out += got["jobs"]
-            if len(got["jobs"]) < 50:
+            if len(got["jobs"]) < size:
                 return out
             page += 1
 
@@ -521,7 +545,7 @@ def watch(api, listed, sleep=time.sleep, now=time.time):
     tests nothing. A later run of CI starts it again."""
     end = now() + WATCH
     seen = {}
-    idle = 0
+    idle = looks = 0
     while idle < 2 and now() < end:
         before, seen = seen, {}
         try:
@@ -532,6 +556,9 @@ def watch(api, listed, sleep=time.sleep, now=time.time):
                 look(api, run, listed, before.get(key), lambda what: seen.__setitem__(key, what))
         except (urllib.error.URLError, TimeoutError) as e:
             print(f"looking again in {LOOK} seconds: {e}")
+        looks += 1
+        if looks % 10 == 0:
+            print(f"{time.strftime('%H:%M', time.gmtime())} requests left this hour: {api.left}")
         sleep(LOOK)
     return 0
 
@@ -569,13 +596,16 @@ def served(jobs):
             and all(j["status"] in ("in_progress", "completed") for j in linux))
 
 
-def ahead(api, run_id):
+def ahead(api, run_id, now):
     """What a dispatched run waits for now (see the top), or None."""
+    def fresh(run):
+        return now - calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) < STALE
+
     for run in api.dispatched():
-        if run["id"] < run_id:
+        if run["id"] < run_id and fresh(run):
             return f"run {run['id']}, dispatched earlier on {run['head_branch']}"
     for run in api.queue_runs():
-        if not served(api.jobs(run["id"], run["run_attempt"])):
+        if fresh(run) and not served(api.jobs(run["id"], run["run_attempt"])):
             return f"run {run['id']} of the merge queue"
     return None
 
@@ -585,20 +615,20 @@ def turn(api, run_id, sleep=time.sleep, now=time.time):
     said = None
     while True:
         try:
-            what = ahead(api, run_id)
+            what = ahead(api, run_id, now())
         except (urllib.error.URLError, TimeoutError) as e:
             what = f"an answer from GitHub ({e})"
         waited = f"after {round((now() - start) / 60)} minutes"
         if what is None:
-            print(f"this run's turn, {waited}")
+            print(f"this run's turn, {waited}; requests left this hour: {api.left}")
             return 0
         if now() - start >= TURN:
-            print(f"going on {waited}, though {what} is still ahead")
+            print(f"going on {waited}, though {what} is still ahead; requests left this hour: {api.left}")
             return 0
         if what != said:
             print(f"waiting for {what}")
             said = what
-        sleep(LOOK)
+        sleep(TURN_LOOK)
 
 
 def completed(api, run_id, attempt, flakes):

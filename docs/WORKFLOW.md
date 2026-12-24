@@ -201,8 +201,8 @@ itself.
 
 or after an hour, whatever goes on: a busy queue delays such a run and never stops it. While
 it waits it holds one runner, `lint` and `msrv` run, and the CI gate of the commit is
-pending. A run that Prepare release dispatches, or anybody on a
-`release/` branch, does not wait.
+pending. A run that Prepare release dispatches, or anybody on a `release/` branch, does not
+wait. Runs that GitHub never ended (one of 2026-12-07 still says queued) are not waited for.
 
 By the 48 hours after v3: 19 dispatched runs would have waited a median of 30 minutes, 9 of
 them the full hour. Those runs took 26% of the Linux hours, and four of them once started
@@ -210,11 +210,11 @@ within two seconds of each other.
 
 Soaks and the long fuzz runs do not take turns yet.
 
-**Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time: for some
-runs GitHub answers a page of 100 with 502 every time, which blinded both for 25 minutes on
-2026-12-23. And no job goes on in a run that was stopped: the tests used to start or run to
-their end, for up to 19 minutes, and the jobs that only collect results still asked for a
-runner each, which also held back the run of a newer push.
+**Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time where
+GitHub answers a page of 100 with 502. It does so for some runs every time, which blinded
+both for 25 minutes on 2026-12-23. And no job goes on in a run that was stopped: the tests
+used to start or run to their end, for up to 19 minutes, and the jobs that only collect
+results still asked for a runner each, which also held back the run of a newer push.
 
 ## Workflow v2.2
 

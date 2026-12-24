@@ -1528,7 +1528,8 @@ jobs:
       # Prepare release dispatches on its release branch (release.py --dispatch-ci) never
       # got a gate. With the pull request's own runs (opened by the bot as well) in the same
       # case, 1.5.2's release pull request stayed blocked with every check green. Such a run
-      # posts the status itself, with this job's verdict.
+      # posts the status itself, with this job's verdict; a cancelled one, in which this job
+      # does not run, posts none, and its pull request stays blocked.
       - name: Gate a run that ci-gate.yml cannot see
         if: always() && github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]'
         env:

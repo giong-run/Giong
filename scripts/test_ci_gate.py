@@ -7,6 +7,7 @@ The cases come from the merge-queue runs of release 1.4.1 on 2026-11-23.
 import importlib.util
 import re
 import subprocess
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -298,7 +299,7 @@ class FakeApi:
 
     def __init__(self, looks, logs=None, event="merge_group"):
         self.looks, self.logs, self.at = looks, logs or {}, -1
-        self.did, self.states = [], ["pending"]
+        self.did, self.states, self.left = [], ["pending"], "unknown"
         self.run = {"id": 7, "run_attempt": 1, "head_sha": "abc", "event": event, "name": "CI", "conclusion": None,
                     "head_branch": "gh-readonly-queue/main/pr-12-def", "html_url": "https://x/7"}
 
@@ -417,18 +418,23 @@ class Turn(unittest.TestCase):
         """At each look: the runs dispatched and not over, and the jobs of each queue run."""
         test = self
 
+        def at(seconds):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
         class Fake:
             at = -1
+            left = "unknown"
 
             def dispatched(self):
                 self.at += 1
                 look = looks[min(self.at, len(looks) - 1)]
                 if isinstance(look, Exception):
                     raise look
-                return [{"id": n, "head_branch": "b"} for n in look[0]]
+                # Dispatched when the clock said 0, or, with a minus, a day before.
+                return [{"id": abs(n), "head_branch": "b", "created_at": at(0 if n > 0 else -86400)} for n in look[0]]
 
             def queue_runs(self):
-                return [{"id": i, "run_attempt": 1} for i in range(len(looks[min(self.at, len(looks) - 1)][1]))]
+                return [{"id": i, "run_attempt": 1, "created_at": at(0)} for i in range(len(looks[min(self.at, len(looks) - 1)][1]))]
 
             def jobs(self, run_id, attempt):
                 test.assertEqual(attempt, 1)
@@ -437,11 +443,11 @@ class Turn(unittest.TestCase):
         return Fake()
 
     def waits(self, *looks):
-        """How many looks a run with the id 7 waits, a minute apart."""
+        """How many looks a run with the id 7 waits."""
         clock = [0]
         api = self.api(looks)
         self.assertEqual(gate.turn(api, 7, sleep=lambda s: clock.__setitem__(0, clock[0] + s), now=lambda: clock[0]), 0)
-        self.assertEqual(clock[0], api.at * gate.LOOK)
+        self.assertEqual(clock[0], api.at * gate.TURN_LOOK)
         return api.at
 
     def test_with_nothing_ahead_it_starts_at_once(self):
@@ -451,6 +457,10 @@ class Turn(unittest.TestCase):
 
     def test_it_waits_for_the_runs_dispatched_before_it(self):
         self.assertEqual(self.waits(([7, 5, 3], []), ([7, 5], []), ([7], [])), 2)
+
+    def test_a_run_github_never_ended_is_not_waited_for(self):
+        self.assertEqual(self.waits(([7, -5], [])), 0)
+        self.assertEqual(self.waits(([7, -5, 3], []), ([7, -5], [])), 1)
 
     def test_it_waits_until_the_queue_has_its_runners(self):
         build = self.going("release-build (1)", "in_progress")
@@ -464,29 +474,53 @@ class Turn(unittest.TestCase):
         self.assertEqual(self.waits(([7], [[running], [build]]), ([7], [[running], [running]])), 1)
 
     def test_a_busy_queue_only_delays_it(self):
-        self.assertEqual(self.waits(([7, 5], [])), gate.TURN / gate.LOOK)
+        self.assertEqual(self.waits(([7, 5], [])), gate.TURN / gate.TURN_LOOK)
 
     def test_an_api_error_is_neither_a_turn_nor_an_end(self):
         down = urllib.error.HTTPError("x", 502, "Bad Gateway", {}, None)
         self.assertEqual(self.waits(down, down, ([7], [])), 2)
-        self.assertEqual(self.waits(down), gate.TURN / gate.LOOK)
+        self.assertEqual(self.waits(down), gate.TURN / gate.TURN_LOOK)
 
 
 class Pages(unittest.TestCase):
+    def api(self, count, broken=0, code=502):
+        """A run of `count` jobs whose pages of more than `broken` answer `code`, if given."""
+        api = gate.Api("o/r", None)
+        api.asked = []
+
+        def call(method, path, tries=5):
+            size, page = (int(x) for x in re.search(r"per_page=(\d+)&page=(\d+)", path).groups())
+            api.asked.append(size)
+            if broken and size > broken:
+                raise urllib.error.HTTPError(path, code, "no", {}, None)
+            return {"jobs": list(range(count))[(page - 1) * size:page * size]}
+
+        api.call = call
+        return api
+
     def test_every_page_of_a_runs_jobs_is_read(self):
         for n in (0, 49, 50, 98, 100, 120):
-            api = gate.Api("o/r", None)
-            asked = []
+            for broken in (0, 50):
+                with self.subTest(n=n, broken=broken):
+                    self.assertEqual(self.api(n, broken).jobs(7, 1), list(range(n)))
 
-            def call(method, path, api_jobs=list(range(n))):
-                size, page = (int(x) for x in re.search(r"per_page=(\d+)&page=(\d+)", path).groups())
-                asked.append(size)
-                return {"jobs": api_jobs[(page - 1) * size:page * size]}
+    def test_small_pages_only_where_large_ones_fail(self):
+        api = self.api(98)
+        api.jobs(7, 1)
+        self.assertEqual(api.asked, [100])
+        api = self.api(98, broken=50)
+        api.jobs(7, 1)
+        self.assertEqual(api.asked, [100, 50, 50])
+        # The next look at the same run does not try again; another run does.
+        api.jobs(7, 1)
+        self.assertEqual(api.asked[3:], [50, 50])
+        api.jobs(8, 1)
+        self.assertEqual(api.asked[5:], [100, 50, 50])
 
-            api.call = call
-            with self.subTest(n):
-                self.assertEqual(api.jobs(7, 1), list(range(n)))
-                self.assertLess(max(asked), 100)
+    def test_a_missing_run_is_not_asked_for_again(self):
+        api = self.api(98, broken=50, code=404)
+        self.assertRaises(urllib.error.HTTPError, api.jobs, 7, 1)
+        self.assertEqual(api.asked, [100])
 
 
 if __name__ == "__main__":
