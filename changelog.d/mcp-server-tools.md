@@ -8,7 +8,8 @@
   refuse a path that leads out of a directory; `Updates` tells clients that listen of a resource
   that has changed. `call.ask(...)?` puts a question to the user in the middle of a call, without
   a session: the client holds the answers so far, signed, and `call.once(...)` keeps work from
-  being done again.
+  being done again. A small tool answers 6.1x the calls of rmcp 3.17.0 on 2 CPUs with 5.7x less
+  CPU time for each (`bench/mcp.sh`, raw data in `bench/results/mcp`).
 - **giong**: `error::Code` has the codes of giong-mcp-server, `GIONG-E4500` to `GIONG-E4505`.
 
 ### Fixed

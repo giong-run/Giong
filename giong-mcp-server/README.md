@@ -187,6 +187,17 @@ Both are answered on the same address, and handlers do not see which one a clien
 - The crate checks no logins. Check them in the service, and hand the caller over with `App::handle_for`; handlers read it with `Call::caller`.
 - For 2026-07-28 the `Mcp-*` headers must say what the body says, as MCP asks: a proxy that decides by the headers and a server that acts on the body would otherwise see two different calls.
 
+## Speed
+
+One small tool called over HTTP, against rmcp 3.17.0 (the official Rust library, on axum), median of four rounds, server on 2 CPUs of a cloud VM:
+
+| MCP | Calls/s | CPU time for a call | Peak memory |
+|---|---|---|---|
+| 2026-07-28 | 217,647 vs 35,926 | 9.2 vs 52.3 µs | 6.9 vs 14.3 MB |
+| 2025-11-25 | 276,446 vs 44,386 | 7.2 vs 42.3 µs | 6.9 vs 14.0 MB |
+
+The tool only adds two numbers: work that a real tool does costs the same on both, so the whole gains less. Method, raw data and caveats: [bench/results/mcp](../bench/results/mcp/README.md).
+
 ## Limits
 
 An answer is at most 4 MiB. A batch (2025-03-26 only) has at most 32 messages. Over stdio, a line is at most 4 MiB and 256 calls run at once. One request listens for at most 1,024 resources. The size of an HTTP request is the server's to limit (`giong_http::Server::max_body_size`).
