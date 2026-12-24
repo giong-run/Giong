@@ -62,6 +62,20 @@ async fn reported(handle: &Handle, cause: WaitCause) -> StuckWait {
     }
 }
 
+/// [`reported`], once the report names who has the lock: on a slow machine
+/// that is not yet sure when the first line is written.
+async fn named(handle: &Handle, cause: WaitCause) -> StuckWait {
+    let start = Instant::now();
+    loop {
+        let wait = reported(handle, cause).await;
+        if wait.holder.is_some() {
+            return wait;
+        }
+        assert!(start.elapsed() < LIMIT, "names nobody: {wait:#?}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// `n` of the guard's looks at a stuck wait.
 async fn looks(n: u32) {
     sleep(AFTER / 4 * n).await;
@@ -252,7 +266,7 @@ fn a_lock_held_across_a_long_await_names_its_holder() {
         // A worker that is held up says later which task it is.
         let start = Instant::now();
         let holder = loop {
-            let holder = reported(&handle, WaitCause::Held).await.holder.unwrap();
+            let holder = named(&handle, WaitCause::Held).await.holder.unwrap();
             if holder.task.is_some() || start.elapsed() > LIMIT {
                 break holder;
             }
@@ -294,8 +308,14 @@ fn a_guard_given_away_is_not_the_waiting_tasks_own() {
         });
         let mine = lock.clone();
         let mut wait = Box::pin(mine.lock());
-        start(&mut wait).await;
-        let report = reported(&handle, WaitCause::Held).await;
+        // The same task polls both: the guard is sure who has a mutex once a
+        // wait for it was polled again.
+        let mut report = Box::pin(named(&handle, WaitCause::Held));
+        let report = std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            report.as_mut().poll(cx)
+        })
+        .await;
         assert!(report.holder.unwrap().same_task, "it did take the lock");
         go.send(()).unwrap();
         holder.await.unwrap();

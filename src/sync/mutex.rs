@@ -340,10 +340,14 @@ mod tests {
                 });
                 crate::yield_now().await;
                 lock.owner.store(late, Ordering::Relaxed);
-                while handle.stuck_waits().is_empty() {
+                // The first report may come before the second read, and then
+                // names nobody.
+                for _ in 0..1000 {
+                    if handle.stuck_waits().iter().any(|w| w.holder.is_some()) {
+                        break;
+                    }
                     crate::time::sleep(after / 10).await;
                 }
-                crate::time::sleep(after).await;
                 holder.abort();
                 waiter.await.unwrap();
                 handle.shutdown();

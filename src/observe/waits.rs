@@ -985,7 +985,12 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
             continue;
         };
         let before = memory.reported.get(lock);
-        if before.is_some_and(|r| cause.rank() <= r.wait.cause.rank()) {
+        // Said already, unless this says more: a graver cause, or who has the
+        // lock, which was not sure before.
+        if before.is_some_and(|r| {
+            let said = (r.wait.cause.rank(), r.wait.holder.is_some());
+            (cause.rank(), holder.is_some()) <= said
+        }) {
             continue;
         }
         let id = before.map(|r| r.id);
@@ -1081,7 +1086,9 @@ fn why<'a>(
         return None;
     }
     let owner = first.owner;
-    let holder = holder(rt, all, owner);
+    // Not named before it is sure: whoever took the mutex may have been
+    // stopped before it wrote its tag, and then this is who had it last.
+    let holder = first.checked.then(|| holder(rt, all, owner)).flatten();
     if first.checked && certain(owner) {
         if let Some(own) = late.iter().find(|w| w.tag == owner) {
             return Some((WaitCause::OwnTask, own, holder));
