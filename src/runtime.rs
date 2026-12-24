@@ -429,7 +429,6 @@ impl RuntimeShared {
         }
     }
 
-    /// How many workers the runtime has.
     /// Whether worker `i` of this runtime is the one with the number `uid` in
     /// the process.
     pub(crate) fn has(&self, i: usize, uid: usize) -> bool {
@@ -443,6 +442,7 @@ impl RuntimeShared {
         bell.looks_asleep() && !bell.peek()
     }
 
+    /// How many workers the runtime has.
     pub(crate) fn worker_count(&self) -> usize {
         self.workers.len()
     }

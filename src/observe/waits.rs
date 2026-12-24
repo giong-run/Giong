@@ -1321,6 +1321,28 @@ mod tests {
         );
     }
 
+    /// Of more reports than are kept, those still open stay, however old, as
+    /// long as one is over.
+    #[test]
+    fn an_open_report_outlives_newer_ones_that_are_over() {
+        let reports = Reports::default();
+        let kept = |id: u64| lock(&reports.list).iter().any(|(i, _)| *i == id);
+        for id in 0..KEEP as u64 + 10 {
+            let mut wait = stuck(None, None);
+            wait.ended = id != 0;
+            reports.push(id, wait);
+        }
+        assert_eq!(reports.list().len(), KEEP);
+        assert!(kept(0) && !kept(10) && kept(11));
+
+        let reports = Reports::default();
+        for id in 0..=KEEP as u64 {
+            reports.push(id, stuck(None, None));
+        }
+        let ids: Vec<u64> = lock(&reports.list).iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, (1..=KEEP as u64).collect::<Vec<_>>());
+    }
+
     #[test]
     fn a_tag_names_its_worker_and_task() {
         let (a, b) = (worker_part(1) | task_part(7), worker_part(2) | task_part(7));

@@ -96,6 +96,18 @@ async fn start<F: Future + Unpin>(fut: &mut F) {
     assert!(!done, "it had nothing to wait for");
 }
 
+/// Runs `other` while the same task keeps polling `wait`, which does not end:
+/// the guard is sure who has a mutex once a wait for it was polled again.
+async fn while_polling<F: Future + Unpin, T>(wait: &mut F, other: impl Future<Output = T>) -> T {
+    let mut other = std::pin::pin!(other);
+    std::future::poll_fn(|cx| {
+        let wait = std::pin::Pin::new(&mut *wait).poll(cx);
+        assert!(wait.is_pending(), "it had nothing to wait for");
+        other.as_mut().poll(cx)
+    })
+    .await
+}
+
 /// The example of Oxide's RFD 609: the lock is handed to a future that its
 /// task keeps while it waits for the same lock elsewhere.
 #[test]
@@ -308,14 +320,7 @@ fn a_guard_given_away_is_not_the_waiting_tasks_own() {
         });
         let mine = lock.clone();
         let mut wait = Box::pin(mine.lock());
-        // The same task polls both: the guard is sure who has a mutex once a
-        // wait for it was polled again.
-        let mut report = Box::pin(named(&handle, WaitCause::Held));
-        let report = std::future::poll_fn(|cx| {
-            assert!(wait.as_mut().poll(cx).is_pending());
-            report.as_mut().poll(cx)
-        })
-        .await;
+        let report = while_polling(&mut wait, named(&handle, WaitCause::Held)).await;
         assert!(report.holder.unwrap().same_task, "it did take the lock");
         go.send(()).unwrap();
         holder.await.unwrap();
@@ -324,31 +329,40 @@ fn a_guard_given_away_is_not_the_waiting_tasks_own() {
     assert_eq!(waits.len(), 1, "{waits:#?}");
 }
 
-/// What `spawn_on` runs to build a task belongs to no task, whichever was
-/// polled last.
+/// What `spawn_on` and `spawn_balanced` run to build a task belongs to no
+/// task, whichever was polled last.
 #[test]
 fn a_lock_taken_while_a_task_is_built_is_not_the_last_polled_tasks() {
-    let waits = guarded(1, |handle| async move {
-        let lock: &'static Mutex<u32> = Box::leak(Box::new(Mutex::new(0)));
-        let (go, went) = oneshot::channel::<()>();
-        let holder = handle.spawn_on(0, move || {
-            let guard = lock.try_lock().unwrap();
-            async move {
-                let _ = went.await;
-                drop(guard);
+    for balanced in [false, true] {
+        let waits = guarded(1, move |handle| async move {
+            let lock: &'static Mutex<u32> = Box::leak(Box::new(Mutex::new(0)));
+            let (go, went) = oneshot::channel::<()>();
+            let build = move || {
+                let guard = lock.try_lock().unwrap();
+                async move {
+                    let _ = went.await;
+                    drop(guard);
+                }
+            };
+            let holder = if balanced {
+                handle.spawn_balanced(build)
+            } else {
+                handle.spawn_on(0, build)
+            };
+            while lock.try_lock().is_ok() {
+                sleep(AFTER / 10).await;
             }
+            let mut wait = Box::pin(lock.lock());
+            while_polling(&mut wait, reported(&handle, WaitCause::Held)).await;
+            // Time to say something worse.
+            while_polling(&mut wait, looks(4)).await;
+            go.send(()).unwrap();
+            holder.await.unwrap();
+            drop(wait.await);
         });
-        while lock.try_lock().is_ok() {
-            giong::yield_now().await;
-        }
-        let mut wait = Box::pin(lock.lock());
-        start(&mut wait).await;
-        reported(&handle, WaitCause::Held).await;
-        go.send(()).unwrap();
-        holder.await.unwrap();
-        drop(wait.await);
-    });
-    assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits[0].cause, WaitCause::Held, "{waits:#?}");
+    }
 }
 
 /// A future that is leaked while it waits never says that it is gone, and
@@ -621,4 +635,90 @@ fn a_busy_lock_with_waits_given_up_ends_clean() {
             "{wait:?}"
         );
     }
+}
+
+/// More tasks want a lock than it can serve in time, and none keeps it long.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "too slow: a lock changes hands in 90 ms there, which is held for long"
+)]
+fn a_lock_with_a_long_queue_is_reported_as_busy() {
+    guarded(1, |handle| async move {
+        let lock = Arc::new(Mutex::new(0u32));
+        // A machine that stops for a moment makes a round say that the lock
+        // is held for long, which it was.
+        for _ in 0..20 {
+            let tasks: Vec<_> = (0..100)
+                .map(|_| {
+                    let lock = lock.clone();
+                    giong::spawn(async move {
+                        let _guard = lock.lock().await;
+                        sleep(AFTER / 50).await;
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+            looks(2).await;
+            let waits = handle.stuck_waits();
+            assert!(waits.iter().all(|w| w.ended), "{waits:#?}");
+            if waits.iter().any(|w| w.cause == WaitCause::Busy) {
+                return;
+            }
+        }
+        panic!("never busy: {:#?}", handle.stuck_waits());
+    });
+}
+
+/// The receiver goes while a send that nobody polls has its slot and another
+/// waits behind it: nobody waits for room there any more.
+#[test]
+fn sends_to_a_receiver_that_is_gone_are_not_reported() {
+    let waits = guarded(1, |_| async move {
+        let (tx, mut rx) = mpsc::bounded(1);
+        tx.send(0).await.unwrap();
+        let mut first = Box::pin(tx.send(1));
+        start(&mut first).await;
+        let mut second = Box::pin(tx.send(2));
+        start(&mut second).await;
+        assert_eq!(rx.recv().await, Some(0));
+        drop(rx);
+        looks(12).await;
+        assert!(second.await.is_err());
+    });
+    assert!(waits.is_empty(), "{waits:#?}");
+}
+
+/// A send that began to wait in one task is polled by another, whose worker
+/// is held up when room comes: that task is late, and will look.
+#[test]
+fn a_send_that_moved_to_another_task_is_that_tasks() {
+    let waits = guarded(2, |handle| async move {
+        let (tx, mut rx) = mpsc::bounded(1);
+        tx.send(0).await.unwrap();
+        let theirs = tx.clone();
+        let mut moving = Box::pin(async move { theirs.send(1).await });
+        start(&mut moving).await;
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (blocks, blocked) = oneshot::channel::<()>();
+        let moved = handle.spawn_on(1, move || async move {
+            start(&mut moving).await;
+            blocks.send(()).unwrap();
+            // Blocks its worker, on purpose.
+            let _ = went.recv();
+            moving.await.unwrap();
+        });
+        blocked.await.unwrap();
+        let mut second = Box::pin(tx.send(2));
+        start(&mut second).await;
+        assert_eq!(rx.recv().await, Some(0));
+        looks(12).await;
+        go.send(()).unwrap();
+        moved.await.unwrap();
+        assert_eq!(rx.recv().await, Some(1));
+        second.await.unwrap();
+    });
+    assert!(waits.is_empty(), "{waits:#?}");
 }
