@@ -70,6 +70,19 @@ impl ServerCertVerifier for Anyone {
     }
 }
 
+/// `f` again while it fails with `Interrupted`, as a socket read with a
+/// timeout does when the kernel interrupts the thread. It does so once to a
+/// thread that had a ring, when it frees the ring; in a sandbox every thread
+/// of the runtime has had one (`GIONG_SANDBOX`, src/sandbox/linux.rs).
+fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 /// An authority's check of `name`, its bytes sent `piece` at a time: the
 /// certificate it is shown, once the server has ended the connection.
 fn check(
@@ -102,7 +115,7 @@ fn check(
         if !conn.is_handshaking() {
             break;
         }
-        if conn.read_tls(&mut tcp)? == 0 {
+        if retry(|| conn.read_tls(&mut tcp))? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         conn.process_new_packets().map_err(io::Error::other)?;
@@ -111,7 +124,7 @@ fn check(
     let shown = conn.peer_certificates().unwrap()[0].to_vec();
     // The server says goodbye, and sends nothing before it.
     let mut rest = Vec::new();
-    while conn.read_tls(&mut tcp)? != 0 {
+    while retry(|| conn.read_tls(&mut tcp))? != 0 {
         let state = conn.process_new_packets().map_err(io::Error::other)?;
         assert_eq!(state.plaintext_bytes_to_read(), 0);
         if state.peer_has_closed() {
