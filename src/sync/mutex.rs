@@ -391,7 +391,15 @@ mod tests {
                 .await;
                 drop(guard);
                 next.await.unwrap();
-                for _ in 0..30 {
+                // Until the guard has said why, and then time to say more.
+                let mut more = 20;
+                for _ in 0..1000 {
+                    if !handle.stuck_waits().is_empty() {
+                        more -= 1;
+                    }
+                    if more == 0 {
+                        break;
+                    }
                     crate::time::sleep(after / 10).await;
                     poll_fn(|cx| {
                         assert!(again.as_mut().poll(cx).is_pending());
