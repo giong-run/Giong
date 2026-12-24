@@ -105,9 +105,9 @@ const MAX_NAMES: usize = 100;
 /// renewed.
 const LOOK: Duration = Duration::from_secs(60);
 
-/// The same while a certificate is missing, which another process may be
-/// ordering.
-const LOOK_FOR_FIRST: Duration = Duration::from_secs(1);
+/// The same when there is something to do that another process may be
+/// doing.
+const LOOK_WHEN_DUE: Duration = Duration::from_secs(1);
 
 /// The wait after an order that did not end: the process died with it.
 const AFTER_CRASH: Duration = Duration::from_secs(10);
@@ -468,6 +468,8 @@ struct Entry {
     /// for a directory that cannot be written any more.
     failures: u32,
     not_before: Option<SystemTime>,
+    /// The same for the next question about renewal.
+    no_check_before: Option<SystemTime>,
 }
 
 /// What the store has about a certificate.
@@ -522,6 +524,7 @@ impl Entry {
             unsaved: false,
             failures: 0,
             not_before: None,
+            no_check_before: None,
         }
     }
 
@@ -545,6 +548,10 @@ impl Entry {
             return false;
         }
         self.unsaved = false;
+        if issued.is_some() {
+            // Another process has succeeded where this one may have failed.
+            (self.failures, self.not_before, self.no_check_before) = (0, None, None);
+        }
         self.renewal = found.renewal;
         let before = (self.pem.take(), self.stand_in.take());
         self.pem = found.pem.filter(|_| issued.is_some());
@@ -608,7 +615,8 @@ impl Entry {
         if self.issued.as_ref().filter(has_advice).is_none() {
             return order;
         }
-        let check = self.renewal.check_at.unwrap_or(SystemTime::UNIX_EPOCH);
+        let check = self.renewal.check_at.max(self.no_check_before);
+        let check = check.unwrap_or(SystemTime::UNIX_EPOCH);
         if check < order.0 {
             (check, Due::Check)
         } else {
@@ -773,23 +781,17 @@ impl Task {
 
     async fn keep(&mut self, client: &Client) -> std::convert::Infallible {
         loop {
-            let mut busy = false;
             for i in 0..self.entries.len() {
-                if self.is_due(i) && !self.act(i, client).await {
-                    busy = true;
+                if self.is_due(i) {
+                    self.act(i, client).await;
                 }
             }
             let now = now();
             let next = self.entries.iter().map(|e| e.next(self.started).0).min();
             let next = next.and_then(|at| at.duration_since(now).ok());
-            let missing = self.entries.iter().any(|e| e.pem.is_none());
-            let most = if busy && missing {
-                LOOK_FOR_FIRST
-            } else {
-                LOOK
-            };
-            // At least a second: whatever goes wrong, this never spins.
-            sleep(next.unwrap_or_default().clamp(LOOK_FOR_FIRST, most)).await;
+            // At least a second: while another process has the lock, and
+            // whatever goes wrong, this never spins.
+            sleep(next.unwrap_or_default().clamp(LOOK_WHEN_DUE, LOOK)).await;
             self.reload().await;
         }
     }
@@ -818,16 +820,13 @@ impl Task {
         }
     }
 
-    /// Does what is due for a certificate. `false` if another process has
-    /// the lock.
-    async fn act(&mut self, i: usize, client: &Client) -> bool {
+    /// Does what is due for a certificate, unless another process has the
+    /// lock.
+    async fn act(&mut self, i: usize, client: &Client) {
         let held = match blocking(&self.store, Store::try_lock).await {
             Ok(Some(held)) => held,
-            Ok(None) => return false,
-            Err(failure) => {
-                self.failed(i, failure).await;
-                return true;
-            }
+            Ok(None) => return,
+            Err(failure) => return self.failed(i, failure).await,
         };
         // Another process may have done it just before.
         self.reload().await;
@@ -847,7 +846,6 @@ impl Task {
             self.tell();
         }
         drop(held);
-        true
     }
 
     async fn save(&self, i: usize) -> Result<(), Failure> {
@@ -879,7 +877,8 @@ impl Task {
                 entry.renewal.check_at = Some(now + next_check(Some(wait)));
             }
         }
-        // Not saved: asked again within a minute at worst.
+        entry.no_check_before = entry.renewal.check_at;
+        // If it cannot be saved, `no_check_before` still holds.
         let _ = self.save(i).await;
     }
 
@@ -976,6 +975,7 @@ impl Task {
         entry.stand_in = None;
         entry.unsaved = true;
         entry.not_before = None;
+        entry.no_check_before = None;
         self.publish();
         self.save_certificate(i).await
     }
@@ -1108,6 +1108,7 @@ mod tests {
     fn certificate(name: &str, age: Duration) -> Vec<u8> {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.use_authority_key_identifier_extension = true;
         params.not_before = (now() - age).into();
         params.not_after = (now() - age + 90 * DAY).into();
         let certificate = params.self_signed(&key).unwrap();
@@ -1133,8 +1134,8 @@ mod tests {
         assert_eq!(entry.next(started).1, Due::Order);
         let first = certificate("example.com", DAY);
         assert!(entry.take(found(Some(&first))));
-        // Nothing to do for the next 59 days.
-        assert!(entry.next(started).0 > started + 58 * DAY);
+        // No order for the next 59 days.
+        assert!(entry.order_at(started) > started + 58 * DAY);
         // Gone, then damaged: served on, and written at the next chance.
         for lost in [None, Some(&first[..first.len() / 2])] {
             assert!(!entry.take(found(lost)));
@@ -1147,7 +1148,7 @@ mod tests {
         let newer = certificate("example.com", Duration::ZERO);
         assert!(entry.take(found(Some(&newer))));
         assert_eq!(entry.pem, Some(newer));
-        assert_eq!(entry.next(started).1, Due::Order);
+        assert_eq!(entry.next(started).1, Due::Check);
         // Saved and then replaced by hand: what is there counts.
         assert!(entry.take(found(Some(&older))));
     }
@@ -1205,6 +1206,10 @@ mod tests {
         entry.advise(advice(200 * DAY, 201 * DAY), at);
         let expires = entry.issued.as_ref().unwrap().not_after;
         assert_eq!(entry.order_at(at), expires - 15 * DAY);
+        // What this process knows holds when the store cannot be written.
+        entry.renewal.check_at = None;
+        entry.no_check_before = Some(at + HOUR);
+        assert_eq!(entry.next(at), (at + HOUR, Due::Check));
         // No advice changes nothing.
         entry.advise(None, at);
         assert_eq!(entry.order_at(at), expires - 15 * DAY);
