@@ -15,6 +15,12 @@ name: Fuzz
 # one-minute run of every target, which catches a change in one crate that
 # breaks another's target. A crash fails the job and uploads the input that
 # caused it.
+#
+# The nightly run has a job per target. The one-minute runs have a job per crate, which
+# builds the crate's targets once and runs them side by side (scripts/fuzz-short.sh): a job
+# per target meant 85 at once after each merge, more than the 60 runners there are, just
+# when the merge queue wants them. They start from the corpora that the last nightly run
+# grew, which it keeps for them in one cache (`corpora`).
 
 on:
   schedule:
@@ -41,6 +47,7 @@ on:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
       - "scripts/fuzz-reach.py"
+      - "scripts/fuzz-short.sh"
   # A draft skips these jobs (they are not required checks); marking it ready
   # for review runs them.
   pull_request:
@@ -65,6 +72,7 @@ on:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
       - "scripts/fuzz-reach.py"
+      - "scripts/fuzz-short.sh"
   workflow_dispatch:
     inputs:
       seconds:
@@ -85,6 +93,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      crates: ${{ steps.plan.outputs.crates }}
       any: ${{ steps.plan.outputs.any }}
     steps:
       # A pull request is checked out as its merge commit, whose first parent
@@ -192,8 +201,8 @@ jobs:
           )
           if [ "$EVENT" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD)
-            if grep -qxE '\.github/workflows/fuzz\.yml|scripts/fuzz-reach\.py' <<<"$changed"; then
-              # A change to this file or to fuzz-reach.py: one target of
+            if grep -qxE '\.github/workflows/fuzz\.yml|scripts/fuzz-(reach\.py|short\.sh)' <<<"$changed"; then
+              # A change to this file or to its scripts: one target of
               # each crate, enough to see that every crate's fuzz job still
               # runs.
               all=$(jq -c 'group_by(.crate) | map(.[0])' <<<"$all")
@@ -214,11 +223,62 @@ jobs:
           fi
           echo "Targets: $(jq -r 'map(.crate + " " + .target) | join(", ")' <<<"$all")"
           echo "matrix={\"include\":$all}" >> "$GITHUB_OUTPUT"
+          crates=$(jq -c 'group_by(.crate) | map({ crate: .[0].crate, dir: (.[0].dir // .[0].crate),
+              targets: map({ target, flags: (.flags // "") }) })' <<<"$all")
+          echo "crates={\"include\":$crates}" >> "$GITHUB_OUTPUT"
           echo "any=$(jq 'length > 0' <<<"$all")" >> "$GITHUB_OUTPUT"
 
+  short:
+    needs: plan
+    if: needs.plan.outputs.any == 'true' && (github.event_name == 'pull_request' || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.crates) }}
+    name: fuzz (${{ matrix.crate }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-fuzz
+      - name: Restore the corpora
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpora
+          key: fuzz-corpora-${{ github.run_id }}
+          restore-keys: fuzz-corpora-
+      - name: Fuzz
+        env:
+          CRATE: ${{ matrix.crate }}
+          DIR: ${{ matrix.dir }}
+          TARGETS: ${{ toJSON(matrix.targets) }}
+        run: |
+          printf '%s' "$TARGETS" > "$RUNNER_TEMP/targets.json"
+          mkdir -p "$DIR/fuzz/corpus"
+          for target in $(jq -r '.[].target' "$RUNNER_TEMP/targets.json"); do
+            corpus="fuzz-corpora/$CRATE-$target.tar"
+            if [ -f "$corpus" ]; then
+              tar -xf "$corpus" -C "$DIR/fuzz/corpus"
+            else
+              echo "no corpus of $target yet: it starts from its seeds"
+            fi
+          done
+          scripts/fuzz-short.sh "$DIR" 60 "$RUNNER_TEMP/targets.json"
+      - name: Upload the crashing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.crate }}
+          path: ${{ matrix.dir }}/fuzz/artifacts
+
+  # Every night, and when somebody dispatches it: a job per target.
   fuzz:
     needs: plan
-    if: needs.plan.outputs.any == 'true'
+    if: needs.plan.outputs.any == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -244,26 +304,59 @@ jobs:
       - name: Fuzz
         working-directory: ${{ matrix.dir || matrix.crate }}
         env:
-          SECONDS_PER_TARGET: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '60' || inputs.seconds || '600' }}
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- \
             -max_total_time="$SECONDS_PER_TARGET" -timeout=10 -rss_limit_mb=4096 -print_final_stats=1 ${{ matrix.flags }}
-      # Only the long runs keep their corpus.
       - name: Shrink the corpus
-        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         working-directory: ${{ matrix.dir || matrix.crate }}
         run: |
           cargo fuzz cmin --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }}
       - name: Save the corpus
-        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.dir || matrix.crate }}/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.crate }}-${{ matrix.target }}-${{ github.run_id }}
+      - name: Pack the corpus for the short runs
+        env:
+          CORPUS: ${{ matrix.dir || matrix.crate }}/fuzz/corpus
+          NAME: ${{ matrix.crate }}-${{ matrix.target }}
+          TARGET: ${{ matrix.target }}
+        run: tar -cf "$RUNNER_TEMP/$NAME.tar" -C "$CORPUS" "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corpus-${{ matrix.crate }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/${{ matrix.crate }}-${{ matrix.target }}.tar
+          retention-days: 1
+          overwrite: true
       - name: Upload the crashing input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-${{ matrix.crate }}-${{ matrix.target }}
           path: ${{ matrix.dir || matrix.crate }}/fuzz/artifacts/${{ matrix.target }}
+
+  # The corpora of every target in one cache, for the short runs. A target whose long run
+  # failed keeps the one it had.
+  corpora:
+    needs: fuzz
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpora
+          key: fuzz-corpora-${{ github.run_id }}
+          restore-keys: fuzz-corpora-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: corpus-*
+          merge-multiple: true
+          path: fuzz-corpora
+      - run: ls -l fuzz-corpora
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpora
+          key: fuzz-corpora-${{ github.run_id }}
