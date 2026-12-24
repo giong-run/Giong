@@ -1,263 +1,228 @@
 # giong-durable
 
-Durable workflows inside a giong service: no workflow server, no sidecar. A workflow is an
-ordinary async function that does its work in named steps; each step's result is journaled
-before the workflow goes on, and after a crash the workflow runs again with its finished
-steps replayed from the journal.
+Durable workflows inside a [giong](../README.md) service. A workflow is an async function that does its work in named steps. The result of each step is in a journal before the workflow goes on, so after a crash or a deploy it goes on from the step it had reached. The journal is your own PostgreSQL, or a file; there is no workflow server and no sidecar.
 
-**Status: unstable.** A workspace member, tested in CI, not published yet; the API may
-still change. The prototype answered one question first: what does a durable step cost
-here, compared with Restate and DBOS on the same machine? The answer, with raw data, is in
-[`bench/durable/`](../bench/durable/README.md).
+**Not published yet.** It is a member of the workspace and tested in CI; crates.io does not have it.
 
-```rust
-use giong_durable::{file::FileJournal, Durable, Journal, Run, Error};
+```toml
+[dependencies]
+giong = "1.6.37"
+giong-durable = { version = "1.6.37", features = ["postgres"] } # and "http", "json", "listen"
+giong-postgres = "1.6.37"
+```
 
-async fn checkout(run: &mut Run<impl Journal>) -> Result<u64, Error> {
-    let order: u64 = run.input()?;
-    let total = run.step("price", || price(order)).await?;
-    let key = run.key(); // the same in every execution: an idempotency key
-    let charge = run.step("charge", || payments.charge(order, total, key)).await?;
-    run.step("ship", || warehouse.ship(order)).await?;
+```rust,no_run
+use giong_durable::postgres::PgJournal;
+use giong_durable::{Durable, Failure, Run};
+use giong_postgres::{Config, Pool};
+use std::time::Duration;
+
+type W = Run<PgJournal>;
+
+async fn checkout(run: &mut W, order: i64) -> Result<String, Failure> {
+    // In one transaction with its record: it happens once.
+    let total: i64 = run
+        .tx_step("reserve", async |tx| {
+            let row = tx
+                .query_one("UPDATE orders SET reserved = true WHERE id = $1 RETURNING total", &[&order])
+                .await?;
+            Ok(row.get("total")?)
+        })
+        .await?;
+
+    // On another service: `key` is the same each time this step runs, and no other step has it.
+    let charge = run.step("charge", async |key| Ok(charge(order, total, key).await?)).await?;
+
+    // For days, through restarts, for a message.
+    let cancelled: Option<String> = run.recv("cancel", Duration::from_secs(3 * 86_400)).await?;
+    if cancelled.is_some() {
+        run.step("refund", async |key| Ok(refund(&charge, key).await?)).await?;
+        run.tx_step("release", async |tx| {
+            tx.execute("UPDATE orders SET reserved = false WHERE id = $1", &[&order]).await?;
+            Ok(())
+        })
+        .await?;
+        return Err(Failure::new("cancelled by the customer"));
+    }
+    run.step("ship", async |key| Ok(ship(order, key).await?)).await?;
     Ok(charge)
 }
 
-// One per worker:
-let durable = Durable::new(FileJournal::open(format!("data/journal-{worker}.log"))?);
-let mut run = durable.start(order_id, &order_id).await?;
-let out = checkout(&mut run).await?;
-run.finish(out).await?;
+async fn serve(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = Pool::new(Config::from_url(url)?, 16);
+    PgJournal::migrate(&pool).await?;
 
-// After a restart:
-for mut run in durable.recover().await? {
-    giong::spawn(async move { let out = checkout(&mut run).await?; run.finish(out).await });
+    // One per worker. It goes on with the workflows that were left unfinished.
+    let durable = Durable::builder(PgJournal::new(pool))
+        .workflow("checkout", checkout)
+        .open()
+        .await?;
+
+    // Durable when it returns: the order goes through, whatever happens to this process.
+    // The input has the type that `checkout` takes, an i64: a plain 1042 would be refused.
+    durable.start("checkout", "DH-1042", &1042i64).await?;
+    // From another request, on any worker or process. A webhook that is delivered twice
+    // stores one message.
+    durable.send_once("checkout", "DH-1042", "cancel", "webhook-7", &"too slow".to_string()).await?;
+    // The output, or the failure (GIONG-E0708).
+    let charge: String = durable.call("checkout", "DH-1042", &1042i64).await?;
+    println!("{charge}");
+
+    // Before the process ends: other processes take over within a second.
+    durable.shutdown(Duration::from_secs(10)).await?;
+    Ok(())
 }
+# async fn charge(_: i64, _: i64, _: &str) -> std::io::Result<String> { Ok("ch_1".into()) }
+# async fn refund(_: &str, _: &str) -> std::io::Result<()> { Ok(()) }
+# async fn ship(_: i64, _: &str) -> std::io::Result<()> { Ok(()) }
 ```
+
+What a workflow needs besides its input (a client, a URL, settings) is captured where it is registered, by an `async move` closure that calls the function:
+
+```rust,no_run
+# use giong_durable::{Durable, Failure, MemoryJournal, Run};
+# use giong_http::client::Client;
+use std::rc::Rc;
+
+struct Shop {
+    client: Client,
+    payments: String,
+}
+
+async fn checkout(run: &mut Run<MemoryJournal>, shop: &Shop, order: i64) -> Result<(), Failure> {
+    // ...
+#   let _ = (run, &shop.client, &shop.payments, order);
+    Ok(())
+}
+
+# async fn open(client: Client) -> Result<(), giong_durable::Error> {
+let shop = Rc::new(Shop { client, payments: "https://payments.internal".into() });
+let durable = Durable::builder(MemoryJournal::new())
+    .workflow("checkout", async move |run, order| checkout(run, &shop, order).await)
+    .open()
+    .await?;
+# let _ = durable;
+# Ok(()) }
+```
+
+## What happens how often
+
+| | |
+|---|---|
+| A workflow that was started | finishes, with an output or a failure, as long as some process runs its code |
+| `tx_step`: what it writes to the journal's own database | once: the writes and the step's record are one transaction |
+| `step`, `http` | once it is recorded, never again. When the process dies between the effect and the record, or another one took the workflow over there, it runs again with the same key: a service that honours idempotency keys has the effect once. A database that cannot store the record for a while (its disk is full, say) repeats nothing |
+| A message | received once, in the order one sender sent them |
+| Starting the same id again | with the same input, starts nothing and is answered by the first start; with another input, `GIONG-E0705`. On PostgreSQL that holds for all processes; a file journal knows the ids of its own worker only |
+
+A failing step is tried 5 times over 15 seconds (`Retry` changes that per step, and `Failure::permanent` stops it). What it fails with is then recorded and returned to the workflow, which handles it or fails with it. A step that has failed three times and is tried again is reported on standard error, once a minute for each workflow and step name.
+
+**To try for longer, give the step more attempts**, not the workflow a loop around it: `run.step_with("charge", Retry::new().attempts(u32::MAX), ..)` tries for as long as it takes, always with the same key. Each turn of a loop is another step with another key, and a service that had taken the money, and whose answer was lost, takes it again.
+
+## Rules for a workflow's code
+
+After a crash the code runs again from its beginning, with the steps it had finished answered from the journal. What it does between steps must therefore come out the same each time. The clock, random numbers, a configuration and other services belong in steps, and so does the order of a `HashMap`, which differs from process to process: use a `BTreeMap`, also in inputs, which are compared byte for byte.
+
+- **Await each step where it is made.** `recv` and `join` have a timeout of their own; a step that a `select` or a timeout dropped leaves the workflow stuck, because nobody can say whether it happened.
+- **Changing the code while workflows are under way:** branch on `run.version("change", 1)`. Workflows that older code took past that place get 0 and keep to their recorded path; those that reach it for the first time get 1, now and after every crash. The first answer holds for the whole workflow, in every turn of a loop. `Durable::versions` counts who still follows which. A step that was running when the old code stopped keeps its key, whatever steps the new code has before it, as long as it keeps its name.
+- **An engine that finds the code on another path than the journal** stops that workflow, prints `GIONG-E0701`, and lists it in `Durable::stuck`; so it does when the code panics (`GIONG-E0713`). It guesses nothing and deletes nothing: the workflow is tried again when the process starts next, with the code fixed. Until then `Durable::status` says `Stuck` and calls for it get the error, on every worker, and `SELECT key, stuck FROM giong_durable_workflows WHERE stuck IS NOT NULL` lists all there are.
+- **An error that a step returns is recorded**, so the workflow may act on it. A journal that does not answer is not told to the workflow: the code stops at that await and runs again from the journal.
+- **Context:** a workflow runs in the context the engine was opened in, not in that of the task that starts it, which is gone after a crash. A budget or a capability grant that should bind a workflow is entered in the workflow's code.
+
+## Waiting
+
+`Run::sleep`, `Run::recv` and `Run::join` record until when they wait the first time the workflow gets there. A workflow that goes on after a crash waits for what is left. A waiting workflow is a task and an entry in a map; it holds no connection and no timer in the database.
+
+`Run::start` starts another workflow as a step, and `Run::join` waits for its output. Messages and finishes in the same process wake the workflows that wait for them at once, on any worker. Those of other processes are looked for once a second (`Builder::poll`), with one query for up to 1,000 waiting workflows. With the `listen` feature and `PgJournal::with_notifications`, PostgreSQL's `NOTIFY` brings them at once.
 
 ## Journals
 
-| Journal | Feature | How a record becomes durable |
-|---|---|---|
-| `file::FileJournal` | | giong's own: one append-only log file per worker, written through giong's file I/O (io_uring on Linux), no database and no blocking threads. The appends of one worker turn share one write and one `fdatasync`; records carry a CRC-32C, and a batch a crash tore is cut off on open. |
-| `sqlite::SqliteJournal` | `sqlite` | One SQLite file per worker, WAL, `synchronous = FULL`. The appends of one worker turn share one transaction (one fsync), run on giong's blocking lane. |
-| `postgres::PgJournal` | `postgres` | The same group commit as one multi-row `INSERT` into `giong_durable_journal`. |
-| `Run::tx_step` on `PgJournal` | `postgres` | The record is inserted **inside the step's own transaction**: the step's writes and its record commit together, so the step never runs twice and never half-happens. |
-| `MemoryJournal` | | In memory, for tests. |
+| Journal | |
+|---|---|
+| `postgres::PgJournal` (feature `postgres`) | Four tables in your own database, shared by any number of processes and workers. Any of them answers for any id. |
+| `file::FileJournal` | One append-only log file per worker, written through giong's file I/O (io_uring on Linux), for a service of one process with no PostgreSQL. With several workers, each has its own workflows: send the requests for one id to one worker, and keep the number of files, since nobody goes on with a file that is not opened. |
+| `MemoryJournal` | For tests. `tx_step` is there with `PgJournal` only: a workflow that uses it is tested on a PostgreSQL database. One without it can be written for any journal, `async fn checkout<J: Journal>(run: &mut Run<J>, ..)`. |
 
-The `http` feature adds `Run::http` (below), on any journal.
+Both durable ones commit in groups: the records of one worker turn share one write and one flush, so throughput grows with the load.
 
-A workflow made only of transactional steps needs no durable write of its own:
-`Durable::start_deferred` writes the start record in the first step's transaction (a plain
-step still makes it durable before it runs), `Run::tx_finish` writes the finish in the last
-step's, and each step's records go to PostgreSQL with its `COMMIT` in one round trip
-(giong-postgres `Transaction::commit_after`).
+**PostgreSQL.** Each engine holds a lease on the workflows it runs: one row, renewed three times in 30 seconds (`Builder::lease`). After `Durable::shutdown` the others take its workflows over within a second (`Builder::poll`). When a process dies, they wait until its lease has run out, 30 seconds at most; so does a process that restarts alone. While the database does not answer, workflows wait where they are, and no step begins once the lease is in doubt. When it answers again, the workers keep what they had, also if every lease ran out meanwhile: nobody takes over from another before all had the time to renew. If two executions meet all the same (a process that was suspended for a minute, say), the primary key of a step's record decides: the first stands, and the other stops. Every process that shares the journal must register the workflows it may take over; workflows nobody has registered wait.
 
-Every journal refuses a second record at the same place: a second start of an id fails
-alone with `GIONG-E0705` (the rest of its batch is written), and when two executions of one
-workflow race, the second to record a step gets `GIONG-E0706`.
+The database needs the encoding UTF8. `PgJournal::migrate` needs the right to create tables in the first schema of the connection's `search_path`; after that `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the four tables are enough, and they are found in any schema of the path. Three of the tables have 400 rows named `filler` that are no workflow's (3 MB in all), from which PostgreSQL knows even in an empty table to look rows up by an index. `migrate` puts them back after a `TRUNCATE`; queries of your own leave them out with `WHERE key NOT LIKE 'filler %'`. `VACUUM` keeps the pages of these tables for what comes next (`vacuum_truncate` is off); `VACUUM FULL` gives them back to the disk, and workflows stand still while it runs. To load a dump that has only the data, `TRUNCATE` the four tables before it and run `migrate` after it. Through PgBouncer in transaction mode the journal works without `with_notifications`: `LISTEN` hears nothing there.
 
-Group commit per worker tick: the first append of a batch spawns a flusher task that yields
-once, so every other task that is ready in the same turn appends to the same batch, then
-commits the batch and wakes every task waiting on it. While a commit is in flight, new
-appends gather in the next batch, so batches grow with load and a lone workflow pays one
-commit per step.
+**File.** The log is read batch by batch when it is opened. A last batch that a crash tore is cut off; damage before that is reported, and the file left as it is, since cutting there would lose acknowledged records. A failed write or `fdatasync` is never taken for a successful one: the journal opens the file again and makes sure of what is on the disk before it writes on. The log is written anew when most of it is dead. The format and what follows from it are in the documentation of `giong_durable::file`.
+
+Finished workflows stay for 30 days (`Builder::forget_after`), so that their output can be read and a repeated start is recognised. After that they are deleted in small batches and their ids are free.
+
+## Values
+
+An input, an output, a step's result and a message are any of `()`, `bool`, the integers `u8` to `u64`, `i32` and `i64`, `f64`, `String`, `Vec<u8>`, an `Option` or a tuple of up to four of these, or, with the `json` feature, `Json<T>` for any serde type:
+
+```rust,ignore
+#[derive(Serialize, Deserialize)]
+struct Order { id: i64, lines: Vec<Line> }
+
+async fn checkout(run: &mut W, Json(order): Json<Order>) -> Result<String, Failure> { … }
+```
+
+The journal keeps the type with the value: code that asks for another one gets `GIONG-E0702` rather than a wrong number. In a `Json<T>`, give a new field `#[serde(default)]`, and old values still read. In an input, also leave the field out while it has nothing to say, `#[serde(default, skip_serializing_if = "Option::is_none")]`: inputs are compared byte for byte, and a request that is repeated after the deploy would be another one (`GIONG-E0705`).
 
 ## HTTP requests as steps
 
-With the `http` feature, `Run::http` sends a request through a giong-http `Client` as the
-next step:
+With the `http` feature, `Run::http` sends a request through a giong-http `Client` as a named step, with the step's key in an `Idempotency-Key` header:
 
-```rust
-let charge = run
-    .http(&client, "POST", "https://payments.internal/charges", |req| req.json(body))
+```rust,no_run
+# use giong_durable::{Failure, MemoryJournal, Run};
+# use giong_http::client::Client;
+# async fn w(run: &mut Run<MemoryJournal>, client: Client) -> Result<(), Failure> {
+let answer = run
+    .http("charge", &client, "POST", "https://payments.internal/charges", |req| req.body("42"))
     .await?;
+match answer.status {
+    200..=299 => {}
+    402 => return Err(Failure::new("the card was declined")),
+    // Nobody knows whether it was charged: that is not a decline.
+    status => return Err(Failure::new(format!("no answer about the charge: {status}"))),
+}
+# Ok(()) }
 ```
 
-The step is named `"{method} {url}"` and the request carries the step's `Run::key()` in an
-`Idempotency-Key` header. Any response, whatever its status, is recorded and returned again
-on replay without sending anything. A request that gets no response (refused, timed out)
-records nothing and fails with `GIONG-E0707`. Calling again, or recovering later, sends it
-again with the same key, so a server that honours the header acts once.
-
-PostgreSQL requests to the journal's own database are steps already, with no key needed:
-`Run::tx_step` commits the step's writes and its record together.
-
-### Why requests, and not every I/O completion
-
-The prototype planned to journal below the step level, from giong's own I/O completions
-through the record/replay hooks (giong's `unstable-record`). That would replay a crashed
-workflow exactly, but it could not go on from there. The workflow's sockets, TLS sessions
-and open transactions died with the process. Code that resumed after replaying their
-completions would go on using connections that no longer exist. Replay without the kernel
-works for debugging (giong's record/replay stops with `GIONG-E0044` where the recording
-ends), not for recovery. A request on a pooled client opens, uses and returns its
-connection within the step. A step boundary is a point where nothing live crosses, so that
-is where replay can stop and the workflow can go on for real. To debug a workflow that
-failed, record its worker with giong's record/replay and replay it there.
-
-## Waiting: durable sleep and messages
-
-A workflow can wait for days, through restarts, without holding anything but its task:
-
-```rust
-// Remind the customer in three days, counted from the first time the workflow got here.
-run.sleep("reminder", Duration::from_secs(3 * 86_400)).await?;
-run.step("remind", || mail.remind(order)).await?;
-
-// Wait up to a week for an approval; None if it does not come.
-let approved: Option<bool> = run.recv("approval", Duration::from_secs(7 * 86_400)).await?;
-
-// From the approval webhook (retried by its sender, hence the key):
-durable.send(order_id, "approval", &true, Some(&webhook_delivery_id)).await?;
-```
-
-- `Run::sleep(name, duration)` records the deadline (wall clock, milliseconds) as a step the
-  first time the workflow gets there. A workflow recovered after a crash waits only for what
-  is left; one recovered after the deadline does not wait.
-- `Run::recv(topic, timeout)` records its deadline the same way, then the message (or its
-  absence) as a step. Messages are taken in the order they were stored, each once: the
-  receiver records the message, then marks it consumed; a message recorded but not marked
-  (a kill between the two) is marked when the step replays.
-- `Durable::send(to, topic, value, key)` stores the message durably; a second send with the
-  same key stores nothing. `Run::send(to, topic, value)` sends from inside a workflow as a
-  step, keyed with that step, so a workflow that runs the step again does not send twice.
-- Receivers in the same process, on any worker, wake as soon as a message is stored.
-  Messages stored by other processes are found at the next poll: once a second by default,
-  `Durable::with_poll` to change it; each poll is one query per waiting workflow. With
-  PostgreSQL, the `listen` feature removes the wait (below).
-- `Run::start_child(id, input)` starts another workflow as a step and returns its `Run`
-  to run, or `None` when an earlier execution started it already (it is then finished, or
-  `Durable::recover` hands it back). `Run::join(child, timeout)` waits for its output with
-  a recorded deadline, then records the output (or its absence) as a step. Workflows
-  finishing in the same process wake the parent at once.
-- Across processes, with PostgreSQL (feature `listen`): journals built with
-  `PgJournal::new(pool).with_notifications()` send a `pg_notify` on the `giong_durable`
-  channel, with the workflow's id, for every message they store and every finish they
-  record, in the same statement. `PgJournal::listener()`, spawned once per process, listens
-  on its own connection and wakes only the workflows waiting on the id it hears, on every
-  worker; when its connection is opened again (notifications may have been lost), it wakes
-  every waiting workflow, which looks again. With a listener running, the poll only covers
-  that case and can be set much longer. Off by default, notifications cost nothing. On,
-  they cost about 10% of throughput on transactional steps (B') at conc 1, 8 and 64, and
-  2-6% on plain steps at conc 8 and 64 (4-vCPU VM, `bench/durable/README.md`): finishes
-  are notified a batch per worker turn, because notifying inside each finishing
-  transaction cost 45% at conc 64 (PostgreSQL serializes notifying commits).
-- Messages live in the journal (records in the log file, `messages` in the SQLite file,
-  `giong_durable_messages` in PostgreSQL) and are deleted with their workflow by
-  `compact` and `forget`.
-
-## The file journal
-
-`FileJournal` needs no database and no dependency beyond giong. Its format, recovery and
-limits:
-
-- The file starts with `GIONGJL1`; each record is framed with its length and a CRC-32C.
-  One batch (the appends of one worker turn, ended by a commit record that names where the
-  batch starts) is one write and one `fdatasync`, and the next batch is written only after
-  that, so a crash can tear only the last batch. On open the log is read batch by batch up
-  to the first record that is cut short or fails its CRC. If no later batch follows, that
-  is the torn last batch: it is zeroed (`cut_on_open` says how many bytes), and every
-  acknowledged record survives.
-- The file is grown with zeros a few MiB ahead of the log, so that each `fdatasync`
-  flushes data blocks only, with no file size or extent change to journal.
-- The index of live records is in memory (about 40 bytes per entry and per message, plus
-  topics and keys); the values stay in the file and are read when asked for. `compact` and
-  `forget` append delete records, and once dead bytes outweigh live ones (and pass 1 MiB)
-  the log is rewritten with only its live records into `<path>.new`, made durable and
-  renamed over the old file.
-- One journal per file: opening takes an exclusive lock on `<path>.lock` (Unix), and a
-  second open fails.
-- Damage before the last batch (a flipped bit on the disk, say) is told apart from a tear
-  by the commit records of the batches after it: those batches were written after the
-  damaged one was acknowledged. The journal then refuses to open with `GIONG-E0700` and
-  leaves the file as it is, rather than drop acknowledged records. Damage in the last
-  batch cannot be told from a tear and is cut like one.
-
-Against the SQLite journal on the same disk, 5-step workflows with plain steps on one
-worker (`bench/durable-journal.sh`, medians of 5 rounds in
-`bench/results/durable-journal`): the same workflows per second at conc 1 (1.02x, within
-the disk's noise), 1.19x at conc 8 and 1.50x at conc 64, with 7%, 17% and 39% less CPU
-per workflow and a lower p99 at every concurrency.
-
-## Retention
-
-Finished workflows stay in the journal until the application removes them:
-`journal().compact(older_than)` deletes the step records of workflows finished more than
-`older_than` ago and keeps their start and finish, so a second start of the id is still
-refused and `Durable::output(id)` still returns the output; `journal().forget(older_than)`
-deletes them entirely, freeing the ids. Both also delete the finished workflows'
-messages. Each journal stamps records with its database's
-clock (`at`, milliseconds) and indexes finish records by it.
-
-## Rules a workflow follows
-
-- The choice of steps depends only on the input and on earlier steps' values. On replay,
-  a step whose name differs from the recorded one stops the workflow with `GIONG-E0701`
-  instead of corrupting it.
-- A plain step's effects outside the journal may happen again if the process dies between
-  the effect and its record. Give them an idempotency key: `Run::key()` names the next step
-  the same way in every execution. `tx_step` has no such gap for writes to the journal's
-  own database.
-- A step's return type is part of the journal: changing it for workflows in flight is a
-  `GIONG-E0702` decode error. Rename the step instead.
-- To change the steps of a workflow while some are in flight, branch on
-  `run.version("change", latest)` where the code changed. A workflow that older code
-  recorded past that point gets 0 and keeps to its recorded path. A workflow that reaches
-  it for the first time records `latest` and takes the new path, on every replay too.
-  `Durable::versions("change")` counts the unfinished workflows that recorded each version,
-  and those that recorded none, to tell when a branch can go.
+A request that got no response, or one that says "not now" (408, 425, 429, 500, 502, 503, 504), is tried again with the same key, 5 times over 15 seconds; `Run::http_with` takes a `Retry`. The last response is recorded, whatever its status, and returned again on every replay.
 
 ## Error codes
 
-`GIONG-E0700` to `GIONG-E0719` belong to this crate: the `Durable*` variants of
-`giong::error::Code`, each with a page under [`docs/errors/`](../docs/errors/README.md).
-`Error::code()` returns it, and an `Error` turned into an `io::Error` keeps it for
-`giong::error::code`. Used so far:
+`GIONG-E0700` to `GIONG-E0719` belong to this crate, each with a page under [`docs/errors/`](../docs/errors/README.md): what happened, and how to fix it.
 
 | Code | Meaning |
 |---|---|
-| E0700 | The journal could not be read or written |
-| E0701 | Replay divergence: the workflow asked for a different step than it recorded |
-| E0702 | A recorded value does not decode as the type the step asks for |
-| E0703 | A transactional step's own statements failed; it was rolled back, nothing recorded |
-| E0705 | A workflow with this id was already started |
-| E0706 | Another execution of the same workflow recorded this step first (two processes recovered it, say); the losing step's transaction is rolled back |
-| E0707 | A request step (`Run::http`) failed before it had a response; nothing recorded |
+| E0700 | the journal could not be read or written |
+| E0701 | the workflow's code took another path than the journal has |
+| E0702 | a recorded value does not decode as the type asked for, or is too large |
+| E0703 | a step failed, and its attempts have run out |
+| E0705 | a workflow with this id was started with another input |
+| E0706 | another execution recorded this step first |
+| E0707 | an HTTP step got no response |
+| E0708 | the workflow finished with a failure |
+| E0709 | a message for a workflow that is not running |
+| E0710 | no workflow is registered under this name |
+| E0711 | a name, an id or a topic that cannot be a key |
+| E0712 | the engine was shut down |
+| E0713 | the workflow panicked |
 
-## Known limits
+## Limits
 
-- Versioning is per change point (`Run::version`). `Durable::versions` cannot tell a
-  workflow that older code took past the change point from one that has not reached it
-  yet: both count as `unrecorded`. Version 0's branch can go once every workflow it counts
-  was started by the new code.
-- Deadlines follow the wall clock: setting it back lengthens every wait by as much.
-- A message is stored in the journal it is sent through. With a log file or SQLite (one file per worker),
-  send through the worker that runs the receiving workflow; with PostgreSQL, any worker.
-- Without the `listen` feature (and always with a log file or SQLite), messages and finished children
-  from other processes are found at the waiting workflow's next poll, not at once.
-- Steps are explicit: `run.step`, `run.tx_step`, `run.http`. There is no journaling below
-  the step level, for the reason given under "Why requests".
-- The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first with a current
-  bundled SQLite); the rest builds on giong's 1.80. `scripts/msrv.sh` checks both.
+- One value (an input, an output, a step's result, a message) has at most 256 MiB. A workflow's name and id have at most 511 bytes together.
+- Waits follow the wall clock: setting it back lengthens them by as much.
+- A workflow's recorded steps are read back into memory when it goes on after a crash. One that loops for ever grows its journal for ever: let it start its successor and finish.
+- A file belongs to one worker: its ids are its own, and `Durable::send` reaches the workflows of its own journal only. With PostgreSQL, any worker reaches all of them.
+- There are no queues with rate limits, no schedules and no user interface.
+- A workflow is not cancelled from outside: let it `recv` a message for that. One that no code can finish any more is removed by hand, while no process that runs it is up:
 
-## Crash injection
-
-`tests/crash.rs` runs workflows in a child process and kills it with SIGKILL at random
-moments, again and again, until a run finishes them all, then checks that each
-transactional step's write happened exactly once, that each plain step's effect (keyed with
-`Run::key()`) exists exactly once however often the step ran, and that every workflow
-finished with the right output. Each workflow also sends itself a message, sleeps, and
-receives it: the test checks that it got it exactly once, and that one message per
-workflow was stored. Measured 2026-11-30 with 20,000 workflows of 5 steps: 1,000 kills on
-the SQLite journal (2,115 steps ran again after a kill) and 1,000 on the PostgreSQL journal
-(1,121 plain steps ran again; every transactional step exactly once), no violation, no
-message received twice or left unmarked. On bare metal (AMD EPYC 4345P, before messages
-were added): 1,000 kills on each, passed. The default run is 40 kills of 200 workflows:
-
-```bash
-GIONG_DURABLE_CRASH_KILLS=1000 GIONG_DURABLE_CRASH_WORKFLOWS=20000 \
-GIONG_DURABLE_PG=postgres://postgres@127.0.0.1:5433/postgres cargo test --release --all-features --test crash
-```
+  ```sql
+  WITH gone AS (DELETE FROM giong_durable_workflows WHERE key = 'checkout/DH-1042' RETURNING run),
+       s AS (DELETE FROM giong_durable_steps WHERE run IN (SELECT run FROM gone))
+  DELETE FROM giong_durable_inbox WHERE run IN (SELECT run FROM gone);
+  ```
+- Rust 1.85, for async closures; giong itself builds on 1.80.
 
 ## Tests
 
@@ -265,8 +230,20 @@ GIONG_DURABLE_PG=postgres://postgres@127.0.0.1:5433/postgres cargo test --releas
 cargo test -p giong-durable --all-features
 ```
 
-The PostgreSQL tests start a throwaway server (a fresh cluster on a Unix socket, killed
-when the test binary exits) from `GIONG_PG_BIN`, `/usr/lib/postgresql/<version>/bin` or
-`PATH`, and are skipped with a message when there is none (a failure with
-`GIONG_PG_REQUIRED=1`, as in CI). `GIONG_DURABLE_PG` points them at a running server
-instead, such as the one `bench/durable/pg.sh start` runs on port 5433.
+The PostgreSQL tests start a server of their own from `GIONG_PG_BIN`, `/usr/lib/postgresql/<version>/bin` or `PATH`, and are skipped with a message when there is none (`GIONG_PG_REQUIRED=1`, as in CI, makes that a failure). `GIONG_DURABLE_PG` points them at a running one.
+
+Beside the behaviour every journal must have (`tests/common/suite.rs`, run on each), there are:
+
+- **Crashes** (`tests/crash.rs`): processes that run workflows are killed with `SIGKILL` at random moments, on PostgreSQL several of them on the same tables, until every workflow has finished. Each `tx_step` must have happened exactly once, each plain step's effect once under its key, and every message arrived once.
+- **A journal that fails** (`src/tests.rs`, `src/tests/answers.rs`): every call may fail before or after it took effect, on three engines of which some lose their lease or are shut down.
+- **Journals that answer alike** (`src/alike.rs`): random calls on a file and on PostgreSQL, compared with the same calls on the journal in memory.
+- **Power loss** (`src/file/tests/power_loss.rs`): what a disk may hold after a power loss, for random sets of writes that were not flushed, against a model of what was acknowledged.
+
+```bash
+# More of each, for a change to the engine or a journal.
+GIONG_DURABLE_CRASH_KILLS=1000 GIONG_DURABLE_CRASH_WORKFLOWS=20000 cargo test --release -p giong-durable --all-features --test crash
+GIONG_DURABLE_SEEDS=0,1000 cargo test --release -p giong-durable --all-features --lib random_faults
+GIONG_DURABLE_POWER_LOSS=0,400 cargo test --release -p giong-durable --all-features --lib power_loss
+```
+
+What a workflow costs, against DBOS for Rust on the same machine and against no journal at all, with raw data: [`bench/durable/`](../bench/durable/README.md).
