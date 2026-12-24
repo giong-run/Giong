@@ -4,6 +4,7 @@
 // Some tests and their helpers are Unix-only for now.
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
+use std::future::Future;
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
@@ -189,7 +190,7 @@ fn large_files_survive_byte_for_byte() {
 
 #[test]
 #[cfg_attr(miri, ignore = "minutes long under Miri")]
-fn whole_files_of_every_size_are_read() {
+fn whole_files_of_every_size_are_read_and_written() {
     let dir = TempDir::new("whole-sizes");
     giong::block_on(async {
         let root = fs::Root::new(dir.path(".")).await.unwrap();
@@ -211,12 +212,54 @@ fn whole_files_of_every_size_are_read() {
             std::fs::write(&path, &data).unwrap();
             assert!(fs::read(&path).await.unwrap() == data, "{len} bytes");
             assert!(root.read("sized").await.unwrap() == data, "{len} bytes");
+            // Over a longer file, which is emptied first.
+            std::fs::write(&path, vec![7; len + 10]).unwrap();
+            fs::write(&path, data.clone()).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == data, "{len} bytes");
         }
         // Nothing keeps the file open.
         std::fs::remove_file(dir.path("sized")).unwrap();
         let missing = fs::read(dir.path("sized")).await.unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        let no_dir = fs::write(dir.path("missing/file"), "x").await.unwrap_err();
+        assert_eq!(no_dir.kind(), std::io::ErrorKind::NotFound);
     });
+}
+
+/// The buffer of a dropped `fs::write` stays alive until nothing reads it,
+/// and the file is closed.
+#[test]
+fn whole_file_writes_can_be_dropped() {
+    let dir = TempDir::new("whole-dropped");
+    giong::block_on(async {
+        for i in 0..100u32 {
+            let path = dir.path(&format!("f{}", i % 8));
+            let mut write = Box::pin(fs::write(path, vec![b'x'; 100_000]));
+            std::future::poll_fn(|cx| {
+                for _ in 0..i % 3 {
+                    if write.as_mut().poll(cx).is_ready() {
+                        break;
+                    }
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(write);
+            if i % 5 == 0 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        // The driver has waited for them all once later ones are done.
+        for i in 0..8 {
+            let path = dir.path(&format!("f{i}"));
+            fs::write(&path, "whole").await.unwrap();
+        }
+    });
+    for i in 0..8 {
+        let data = std::fs::read(dir.path(&format!("f{i}"))).unwrap();
+        assert!(data.iter().all(|b| b"xwhole".contains(b)), "file {i}");
+        std::fs::remove_file(dir.path(&format!("f{i}"))).unwrap();
+    }
 }
 
 #[test]

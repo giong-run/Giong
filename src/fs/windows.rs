@@ -1209,11 +1209,11 @@ pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     read_opened(blocking(move || read_small(options.open(path)?)).await?).await
 }
 
-/// The largest file read whole by the blocking thread that opens it. The
-/// open waits for a blocking thread anyway, and so does the close: a small
-/// file read there too makes one trip instead of three. Past this size the
-/// reads go through the completion port, where a dropped future stops them.
-const READ_AT_ONCE: usize = 1 << 20;
+/// The largest file read or written whole by the blocking thread that opens
+/// it. The open waits for a blocking thread anyway, and so does the close: a
+/// small file's data moved there too makes one trip instead of three. Past
+/// this size a dropped future stops between or during the transfers.
+const AT_ONCE: usize = 1 << 20;
 
 /// A file opened to be read whole.
 enum Opened {
@@ -1225,6 +1225,13 @@ enum Opened {
 
 /// Reads `file`, open for overlapped I/O, on this thread if it is small.
 fn read_small(file: std::fs::File) -> io::Result<Opened> {
+    let opened = read_if_small(file);
+    // As after a write: a pool thread that lives on holds no handle for it.
+    sys::release_thread_event();
+    opened
+}
+
+fn read_if_small(file: std::fs::File) -> io::Result<Opened> {
     // A read of a pipe or a console could wait for as long as its other
     // side likes.
     if !sys::is_disk_file(file.as_raw_handle()) {
@@ -1233,16 +1240,16 @@ fn read_small(file: std::fs::File) -> io::Result<Opened> {
     let hint = file.metadata().map_or(u64::MAX, |m| m.len());
     let mut data = Vec::new();
     match usize::try_from(hint) {
-        Ok(len) if len <= READ_AT_ONCE => reserve(&mut data, len + 1)?,
+        Ok(len) if len <= AT_ONCE => reserve(&mut data, len + 1)?,
         _ => return Ok(Opened::Unread(file)),
     }
     loop {
-        if data.len() > READ_AT_ONCE {
+        if data.len() > AT_ONCE {
             // It grew meanwhile.
             return Ok(Opened::Unread(file));
         }
         if data.len() == data.capacity() {
-            reserve(&mut data, READ_AT_ONCE)?;
+            reserve(&mut data, AT_ONCE)?;
         }
         let (at, free) = (data.len() as u64, data.spare_capacity_mut());
         let room = free.len().min(i32::MAX as usize) as u32;
@@ -1328,9 +1335,67 @@ fn file_too_large(have: usize, more: usize) -> io::Error {
 /// Not cancel safe: if the future is dropped, the file may have been created or
 /// emptied and only part of `data` written.
 pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, data: B) -> io::Result<()> {
-    let file = File::create(path).await?;
-    file.write_all_at(data, 0).await.0?;
-    file.close().await
+    let len = data.len();
+    if len > AT_ONCE {
+        let file = File::create(path).await?;
+        file.write_all_at(data, 0).await.0?;
+        return file.close().await;
+    }
+    let path = owned_path(path.as_ref())?;
+    let options = OpenOptions::new().write(true).create(true).truncate(true);
+    let options = options.std_options(0);
+    let from = SendPtr(data.as_ptr().cast_mut());
+    let call = move || {
+        let from = from;
+        let file = options.open(path)?;
+        // A pipe or a console could make the write wait for its other side.
+        if !sys::is_disk_file(file.as_raw_handle()) {
+            return Ok(Some(file));
+        }
+        // SAFETY: `from` names the `len` bytes of `data`, which is kept
+        // until this returns; they are only read.
+        let written = unsafe { write_small(&file, from.0, len) };
+        sys::release_thread_event();
+        written.map(|()| None)
+    };
+    // SAFETY: an `IoBuf`'s bytes stay put when it moves.
+    let (unwritten, data) = unsafe { blocking_with(data, call) }.await;
+    if let Some(file) = unwritten? {
+        let file = File::from_std_opened(file, Writes::At);
+        file.write_all_at(data, 0).await.0?;
+        file.close().await?;
+    }
+    Ok(())
+}
+
+/// Writes the `len` bytes at `data` to the start of `file`, open for
+/// overlapped I/O, on this thread.
+///
+/// # Safety
+///
+/// `data` must be valid for reads of `len` bytes, at most [`AT_ONCE`].
+unsafe fn write_small(file: &std::fs::File, data: *const u8, len: usize) -> io::Result<()> {
+    let mut written = 0;
+    while written < len {
+        let rest = (len - written) as u32;
+        // SAFETY: `written < len`, so the rest lies within the caller's
+        // bytes.
+        let res = unsafe {
+            sys::write_at(
+                file.as_raw_handle(),
+                data.add(written),
+                rest,
+                written as u64,
+            )
+        };
+        match res {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Removes a file.
