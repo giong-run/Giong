@@ -1044,19 +1044,28 @@ request in brackets). "Before" is giong 1.6.36.
 
 | Windows Server 2025, 1 CPU | giong | before | Tokio |
 |---|---|---|---|
-| JSON, 1 connection | 34.8 (42k) | 34.2 (44k) | **49.6** (48k) |
-| JSON, 16 connections | **122.8** (20k) | 103.8 (24k) | 87.7 (29k) |
-| JSON, 256 connections | **118.4** (21k) | 99.0 (25k) | 87.8 (29k) |
-| JSON, 2,000 connections | **56.0** (45k) | 54.4 (47k) | 52.0 (50k) |
-| 16 KiB answers | **89.7** (28k) | 72.2 (34k) | 68.4 (36k) |
-| 16 KiB uploads | **88.4** (28k) | 84.0 (29k) | 84.7 (30k) |
-| a connection per request | 12.7 (145k) | **12.8** (153k) | 10.5 (226k) |
+| JSON, 1 connection | 36.8 (42k) | 35.4 (44k) | **51.3** (48k) |
+| JSON, 16 connections | **122.5** (21k) | 99.4 (25k) | 88.9 (28k) |
+| JSON, 256 connections | **111.9** (23k) | 95.7 (26k) | 89.1 (28k) |
+| JSON, 2,000 connections | **64.0** (39k) | 59.0 (44k) | 54.0 (46k) |
+| 16 KiB answers | **79.8** (31k) | 72.6 (35k) | 72.4 (36k) |
+| 16 KiB uploads | **87.9** (29k) | 87.1 (30k) | 82.5 (31k) |
+| a connection per request | **12.8** (143k) | **12.8** (151k) | 10.5 (225k) |
 
-With `giong-http`, uploads of 1 MiB went from 2,967 to 6,850 a second on that machine and
-from 3,119 to 10,363 on Windows Server 2022 (axum: 1,479 and 1,392): a worker keeps the read
-buffers of large requests while uploads follow one another. `fs::read` of small files by 16
-tasks went from 34,062 to 63,994 a second (Tokio 65,630), and from 32,099 to 72,210 on
-Windows Server 2022 (57,813).
+With `giong-http`, uploads of 1 MiB went from 3,088 to 6,835 a second on that machine and
+from 3,340 to 10,062 on Windows Server 2022 (axum: 1,596 and 1,408): a worker keeps the read
+buffers of large requests while uploads follow one another. Small files, thousands a second:
+
+| 1 CPU | 2025: giong | before | Tokio | 2022: giong | before | Tokio |
+|---|---|---|---|---|---|---|
+| `fs::read`, 16 tasks | 107.4 | 51.2 | **110.2** | **56.0** | 26.1 | 47.3 |
+| `fs::read`, 1 task | 28.4 | 25.3 | **29.9** | 12.7 | 12.3 | **13.2** |
+| `fs::write`, 16 tasks | 6.9 | 4.0 | 6.9 | 3.5 | 2.5 | 3.5 |
+| `fs::write`, 1 task | **9.7** | 6.5 | 9.5 | 4.1 | 2.9 | 4.1 |
+
+An idle connection takes 1.8 to 2.1 KB of memory, as before (Tokio: 6.1 to 7.5 KB). For up
+to two seconds after its last request it can take more, because its receive waits with a
+buffer: 18 KB each with 100 connections that sent 16 KiB, 4 KB with 1,000.
 
 Where giong is behind:
 
@@ -1064,14 +1073,19 @@ Where giong is behind:
   done sooner, sleeps, and the next request has to wake its CPU. With
   `Builder::spin_when_busy` at 20 us (off by default) it takes 8 to 10 us, less than Tokio's
   16 to 41 on the same machines.
-- **UDP echo** through one socket: 7 to 8% fewer datagrams a second.
-- **Answers of 1 MiB** on one CPU: level with Tokio on Windows Server 2025, 6% fewer a second
-  on 2022.
-- **Uploads of 1 MiB to the bare server** (no `giong-http`): on Windows Server 2022, 13%
-  fewer a second than Tokio on one CPU and 31% fewer on two, for a sixth of the CPU cycles or
-  less; ahead on 2025.
-- **Small files on Windows Server 2022**: 9% fewer written a second by 16 tasks, and 7% fewer
-  read by a single task. Level on 2025.
+- **UDP echo** through one socket: 9 to 13% fewer datagrams a second.
+- **Answers of 1 MiB**: 5% fewer a second than Tokio on Windows Server 2022 with one CPU
+  (25 runs), level or ahead on the other three.
+- **Uploads of 1 MiB to the bare server** (no `giong-http`): on Windows Server 2022, 10%
+  fewer a second than Tokio on one CPU, and 2,372 against 8,234 on two, for a fifth of the
+  CPU cycles or less; ahead on 2025. The same as before.
+- **Small files read by a single task**: 4 to 5% fewer a second.
+- **Against 1.6.36**, one case is slower: JSON over 256 connections to the bare server, on
+  one of two machines with an EPYC 7763, 15% fewer requests a second (still 18% more than
+  Tokio). It is 4% faster on the other and 6 to 18% faster on six more machines. On that
+  machine both versions switch between a fast and a slow rhythm with this load, and this one
+  is mostly in the slow one; how many receives wait with a buffer makes no difference. The
+  cause is not known. With `giong-http` the same load is 12 to 24% faster on all eight.
 
 Reproduce with `bench/windows.sh`; the raw data, with two CPUs too, is in
 [`bench/results/windows`](../bench/results/windows).
