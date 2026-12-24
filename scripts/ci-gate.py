@@ -93,8 +93,8 @@ MAX_ATTEMPTS = 3
 # Seconds between two looks of `watch`, and how long one job of it lasts at most.
 LOOK = 60
 WATCH = 5 * 3600
-# Seconds a dispatched run waits at most for its `turn`, and between two of its looks. Every
-# workflow of the repository shares the 1,000 requests an hour of GITHUB_TOKEN.
+# Seconds a dispatched run waits at most for its `turn`, and between two of its looks: GitHub
+# allows a token so many requests an hour (5,000 on 2026-12-24), which the gate needs too.
 TURN = 3600
 TURN_LOOK = 180
 # Seconds after which a run that has not ended is not waited for: no run lasts so long, and
