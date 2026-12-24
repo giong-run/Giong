@@ -61,11 +61,11 @@ const LOOKERS: usize = if cfg!(target_os = "macos") { 2 } else { 0 };
 /// less than this, so that reads that come now and then cost no looking.
 const LOOK: Duration = Duration::from_micros(15);
 
-/// A thread looks only after a job shorter than this, about what waking it
-/// costs. After a longer one (a file opened, read and closed) the sleep is
-/// cheaper: a worker kept waiting that long is slower to start again beside
-/// a thread that spins.
-const SHORT: Duration = Duration::from_micros(4);
+/// A thread looks only after a job shorter than this. A read of 4 KiB from
+/// the cache takes an M4 0.6 µs, one of 64 KiB takes 3, and a small file
+/// opened, read and closed 7: after the longer two the sleep is cheaper, and
+/// a look made them 16% and up to 35% slower, one task at a time.
+const SHORT: Duration = Duration::from_micros(2);
 
 type Job = Box<dyn FnOnce() + Send>;
 

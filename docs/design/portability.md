@@ -287,6 +287,11 @@ section 2.1 with one system call per ring and none per wake.
   `KEVENT_FLAG_IMMEDIATE` returns at once.
 - The blocking threads ring the worker's own user event, once for all the
   results the worker has not taken.
+- A read of a few KiB that is in the cache takes less time than waking the
+  blocking thread for it (0.6 µs against 5). A blocking thread that ran out
+  of work after such a job looks for the next one for up to 15 µs before it
+  sleeps, as long as jobs keep coming that close together
+  (`src/driver/blocking.rs`). At most two threads look at a time.
 - Of the tasks that receive from one datagram socket, the first that finds it
   empty has asked for all of them. The byte count of the event is no help
   there: it leaves out empty datagrams.

@@ -5,7 +5,9 @@
   no longer raises an event when the peer acknowledges it. A busy worker that looks for
   events no longer sleeps up to 12 µs when there are none. Tasks that share a UDP socket ask
   an empty one once, not once each. `fs::read`, `fs::Root::read` and `fs::write` go to a
-  blocking thread once for the whole file, not once a step.
+  blocking thread once for the whole file, not once a step. While short reads of an open file
+  follow each other closely, the blocking thread waits a few microseconds for the next one
+  before it sleeps.
 
 ### Fixed
 
