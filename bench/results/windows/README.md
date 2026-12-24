@@ -13,6 +13,9 @@ within a file, not between files.
   job reached its time limit before the HTTP part.
 - `machines-2022-1core.csv`: JSON with 16 and 256 connections on eight machines, nine runs of
   each. `giong+lent-at-most-N` lets at most N receives of a worker wait with a buffer.
+- `awake-load-2022-1core.csv`: eight more machines, nine runs of each. `json-256-spin` is
+  `json-256` with load threads that ask for an answer again and again instead of sleeping until
+  it comes. `giong+asks-every-1` asks the completion port after every turn, as 1.6.36 does.
 - `down-1m-*.csv`: answers of 1 MiB, 25 runs of each.
 - `memory-*.csv`: working set and committed bytes per connection of idle connections that
   each sent `bytes` once: `after` a moment, and once `idle`.

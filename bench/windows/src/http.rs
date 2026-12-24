@@ -22,6 +22,9 @@ struct Load {
     body: usize,
     /// A new connection for each request.
     connect: bool,
+    /// The load threads ask for an answer again and again instead of
+    /// sleeping until it comes, so the server never pays for waking them.
+    spin: bool,
 }
 
 const LOADS: &[Load] = &[
@@ -32,6 +35,7 @@ const LOADS: &[Load] = &[
         path: "/json",
         body: 0,
         connect: false,
+        spin: false,
     },
     Load {
         name: "json-16",
@@ -40,6 +44,7 @@ const LOADS: &[Load] = &[
         path: "/json",
         body: 0,
         connect: false,
+        spin: false,
     },
     Load {
         name: "json-256",
@@ -48,6 +53,16 @@ const LOADS: &[Load] = &[
         path: "/json",
         body: 0,
         connect: false,
+        spin: false,
+    },
+    Load {
+        name: "json-256-spin",
+        conns: 256,
+        method: "GET",
+        path: "/json",
+        body: 0,
+        connect: false,
+        spin: true,
     },
     Load {
         name: "json-2000",
@@ -56,6 +71,7 @@ const LOADS: &[Load] = &[
         path: "/json",
         body: 0,
         connect: false,
+        spin: false,
     },
     Load {
         name: "down-16k",
@@ -64,6 +80,7 @@ const LOADS: &[Load] = &[
         path: "/bytes?n=16384",
         body: 0,
         connect: false,
+        spin: false,
     },
     Load {
         name: "down-1m",
@@ -72,6 +89,7 @@ const LOADS: &[Load] = &[
         path: "/bytes?n=1048576",
         body: 0,
         connect: false,
+        spin: false,
     },
     Load {
         name: "up-16k",
@@ -80,6 +98,7 @@ const LOADS: &[Load] = &[
         path: "/upload",
         body: 16384,
         connect: false,
+        spin: false,
     },
     Load {
         name: "up-1m",
@@ -88,6 +107,7 @@ const LOADS: &[Load] = &[
         path: "/upload",
         body: 1 << 20,
         connect: false,
+        spin: false,
     },
     Load {
         name: "connect",
@@ -96,6 +116,7 @@ const LOADS: &[Load] = &[
         path: "/json",
         body: 0,
         connect: true,
+        spin: false,
     },
 ];
 
@@ -140,11 +161,22 @@ fn start(server: &Server, cores: usize, all: usize) -> Running {
     Running(child)
 }
 
+/// Reads once, also from a socket that does not block.
+fn read(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+    loop {
+        match stream.read(buf) {
+            Ok(n) => return n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::hint::spin_loop(),
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+}
+
 /// Reads one answer; the length of its body.
 fn answer(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
     let mut have = 0;
     loop {
-        let n = stream.read(&mut buf[have..]).expect("read");
+        let n = read(stream, &mut buf[have..]);
         assert!(n > 0, "the server closed a connection");
         have += n;
         let Some(end) = buf[..have].windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -162,7 +194,7 @@ fn answer(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
             .expect("content-length");
         let mut left = end + 4 + len - have;
         while left > 0 {
-            let n = stream.read(buf).expect("read");
+            let n = read(stream, buf);
             assert!(n > 0, "the server closed a connection");
             left -= n;
         }
@@ -208,7 +240,7 @@ fn run(load: &Load, port: u16, server: &Running, secs: f64) -> (f64, Cpu, u64, f
         .map(|_| {
             let (request, stop, done, ready) =
                 (request.clone(), stop.clone(), done.clone(), ready.clone());
-            let (conns, fresh) = (load.conns / threads, load.connect);
+            let (conns, fresh, spin) = (load.conns / threads, load.connect, load.spin);
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut times: Vec<u32> = Vec::new();
@@ -216,6 +248,9 @@ fn run(load: &Load, port: u16, server: &Running, secs: f64) -> (f64, Cpu, u64, f
                 for s in &mut streams {
                     s.write_all(&request).expect("write");
                     answer(s, &mut buf);
+                }
+                for s in &streams {
+                    s.set_nonblocking(spin).expect("nonblocking");
                 }
                 ready.wait();
                 while !stop.load(Relaxed) {
