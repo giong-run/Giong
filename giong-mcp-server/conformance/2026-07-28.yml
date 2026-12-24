@@ -1,21 +1,6 @@
 # What the suite asks for MCP 2026-07-28 that giong-mcp-server does not
 # answer. An entry whose scenario passes fails the run: take it out.
 server:
-  # Prompts, resources and completion.
-  - completion-complete
-  - tools-call-embedded-resource
-  - tools-call-mixed-content
-  - resources-list
-  - resources-read-text
-  - resources-read-binary
-  - resources-templates-read
-  - sep-2164-resource-not-found
-  - prompts-list
-  - prompts-get-simple
-  - prompts-get-with-args
-  - prompts-get-embedded-resource
-  - prompts-get-with-image
-  - caching
   # Questions to the user.
   - server-stateless:sep-2575-server-rejects-undeclared-capability
   - server-stateless:sep-2575-missing-capability-http-400
