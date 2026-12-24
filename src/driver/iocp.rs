@@ -1798,13 +1798,12 @@ impl Iocp {
         };
         let overhead = DATAGRAM_HEADER + name_len + control;
         let multi = self.multi(key);
-        if mem::take(&mut multi.single) && multi.since_wait == 1 {
-            if self.wait_datagram(key, socket) {
-                let multi = self.multi(key);
-                multi.single = true;
-                multi.wait(waker);
-                return MultiPoll::Pending;
-            }
+        let one_at_a_time = mem::take(&mut multi.single) && multi.since_wait == 1;
+        if one_at_a_time && self.wait_datagram(key, socket) {
+            let multi = self.multi(key);
+            multi.single = true;
+            multi.wait(waker);
+            return MultiPoll::Pending;
         }
         // At most twice: a wait that completes inside its call says a
         // datagram is there now.
