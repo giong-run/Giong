@@ -5,11 +5,11 @@
     "": {
       "name": "bench-vs-stacks-bun",
       "dependencies": {
-        "hono": "4.13.23",
+        "hono": "4.13.26",
       },
     },
   },
   "packages": {
-    "hono": ["hono@4.13.23", "", {}, "sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg=="],
+    "hono": ["hono@4.13.26", "", {}, "sha512-VHFrQfA69ha3J0bpxZ0P0GgoKVv6vMH6kmhYC5jmWfRrDt3z5GspR7UrCSyDAc63reI9VvsfdWvPUXjzNU3xYQ=="],
   }
 }
