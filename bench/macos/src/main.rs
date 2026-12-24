@@ -3,7 +3,10 @@
 //!   bench-macos udp-server <giong|tokio> <workers> <port>
 //!   bench-macos udp-client <port> <sockets> <seconds>
 //!   bench-macos churn <port> <threads> <seconds>
-//!   bench-macos files <giong|tokio|std> <read|open> <tasks> <operations> <dir>
+//!   bench-macos files <giong|tokio|std> <what> <tasks> <operations> <dir>
+//!
+//! <what> is one of: read (4 KiB of an open file), read64k (64 KiB of it), paced (a
+//! read, then 200 µs of sleep), open (open, read and close a 4 KiB file).
 //!
 //! The clients are plain blocking threads, so that they use none of the
 //! runtimes they measure, and print one number: how many answers came.
@@ -36,7 +39,7 @@ fn main() {
         },
         "udp-client" => udp_client(num(1) as u16, num(2), num(3) as u64),
         "churn" => churn(num(1) as u16, num(2), num(3) as u64),
-        "files" => files(arg(1), arg(2) == "open", num(3), num(4), PathBuf::from(arg(5))),
+        "files" => files(arg(1), What::from(arg(2)), num(3), num(4), PathBuf::from(arg(5))),
         _ => usage(),
     }
 }
@@ -154,11 +157,35 @@ fn small(dir: &Path, i: usize) -> PathBuf {
 }
 
 /// A block of the big file, a different one each time.
-fn block(i: usize) -> u64 {
-    (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % BLOCKS * BLOCK as u64
+fn block(i: usize, len: usize) -> u64 {
+    let last = BLOCKS - (len / BLOCK) as u64 + 1;
+    (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % last * BLOCK as u64
 }
 
-fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
+/// What the file bench does over and over.
+#[derive(Clone, Copy)]
+struct What {
+    open: bool,
+    /// Bytes a read asks for.
+    len: usize,
+    /// How long a task sleeps after each.
+    pause: Option<Duration>,
+}
+
+impl What {
+    fn from(name: &str) -> Self {
+        let read = What { open: false, len: BLOCK, pause: None };
+        match name {
+            "read" => read,
+            "read64k" => What { len: 16 * BLOCK, ..read },
+            "paced" => What { pause: Some(Duration::from_micros(200)), ..read },
+            "open" => What { open: true, ..read },
+            _ => usage(),
+        }
+    }
+}
+
+fn files(runtime: &str, what: What, tasks: usize, ops: usize, dir: PathBuf) {
     if !dir.join("big").exists() {
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..FILES {
@@ -166,18 +193,22 @@ fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
         }
         std::fs::write(dir.join("big"), vec![1u8; BLOCK * BLOCKS as usize]).unwrap();
     }
+    let What { open, len, pause } = what;
     // Into the cache: this measures the runtime, not the disk.
     std::fs::read(dir.join("big")).unwrap();
     let start = Instant::now();
     match runtime {
         "std" => {
             let big = std::fs::File::open(dir.join("big")).unwrap();
-            let mut buf = vec![0u8; BLOCK];
+            let mut buf = vec![0u8; len];
             for i in 0..ops {
                 if open {
                     assert_eq!(std::fs::read(small(&dir, i)).unwrap().len(), BLOCK);
                 } else {
-                    assert_eq!(big.read_at(&mut buf, block(i)).unwrap(), BLOCK);
+                    assert_eq!(big.read_at(&mut buf, block(i, len)).unwrap(), len);
+                }
+                if let Some(pause) = pause {
+                    std::thread::sleep(pause);
                 }
             }
         }
@@ -187,16 +218,19 @@ fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
                 .map(|t| {
                     let (big, dir) = (big.clone(), dir.clone());
                     giong::spawn(async move {
-                        let mut buf = Vec::with_capacity(BLOCK);
+                        let mut buf = Vec::with_capacity(len);
                         for i in 0..ops / tasks {
                             let i = t * 7919 + i;
                             if open {
                                 let read = giong::fs::read(small(&dir, i)).await.unwrap();
                                 assert_eq!(read.len(), BLOCK);
                             } else {
-                                let (res, b) = big.read_at(buf, block(i)).await;
-                                assert_eq!(res.unwrap(), BLOCK);
+                                let (res, b) = big.read_at(buf, block(i, len)).await;
+                                assert_eq!(res.unwrap(), len);
                                 buf = b;
+                            }
+                            if let Some(pause) = pause {
+                                giong::time::sleep(pause).await;
                             }
                         }
                     })
@@ -207,7 +241,7 @@ fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
             }
         }),
         "tokio" => {
-            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 let big = Arc::new(std::fs::File::open(dir.join("big")).unwrap());
@@ -215,7 +249,7 @@ fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
                     .map(|t| {
                         let (big, dir) = (big.clone(), dir.clone());
                         tokio::task::spawn_local(async move {
-                            let mut buf = vec![0u8; BLOCK];
+                            let mut buf = vec![0u8; len];
                             for i in 0..ops / tasks {
                                 let i = t * 7919 + i;
                                 if open {
@@ -225,10 +259,13 @@ fn files(runtime: &str, open: bool, tasks: usize, ops: usize, dir: PathBuf) {
                                     // The usual positional read on Tokio.
                                     let file = big.clone();
                                     let read = tokio::task::spawn_blocking(move || {
-                                        assert_eq!(file.read_at(&mut buf, block(i)).unwrap(), BLOCK);
+                                        assert_eq!(file.read_at(&mut buf, block(i, len)).unwrap(), len);
                                         buf
                                     });
                                     buf = read.await.unwrap();
+                                }
+                                if let Some(pause) = pause {
+                                    tokio::time::sleep(pause).await;
                                 }
                             }
                         })

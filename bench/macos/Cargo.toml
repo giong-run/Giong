@@ -7,7 +7,7 @@ description = "The servers and clients of bench/macos.py: UDP echo, connection c
 
 [dependencies]
 giong = { path = "../.." }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "fs"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "fs"] }
 libc = "0.2"
 
 [profile.release]
