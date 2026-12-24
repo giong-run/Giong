@@ -18,6 +18,6 @@ d5f63dc14e6bae4a src/executor.rs TaskWaker::start_poll
 5f23fc76724d8105 src/executor.rs Worker::run_batch
 77786942602b4703 src/executor.rs poll_entry!
 a2faa8844680e7b8 src/runtime.rs WorkerShared::inject
-486e418f21bba227 src/runtime.rs Worker::drive
+c539bf31bad32958 src/runtime.rs Worker::drive
 3f7ebc3ffa031841 src/runtime.rs Worker::drain_injected
 3dc636ae763824b2 src/executor.rs Worker::enqueue
