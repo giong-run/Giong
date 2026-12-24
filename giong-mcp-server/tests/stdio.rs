@@ -73,6 +73,10 @@ fn app() -> App<Rc<State>> {
                 Ok(Output::text("answered"))
             },
         )
+        .tool(Tool::new("slow", "Takes a moment"), |_, _: ()| async {
+            giong::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(Output::text("done"))
+        })
         .tool(Tool::new("fails", "Fails"), |_, _: ()| async {
             Err(std::io::Error::other("the \"database\" is away").into())
         })
@@ -204,12 +208,13 @@ fn what_runs_when_the_input_ends_is_answered() {
     client.call(1, "wait");
     client.next();
     client.call(2, "go");
+    client.call(3, "slow");
     let (rest, _) = client.end();
     let answers: Vec<Value> = rest
         .lines()
         .map(|l| giong_json::parse(l).unwrap())
         .collect();
-    assert_eq!(answers.len(), 2, "{rest}");
+    assert_eq!(answers.len(), 3, "{rest}");
 }
 
 /// A task that still has the call says nothing about it any more.

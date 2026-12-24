@@ -473,6 +473,16 @@ fn headers_say_what_the_body_says() {
         let (status, _) = ask(&app, new("tools/call", params, &[region, limit])).await;
         assert_eq!(status, 400);
         assert_eq!(queries.get(), 2, "refused, and it ran");
+
+        // So must the header of a notification, if it has one.
+        let news = r#"{"jsonrpc":"2.0","method":"notifications/x"}"#;
+        for (said, expected) in [("notifications/x", 202), ("", 202), ("tools/call", 400)] {
+            let headers = [("MCP-Protocol-Version", NEW), ("Mcp-Method", said)];
+            let (status, answer) = ask(&app, http("POST", &headers, news)).await;
+            assert_eq!(status, expected, "{said}");
+            let code = &answer["error"]["code"];
+            assert_eq!(*code == -32020, expected == 400, "{answer}");
+        }
     });
 }
 
@@ -538,6 +548,21 @@ fn batches_are_for_the_version_that_has_them() {
             let (status, answer) = ask(&app, http("POST", &headers, &message)).await;
             assert_eq!((status, &answer["error"]["code"]), (400, &json!(-32600)));
         }
+
+        // Each answer has room, both together have not.
+        let half = |_: Call<()>, _: ()| async { Ok(Output::text("x".repeat(5 << 19))) };
+        let app = Mcp::new("t", "0")
+            .tool(Tool::new("half", ""), half)
+            .build(());
+        let one = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": "half" } });
+        let ask = |batch: Value| app.handle(http("POST", &[], &batch.to_string()));
+        let (_, answer) = read(ask(json!([one.clone()])).await);
+        assert_eq!(answer[0]["result"]["isError"], false);
+        let (_, answer) = read(ask(json!([one.clone(), one])).await);
+        assert_eq!(answer["error"]["code"], -32600);
+        let why = answer["error"]["message"].as_str().unwrap();
+        assert!(why.contains("too large together"), "{why}");
     });
 }
 
@@ -582,6 +607,10 @@ fn who_may_ask() {
             let request = from("evil.example", "").with_peer_addr(peer.parse().unwrap());
             assert_eq!(ask(&strict, request).await.0, expected, "{peer}");
         }
+        // A page on its user's machine is not one on the server's.
+        let page = from("mcp.example.com", "http://localhost:3000");
+        let page = page.with_peer_addr("10.0.0.7:9".parse().unwrap());
+        assert_eq!(ask(&strict, page).await.0, 403);
 
         let mut response = strict.handle(http("GET", &[], "")).await;
         assert_eq!(response.status(), 405);
@@ -614,6 +643,46 @@ fn the_caller_the_service_checked() {
         assert_eq!(text(&answer["result"]), "user-7 Some(\"admin\")");
         let (_, answer) = read(app.handle(request()).await);
         assert_eq!(answer["result"]["isError"], true);
+    });
+}
+
+/// A panic before there is a future to run fails the call like any other.
+#[test]
+fn panics_before_the_handler_runs() {
+    struct Picky;
+    impl<'de> Deserialize<'de> for Picky {
+        fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct Fields {
+                n: u8,
+            }
+            let Fields { n } = Fields::deserialize(from)?;
+            assert_ne!(n, 13, "unlucky");
+            Ok(Self)
+        }
+    }
+    giong::block_on(async {
+        let app = Mcp::new("t", "0")
+            .tool(
+                Tool::new("closure", ""),
+                |_: Call<()>, _: ()| -> std::future::Ready<Result<Output, Error>> {
+                    panic!("no future")
+                },
+            )
+            .tool(Tool::new("picky", ""), |_, _: Picky| async {
+                Ok(Output::text("fine"))
+            })
+            .build(());
+        for (name, args, expected) in [
+            ("closure", json!({}), "GIONG-E4502: "),
+            ("picky", json!({ "n": 13 }), "GIONG-E4502: "),
+            ("picky", json!({ "n": 7 }), "fine"),
+        ] {
+            let params = json!({ "name": name, "arguments": args });
+            let (_, answer) = read(app.handle(old("tools/call", params)).await);
+            let said = text(&answer["result"]);
+            assert!(said.starts_with(expected), "{said}");
+        }
     });
 }
 
