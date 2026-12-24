@@ -1,6 +1,6 @@
 [package]
 name = "giong-gateway"
-version = "1.6.36"
+version = "1.6.37"
 edition = "2021"
 rust-version = "1.80"
 description = "An OpenAI- and Anthropic-compatible gateway for local model engines (llama.cpp, Ollama, MLX, vLLM, SGLang) on the giong runtime"
@@ -26,18 +26,18 @@ doc = false
 jobs = []
 
 [dependencies]
-giong = { path = "..", version = "1.6.36" }
-giong-http = { path = "../giong-http", version = "1.6.36", features = ["client", "tls"] }
-giong-json = { path = "../giong-json", version = "1.6.36" }
+giong = { path = "..", version = "1.6.37" }
+giong-http = { path = "../giong-http", version = "1.6.37", features = ["client", "tls"] }
+giong-json = { path = "../giong-json", version = "1.6.37" }
 # ML-DSA-65 and SHA-256 for signed receipts, upstream API keys in the key
 # vault (`Backend::api_key_file`) and the launch helper of a sealed gateway,
 # through its hidden `sibling` module; already in the tree through
 # giong-http's client.
-giong-tls = { path = "../giong-tls", version = "1.6.36" }
+giong-tls = { path = "../giong-tls", version = "1.6.37" }
 # `giong-gateway epp` speaks Envoy's external processing protocol, a gRPC
 # service; both are giong's own, with no dependency beyond the crates above.
-giong-grpc = { path = "../giong-grpc", version = "1.6.36" }
-giong-proto = { path = "../giong-proto", version = "1.6.36" }
+giong-grpc = { path = "../giong-grpc", version = "1.6.37" }
+giong-proto = { path = "../giong-proto", version = "1.6.37" }
 
 [dev-dependencies]
 # Keeps src/epp/generated.rs current (tests/generated.rs).
