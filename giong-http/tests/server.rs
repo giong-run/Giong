@@ -2083,6 +2083,59 @@ fn the_write_timeout_counts_from_the_last_progress() {
     assert!(got < LEN, "a stalled client got the whole answer");
 }
 
+/// Reads an answer of `len` bytes and its head from `stream`: some 480 KB a
+/// second for 6 s, then the rest at once. Gives how much came, and the
+/// reader's longest pause: a machine that stops the reader for long makes it
+/// a client that takes nothing.
+#[cfg(target_os = "linux")]
+fn read_slowly(stream: &mut TcpStream, len: usize) -> (usize, Duration) {
+    let start = Instant::now();
+    let (mut got, mut longest) = (0, Duration::ZERO);
+    let mut buf = vec![0; 48 * 1024];
+    loop {
+        let before = Instant::now();
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+        if got > len {
+            break;
+        }
+        if start.elapsed() < Duration::from_secs(6) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        longest = longest.max(before.elapsed());
+    }
+    (got, longest)
+}
+
+/// A client that takes a little all the time never goes a whole timeout
+/// without taking any, so it gets its answer whole. The server cannot see
+/// that by its writes alone: Linux lets it write again only once about a
+/// third of what it holds for the client has gone, and this client takes
+/// longer than the timeout for that (#1105).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_is_not_cut_off() {
+    const LEN: usize = 6 << 20;
+    async fn large(_req: Request) -> Response {
+        Response::new(200).body(vec![b'x'; LEN])
+    }
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout), large);
+    for _ in 0..5 {
+        let mut c = server.client();
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        let (got, pause) = read_slowly(&mut c.stream, LEN);
+        if got > LEN {
+            return;
+        }
+        assert!(pause > timeout / 3, "cut after {got} bytes");
+        eprintln!("cut after {got} bytes: the reader stood still for {pause:?}");
+    }
+    panic!("the machine stopped the reader each time");
+}
+
 /// A blocking client of a Unix socket, as another program would connect:
 /// the standard library's on Unix, socket2's on Windows, whose standard
 /// library has no Unix sockets.

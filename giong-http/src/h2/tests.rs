@@ -1613,6 +1613,45 @@ fn a_client_that_stops_reading_loses_its_stream() {
     assert!(start.elapsed() >= Duration::from_millis(150));
 }
 
+/// The twin of `a_client_that_takes_a_little_all_the_time_is_not_cut_off` in
+/// tests/server.rs, which says more: windows wider than the answer, so that
+/// the socket alone holds it back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_keeps_its_connection() {
+    const LEN: usize = 6 << 20;
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout));
+    for _ in 0..5 {
+        let mut c = server.client_with(&[(frame::INITIAL_WINDOW_SIZE, 1 << 30)]);
+        let mut wide = Vec::new();
+        frame::write_window_update(&mut wide, 0, 1 << 30);
+        c.stream.write_all(&wide).unwrap();
+        c.get(&format!("/bytes?n={LEN}"));
+        // Some 480 KB a second for 6 s, then the rest at once.
+        let start = Instant::now();
+        let (mut got, mut pause) = (0, Duration::ZERO);
+        let mut buf = vec![0; 48 * 1024];
+        while got <= LEN {
+            let before = Instant::now();
+            match c.stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+            if start.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            pause = pause.max(before.elapsed());
+        }
+        if got > LEN {
+            return;
+        }
+        // Else the machine stopped the reader, which then took nothing.
+        assert!(pause > timeout / 3, "cut after {got} bytes");
+    }
+    panic!("the machine stopped the reader each time");
+}
+
 #[test]
 fn idle_connections_get_a_goaway() {
     let server = TestServer::start(Server::new().idle_timeout(Duration::from_millis(100)));

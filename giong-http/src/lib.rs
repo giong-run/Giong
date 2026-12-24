@@ -118,6 +118,7 @@ mod request;
 mod rescue;
 mod response;
 mod server;
+mod stall;
 mod trailers;
 #[cfg(feature = "websocket")]
 pub mod websocket;
