@@ -682,9 +682,15 @@ mod tests {
         bad["newOrder"] = json!("http://a/3");
         let error = Directory::read("https://a/", &bad).unwrap_err().error;
         assert_eq!(error.code(), Code::AcmeRefused);
-        for seed in ["directory", "problem", "time", "retry-after"] {
-            let path = format!("{}/fuzz/seeds/acme/{seed}", env!("CARGO_MANIFEST_DIR"));
-            check_answer(&std::fs::read(path).unwrap());
+        // What the fuzz target starts from.
+        for answer in [
+            good.to_string().as_str(),
+            r#"{"type": "urn:ietf:params:acme:error:compound", "detail": "no\n",
+                "subproblems": [{"identifier": {"value": "example.com"}, "detail": "caa"}]}"#,
+            "2026-12-24T07:00:00.5+07:00",
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+        ] {
+            check_answer(answer.as_bytes());
         }
     }
 }
