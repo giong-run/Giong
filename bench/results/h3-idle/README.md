@@ -34,3 +34,21 @@ Instructions, which do not depend on the neighbours (callgrind, epoll, 20 connec
 requests each less the same with 1, one run): default engine 38.9 to 38.3 thousand per request,
 Gióng's engine 38.9 to 37.7. A stream of 32 MiB in memory between two of Gióng's engines
 (`bench_engines`): 418.0 to 417.3 million.
+
+## Connections that come and go for half an hour
+
+`python3 bench/h3-churn.py --minutes 30`: a server on each engine and driver, all four at once
+on the 4 cores, each with 6 clients at a time that open 10 to 100 connections, ask 2 to 6 times
+on each with pauses of up to 12 s, and then close them or are killed. Every request was
+answered. After an idle timeout without clients, a round of 2 minutes and one of 30
+(`churn.csv`, a line every 10 s):
+
+| Server | Connections | of them never closed | Tasks and timers left | Heap after 2 minutes | after 30 more |
+|---|---:|---:|---:|---:|---:|
+| default engine, io_uring | 30,412 | 16,114 | as new | 9.2 MB | 16.5 MB |
+| default engine, epoll | 28,600 | 14,220 | as new | 9.0 MB | 9.4 MB |
+| Gióng's engine, io_uring | 28,391 | 13,716 | as new | 2.5 MB | 3.0 MB |
+| Gióng's engine, epoll | 27,361 | 13,339 | as new | 2.5 MB | 2.7 MB |
+
+The 7.3 MB more of the first came in one second, 10 minutes in, when it first held more than
+2,000 tasks; for the 23 minutes after it the heap at the same number of tasks stayed where it was.
