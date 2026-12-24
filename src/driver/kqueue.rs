@@ -44,11 +44,36 @@ use super::readiness::{Poller, MAX_EVENTS, WAKE};
 #[cfg(target_os = "macos")]
 mod ffi {
     pub(super) use libc::{
-        kevent, kqueue, EVFILT_READ, EVFILT_TIMER, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR,
-        EV_DELETE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, NOTE_CRITICAL, NOTE_NSECONDS,
-        NOTE_TRIGGER,
+        kqueue, EVFILT_READ, EVFILT_TIMER, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
+        EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, NOTE_CRITICAL, NOTE_NSECONDS, NOTE_TRIGGER,
     };
-    pub(super) type Kevent = libc::kevent;
+    pub(super) type Kevent = libc::kevent64_s;
+
+    /// `kevent64(2)`, which is `kevent(2)` with flags. `now`: look and do
+    /// not wait (`timeout` is not read). `kevent` has no such flag: with a
+    /// zero timeout and nothing to report, it goes to sleep and is woken by
+    /// a timer that has run out, which takes 12 µs.
+    ///
+    /// # Safety
+    ///
+    /// As for `kevent`: both lists valid for their lengths, `timeout` null
+    /// or valid.
+    #[inline]
+    pub(super) unsafe fn kevent(
+        kq: libc::c_int,
+        changes: *const Kevent,
+        nchanges: libc::c_int,
+        events: *mut Kevent,
+        nevents: libc::c_int,
+        now: bool,
+        timeout: *const libc::timespec,
+    ) -> libc::c_int {
+        let (flags, timeout) = match now {
+            true => (libc::KEVENT_FLAG_IMMEDIATE, std::ptr::null()),
+            false => (libc::KEVENT_FLAG_NONE, timeout),
+        };
+        libc::kevent64(kq, changes, nchanges, events, nevents, flags, timeout)
+    }
 }
 
 #[cfg(all(giong_libkqueue, not(target_os = "macos")))]
@@ -79,29 +104,54 @@ mod ffi {
     pub(super) const EV_RECEIPT: u16 = 0x0040;
     pub(super) const EV_ERROR: u16 = 0x4000;
     pub(super) const EV_EOF: u16 = 0x8000;
-    #[link(name = "kqueue")]
-    extern "C" {
-        pub(super) fn kqueue() -> libc::c_int;
-        pub(super) fn kevent(
-            kq: libc::c_int,
-            changelist: *const Kevent,
-            nchanges: libc::c_int,
-            eventlist: *mut Kevent,
-            nevents: libc::c_int,
-            timeout: *const libc::timespec,
-        ) -> libc::c_int;
+    mod lib {
+        #[link(name = "kqueue")]
+        extern "C" {
+            pub(in super::super) fn kqueue() -> libc::c_int;
+            pub(super) fn kevent(
+                kq: libc::c_int,
+                changelist: *const super::Kevent,
+                nchanges: libc::c_int,
+                eventlist: *mut super::Kevent,
+                nevents: libc::c_int,
+                timeout: *const libc::timespec,
+            ) -> libc::c_int;
+        }
+    }
+    pub(super) use lib::kqueue;
+
+    /// As the one for macOS.
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub(super) unsafe fn kevent(
+        kq: libc::c_int,
+        changes: *const Kevent,
+        nchanges: libc::c_int,
+        events: *mut Kevent,
+        nevents: libc::c_int,
+        now: bool,
+        timeout: *const libc::timespec,
+    ) -> libc::c_int {
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let timeout = if now { &zero } else { timeout };
+        lib::kevent(kq, changes, nchanges, events, nevents, timeout)
     }
 }
 
 use ffi::*;
 
 fn change(fd: RawFd, filter: i16, flags: u16, token: u64) -> Kevent {
-    // SAFETY: all-zero is a valid `kevent` (integers and a null pointer).
+    // SAFETY: all-zero is a valid `kevent` (integers, and a null pointer).
     let mut ev: Kevent = unsafe { std::mem::zeroed() };
     ev.ident = fd as _;
     ev.filter = filter as _;
     ev.flags = flags as _;
-    ev.udata = token as usize as *mut libc::c_void;
+    ev.udata = token as _;
     ev
 }
 
@@ -158,6 +208,7 @@ impl Wake {
                 1,
                 std::ptr::null_mut(),
                 0,
+                false,
                 std::ptr::null(),
             )
         };
@@ -181,6 +232,7 @@ impl Kqueue {
                     changes.len() as libc::c_int,
                     results.as_mut_ptr(),
                     results.len() as libc::c_int,
+                    false,
                     std::ptr::null(),
                 )
             };
@@ -395,6 +447,7 @@ impl Poller for Kqueue {
             // (a refused change comes back as an event, below).
             self.timer_armed = adds;
         }
+        let now = limit.is_some_and(|d| d.is_zero());
         let ts = limit.map(|d| libc::timespec {
             tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
             tv_nsec: d.subsec_nanos() as libc::c_long,
@@ -412,6 +465,7 @@ impl Poller for Kqueue {
                 self.changes.len() as libc::c_int,
                 self.events.as_mut_ptr(),
                 MAX_EVENTS as libc::c_int,
+                now,
                 ts_ptr,
             )
         };
@@ -457,7 +511,7 @@ impl Poller for Kqueue {
 
     fn event(&self, i: usize) -> (u64, bool, bool) {
         let ev = &self.events[i];
-        let token = ev.udata as usize as u64;
+        let token = ev.udata as u64;
         let flags = ev.flags as u16;
         if flags & EV_ERROR as u16 != 0 {
             return (token, true, true);

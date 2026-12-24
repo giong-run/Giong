@@ -1,5 +1,8 @@
 // macOS facts the kqueue driver may stand on, and what its calls cost.
 // cc -O2 -o probe probe.c && ./probe
+#ifndef SO_NUMRCVPKT
+#define SO_NUMRCVPKT 0x1112 /* sys/socket_private.h: datagrams waiting */
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -57,7 +60,7 @@ static void show(int kq, const char *what, int ms) {
                (long)e[i].data, e[i].fflags, e[i].flags & EV_EOF ? " EOF" : "", e[i].flags & EV_ERROR ? " ERROR" : "", e[i].flags & EV_OOBAND ? " OOBAND" : "");
     printf("\n");
 }
-#define COST(name, n, body) do { uint64_t best = ~0ull; for (int r = 0; r < 7; r++) { uint64_t t = now(); for (int i = 0; i < n; i++) { body; } t = now() - t; if (t < best) best = t; } printf("  %-46s %7.0f ns\n", name, (double)best / n); } while (0)
+#define COST(name, n, ...) do { uint64_t best = ~0ull; for (int r = 0; r < 7; r++) { uint64_t t = now(); for (int i = 0; i < n; i++) { __VA_ARGS__; } t = now() - t; if (t < best) best = t; } printf("  %-46s %7.0f ns\n", name, (double)best / n); } while (0)
 
 static void inherit(void) {
     printf("what an accepted socket has from its listener\n");
@@ -156,6 +159,11 @@ static void costs(void) {
     COST("clock_gettime_nsec_np(UPTIME_RAW)", 100000, now());
     COST("recv that finds nothing (EAGAIN)", 100000, recv(s, b, 4096, MSG_DONTWAIT));
     COST("kevent, no events, zero timeout", 100000, kevent(kq, 0, 0, e, 8, &zero));
+    { struct kevent64_s e6[8];
+      COST("kevent64, no events, zero timeout", 20000, kevent64(kq, 0, 0, e6, 8, 0, &zero));
+      COST("kevent64, no events, KEVENT_FLAG_IMMEDIATE", 100000, kevent64(kq, 0, 0, e6, 8, KEVENT_FLAG_IMMEDIATE, 0));
+      COST("send 64 + kevent, zero timeout + recv 64", 20000, { send(c, b, 64, 0); kevent(kq, 0, 0, e, 8, &zero); recv(s, b, 4096, MSG_DONTWAIT); });
+      COST("send 64 + kevent64 immediate + recv 64", 20000, { send(c, b, 64, 0); kevent64(kq, 0, 0, e6, 8, KEVENT_FLAG_IMMEDIATE, 0); recv(s, b, 4096, MSG_DONTWAIT); }); }
     COST("fcntl F_SETFD", 100000, fcntl(s, F_SETFD, FD_CLOEXEC));
     COST("fcntl F_GETFL", 100000, fcntl(s, F_GETFL));
     COST("ioctl FIONBIO", 100000, ioctl(s, FIONBIO, &on));
@@ -182,5 +190,21 @@ static void costs(void) {
         printf("  wake a waiting thread after %4d us of sleep: p50 %llu ns p99 %llu ns, the trigger itself %llu ns\n", us ? 1000 : 50, lat[1000], lat[1980], ring / 2000); free(lat);
     }
 }
+/* What a read event of a datagram socket counts. */
+static void datagrams(void) {
+    char b[4096]; int kq = kqueue(), u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(u1, (void *)&a, sizeof a); socklen_t n = sizeof a; getsockname(u1, (void *)&a, &n); nb(u1); reg(kq, u1, EVFILT_READ, EV_ADD | EV_CLEAR);
+    int sizes[] = {64, 64, 10, 0, 1000}; struct kevent e; int nr, nread;
+    printf("read events of a UDP socket\n");
+    for (int k = 1; k <= 5; k++) {
+        for (int i = 0; i < k; i++) sendto(u2, b, sizes[i], 0, (void *)&a, sizeof a);
+        usleep(1000); int ev = kevent(kq, 0, 0, &e, 1, &zero); ioctl(u1, FIONREAD, &nread);
+        nr = 0; socklen_t l = 4; int r = getsockopt(u1, SOL_SOCKET, SO_NREAD, &nr, &l); int np = 0; l = 4; int r2 = getsockopt(u1, SOL_SOCKET, SO_NUMRCVPKT, &np, &l);
+        printf("  %d datagram(s): %d event(s) data=%ld, FIONREAD %d, SO_NREAD %d (%d), SO_NUMRCVPKT %d (%d); recv:", k, ev, ev > 0 ? (long)e.data : 0, nread, nr, r, np, r2);
+        for (;;) { ssize_t g = recv(u1, b, 4096, 0); if (g < 0) break; ev = kevent(kq, 0, 0, &e, 1, &zero); printf(" %zd%s", g, ev > 0 ? "(event)" : ""); }
+        printf("\n");
+    }
+}
 int cmp(const void *a, const void *b) { uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b; return x < y ? -1 : x > y; }
-int main(void) { setvbuf(stdout, 0, _IOLBF, 0); inherit(); read_semantics(); write_events(); costs(); return 0; }
+int main(void) { setvbuf(stdout, 0, _IOLBF, 0); inherit(); read_semantics(); write_events(); datagrams(); costs(); return 0; }
