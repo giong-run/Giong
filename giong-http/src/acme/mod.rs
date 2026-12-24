@@ -293,6 +293,7 @@ impl Acme {
             entry.take(found.map_err(in_dir)?);
         }
         task.publish();
+        task.tell();
         Placed::start(runtime.clone(), 0, task);
         Ok(Renewer { shared })
     }
@@ -370,7 +371,7 @@ impl Renewer {
         &self.shared.certificates
     }
 
-    /// Waits until every certificate is there: at once when the state
+    /// Waits until every certificate is there and saved: at once when the state
     /// directory had them, for ever while the authority refuses them
     /// ([`status`](Self::status) says why). The server has to accept
     /// connections meanwhile, or the authority cannot check its names.
@@ -736,8 +737,7 @@ impl Task {
         self.entries.iter().map(|e| e.id.clone()).collect()
     }
 
-    /// Hands the certificates to the acceptors, and what is known to
-    /// [`Renewer::status`].
+    /// Hands the certificates to the acceptors.
     fn publish(&self) {
         let pems = self.entries.iter().filter_map(|e| {
             let pem = e.pem.as_deref().or(e.stand_in.as_deref())?;
@@ -748,15 +748,16 @@ impl Task {
             // Each was tried when it was read.
             let _ = self.shared.certificates.replace_pem(&pems);
         }
-        self.tell();
-        if self.entries.iter().all(|e| e.pem.is_some()) {
-            self.shared.ready.send(true);
-        }
     }
 
+    /// Tells the [`Renewer`]s how the certificates stand.
     fn tell(&self) {
         let status = self.entries.iter().map(|e| e.status(self.started));
         *lock(&self.shared.status) = status.collect();
+        let ready = self.entries.iter().all(|e| e.pem.is_some());
+        if ready && !*self.shared.ready.borrow() {
+            self.shared.ready.send(true);
+        }
     }
 
     fn client(&self) -> Client {
@@ -815,9 +816,8 @@ impl Task {
         }
         if changed {
             self.publish();
-        } else {
-            self.tell();
         }
+        self.tell();
     }
 
     /// Does what is due for a certificate, unless another process has the
