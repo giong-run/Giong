@@ -86,6 +86,15 @@ const REFRESH_SPACING: Duration = Duration::from_millis(100);
 /// breaks fails with [`ErrorKind::Closed`], as on a [`Client`], since it
 /// may have run; the next command connects again.
 ///
+/// A redirection is followed only to a node that the cluster itself lists
+/// (`CLUSTER SLOTS`, `CLUSTER NODES`): a script can answer with a text that
+/// looks like one, and each connection starts with the password. Any other
+/// comes back as the server's error ([`ErrorKind::Server`]). What the nodes
+/// list is up to their administrators: a user that may run `CONFIG SET
+/// cluster-announce-ip` or `CLUSTER MEET` can send every client of the
+/// cluster elsewhere, so code that is not trusted needs a cluster logged in
+/// as a user without them (`-@admin` in its ACL).
+///
 /// It reads from and writes to primaries only. Blocking commands and
 /// `WATCH` need a connection of their own: [`client_for`](Self::client_for).
 pub struct Cluster {
@@ -109,7 +118,7 @@ struct Map {
     /// For each slot, its primary's index in `primaries`, or [`UNSERVED`].
     slots: Box<[u16]>,
     primaries: Vec<Rc<Node>>,
-    /// Nodes met in an `ASK` that serve no slot yet.
+    /// Nodes met in an `ASK` that serve no slot yet, but are listed.
     others: Vec<Rc<Node>>,
 }
 
@@ -710,14 +719,35 @@ impl Inner {
             .cloned()
     }
 
-    /// The node at `addr`, known or new.
-    fn node(&self, addr: Addr) -> Rc<Node> {
-        if let Some(n) = self.known(&addr) {
-            return n;
+    /// The node at `addr`, where `from` redirected a command to over
+    /// `client`, or `None` when that is no node of the cluster.
+    ///
+    /// The address is not taken from the redirection, which is a text that
+    /// whoever sends a script can write (`redis.error_reply('MOVED 0
+    /// 192.0.2.1:6379')`), and a connection sends the password first thing.
+    /// It has to be known, or else `from`, which is known, has to list it.
+    async fn listed(
+        &self,
+        addr: Addr,
+        from: &Node,
+        client: &Client,
+    ) -> Result<Option<Rc<Node>>, Error> {
+        if let Some(node) = self.known(&addr) {
+            return Ok(Some(node));
         }
-        let node = Node::new(addr, &self.template);
-        self.map.borrow_mut().others.push(node.clone());
-        node
+        let ask = Pipeline::new()
+            .add(cmd("CLUSTER").arg("SLOTS"))
+            .add(cmd("CLUSTER").arg("NODES"));
+        let (slots, nodes): (Value, Value) = client.pipeline(&ask).await?;
+        if !topology::lists(&slots, &nodes, &addr, &from.addr.host) {
+            return Ok(None);
+        }
+        // Another command may have met it since.
+        Ok(Some(self.known(&addr).unwrap_or_else(|| {
+            let node = Node::new(addr, &self.template);
+            self.map.borrow_mut().others.push(node.clone());
+            node
+        })))
     }
 
     /// The primary serving `slot`, as last read.
@@ -738,9 +768,8 @@ impl Inner {
         Some(map.primaries[i].clone())
     }
 
-    /// A `MOVED` redirection: the slot is served by `addr` from now on.
-    fn moved(self: &Rc<Self>, slot: u16, addr: Addr) {
-        let node = self.node(addr);
+    /// A `MOVED` redirection: the slot is served by `node` from now on.
+    fn moved(self: &Rc<Self>, slot: u16, node: Rc<Node>) {
         {
             let mut map = self.map.borrow_mut();
             let i = match map.primaries.iter().position(|n| Rc::ptr_eq(n, &node)) {
@@ -875,17 +904,27 @@ impl Inner {
                 topology::parse_redirect(e.server().map_or("", |s| s.message()), &node.addr.host)
             };
             target = match e.server_code() {
-                Some("MOVED") => match redirect(&e) {
-                    Some((s, addr)) => {
-                        self.moved(s, addr);
-                        Target::Slot(s)
+                Some(code @ ("MOVED" | "ASK")) => {
+                    let Some((s, addr)) = redirect(&e) else {
+                        return Err(e);
+                    };
+                    match self.listed(addr, &node, &client).await {
+                        Ok(Some(to)) if code == "ASK" => Target::Ask(to),
+                        Ok(Some(to)) => {
+                            self.moved(s, to);
+                            Target::Slot(s)
+                        }
+                        // Not from the cluster, or no longer true.
+                        Ok(None) => return Err(e),
+                        // The node went away before it could say. It did
+                        // not run the command.
+                        Err(_) => {
+                            backoff(tries + 1).await;
+                            let _ = self.refresh_now().await;
+                            home()
+                        }
                     }
-                    None => return Err(e),
-                },
-                Some("ASK") => match redirect(&e) {
-                    Some((_, addr)) => Target::Ask(self.node(addr)),
-                    None => return Err(e),
-                },
+                }
                 Some("TRYAGAIN") => {
                     backoff(tries + 1).await;
                     home()
@@ -1007,11 +1046,12 @@ impl Inner {
                 continue;
             };
             match e.code() {
+                // To a node that is known, at once. Elsewhere `run` meets
+                // the redirection again, and checks where it leads.
                 "MOVED" => {
-                    if let Some((s, addr)) = topology::parse_redirect(e.message(), "") {
-                        if !addr.host.is_empty() {
-                            self.moved(s, addr);
-                        }
+                    let to = topology::parse_redirect(e.message(), "");
+                    if let Some((s, node)) = to.and_then(|(s, a)| Some((s, self.known(&a)?))) {
+                        self.moved(s, node);
                     }
                 }
                 "ASK" | "TRYAGAIN" | "CLUSTERDOWN" => {}
