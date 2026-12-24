@@ -1,5 +1,8 @@
 //! Requests to a server and its answers, for the tests over HTTP.
 
+// Each test program uses a part of it.
+#![allow(dead_code)]
+
 use giong_http::{Request, Response};
 use giong_json::{json, Value};
 use giong_mcp_server::App;
@@ -53,7 +56,10 @@ pub fn body(method: &str, mut params: Value) -> Value {
         params["_meta"] = json!({});
     }
     params["_meta"]["io.modelcontextprotocol/protocolVersion"] = NEW.into();
-    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    let can = "io.modelcontextprotocol/clientCapabilities";
+    if params["_meta"][can].is_null() {
+        params["_meta"][can] = json!({});
+    }
     json!({ "jsonrpc": "2.0", "id": "x", "method": method, "params": params })
 }
 

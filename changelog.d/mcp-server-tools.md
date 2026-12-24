@@ -6,8 +6,10 @@
   hint for the model when a name is misspelt. Over Streamable HTTP and stdio, for MCP 2026-07-28
   and the three versions before it. URI templates give handlers their parts as typed fields and
   refuse a path that leads out of a directory; `Updates` tells clients that listen of a resource
-  that has changed. Questions to the user follow before its first release.
-- **giong**: `error::Code` has the codes of giong-mcp-server, `GIONG-E4500` to `GIONG-E4504`.
+  that has changed. `call.ask(...)?` puts a question to the user in the middle of a call, without
+  a session: the client holds the answers so far, signed, and `call.once(...)` keeps work from
+  being done again.
+- **giong**: `error::Code` has the codes of giong-mcp-server, `GIONG-E4500` to `GIONG-E4505`.
 
 ### Fixed
 

@@ -2,7 +2,7 @@
 
 Write [MCP](https://modelcontextprotocol.io) servers on the [giong](../README.md) runtime: a tool that AI agents call is one `async fn`, and so is a prompt or a resource.
 
-> Not on crates.io yet. Tools, prompts and resources work, over HTTP and stdio; questions to the user are to come, and the crate is published once it has them. [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
+> Not on crates.io yet. [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
 
 ```rust,no_run
 use giong_mcp_server::{App, Call, Error, Mcp, Output, Tool};
@@ -76,7 +76,7 @@ There are no macros. The JSON Schema of a tool's arguments is asked of the argum
 | a list, a map, a tuple, a struct | what it holds, to any depth; a type that holds itself through `$ref` |
 | `#[serde(rename)]`, `#[serde(alias)]` | the name; a field's aliases are read and not listed |
 
-serde does not pass on doc comments, so `Tool::arg` says what an argument means; a name the type does not have stops the server from being built. For an enum with a tag inside or a flattened struct, whose fields serde does not name, `Tool::input_schema` takes a schema written by hand.
+serde does not pass on doc comments, so `Tool::arg` says what an argument means; a name the type does not have stops the server from being built. For an enum with a tag inside or a flattened struct, whose fields serde does not name, `Tool::input_schema` takes a schema written by hand, and `Tool::output_schema` one of the answers.
 
 A model that calls wrongly is told what to change, and the handler does not run:
 
@@ -127,6 +127,39 @@ fn shop(updates: &Updates) -> Mcp<()> {
 - A client may keep what it read only for the time `cache_public` or `cache_private` gives.
 - `updates.resource("shop://orders/7")`, from any thread, tells the clients that listen to read it again. That needs MCP 2026-07-28; the versions before it would need a session. It reaches the clients of this process: with several, pass the news on through PostgreSQL's `NOTIFY` or Redis' `PUBLISH`.
 
+## Asking the user
+
+```rust,no_run
+use giong_mcp_server::{Call, Error, Output};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Order {
+    item: String,
+}
+
+#[derive(Deserialize)]
+struct Confirm {
+    ok: bool,
+}
+
+async fn order(call: Call<()>, order: Order) -> Result<Output, Error> {
+    let price = call.once("price", async { Ok(120) }).await?;
+    let question = format!("Order {} for {price} USD?", order.item);
+    let answer: Confirm = call.ask("confirm", &question)?;
+    Ok(Output::text(if answer.ok { "ordered" } else { "not ordered" }))
+}
+```
+
+MCP 2026-07-28 keeps no session, so a question ends the request, and the client sends the call again with the answer. `ask` hides that, except for one thing: **the handler starts again from the top**. What stands before the question runs again; `once` keeps the value of work that must not.
+
+- The answers and the values of `once` are with the client in between, signed (HMAC-SHA256) for this tool, these arguments and this caller, for ten minutes from the last question. The client can read them, so nothing secret belongs in `once`.
+- An answer counts only for the question that was asked, in the same words. An answer that does not fit the type is asked for again, with what is wrong.
+- Within the ten minutes a client can send an answer twice, and work that comes after it, in `once` or not, is done twice. What must happen exactly once, such as a payment, needs the service's own check for a repetition.
+- A client that lets a question be asked again gets ten minutes more, as often as it likes. A value of `once` that must not grow old, such as a price, needs a time in it.
+- Several processes or machines need one key: `Mcp::state_key`. Otherwise a call that comes back to another one is refused with `GIONG-E4505`, as is one that waits for its answer while the key is changed.
+- `try_ask` tells a no from a closed question, and `ask::<()>` asks for a yes alone. Clients of the older versions cannot be asked: the model reads why.
+
 ## Errors
 
 | In the handler | The model reads | The log has |
@@ -135,7 +168,7 @@ fn shop(updates: &Updates) -> Mcp<()> {
 | `Err(Error::not_found("no order 5"))` | `not_found: no order 5`; for a resource, MCP's error for one that is not there | nothing |
 | any other error through `?` | that the call failed (`GIONG-E4502`) | the error and its causes |
 | a panic | the same | what it said |
-| an answer that is not the type of `Tool::returns` | that it is not what the tool declares (`GIONG-E4503`) | what is wrong with it |
+| an answer that is not what `Tool::returns` or `Tool::output_schema` declares | that it is not what the tool declares (`GIONG-E4503`) | what is wrong with it |
 
 The log is one JSON line on standard error. A database's error may name hosts, files or queries, so it does not go to the client by itself.
 
@@ -146,7 +179,7 @@ The log is one JSON line on standard error. A database's error may name hosts, f
 | 2026-07-28 | each request stands alone: any worker, process or machine may answer it |
 | 2025-11-25, 2025-06-18, 2025-03-26 | clients that begin with `initialize`; no session is kept for them either |
 
-Both are answered on the same address, and handlers do not see which one a client speaks. `scripts/mcp-conformance.sh` runs MCP's official conformance suite against [an example](examples/conformance.rs): every scenario about tools, prompts and resources passes for 2026-07-28, and for 2025-11-25 all but the two that need a session, and [conformance/](conformance/) lists the ones that ask for what this crate does not have.
+Both are answered on the same address, and handlers do not see which one a client speaks. `scripts/mcp-conformance.sh` runs MCP's official conformance suite against [an example](examples/conformance.rs): every scenario about tools, prompts, resources and questions to the user passes for 2026-07-28 unless it also asks for `sampling` or `roots`, and for 2025-11-25 those about tools, prompts and resources but the two that need a session, and [conformance/](conformance/) lists the ones that ask for what this crate does not have.
 
 ## Who may call
 

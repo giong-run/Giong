@@ -35,6 +35,7 @@ pub struct Tool {
     headers: Vec<(String, String)>,
     hints: Map,
     given: Option<Value>,
+    given_output: Option<Value>,
     returns: Option<Returns>,
 }
 
@@ -87,6 +88,7 @@ impl Tool {
             headers: Vec::new(),
             hints: Map::new(),
             given: None,
+            given_output: None,
             returns: None,
         }
     }
@@ -145,6 +147,18 @@ impl Tool {
         self
     }
 
+    /// The JSON Schema of the answers, in place of the one made from the type
+    /// given to [`returns`](Self::returns): for what a type does not tell (a
+    /// `description`, a `minimum`), or for answers that have no type.
+    ///
+    /// The tool answers with [`Output::json`] of an object. That is checked
+    /// (`GIONG-E4503`), and so is the type given to `returns`, if there is
+    /// one; whether the answer fits the schema is not.
+    pub fn output_schema(mut self, schema: Value) -> Self {
+        self.given_output = Some(schema);
+        self
+    }
+
     /// The tool changes nothing: clients may call it without asking the
     /// user.
     pub fn read_only(self) -> Self {
@@ -161,6 +175,13 @@ impl Tool {
     /// once does: clients may call again when an answer is lost.
     pub fn idempotent(self) -> Self {
         self.hint("idempotentHint", true)
+    }
+
+    /// Whether the tool reaches things outside the service that it does not
+    /// know beforehand, such as the web, which clients assume. One that looks
+    /// into its own database does not.
+    pub fn open_world(self, open: bool) -> Self {
+        self.hint("openWorldHint", open)
     }
 
     fn hint(mut self, name: &str, is: bool) -> Self {
@@ -221,23 +242,41 @@ impl Tool {
         if !self.hints.is_empty() {
             listed["annotations"] = Value::Object(self.hints);
         }
-        if let Some(returns) = &self.returns {
-            if returns.schema["properties"].is_null() {
+        let mut returns = self.returns;
+        if let Some(schema) = self.given_output {
+            if schema["type"] != "object" {
                 invalid(
-                    format!(
-                        "the tool {name} returns something that is not a struct with named fields"
-                    ),
-                    "put the value in a field of a struct.",
+                    format!("the output schema of the tool {name} describes no object"),
+                    "MCP sends objects: put the value in a field, and say \"type\": \"object\".",
                 );
             }
+            let check = returns.map_or(an_object as fn(&_) -> _, |r| r.check);
+            returns = Some(Returns { schema, check });
+        } else if returns
+            .as_ref()
+            .is_some_and(|r| r.schema["properties"].is_null())
+        {
+            invalid(
+                format!("the tool {name} returns something that is not a struct with named fields"),
+                "put the value in a field of a struct.",
+            );
+        }
+        if let Some(returns) = &returns {
             listed["outputSchema"] = returns.schema.clone();
         }
         Declared {
             name: self.name,
             listed,
             headers,
-            returns: self.returns,
+            returns,
         }
+    }
+}
+
+fn an_object(value: &Value) -> Result<(), de::Error> {
+    match value {
+        Value::Object(_) => Ok(()),
+        _ => Err(serde::de::Error::custom("it is no object")),
     }
 }
 
@@ -403,7 +442,8 @@ impl Output {
     /// A value: as it is for programs (`structuredContent`), and as JSON
     /// text for the model.
     ///
-    /// Tell clients its fields with [`Tool::returns`].
+    /// Tell clients its fields with [`Tool::returns`] or
+    /// [`Tool::output_schema`].
     ///
     /// # Errors
     ///

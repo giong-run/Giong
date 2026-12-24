@@ -600,6 +600,7 @@ dependencies = [
  "giong-http",
  "giong-json",
  "giong-web",
+ "ring",
  "serde",
 ]
 

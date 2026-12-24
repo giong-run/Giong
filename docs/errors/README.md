@@ -238,6 +238,7 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E4502](E4502.md) | `McpServerFailed` | the call failed |
 | [GIONG-E4503](E4503.md) | `McpServerOutput` | the tool's answer is not what it declares |
 | [GIONG-E4504](E4504.md) | `McpServerAnswerTooLarge` | the MCP answer is too large |
+| [GIONG-E4505](E4505.md) | `McpServerState` | the state of the call cannot be used |
 
 ## giong-compat
 

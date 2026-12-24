@@ -5051,9 +5051,9 @@ Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Mcp:
 
 ## What happened
 
-The program declares something that no client could use: two tools or prompts of one name or two resources at one URI, a name with characters MCP does not allow, a URI without a scheme, a template whose variables are not the fields its handler reads, an argument type without named fields, a list or a struct as an argument of a prompt, which arrives as a text, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool, prompt or resource and the argument, and the panic names the line.
+The program declares something that no client could use: two tools or prompts of one name or two resources at one URI, a name with characters MCP does not allow, a URI without a scheme, a template whose variables are not the fields its handler reads, an argument type without named fields, a list or a struct as an argument of a prompt, which arrives as a text, a question to the user (`Call::ask`) whose answer no form can hold, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool, prompt or resource and the argument, and the panic names the line.
 
-It is a panic because it is a bug in the program, found the first time the program starts.
+It is a panic because it is a bug in the program, found the first time the program starts. The one about `Call::ask` comes when the handler asks: the call fails with [GIONG-E4502](E4502.md), and the log has this message.
 
 ## How to fix it
 
@@ -5112,13 +5112,13 @@ Answered by giong-mcp-server to the client, as a tool result with `isError`. In 
 
 ## What happened
 
-The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. With `Tool::output_schema` alone, any `Output::json` of an object will do. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
 
 ## How to fix it
 
 - Answer with `Output::json(&value)` where `value` is a `T`.
 - If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
-- If the answer has no fixed form, leave out `Tool::returns`.
+- If the answer has no fixed form, leave out `Tool::returns` and `Tool::output_schema`.
 
 [All error codes](README.md)
 "#),
@@ -5134,6 +5134,26 @@ The answer to a request was larger than 4 MiB, as JSON. It was not sent: a clien
 
 - Give the tool arguments that ask for less: a limit, a page, a filter.
 - For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
+    (4505, r#"# GIONG-E4505: the state of the call cannot be used
+
+Answered by giong-mcp-server to the client, as the JSON-RPC error -32602. The handler did not run. In code: `giong::error::Code::McpServerState`.
+
+## What happened
+
+A handler asked the user something (`Call::ask`). MCP keeps no session for that: the client holds what the call has so far in `requestState`, signed by the server, and sends it back with the answer. This one was refused, and the message says why:
+
+- **not signed by this server**: another process signed it, or a server of another name in this one, or somebody changed it. Without `Mcp::state_key` each process has a key of its own, so a call that began before a restart, or that a load balancer sent to another machine, comes back with a signature this process does not know.
+- **belongs to another call**: the tool, the arguments or the caller are not those of the call that asked.
+- **too old**: the answer came more than ten minutes after the question.
+
+## How to fix it
+
+- With several processes or machines, or when answers should outlive a deploy, give all of them the same key: `Mcp::state_key` with 32 random bytes from the service's secrets (`openssl rand -hex 32` makes them, as hex).
+- When it belongs to another call, let the client send the arguments again as they were. A service that hands over a `Caller` must give one person the same id each time.
+- The client can always start over: the call without `requestState` asks again.
 
 [All error codes](README.md)
 "#),

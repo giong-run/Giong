@@ -15,18 +15,20 @@ use giong::error::Code;
 use giong_json::{json, Map, Value};
 use serde::de::DeserializeOwned;
 
-use crate::error::{panic_message, Kind};
+use crate::ask::{self, Talk, Turn};
+use crate::error::{panic_message, Kind, Question};
+use crate::protocol::{Era, Refusal, INVALID_PARAMS};
 use crate::resource::{self, Pattern};
 use crate::schema::{self, Direction};
 use crate::tool::{self, invalid};
 use crate::{
-    de, log, Contents, Error, Messages, Output, Prompt, Resource, Template, Tool, Updates,
+    de, log, seal, Contents, Error, Messages, Output, Prompt, Resource, Template, Tool, Updates,
 };
 
 pub(crate) type Local<T> = Pin<Box<dyn Future<Output = T>>>;
 
 /// A handler of any argument type, which answers with an `O`.
-type Handler<S, O> = Box<dyn Fn(Call<S>, Map) -> Result<Local<Result<O, Error>>, de::Error>>;
+type Handler<S, O> = Box<dyn Fn(Call<S>, &Value) -> Result<Local<Result<O, Error>>, de::Error>>;
 
 pub(crate) struct ToolEntry<S> {
     pub(crate) tool: tool::Declared,
@@ -91,11 +93,13 @@ pub(crate) struct Varies {
 pub struct Mcp<S> {
     name: String,
     version: String,
+    title: Option<String>,
     instructions: Option<String>,
     tools: Vec<ToolEntry<S>>,
     prompts: Vec<PromptEntry<S>>,
     resources: Vec<ResourceEntry<S>>,
     updates: Option<Updates>,
+    state_key: Option<[u8; 32]>,
     hosts: Vec<String>,
     origins: Vec<String>,
 }
@@ -107,14 +111,22 @@ impl<S: 'static> Mcp<S> {
         Self {
             name: name.to_owned(),
             version: version.to_owned(),
+            title: None,
             instructions: None,
             tools: Vec::new(),
             prompts: Vec::new(),
             resources: Vec::new(),
             updates: None,
+            state_key: None,
             hosts: Vec::new(),
             origins: Vec::new(),
         }
+    }
+
+    /// The server's name for people, for clients that show one.
+    pub fn title(mut self, title: &str) -> Self {
+        self.title = Some(title.to_owned());
+        self
     }
 
     /// What a model should know to use the server well: which tool to begin
@@ -166,8 +178,8 @@ impl<S: 'static> Mcp<S> {
         let tool = tool.declare(derived);
         let run: Handler<S, Output> = Box::new(move |call, args| {
             let args: A = match nothing {
-                true => no_arguments(&args)?,
-                false => de::from_value(&Value::Object(args))?,
+                true => no_arguments(args)?,
+                false => de::from_value(args)?,
             };
             Ok(Box::pin(handler(call, args)))
         });
@@ -348,6 +360,27 @@ impl<S: 'static> Mcp<S> {
         }
     }
 
+    /// The key that signs what a call leaves with its client while the user
+    /// answers ([`Call::ask`]): 32 random bytes, kept like a password.
+    ///
+    /// Without it each process makes a key of its own, which is enough for
+    /// one process, however many workers it has. When several serve the same
+    /// clients, or an answer should outlive a restart, give all of them the
+    /// same key; else a call that comes back to another one is refused with
+    /// `GIONG-E4505`. So is, once, a call that waits for its answer while the
+    /// key is changed.
+    ///
+    /// Servers of different names never take each other's calls, with one key
+    /// or without. Two of the same name do: give each a key of its own when
+    /// they are not the same service.
+    ///
+    /// Whoever has the key can answer for the user, and make up what
+    /// [`Call::once`] kept.
+    pub fn state_key(mut self, key: [u8; 32]) -> Self {
+        self.state_key = Some(key);
+        self
+    }
+
     /// Tells clients that listen what `updates` is told: give every worker's
     /// server a reference to the same one.
     pub fn updates(mut self, updates: &Updates) -> Self {
@@ -410,9 +443,12 @@ impl<S: 'static> Mcp<S> {
     ///
     /// Each worker builds its own, so the state needs no locks.
     pub fn build(self, state: S) -> App<S> {
+        let state_key = self.state_key.unwrap_or_else(seal::process_key);
         App(Rc::new(Inner {
+            state_key: seal::key_of(&state_key, &self.name),
             name: self.name,
             version: self.version,
+            title: self.title,
             instructions: self.instructions,
             tools: self.tools,
             prompts: self.prompts,
@@ -426,8 +462,8 @@ impl<S: 'static> Mcp<S> {
 }
 
 /// Reads the arguments of a handler that takes `()`.
-fn no_arguments<A: DeserializeOwned>(args: &Map) -> Result<A, de::Error> {
-    match args.keys().next() {
+fn no_arguments<A: DeserializeOwned>(args: &Value) -> Result<A, de::Error> {
+    match args.as_object().and_then(|args| args.keys().next()) {
         Some(name) => Err(de::Error::unknown(name, &[])),
         None => de::from_value(&Value::Null),
     }
@@ -443,8 +479,8 @@ where
     let nothing = schema["type"] == "null";
     Box::new(move |call, args| {
         let args: A = match nothing {
-            true => no_arguments(&args)?,
-            false => de::from_texts(&args)?,
+            true => no_arguments(args)?,
+            false => de::from_texts(args)?,
         };
         Ok(Box::pin(handler(call, args)))
     })
@@ -501,11 +537,13 @@ impl<S> fmt::Debug for App<S> {
 pub(crate) struct Inner<S> {
     pub(crate) name: String,
     pub(crate) version: String,
+    pub(crate) title: Option<String>,
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<ToolEntry<S>>,
     pub(crate) prompts: Vec<PromptEntry<S>>,
     pub(crate) resources: Vec<ResourceEntry<S>>,
     pub(crate) updates: Option<Updates>,
+    pub(crate) state_key: [u8; 32],
     pub(crate) hosts: Vec<String>,
     pub(crate) origins: Vec<String>,
     state: Rc<S>,
@@ -568,6 +606,34 @@ pub(crate) struct Origin {
     pub(crate) notify: Option<Notify>,
 }
 
+/// What a call has beside its arguments.
+pub(crate) struct With {
+    origin: Origin,
+    /// For its progress.
+    token: Option<Value>,
+    turn: Turn,
+}
+
+impl With {
+    /// Takes it out of the `params` of a call of `name`.
+    pub(crate) fn take(
+        era: Era,
+        (method, name): (&str, &str),
+        params: &mut Map,
+        origin: Origin,
+    ) -> Self {
+        let token = params.get("_meta").and_then(|m| m.get("progressToken"));
+        let token = token.cloned();
+        let caller = origin.caller.as_ref().map(Caller::id);
+        let turn = Turn::take(era, method, name, params, caller);
+        Self {
+            origin,
+            token,
+            turn,
+        }
+    }
+}
+
 /// One call of a tool, or one request for a prompt or a resource, in its
 /// handler's hands.
 pub struct Call<S> {
@@ -578,6 +644,7 @@ pub struct Call<S> {
     progress: Option<(Value, Notify)>,
     /// The progress last sent.
     sent: Cell<f64>,
+    pub(crate) talk: Talk,
 }
 
 impl<S> Call<S> {
@@ -636,6 +703,14 @@ pub(crate) fn is_token(token: &Value) -> bool {
     token.is_string() || token.is_number()
 }
 
+/// Why there is nothing of a handler to send.
+pub(crate) enum Stopped {
+    /// This is the answer already: a question to the user, or why the
+    /// request is refused.
+    Answered(Result<Value, Refusal>),
+    Failed(Failed),
+}
+
 /// Why a handler gave no answer, and what the client reads.
 pub(crate) enum Failed {
     /// It was not called: they do not fit.
@@ -670,52 +745,61 @@ impl<S: 'static> Inner<S> {
         (kind, name): (&str, &str),
         run: &Handler<S, O>,
         args: Map,
-        token: Option<Value>,
-        origin: Origin,
-    ) -> Result<O, Failed> {
+        with: With,
+    ) -> Result<O, Stopped> {
+        let args = Rc::new(Value::Object(args));
+        let talk = Talk::open(with.turn, args.clone(), self.state_key).map_err(|why| {
+            let refusal = Refusal::new(200, INVALID_PARAMS, ask::unusable(why));
+            Stopped::Answered(Err(refusal))
+        })?;
         let call = Call {
             state: self.state.clone(),
-            caller: origin.caller,
-            progress: token.filter(is_token).zip(origin.notify),
+            caller: with.origin.caller,
+            progress: with.token.filter(is_token).zip(with.origin.notify),
             sent: Cell::new(f64::NEG_INFINITY),
+            talk,
         };
         // The handler may be a closure with code of its own before its
         // future, and an argument's type may panic as well.
-        let start = catch_unwind(AssertUnwindSafe(|| run(call, args)));
+        let start = catch_unwind(AssertUnwindSafe(|| run(call, &args)));
         let result = match start {
             Ok(Ok(future)) => caught(future).await,
             Ok(Err(wrong)) => {
                 let text = format!("{}: {wrong}", Code::McpServerArguments);
-                return Err(Failed::Arguments(text));
+                return Err(Stopped::Failed(Failed::Arguments(text)));
             }
             Err(payload) => Err(payload),
         };
-        let failed = |why: &str| Err(hidden(Code::McpServerFailed, kind, name, why));
-        match result {
-            Ok(Ok(output)) => Ok(output),
-            Ok(Err(Error(Kind::NotFound(what)))) => Err(Failed::NotFound(what)),
-            Ok(Err(Error(Kind::Hidden(why)))) => failed(&why),
-            Ok(Err(Error(shown))) => Err(Failed::Shown(shown.to_string())),
-            Err(payload) => failed(&panic_message(&*payload)),
-        }
+        let error = match result {
+            Ok(Ok(output)) => return Ok(output),
+            Ok(Err(Error(error))) => error,
+            Err(payload) => Kind::Hidden(panic_message(&*payload)),
+        };
+        Err(Stopped::Failed(match error {
+            Kind::NotFound(what) => Failed::NotFound(what),
+            Kind::Hidden(why) => hidden(Code::McpServerFailed, kind, name, &why),
+            shown @ Kind::Shown { .. } => Failed::Shown(shown.to_string()),
+            Kind::Asks(Question(result)) => return Err(Stopped::Answered(Ok(result))),
+            Kind::NoForms => return Err(Stopped::Answered(Err(Refusal::needs_forms()))),
+        }))
     }
 
     pub(crate) async fn call_tool(
         &self,
         entry: &ToolEntry<S>,
         args: Map,
-        token: Option<Value>,
-        origin: Origin,
-    ) -> Result<Output, Failed> {
+        with: With,
+    ) -> Result<Output, Stopped> {
         let who = ("tool", entry.tool.name.as_str());
-        let output = self.run(who, &entry.run, args, token, origin).await?;
+        let output = self.run(who, &entry.run, args, with).await?;
         if let Some(returns) = &entry.tool.returns {
             let wrong = match &output.structured {
                 None => Some("it answered without Output::json".to_owned()),
                 Some(value) => (returns.check)(value).err().map(|e| e.to_string()),
             };
             if let Some(wrong) = wrong {
-                return Err(hidden(Code::McpServerOutput, who.0, who.1, &wrong));
+                let failed = hidden(Code::McpServerOutput, who.0, who.1, &wrong);
+                return Err(Stopped::Failed(failed));
             }
         }
         Ok(output)
@@ -725,22 +809,20 @@ impl<S: 'static> Inner<S> {
         &self,
         entry: &PromptEntry<S>,
         args: Map,
-        token: Option<Value>,
-        origin: Origin,
-    ) -> Result<Messages, Failed> {
+        with: With,
+    ) -> Result<Messages, Stopped> {
         let who = ("prompt", entry.name.as_str());
-        self.run(who, &entry.run, args, token, origin).await
+        self.run(who, &entry.run, args, with).await
     }
 
     pub(crate) async fn read_resource(
         &self,
         entry: &ResourceEntry<S>,
         variables: Map,
-        token: Option<Value>,
-        origin: Origin,
-    ) -> Result<Contents, Failed> {
+        with: With,
+    ) -> Result<Contents, Stopped> {
         let who = ("resource", entry.uri.as_str());
-        self.run(who, &entry.run, variables, token, origin).await
+        self.run(who, &entry.run, variables, with).await
     }
 
     /// The resource at `uri`, and the values of its variables.

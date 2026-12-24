@@ -7,7 +7,7 @@
 
 use giong_json::{json, Map, Value};
 
-use crate::server::{Failed, Inner, Origin, PromptEntry, ResourceEntry, ToolEntry};
+use crate::server::{Failed, Inner, Origin, PromptEntry, ResourceEntry, Stopped, ToolEntry, With};
 use crate::text::nearest;
 use crate::Output;
 use giong::error::Code;
@@ -31,6 +31,7 @@ const INTERNAL: i64 = -32603;
 /// Before 2026-07-28, which has [`INVALID_PARAMS`] for it.
 const RESOURCE_NOT_FOUND: i64 = -32002;
 const HEADER_MISMATCH: i64 = -32020;
+const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
 /// How long a client may keep the lists and what `server/discover`
@@ -76,6 +77,15 @@ impl Refusal {
     /// it and this server would act on two different requests.
     pub(crate) fn mismatch(why: impl std::fmt::Display) -> Self {
         Self::new(400, HEADER_MISMATCH, format!("header mismatch: {why}"))
+    }
+
+    /// The handler has a question, and the client did not say that it can
+    /// pass one on.
+    pub(crate) fn needs_forms() -> Self {
+        let why = "this needs an answer from the user: declare the elicitation capability";
+        let mut refusal = Self::new(400, MISSING_CAPABILITY, why);
+        refusal.data = Some(json!({ "requiredCapabilities": { "elicitation": { "form": {} } } }));
+        refusal
     }
 
     /// The JSON-RPC message. MCP 2026-07-28 leaves out an id it does not
@@ -259,10 +269,6 @@ fn arguments(params: &mut Map) -> Result<Map, Refusal> {
     }
 }
 
-fn progress_token(params: &Map) -> Option<Value> {
-    params.get("_meta")?.get("progressToken").cloned()
-}
-
 fn unknown<'a>(kind: &str, name: &str, known: impl Iterator<Item = &'a str>) -> Refusal {
     invalid(match nearest(name, known) {
         Some(near) => format!("unknown {kind}: {name}; did you mean {near}?"),
@@ -272,7 +278,11 @@ fn unknown<'a>(kind: &str, name: &str, known: impl Iterator<Item = &'a str>) -> 
 
 impl<S: 'static> Inner<S> {
     fn info(&self) -> Value {
-        json!({ "name": self.name.as_str(), "version": self.version.as_str() })
+        let mut info = json!({ "name": self.name.as_str(), "version": self.version.as_str() });
+        if let Some(title) = &self.title {
+            info["title"] = title.as_str().into();
+        }
+        info
     }
 
     /// What this server has. None of it changes while the process lives.
@@ -309,7 +319,9 @@ impl<S: 'static> Inner<S> {
 
     /// `result` with the fields every result of [`STATELESS`] has.
     fn complete(&self, mut result: Value) -> Value {
-        result["resultType"] = "complete".into();
+        if result.get("resultType").is_none() {
+            result["resultType"] = "complete".into();
+        }
         if result.get("_meta").is_none() {
             result["_meta"] = json!({});
         }
@@ -372,7 +384,9 @@ impl<S: 'static> Inner<S> {
                 let prompts: Vec<Value> = self.prompts.iter().map(|p| p.listed.clone()).collect();
                 shared(json!({ "prompts": prompts }))
             }
-            "prompts/get" if !self.prompts.is_empty() => self.prompts_get(params, origin).await?,
+            "prompts/get" if !self.prompts.is_empty() => {
+                self.prompts_get(era, params, origin).await?
+            }
             "resources/list" if !self.resources.is_empty() => {
                 shared(json!({ "resources": self.listed(false) }))
             }
@@ -412,31 +426,37 @@ impl<S: 'static> Inner<S> {
         entries.map(|r| r.declared.listed.clone()).collect()
     }
 
-    async fn prompts_get(&self, mut params: Map, origin: Origin) -> Result<Value, Refusal> {
+    async fn prompts_get(
+        &self,
+        era: Era,
+        mut params: Map,
+        origin: Origin,
+    ) -> Result<Value, Refusal> {
         let entry = self.prompt(text(&params, "name")?)?;
-        let token = progress_token(&params);
         let args = arguments(&mut params)?;
+        let with = With::take(era, ("prompts/get", &entry.name), &mut params, origin);
         if let Some((name, _)) = args.iter().find(|(_, v)| !v.is_string()) {
             return Err(invalid(format!("{name}: a prompt's arguments are strings")));
         }
-        match self.get_prompt(entry, args, token, origin).await {
+        match self.get_prompt(entry, args, with).await {
             Ok(messages) => {
                 let mut result = messages.result();
                 result["description"] = entry.listed["description"].clone();
                 Ok(result)
             }
-            Err(Failed::Hidden(why)) => Err(Refusal::new(200, INTERNAL, why)),
-            Err(failed) => Err(invalid(failed.into_text())),
+            Err(Stopped::Answered(answer)) => answer,
+            Err(Stopped::Failed(Failed::Hidden(why))) => Err(Refusal::new(200, INTERNAL, why)),
+            Err(Stopped::Failed(failed)) => Err(invalid(failed.into_text())),
         }
     }
 
     async fn resources_read(
         &self,
         era: Era,
-        params: Map,
+        mut params: Map,
         origin: Origin,
     ) -> Result<Value, Refusal> {
-        let uri = text(&params, "uri")?;
+        let uri = &text(&params, "uri")?.to_owned();
         let missing = |why: Option<String>| {
             let mut message = format!("resource not found: {uri}");
             if let Some(why) = why {
@@ -453,20 +473,25 @@ impl<S: 'static> Inner<S> {
         let Some((entry, variables)) = self.resource(uri) else {
             return Err(missing(None));
         };
-        let token = progress_token(&params);
-        let contents = match self.read_resource(entry, variables, token, origin).await {
-            Ok(contents) => contents,
-            // Variables the handler cannot read name nothing either.
-            Err(Failed::NotFound(why) | Failed::Arguments(why)) => return Err(missing(Some(why))),
-            Err(Failed::Shown(why)) => return Err(invalid(why)),
-            Err(Failed::Hidden(why)) => return Err(Refusal::new(200, INTERNAL, why)),
+        let with = With::take(era, ("resources/read", uri), &mut params, origin);
+        let failed = match self.read_resource(entry, variables, with).await {
+            Ok(contents) => {
+                let contents = contents.at(uri, entry.declared.mime.as_deref());
+                let mut result = json!({ "contents": [contents] });
+                if era == Era::Stateless {
+                    entry.declared.cache.mark(&mut result);
+                }
+                return Ok(result);
+            }
+            Err(Stopped::Answered(answer)) => return answer,
+            Err(Stopped::Failed(failed)) => failed,
         };
-        let contents = contents.at(uri, entry.declared.mime.as_deref());
-        let mut result = json!({ "contents": [contents] });
-        if era == Era::Stateless {
-            entry.declared.cache.mark(&mut result);
-        }
-        Ok(result)
+        Err(match failed {
+            // Variables the handler cannot read name nothing either.
+            Failed::NotFound(why) | Failed::Arguments(why) => missing(Some(why)),
+            Failed::Shown(why) => invalid(why),
+            Failed::Hidden(why) => Refusal::new(200, INTERNAL, why),
+        })
     }
 
     /// What a person may mean who has typed a part of an argument: the names
@@ -510,9 +535,9 @@ impl<S: 'static> Inner<S> {
             let known = self.tools.iter().map(|t| t.tool.name.as_str());
             return Err(unknown("tool", name, known));
         };
-        let token = progress_token(&params);
         let args = arguments(&mut params)?;
-        Ok(match self.call_tool(entry, args, token, origin).await {
+        let with = With::take(era, ("tools/call", &entry.tool.name), &mut params, origin);
+        Ok(match self.call_tool(entry, args, with).await {
             Ok(output) => {
                 let mut result = json!({ "content": output.content });
                 // The versions with a handshake have objects only; the text
@@ -526,7 +551,8 @@ impl<S: 'static> Inner<S> {
             }
             // An error of the tool is an answer: the model reads it, and
             // tries again.
-            Err(why) => {
+            Err(Stopped::Answered(answer)) => return answer,
+            Err(Stopped::Failed(why)) => {
                 json!({ "content": Output::text(why.into_text()).content, "isError": true })
             }
         })
