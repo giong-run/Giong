@@ -16,6 +16,7 @@
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -190,6 +191,25 @@ static void costs(void) {
         printf("  wake a waiting thread after %4d us of sleep: p50 %llu ns p99 %llu ns, the trigger itself %llu ns\n", us ? 1000 : 50, lat[1000], lat[1980], ring / 2000); free(lat);
     }
 }
+/* Whether kqueue tells of what a pipe gets, anonymous or named. */
+static void pipes(void) {
+    char path[64]; snprintf(path, sizeof path, "/tmp/giong-probe-%d", getpid());
+    printf("events of a pipe (EV_CLEAR; then without it; then added again before each look)\n");
+    for (int named = 0; named < 2; named++) for (int how = 0; how < 3; how++) {
+        int p[2]; char b[4096] = {0}; struct stat st; struct kevent e; struct timespec t = {0, 50000000};
+        if (named) { mkfifo(path, 0600); p[0] = open(path, O_RDONLY | O_NONBLOCK); p[1] = open(path, O_WRONLY); unlink(path); } else pipe(p);
+        nb(p[0]); nb(p[1]); fstat(p[0], &st);
+        int kq = kqueue(), flags = EV_ADD | (how == 1 ? 0 : EV_CLEAR); reg(kq, p[0], EVFILT_READ, flags);
+        printf("  %s %d: mode %o dev %d nlink %d;", named ? "named" : "anonymous", how, st.st_mode, (int)st.st_dev, (int)st.st_nlink);
+#define LOOK(what) do { if (how == 2) reg(kq, p[0], EVFILT_READ, flags); int n = kevent(kq, 0, 0, &e, 1, &t); printf(" %s: %d", what, n); if (n > 0) printf(" [data=%ld%s%s]", (long)e.data, e.flags & EV_EOF ? " EOF" : "", e.flags & EV_ERROR ? " ERROR" : ""); } while (0)
+        LOOK("empty"); write(p[1], b, 100); LOOK("100 written"); read(p[0], b, 4096); read(p[0], b, 4096); LOOK("read empty");
+        write(p[1], b, 100); LOOK("100 more"); read(p[0], b, 50); LOOK("50 read"); write(p[1], b, 10); LOOK("10 more"); read(p[0], b, 4096);
+        while (write(p[1], b, 4096) > 0) { } LOOK("full"); while (read(p[0], b, 4096) > 0) { } write(p[1], b, 100); LOOK("emptied, 100 more"); read(p[0], b, 4096);
+        reg(kq, p[1], EVFILT_WRITE, EV_ADD | EV_ONESHOT); LOOK("room, one-shot write filter"); while (write(p[1], b, 4096) > 0) { }
+        kevent(kq, 0, 0, &e, 1, &t); reg(kq, p[1], EVFILT_WRITE, EV_ADD | EV_CLEAR); LOOK("full, write filter"); while (read(p[0], b, 4096) > 0) { } LOOK("emptied, write filter");
+        close(p[1]); LOOK("writer closed"); printf("\n"); close(p[0]); close(kq);
+    }
+}
 /* What a read event of a datagram socket counts. */
 static void datagrams(void) {
     char b[4096]; int kq = kqueue(), u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
@@ -207,4 +227,4 @@ static void datagrams(void) {
     }
 }
 int cmp(const void *a, const void *b) { uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b; return x < y ? -1 : x > y; }
-int main(void) { setvbuf(stdout, 0, _IOLBF, 0); inherit(); read_semantics(); write_events(); datagrams(); costs(); return 0; }
+int main(int argc, char **argv) { setvbuf(stdout, 0, _IOLBF, 0); if (argc > 1 && !strcmp(argv[1], "pipes")) { pipes(); return 0; } inherit(); read_semantics(); write_events(); pipes(); datagrams(); costs(); return 0; }
