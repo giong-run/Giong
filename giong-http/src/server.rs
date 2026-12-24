@@ -29,6 +29,9 @@ use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, Response};
+#[cfg(target_os = "linux")]
+use crate::stall;
+use crate::stall::Stall;
 use crate::trailers::Trailers;
 
 /// Responses to pipelined requests are sent together, up to this many bytes.
@@ -231,6 +234,14 @@ pub trait Transport: 'static {
     #[doc(hidden)]
     fn idle(&self) {}
 
+    /// How many bytes the peer's side has taken so far (the low 32 bits), if
+    /// the transport can tell: how `write_timeout` tells a slow client from
+    /// one that takes nothing (see `crate::stall`). Not part of the API.
+    #[doc(hidden)]
+    fn taken(&self) -> Option<u32> {
+        None
+    }
+
     /// Sends all of `buf` and hands it back.
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)>;
 
@@ -380,6 +391,11 @@ impl Transport for TcpStream {
         TcpStream::recv(self)
     }
 
+    #[cfg(target_os = "linux")]
+    fn taken(&self) -> Option<u32> {
+        stall::taken(fd_of(self))
+    }
+
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
         TcpStream::write_all(self, buf)
     }
@@ -453,6 +469,10 @@ impl Transport for giong_tls::TlsStream {
 
     fn idle(&self) {
         giong_tls::TlsStream::idle(self)
+    }
+
+    fn taken(&self) -> Option<u32> {
+        Transport::taken(self.tcp())
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
@@ -957,6 +977,12 @@ impl Server {
     /// before the connection is dropped (default: 30 s). It counts from the
     /// last progress, so a large response to a slow client may take longer
     /// in all, as long as the client keeps reading.
+    ///
+    /// It sets no minimum rate: a client that takes a few bytes within each
+    /// timeout keeps its connection. What bounds such clients is how many
+    /// connections they may open
+    /// ([`max_connections_per_ip`](Self::max_connections_per_ip)) and, over
+    /// HTTP/2, how many response bytes a connection may hold.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.write_timeout = crate::bounded(timeout);
         self
@@ -2520,16 +2546,19 @@ fn fd_of<S>(_: &S) -> i32 {
     -1
 }
 
-/// Runs `write` until it completes, or until it has made no progress for
-/// `idle`: then `None`, and the write is dropped.
+/// Runs `write`, a write to `conn`'s stream, until it completes, or until it
+/// has made no progress for the write timeout: then `None`, and the write is
+/// dropped.
 ///
 /// A transport's write only completes, so its progress is seen from outside:
 /// a write future that returns `Pending` waits for the socket, and is polled
 /// again when the socket took bytes (a send completed, or the socket became
 /// writable). So every poll after the first that the alarm did not cause is
 /// progress. Something else waking the connection's task counts as progress
-/// too, which can only make the wait longer, by `idle` at most for each
-/// such wake. A write done at its first poll does not touch the alarm.
+/// too, which can only make the wait longer, by the timeout at most for each
+/// such wake. A client that takes less than the kernel wants gone before it
+/// reports the socket writable is seen by asking the kernel (see
+/// [`Stall`]). A write done at its first poll does not touch the alarm.
 ///
 /// The wait is on the connection's alarm (the one its reads wait on), not a
 /// timer of its own: a write that waits once, as every write does while a
@@ -2540,31 +2569,25 @@ fn fd_of<S>(_: &S) -> i32 {
 ///
 /// A future of its own, not an `async fn`: it lives in every connection's
 /// future, and an `async fn` would keep the write future twice.
-fn until_stalled<'a, F: Future>(
-    idle: &'a Duration,
-    alarm: &'a mut Alarm,
-    write: F,
-) -> UntilStalled<'a, F> {
+fn until_stalled<T: Transport, F: Future>(conn: &Conn<T>, write: F) -> UntilStalled<'_, T, F> {
     UntilStalled {
         write,
-        idle,
-        alarm,
-        deadline: None,
+        conn,
+        stall: None,
     }
 }
 
-struct UntilStalled<'a, F> {
+struct UntilStalled<'a, T, F> {
     /// Pinned with the `UntilStalled`: never moved out.
     write: F,
-    /// Borrowed: one word less in every connection's future.
-    idle: &'a Duration,
-    /// The connection's alarm.
-    alarm: &'a mut Alarm,
-    /// From the first wait on: `idle` after the write last moved.
-    deadline: Option<Instant>,
+    /// For its stream, write timeout and alarm: one reference, not three, in
+    /// every connection's future.
+    conn: &'a Conn<T>,
+    /// From the first wait on.
+    stall: Option<Stall>,
 }
 
-impl<F: Future> Future for UntilStalled<'_, F> {
+impl<T: Transport, F: Future> Future for UntilStalled<'_, T, F> {
     type Output = Option<F::Output>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -2580,18 +2603,24 @@ impl<F: Future> Future for UntilStalled<'_, F> {
         // The alarm compares with the worker's clock of the turn, so this
         // reads the same clock: no second read of the real one.
         let now = giong::time::turn_clock();
-        let deadline = match this.deadline {
-            // Woken before the deadline: the write moved, so it counts from
-            // now again, which only changes the deadline the alarm keeps.
-            Some(at) if now >= at => at,
-            // The write waits for the first time, or moved: count from now.
-            _ => now + *this.idle,
+        let timeout = this.conn.cfg.write_timeout;
+        let stall = match &mut this.stall {
+            // The alarm went off: time to look at the socket.
+            Some(stall) if now >= stall.look_at() => stall,
+            // The write waits for the first time, or moved: count from now,
+            // which only changes the deadline the alarm keeps.
+            stall => stall.insert(Stall::new(now, timeout)),
         };
-        this.deadline = Some(deadline);
-        match this.alarm.poll_deadline(deadline, cx) {
-            Poll::Ready(_) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+        let mut alarm = this.conn.alarm.take();
+        let mut given_up = false;
+        while !given_up && alarm.poll_deadline(stall.look_at(), cx).is_ready() {
+            given_up = stall.given_up(now, timeout, this.conn.stream.taken());
         }
+        this.conn.alarm.set(alarm);
+        if given_up {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 }
 
@@ -3103,7 +3132,7 @@ struct Conn<T> {
     head_deadline: bool,
     /// The timeout of the wait for a request, and the shutdown signal, armed
     /// once for the connection rather than once per wait (see `recv_until`).
-    alarm: Alarm,
+    alarm: Cell<Alarm>,
     /// Nothing has been parsed yet: the connection may still turn out to be
     /// HTTP/2 with prior knowledge.
     first: bool,
@@ -3252,7 +3281,7 @@ impl<T: Transport> Conn<T> {
             closing: false,
             deadline: None,
             head_deadline: false,
-            alarm: Alarm::new(),
+            alarm: Cell::new(Alarm::new()),
             first: true,
             body_into: false,
             charge: Charge::none(),
@@ -4636,7 +4665,7 @@ impl<T: Transport> Conn<T> {
     ) -> impl Future<Output = Waited<T::Chunk>> + '_ {
         let stream = &self.stream;
         let recv = stream.recv();
-        let alarm = &mut self.alarm;
+        let alarm = self.alarm.get_mut();
         let slot = &self._slot;
         let cfg = &self.cfg;
         let mut shut = false;
@@ -4816,7 +4845,6 @@ impl<T: Transport> Conn<T> {
         // The write timeout counts from the write's last progress, as on
         // HTTP/2 and HTTP/3: a large body to a slow client may take longer
         // than the timeout in all, as long as the client keeps taking it.
-        let idle = &self.cfg.write_timeout;
         // A body sent from where it is (a file, or 32 KiB and more) is
         // written from the heap: its write futures are the largest, and
         // inline they would make every connection's future larger, idle or
@@ -4825,23 +4853,24 @@ impl<T: Transport> Conn<T> {
         // No `match` on the body taken out of `self.body` around the plain
         // write: the value matched would be kept across its `.await` too.
         let wrote = if matches!(self.body, Body::Empty) {
-            until_stalled(idle, &mut self.alarm, self.stream.write_all(out)).await
+            until_stalled(self, self.stream.write_all(out)).await
         } else {
-            let (stream, alarm) = (&self.stream, &mut self.alarm);
-            match mem::take(&mut self.body) {
+            let body = mem::take(&mut self.body);
+            let conn = &*self;
+            match body {
                 Body::File(f) => {
                     HeapFuture::with(|| {
                         until_stalled(
-                            idle,
-                            alarm,
-                            stream.write_all_with_file(out, &f.file, f.offset, f.len),
+                            conn,
+                            conn.stream
+                                .write_all_with_file(out, &f.file, f.offset, f.len),
                         )
                     })
                     .await
                 }
                 body => {
                     HeapFuture::with(|| {
-                        until_stalled(idle, alarm, stream.write_all_with_body(out, body))
+                        until_stalled(conn, conn.stream.write_all_with_body(out, body))
                     })
                     .await
                 }

@@ -153,6 +153,15 @@ fn unclear(id: Option<Value>, header: &str) -> Reply {
 
 /// Answers one message of a client of [`VERSION`].
 pub(crate) async fn answer(state: &State, message: Value, headers: &Headers<'_>) -> Reply {
+    answer_within(state, message, headers, rpc::MAX_ANSWER).await
+}
+
+async fn answer_within(
+    state: &State,
+    message: Value,
+    headers: &Headers<'_>,
+    max_answer: usize,
+) -> Reply {
     let (id, method, params) = match rpc::open(message) {
         Ok(Message::Request { id, method, params }) => (id, method, params),
         Ok(Message::Notification { method }) => {
@@ -189,7 +198,7 @@ pub(crate) async fn answer(state: &State, message: Value, headers: &Headers<'_>)
             "instructions": rpc::INSTRUCTIONS,
         }))),
         "tools/list" => Ok(cacheable(json!({ "tools": tools::list() }))),
-        "tools/call" => rpc::call_tool(state, &params, rpc::MAX_ANSWER).await,
+        "tools/call" => rpc::call_tool(state, &params, max_answer).await,
         "subscriptions/listen" => return listen(id, &params),
         other => {
             let error = error(
@@ -206,8 +215,8 @@ pub(crate) async fn answer(state: &State, message: Value, headers: &Headers<'_>)
         Err((code, message)) => error(Some(id.clone()), code, &message),
     };
     let reply = Reply::json(200, reply);
-    if reply.body.len() > rpc::MAX_ANSWER {
-        let why = rpc::too_large(reply.body.len(), rpc::MAX_ANSWER);
+    if reply.body.len() > max_answer {
+        let why = rpc::too_large(reply.body.len(), max_answer);
         return Reply::json(200, error(Some(id), -32603, &why));
     }
     reply
@@ -410,5 +419,34 @@ mod tests {
             let claimed = era_of(One(unknown), Some(unknown));
             assert_eq!(claimed, Err(UNSUPPORTED_VERSION));
         }
+    }
+
+    #[test]
+    fn an_answer_past_the_limit_is_an_error_with_the_id() {
+        let service = giong::Builder::new().workers(1).build().unwrap();
+        let state = State::new(service.handle(), std::time::Duration::from_secs(1));
+        let mut message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" });
+        message["params"] = json!({ "_meta": {} });
+        message["params"]["_meta"][META_VERSION] = VERSION.into();
+        message["params"]["_meta"][META_CAPABILITIES] = json!({});
+        let headers = Headers {
+            version: Header::One(VERSION),
+            method: Header::One("tools/list"),
+            name: Header::Absent,
+        };
+        let ask = |max_answer| {
+            let answer = answer_within(&state, message.clone(), &headers, max_answer);
+            let reply = giong::Builder::new().workers(1).block_on(answer).unwrap();
+            assert_eq!(reply.status, 200);
+            let body = giong_json::parse(&reply.body).unwrap();
+            assert_eq!(body["id"], 7);
+            (reply.body.len(), body)
+        };
+        let (bytes, whole) = ask(rpc::MAX_ANSWER);
+        assert!(whole["result"]["tools"].is_array());
+        // As long as the limit is not past it.
+        assert_eq!(ask(bytes).1, whole);
+        let (_, cut) = ask(bytes - 1);
+        assert_eq!(cut["error"]["code"], -32603, "{cut}");
     }
 }

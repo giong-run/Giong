@@ -79,6 +79,7 @@ use crate::heap::HeapFuture;
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, FileBody, Response};
 use crate::server::{catching, drop_quietly, give_buffer, take_buffer, Config, Handler, Transport};
+use crate::stall::Stall;
 use crate::trailers::Trailers;
 
 /// How long the client has to acknowledge our SETTINGS before the
@@ -2654,18 +2655,21 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             slot.allow_idle();
         }
 
-        // The client's preface, within the request timeout.
-        let preface_deadline = Instant::now() + cfg.request_timeout;
-        while input.len() < PREFACE.len() {
-            if !PREFACE.starts_with(&input) {
-                break;
-            }
-            let left = preface_deadline.saturating_duration_since(Instant::now());
-            // On the heap, like the write below: over TLS this receive is
-            // larger than any state of the loop that follows.
-            match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
-                Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
-                _ => return,
+        // The client's preface, within the request timeout. In a block, or the
+        // deadline would take 16 bytes for as long as the connection lives.
+        {
+            let preface_deadline = Instant::now() + cfg.request_timeout;
+            while input.len() < PREFACE.len() {
+                if !PREFACE.starts_with(&input) {
+                    break;
+                }
+                let left = preface_deadline.saturating_duration_since(Instant::now());
+                // On the heap, like the write below: over TLS this receive is
+                // larger than any state of the loop that follows.
+                match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
+                    Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
+                    _ => return,
+                }
             }
         }
         if !input.starts_with(PREFACE) {
@@ -2690,7 +2694,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         let mut parked: Vec<usize> = Vec::new();
         let mut recv = pin!(Some(io.recv()));
         let mut write = pin!(None);
-        let mut write_deadline: Option<Instant> = None;
+        let mut write_stall: Option<Stall> = None;
         // The bytes of the write in flight that count against the budget for
         // responses (`Session::take_out`).
         let mut writing = 0;
@@ -2778,7 +2782,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 let (out, counted) = s.take_out();
                 writing = counted;
                 write.set(Some(io.write_all(out)));
-                write_deadline = Some(turn_clock() + cfg.write_timeout);
+                write_stall = Some(Stall::new(turn_clock(), cfg.write_timeout));
             }
             if s.finished() && write.is_none() {
                 break;
@@ -2813,7 +2817,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
 
             let deadline = [
                 s.next_deadline(),
-                write_deadline,
+                write_stall.as_ref().map(Stall::look_at),
                 rest_at::<T>(cfg, &s, idle, rested),
             ]
             .into_iter()
@@ -2853,7 +2857,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 Wake::Wrote((Ok(()), mut buf)) => {
                     write.set(None);
                     s.wrote(mem::take(&mut writing));
-                    write_deadline = None;
+                    write_stall = None;
                     buf.clear();
                     if s.out.is_empty() {
                         give_buffer(mem::replace(&mut s.out, buf));
@@ -2896,9 +2900,11 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 }
                 Wake::Timer => {
                     let now = Instant::now();
-                    if write_deadline.is_some_and(|d| d <= now) {
-                        // The client does not read.
-                        return;
+                    if let Some(stall) = write_stall.as_mut().filter(|s| s.look_at() <= now) {
+                        if stall.given_up(now, cfg.write_timeout, io.taken()) {
+                            // The client does not read.
+                            return;
+                        }
                     }
                     let idle = write.is_none() && s.open_streams() == 0;
                     if rest_at::<T>(cfg, &s, idle, rested).is_some_and(|at| at <= now) {
