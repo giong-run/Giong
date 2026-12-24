@@ -25,6 +25,7 @@ use crate::budget::{self, Charge, FREE};
 use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
 use crate::heap::HeapFuture;
+use crate::large;
 use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
@@ -199,7 +200,10 @@ pub(crate) fn take_buffer() -> Vec<u8> {
 pub(crate) fn give_buffer(mut buf: Vec<u8>) {
     buf.clear();
     let capacity = buf.capacity();
-    if capacity == 0 || capacity > POOL_MAX_BUFFER {
+    if capacity > POOL_MAX_BUFFER {
+        return large::give(buf);
+    }
+    if capacity == 0 {
         return;
     }
     BUFFERS.with(|pool| {
@@ -4347,7 +4351,10 @@ impl<T: Transport> Conn<T> {
             // third of the 1 MiB uploads per second on io_uring.
             if buf.capacity() == buf.len() {
                 let step = buf.len().clamp(FIRST_STEP, RESERVE_STEP);
-                buf.reserve_exact((want - buf.len()).min(step));
+                let more = (want - buf.len()).min(step);
+                if let Some(old) = large::grow(&mut buf, more) {
+                    give_buffer(old);
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let (res, back) = match timeout(left, self.stream.recv_into(buf)).await {

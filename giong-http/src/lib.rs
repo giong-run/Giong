@@ -104,6 +104,7 @@ mod handoff;
 mod heap;
 #[cfg(any(test, fuzzing))]
 mod invariants;
+mod large;
 mod memlimit;
 mod memory;
 mod overload;
