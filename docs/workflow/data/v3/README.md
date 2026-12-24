@@ -9,6 +9,12 @@ and were merged into `main` by 2026-12-24 11:40, the 4 of the release bot left o
 The files are as for [v1](../v1/README.md): GitHub's answers trimmed (`*.json.gz`),
 `report.md`, `prs.csv`. `first-runs.tsv` and `burn-in.*` are from before the merge.
 
+The numbers on runs of every job, on what ran beside them and on runner hours were counted
+from `runs.json.gz` and `jobs.json.gz` by hand-written queries: a run of every job is a run
+of CI with at least 60 jobs that were not skipped, it lasts from its first job's creation to
+its last job's end, and Linux hours are the jobs with an `ubuntu` label between 2026-12-22
+11:37 and 2026-12-24 11:40.
+
 30 pull requests in two days is a small sample: a single slow one moves the 90th percentile.
 
 ## The goals

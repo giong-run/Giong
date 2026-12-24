@@ -184,10 +184,8 @@ def fetch(args):
 
     def jobs_of(r):
         try:
-            # Not 100 a page: of a run with 198 jobs GitHub answered the second such page
-            # with 502 every time (2026-12-24), and pages of 50 without fail.
             return r["id"], get_all(f"/repos/{REPO}/actions/runs/{r['id']}/jobs",
-                                    {"filter": "all", "per_page": 50}, "jobs")
+                                    {"filter": "all", "per_page": 100}, "jobs")
         except urllib.error.HTTPError:
             return r["id"], []
 
