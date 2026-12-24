@@ -371,9 +371,10 @@ impl Renewer {
         &self.shared.certificates
     }
 
-    /// Waits until every certificate is there and saved: at once when the state
-    /// directory had them, for ever while the authority refuses them
-    /// ([`status`](Self::status) says why). The server has to accept
+    /// Waits until every certificate is served, and saved unless saving failed:
+    /// at once when the state directory had them, for ever while the authority
+    /// refuses them. [`status`](Self::status) has the reason for both. The
+    /// server has to accept
     /// connections meanwhile, or the authority cannot check its names.
     ///
     /// Cancel safe.
@@ -1038,13 +1039,15 @@ impl Task {
         let names = entry.names.join(", ");
         if let Some(issued) = &entry.issued {
             if now >= latest(issued.not_before, issued.not_after) {
-                let left = issued.not_after.duration_since(now).unwrap_or_default();
+                let left = match issued.not_after.duration_since(now) {
+                    Ok(left) => format!("expires in {} hours", left.as_secs() / 3600),
+                    Err(_) => "has expired".to_owned(),
+                };
                 error = Error::new(
                     Code::AcmeExpiring,
                     format!(
-                        "the certificate for {names} expires in {} hours, and {failures} attempts \
-                         to renew it failed; the last one: {error}",
-                        left.as_secs() / 3600
+                        "the certificate for {names} {left}, and {failures} attempts to renew it \
+                         failed; the last one: {error}"
                     ),
                     "put right what the last error says. Clients refuse the server once the \
                      certificate has expired.",

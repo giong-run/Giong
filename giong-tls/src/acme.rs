@@ -14,6 +14,7 @@ pub(crate) mod order;
 
 use std::borrow::Cow;
 use std::io;
+use std::ops::Deref;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -156,17 +157,42 @@ fn checked_name(hello: &[u8]) -> Option<String> {
     }
 }
 
-/// Receives until the ClientHello that starts with `first` is whole. What
-/// it receives goes to `more`, for the handshake.
+/// The first bytes of a connection, read before its handshake starts.
+pub(crate) enum Start {
+    /// As the socket gave them.
+    Received(RecvBuf),
+    /// Joined, for a ClientHello that came in pieces.
+    Joined(Vec<u8>),
+}
+
+impl Deref for Start {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Received(buf) => buf,
+            Self::Joined(bytes) => bytes,
+        }
+    }
+}
+
+/// Receives until the ClientHello that starts with `first` is whole, and
+/// returns it with everything received, for the handshake.
+///
+/// Gives each receive buffer back before it waits for the next: a client
+/// that sends a byte at a time would hold thousands.
 pub(crate) async fn wait_for_hello(
     tcp: &TcpStream,
-    first: &RecvBuf,
-    more: &mut Vec<RecvBuf>,
+    first: RecvBuf,
     started: Instant,
     limit: Duration,
-) -> io::Result<Hello> {
-    let mut hello = read_hello(first);
-    let mut received = Vec::new();
+) -> io::Result<(Hello, Start)> {
+    let mut hello = read_hello(&first);
+    if hello != Hello::Incomplete {
+        return Ok((hello, Start::Received(first)));
+    }
+    let mut received = first.to_vec();
+    drop(first);
     while hello == Hello::Incomplete {
         let left = limit.saturating_sub(started.elapsed());
         let next = match timeout(left, tcp.recv()).await {
@@ -176,14 +202,11 @@ pub(crate) async fn wait_for_hello(
         if next.is_empty() {
             return Err(handshake_eof());
         }
-        if received.is_empty() {
-            received.extend_from_slice(first);
-        }
         received.extend_from_slice(&next);
-        more.push(next);
+        drop(next);
         hello = read_hello(&received);
     }
-    Ok(hello)
+    Ok((hello, Start::Joined(received)))
 }
 
 /// The configuration that answers `hello`, when it is a check of a name an

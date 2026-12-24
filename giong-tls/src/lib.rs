@@ -194,6 +194,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::mem;
 use std::net::Shutdown;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -917,7 +918,7 @@ impl TlsAcceptor {
                 .and_then(|c| User::server(c, records, self.vault.wanted()))
                 .map_err(tls_error)?;
             let stream = TlsStream::new(tcp, conn)
-                .handshake(self.handshake_timeout, Duration::ZERO, None, Vec::new())
+                .handshake(self.handshake_timeout, Duration::ZERO, None)
                 .await?;
             return vault_checked(stream, self.vault);
         };
@@ -931,13 +932,12 @@ impl TlsAcceptor {
         if first.is_empty() {
             return Err(handshake_eof());
         }
-        let mut more = Vec::new();
-        let check = match kept {
-            None => None,
+        let (check, first) = match kept {
+            None => (None, acme::Start::Received(first)),
             Some(kept) => {
                 let limit = self.handshake_timeout;
-                let hello = acme::wait_for_hello(&tcp, &first, &mut more, started, limit).await?;
-                acme::config_for(kept, &hello)?
+                let (hello, first) = acme::wait_for_hello(&tcp, first, started, limit).await?;
+                (acme::config_for(kept, &hello)?, first)
             }
         };
         let config = check.unwrap_or_else(|| self.config_for(&first));
@@ -946,7 +946,7 @@ impl TlsAcceptor {
             .and_then(|c| User::server(c, records, self.vault.wanted()))
             .map_err(tls_error)?;
         let stream = TlsStream::new(tcp, conn)
-            .handshake(self.handshake_timeout, started.elapsed(), Some(first), more)
+            .handshake(self.handshake_timeout, started.elapsed(), Some(first))
             .await?;
         vault_checked(stream, self.vault)
     }
@@ -1245,7 +1245,7 @@ impl TlsConnector {
         #[cfg(feature = "unstable-grants")]
         stream.named.set(named);
         let stream = stream
-            .handshake(self.handshake_timeout, Duration::ZERO, None, Vec::new())
+            .handshake(self.handshake_timeout, Duration::ZERO, None)
             .await?;
         vault_checked(stream, self.vault)
     }
@@ -1806,15 +1806,11 @@ impl TlsStream {
         self,
         limit: Duration,
         spent: Duration,
-        first: Option<giong::RecvBuf>,
-        more: Vec<giong::RecvBuf>,
+        first: Option<acme::Start>,
     ) -> io::Result<Self> {
         let handshake = async {
             if let Some(first) = first {
                 self.absorb(first).await?;
-            }
-            for next in more {
-                self.absorb(next).await?;
             }
             while self.conn().is_handshaking() {
                 self.flush_tls().await?;
@@ -2164,7 +2160,7 @@ impl TlsStream {
     /// Decrypts a received `chunk` into `plain`, and sends whatever the
     /// protocol wants to send in response (unless it may wait, see
     /// [`hold_output`](Self::hold_output)).
-    async fn absorb(&self, chunk: giong::RecvBuf) -> io::Result<()> {
+    async fn absorb(&self, chunk: impl Deref<Target = [u8]>) -> io::Result<()> {
         if chunk.is_empty() {
             self.eof.set(true);
             return Ok(());
@@ -2182,7 +2178,7 @@ impl TlsStream {
 
     /// Decrypts a received `chunk` into `plain` (the end of the stream if it
     /// is empty), and gives the chunk back.
-    fn decrypt(&self, chunk: giong::RecvBuf) -> io::Result<()> {
+    fn decrypt(&self, chunk: impl Deref<Target = [u8]>) -> io::Result<()> {
         if chunk.is_empty() {
             self.eof.set(true);
             return Ok(());
