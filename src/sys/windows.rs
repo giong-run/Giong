@@ -157,6 +157,14 @@ pub(crate) fn is_char_device(handle: std::os::windows::io::RawHandle) -> bool {
     unsafe { GetFileType(handle) == FILE_TYPE_CHAR }
 }
 
+/// Whether `handle` is a file on a disk (or a network share), not a pipe or
+/// a device: its reads end on their own.
+pub(crate) fn is_disk_file(handle: std::os::windows::io::RawHandle) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+    // SAFETY: only asks about a handle the caller owns.
+    unsafe { GetFileType(handle) == FILE_TYPE_DISK }
+}
+
 /// `CreateFileW` flag: the file is opened for overlapped I/O.
 pub(crate) const FILE_FLAG_OVERLAPPED: u32 =
     windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;

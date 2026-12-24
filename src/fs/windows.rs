@@ -915,7 +915,9 @@ impl Root {
     /// Cancel safe for a regular file: if the future is dropped, nothing
     /// changes and the file is closed.
     pub async fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
-        read_all(self.open(path).await?).await
+        let options = OpenOptions::new().read(true);
+        let open = self.opening(path.as_ref(), Want::File(options))?;
+        read_opened(blocking(move || read_small(open()?)).await?).await
     }
 
     /// Size, type and modification time of what is at `path` beneath the
@@ -957,6 +959,15 @@ impl Root {
 
     /// What is at `path` beneath the root, opened for `want`.
     async fn open_beneath(&self, path: &Path, want: Want) -> io::Result<std::fs::File> {
+        blocking(self.opening(path, want)?).await
+    }
+
+    /// The call that opens `path` beneath the root, for a blocking thread.
+    fn opening(
+        &self,
+        path: &Path,
+        want: Want,
+    ) -> io::Result<impl FnOnce() -> io::Result<std::fs::File> + Send + 'static> {
         use std::path::Component;
         let mut parts = Vec::new();
         for part in owned_path(path)?.components() {
@@ -973,7 +984,7 @@ impl Root {
         }
         let full = Arc::clone(&self.full);
         let (root, rel) = (self.path.clone(), path.to_path_buf());
-        blocking(move || walk_beneath(&full, &parts, &want, &root, &rel)).await
+        Ok(move || walk_beneath(&full, &parts, &want, &root, &rel))
     }
 }
 
@@ -1193,7 +1204,63 @@ pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 /// Cancel safe: if the future is dropped, nothing changes and the file is
 /// closed.
 pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    read_all(File::open(path).await?).await
+    let path = owned_path(path.as_ref())?;
+    let options = OpenOptions::new().read(true).std_options(0);
+    read_opened(blocking(move || read_small(options.open(path)?)).await?).await
+}
+
+/// The largest file read whole by the blocking thread that opens it. The
+/// open waits for a blocking thread anyway, and so does the close: a small
+/// file read there too makes one trip instead of three. Past this size the
+/// reads go through the completion port, where a dropped future stops them.
+const READ_AT_ONCE: usize = 1 << 20;
+
+/// A file opened to be read whole.
+enum Opened {
+    /// It was small: its contents.
+    Read(Vec<u8>),
+    /// Still to be read.
+    Unread(std::fs::File),
+}
+
+/// Reads `file`, open for overlapped I/O, on this thread if it is small.
+fn read_small(file: std::fs::File) -> io::Result<Opened> {
+    // A read of a pipe or a console could wait for as long as its other
+    // side likes.
+    if !sys::is_disk_file(file.as_raw_handle()) {
+        return Ok(Opened::Unread(file));
+    }
+    let hint = file.metadata().map_or(u64::MAX, |m| m.len());
+    let mut data = Vec::new();
+    match usize::try_from(hint) {
+        Ok(len) if len <= READ_AT_ONCE => reserve(&mut data, len + 1)?,
+        _ => return Ok(Opened::Unread(file)),
+    }
+    loop {
+        if data.len() > READ_AT_ONCE {
+            // It grew meanwhile.
+            return Ok(Opened::Unread(file));
+        }
+        if data.len() == data.capacity() {
+            reserve(&mut data, READ_AT_ONCE)?;
+        }
+        let (at, free) = (data.len() as u64, data.spare_capacity_mut());
+        let room = free.len().min(i32::MAX as usize) as u32;
+        // SAFETY: `free` is writable for its length.
+        let n = unsafe { sys::read_at(file.as_raw_handle(), free.as_mut_ptr().cast(), room, at) }?;
+        if n == 0 {
+            return Ok(Opened::Read(data));
+        }
+        // SAFETY: the kernel wrote `n` more bytes.
+        unsafe { data.set_len(data.len() + n) };
+    }
+}
+
+async fn read_opened(opened: Opened) -> io::Result<Vec<u8>> {
+    match opened {
+        Opened::Read(data) => Ok(data),
+        Opened::Unread(file) => read_all(File::from_std_opened(file, Writes::None)).await,
+    }
 }
 
 /// The whole of `file`, from its start.
