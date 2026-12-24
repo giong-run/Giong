@@ -872,7 +872,7 @@ impl Server {
     /// connection also gives back its record keys, built again for its next
     /// request). An HTTP/2 connection parks once none of its streams is
     /// open, and keeps its header compression tables and flow-control
-    /// windows too: @PLAIN@ bytes instead of 2.4 KiB, and @TLS@ KiB instead of
+    /// windows too: 350 bytes instead of 2.4 KiB, and 1.8 KiB instead of
     /// 3.7 KiB over TLS. When the client sends its next request (or closes),
     /// a new task serves the connection as the old one would have. An
     /// HTTP/2 connection whose client came back within 8 times

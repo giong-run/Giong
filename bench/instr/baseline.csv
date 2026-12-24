@@ -597,6 +597,18 @@
 # #1113 10, 6, 18 and 7 to conn-churn. epoll: #1051 +48 on conn-churn (stated
 # there), then #1059 -18 and #1104 -71; #1059 -24 and #1104 +8 on tcp-echo.
 # No step is waste to take back.
+# The idle-h2 and idle-h2-tls heap rows: idle HTTP/2 connections park
+# (changelog.d/perf-h2-park.md, bench/results/h2-park/). scripts/instr.py check
+# on the change, 3 rounds alike, a 4-vCPU cloud VM (Linux 6.18). idle-h2 is
+# measured after 200 ms, before it parks: the connection's task borrows its
+# configuration instead of a copy of it. idle-h2-tls waits 2.5 s now, as
+# idle-https does, and measures parked connections. Its resident set does
+# not fall in this program (TLS sessions lie between the freed tasks);
+# in a server of its own it does (3.70 -> 1.82 KiB, same directory).
+#   idle-h2 heap: io_uring 2278.0 -> 2127.1 (-6.6%)
+#                 epoll 2238.1 -> 2077.6 (-7.2%)
+#   idle-h2-tls heap: io_uring 3241.9 -> 1047.9 (-67.7%)
+#                     epoll 3202.7 -> 1096.4 (-65.8%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
@@ -639,13 +651,13 @@ io_uring,mysql-query,allocations,23.000,1
 io_uring,idle-http1,heap_bytes,1023.7,1
 io_uring,idle-http1,rss_bytes,1122.3,10
 io_uring,idle-http1,allocations,2.030,1
-io_uring,idle-h2,heap_bytes,2278.0,1
+io_uring,idle-h2,heap_bytes,2127.1,1
 io_uring,idle-h2,rss_bytes,2506.8,10
 io_uring,idle-h2,allocations,22.040,1
 io_uring,idle-https,heap_bytes,903.2,1
 io_uring,idle-https,rss_bytes,3882.9,10
 io_uring,idle-https,allocations,123.500,1
-io_uring,idle-h2-tls,heap_bytes,3241.9,1
+io_uring,idle-h2-tls,heap_bytes,1047.9,1
 io_uring,idle-h2-tls,rss_bytes,4682.8,10
 io_uring,idle-h2-tls,allocations,141.480,1
 epoll,spawn,instructions,857.1,1
@@ -689,12 +701,12 @@ epoll,mysql-query,allocations,23.000,1
 epoll,idle-http1,heap_bytes,1080.1,1
 epoll,idle-http1,rss_bytes,1177.6,10
 epoll,idle-http1,allocations,2.030,1
-epoll,idle-h2,heap_bytes,2238.1,1
+epoll,idle-h2,heap_bytes,2077.6,1
 epoll,idle-h2,rss_bytes,2418.7,10
 epoll,idle-h2,allocations,21.030,1
 epoll,idle-https,heap_bytes,960.0,1
 epoll,idle-https,rss_bytes,3708.9,10
 epoll,idle-https,allocations,122.400,1
-epoll,idle-h2-tls,heap_bytes,3202.7,1
+epoll,idle-h2-tls,heap_bytes,1096.4,1
 epoll,idle-h2-tls,rss_bytes,4401.6,10
 epoll,idle-h2-tls,allocations,140.430,1
