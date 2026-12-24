@@ -1,4 +1,5 @@
-//! Connection IDs that name the worker owning the connection.
+//! Connection IDs that name the endpoint owning the connection: its worker,
+//! and its place among the endpoints that worker has at the address.
 //!
 //! The kernel spreads datagrams over the workers' sockets by a hash of the
 //! sender's address. When a client changes address (NAT rebinding, moving
@@ -6,13 +7,17 @@
 //! connection ID a server worker issues carries that worker's index at a
 //! fixed place, so the packet can be steered back without a shared table:
 //! first by forwarding between workers, later by a `SO_REUSEPORT` eBPF
-//! program that reads the same bytes (see DESIGN.md).
+//! program that reads the same bytes (see DESIGN.md). A service that binds
+//! its new endpoint before it drops the old one has two on a worker for a
+//! while, and the kernel spreads the old one's clients over both sockets:
+//! the place tells them apart.
 //!
 //! Layout of the 8-byte IDs issued here (in the spirit of QUIC-LB,
 //! draft-ietf-quic-load-balancers): byte 0 holds 2 bits of configuration
-//! rotation and 6 random bits; bytes 1-2 the worker index, big-endian;
-//! bytes 3-7 random. The worker index is visible on the wire: what it tells
-//! an observer is which core of the server, not which client.
+//! rotation and the place, almost always 0; bytes 1-2 the worker index,
+//! big-endian; bytes 3-7 random. Worker and place are visible on the wire:
+//! what they tell an observer is which core of the server, not which
+//! client.
 
 /// Length of the connection IDs a giong server issues.
 pub const LEN: usize = 8;
@@ -21,21 +26,36 @@ pub const LEN: usize = 8;
 /// QUIC-LB for IDs that carry no routing information.
 pub const ROTATION: u8 = 0;
 
-/// A connection ID for `worker`, filled from `random` (8 bytes from a
+/// The endpoint a connection ID names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Home {
+    pub worker: u16,
+    /// Among the endpoints the worker has at the address, below
+    /// [`PLACES`].
+    pub place: u8,
+}
+
+/// Places an ID can name.
+pub const PLACES: u8 = 64;
+
+/// A connection ID of `home`'s, filled from `random` (8 bytes from a
 /// cryptographic generator).
-pub fn issue(worker: u16, random: [u8; LEN]) -> [u8; LEN] {
+pub fn issue(home: Home, random: [u8; LEN]) -> [u8; LEN] {
     let mut id = random;
-    id[0] = (ROTATION << 6) | (random[0] & 0x3f);
-    id[1..3].copy_from_slice(&worker.to_be_bytes());
+    id[0] = (ROTATION << 6) | (home.place & (PLACES - 1));
+    id[1..3].copy_from_slice(&home.worker.to_be_bytes());
     id
 }
 
-/// The worker that issued `dcid`, if it is one of ours.
-pub fn worker_of(dcid: &[u8]) -> Option<u16> {
+/// The endpoint that issued `dcid`, if it is one of ours.
+pub fn home_of(dcid: &[u8]) -> Option<Home> {
     if dcid.len() != LEN || dcid[0] >> 6 != ROTATION {
         return None;
     }
-    Some(u16::from_be_bytes([dcid[1], dcid[2]]))
+    Some(Home {
+        worker: u16::from_be_bytes([dcid[1], dcid[2]]),
+        place: dcid[0] & (PLACES - 1),
+    })
 }
 
 /// The destination connection ID of a packet with a long header (RFC 9000,
@@ -49,16 +69,16 @@ pub fn long_dcid(datagram: &[u8]) -> Option<&[u8]> {
     datagram.get(6..6 + len)
 }
 
-/// The worker a datagram belongs to, when it is another than `me`: the
+/// The endpoint a datagram belongs to, when it is another than `me`: the
 /// one named by the connection ID of a packet with a short header.
-pub fn owner(datagram: &[u8], me: u16) -> Option<u16> {
+pub fn owner(datagram: &[u8], me: Home) -> Option<Home> {
     // A long header stays. The fixed bit is not looked at: a peer that
     // was told it may (RFC 9287) sends short headers without it.
     if datagram.first()? & 0x80 != 0 {
         return None;
     }
-    let worker = worker_of(datagram.get(1..1 + LEN)?)?;
-    (worker != me).then_some(worker)
+    let home = home_of(datagram.get(1..1 + LEN)?)?;
+    (home != me).then_some(home)
 }
 
 /// A connection ID of any length QUIC allows (0 to 20 bytes), held inline:
@@ -119,10 +139,14 @@ mod tests {
     #[test]
     fn the_destination_id_of_a_long_header_is_read() {
         let mut initial = vec![0xc0, 0, 0, 0, 1, 8];
-        initial.extend_from_slice(&issue(3, [9; 8]));
+        let home = Home {
+            worker: 3,
+            place: 1,
+        };
+        initial.extend_from_slice(&issue(home, [9; 8]));
         initial.extend_from_slice(&[0; 30]);
         assert_eq!(long_dcid(&initial), Some(&initial[6..14]));
-        assert_eq!(worker_of(long_dcid(&initial).unwrap()), Some(3));
+        assert_eq!(home_of(long_dcid(&initial).unwrap()), Some(home));
         // A short header, or one cut before its ID ends: none.
         assert_eq!(long_dcid(&[0x40, 1, 2, 3, 4, 5, 6]), None);
         assert_eq!(long_dcid(&initial[..10]), None);
@@ -130,15 +154,20 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_comes_back_from_the_id() {
-        for (w, r) in [(0u16, [0xff; 8]), (7, [0x12; 8]), (u16::MAX, [0; 8])] {
-            let id = issue(w, r);
-            assert_eq!(worker_of(&id), Some(w));
+    fn the_endpoint_comes_back_from_the_id() {
+        for (worker, place, random) in [
+            (0u16, 0u8, [0xff; 8]),
+            (7, 2, [0x12; 8]),
+            (u16::MAX, PLACES - 1, [0; 8]),
+        ] {
+            let home = Home { worker, place };
+            let id = issue(home, random);
+            assert_eq!(home_of(&id), Some(home));
             assert_eq!(id[0] >> 6, ROTATION);
-            assert_eq!(&id[3..], &r[3..]);
+            assert_eq!(&id[3..], &random[3..]);
         }
-        assert_eq!(worker_of(&[0; 7]), None);
-        assert_eq!(worker_of(&[0xc0, 0, 1, 0, 0, 0, 0, 0]), None);
+        assert_eq!(home_of(&[0; 7]), None);
+        assert_eq!(home_of(&[0xc0, 0, 1, 0, 0, 0, 0, 0]), None);
     }
 
     #[test]

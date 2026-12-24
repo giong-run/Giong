@@ -69,7 +69,8 @@ pub use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 pub use rustls;
 
 /// A QUIC endpoint on the current giong worker: a UDP socket and the
-/// connections on it. Dropping it refuses new connections; existing ones
+/// connections on it. Dropping it refuses new connections, or leaves them
+/// to another open endpoint on its address if there is one; existing ones
 /// carry on until they close.
 pub struct Endpoint {
     sh: Engine,
