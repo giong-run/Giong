@@ -603,6 +603,12 @@ fn not_about_the_driver(overview: &Value) -> Vec<&str> {
 #[test]
 fn profile_finds_the_busy_task() {
     with_service(open(), |addr, handle| {
+        // One that hardly runs, to tell the busy one from.
+        let light = handle.spawn_on(0, || async {
+            loop {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         let line = line!() + 1;
         let busy = handle.spawn_on(0, || async {
             loop {
@@ -631,6 +637,7 @@ fn profile_finds_the_busy_task() {
         assert!(p["duration_ms"].as_f64().unwrap() >= 300.0);
         assert!(!handle.is_profiling(), "profiling is turned off again");
         busy.abort();
+        light.abort();
 
         // Bad arguments are the tool's error, for the agent to fix.
         let reply = rpc(
@@ -1569,38 +1576,59 @@ fn load(
 /// A machine that stands still while a window is measured adds time that
 /// nothing in the service took, and the answer rightly says so (#1107: on a
 /// macOS runner the slowest requests took 390 ms, 80 of them behind a hold).
-/// A thread that only sleeps is late when the machine is: a window with a
-/// wrong answer is measured again if that thread was late in it, twenty times
-/// at most. (On a processor taken away for half of the time, six windows in
+/// A thread that only sleeps is late when the machine is, and Linux counts how
+/// long each thread waited for a processor ([`waited_for_a_cpu`]): a window
+/// with a wrong answer is measured again if one of the two says so, twenty
+/// times at most. (On a processor taken away for half of the time, six windows in
 /// ten have a wrong answer.)
 fn on_a_running_machine(
     mut measure: impl FnMut() -> Value,
     right: impl Fn(&Value) -> Result<(), &'static str>,
 ) -> Value {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::sync::{Arc, Mutex};
-    let late = Arc::new(Mutex::new(Duration::ZERO));
+    use std::sync::{mpsc, Arc};
     let stop = Arc::new(AtomicBool::new(false));
+    // How late the thread was, after every sleep. The next one counts from
+    // the end of the last: the machine can stop between the two as well.
+    let (tell, slept) = mpsc::channel();
     let witness = {
-        let (late, stop) = (late.clone(), stop.clone());
+        let stop = stop.clone();
         thread::spawn(move || {
             const TICK: Duration = Duration::from_millis(10);
+            let mut from = Instant::now();
             while !stop.load(Relaxed) {
-                let begun = Instant::now();
                 thread::sleep(TICK);
-                let over = begun.elapsed().saturating_sub(TICK);
-                let mut late = late.lock().unwrap();
-                *late = over.max(*late);
+                let to = Instant::now();
+                let over = (to - from).saturating_sub(TICK);
+                let _ = tell.send((from, to, over));
+                from = to;
             }
         })
     };
     let mut windows = 0;
     let (answer, found) = loop {
         windows += 1;
-        *late.lock().unwrap() = Duration::ZERO;
+        let waited = waited_for_a_cpu();
+        let begun = Instant::now();
         let answer = measure();
-        let late = *late.lock().unwrap();
+        let ended = Instant::now();
         let found = right(&answer);
+        // Up to the first sleep that began after the window: one the window
+        // ended in may not be over, and is the late one if the machine
+        // stood still at the end.
+        let mut late = Duration::ZERO;
+        for (from, to, over) in &slept {
+            if from > ended {
+                break;
+            }
+            if to > begun {
+                late = late.max(over);
+            }
+        }
+        for (thread, wait) in waited_for_a_cpu() {
+            let before = waited.get(&thread).copied().unwrap_or_default();
+            late = late.max(wait.saturating_sub(before));
+        }
         // A quarter of the shortest wait or hold these tests look for: less
         // cannot outweigh it.
         if found.is_ok() || late <= Duration::from_millis(8) || windows == 20 {
@@ -1614,6 +1642,24 @@ fn on_a_running_machine(
         panic!("{wrong}: {answer}");
     }
     answer
+}
+
+/// How long each thread of this process has waited for a processor so far.
+/// When something else takes the processor, a thread that mostly sleeps still
+/// gets its turn within 2 ms while one that is always busy gets none for
+/// 300 ms: only this shows it. Empty where the system does not say.
+fn waited_for_a_cpu() -> std::collections::HashMap<std::ffi::OsString, Duration> {
+    let threads = std::fs::read_dir("/proc/self/task");
+    let waited = |thread: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+        let ns = stat.split(' ').nth(1)?.parse().ok()?;
+        Some((thread.file_name(), Duration::from_nanos(ns)))
+    };
+    threads
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| waited(thread.ok()?))
+        .collect()
 }
 
 /// A one-worker service answering HTTP/1.1 with `handler` on a loopback
