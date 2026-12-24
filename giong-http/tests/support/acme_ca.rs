@@ -35,6 +35,8 @@ pub struct Behaviour {
     pub life: Duration,
     /// How much of that has passed when they are issued.
     pub age: Duration,
+    /// Leaves the last name of an order out of its certificate.
+    pub forgets_a_name: bool,
     /// Answers with this instead, for paths that start with the text.
     pub instead: Vec<(&'static str, u16, String)>,
     /// ... once this many certificates have been issued.
@@ -375,7 +377,10 @@ fn served(
             let csr = from_base64url(payload["csr"].as_str().unwrap()).unwrap();
             let order = &state.orders[n];
             assert!(order.checks.iter().all(|c| c.0 == "valid"));
-            let names = order.names.clone();
+            let mut names = order.names.clone();
+            if state.behaviour.forgets_a_name {
+                names.pop();
+            }
             let serial = state.issued.len() + 1;
             let life = match state.behaviour.life {
                 Duration::ZERO => 90 * DAY,

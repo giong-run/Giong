@@ -435,6 +435,77 @@ fn a_new_name_is_added_without_a_gap() {
     let site = Site::start(more);
     assert_eq!(site.shown(), shown);
     assert_eq!(site.renewer.status()[1].expires, None);
+    drop(site);
+    // Also when the names are other ones and share only some with it.
+    let other = Acme::new(&ca.directory(), &dir.0)
+        .certificate(&["example.com", "new.example.com"])
+        .agree_to_terms()
+        .tls(ca.connector());
+    let site = Site::start(other);
+    assert_eq!(site.shown(), shown);
+    assert_eq!(site.status().expires, None);
+}
+
+#[test]
+fn a_certificate_that_is_not_what_was_asked_for_is_never_served() {
+    let expired = Behaviour {
+        life: DAY,
+        age: 2 * DAY,
+        ..Behaviour::default()
+    };
+    let lacks_a_name = Behaviour {
+        forgets_a_name: true,
+        ..Behaviour::default()
+    };
+    for (what, behaviour) in [("expired", expired), ("lacks a name", lacks_a_name)] {
+        let ca = Ca::start(behaviour);
+        let dir = Dir::new();
+        let site = Site::known_to(&ca, acme(&ca, &dir));
+        wait_until(what, || {
+            site.status().failures == 1 || site.status().expires.is_some()
+        });
+        assert_eq!(ca.issued(), 1, "{what}");
+        assert!(site.renewer.certificates().is_empty(), "{what}");
+        let error = site.status().last_error.unwrap();
+        assert!(error.contains("cannot be used"), "{what}: {error}");
+        // Neither kept, nor taken up again by the next attempt.
+        assert_eq!(dir.certificate(), None, "{what}");
+        assert!(dir.files("order-").is_empty(), "{what}");
+    }
+}
+
+/// While the server orders its first certificate, another process puts the
+/// second in place: it is taken from the store, not ordered.
+#[test]
+fn what_another_process_has_done_just_before_is_not_done_again() {
+    let ca = Ca::start(Behaviour::default());
+    let second: &[&str] = &["second.example.com"];
+    let theirs = Dir::new();
+    let site = Site::known_to(
+        &ca,
+        Acme::new(&ca.directory(), &theirs.0)
+            .certificate(second)
+            .agree_to_terms()
+            .tls(ca.connector()),
+    );
+    site.ready();
+    let shown = look(site.port, second[0], &[b"h2"]).unwrap();
+    drop(site);
+
+    let dir = Dir::new();
+    let mut files = theirs.files("cert-");
+    let to = dir.0.clone();
+    ca.change(|b| {
+        b.before = Some(Box::new(move |_| {
+            for file in files.drain(..) {
+                std::fs::copy(&file, to.join(file.file_name().unwrap())).unwrap();
+            }
+        }));
+    });
+    let site = Site::known_to(&ca, acme(&ca, &dir).certificate(second));
+    site.ready();
+    assert_eq!(look(site.port, second[0], &[b"h2"]).unwrap(), shown);
+    assert_eq!(ca.orders().len(), 2);
 }
 
 #[test]
