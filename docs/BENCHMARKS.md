@@ -1082,10 +1082,13 @@ Where giong is behind:
 - **Small files read by a single task**: 4 to 5% fewer a second.
 - **Against 1.6.36**, one case is slower on some machines: JSON over 256 connections to the
   bare server lost 15 and 17% on two of 16 machines, both with an EPYC 7763 (still 16 to 18%
-  more than Tokio), and gained 3 to 18% on the other 14. The load generator's threads sleep
-  until the next answer comes, and there the server more often pays for waking them. With load
-  threads that never sleep, this version serves 12% more on that same machine, and 5 to 12%
-  more on all eight that ran it. With `giong-http` the same load gained 2 to 25% on all 16.
+  more than Tokio), and gained 3 to 18% on the other 14. With `giong-http` it gained 2 to 25%
+  on all 16. On those two machines both versions run at one of two speeds, about 145 and
+  about 122 thousand a second: 1.6.36 took the slow one in one round of nine, this version in
+  eight. Most likely the difference is what the server pays for waking the load generator,
+  whose threads sleep until the next answer comes: with load threads that never sleep, this
+  version serves 12% more on the machine of the two that ran it, and 5 to 12% more on all
+  eight that did. The wake-ups themselves were not counted.
 
 Reproduce with `bench/windows.sh`; the raw data, with two CPUs too, is in
 [`bench/results/windows`](../bench/results/windows).
