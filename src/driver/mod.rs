@@ -575,9 +575,10 @@ pub(crate) enum Io {
         in_worker: bool,
     },
     /// Runs `job` on a blocking thread: the file operations Windows has no
-    /// overlapped form of (opens, metadata, renames, directory listings).
-    /// The result is what [`BlockingJob::run`] returns.
-    #[cfg(windows)]
+    /// overlapped form of (opens, metadata, renames, directory listings),
+    /// and on kqueue a whole file read or written in one go. The result is
+    /// what [`BlockingJob::run`] returns.
+    #[cfg(any(windows, target_os = "macos", giong_libkqueue))]
     Blocking { job: *mut dyn BlockingJob },
     /// `TransmitFile`: sends `len` bytes of `file` from `offset` on the
     /// stream socket `fd`, straight from the system's file cache.
@@ -603,9 +604,10 @@ pub(crate) enum ProbeKind {
 /// What an [`Io::Blocking`] runs. It lives in the operation's resources, so
 /// the driver keeps it until the job has reported, and only the blocking
 /// thread touches it in between.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", giong_libkqueue))]
 pub(crate) trait BlockingJob: Send {
-    /// Does the work; 0 or more on success, a negated error code on failure.
+    /// Does the work; 0 or more on success (on Unix a descriptor, which is
+    /// closed if nobody takes it), a negated error code on failure.
     fn run(&mut self) -> i32;
 }
 
@@ -624,6 +626,10 @@ impl Io {
         }
         #[cfg(target_os = "linux")]
         if matches!(self, Io::Probe { .. }) {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        if matches!(self, Io::Blocking { .. }) {
             return true;
         }
         matches!(self, Io::OpenAt { .. })

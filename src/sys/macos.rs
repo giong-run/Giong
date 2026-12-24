@@ -220,12 +220,18 @@ fn accepted_nonblocking(fd: RawFd) -> io::Result<()> {
     set_nonblocking(fd)
 }
 
+/// The most bytes one transfer asks for: more fails with `EINVAL` on macOS,
+/// where Linux transfers what it can. A little less, as in std, so that it
+/// stays a whole number of pages.
+const TRANSFER_MAX: usize = i32::MAX as usize & !0xffff;
+
 /// `pread(2)`.
 ///
 /// # Safety
 ///
 /// `buf` must be valid for `len` bytes of writes.
 pub(crate) unsafe fn pread(fd: RawFd, buf: *mut u8, len: usize, offset: u64) -> isize {
+    let len = len.min(TRANSFER_MAX);
     no_offsets_on_a_terminal(fd, libc::pread(fd, buf.cast(), len, offset as libc::off_t))
 }
 
@@ -257,6 +263,7 @@ fn no_offsets_on_a_terminal(fd: RawFd, res: isize) -> isize {
 ///
 /// `buf` must be valid for `len` bytes of reads.
 pub(crate) unsafe fn pwrite(fd: RawFd, buf: *const u8, len: usize, offset: u64) -> isize {
+    let len = len.min(TRANSFER_MAX);
     // Linux's pwrite appends on an `O_APPEND` descriptor whatever the
     // offset, which `OpenOptions::append` promises; macOS writes at the
     // offset. So an append-mode file is written with write(2).

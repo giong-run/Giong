@@ -67,6 +67,10 @@ pub(crate) trait Poller: Sized {
     /// involuntary context switch (about 20 µs on the CI runners), while an
     /// `epoll_wait` that finds nothing is cheap, so epoll keeps looking.
     const SKIP_EMPTY_POLL: bool;
+    /// The worker's wake-up ([`waker`](Self::waker)) needs no descriptor and
+    /// no draining, so the blocking threads ring it too, and not a bell of
+    /// their own.
+    const WAKES_WITHOUT_DRAIN: bool = false;
     /// Creates the event queue.
     fn new() -> io::Result<Self>;
     /// Times short waits exactly, without the kernel's timer slack (see
@@ -740,6 +744,8 @@ unsafe fn run_blocking(io: Io) -> i32 {
             retry(|| libc::openat(libc::AT_FDCWD, path, flags, mode) as isize)
         }
         Io::OpenBeneath { dir, path, how } => retry(|| sys::open_beneath(dir, path, &*how)),
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        Io::Blocking { job } => (*job).run(),
         // Only a ring is probed (sandbox::seal).
         #[cfg(target_os = "linux")]
         Io::Probe { .. } => -libc::ENOSYS,
@@ -834,7 +840,10 @@ impl<P: Poller> Readiness<P> {
     pub(crate) fn new(pool: Rc<BufPool>) -> io::Result<Self> {
         let poller = P::new()?;
         let wake = poller.waker()?;
-        let completions = Completions::new()?;
+        let completions = match P::WAKES_WITHOUT_DRAIN {
+            true => Completions::ringing(wake.clone()),
+            false => Completions::new()?,
+        };
         let driver = Self {
             poller,
             pool,
@@ -856,7 +865,9 @@ impl<P: Poller> Readiness<P> {
             #[cfg(any(target_os = "macos", giong_inject_enobufs))]
             retries: nobufs::Retries::default(),
         };
-        driver.poller.watch(driver.completions.fd(), DONE)?;
+        if let Some(fd) = driver.completions.fd() {
+            driver.poller.watch(fd, DONE)?;
+        }
         Ok(driver)
     }
 
@@ -1475,6 +1486,8 @@ impl<P: Poller> Readiness<P> {
             }
             #[cfg(target_os = "linux")]
             Io::Probe { .. } => true,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Io::Blocking { .. } => true,
             Io::OpenAt { .. }
             | Io::OpenBeneath { .. }
             | Io::Statx { .. }
@@ -3242,12 +3255,14 @@ mod tests {
             let Start::Submitted(key) = driver.start(&Io::Writable { fd }, waker) else {
                 panic!("writable with no room");
             };
-            assert_eq!(driver.wait_events(Some(Duration::ZERO)), 0);
+            // The kernel may still move what it took to the peer's side,
+            // which makes room too; reading it all makes sure of it.
             while sent > 0 {
                 sent -= peer.read(&mut buf).unwrap();
             }
-            driver.park(Park::Wait(Some(Duration::from_secs(10))));
-            assert!(driver.poll_op(key, waker).is_ready());
+            while driver.poll_op(key, waker).is_pending() {
+                driver.park(Park::Wait(Some(Duration::from_secs(10))));
+            }
         }
         driver.forget(fd);
     }

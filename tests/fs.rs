@@ -187,6 +187,112 @@ fn large_files_survive_byte_for_byte() {
     });
 }
 
+/// Whole reads and writes around the size where the kqueue driver stops
+/// doing a file in one job and goes on read by read.
+#[test]
+fn whole_files_of_every_size_survive() {
+    let dir = TempDir::new("sizes");
+    let path = dir.0.join("file");
+    giong::block_on(async {
+        const EDGE: usize = 1 << 20;
+        for len in [
+            0,
+            1,
+            4095,
+            4096,
+            4097,
+            EDGE - 1,
+            EDGE,
+            EDGE + 1,
+            3 * EDGE + 7,
+        ] {
+            let data = payload(len, len as u64);
+            fs::write(&path, data.clone()).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == data, "written: {len}");
+            assert!(fs::read(&path).await.unwrap() == data, "read: {len}");
+        }
+        // Emptied, not written over.
+        fs::write(&path, "short").await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"short");
+        let missing = fs::read(dir.0.join("none")).await.unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        let nowhere = fs::write(dir.0.join("no/file"), "x").await.unwrap_err();
+        assert_eq!(nowhere.kind(), ErrorKind::NotFound);
+        let directory = fs::read(&dir.0).await.unwrap_err();
+        assert!(directory.raw_os_error().is_some(), "{directory}");
+    });
+}
+
+/// A named pipe has no offsets and no length: read whole it gives what
+/// comes until its writer has gone, and it can be written whole.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_read_and_written_whole() {
+    let dir = TempDir::new("fifo");
+    let path = dir.0.join("fifo");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let data = payload(300_000, 7);
+    let (from, sent) = (path.clone(), data.clone());
+    let writer = std::thread::spawn(move || std::fs::write(from, sent).unwrap());
+    let read = giong::block_on(timeout(Duration::from_secs(20), fs::read(&path)));
+    assert!(read.expect("read to the end").unwrap() == data);
+    writer.join().unwrap();
+
+    let from = path.clone();
+    let reader = std::thread::spawn(move || std::fs::read(from).unwrap());
+    let written = giong::block_on(timeout(
+        Duration::from_secs(20),
+        fs::write(&path, data.clone()),
+    ));
+    written.expect("written to the end").unwrap();
+    assert!(reader.join().unwrap() == data);
+}
+
+/// A read with more room than one system call takes (macOS refuses more
+/// than 2 GiB) reads what is there.
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[test]
+fn a_read_into_a_buffer_of_more_than_two_gibibytes_reads_what_is_there() {
+    let dir = TempDir::new("room");
+    let path = dir.0.join("file");
+    std::fs::write(&path, "abc").unwrap();
+    giong::block_on(async {
+        let mut buf = Vec::new();
+        // Address space only: the pages are never touched.
+        if buf.try_reserve_exact(3 << 30).is_err() {
+            return;
+        }
+        let file = File::open(&path).await.unwrap();
+        let (res, buf) = file.read_at(buf, 0).await;
+        assert_eq!((res.unwrap(), &buf[..]), (3, &b"abc"[..]));
+    });
+}
+
+/// Whole reads given up at any point leave no descriptor behind.
+#[test]
+fn whole_reads_given_up_release_their_descriptors() {
+    let dir = TempDir::new("given-up");
+    let (small, large) = (dir.0.join("small"), dir.0.join("large"));
+    std::fs::write(&small, payload(100, 1)).unwrap();
+    std::fs::write(&large, payload(2 << 20, 2)).unwrap();
+    giong::block_on(async {
+        for i in 0..200 {
+            let path = if i % 2 == 0 { &small } else { &large };
+            let _ = timeout(Duration::from_micros(i % 50 * 10), fs::read(path)).await;
+        }
+        // The jobs still running report before a read that starts now.
+        for path in [&small, &large] {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while open_fds(path) != 0 {
+                assert!(Instant::now() < deadline, "{path:?} is still open");
+                giong::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+}
+
 #[test]
 fn reads_and_writes_name_their_offset() {
     let dir = TempDir::new("offsets");

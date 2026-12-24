@@ -200,31 +200,73 @@ pub(super) struct Completions {
     /// Set while `done` is not empty, so the worker can check without the
     /// lock.
     any: AtomicBool,
-    /// Rung after a push; the worker watches it for readability.
-    bell: crate::sys::Bell,
+    /// Rung after a push that found `done` empty.
+    bell: Ring,
+}
+
+/// What wakes the worker for its results.
+#[cfg(unix)]
+enum Ring {
+    /// A bell of their own, which the worker watches for readability.
+    Bell(crate::sys::Bell),
+    /// The worker's own wake-up (see `Poller::WAKES_WITHOUT_DRAIN`).
+    Worker(super::WakeHandle),
 }
 
 #[cfg(unix)]
 impl Completions {
     pub(super) fn new() -> io::Result<Arc<Self>> {
-        let bell = crate::sys::Bell::new()?;
-        Ok(Arc::new(Self {
+        Ok(Self::with(Ring::Bell(crate::sys::Bell::new()?)))
+    }
+
+    /// Results that ring the worker's own wake-up.
+    pub(super) fn ringing(worker: super::WakeHandle) -> Arc<Self> {
+        Self::with(Ring::Worker(worker))
+    }
+
+    fn with(bell: Ring) -> Arc<Self> {
+        Arc::new(Self {
             done: Mutex::new(Vec::new()),
             any: AtomicBool::new(false),
             bell,
-        }))
+        })
     }
 
-    pub(super) fn fd(&self) -> i32 {
-        self.bell.read_fd()
+    /// The descriptor for the worker to watch, if there is one.
+    pub(super) fn fd(&self) -> Option<i32> {
+        match &self.bell {
+            Ring::Bell(bell) => Some(bell.read_fd()),
+            Ring::Worker(_) => None,
+        }
+    }
+
+    fn ring_bell(&self) {
+        match &self.bell {
+            Ring::Bell(bell) => bell.ring(),
+            Ring::Worker(wake) => wake.ring(),
+        }
+    }
+
+    fn drain_bell(&self) {
+        if let Ring::Bell(bell) = &self.bell {
+            bell.drain();
+        }
     }
 
     /// Called on a blocking thread when the job for `key` is done.
     pub(super) fn push(&self, key: usize, res: i32) {
-        lock(&self.done).push((key, res));
-        self.any.store(true, Ordering::Release);
-        // The `Arc` keeps the bell open while any job can still call this.
-        self.bell.ring();
+        let mut done = lock(&self.done);
+        done.push((key, res));
+        // Set and cleared under the lock. Set already: the worker has not
+        // taken the results since, and whoever set it rings, so this one
+        // goes with them.
+        let rung = self.any.swap(true, Ordering::Release);
+        drop(done);
+        if !rung {
+            // The `Arc` keeps the bell open while any job can still call
+            // this.
+            self.ring_bell();
+        }
     }
 
     /// `true` if results are waiting; no lock, no system call.
@@ -240,19 +282,19 @@ impl Completions {
     /// result: `any` already says it.
     pub(super) fn quiet(&self) {
         if !self.any() {
-            self.bell.drain();
+            self.drain_bell();
         }
     }
 
     /// Rings the bell as a job does, with no result.
     #[cfg(test)]
     pub(super) fn ring(&self) {
-        self.bell.ring();
+        self.ring_bell();
     }
 
     /// Takes the waiting results, and resets the bell.
     pub(super) fn take(&self, into: &mut Vec<(usize, i32)>) {
-        self.bell.drain();
+        self.drain_bell();
         let mut done = lock(&self.done);
         self.any.store(false, Ordering::Relaxed);
         into.append(&mut done);

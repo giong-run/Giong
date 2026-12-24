@@ -49,6 +49,10 @@ mod ffi {
     };
     pub(super) type Kevent = libc::kevent64_s;
 
+    /// `KEVENT_FLAG_IMMEDIATE` of `sys/event.h` (older `libc` crates do not
+    /// have it).
+    const KEVENT_FLAG_IMMEDIATE: libc::c_uint = 1;
+
     /// `kevent64(2)`, which is `kevent(2)` with flags. `now`: look and do
     /// not wait (`timeout` is not read). `kevent` has no such flag: with a
     /// zero timeout and nothing to report, it goes to sleep and is woken by
@@ -69,8 +73,8 @@ mod ffi {
         timeout: *const libc::timespec,
     ) -> libc::c_int {
         let (flags, timeout) = match now {
-            true => (libc::KEVENT_FLAG_IMMEDIATE, std::ptr::null()),
-            false => (libc::KEVENT_FLAG_NONE, timeout),
+            true => (KEVENT_FLAG_IMMEDIATE, std::ptr::null()),
+            false => (0, timeout),
         };
         libc::kevent64(kq, changes, nchanges, events, nevents, flags, timeout)
     }
@@ -258,6 +262,8 @@ fn receipt_errno(ev: &Kevent) -> i32 {
 
 impl Poller for Kqueue {
     const SKIP_EMPTY_POLL: bool = true;
+
+    const WAKES_WITHOUT_DRAIN: bool = true;
 
     fn new() -> io::Result<Self> {
         // libkqueue 2.3.1 can deadlock in its one-time start-up when several
