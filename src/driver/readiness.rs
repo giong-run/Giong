@@ -282,6 +282,11 @@ fn wake_all(list: &mut Vec<Waiter>) {
 #[cold]
 #[inline(never)]
 fn rearm<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd, waker: &Waker) -> bool {
+    #[cfg(test)]
+    if refuse_rearm() {
+        waker.wake_by_ref();
+        return false;
+    }
     if poller.rearm(fd, (u64::from(reg.gen) << 32) | u64::from(fd as u32)) < 0 {
         waker.wake_by_ref();
         return false;
@@ -2720,6 +2725,18 @@ thread_local! {
     static DATAGRAM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The receives into a caller's buffer (`Io::Recv`) it made.
     static RECV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many more times [`rearm`] fails on this thread, as when the
+    /// system has no memory for it.
+    static REARMS_REFUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn refuse_rearm() -> bool {
+    REARMS_REFUSED.with(|left| {
+        let refuse = left.get() > 0;
+        left.set(left.get().saturating_sub(1));
+        refuse
+    })
 }
 
 #[cfg(test)]
@@ -3273,6 +3290,58 @@ mod tests {
                     let (got, _) = got.await.expect("what came is received").unwrap();
                     assert_eq!(&got[..], sent, "round {round}");
                 }
+            })
+            .unwrap();
+    }
+
+    /// A busy datagram socket that has left the poller's set, and that the
+    /// system will not take back: no event says what comes, so a receive
+    /// that found nothing asks again each time, and gets it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no datagram sockets")]
+    fn a_datagram_comes_through_while_the_poller_refuses_its_socket() {
+        use std::future::Future;
+        use std::task::Context;
+
+        // The kqueue driver alone skips the receive (see
+        // `Poller::SKIPS_EMPTY_DATAGRAM`), also where it is built on Linux.
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        const DRIVER: crate::DriverKind = crate::DriverKind::Kqueue;
+        #[cfg(not(any(target_os = "macos", giong_libkqueue)))]
+        const DRIVER: crate::DriverKind = READINESS;
+        crate::runtime::Builder::new()
+            .driver(DRIVER)
+            .block_on(async {
+                let socket = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                // Refusals from now on, and whether a receive met one: the
+                // socket was out of the set.
+                let refuse = |times| REARMS_REFUSED.with(|left| left.set(times));
+                let out_of_the_set = || {
+                    refuse(u32::MAX);
+                    let mut receive = std::pin::pin!(socket.recv_from());
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(receive.as_mut().poll(&mut cx).is_pending());
+                    REARMS_REFUSED.with(std::cell::Cell::get) < u32::MAX
+                };
+                // One datagram a turn: it leaves at the end of the turn that
+                // made it a busy one. (A receive that waits takes it back,
+                // so a fixed number would do only where none has to wait.)
+                let mut turns = 0;
+                while !out_of_the_set() {
+                    refuse(0);
+                    from.send_to(b"busy", addr).unwrap();
+                    socket.recv_from().await.unwrap();
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                    turns += 1;
+                    assert!(turns <= QUIET_AFTER, "the socket never left the set");
+                }
+                from.send_to(b"late", addr).unwrap();
+                let got = crate::time::timeout(Duration::from_secs(10), socket.recv_from()).await;
+                refuse(0);
+                let (got, _) = got.expect("what came is received").unwrap();
+                assert_eq!(&got[..], b"late");
             })
             .unwrap();
     }
