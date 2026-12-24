@@ -390,8 +390,8 @@ struct Deadlines {
     in_order: VecDeque<Queued>,
     /// Those that parked after one with a later deadline: HTTP/2 connections
     /// that park again after a PING, which does not make them less idle. Put
-    /// in their place in `in_order`, each would move up to half of it: 11 µs
-    /// with 100,000 parked, 0.17 ms with a million.
+    /// in their place in `in_order`, each would move up to half of it: 8 µs
+    /// with 100,000 parked, 0.15 ms with a million.
     late: BinaryHeap<Queued>,
 }
 

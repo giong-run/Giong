@@ -61,6 +61,11 @@ into.
   per request (`wake-8000-12000-first-version.csv`).
 - **The first park: about 7 µs, once** (`open-8000.csv`: 40.8 µs of CPU to open a connection, answer
   its request and park it, against 34.8 and 33.2).
+- **Many connections, each with a PING now and then: no cost for their number.** A PING does not make a
+  connection less idle, so its idle deadline is before those of others when it parks again. Such
+  entries go on a heap: 29 to 58 ns with 100,000 parked, 48 to 71 ns with a million, where putting
+  one in its place in the sorted queue took 7 to 10 µs and 135 to 154 µs (`queue.rs`, `queue.csv`:
+  the queue alone, not a server with that many connections).
 
 ## Bounds
 
