@@ -8,6 +8,20 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+This release fixes three faults of `giong-quic` servers, HTTP/3 included, two of them security
+holes: take it soon if you serve either. One client could hold all 1,024 places for new
+connections for as long as it liked, and keep everyone else out: a handshake now has 30 seconds,
+and when no place is free, whoever holds the most gives one up. Endpoints of one configuration at
+several addresses no longer give away the tokens that end each other's connections. And a service
+that binds its new endpoint before it drops the old one on the same worker no longer cuts about
+half of the live connections. A third hole is closed in `giong-http`'s client: its error for a
+URL it cannot use no longer repeats a password written in it, which then stood in logs.
+`Server::write_timeout` no longer cuts off a client on Linux that reads slowly but steadily: with
+the default of 30 seconds, one that read a 12 MB answer at 40 KB/s lost it after 5.5 MB. `giong
+mcp` and `giong-mcp` speak MCP 2026-07-28 beside the versions before it. And the gateway's job
+queue measures a first batch before it takes batches for the cheaper way, where the provider's
+prompt cache could make the realtime lane cheaper.
+
 ## [1.6.36] - 2026-12-24
 
 A connection that waits for long on io_uring now takes 600 bytes less, whoever reads it. 1.6.34
