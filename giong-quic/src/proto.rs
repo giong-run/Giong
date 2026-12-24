@@ -474,6 +474,14 @@ impl State {
                 continue;
             }
             c.armed = None;
+            if c.dirty && c.closing.load(Ordering::Relaxed) {
+                // Closed since the last turn: the peer is told first. The
+                // timers may be over already, after a turn that was long in
+                // coming, and with them the connection. They come up again
+                // at once.
+                self.process_one(i, now);
+                continue;
+            }
             #[cfg(test)]
             tests::LOOKS.with(|n| n.set(n.get() + 1));
             if c.c.poll_timeout().is_some_and(|t| t <= now) {

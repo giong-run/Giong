@@ -1661,6 +1661,11 @@ impl Connection {
         Ok(())
     }
 
+    /// Whether this side closed the connection and has not let go of it yet.
+    pub fn is_closing(&self) -> bool {
+        self.state == State::Closing
+    }
+
     /// How many more connection IDs the peer takes: [`Connection::add_cid`]
     /// that many (RFC 9000, 5.1.1). None with zero-length IDs or before
     /// the peer's transport parameters.

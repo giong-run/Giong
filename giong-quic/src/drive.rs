@@ -400,6 +400,12 @@ impl State {
             }
             c.armed = None;
             let conn = self.ep.conn(i);
+            if c.dirty && conn.is_closing() {
+                // Closed since the last turn: the peer is told first (as in
+                // `proto`).
+                self.process_one(i, now);
+                continue;
+            }
             if conn.next_timeout().is_some_and(|t| t <= now) {
                 conn.on_timeout(now);
                 self.mark(i);
