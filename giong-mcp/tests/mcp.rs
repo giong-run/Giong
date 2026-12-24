@@ -822,6 +822,9 @@ fn requests_without_a_handshake_that_are_refused() {
             let why = reply["error"]["message"].as_str().unwrap();
             assert!(why.contains(&key), "{why}");
         }
+        let mut body = call.clone();
+        body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = "all".into();
+        refused(&[version, method, name], &body, -32602);
         let bare = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         refused(&[version, ("Mcp-Method", "tools/list")], &bare, -32602);
 
@@ -850,6 +853,9 @@ fn requests_without_a_handshake_that_are_refused() {
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }).to_string();
         let (status, body) = http(addr, "POST", &[JSON, version], &note);
         assert_eq!((status, body.as_str()), (202, ""));
+        // Unless its header names another one.
+        let note = giong_json::parse(&note).unwrap();
+        refused(&[version, method], &note, mismatch);
 
         // A call that is in order for something that does not exist is
         // answered, not refused.
