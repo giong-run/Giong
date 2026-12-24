@@ -46,7 +46,8 @@
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::cmp::Ordering as Order;
+use std::collections::{BinaryHeap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::{Rc, Weak};
@@ -296,10 +297,10 @@ struct Inner<S> {
     entries: Vec<Entry<S>>,
     /// Free entries, by index.
     free: Vec<u32>,
-    /// Parked entries in the order they parked, with their idle deadlines.
-    /// Entries revived since stay until they reach the front, and are then
-    /// skipped (their generation has moved on).
-    queue: VecDeque<Queued>,
+    /// Parked entries, with their idle deadlines. Entries revived since stay
+    /// until they reach the front, and are then skipped (their generation has
+    /// moved on).
+    queue: Deadlines,
     /// Where in `rested` is what the HTTP/2 connections among them keep, by
     /// entry: apart from the entries, which cost HTTP/1.1 connections nothing
     /// for it, and only as long as the highest entry an HTTP/2 connection has
@@ -319,10 +320,7 @@ struct Taken<S> {
 }
 
 impl<S> Inner<S> {
-    /// Queues a parked connection by its idle deadline. Nearly always the
-    /// latest: they park in the order they went idle. An HTTP/2 connection
-    /// that parks again after a PING, which does not make it less idle, goes
-    /// where its deadline says.
+    /// Queues a parked connection by its idle deadline.
     fn enqueue(&mut self, queued: Queued) {
         // Entries of connections revived since are left in the queue: once
         // they are most of it, they go.
@@ -331,15 +329,7 @@ impl<S> Inner<S> {
             self.queue
                 .retain(|q| entries[q.idx as usize].generation == q.generation);
         }
-        let last = self.queue.back().map(|q| q.deadline);
-        if last.map_or(true, |last| !after(last, queued.deadline)) {
-            self.queue.push_back(queued);
-        } else {
-            let at = self
-                .queue
-                .partition_point(|q| !after(q.deadline, queued.deadline));
-            self.queue.insert(at, queued);
-        }
+        self.queue.push(queued);
     }
 
     /// Takes the connection parked in entry `idx` out, and frees the entry.
@@ -372,12 +362,92 @@ struct Queued {
     deadline: u32,
 }
 
+/// The heap of [`Deadlines`] has the earliest on top.
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> Order {
+        (other.deadline.wrapping_sub(self.deadline) as i32).cmp(&0)
+    }
+}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+    }
+}
+
+impl Eq for Queued {}
+
+/// Parked entries by their idle deadlines, the earliest first.
+#[derive(Default)]
+struct Deadlines {
+    /// Those that parked in the order of their deadlines, as nearly all do.
+    in_order: VecDeque<Queued>,
+    /// Those that parked after one with a later deadline: HTTP/2 connections
+    /// that park again after a PING, which does not make them less idle. Put
+    /// in their place in `in_order`, each would move up to half of it: 11 µs
+    /// with 100,000 parked, 0.17 ms with a million.
+    late: BinaryHeap<Queued>,
+}
+
+impl Deadlines {
+    fn len(&self) -> usize {
+        self.in_order.len() + self.late.len()
+    }
+
+    fn push(&mut self, queued: Queued) {
+        match self.in_order.back() {
+            Some(last) if after(last.deadline, queued.deadline) => self.late.push(queued),
+            _ => self.in_order.push_back(queued),
+        }
+    }
+
+    /// Whether the earliest is in `late`.
+    fn late_first(&self) -> bool {
+        match (self.late.peek(), self.in_order.front()) {
+            (Some(late), Some(front)) => after(front.deadline, late.deadline),
+            (late, _) => late.is_some(),
+        }
+    }
+
+    fn front(&self) -> Option<&Queued> {
+        if self.late_first() {
+            self.late.peek()
+        } else {
+            self.in_order.front()
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Queued> {
+        if self.late_first() {
+            self.late.pop()
+        } else {
+            self.in_order.pop_front()
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Queued) -> bool) {
+        self.in_order.retain(&keep);
+        self.late.retain(&keep);
+    }
+
+    fn clear(&mut self) {
+        self.in_order.clear();
+        self.late.clear();
+    }
+}
+
 impl<S> Default for Inner<S> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            queue: VecDeque::new(),
+            queue: Deadlines::default(),
             http2: Vec::new(),
             rested: Shelves::default(),
             parked: 0,
@@ -1300,11 +1370,6 @@ fn wake_shared(data: *const ()) {
 mod tests {
     use super::*;
 
-    /// The deadlines queued, in order.
-    fn queued(inner: &Inner<()>) -> Vec<u32> {
-        inner.queue.iter().map(|q| q.deadline).collect()
-    }
-
     fn entry(inner: &mut Inner<()>) -> u32 {
         inner.entries.push(Entry {
             generation: 0,
@@ -1328,10 +1393,23 @@ mod tests {
             });
         }
         let sorted = [0u32, 5, 10, 15, 20, 20, 20, 30, 40].map(|ms| ms.wrapping_sub(18));
-        assert_eq!(queued(&inner), sorted);
-        // Behind those with the same deadline, which parked before.
-        let same = inner.queue.iter().filter(|q| q.deadline == 2);
-        assert_eq!(same.map(|q| q.idx).collect::<Vec<_>>(), [2, 3, 7]);
+        assert_eq!(inner.queue.len(), sorted.len());
+        // As the sweeper reads them.
+        for deadline in sorted {
+            assert_eq!(inner.queue.front().map(|q| q.deadline), Some(deadline));
+            assert_eq!(inner.queue.pop_front().map(|q| q.deadline), Some(deadline));
+        }
+        assert!(inner.queue.front().is_none() && inner.queue.pop_front().is_none());
+        // The one it was put before is gone.
+        for (generation, deadline) in [(1, 10), (0, 5)] {
+            inner.enqueue(Queued {
+                idx: 0,
+                generation,
+                deadline,
+            });
+        }
+        inner.queue.retain(|q| q.generation == 0);
+        assert_eq!(inner.queue.pop_front().map(|q| q.deadline), Some(5));
     }
 
     /// A connection that parks between any two of its requests leaves an
@@ -1339,15 +1417,24 @@ mod tests {
     /// up to thousands.
     #[test]
     fn the_queue_of_deadlines_does_not_grow_with_every_park() {
+        let later = |park: u32| 1 + park;
+        let earlier = |park: u32| 20_000 - park;
+        does_not_grow(0, later);
+        // A connection that pings: its deadline is before one that parked.
+        does_not_grow(30_000, earlier);
+        does_not_grow(30_000, |_| 20_000);
+    }
+
+    fn does_not_grow(still_at: u32, busy_at: impl Fn(u32) -> u32) {
         let mut inner = Inner::<()>::default();
         let still = entry(&mut inner);
         inner.enqueue(Queued {
             idx: still,
             generation: 0,
-            deadline: 0,
+            deadline: still_at,
         });
         let busy = entry(&mut inner);
-        for deadline in 1..10_000 {
+        for deadline in (0..10_000).map(busy_at) {
             let generation = inner.entries[busy as usize].generation;
             inner.enqueue(Queued {
                 idx: busy,
@@ -1359,7 +1446,8 @@ mod tests {
             free(&mut inner, busy);
             inner.free.clear();
         }
-        assert_eq!(inner.queue.front().map(|q| q.idx), Some(still));
+        let mut left = std::iter::from_fn(|| inner.queue.pop_front());
+        assert!(left.any(|q| q.idx == still));
     }
 
     #[test]

@@ -626,6 +626,9 @@ impl<'a> Session<'a> {
     /// What the connection parks with; `None` if there is more to its session
     /// than a [`Rested`] keeps: a stream, a frame to send, a limit partly
     /// used. `epoch`: a time before the connection was there.
+    ///
+    /// Not looked at: `queue`, which with no stream open names only closed
+    /// ones, that [`fill`](Self::fill) would skip.
     fn rest(&self, epoch: Instant) -> Option<Rested> {
         let quiet = self.settings_seen
             && self.settings_acked
