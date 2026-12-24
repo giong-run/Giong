@@ -201,7 +201,8 @@ itself.
 
 or after an hour, whatever goes on: a busy queue delays such a run and never stops it. While
 it waits it holds one runner, `lint` and `msrv` run, and the CI gate of the commit is
-pending. A run that Prepare release dispatches does not wait.
+pending. A run that Prepare release dispatches, or anybody on a
+`release/` branch, does not wait.
 
 By the 48 hours after v3: 19 dispatched runs would have waited a median of 30 minutes, 9 of
 them the full hour. Those runs took 26% of the Linux hours, and four of them once started

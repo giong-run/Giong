@@ -62,7 +62,7 @@ jobs:
   # nothing with code in it lands without every job.
   # If this job fails, every job that needs it is skipped and `all-checks` fails.
   # A run dispatched on a branch waits here for its turn at the runners, an hour at most
-  # (Workflow v3.2); a release's, dispatched by the bot, does not.
+  # (Workflow v3.2); a release's, dispatched by the bot or on its branch, does not.
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 5 }}
@@ -83,7 +83,9 @@ jobs:
         with:
           fetch-depth: 2
       - name: Wait until the merge queue has the runners it needs
-        if: github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+        if: >-
+          github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+          && !startsWith(github.ref_name, 'release/')
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -u scripts/ci-gate.py turn --run-id "$GITHUB_RUN_ID"
