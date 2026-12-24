@@ -396,6 +396,30 @@ fn a_lost_or_damaged_state_directory() {
     assert_eq!(ca.issued(), 2);
 }
 
+/// A process that died right after it saved the certificate leaves the order,
+/// with a copy of the key, and the times of before.
+#[test]
+fn what_is_left_of_a_finished_order_goes_away() {
+    let ca = Ca::start(Behaviour::default());
+    let dir = Dir::new();
+    let site = Site::known_to(&ca, acme(&ca, &dir));
+    site.ready();
+    drop(site);
+    let times = dir.certificate().unwrap().with_extension("json");
+    std::fs::remove_file(&times).unwrap();
+    let order = times.file_name().unwrap().to_str().unwrap();
+    let order = times.with_file_name(order.replace("cert-", "order-"));
+    std::fs::write(
+        &order,
+        br#"{"url": "gone", "key": "a key", "replaces": ""}"#,
+    )
+    .unwrap();
+
+    let _site = Site::known_to(&ca, acme(&ca, &dir));
+    wait_until("the end of the order", || !order.exists() && times.exists());
+    assert_eq!(ca.issued(), 1);
+}
+
 #[test]
 fn a_new_name_is_added_without_a_gap() {
     let ca = Ca::start(Behaviour::default());

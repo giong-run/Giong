@@ -374,8 +374,8 @@ impl Renewer {
     /// Waits until every certificate is served, and saved unless saving failed:
     /// at once when the state directory had them, for ever while the authority
     /// refuses them. [`status`](Self::status) has the reason for both. The
-    /// server has to accept
-    /// connections meanwhile, or the authority cannot check its names.
+    /// server has to accept connections meanwhile, or the authority cannot
+    /// check its names.
     ///
     /// Cancel safe.
     pub async fn ready(&self) {
@@ -831,6 +831,7 @@ impl Task {
         };
         // Another process may have done it just before.
         self.reload().await;
+        self.forget_finished_order(i).await;
         if self.is_due(i) {
             match self.entries[i].next(self.started).1 {
                 Due::Check => self.check(i, client).await,
@@ -847,6 +848,27 @@ impl Task {
             self.tell();
         }
         drop(held);
+    }
+
+    /// Removes an order whose certificate is in place already, with its copy
+    /// of the key: left by a process that died before it did so itself.
+    async fn forget_finished_order(&self, i: usize) {
+        let entry = &self.entries[i];
+        if entry.pem.is_none() || entry.unsaved {
+            return;
+        }
+        let (id, certificate) = (entry.id.clone(), entry.renewal.certificate.clone());
+        let _ = blocking(&self.store, move |store| {
+            // One that replaces the certificate in use goes on.
+            if store
+                .pending(&id)?
+                .is_some_and(|p| p.replaces != certificate)
+            {
+                store.forget_pending(&id);
+            }
+            Ok(())
+        })
+        .await;
     }
 
     async fn save(&self, i: usize) -> Result<(), Failure> {
