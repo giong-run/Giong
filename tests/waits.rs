@@ -434,9 +434,11 @@ fn a_wait_that_moved_to_another_task_is_that_tasks() {
         drop(wait.await);
     });
     // The lock may be called held for long, if the machine stopped before it
-    // was handed on.
+    // was handed on, and busy, if the guard looks while the moved wait has it.
     assert!(
-        waits.iter().all(|w| w.cause == WaitCause::Held),
+        waits
+            .iter()
+            .all(|w| matches!(w.cause, WaitCause::Held | WaitCause::Busy)),
         "{waits:#?}"
     );
 }

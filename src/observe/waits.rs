@@ -292,6 +292,9 @@ struct Lock {
     owner: usize,
     /// `owner` was read again, or written by who took the lock.
     checked: bool,
+    /// Handed to a wait whose task has not written that it has it: the
+    /// mutex still names who had it before.
+    passing: bool,
     /// How often a wait for it was served.
     served: u64,
     /// The waits entered for it.
@@ -394,12 +397,13 @@ fn enter(
             .or_insert(Lock {
                 owner,
                 checked: false,
+                passing: false,
                 served: 0,
                 waits: 0,
             });
-        // Read under the registry's lock: who waited for the lock and is
-        // writing the word now calls `taken` next, and corrects it.
-        known.owner = owner;
+        if !known.passing {
+            known.owner = owner;
+        }
         known.waits += 1;
         known.served
     });
@@ -486,6 +490,7 @@ pub(crate) unsafe fn polled(node: *const (), moved: bool) {
         wait.by = by;
     }
     let known = reg.locks.as_mut().and_then(|l| l.get_mut(&wait.lock));
+    let known = known.filter(|l| !l.passing);
     if let (Some(owner), Some(known)) = (wait.owner, known) {
         // SAFETY: the future is polled, so it borrows the mutex.
         known.owner = unsafe { owner.read() };
@@ -514,6 +519,7 @@ pub(crate) fn taken(sem: *const (), owner: usize) {
     {
         lock.owner = owner;
         lock.checked = true;
+        lock.passing = false;
     }
 }
 
@@ -561,6 +567,7 @@ fn leave(key: (usize, u64), granted: bool) {
         if granted {
             // Whoever had it has let go; `taken` says who has it now.
             lock.owner = UNKNOWN;
+            lock.passing = true;
             lock.served += 1;
         }
         if lock.waits == 0 {
@@ -800,6 +807,11 @@ struct Seen {
 struct Untaken {
     since: Instant,
     ticks: u64,
+    /// Half the threshold later its task had been polled and had left the
+    /// grant alone. A look sees the waits first and the workers after, and
+    /// the task may take the grant in between: so this counts from the next
+    /// look, if the grant is still there.
+    over: bool,
 }
 
 /// A report whose lock has had a task waiting too long ever since.
@@ -819,9 +831,8 @@ struct Reported {
 /// A wait that [`check`] woke and that did not read again who has the mutex.
 struct Asked {
     ticks: u64,
-    /// Its task was polled since and left the wait alone. True from the look
-    /// after the one that saw it: what a look knows of the waits is older
-    /// than what it sees of the workers.
+    /// Its task was polled since and left the wait alone: from the next look,
+    /// as in [`Untaken`].
     over: bool,
 }
 
@@ -938,10 +949,11 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
             } else {
                 0
             };
-            memory
-                .untaken
-                .entry(wait.seq)
-                .or_insert(Untaken { since: now, ticks });
+            memory.untaken.entry(wait.seq).or_insert(Untaken {
+                since: now,
+                ticks,
+                over: false,
+            });
         }
         let served = memory.served.entry(wait.lock).or_insert((wait.served, now));
         if served.0 != wait.served {
@@ -1054,7 +1066,17 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
     }
 
     for wait in &all {
-        if wait.kind == WaitKind::Mutex && wait.here && wait.asked && !wait.checked {
+        if !wait.here {
+            continue;
+        }
+        if wait.granted {
+            // Half the threshold also covers whoever granted it, should it
+            // stop before it wakes the task.
+            let untaken = memory.untaken.get_mut(&wait.seq);
+            if let Some(u) = untaken.filter(|u| now - u.since >= after / 2) {
+                u.over |= polled_since(rt, wait.worker, u.ticks);
+            }
+        } else if wait.kind == WaitKind::Mutex && wait.asked && !wait.checked {
             let ticks = rt.pulse_of(wait.worker).ticks;
             let asked = memory
                 .asked
@@ -1094,18 +1116,13 @@ fn why<'a>(
         .filter_map(|w| memory.untaken.get(&w.seq).map(|u| (w, u)))
         .min_by_key(|(_, u)| u.since);
     if let Some((wait, untaken)) = oldest {
-        // Half the threshold also covers whoever granted it, should it stop
-        // before it wakes the task.
-        if now - untaken.since < after / 2 {
-            return None;
-        }
         if !wait.here {
             // On another runtime or a plain thread, which may be held up:
             // all that is known is that it has the lock.
-            return (!first.kind.only_grants()).then_some((WaitCause::Held, first, None));
+            let long = now - untaken.since >= after / 2 && !first.kind.only_grants();
+            return long.then_some((WaitCause::Held, first, None));
         }
-        if !polled_since(rt, wait.worker, untaken.ticks) {
-            // The worker is held up: the hang guard's to report.
+        if !untaken.over {
             return None;
         }
         return Some((

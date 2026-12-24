@@ -359,4 +359,56 @@ mod tests {
         assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
         assert!(!waits[0].holder.as_ref().unwrap().same_task, "{waits:#?}");
     }
+
+    /// The mutex went to the next in the queue, whose thread was stopped
+    /// before it wrote its tag. The task that had it before waits for it
+    /// again and reads its own: it does not wait for itself.
+    #[test]
+    fn a_mutex_on_its_way_to_the_next_is_not_the_last_ones() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let after = Duration::from_millis(100);
+        let rt = crate::Builder::new()
+            .workers(1)
+            .wait_guard(after)
+            .build()
+            .unwrap();
+        let handle = rt.handle();
+        let seen = handle.clone();
+        rt.run(move |_| {
+            let handle = handle.clone();
+            async move {
+                let lock = Mutex::new(0);
+                let guard = lock.lock().await;
+                let mut next = Box::pin(lock.sem.wait(1, lock.watch()));
+                let mut again = Box::pin(lock.lock());
+                poll_fn(|cx| {
+                    assert!(next.as_mut().poll(cx).is_pending());
+                    assert!(again.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(guard);
+                next.await.unwrap();
+                for _ in 0..30 {
+                    crate::time::sleep(after / 10).await;
+                    poll_fn(|cx| {
+                        assert!(again.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                lock.waited(tag());
+                drop(MutexGuard { lock: &lock });
+                drop(again.await);
+                handle.shutdown();
+            }
+        })
+        .unwrap();
+        let waits = seen.stuck_waits();
+        assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
+        assert!(waits[0].holder.is_none(), "{waits:#?}");
+    }
 }
