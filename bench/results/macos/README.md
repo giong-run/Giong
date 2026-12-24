@@ -44,9 +44,26 @@ Second looks, `files.csv` (12 rounds, `cpu_ns` per operation, ratios within the 
 | `fs::read` of 4 KB files, 1 task | +89.8% | -47.6% | +1.7% | -1.7% |
 | `fs::read` of 4 KB files, 64 tasks | +56.9% | -10.4% | +25.4% | -10.8% |
 
-A task that sleeps 200 µs between reads gets 798 a second, on Tokio 1,000: Gióng batches
-timers to one wake-up a millisecond after the last, and macOS adds its own slack to the wait.
-`Builder::precise_timers` (off by default) takes that slack away.
+Reads at a slow steady rate, a task sleeping 200 µs after each (`paced.csv`, 12 rounds, medians):
+
+| | reads /s | CPU per read | CPU vs before |
+|---|---:|---:|---:|
+| 1 task, before | 799 | 48.1 µs | |
+| 1 task, after | 800 | 43.4 | -9.8% |
+| 1 task, Tokio | 999 | 40.8 | -17.6% |
+| 16 tasks, before | 12,977 | 22.1 | |
+| 16 tasks, after | 12,942 | 19.9 | -10.2% |
+| 16 tasks, Tokio | 15,978 | 28.7 | +31.3% |
+
+A thread that looks for work does so only while jobs come close together, so these reads pay for
+no look. Tokio turns more often: Gióng batches timers to one wake-up a millisecond after the
+last, and macOS adds its own slack to the wait. `Builder::precise_timers` (off by default) takes
+that slack away.
+
+Idle connections, one worker (`idle.csv`, 5 rounds, `phys_footprint`): 25.4 KB each on
+`bench-giong` before and after, 33 KB more for the process. On `bench-giong-http` between 0.6
+and 1.6 KB on both; the footprint settles differently from run to run, by more than the two
+differ.
 
 **Four workers on a full machine** are the one place that got slower (new connections with
 one worker, -1.2% above, were slower in 3 rounds of 5 and faster in 2). Three load threads and
