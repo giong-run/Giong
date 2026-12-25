@@ -781,8 +781,8 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
         }
     });
     // The file is written for 4 s and never settles before that: giong dev
-    // must say building while it is, within the poller's look (250 ms on
-    // macOS and Windows) plus however long a slow CI machine takes.
+    // must say building while it is, within the poller's look (250 ms at
+    // most on Windows) plus however long a slow CI machine takes.
     let mut v = status(&dir, port);
     while v["data"]["state"] != "building" && !writer.is_finished() {
         std::thread::sleep(Duration::from_millis(100));
@@ -796,6 +796,47 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
     );
     assert_eq!(v["data"]["state"], "building", "{v:#}");
     wait_built(&dir, port, 2);
+}
+
+/// Linux and macOS tell giong dev of a save, elsewhere it looks at the
+/// files, and `GIONG_DEV_WATCH=poll` asks for that everywhere: the `watching`
+/// event says which, and a save is built either way.
+#[test]
+fn the_watching_event_says_how_a_save_is_seen() {
+    if !has_command("dev") || !toolchain("the_watching_event_says_how_a_save_is_seen") {
+        return;
+    }
+    let system = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "events"
+    } else {
+        "polling"
+    };
+    let dir = project("devctl-watch");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    for (asked, mode) in [(None, system), (Some("poll"), "polling")] {
+        let start = dev(&dir, &["--background"], port).env_remove("GIONG_DEV_WATCH");
+        let start = match asked {
+            Some(how) => start.env("GIONG_DEV_WATCH", how),
+            None => start,
+        };
+        start.run().expect_code(0);
+        wait_for("the watching event", Duration::from_secs(60), || {
+            events(&dir, "watching") == 1
+        });
+        dir.write("README.md", &format!("# Watched by {mode}\n"));
+        wait_built(&dir, port, 2);
+        let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        let watching = log
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .find(|v| v["event"] == "watching")
+            .expect("counted above");
+        assert_eq!(watching["watch"], mode, "{log}");
+        assert!(!log.contains("looking at the files every"), "{log}");
+        dev(&dir, &["stop"], port).run().expect_code(0);
+    }
 }
 
 /// A container runtime that runs nothing: `docker` for `giong db up` and

@@ -17,6 +17,9 @@ pub mod args;
 pub mod dotenv;
 #[path = "../../src/host.rs"]
 pub mod host;
+#[cfg(any(target_os = "macos", test))]
+#[path = "../../src/fsevents.rs"]
+pub mod fsevents;
 #[cfg(target_os = "linux")]
 #[path = "../../src/inotify.rs"]
 pub mod inotify;
