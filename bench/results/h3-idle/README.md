@@ -162,3 +162,12 @@ own, the cores changing sides with every round (`final-cpu.csv`), median:
 
 Instructions for a request on a busy connection (callgrind, epoll, 5 runs, median): 30.3 thousand
 and 30.6, +0.8%.
+
+Half an hour of connections that come and go, as further up, with both changes
+(`final-churn.csv`, a line every 10 s). Every request was answered, by connections that had been
+put away and brought back as well:
+
+| Server | Connections | of them never closed | Tasks and timers left | Heap after 2 minutes | after 30 more |
+|---|---:|---:|---:|---:|---:|
+| Gióng's engine, io_uring | 28,391 | 13,716 | as new | 2.4 MB | 2.9 MB |
+| Gióng's engine, epoll | 27,361 | 13,339 | as new | 2.4 MB | 2.7 MB |
