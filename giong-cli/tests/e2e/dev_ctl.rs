@@ -93,6 +93,9 @@ struct StopOnDrop<'a>(&'a TempDir);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
+        if !self.0.path().exists() {
+            return; // a test deleted the project; it ends the runner itself
+        }
         let _ = dev(self.0, &["stop"], 0)
             .timeout(Duration::from_secs(90))
             .run();
@@ -832,6 +835,108 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
     let out = with_docker(dev(&dir, &["stop"], port)).run();
     out.expect_code(0);
+}
+
+/// A coding agent's git worktree inside the main checkout
+/// (`.claude/worktrees/<name>`): what is saved there is no change to the main
+/// project, and `giong dev`'s words said there are about the worktree, so its
+/// `stop` leaves the main checkout's service alone.
+#[test]
+fn a_worktree_inside_the_project_is_a_project_of_its_own() {
+    if !has_command("dev") || !toolchain("a_worktree_inside_the_project_is_a_project_of_its_own") {
+        return;
+    }
+    let dir = project("devctl-worktree");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    // Where the main project does not watch: runners add themselves here.
+    let home = dir.join("target/home");
+    let at = |cwd: &std::path::Path, words: &[&str]| {
+        dev(&dir, words, port)
+            .dir(cwd)
+            .env("GIONG_HOME", &home)
+            .run()
+    };
+    at(dir.path(), &["--background"]).expect_code(0);
+    wait_serving(&dir, port);
+    let builds = status(&dir, port)["data"]["builds"].clone();
+
+    // What `git worktree add .claude/worktrees/a` leaves, with a source file
+    // that does not compile: a build of it could not go unseen.
+    let tree = ".claude/worktrees/a";
+    dir.write(
+        &format!("{tree}/.git"),
+        &format!("gitdir: {}\n", dir.join(".git/worktrees/a").display()),
+    );
+    for file in ["Cargo.toml", ".env.example"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        dir.write(&format!("{tree}/{file}"), &text);
+    }
+    dir.write(&format!("{tree}/src/main.rs"), "fn main() { not rust }\n");
+    let inside = dir.join(tree);
+
+    let v = at(&inside, &["status"]).report("dev");
+    assert_eq!(v["data"]["running"], false, "{v:#}");
+    let out = at(&inside, &["stop"]);
+    assert_eq!(
+        out.report("dev")["data"]["stopped"],
+        giong_json::json!([]),
+        "{}",
+        out.dump()
+    );
+    // `wait` looks at every file of the main project before it answers.
+    at(dir.path(), &["wait"]).expect_code(0);
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["builds"], builds, "{v:#}");
+    assert!(answers(port), "the main checkout stopped serving");
+}
+
+/// A project deleted while `giong dev` runs, as an agent's worktree is once
+/// its work is merged: the runner stops the service, gives the port back and
+/// leaves, since no `giong dev stop` can name it any more. Unix only: Windows
+/// does not delete a directory a process runs in.
+#[cfg(unix)]
+#[test]
+fn a_runner_leaves_when_its_project_is_deleted() {
+    if !has_command("dev") || !toolchain("a_runner_leaves_when_its_project_is_deleted") {
+        return;
+    }
+    let dir = project("devctl-deleted");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    let v = status(&dir, port);
+    let pid = v["data"]["pid"].as_u64().unwrap() as u32;
+    let service = v["data"]["service_pid"].as_u64().unwrap() as u32;
+    assert!(alive(pid) && alive(service), "{v:#}");
+
+    // A build or a log line may put a file back while it is deleted.
+    wait_for("the project to be deleted", Duration::from_secs(30), || {
+        let _ = std::fs::remove_dir_all(dir.path());
+        !dir.path().exists()
+    });
+    let since = Instant::now();
+    while (alive(pid) || alive(service)) && since.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left: Vec<u32> = [pid, service].into_iter().filter(|p| alive(*p)).collect();
+    for p in &left {
+        let _ = Command::new("kill").args(["-9", &p.to_string()]).status();
+    }
+    assert!(
+        left.is_empty(),
+        "still running 120 s later: {left:?} of [{pid}, {service}]"
+    );
+    assert!(!answers(port), "the service still answers");
+    assert!(
+        !dir.path().exists(),
+        "the runner made the directory again: {:?}",
+        std::fs::read_dir(dir.path()).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+    );
 }
 
 /// Two projects with the same LISTEN (every `giong new` project has

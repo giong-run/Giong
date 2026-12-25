@@ -127,6 +127,9 @@ pub fn read_state(root: &Path) -> Option<Value> {
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
+/// Not above the checkout's own top: a git worktree is often kept inside the
+/// main checkout (`.claude/worktrees/<name>`), and `giong dev stop` in it must
+/// not stop the main one's runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
@@ -135,12 +138,25 @@ fn root_here() -> Result<PathBuf, Failure> {
             "run giong from inside a project",
         )
     })?;
-    if let Some(dir) = cwd.ancestors().find(|d| {
-        d.join(".giong").join("dev.json").is_file() || d.join(".giong").join("dev.log").is_file()
-    }) {
-        return Ok(dir.to_path_buf());
+    if let Some(dir) = served_above(&cwd) {
+        return Ok(dir);
     }
     Ok(Project::at(&cwd)?.root)
+}
+
+/// The nearest directory at or above `start`, in the same checkout, where
+/// `giong dev` runs or ran.
+fn served_above(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let state = dir.join(".giong");
+        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            return None;
+        }
+    }
+    None
 }
 
 /// What runs for `root`: the fields of `giong dev status`, and findings when
@@ -1391,8 +1407,9 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
             [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)));
         if ours {
             return Some(format!(
-                "giong dev of {} listens there ({shown}): stop it with giong dev stop in that \
-                 project (or giong dev stop --all), or set another LISTEN in .env",
+                "giong dev of {} listens there ({shown}): serve this one on another port, with \
+                 --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
+                 done with it, run giong dev stop in that project",
                 root.display()
             ));
         }
