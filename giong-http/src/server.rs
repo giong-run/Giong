@@ -801,15 +801,16 @@ impl Server {
     /// At start the server binds `path`, a Unix socket (bound beside it and
     /// renamed over it, so the path always leads to a live process), and
     /// takes up the connections an older process of the service hands it
-    /// there. At shutdown it hands its own idle HTTP/1.1 connections, plain
-    /// or TLS 1.3, to the process that bound `path` since: the socket and,
-    /// for TLS, the connection's record state (about 100 bytes). Requests
-    /// being answered finish first, their connections left open, and
-    /// follow: the serving future ends once every connection that can move
-    /// has moved or closed, or [`write_timeout`](Self::write_timeout)
-    /// after the [`shutdown_linger`](Self::shutdown_linger), whichever
-    /// comes first. The receiver must run as the same user, from the same
-    /// executable file or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
+    /// there, spread evenly over its workers that serve then. At shutdown it
+    /// hands its own idle HTTP/1.1 connections, plain or TLS 1.3, to the
+    /// process that bound `path` since: the socket and, for TLS, the
+    /// connection's record state (about 100 bytes). Requests being answered
+    /// finish first, their connections left open, and follow: the serving
+    /// future ends once every connection that can move has moved or closed,
+    /// or [`write_timeout`](Self::write_timeout) after the
+    /// [`shutdown_linger`](Self::shutdown_linger), whichever comes first.
+    /// The receiver must run as the same user, from the same executable file
+    /// or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
     /// names (`GIONG-E0055` otherwise). With no newer process at `path`, the
     /// server shuts down as without it.
     ///
@@ -2040,28 +2041,47 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
     // The task holds the slots only while a hand-over runs: otherwise the
     // accept loop's `Parking` would never see its slots go.
     let weak = Rc::downgrade(slots);
+    let attach = |(fd, state): crate::handoff::Incoming, mut slot: Slot, parking: &Parking<P>| {
+        slot.set_fd(std::os::fd::AsRawFd::as_raw_fd(&fd));
+        match P::attach(fd, state) {
+            Ok((stream, received)) => parking.adopt(stream, slot, received),
+            // That connection closes; the others go on.
+            Err(e) => crate::handoff::note_failure(&e),
+        }
+    };
+    // This loop's share of what any loop of the process receives.
+    let take_up = {
+        let (weak, parking) = (weak.clone(), parking.clone());
+        move |share: &crate::handoff::Share| {
+            let Some(slots) = weak.upgrade() else {
+                return;
+            };
+            // The slot first: a connection taken out of the share runs.
+            while let Some(slot) = slots.try_take() {
+                let Some(conn) = share.next() else {
+                    return;
+                };
+                attach(conn, slot, &parking);
+            }
+        }
+    };
+    let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
+    let path: Rc<std::path::Path> = path.into();
     drop(giong::spawn(async move {
+        // Until the shutdown: the round holds the `Parking`, too.
+        let _round = round;
         while let Some(Ok(stream)) = giong::until_shutdown(listener.accept()).await {
-            let (weak, parking) = (weak.clone(), parking.clone());
+            let (weak, parking, path) = (weak.clone(), parking.clone(), path.clone());
             drop(giong::spawn(async move {
-                let adopt = |fd: std::os::fd::OwnedFd, state: crate::handoff::Secret| {
-                    let (weak, parking) = (weak.clone(), parking.clone());
-                    async move {
-                        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                let adopt = |batch| async {
+                    for conn in
+                        crate::handoff::deal(&path, P::KIND, batch, crate::handoff::TAKE_WITHIN)
+                            .await
+                    {
                         let Some(slots) = weak.upgrade() else {
                             return;
                         };
-                        let (stream, received) = match P::attach(fd, state) {
-                            Ok(attached) => attached,
-                            Err(e) => {
-                                // That connection closes; the others go on.
-                                crate::handoff::note_failure(&e);
-                                return;
-                            }
-                        };
-                        let mut slot = slots.take(false).await;
-                        slot.set_fd(raw);
-                        parking.adopt(stream, slot, received);
+                        attach(conn, slots.take(false).await, &parking);
                     }
                 };
                 if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
@@ -2204,18 +2224,9 @@ impl Slots {
     /// Meanwhile, with `evict` (a new connection waits for the slot), asks
     /// an idle connection to close, unless one asked is still closing.
     async fn take(self: &Rc<Self>, evict: bool) -> Slot {
-        poll_fn(|cx| {
-            if !self.full() {
-                self.open.set(self.open.get() + 1);
-                Poll::Ready(Slot {
-                    slots: self.clone(),
-                    place: NO_PLACE,
-                    ready: Cell::new(false),
-                    port: Cell::new(0),
-                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-                    stays: Cell::new(false),
-                })
-            } else {
+        poll_fn(|cx| match self.try_take() {
+            Some(slot) => Poll::Ready(slot),
+            None => {
                 self.waiter.set(Some(cx.waker().clone()));
                 if evict && self.evicting.get() == 0 {
                     self.evict_one();
@@ -2224,6 +2235,22 @@ impl Slots {
             }
         })
         .await
+    }
+
+    /// Takes a slot, if fewer than `max` connections are open.
+    fn try_take(self: &Rc<Self>) -> Option<Slot> {
+        if self.full() {
+            return None;
+        }
+        self.open.set(self.open.get() + 1);
+        Some(Slot {
+            slots: self.clone(),
+            place: NO_PLACE,
+            ready: Cell::new(false),
+            port: Cell::new(0),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            stays: Cell::new(false),
+        })
     }
 
     /// Asks the connection idle longest to close, if one is idle.
