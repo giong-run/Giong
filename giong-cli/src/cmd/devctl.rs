@@ -1138,9 +1138,10 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let started = &state["pid_started"];
     let runs = |pid: u64| is_runner(Some(pid), started);
     if let Some(pid) = pid.filter(|p| runs(*p)) {
-        let request = state_dir.join("stop");
+        let request = state_dir.join(super::dev::STOP_FILE);
         let _ = state::create(&request);
-        // A runner in a build looks for the request only once cargo ends.
+        // A runner that builds the dependencies looks for the request only
+        // once cargo ends.
         let wait = if state["build"]["state"] == "building" {
             Duration::from_secs(5)
         } else {
