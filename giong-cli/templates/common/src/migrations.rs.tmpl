@@ -416,8 +416,14 @@ fn changed(m: &Migration) -> String {
     )
 }
 
+{{#if sqlite}}
+/// A file the database refused, with the line where it stopped reading, and
+/// what was left of it.
+fn failed(m: &Migration, e: &rusqlite::Error) -> String {
+{{#else}}
 /// A file the database refused, and what was left of it.
 fn failed(m: &Migration, e: &dyn std::fmt::Display) -> String {
+{{/if}}
 {{#if mysql}}
     let left = "the statements before the failing one stay applied (MySQL commits DDL as it \
                 runs): undo them, or make the file safe to run again (IF NOT EXISTS)";
@@ -429,10 +435,29 @@ fn failed(m: &Migration, e: &dyn std::fmt::Display) -> String {
         "nothing of it was applied (it ran in a transaction)"
     };
 {{/if}}
+{{#if sqlite}}
+    let (line, e) = match e {
+        // Its text would have the rest of the file in it, from the failing
+        // statement on; how much that is tells the line.
+        rusqlite::Error::SqlInputError {
+            msg, sql, offset, ..
+        } => {
+            let at = m.sql.len().saturating_sub(sql.len()) + usize::try_from(*offset).unwrap_or(0);
+            let before = m.sql.bytes().take(at).filter(|b| *b == b'\n').count();
+            (format!(":{}", before + 1), msg.clone())
+        }
+        e => (String::new(), e.to_string()),
+    };
+    format!(
+        "GIONG-E5044: migrations/{}{line} failed: {e}; {left}. Fix it and start again",
+        m.file
+    )
+{{#else}}
     format!(
         "GIONG-E5044: migrations/{} failed: {e}; {left}. Fix it and start again",
         m.file
     )
+{{/if}}
 }
 
 /// The SHA-256 of a file, in lower-case hex: what `giong db migrate`

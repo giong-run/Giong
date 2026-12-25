@@ -4968,14 +4968,14 @@ The code calls something that blocks the thread (`std::fs`, `std::net`, `std::th
 ## How to fix it
 
 - Use the giong equivalent: `giong::fs`, `giong::net`, `giong::time::sleep`.
-- Run heavy computation or a blocking library on `std::thread::spawn` and await a `giong::sync::oneshot` for the result.
-- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, in a thread of its own), the finding does not apply.
+- Run a blocking library with `giong::spawn_blocking(f).await` and heavy computation with `giong::spawn_compute(f).await`: both run it on another thread and give its result back.
+- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, inside `spawn_blocking`), the finding does not apply.
 
 [All error codes](README.md)
 "#),
     (5007, r#"# GIONG-E5007: binding a host name
 
-Raised by the `giong` command (giong-cli): `giong check`. In JSON output: `"code": "GIONG-E5007"`.
+Raised by the `giong` command (giong-cli): `giong check`, and `giong dev` for `--listen` and `LISTEN`. In JSON output: `"code": "GIONG-E5007"`.
 
 ## What happened
 
@@ -4984,7 +4984,7 @@ A listener binds a host name such as `"localhost:8080"`. giong binds IP addresse
 ## How to fix it
 
 - Bind an IP address: `"127.0.0.1:8080"` for this machine only, `"0.0.0.0:8080"` for every interface.
-- `giong fix` makes the change for `localhost`.
+- `giong fix` makes the change for `localhost` in the code. In `.env`, write the address: `LISTEN=127.0.0.1:8080`.
 
 [All error codes](README.md)
 "#),
@@ -5146,6 +5146,7 @@ When what ended the service is an error of giong with a code of its own (`GIONG-
 ## How to fix it
 
 - Read the last lines of its output in the finding: a panic message names the file and line.
+- When it names a variable that is not set, or whose value it cannot use, set it in `.env`: `giong env` shows each one and where it comes from. `giong dev` starts the service again when `.env` changes.
 - `giong dev logs` prints more of its output.
 - Fix the code and save: `giong dev` builds and starts it again.
 
@@ -5748,7 +5749,7 @@ The dashboard page asked the `giong` command for something it could not do: the 
 "#),
     (5055, r#"# GIONG-E5055: a worker of the service is stuck in one task
 
-Raised by the `giong` command (giong-cli): `giong top` and the dashboard. In JSON output: `"code": "GIONG-E5055"`.
+Raised by the `giong` command (giong-cli): `giong top`, `giong dev status` and the dashboard; and `giong routes` and `giong openapi`, when no worker can answer. In JSON output: `"code": "GIONG-E5055"`.
 
 ## What happened
 
@@ -5756,8 +5757,9 @@ giong-mcp saw a worker that is awake but has not moved on for a while: one task'
 
 ## How to fix it
 
+- `giong check` names the blocking calls it knows by file and line (`GIONG-E5006`).
 - Look for a blocking call in the code the task runs: `std::fs`, `std::thread::sleep`, `std::net`, a blocking client, a `Mutex` held long, or a loop that computes without `.await`.
-- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), move the work to a thread of its own, or let other tasks run with `giong::yield_now().await` inside long loops.
+- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), run a blocking call with `giong::spawn_blocking(f).await` and a computation with `giong::spawn_compute(f).await`, or let other tasks run with `giong::yield_now().await` inside long loops.
 - `giong top --profile 2000` shows where the workers spend their time.
 
 [All error codes](README.md)

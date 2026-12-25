@@ -19,6 +19,7 @@ pub mod db;
 pub mod dev;
 pub mod devctl;
 pub mod doctor;
+mod echo;
 pub mod env;
 pub mod explain;
 pub mod fix;

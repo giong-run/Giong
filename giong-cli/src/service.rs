@@ -685,6 +685,41 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// A giong-mcp for tests: it gives these answers, one to each call, and at the
+/// end the names of the tools that were asked for.
+#[cfg(all(test, unix))]
+pub(crate) fn fake<const N: usize>(
+    listener: std::os::unix::net::UnixListener,
+    answers: [Value; N],
+) -> std::thread::JoinHandle<Vec<String>> {
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for answer in answers {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream);
+            let (mut line, mut length) = (String::new(), 0);
+            while request.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            request.read_exact(&mut body).unwrap();
+            let body = giong_json::parse_bytes(&body).unwrap();
+            asked.push(body["params"]["name"].as_str().unwrap().to_string());
+            let result = json!({"structuredContent": answer});
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            let mut stream = request.into_inner();
+            stream.write_all((head + &answer).as_bytes()).unwrap();
+        }
+        asked
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

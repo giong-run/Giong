@@ -316,7 +316,7 @@ AGENTS = dict(
         ("cmd", "giong check"),
         ("err", "src/users.rs:145:5: warning GIONG-E5006: std::thread::sleep blocks the worker inside an async function"),
         ("out", "every other task on this worker waits until it returns"),
-        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it on a thread of its own; "
+        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it with giong::spawn_blocking(|| ...).await; "
                "this check reads the source, so ignore it if this code never runs on a worker"),
     ],
     # The warning giong-mcp's `overview` gives, from its README.

@@ -60,6 +60,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Value};
 
+use super::echo::Echo;
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
 use crate::build;
@@ -1640,7 +1641,16 @@ impl Dev {
         };
         let root = &self.project.root;
         let ran = match watcher {
-            None => build::run_for_service(root, "build", &cargo_args, env).map(Some),
+            None => {
+                let began = Instant::now();
+                let mut told = 0;
+                let mut tell = |compiled: usize| {
+                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                        self.say("building", message, json!({"compiled": compiled}));
+                    }
+                };
+                build::run_for_service(root, "build", &cargo_args, env, &mut tell).map(Some)
+            }
             Some(w) => {
                 let mut saved = || w.saved_since(false);
                 match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
@@ -2333,16 +2343,29 @@ impl Dev {
             let root = self.project.root.clone();
             let pid = service.pid;
             let echo = !self.json;
+            let mut shown = Echo::new(&root, &service.mcp);
             let main_panicked = Arc::clone(&service.main_panicked);
             let spoke = Arc::clone(&service.spoke);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
                 let mut scan = PanicScan::default();
+                let print = |bytes: &[u8]| {
+                    let _ = if is_err {
+                        std::io::stderr().lock().write_all(bytes)
+                    } else {
+                        std::io::stdout().lock().write_all(bytes)
+                    };
+                };
                 loop {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            if echo {
+                                print(&shown.rest());
+                            }
+                            break;
+                        }
                         Ok(_) => {}
                     }
                     if !line.ends_with(b"\n") {
@@ -2353,13 +2376,13 @@ impl Dev {
                         f.write_line(&line);
                     }
                     if echo {
-                        let _ = if is_err {
-                            std::io::stderr().lock().write_all(&line)
-                        } else {
-                            std::io::stdout().lock().write_all(&line)
-                        };
+                        print(&shown.line(&line));
                     }
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    // Not one of the service's last words either.
+                    if shown.is_own(&text) {
+                        continue;
+                    }
                     // `thread 'main' panicked at`, or `thread 'main' (id)
                     // panicked at` from newer Rust.
                     if text.starts_with("thread 'main' ") && text.contains(" panicked at ") {
@@ -2596,15 +2619,25 @@ impl Dev {
             };
             let fix =
                 server_fix(&format!("{}: {}", e.code(), e.message)).unwrap_or_else(|| e.fix());
-            return place(Finding::new(e.code(), Severity::Error, title))
+            let finding = Finding::new(e.code(), Severity::Error, title)
                 .detail(tail)
                 .fix(fix);
+            return match e.place().filter(|_| panic.is_none()) {
+                Some((file, line)) => finding.at(file, line, 1),
+                None => place(finding),
+            };
         }
-        let fix = exit_fix(&tail, &self.log_path);
-        let title = match &panic {
-            Some(p) => format!("the service panicked: {}", p.message),
-            None => format!("the service stopped {how}"),
+        let said = why::said_as_it_failed(&lines, &self.bin, status.and_then(|s| s.code()))
+            .filter(|_| self.starting);
+        let title = match (&panic, &said) {
+            (Some(p), _) => format!("the service panicked: {}", p.message),
+            (None, Some(said)) => format!("the service stopped {how}: {said}"),
+            (None, None) => format!("the service stopped {how}"),
         };
+        // A variable is named by the message that ended the service, not by
+        // any line before it.
+        let cause = panic.as_ref().map(|p| p.message.clone()).or(said);
+        let fix = exit_fix(&tail, cause.as_deref(), &self.log_path);
         place(Finding::new(Code::SERVICE_EXITED, Severity::Error, title))
             .detail(tail)
             .fix(fix)
@@ -3085,6 +3118,36 @@ fn start_failed(what: String) -> Finding {
         .fix("check that the binary was built and can run on this machine")
 }
 
+/// When a build that may compile dependencies first says that it still runs,
+/// and how often from then on.
+const TELL_AFTER: Duration = Duration::from_secs(4);
+const TELL_EVERY: Duration = Duration::from_secs(10);
+
+/// What to say of a build that has run for `elapsed`, when it is time to say
+/// something again: the first build of a project takes a minute or more, and
+/// without a word it looks as if nothing happened. `told` counts what was said.
+fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<String> {
+    let first = *told == 0;
+    if elapsed < TELL_AFTER + TELL_EVERY * *told {
+        return None;
+    }
+    // One line, however late it is asked.
+    *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
+    let crates = match compiled {
+        0 => "no crate compiled yet".to_string(),
+        1 => "1 crate compiled so far".to_string(),
+        n => format!("{n} crates compiled so far"),
+    };
+    Some(if first {
+        format!(
+            "still building: the dependencies are compiled once, later builds take only what \
+             changed ({crates})"
+        )
+    } else {
+        format!("still building after {} s ({crates})", elapsed.as_secs())
+    })
+}
+
 /// A service that returned from `main` (status 0) while giong dev watched.
 fn exited_by_itself(service: &Service) -> Finding {
     Finding::new(
@@ -3099,17 +3162,29 @@ fn exited_by_itself(service: &Service) -> Finding {
     )
 }
 
-/// What to do about a service that stopped, from its last lines: a missing
-/// database URL or a database that does not answer is fixed by `giong db
-/// up`, not by a change to the code.
-fn exit_fix(tail: &str, log: &Path) -> String {
-    server_fix(tail).unwrap_or_else(|| {
-        format!(
+/// What to do about a service that stopped, from its last lines and from
+/// `cause`, the message that ended it: a missing database URL or a database
+/// that does not answer is fixed by `giong db up`, and a variable that is not
+/// set in `.env`, neither by a change to the code.
+fn exit_fix(tail: &str, cause: Option<&str>, log: &Path) -> String {
+    if let Some(fix) = server_fix(tail) {
+        return fix;
+    }
+    match cause.and_then(why::variable_named) {
+        Some((name, true)) => format!(
+            "set {name} in .env, and name it in .env.example for whoever runs this next: giong \
+             dev starts the service again when .env changes"
+        ),
+        Some((name, false)) => format!(
+            "correct {name} in .env, or where giong env says it comes from: giong dev starts the \
+             service again when .env changes"
+        ),
+        None => format!(
             "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
              and line. Fix the code and save: giong dev builds and starts it again",
             log.display()
-        )
-    })
+        ),
+    }
 }
 
 /// The fix for a service that stopped for want of its database, when `text`
@@ -3572,19 +3647,26 @@ impl PanicScan {
     }
 }
 
+/// Whether a line of a backtrace names a frame (`  12: api::main`).
+pub(crate) fn is_frame(line: &str) -> bool {
+    line.trim_start()
+        .split_once(": ")
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where the frame of the line before is (`at ./src/main.rs:78:38`).
+pub(crate) fn frame_at(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("at ")
+}
+
 /// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
 /// cut to the frames of the project's own code: those whose file is
 /// relative (`at ./src/main.rs:78:38`) or under `root`. The standard
 /// library's and the dependencies' frames, often a hundred lines a panic,
 /// are counted in the backtrace's first line instead; `.giong/dev.log`
-/// keeps them all.
+/// keeps them all. The access log comes through a pipe of its own, so lines
+/// of it can be between two frames: they follow the backtrace.
 pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<String> {
-    let frame = |l: &str| {
-        let t = l.trim_start();
-        t.split_once(": ")
-            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let location = |l: &str| l.trim_start().strip_prefix("at ").map(str::to_string);
     let own = |path: &str| {
         !path.starts_with('/')
             && !path.starts_with('\\')
@@ -3599,24 +3681,37 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
             i += 1;
             continue;
         }
+        // Each frame with its place, which is on the line after it.
+        let mut frames: Vec<(&String, Option<&String>)> = Vec::new();
+        let mut between = Vec::new();
+        let mut j = i + 1;
+        loop {
+            let logged = lines[j..].iter().take_while(|l| l.starts_with('{')).count();
+            let Some(l) = lines.get(j + logged) else {
+                break;
+            };
+            let ends = l.trim_start().starts_with("note: Some details are omitted");
+            match frames.last_mut() {
+                _ if ends => {}
+                _ if is_frame(l) => frames.push((l, None)),
+                Some((_, at @ None)) if frame_at(l).is_some() => *at = Some(l),
+                _ => break,
+            }
+            between.extend_from_slice(&lines[j..j + logged]);
+            j += logged + 1;
+            if ends {
+                break;
+            }
+        }
         let mut kept = Vec::new();
         let mut left_out = 0;
-        let mut j = i + 1;
-        while j < lines.len() && frame(&lines[j]) {
-            let at = lines.get(j + 1).and_then(|l| location(l));
-            if at.as_deref().is_some_and(own) {
-                kept.push(lines[j].clone());
-                kept.push(lines[j + 1].clone());
-            } else {
-                left_out += 1;
+        for (frame, at) in frames {
+            match at {
+                Some(at) if frame_at(at).is_some_and(own) => {
+                    kept.extend([frame.clone(), at.clone()]);
+                }
+                _ => left_out += 1,
             }
-            j += if at.is_some() { 2 } else { 1 };
-        }
-        if lines
-            .get(j)
-            .is_some_and(|l| l.trim_start().starts_with("note: Some details are omitted"))
-        {
-            j += 1;
         }
         out.push(if left_out == 0 {
             lines[i].clone()
@@ -3627,6 +3722,7 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
             )
         });
         out.extend(kept);
+        out.extend(between);
         i = j;
     }
     out
@@ -4191,6 +4287,33 @@ fn example_listen(example: &[dotenv::Var]) -> Result<Vec<SocketAddr>, Failure> {
     }
 }
 
+/// What to write instead of `text`, which is no address: with the port it
+/// names, so that it can be copied.
+fn listen_fix(text: &str) -> String {
+    let (host, port) = match text.rsplit_once(':') {
+        // `::1` is an address without a port.
+        Some((host, _)) if host.ends_with(':') => ("", ""),
+        Some((host, port)) => (host, port),
+        None => ("", text),
+    };
+    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => format!(
+            "write 127.0.0.1:{p}{}",
+            if host.is_empty() {
+                ", an address and a port"
+            } else {
+                " (a name such as localhost can mean 127.0.0.1 or ::1, so giong dev cannot tell \
+                 which socket the service binds)"
+            }
+        ),
+        Err(_) if digits => {
+            "a port is a number from 1 to 65535: write 127.0.0.1:8080, say".to_string()
+        }
+        _ => "write the address as numbers, with a port, such as 127.0.0.1:8080".to_string(),
+    }
+}
+
 /// Comma-separated addresses with a fixed port; `from` names where they
 /// came from, for the error.
 fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
@@ -4200,8 +4323,7 @@ fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
             Failure::new(
                 Code::HOST_NAME_BIND,
                 format!("{from} is {part:?}, which is not an IP address and port"),
-                "write the address as numbers, such as 127.0.0.1:8080 (localhost can mean \
-                 127.0.0.1 or ::1, so giong dev cannot tell which socket the service binds)",
+                listen_fix(part),
             )
         })?;
         if addr.port() == 0 {
@@ -4850,6 +4972,21 @@ mod tests {
         // Lines that only look like a backtrace's are kept.
         let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
         assert_eq!(trim_backtraces(&plain, None), plain);
+
+        // Requests answered meanwhile: one line after a frame, two after a
+        // place, one before the note, and one after it.
+        let mut mixed: Vec<String> = lines(text);
+        for (at, request) in [(15, "e"), (14, "d"), (10, "c"), (10, "b"), (4, "a")] {
+            mixed.insert(at, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        let mut want = out;
+        for (n, request) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            want.insert(7 + n, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        assert_eq!(
+            trim_backtraces(&mixed, Some(Path::new("/home/k/api"))),
+            want
+        );
     }
 
     #[test]
@@ -4888,20 +5025,76 @@ mod tests {
         let log = Path::new(".giong/dev.log");
         let fix = exit_fix(
             "pg1: GIONG-E3002: cannot connect to 127.0.0.1:5432: Connection refused (os error 111)",
+            None,
             log,
         );
         assert!(fix.contains("giong db up"), "{fix}");
         let fix = exit_fix(
             "pg1: DATABASE_URL is not set; give postgres://user:password@host/db",
+            Some("DATABASE_URL is not set; give postgres://user:password@host/db"),
             log,
         );
         assert!(
             fix.contains("giong db up") && fix.contains("DATABASE_URL"),
             "{fix}"
         );
-        let fix = exit_fix("thread 'main' panicked at src/main.rs:3:5:\nboom", log);
+        let tail = "thread 'main' panicked at src/main.rs:3:5:\nboom";
+        let fix = exit_fix(tail, Some("boom"), log);
         assert!(fix.contains("a panic names the file"), "{fix}");
         assert!(!fix.contains("giong db up"), "{fix}");
+    }
+
+    #[test]
+    fn a_service_without_a_setting_is_told_where_to_set_it() {
+        let log = Path::new(".giong/dev.log");
+        for (said, name, verb) in [
+            ("API_KEY is not set", "API_KEY", "set"),
+            ("API_KEY: NotPresent", "API_KEY", "set"),
+            ("WORKERS=\"two\" is not a number", "WORKERS", "correct"),
+        ] {
+            let fix = exit_fix(&format!("shop: {said}"), Some(said), log);
+            assert!(fix.starts_with(&format!("{verb} {name} in .env")), "{fix}");
+        }
+        // Not when only a line before the last one names a variable.
+        let fix = exit_fix("RUST_LOG is not set\nshop: no disk", Some("no disk"), log);
+        assert!(!fix.contains("RUST_LOG"), "{fix}");
+    }
+
+    #[test]
+    fn an_address_that_is_none_gets_one_to_copy() {
+        for (text, want) in [
+            (
+                "localhost:3000",
+                "write 127.0.0.1:3000 (a name such as localhost",
+            ),
+            ("3000", "write 127.0.0.1:3000, an address and a port"),
+            (":3000", "write 127.0.0.1:3000, an address and a port"),
+            ("127.0.0.1:99999", "a port is a number from 1 to 65535"),
+            ("127.0.0.1", "write the address as numbers, with a port"),
+            ("::1", "write the address as numbers, with a port"),
+        ] {
+            let failure = parse_listen(text, "LISTEN").unwrap_err();
+            assert!(failure.fix.starts_with(want), "{text}: {}", failure.fix);
+        }
+    }
+
+    #[test]
+    fn a_long_first_build_says_that_it_goes_on() {
+        let at = |s: u64, told: &mut u32, n: usize| still_building(Duration::from_secs(s), told, n);
+        let mut told = 0;
+        assert_eq!(at(3, &mut told, 2), None);
+        let first = at(4, &mut told, 7).unwrap();
+        assert!(first.contains("dependencies are compiled once"), "{first}");
+        assert!(first.contains("7 crates compiled so far"), "{first}");
+        assert_eq!(at(13, &mut told, 9), None);
+        let second = at(14, &mut told, 1).unwrap();
+        assert_eq!(
+            second,
+            "still building after 14 s (1 crate compiled so far)"
+        );
+        // A machine that slept for a minute says it once, not six times.
+        assert!(at(80, &mut told, 0).is_some());
+        assert_eq!(at(81, &mut told, 0), None);
     }
 
     #[test]

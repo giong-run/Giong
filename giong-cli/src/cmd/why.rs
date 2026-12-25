@@ -226,9 +226,30 @@ impl Coded {
         Code::of(self.number).unwrap_or_else(|| Code::runtime(self.number, ""))
     }
 
+    /// The file of `migrations/` the message is about, and the line when it
+    /// says one (`migrations/0002_add_age.sql:3 failed: ...`): the page of
+    /// `GIONG-E5044` promises both.
+    pub(crate) fn place(&self) -> Option<(String, u32)> {
+        let word = self
+            .message
+            .split_whitespace()
+            .find(|w| w.starts_with("migrations/"))?;
+        let end = word.find(".sql")? + ".sql".len();
+        let line = word[end..].strip_prefix(':').and_then(|l| l.parse().ok());
+        Some((word[..end].to_string(), line.unwrap_or(1)))
+    }
+
     /// What to do about it: the error's own words, or else the first advice
     /// of its page (the one `giong explain` prints).
     pub(crate) fn fix(&self) -> String {
+        if self.code() == Code::MIGRATION_FAILED {
+            // The page also speaks of the commands to run without giong dev.
+            return format!(
+                "correct the SQL and save: giong dev starts the service again, which applies the \
+                 file (giong explain {} says more)",
+                self.code()
+            );
+        }
         let mut fix = self
             .fix
             .clone()
@@ -269,6 +290,74 @@ pub(crate) fn ended_with(
         }
         Some(_) => None,
     }
+}
+
+/// What a service that failed as it started said last, on one line and
+/// without its name (`shop: API_KEY is not set`, `Error: "no config"`): the
+/// title of a failed start says it, since "stopped with status 1" sends a
+/// reader looking. Only for a status that `main` gives, and only a message
+/// that is the service's own: anything else may be about something else.
+pub(crate) fn said_as_it_failed(
+    lines: &[String],
+    program: &str,
+    code: Option<i32>,
+) -> Option<String> {
+    if !matches!(code, Some(1..=255)) {
+        return None;
+    }
+    let (message, _) = last_words(lines, program)?;
+    let own = message
+        .strip_prefix(program)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .or_else(|| message.strip_prefix("Error: "))?;
+    let own = own
+        .strip_prefix('"')
+        .and_then(|o| o.strip_suffix('"'))
+        .unwrap_or(own);
+    Some(clip(own.trim_end_matches('.'), MESSAGE)).filter(|m| !m.is_empty())
+}
+
+/// The environment variable that `text` says is missing or wrong, and whether
+/// it is missing: `API_KEY is not set`, `WORKERS="two" is not a number`,
+/// `API_KEY: NotPresent` (what `expect("API_KEY")` prints for one that is not
+/// there). A name has an underscore, or an `=` or such words after it:
+/// `POST` in a message is no variable.
+pub(crate) fn variable_named(text: &str) -> Option<(String, bool)> {
+    const MISSING: [&str; 7] = [
+        " is not set",
+        " must be set",
+        " should be set",
+        " not set",
+        " is missing",
+        ": NotPresent",
+        ": environment variable not found",
+    ];
+    let name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_uppercase()) {
+        let part_of_a_word = rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let from = &rest[at..];
+        let end = from.find(|c| !name(c)).unwrap_or(from.len());
+        let (word, after) = from.split_at(end);
+        rest = after;
+        if part_of_a_word || word.len() < 3 {
+            continue;
+        }
+        let unquoted = after.trim_start_matches(['`', '\'', '"']);
+        if MISSING.iter().any(|m| unquoted.starts_with(m)) {
+            return Some((word.to_string(), true));
+        }
+        let wrong = after.starts_with('=')
+            || (word.contains('_')
+                && (unquoted.starts_with(" must ") || unquoted.starts_with(" is not ")));
+        if wrong {
+            return Some((word.to_string(), false));
+        }
+    }
+    None
 }
 
 /// The last message of a service that ended, and its last line. The message
@@ -343,7 +432,15 @@ fn displayed(text: &str, program: &str) -> Option<Coded> {
     Some(Coded {
         number,
         message: clip(
-            &format!("{doing}{}", message.trim_end().trim_end_matches('.')),
+            &format!(
+                "{doing}{}",
+                message
+                    .trim_end()
+                    // Said by a service that knows nothing of giong dev, which
+                    // starts it again itself.
+                    .trim_end_matches(". Fix it and start again")
+                    .trim_end_matches('.')
+            ),
             MESSAGE,
         ),
         fix,
@@ -708,6 +805,78 @@ mod tests {
                 None,
                 "{said}"
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_has_its_place_and_one_thing_to_do() {
+        let said = |at: &str| {
+            lines(&format!(
+                "shop: applied migrations/0001_init.sql\n\
+                 shop: GIONG-E5044: migrations/{at} failed: near \"ALTR\": syntax error; nothing \
+                 of it was applied (it ran in a transaction). Fix it and start again"
+            ))
+        };
+        let e = ended_with(&said("0002_add_age.sql:3"), "shop", Some(1), None).unwrap();
+        assert_eq!(e.place(), Some(("migrations/0002_add_age.sql".into(), 3)));
+        // giong dev starts it again: the service cannot know that.
+        assert!(e.message.ends_with("(it ran in a transaction)"), "{e:?}");
+        assert!(e.fix().starts_with("correct the SQL and save"), "{e:?}");
+        assert!(!e.fix().contains("giong db migrate"), "{}", e.fix());
+        // PostgreSQL and MySQL name no line of the file.
+        let e = ended_with(&said("0002_add_age.sql"), "shop", Some(1), None).unwrap();
+        assert_eq!(e.place(), Some(("migrations/0002_add_age.sql".into(), 1)));
+        let other = "shop: GIONG-E3002: cannot connect to 127.0.0.1:5432";
+        let e = ended_with(&lines(other), "shop", Some(1), None).unwrap();
+        assert_eq!(e.place(), None);
+    }
+
+    #[test]
+    fn a_failed_start_is_named_by_what_the_service_said() {
+        for (said, code, want) in [
+            (
+                "shop: API_KEY is not set",
+                Some(1),
+                Some("API_KEY is not set"),
+            ),
+            ("Error: \"no config\"", Some(1), Some("no config")),
+            ("starting\nshop: no disk.", Some(2), Some("no disk")),
+            // Another program's words, or none at all, may be about anything.
+            ("other: out of handles", Some(1), None),
+            ("listening on 127.0.0.1:8080", Some(1), None),
+            ("", Some(1), None),
+            // Killed, or a crash on Windows: its last words did not end it.
+            ("shop: ready", None, None),
+            ("shop: ready", Some(-1073741819), None),
+        ] {
+            let got = said_as_it_failed(&lines(said), "shop", code);
+            assert_eq!(got.as_deref(), want, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_variable_is_named_when_the_message_is_about_one() {
+        for (text, want) in [
+            ("API_KEY is not set", Some(("API_KEY", true))),
+            ("`API_KEY` is missing", Some(("API_KEY", true))),
+            ("the key: API_KEY: NotPresent", Some(("API_KEY", true))),
+            // What `expect` says of it in most Rust code.
+            ("API_KEY must be set: NotPresent", Some(("API_KEY", true))),
+            ("`PORT` should be set", Some(("PORT", true))),
+            ("WORKERS=\"two\" is not a number", Some(("WORKERS", false))),
+            ("CACHE_MB must be at least 1", Some(("CACHE_MB", false))),
+            ("POST is not allowed here", None),
+            ("GET /items must be signed", None),
+            ("no route for MY_KEY", None),
+            ("myAPI_KEY is not set", None),
+            ("the id is not set", None),
+            ("", None),
+        ] {
+            let got = variable_named(text);
+            let got = got
+                .as_ref()
+                .map(|(name, missing)| (name.as_str(), *missing));
+            assert_eq!(got, want, "{text}");
         }
     }
 

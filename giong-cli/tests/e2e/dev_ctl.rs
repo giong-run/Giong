@@ -12,7 +12,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::harness::*;
@@ -2548,6 +2549,137 @@ fn a_failed_start_gives_giongs_code_and_only_its_own_errors() {
     assert_eq!(errors.len(), 1, "{v:#}");
     assert_eq!(errors[0]["message"], "no config", "{v:#}");
     assert_eq!(errors[0]["kind"], "panic", "{v:#}");
+}
+
+/// What a person sees when a service fails as it starts: the cause in one
+/// line, what to do, and of the backtrace only the project's own frames (those
+/// of a handler on giong are 80 and push the message off the screen). The log
+/// has them all.
+#[test]
+fn a_failed_start_says_its_cause_and_where_to_set_a_variable() {
+    if !has_command("dev")
+        || !toolchain("a_failed_start_says_its_cause_and_where_to_set_a_variable")
+    {
+        return;
+    }
+    let dir = project("devctl-unset");
+    let port = free_port();
+    known_address(&dir, port);
+    let once = || {
+        giong(["dev", "--once"])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("LISTEN")
+            .env_remove("SHOP_KEY")
+            .env_remove("CARGO_TARGET_DIR")
+            .timeout(Duration::from_secs(300))
+    };
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let key = std::env::var(\"SHOP_KEY\").expect(\"SHOP_KEY\");\n    \
+         println!(\"{key}\");\n}\n",
+    );
+    let out = once().run();
+    out.expect_code(1);
+    assert!(
+        out.stderr.contains("SHOP_KEY: NotPresent"),
+        "{}",
+        out.dump()
+    );
+    assert!(out.stderr.contains("stack backtrace ("), "{}", out.dump());
+    assert!(!out.stderr.contains("core::panicking"), "{}", out.dump());
+    let log = dir.read(".giong/dev.log");
+    assert!(log.contains("core::panicking"), "{log}");
+    assert!(
+        out.stdout.contains("Fix: set SHOP_KEY in .env"),
+        "{}",
+        out.dump()
+    );
+
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    eprintln!(\"devctl: SHOP_KEY is not set\");\n    \
+         std::process::exit(1);\n}\n",
+    );
+    let out = once().arg("--json").run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    let f = &v["findings"][0];
+    assert_eq!(f["code"], "GIONG-E5017", "{v:#}");
+    assert_eq!(
+        f["title"], "the service stopped with status 1: SHOP_KEY is not set",
+        "{v:#}"
+    );
+    assert!(
+        f["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("set SHOP_KEY in .env")),
+        "{v:#}"
+    );
+}
+
+/// `giong dev --background` said nothing until the first build served, a
+/// minute or more in a new project; and `giong dev logs --follow` printed
+/// every frame of a backtrace, which `giong dev logs` cuts.
+#[test]
+fn a_person_sees_that_it_builds_and_short_backtraces() {
+    if !has_command("dev") || !toolchain("a_person_sees_that_it_builds_and_short_backtraces") {
+        return;
+    }
+    let dir = project("devctl-person");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    known_address(&dir, port);
+    let for_people = |words: &[&str]| {
+        giong(words.iter().copied())
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env("E2E_PORT", port.to_string())
+            .env_remove("LISTEN")
+            .env_remove("CARGO_TARGET_DIR")
+            .timeout(Duration::from_secs(300))
+    };
+    let out = for_people(&["dev", "--background"]).run();
+    out.expect_code(0);
+    assert!(out.stderr.contains("giong dev: building"), "{}", out.dump());
+
+    let follow = for_people(&["dev", "logs", "--follow", "--lines", "1000"]);
+    let follow = std::thread::spawn(move || follow.run());
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    // All of the panic is in the log once the request after it is.
+    wait_for("the panic in the log", Duration::from_secs(60), || {
+        let log = dir.read(".giong/dev.log");
+        log.contains("core::panicking") && log.contains("RUST_BACKTRACE=full")
+    });
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let out = follow.join().unwrap();
+    assert!(out.stdout.contains("no user 7"), "{}", out.dump());
+    assert!(out.stdout.contains("stack backtrace ("), "{}", out.dump());
+    assert!(!out.stdout.contains("core::panicking"), "{}", out.dump());
+
+    // Whoever read these lines may be gone (`2>&1 | head -1`): the start goes
+    // on, and stdout still says where it serves.
+    let mut child = Command::new(GIONG)
+        .args(["dev", "--background"])
+        .current_dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env("E2E_PORT", port.to_string())
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}: {said}", out.status);
+    assert!(said.contains("giong dev serves on"), "{said}");
 }
 
 /// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines
