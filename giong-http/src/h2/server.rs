@@ -1252,7 +1252,7 @@ impl<'a> Session<'a> {
                 let keep = self
                     .stream(slot)
                     .is_some_and(|st| matches!(st.recv, Recv::Pipe { .. }));
-                let mut trailers = TrailerBlock::new(keep.then_some(self.cfg.max_head_size));
+                let mut trailers = TrailerBlock::new(self.cfg.max_head_size, keep);
                 self.decoder
                     .decode(fragment, |n, v| trailers.field(n, v))
                     .map_err(compression)?;

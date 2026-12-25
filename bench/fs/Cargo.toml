@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 giong = { path = "../.." }
-tokio = { version = "1", features = ["rt", "fs", "sync"] }
+tokio = { version = "1", features = ["rt", "fs", "io-util", "sync"] }
 monoio = "0.2"
 compio = { version = "0.19", features = ["runtime", "fs", "io-uring"] }
 
