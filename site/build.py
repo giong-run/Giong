@@ -165,7 +165,6 @@ for _name, _dir in sorted(CRATE_DIRS.items(), key=lambda c: _order.get(c[0], len
     CRATES.append(_c)
 COMING = [dict(v, name=k, coming=True) for k, v in C.COMING.items() if k not in CRATE_DIRS]
 TOTAL_TESTS = sum(c["tests"] for c in CRATES)
-FUZZ_TARGETS = len(release.fuzz_targets())
 
 
 # ---------------------------------------------------------------- ROADMAP.md
@@ -781,7 +780,7 @@ def home():
     how = "".join(
         f'<article class="how-item"><div class="ill-wrap">{getattr(art, drawing)()}</div>'
         f'<div class="how-text"><h3>{apostrophes(h)}</h3><p>{ilm(p)}</p></div></article>' for drawing, h, p in C.HOW)
-    checked = "".join(f"<li>{ilm(x)}</li>" for x in (c.replace("{fuzz}", str(FUZZ_TARGETS)) for c in C.CHECKED))
+    checked = "".join(f"<li>{ilm(x)}</li>" for x in C.CHECKED)
     not_yet = "".join(f"<li>{ilm(x)}</li>" for x in C.NOT_YET)
     words = {n: w for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
                                         "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
@@ -1609,7 +1608,7 @@ def crates():
             f'<p class="crate-facts"><a href="{link("roadmap")}">See the roadmap</a></p></div></article>')
     total_lines = sum(c["lines"] for c in CRATES)
     figs = [(f"{total_lines / 1000:.0f}k", "", "lines of Rust", "Counted from the sources when this page was built, tests inside them included."),
-            (f"{TOTAL_TESTS:,}", "", "test functions", f"On top of them: doctests, {FUZZ_TARGETS} fuzz targets, simulations and proofs."),
+            (f"{TOTAL_TESTS:,}", "", "test functions", "On top of them: doctests, 84 fuzz targets, simulations and proofs."),
             ("1", "", "dependency under the runtime", "`libc` on Linux and macOS, `windows-sys` on Windows."),
             (str(ERROR_COUNT), "", "error codes", "Each with the cause, the fix and a page of its own.")]
     body = f'''{page_head(f"{len(CRATES)} crates, one version",

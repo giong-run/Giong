@@ -267,7 +267,7 @@ project of `giong new` and giong-gateway's `jobs` 1.89, and the `allocator-api` 
 ## Is it ready?
 
 The API has been frozen since 1.0, and [every change is tested](docs/TESTING.md) with more than
-3,900 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, 88
+3,900 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, 84
 fuzz targets and nightly soaks. It is also young: one service runs on it in production so far,
 its author's, and nobody outside the project has audited it. [docs/LIMITS.md](docs/LIMITS.md)
 lists what giong does not do. Measure your own workload before you switch.
