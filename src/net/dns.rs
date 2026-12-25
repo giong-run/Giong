@@ -443,8 +443,11 @@ impl Resolver {
         }
         validate_name(host)?;
         let cfg = &self.inner.cfg;
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        if key == "localhost" || key.ends_with(".localhost") {
+        // With its trailing dot, if it has one: the search list does not
+        // apply to such a name, so its answer can be another one.
+        let key = host.to_ascii_lowercase();
+        let bare = key.strip_suffix('.').unwrap_or(&key);
+        if bare == "localhost" || bare.ends_with(".localhost") {
             return Ok(localhost(cfg.hosts_lookup(host)));
         }
         let found = cfg.hosts_lookup(host);

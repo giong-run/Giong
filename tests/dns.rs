@@ -429,6 +429,40 @@ fn the_search_list_finds_kubernetes_service_names() {
     });
 }
 
+/// A name with a trailing dot is absolute: the search list does not apply to
+/// it, so what the search list found for the name without the dot is not its
+/// answer (nor the other way round), whether it is cached or on its way.
+#[test]
+fn an_absolute_name_does_not_get_the_search_lists_answer() {
+    let found = |name: &'static str, ip| {
+        (
+            (name, A),
+            Reply::Late(Duration::from_millis(100), vec![a(name, ip, 300)]),
+        )
+    };
+    let dns = FakeDns::start(vec![
+        found("api.corp.lan.test", [10, 0, 0, 1]),
+        found("api.corp", [192, 0, 2, 1]),
+    ]);
+    giong::block_on(async {
+        let conf = "search lan.test\noptions ndots:5\n";
+        // One after the other: from the cache.
+        let r = dns.resolver(conf);
+        assert_eq!(r.lookup_ip("api.corp").await.unwrap(), ips(&["10.0.0.1"]));
+        assert_eq!(r.lookup_ip("api.corp.").await.unwrap(), ips(&["192.0.2.1"]));
+        assert_eq!(r.lookup_ip("API.corp").await.unwrap(), ips(&["10.0.0.1"]));
+        // At the same time: from the lookup under way.
+        let r = dns.resolver(conf);
+        let first = {
+            let r = r.clone();
+            giong::spawn(async move { r.lookup_ip("api.corp").await })
+        };
+        giong::yield_now().await;
+        assert_eq!(r.lookup_ip("api.corp.").await.unwrap(), ips(&["192.0.2.1"]));
+        assert_eq!(first.await.unwrap().unwrap(), ips(&["10.0.0.1"]));
+    });
+}
+
 #[test]
 fn a_missing_name_is_not_found() {
     let dns = FakeDns::start(vec![]);
