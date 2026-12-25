@@ -5565,6 +5565,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_quiet_http2_event_stream_keeps_no_buffer() {
+        let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS, its acknowledgement for the server's, and the HEADERS of
+        // GET / on stream 1 (:method GET, :scheme http, :path /, :authority t).
+        request.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        request.extend_from_slice(&[0, 0, 0, 4, 1, 0, 0, 0, 0]);
+        request.extend_from_slice(&[0, 0, 6, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84, 1, 1, b't']);
+        quiet_event_streams_keep_no_buffer(request, b"data: one\n\n", b"data: two\n\n");
+    }
+
     /// The future that writes a streamed body is part of the connection's:
     /// it must not become the largest state of it, for idle connections pay
     /// for that one.
