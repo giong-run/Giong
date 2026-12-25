@@ -1278,24 +1278,31 @@ impl Dev {
     fn start_stopped_databases(&mut self) {
         let root = self.project.root.clone();
         let stopped = crate::procs::stopped_by_dev(&root);
-        let names: Vec<String> = crate::procs::list(&root)
-            .into_iter()
-            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
-            .map(|e| e.name)
-            .collect();
-        if names.is_empty() {
-            return;
+        let mut members: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        for e in crate::procs::list(&root) {
+            if e.kind == "db" && e.is_safe() && stopped.contains(&e.name) {
+                if let Some(dir) = e.folder(&root) {
+                    members.entry(dir).or_default().push(e.name);
+                }
+            }
         }
+        for (dir, names) in members {
+            self.start_databases_of(&dir, &names);
+        }
+    }
+
+    /// `giong db up` in `dir`, the package the containers `names` are for.
+    fn start_databases_of(&mut self, dir: &Path, names: &[String]) {
         let shown = names.join(", ");
         self.say(
             "note",
             format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
             json!({"containers": names}),
         );
-        let ran = std::env::current_exe().and_then(|exe| {
+        let ran = crate::project::this_giong().and_then(|exe| {
             Process::new(exe)
                 .args(["db", "up", "--json"])
-                .current_dir(&root)
+                .current_dir(dir)
                 .env_remove(devctl::BACKGROUND_VAR)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -3821,7 +3828,7 @@ fn start_as(pid: u64, when: &str) -> Option<String> {
 /// start time alone could aim `giong dev stop` at another program). Never
 /// pid 0 or 1.
 pub(crate) fn is_runner(pid: Option<u64>, when: &Value) -> bool {
-    let own = std::env::current_exe()
+    let own = crate::project::this_giong()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     pid.is_some_and(|p| p > 1)

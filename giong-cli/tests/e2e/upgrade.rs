@@ -409,6 +409,17 @@ fn the_doctor_reports_mixed_releases_offline_too() {
     assert!(c.contains(&"GIONG-E5090".into()), "{v:#}");
     assert!(c.contains(&"GIONG-E5092".into()), "{v:#}");
     assert_eq!(v["data"]["giong"]["latest_from"], "GIONG_LATEST");
+    // An empty one gives no answer, and cargo is asked (offline here).
+    let v = f
+        .giong(&["doctor", "--json"])
+        .env("GIONG_LATEST", "")
+        .env("CARGO_NET_OFFLINE", "true")
+        .run()
+        .report("doctor");
+    assert_eq!(
+        v["data"]["giong"]["latest_unknown"], "CARGO_NET_OFFLINE is set",
+        "{v:#}"
+    );
 }
 
 #[test]
@@ -443,6 +454,13 @@ fn a_command_installed_by_neither_way_is_not_replaced() {
     let v = out.report("upgrade");
     assert_eq!(v["data"]["install"]["method"], "unknown", "{v:#}");
     assert!(codes(&v).contains(&"GIONG-E5096".into()));
+    // It says what stands in the way, and promises nothing.
+    let out = run(&["upgrade", "--self", "--to", "1.99.0", "--dry-run"]);
+    assert!(
+        !out.stdout.contains("Would") && out.stdout.contains("was not installed by"),
+        "{}",
+        out.dump()
+    );
     let out = run(&["upgrade", "--self", "--offline", "--json"]);
     out.expect_code(2);
     assert_eq!(out.report("upgrade")["error"]["code"], "GIONG-E5000");

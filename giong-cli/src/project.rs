@@ -127,15 +127,31 @@ impl Project {
 
 /// [`Project::settings_here`] for the package in `dir`, without a
 /// [`Project`]. Cargo is asked for the workspace only when there is a
-/// Cargo.toml above that could be one.
+/// Cargo.toml above that could be one. When it gives no answer (it is not
+/// installed, or the Cargo.toml of another member does not parse right now),
+/// the nearest `[workspace]` above is taken: `giong db` would otherwise go
+/// over to another SQLite file until cargo reads the workspace again.
 pub fn settings_folders(dir: &Path) -> Vec<PathBuf> {
     let above = dir.ancestors().skip(1);
     let root = if above.into_iter().any(|d| d.join("Cargo.toml").is_file()) {
-        Project::at(dir).ok().map(|p| p.root)
+        let project = Project::at(dir).map(|p| p.root);
+        project.ok().or_else(|| workspace_above(dir))
     } else {
         None
     };
     dotenv::folders(root.as_deref().unwrap_or(dir), dir)
+}
+
+/// The nearest directory at or above `dir` whose Cargo.toml has a
+/// `[workspace]` table, read from the text.
+fn workspace_above(dir: &Path) -> Option<PathBuf> {
+    let has_table = |d: &&Path| {
+        fs::read_to_string(d.join("Cargo.toml")).is_ok_and(|text| {
+            text.lines()
+                .any(|l| l.trim_start().starts_with("[workspace"))
+        })
+    };
+    dir.ancestors().find(has_table).map(Path::to_path_buf)
 }
 
 /// The most packages [`declared_packages`] follows.
@@ -187,6 +203,21 @@ pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// The file of this `giong`, to run it again. One that was replaced while it
+/// runs, as `giong upgrade --self` and `cargo install` do under a `giong mcp`
+/// that an agent keeps for hours, is named by its path, where the new one is:
+/// Linux tells the old file, which has no name any more, as `giong (deleted)`.
+pub fn this_giong() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        if !exe.exists() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Ok(exe)
+}
+
 pub fn cargo_missing(e: std::io::Error) -> Failure {
     Failure::new(
         Code::CARGO_FAILED,
@@ -222,6 +253,32 @@ mod tests {
             return;
         }
         assert_eq!(find_manifest_dir(&here.join("src")).as_deref(), Some(here));
+    }
+
+    /// Cargo reads no workspace while one member's Cargo.toml is half
+    /// written: the others still belong to it, and `giong db` in one of them
+    /// means the same SQLite file as before.
+    #[test]
+    fn a_member_keeps_its_workspace_while_cargo_cannot_read_it() {
+        let d = std::env::temp_dir().join(format!("giong-cli-half-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let package = "[package]\nname = \"api\"\nversion = \"0.1.0\"\n";
+        for (at, text) in [
+            ("ws", "[workspace]\nmembers = [\"api\", \"web\"]\n"),
+            ("ws/api", package),
+            ("ws/web", "[pack"),
+            ("alone", package),
+            ("alone/tools/x", package),
+        ] {
+            fs::create_dir_all(d.join(at)).unwrap();
+            fs::write(d.join(at).join("Cargo.toml"), text).unwrap();
+        }
+        let api = d.join("ws/api");
+        assert_eq!(settings_folders(&api), [d.join("ws"), api]);
+        // Cargo refuses this one for want of a target. No workspace above.
+        let x = d.join("alone/tools/x");
+        assert_eq!(settings_folders(&x), [x]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

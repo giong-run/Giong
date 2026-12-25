@@ -352,6 +352,13 @@ fn ai_init_leaves_files_it_cannot_read_alone() {
         "{}",
         out.dump()
     );
+    // The second run writes nothing, and does not call the two files current.
+    let out = giong(["ai", "init"]).dir(dir.path()).run();
+    assert!(
+        out.stdout.contains("Nothing written.") && !out.stdout.contains("are current"),
+        "{}",
+        out.dump()
+    );
 }
 
 /// `CLAUDE.md -> AGENTS.md` is a common setup: one file, written once, the

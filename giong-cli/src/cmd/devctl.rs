@@ -385,7 +385,7 @@ fn unsafe_entry(e: &procs::Entry) -> Finding {
             e.name, e.engine
         ),
     )
-    .detail("giong only runs docker or podman, on a plain container name")
+    .detail("giong only runs docker or podman, on a container that giong db up named")
     .fix("remove the entry from .giong/processes.json (giong db up writes valid ones)")
 }
 
@@ -1193,7 +1193,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     state::ensure(&root).map_err(cannot)?;
     let log = state::create(&log_path).map_err(cannot)?;
     let err = log.try_clone().map_err(cannot)?;
-    let exe = std::env::current_exe().map_err(|e| {
+    let exe = crate::project::this_giong().map_err(|e| {
         Failure::new(
             Code::USAGE,
             format!("giong cannot find itself: {e}"),
@@ -1619,19 +1619,27 @@ fn linux_port_owner(port: u16) -> Option<(u32, String)> {
             };
             if inodes.iter().any(|i| target.as_os_str() == i.as_str()) {
                 let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                let mut text = String::from_utf8_lossy(&cmdline)
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if text.chars().count() > 100 {
-                    text = text.chars().take(100).collect::<String>() + "...";
-                }
-                return Some((pid, text));
+                return Some((pid, command_line(&cmdline)));
             }
         }
     }
     None
+}
+
+/// `/proc/PID/cmdline` as a part of a sentence: the words of the command, cut
+/// after 100 characters. A script given on the command line has lines of its
+/// own, and no control character of another program reaches the terminal.
+#[cfg(target_os = "linux")]
+fn command_line(cmdline: &[u8]) -> String {
+    let text = String::from_utf8_lossy(cmdline)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.chars().count() > 100 {
+        return text.chars().take(100).collect::<String>() + "...";
+    }
+    text
 }
 
 /// The project whose `giong dev`, or its service, is process `pid`.
@@ -2102,5 +2110,19 @@ mod tests {
         }
         let (pid, _) = port_owner(port).expect("this process listens");
         assert_eq!(pid, std::process::id());
+    }
+
+    /// `python3 -c` with a script of several lines, and a command that would
+    /// clear the terminal it is shown on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_that_holds_a_port_is_told_on_one_line() {
+        assert_eq!(
+            command_line(b"python3\0-c\0\nimport socket\ns = 1\0"),
+            "python3 -c import socket s = 1"
+        );
+        assert_eq!(command_line(b"x\0\x1b[2Jy\0"), "x [2Jy");
+        assert_eq!(command_line(&[b'a'; 300]).len(), 103);
+        assert_eq!(command_line(b""), "");
     }
 }

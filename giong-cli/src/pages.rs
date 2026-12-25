@@ -4953,7 +4953,7 @@ The word given to `giong explain` is not an error code, or no giong crate of thi
 
 - Copy the code from the start of the error message, such as `GIONG-E0102`.
 - A code from a newer giong needs a newer command: `giong upgrade --self`.
-- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number.
+- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number. Without rustc on the PATH it says so: <https://doc.rust-lang.org/error_codes/> has the same texts.
 
 [All error codes](README.md)
 "#),
@@ -5784,11 +5784,14 @@ Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `gio
 
 The command reads a running service through its giong-mcp server, and found none to ask: no `--mcp` flag, no `GIONG_MCP` in the environment, and no `giong dev` serving the project in the current directory (`.giong/dev.json`).
 
+`giong dev` can run and still have no service to ask: its last build failed, or no build serves yet. The message says which, and `giong dev status` shows the errors.
+
 `giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
 
 ## How to fix it
 
 - For `giong dev wait`: start `giong dev --background` in the project, then wait.
+- When `giong dev` runs and its build failed: fix the code and save, run `giong dev wait`, then ask again.
 - Start the service with `giong dev` in the project and run the command from the same project.
 - Or run the service with `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` set (16 characters or more), keep `let _mcp = giong_mcp::start_from_env(&handle);` alive in it, and pass `--mcp 127.0.0.1:7777` with the same `GIONG_MCP_TOKEN`.
 - A service listening on a Unix socket: `--mcp unix:/path/to/mcp.sock` (no token needed).

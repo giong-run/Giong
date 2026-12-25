@@ -440,14 +440,17 @@ fn run(args: &Args) -> Result<Report, Failure> {
         ));
     }
     let writes = args.has("allow-writes");
-    let stdin = std::io::stdin();
+    let mut stdin = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+    let mut line = Vec::new();
+    // Bytes, not `lines()`: a line that is not UTF-8 is answered as any
+    // other that is no JSON, and does not end the server.
+    while stdin.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = std::mem::take(&mut line);
+        if text.trim_ascii().is_empty() {
             continue;
         }
-        let replies = match giong_json::parse(&line) {
+        let replies = match giong_json::parse_bytes(&text) {
             Ok(msg) => answer(&msg, writes),
             Err(e) => vec![error(Value::Null, -32700, &format!("not JSON: {e}"))],
         };
@@ -837,15 +840,26 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, ToolError> 
         _ => return Err("arguments must be an object".into()),
     };
     let dir = match args.get("dir") {
-        Some(Value::String(d)) => Some(PathBuf::from(d)),
         None | Some(Value::Null) => None,
+        // A model fills in a parameter it does not need this way.
+        Some(Value::String(d)) if d.is_empty() => None,
+        Some(Value::String(d)) => Some(PathBuf::from(d)),
         Some(_) => return Err("dir must be a string".into()),
     };
+    // Said here: a program started in a directory that is not there fails
+    // with "No such file or directory", as if giong itself were missing.
+    if let Some(d) = dir.as_ref().filter(|d| !d.is_dir()) {
+        return Err(format!(
+            "dir {:?} is not a directory here: give the path of the project's directory",
+            d.display().to_string()
+        )
+        .into());
+    }
     if name == "dev_status" {
         return Ok(dev_status(dir));
     }
     let (command, argv) = command_line(name, args, writes)?;
-    let exe = std::env::current_exe().map_err(|e| format!("giong cannot find itself: {e}"))?;
+    let exe = crate::project::this_giong().map_err(|e| format!("giong cannot find itself: {e}"))?;
     let mut cmd = Process::new(exe);
     cmd.args(&argv)
         // What a tool must not do although its policy allows the command

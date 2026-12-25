@@ -170,9 +170,10 @@ fn self_upgrade(args: &Args) -> Result<Report, Failure> {
         return Ok(r);
     }
     if dry {
-        r.line(format!("Would {}.", method.plan(target)));
         if let Method::Unknown { .. } = method {
             r.push(unknown_install(&method, target));
+        } else {
+            r.line(format!("Would {}.", method.plan(target)));
         }
         return Ok(r);
     }
@@ -477,15 +478,16 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
         cli_data["to"] = json!(target.to_string());
         if dry {
             r.data("cli", cli_data);
-            r.line(format!(
-                "Would first update this giong command from {cli} to {target}: {}.",
-                method.plan(target)
-            ));
             if let Method::Unknown { .. } = method {
                 r.push(unknown_install(&method, target).fix(format!(
                     "{}; or giong upgrade --to {cli} moves the project to this command's release",
                     selfupdate::by_hand(target)
                 )));
+            } else {
+                r.line(format!(
+                    "Would first update this giong command from {cli} to {target}: {}.",
+                    method.plan(target)
+                ));
             }
         } else {
             if std::env::var_os(super::mcp::TOOL_ENV).is_some() {

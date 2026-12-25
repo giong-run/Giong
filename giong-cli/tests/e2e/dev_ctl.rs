@@ -963,6 +963,79 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     out.expect_code(0);
 }
 
+/// The same in a workspace: `giong db up` is said in the member whose database
+/// it is, and the one `giong dev` of the workspace is at its root. The
+/// container was not in `giong dev status`, and `giong dev stop` left it
+/// running.
+#[cfg(unix)]
+#[test]
+fn a_members_database_stops_and_starts_with_the_workspaces_dev() {
+    if !toolchain("a_members_database_stops_and_starts_with_the_workspaces_dev") {
+        return;
+    }
+    let dir = TempDir::new("devctl-member-db");
+    dir.write("Cargo.toml", "[workspace]\nmembers = [\"svc/api\"]\n");
+    dir.write(
+        "svc/api/Cargo.toml",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.e2e]\ngiong-redis = \"1\"\n",
+    );
+    dir.write("svc/api/src/main.rs", SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(&dir);
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let port = free_port();
+    let with_docker = |run: Run| {
+        run.env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+    };
+    let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+    // The database answers on its port once giong db up has recorded it.
+    let (redis, db_json) = (free_port(), dir.join("svc/api/.giong/db.json"));
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", redis)).unwrap()
+    });
+    let db = |words: &[&str]| {
+        let run = giong(["db", "--json"].iter().chain(words))
+            .dir(dir.join("svc/api"))
+            .env("GIONG_HOME", dir.join("home"));
+        let out = with_docker(run).timeout(Duration::from_secs(120)).run();
+        out.expect_code(0);
+    };
+    db(&["up", "--port", &redis.to_string()]);
+    let _redis = listener.join().unwrap();
+
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    let listed = &v["data"]["processes"][0];
+    assert_eq!(listed["dir"], "svc/api", "{v:#}");
+    let out = with_docker(dev(&dir, &["stop"], port)).run();
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["kind"], "db", "{}", out.dump());
+    assert!(calls().contains("\nstop giong-api-redis-"), "{}", calls());
+
+    let out = with_docker(dev(&dir, &["--background"], port)).run();
+    out.expect_code(0);
+    assert_eq!(calls().matches("\nstart ").count(), 1, "{}", calls());
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+
+    db(&["down"]);
+    let v = with_docker(dev(&dir, &["status"], port))
+        .run()
+        .report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+}
+
 /// A coding agent's git worktree inside the main checkout
 /// (`.claude/worktrees/<name>`): what is saved there is no change to the main
 /// project, and `giong dev`'s words said there are about the worktree, so its
@@ -1613,6 +1686,21 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert_eq!(v["data"]["state"], "failed", "{}", out.dump());
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+    // A command that asks the service says that giong dev runs and why it has
+    // none, not that giong dev has to be started.
+    let out = giong(["routes", "--json"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .run();
+    let v = out.report("routes");
+    assert_eq!(out.code(), 2, "{}", out.dump());
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("giong dev runs here") && message.contains("the build failed"),
+        "{}",
+        out.dump()
+    );
 
     // Fixed: it serves again.
     dir.write("src/main.rs", &service_saying("dev-wait-4"));
