@@ -291,3 +291,38 @@ impl Cancel {
         self.0.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A job rings after its result was taken, if the two come together:
+    /// the next wait takes that ring back first, or none would wait.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot poll the bell")]
+    fn a_wait_takes_back_a_ring_whose_result_is_gone() {
+        let done = Completions::new().unwrap();
+        let rung = || {
+            let mut bell = libc::pollfd {
+                fd: done.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized `pollfd`, of a descriptor `done` keeps
+            // open.
+            unsafe { libc::poll(&mut bell, 1, 0) == 1 }
+        };
+        done.ring();
+        assert!(rung());
+        done.wait(1);
+        assert!(!rung());
+        // One with a result stays, and ends the wait.
+        done.push(7, 1);
+        done.wait(60_000);
+        assert!(rung());
+        let mut taken = Vec::new();
+        done.take(&mut taken);
+        assert_eq!(taken, [(7, 1)]);
+        assert!(!rung());
+    }
+}

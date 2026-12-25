@@ -1005,9 +1005,16 @@ impl BufPool {
 
     fn wake_waiters(&self) {
         if !self.waiters.borrow().list.is_empty() {
-            let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-            for waker in waiters.list.into_iter().filter_map(|(_, waker)| waker) {
-                waker.wake();
+            // No task waits in the proofs. The loop, which is never reached
+            // there, took up to half of their memory.
+            #[cfg(kani)]
+            unreachable!("a proof has a waiting task");
+            #[cfg(not(kani))]
+            {
+                let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+                for waker in waiters.list.into_iter().filter_map(|(_, waker)| waker) {
+                    waker.wake();
+                }
             }
         }
     }

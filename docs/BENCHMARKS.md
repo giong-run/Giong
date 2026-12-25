@@ -1159,8 +1159,9 @@ does nothing), and its parsers against the crates they replace:
 | `middleware::Jwt`, HS256 / HS512 | 0.91 / 1.17 µs | jsonwebtoken 12 (aws-lc-rs): 1.30 / 1.95 µs | **1.43× / 1.67×** |
 | `middleware::Jwt`, ES384 (giong-tls's own P-384) | 141.4 µs | 175.9 µs | **1.24×** |
 | `middleware::Jwt`, EdDSA / ES256 / RS256 / PS256 (ring) | 38.6 / 54.5 / 21.0 / 21.5 µs | 39.8 / 53.8 / 20.0 / 19.6 µs | 1.03× / 0.99× / 0.95× / 0.91× |
+| `middleware::Jwt`, a token it let in before: EdDSA / ES256 / ES384 / RS256 / PS256 | 1.1 / 1.1 / 1.2 / 1.6 / 1.6 µs | the full check on the same machine: 48.4 / 72.8 / 183.6 / 26.7 / 27.8 µs | 42× / 65× / 149× / 16× / 17× ([results](../bench/results/web-jwt-remembered/README.md)) |
 
-The JWT rows are one run of three ([results](../bench/results/web-jwt/README.md)); over the
+The other JWT rows are one run of three ([results](../bench/results/web-jwt/README.md)); over the
 three, EdDSA, ES256 and RSA came out 0% to 17% slower than jsonwebtoken (ring against
 aws-lc-rs), HMAC 1.43 to 1.74 times as fast and ES384 1.24 to 1.35 times. The metrics, rate
 limit and trace middleware were not measured against the Tokio-ecosystem crates for the
