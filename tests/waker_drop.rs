@@ -286,6 +286,8 @@ fn a_scope_lets_go_of_wakers_unlocked() {
             }
             assert_eq!(ran.load(Ordering::SeqCst), 2);
             drop(run);
+            // The last waker holds the child's, and that one the scope.
+            drop(child.lock().unwrap().take());
 
             let mut group = TaskGroup::new();
             group.spawn(std::future::pending::<()>());
