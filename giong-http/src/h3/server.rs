@@ -1098,8 +1098,9 @@ async fn read_head(conn: &Conn, r: &mut Reader) -> Result<(Built, u8), Stop> {
     })
     .await?;
     // Read for each request: a client that moves (a NAT rebinding, or a
-    // new network) is seen where it is now. For a request that came in
-    // 0-RTT data the address is not validated yet and may be forged.
+    // new network) is seen at its new address once it has answered from
+    // there. For a request that came in 0-RTT data the address is not
+    // validated yet and may be forged.
     let urgency = builder.urgency();
     Ok((builder.finish(Some(conn.quic.remote_addr())), urgency))
 }
