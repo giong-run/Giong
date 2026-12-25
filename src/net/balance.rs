@@ -629,6 +629,71 @@ mod tests {
         );
     }
 
+    /// A sample held up between two workers ends long after it read the
+    /// first one's CPU time. The next one goes by what that worker did since
+    /// then, not since the sample ended: half busy, not all the time.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_sample_held_up_does_not_make_a_quiet_worker_look_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use super::{Busy, CORE, SAMPLE_EVERY_NS};
+        use crate::observe::clock_ns;
+
+        static STALL: AtomicBool = AtomicBool::new(false);
+        static OVER: AtomicBool = AtomicBool::new(false);
+        /// Lets worker 1 go when worker 0 ends, by a panic too.
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                OVER.store(true, Ordering::Relaxed);
+            }
+        }
+        let _fake = crate::runtime::fake_cpu::set(Some(|worker, started| {
+            if worker == 1 && STALL.swap(false, Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            clock_ns().saturating_sub(started) / 2
+        }));
+        let rt = crate::Builder::new()
+            .workers(2)
+            .balance_by_cpu_time(true)
+            .build()
+            .unwrap();
+        rt.run(|worker| async move {
+            if worker != 0 {
+                // A worker that ended has no CPU time to read.
+                while !OVER.load(Ordering::Relaxed) {
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                }
+                return;
+            }
+            let _over = Over;
+            let rt = crate::runtime::with_worker(|w| w.rt.clone());
+            while rt.busy_ns_of(1).is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // A pause of this thread within a sample can make one look like
+            // the fault, but not one after the other.
+            let mut shares = Vec::new();
+            for _ in 0..5 {
+                let busy = Busy::new(2);
+                STALL.store(true, Ordering::Relaxed);
+                busy.refresh(&rt);
+                assert!(!STALL.load(Ordering::Relaxed), "worker 1 was not read");
+                std::thread::sleep(Duration::from_nanos(SAMPLE_EVERY_NS));
+                busy.refresh(&rt);
+                shares.push(busy.workers[0].share.load(Ordering::Relaxed));
+                if shares.last().is_some_and(|&share| share < CORE / 5 * 3) {
+                    return;
+                }
+            }
+            panic!("half busy, in parts per million: {shares:?}");
+        })
+        .unwrap();
+    }
+
     /// Two workers with balanced listeners: worker 0 holds 50 idle tasks
     /// (think idle keep-alive connections), worker 1 one task that never
     /// lets it rest (think a few hot connections). By counts of tasks worker

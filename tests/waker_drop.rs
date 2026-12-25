@@ -308,7 +308,7 @@ fn a_scope_lets_go_of_wakers_unlocked() {
 /// worker's books, wherever the waker was let go of.
 #[test]
 fn timers_let_go_of_wakers_unborrowed() {
-    use giong::time::{sleep, Sleep};
+    use giong::time::{sleep, Alarm, Sleep};
 
     thread_local! {
         static OWNED: std::cell::RefCell<Vec<Pin<Box<Sleep>>>> =
@@ -336,6 +336,26 @@ fn timers_let_go_of_wakers_unborrowed() {
             assert_eq!(ran.load(Ordering::SeqCst), 2);
             drop(waiting);
             assert_eq!(ran.load(Ordering::SeqCst), 3);
+            assert_eq!(giong::observe::worker_stats().timers, before);
+
+            // An alarm drops the last waker as its time comes.
+            let mut alarm = Alarm::new();
+            let now = std::time::Instant::now();
+            for _ in 0..3 {
+                let mut own = Box::pin(sleep(long));
+                poll_with(own.as_mut(), Waker::noop().clone());
+                OWNED.with(|o| o.borrow_mut().push(own));
+                let waker = waker(&ran, || {
+                    let own = OWNED.with(|o| o.borrow_mut().remove(0));
+                    drop(own);
+                });
+                let mut cx = Context::from_waker(&waker);
+                assert!(alarm.poll_until(now + long, &mut cx).is_pending());
+            }
+            assert_eq!(ran.load(Ordering::SeqCst), 5);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(alarm.poll_until(now, &mut cx).is_ready());
+            assert_eq!(ran.load(Ordering::SeqCst), 6);
             assert_eq!(giong::observe::worker_stats().timers, before);
         });
     });
