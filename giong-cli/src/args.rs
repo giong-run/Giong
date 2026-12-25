@@ -40,9 +40,9 @@ pub const GLOBAL: &[Flag] = &[
     },
 ];
 
-/// One-letter forms of flags, for the commands that have the flag: `-f`
-/// is `--follow` (`giong dev logs -f`, as `tail -f`).
-const SHORT: &[(&str, &str)] = &[("-f", "follow")];
+/// One-letter forms of flags, for the commands that have the flag: `-h` is
+/// `--help` of any, `-f` is `--follow` (`giong dev logs -f`, as `tail -f`).
+const SHORT: &[(&str, &str)] = &[("-h", "help"), ("-f", "follow")];
 
 /// A parsed command line.
 #[derive(Debug, Default, Clone)]
@@ -104,10 +104,8 @@ pub fn parse(argv: &[String], flags: &[Flag], max_words: usize) -> Result<Args, 
     let mut command_seen = false;
     while let Some(arg) = iter.next() {
         let long;
-        let arg = match SHORT
-            .iter()
-            .find(|(short, name)| arg == short && flags.iter().any(|f| f.name == *name))
-        {
+        let has = |name: &str| GLOBAL.iter().chain(flags).any(|f| f.name == name);
+        let arg = match SHORT.iter().find(|(short, name)| arg == short && has(name)) {
             Some((_, name)) => {
                 long = format!("--{name}");
                 &long
@@ -166,8 +164,7 @@ pub fn parse(argv: &[String], flags: &[Flag], max_words: usize) -> Result<Args, 
             }
         } else if arg.starts_with('-') && arg.len() > 1 {
             let fix = match arg.as_str() {
-                "-h" => "write --help".to_string(),
-                "-V" | "-v" => "write --version, or giong version".to_string(),
+                "-V" | "-v" => "write giong --version, or giong version".to_string(),
                 _ => "flags are written in full with two dashes, such as --json".to_string(),
             };
             return Err(Failure::new(
@@ -361,8 +358,8 @@ mod tests {
         assert!(e.what.contains("\"b\""));
         let e = parse(&argv("new --dry-run=yes"), FLAGS, 1).unwrap_err();
         assert!(e.what.contains("takes no value"));
-        let e = parse(&argv("new -h"), FLAGS, 1).unwrap_err();
-        assert!(e.fix.contains("--help"));
+        let e = parse(&argv("new -V"), FLAGS, 1).unwrap_err();
+        assert!(e.fix.contains("giong --version"), "{}", e.fix);
     }
 
     #[test]
@@ -378,6 +375,10 @@ mod tests {
         // A command without the flag refuses it as before.
         let e = parse(&argv("new -f"), FLAGS, 1).unwrap_err();
         assert!(e.what.contains("-f"), "{}", e.what);
+        // Every command has --help, with whatever words stand beside it.
+        for line in ["new -h", "-h new", "new a b -h"] {
+            assert!(parse(&argv(line), FLAGS, 1).unwrap().has("help"), "{line}");
+        }
         // After --, it is the service's.
         let a = parse(&argv("dev -- -f"), follow, 1).unwrap();
         assert!(!a.has("follow"));

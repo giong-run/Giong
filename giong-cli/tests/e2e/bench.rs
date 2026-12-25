@@ -514,6 +514,57 @@ fn without_a_path_one_that_answers_is_measured() {
     assert!(!notes(&v).contains("no path was given"));
 }
 
+/// A project with nothing to measure is told so before it is built: a worker
+/// was built for a minute and waited for another, and a gRPC service built
+/// for two. The sources here do not compile, so a build would be told.
+#[test]
+fn a_project_that_takes_no_http_is_refused_before_it_is_built() {
+    if !toolchain("a_project_that_takes_no_http_is_refused_before_it_is_built") {
+        return;
+    }
+    let dir = TempDir::new("bench-none");
+    new_package(&dir, "jobs", "");
+    dir.write("src/main.rs", "fn main() { this_does_not_compile }\n");
+    let refused = |extra: &[&str], code: &str, says: &str| {
+        let (out, v) = bench_project(&dir, extra, false);
+        assert_ne!(out.code(), 0, "{}", out.dump());
+        assert_eq!(v["error"]["code"], code, "{}", out.dump());
+        assert!(v["error"].to_string().contains(says), "{}", out.dump());
+    };
+    refused(&[], "GIONG-E5060", "nothing in this project listens");
+    assert!(!dir.join("target/release").exists(), "it was built");
+    // A path that somebody named answers, whatever the project looks like.
+    refused(&["--path", "/x"], "GIONG-E5002", "this_does_not_compile");
+    // It may listen: that is seen once it runs.
+    dir.write(
+        "src/main.rs",
+        "fn main() { std::env::var(\"LISTEN\"); this_does_not_compile }\n",
+    );
+    refused(&[], "GIONG-E5002", "this_does_not_compile");
+
+    dir.write(
+        "grpc/Cargo.toml",
+        "[package]\nname = \"giong-grpc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("grpc/src/lib.rs", "");
+    new_package(
+        &dir,
+        "rpc",
+        "[dependencies]\ngiong-grpc = { path = \"grpc\" }\n",
+    );
+    dir.write(
+        "src/main.rs",
+        "use giong_grpc::{Code, Server};\nfn main() { \"LISTEN\" }\n",
+    );
+    refused(&[], "GIONG-E5063", "ghz");
+    // One that only calls such a service may answer plain HTTP.
+    dir.write(
+        "src/main.rs",
+        "use giong_grpc::Channel;\nfn main() { \"LISTEN\"; this_does_not_compile }\n",
+    );
+    refused(&[], "GIONG-E5002", "cargo build --release failed");
+}
+
 /// A path the service refuses is known after one answer: it was found out
 /// after the probe's three seconds of load, or the whole first round.
 #[test]
@@ -564,6 +615,8 @@ fn both_builds_answer_before_the_load() {
             "user.name=t",
             "-c",
             "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-qm",
             "v1",

@@ -31,7 +31,7 @@ giong upgrade    # move the project (and this command) to the newest giong relea
 
 ## One shape for every command
 
-Every command prints text for people, or one JSON document with `--json` for agents and scripts. Every problem it reports is a finding with a code, a severity, the place in the source when there is one, the cause and the fix:
+`giong --help` (`-h`) lists the commands, `giong <command> --help` tells how to use one, and `giong --version` (`-V`) which release this is. Every command prints text for people, or one JSON document with `--json` for agents and scripts. Every problem it reports is a finding with a code, a severity, the place in the source when there is one, the cause and the fix:
 
 ```json
 {"command": "check", "version": "1.5.0", "ok": true,

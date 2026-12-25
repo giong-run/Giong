@@ -475,6 +475,68 @@ fn start(
     }
 }
 
+/// What to do about a service that speaks gRPC alone.
+const GRPC_FIX: &str = "giong bench cannot call a gRPC service: measure it with a gRPC load \
+                        generator, such as ghz";
+
+/// Refuses a project that has nothing to measure before a release build of it
+/// is waited for: a service that speaks gRPC alone, or one that listens
+/// nowhere, such as a queue of jobs. Only where the project itself says so;
+/// one that is not told apart here fails once it runs, as it always did.
+fn takes_http(project: &Project) -> Result<(), Failure> {
+    let uses = |krate: &str| {
+        project.packages().any(|p| {
+            let mut deps = p["dependencies"].as_array().into_iter().flatten();
+            deps.any(|d| d["name"] == krate && d["kind"].is_null())
+        })
+    };
+    if uses("giong-web") {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = project
+        .packages()
+        .filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent())
+        .map(Path::to_path_buf)
+        .collect();
+    let sources: Vec<String> = crate::lint::source_files(&dirs)
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect();
+    if uses("giong-grpc") && sources.iter().any(|text| serves_grpc(text)) {
+        return Err(Failure::new(
+            Code::BENCH_ERRORS,
+            "this project serves gRPC with giong-grpc, which takes no plain HTTP request",
+            format!("{GRPC_FIX}; if it answers plain HTTP too, name the path with --path"),
+        ));
+    }
+    // giong bench gives the service its address in LISTEN.
+    let listens = |text: &String| text.contains("LISTEN") || text.contains("listen");
+    if !sources.iter().any(listens) {
+        return Err(Failure::new(
+            Code::BENCH_TARGET,
+            "nothing in this project listens for requests: no source file reads LISTEN, the \
+             address giong bench gives the service",
+            "giong bench measures a service that answers HTTP requests. If this one does, start \
+             it and give its URL: giong bench http://127.0.0.1:8080/",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a source file names giong-grpc's server: `giong_grpc::Server`, or
+/// `Server` in the braces of a `use giong_grpc::{..}`. One that only calls
+/// other services does not.
+fn serves_grpc(text: &str) -> bool {
+    let is_server = |name: &str| {
+        let rest = name.trim_start().strip_prefix("Server");
+        rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    text.split("giong_grpc::").skip(1).any(|rest| {
+        let list = rest.strip_prefix('{').and_then(|r| r.split('}').next());
+        list.map_or_else(|| is_server(rest), |names| names.split(',').any(is_server))
+    })
+}
+
 /// Builds the package around `dir` in release mode and returns its binary.
 fn build(
     dir: &Path,
@@ -1094,6 +1156,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
     })?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
     let project = Project::at(&cwd)?;
+    // --path says that the service answers there, whatever it looks like.
+    if args.value("path").is_none() {
+        takes_http(&project)?;
+    }
     let bench_dir = crate::state::ensure_sub(&root, &["bench"]).map_err(|e| {
         Failure::new(
             Code::BENCH_TARGET,
@@ -1447,8 +1513,7 @@ fn choose_path(
                 "the service takes no plain HTTP request: {}",
                 seen.join(", ")
             ),
-            "giong bench cannot call a gRPC service: measure it with a gRPC load generator, \
-             such as ghz",
+            GRPC_FIX,
         ));
     }
     let mut fix = format!(
@@ -1771,6 +1836,21 @@ mod tests {
             // (All of them are given out on a machine set up that way.)
             assert!(port < given_out_from() || given_out_from() <= PORTS.start);
             assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{port}");
+        }
+    }
+
+    #[test]
+    fn a_grpc_server_is_told_from_a_client() {
+        for (text, serves) in [
+            ("use giong_grpc::Server;", true),
+            ("use giong_grpc::{Code,\n    Server, Sink};", true),
+            ("let s = giong_grpc::Server::new();", true),
+            ("use giong_grpc::{Channel, Code};\nstruct Server;", false),
+            ("use giong_grpc::ServerThing;", false),
+            ("use giong_grpc::Channel; // }", false),
+            ("use giong_web::Server;", false),
+        ] {
+            assert_eq!(serves_grpc(text), serves, "{text}");
         }
     }
 

@@ -5829,7 +5829,7 @@ Raised by the `giong` command (giong-cli): `giong bench`. In JSON output: `"code
 
 ## What happened
 
-`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time or answers no HTTP/1.1 request, or the service exited during a round. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
+`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time or answers no HTTP/1.1 request, or the service exited during a round. A project without giong-web in which no source file reads `LISTEN`, such as a queue of jobs, is refused before it is built, unless `--path` names a path it answers. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
 
 ## How to fix it
 
@@ -5880,7 +5880,7 @@ Some requests got no answer (the connection was refused, reset or timed out) or 
 ## How to fix it
 
 - Check the path and method: `giong bench --path /health` for a route that exists (`giong routes` lists them), `--method POST --data '{...}'` for one that needs a body.
-- `giong bench` cannot call a gRPC service, which answers 415 to its requests: use a gRPC load generator, such as ghz.
+- `giong bench` cannot call a gRPC service, which answers 415 to its requests: use a gRPC load generator, such as ghz. A project that serves with giong-grpc and has no giong-web is refused before it is built, unless `--path` names a path that answers plain HTTP.
 - Read the service's log (`.giong/bench/service.log` when `giong bench` started it): a pool too small for `--conns`, a database that is not up, or a timeout shorter than the service's work (`--timeout`).
 
 [All error codes](README.md)
