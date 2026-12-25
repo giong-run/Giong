@@ -347,12 +347,16 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
             let list = lock(&sem.waiters);
             // Finished between the load and the lock: the lock orders us
             // after the side that finished it.
+            // `leave` comes after the lock: it may drop a waker of the task's,
+            // the last one, which may run arbitrary code.
             let moved = match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
+                    drop(list);
                     this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
                 }
                 wait::CLOSED => {
+                    drop(list);
                     this.leave(wait::CLOSED);
                     return Poll::Ready(Err(AcquireError(())));
                 }
