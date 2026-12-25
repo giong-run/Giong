@@ -868,11 +868,14 @@ pub fn an_input_of_another_type_starts_nothing<P: Place>(at: P) {
 /// A deploy that changes the type of a step says which one it is.
 pub fn a_step_of_another_type_is_named<P: Place>(at: P) {
     life(async {
+        let log = Log::default();
+        let done = log.clone();
         let d = builder(&at)
             .await
-            .workflow("w", async |run: &mut Run<P::J>, _: ()| {
+            .workflow("w", async move |run: &mut Run<P::J>, _: ()| {
                 run.step("a", async |_| Ok(1u8)).await?;
                 run.step("b\0", async |_| Ok(2i64)).await?;
+                done.add("both recorded");
                 never::<()>().await;
                 Ok(())
             })
@@ -880,7 +883,7 @@ pub fn a_step_of_another_type_is_named<P: Place>(at: P) {
             .await
             .unwrap();
         d.start("w", 1, &()).await.unwrap();
-        giong::time::sleep(100 * MS).await;
+        until(async || log.len() == 1).await;
     });
     life(async {
         let d = builder(&at)
