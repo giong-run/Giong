@@ -2,9 +2,9 @@
 //!
 //! QUIC gives every request a stream of its own, with its own flow control,
 //! so a connection here is a set of small tasks and no shared state machine:
-//! one task per request stream, one per unidirectional stream the client
-//! opens (its control stream and its two QPACK streams), and the task that
-//! accepts them. Handlers see the same [`Request`] and return the same
+//! one task per request stream, one for the unidirectional streams the
+//! client opens (its control stream and its two QPACK streams), and the task
+//! that accepts the requests. Handlers see the same [`Request`] and return the same
 //! [`Response`] as over HTTP/1.1 and HTTP/2, and the limits of the server
 //! (`max_head_size`, `max_body_size`, the timeouts, the worker's budget for
 //! buffered requests) apply the same way.
@@ -103,9 +103,6 @@ struct Conn {
     cfg: Config,
     /// A connection error was sent, or the connection was closed.
     closed: Cell<bool>,
-    /// Which of the client's critical streams exist: control (1), QPACK
-    /// encoder (2), QPACK decoder (4).
-    critical: Cell<u8>,
     /// The largest MAX_PUSH_ID the client sent.
     max_push_id: Cell<Option<u64>>,
     /// The identifier in the client's last GOAWAY.
@@ -444,13 +441,20 @@ async fn race<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Output> 
     .await
 }
 
-/// Serves one HTTP/3 connection until it ends.
-pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc<H>) {
+/// Serves one HTTP/3 connection until it ends, and holds `held` as long.
+///
+/// Not an `async fn`: its arguments would stay in the task beside what is
+/// made of them, 350 bytes more for each connection.
+pub(crate) fn serve<H: Handler>(
+    quic: Connection,
+    cfg: Config,
+    handler: Rc<H>,
+    held: impl Sized,
+) -> impl Future<Output = ()> {
     let conn = Rc::new(Conn {
         quic,
         cfg,
         closed: Cell::new(false),
-        critical: Cell::new(0),
         max_push_id: Cell::new(None),
         goaway: Cell::new(None),
         active: Cell::new(0),
@@ -461,6 +465,15 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
         qpack: (cfg.qpack_table_size > 0).then(|| Rc::new(Decoder::new(cfg.qpack_table_size))),
         priorities: RefCell::new(Vec::new()),
     });
+    async move {
+        // Given back last.
+        let _held = held;
+        let (conn, handler) = (conn, handler);
+        serve_conn(&conn, &handler).await;
+    }
+}
+
+async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
     // The decoder's stream writer and the requests waiting for insertions
     // end with the connection, however `serve` ends.
     let _qpack = conn.qpack.clone().map(|decoder| {
@@ -474,20 +487,21 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
     // no bytes on one) would hold the connection without being served:
     // it must allow three (section 6.2), so it is closed after the write
     // timeout.
-    let mut out = Vec::with_capacity(16);
-    write_varint(&mut out, StreamType::CONTROL);
-    Settings::write_frame(
-        &mut out,
-        cfg.max_head_size as u64,
-        u64::from(cfg.qpack_table_size),
-    );
-    let opened = timeout(cfg.write_timeout, async {
+    // Boxed, as the shutdown is below: what they need would otherwise be
+    // part of the task for as long as the connection is open.
+    let opened = timeout(conn.cfg.write_timeout, async {
+        let mut out = Vec::with_capacity(16);
+        write_varint(&mut out, StreamType::CONTROL);
+        Settings::write_frame(
+            &mut out,
+            conn.cfg.max_head_size as u64,
+            u64::from(conn.cfg.qpack_table_size),
+        );
         let mut control = conn.quic.open_uni().await?;
         control.write_all(&out).await?;
         std::io::Result::Ok(control)
-    })
-    .await;
-    let mut control = match opened {
+    });
+    let control = match Box::pin(opened).await {
         Ok(Ok(mut control)) => {
             // Ahead of every response: a GOAWAY is not held back by them.
             control.set_priority(i32::MAX);
@@ -506,9 +520,9 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
     drop(giong::spawn(peer_streams(conn.clone())));
 
     // The lowest request stream not accepted yet: what GOAWAY announces.
-    let mut next_id = 0;
-    let take = |mut send: SendStream, mut recv: RecvStream, next_id: &mut u64| {
-        *next_id = send.id() + 4;
+    let next_id = Cell::new(0);
+    let take = |(mut send, mut recv): (SendStream, RecvStream)| {
+        next_id.set(send.id() + 4);
         let delay = conn.cfg.max_queue_delay_us;
         if crate::memlimit::refusing(conn.cfg.memory_exempt)
             || (delay != 0 && !crate::overload::admit(delay))
@@ -523,25 +537,42 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
         let active = Active(conn.clone());
         drop(giong::spawn(request(active, send, recv, handler.clone())));
     };
-    loop {
-        match giong::until_shutdown(conn.quic.accept_bi()).await {
-            Some(Ok((send, recv))) => take(send, recv, &mut next_id),
-            // The connection is over.
-            Some(Err(_)) => return,
-            None => break,
+    let mut shutdown = giong::shutdown_signal();
+    let lost = poll_fn(|cx| {
+        if Pin::new(&mut shutdown).poll(cx).is_ready() {
+            return Poll::Ready(false);
         }
+        loop {
+            match pin!(conn.quic.accept_bi()).poll(cx) {
+                Poll::Ready(Ok(streams)) => take(streams),
+                // The connection is over.
+                Poll::Ready(Err(_)) => return Poll::Ready(true),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await;
+    if !lost {
+        Box::pin(finish(conn, control, take, &next_id)).await;
     }
+}
 
-    // Shutting down (section 5.2): the requests accepted are finished, the
-    // client is told which those are, and later ones are refused in a way
-    // that lets it retry them elsewhere. With a `shutdown_linger`, in two
-    // steps: a first GOAWAY that refuses nothing stops new requests, and
-    // those already on their way, sent before the client heard of it, are
-    // still taken for that long (at least a round trip) before the GOAWAY
-    // that names the first one refused.
-    let linger = cfg.shutdown_linger;
+/// Shuts a connection down (section 5.2): the requests accepted are
+/// finished, the client is told which those are, and later ones are refused
+/// in a way that lets it retry them elsewhere. With a `shutdown_linger`, in
+/// two steps: a first GOAWAY that refuses nothing stops new requests, and
+/// those already on their way, sent before the client heard of it, are
+/// still taken for that long (at least a round trip) before the GOAWAY that
+/// names the first one refused, `next_id`.
+async fn finish(
+    conn: &Conn,
+    mut control: SendStream,
+    take: impl Fn((SendStream, RecvStream)),
+    next_id: &Cell<u64>,
+) {
+    let linger = conn.cfg.shutdown_linger;
     if !linger.is_zero() {
-        if !goaway(&conn, &mut control, LAST_REQUEST_ID).await {
+        if !goaway(conn, &mut control, LAST_REQUEST_ID).await {
             return;
         }
         let rtt = conn.quic.stats().rtt.min(MAX_LINGER_RTT);
@@ -549,13 +580,13 @@ pub(crate) async fn serve<H: Handler>(quic: Connection, cfg: Config, handler: Rc
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match timeout(left, conn.quic.accept_bi()).await {
-                Ok(Ok((send, recv))) => take(send, recv, &mut next_id),
+                Ok(Ok(streams)) => take(streams),
                 Ok(Err(_)) => return,
                 Err(_) => break,
             }
         }
     }
-    if !goaway(&conn, &mut control, next_id).await {
+    if !goaway(conn, &mut control, next_id.get()).await {
         return;
     }
     loop {
@@ -603,68 +634,139 @@ async fn goaway(conn: &Conn, control: &mut SendStream, id: u64) -> bool {
     }
 }
 
-/// Takes the unidirectional streams the client opens.
+/// Takes the unidirectional streams the client opens, and reads all of them
+/// for as long as the connection lasts. One task for the three it has: what
+/// waits for more costs a task of its own the most memory.
 async fn peer_streams(conn: Rc<Conn>) {
-    while let Ok(recv) = conn.quic.accept_uni().await {
-        let conn = conn.clone();
-        drop(giong::spawn(async move {
-            let mut reader = Reader::new(recv);
-            if let Err(Stop::Conn(e)) = peer_stream(&conn, &mut reader).await {
-                conn.fail(e);
+    let mut open: Vec<PeerStream> = Vec::new();
+    // Which of the critical streams there are or were: control (1), QPACK
+    // encoder (2), QPACK decoder (4).
+    let mut critical = 0;
+    poll_fn(|cx| {
+        // giong-quic keeps the waker of a wait that is dropped.
+        loop {
+            match pin!(conn.quic.accept_uni()).poll(cx) {
+                Poll::Ready(Ok(recv)) => open.push(PeerStream {
+                    r: Reader::new(recv),
+                    kind: PeerKind::Unsaid,
+                }),
+                // The connection is over.
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Pending => break,
             }
-        }));
-    }
+        }
+        open.retain_mut(|stream| match stream.poll(&conn, &mut critical, cx) {
+            Poll::Pending => true,
+            Poll::Ready(result) => {
+                if let Err(Stop::Conn(e)) = result {
+                    conn.fail(e);
+                }
+                false
+            }
+        });
+        Poll::Pending
+    })
+    .await
 }
 
-/// Reads one unidirectional stream of the client for as long as it lasts.
-async fn peer_stream(conn: &Conn, r: &mut Reader) -> Result<(), Stop> {
-    let kind = loop {
-        if let Some((kind, used)) = read_varint(r.rest()) {
-            r.consume(used);
-            break kind;
-        }
-        if !r.fill().await? {
-            // Closed before saying what it is: nothing was asked.
-            return Ok(());
-        }
-    };
-    let critical = |bit: u8| {
-        let seen = conn.critical.get();
-        if seen & bit != 0 {
-            return Err(fatal(
-                Code::StreamCreationError,
-                "a second control or QPACK stream",
-            ));
-        }
-        conn.critical.set(seen | bit);
-        Ok(())
-    };
-    match StreamType::from_id(kind) {
-        StreamType::Control => {
-            critical(1)?;
-            control_stream(conn, r).await
-        }
-        StreamType::QpackEncoder => {
-            critical(2)?;
-            match &conn.qpack {
-                Some(decoder) => qpack_stream(r, |buf| decoder.encoder_stream(buf)).await,
-                None => qpack_stream(r, qpack::encoder_stream).await,
+/// One unidirectional stream of the client.
+struct PeerStream {
+    r: Reader,
+    kind: PeerKind,
+}
+
+enum PeerKind {
+    /// It has not said yet what it is.
+    Unsaid,
+    Control(Control),
+    QpackEncoder,
+    QpackDecoder,
+}
+
+impl PeerStream {
+    /// Reads the stream; ready when there is no more of it to read.
+    fn poll(
+        &mut self,
+        conn: &Conn,
+        critical: &mut u8,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Stop>> {
+        loop {
+            if !self.advance(conn, critical)? {
+                return Poll::Ready(Ok(()));
+            }
+            // Cancel safe: bytes leave the stream only when `fill` completes.
+            let more = match pin!(self.r.fill()).poll(cx) {
+                Poll::Ready(more) => more,
+                Poll::Pending => return Poll::Pending,
+            };
+            if !matches!(more, Ok(true)) {
+                return Poll::Ready(self.over(more.is_err()));
             }
         }
-        StreamType::QpackDecoder => {
-            critical(4)?;
-            qpack_stream(r, qpack::decoder_stream).await
+    }
+
+    /// Acts on what was read; false if the stream is not to be read on.
+    fn advance(&mut self, conn: &Conn, critical: &mut u8) -> Result<bool, Stop> {
+        let r = &mut self.r;
+        if let PeerKind::Unsaid = self.kind {
+            let Some((id, used)) = read_varint(r.rest()) else {
+                return Ok(true);
+            };
+            r.consume(used);
+            let (bit, kind) = match StreamType::from_id(id) {
+                StreamType::Control => (1, PeerKind::Control(Control::new())),
+                StreamType::QpackEncoder => (2, PeerKind::QpackEncoder),
+                StreamType::QpackDecoder => (4, PeerKind::QpackDecoder),
+                // Only a server pushes (section 6.2.2).
+                StreamType::Push => {
+                    return Err(fatal(
+                        Code::StreamCreationError,
+                        "a push stream opened by a client",
+                    ));
+                }
+                // Section 6.2.3: a type we do not know is not an error; we
+                // just do not read it.
+                StreamType::Unknown(_) => {
+                    r.recv.stop(Code::StreamCreationError as u32);
+                    return Ok(false);
+                }
+            };
+            if *critical & bit != 0 {
+                return Err(fatal(
+                    Code::StreamCreationError,
+                    "a second control or QPACK stream",
+                ));
+            }
+            *critical |= bit;
+            self.kind = kind;
         }
-        // Only a server pushes (section 6.2.2).
-        StreamType::Push => Err(fatal(
-            Code::StreamCreationError,
-            "a push stream opened by a client",
-        )),
-        // Section 6.2.3: a type we do not know is not an error; we just do
-        // not read it.
-        StreamType::Unknown(_) => {
-            r.recv.stop(Code::StreamCreationError as u32);
-            Ok(())
+        // Whole instructions: each says how many bytes they were.
+        let used = match &mut self.kind {
+            PeerKind::Unsaid => unreachable!("it was just read"),
+            PeerKind::Control(control) => {
+                while control.step(conn, r)? {}
+                0
+            }
+            PeerKind::QpackEncoder => match &conn.qpack {
+                Some(decoder) => decoder.encoder_stream(r.rest())?,
+                None => qpack::encoder_stream(r.rest())?,
+            },
+            PeerKind::QpackDecoder => qpack::decoder_stream(r.rest())?,
+        };
+        r.consume(used);
+        Ok(true)
+    }
+
+    /// The stream ended, or was reset (`gone`).
+    fn over(&self, gone: bool) -> Result<(), Stop> {
+        match &self.kind {
+            // Closed before saying what it is: nothing was asked.
+            PeerKind::Unsaid => Ok(()),
+            PeerKind::Control(c) if !gone && (c.frame.is_some() || !self.r.rest().is_empty()) => {
+                Err(cut())
+            }
+            _ => Err(closed_critical()),
         }
     }
 }
@@ -678,153 +780,177 @@ fn closed_critical() -> Stop {
     )
 }
 
-/// Reads a QPACK stream of the client: `read` takes whole instructions
-/// and says how many bytes they were.
-async fn qpack_stream(
-    r: &mut Reader,
-    mut read: impl FnMut(&[u8]) -> Result<usize, Error>,
-) -> Result<(), Stop> {
-    loop {
-        let used = read(r.rest())?;
-        r.consume(used);
-        match r.fill().await {
-            Ok(true) => {}
-            _ => return Err(closed_critical()),
-        }
-    }
+/// The client's control stream: SETTINGS first, then what it has to say for
+/// the rest of the connection.
+struct Control {
+    /// SETTINGS came.
+    settled: bool,
+    /// The frame being read.
+    frame: Option<Header>,
+    unknown: frame::Budget,
 }
 
-/// Reads the client's control stream: SETTINGS first, then what it has to
-/// say for the rest of the connection.
-async fn control_stream(conn: &Conn, r: &mut Reader) -> Result<(), Stop> {
-    let mut first = true;
-    let mut unknown = frame::Budget::new(4 * MAX_IDLE_FRAMES);
-    loop {
-        let header = match r.header(On::Control).await {
-            Ok(Some(header)) => header,
-            Ok(None) | Err(Stop::Gone) => return Err(closed_critical()),
-            Err(stop) => return Err(stop),
+impl Control {
+    fn new() -> Self {
+        Control {
+            settled: false,
+            frame: None,
+            unknown: frame::Budget::new(4 * MAX_IDLE_FRAMES),
+        }
+    }
+
+    /// Reads a frame header, or what a frame holds; false if more of the
+    /// stream has to come first.
+    fn step(&mut self, conn: &Conn, r: &mut Reader) -> Result<bool, Stop> {
+        let Some(frame) = &mut self.frame else {
+            let Need::Got(header) = Header::read(r.rest(), On::Control)? else {
+                return Ok(false);
+            };
+            r.consume(header.size);
+            self.check(&header)?;
+            self.frame = Some(header);
+            return Ok(true);
         };
-        if first && header.kind != kind::SETTINGS {
+        if !is_read(frame) {
+            // Read past, without keeping it.
+            let n = (r.rest().len() as u64).min(frame.len) as usize;
+            r.consume(n);
+            frame.len -= n as u64;
+            if frame.len > 0 {
+                return Ok(false);
+            }
+        } else {
+            let len = frame.len as usize;
+            let Some(payload) = r.rest().get(..len) else {
+                return Ok(false);
+            };
+            on_control_frame(conn, frame.kind, payload)?;
+            r.consume(len);
+        }
+        self.frame = None;
+        Ok(true)
+    }
+
+    /// Whether a frame may come now, and is no larger than its kind may be.
+    fn check(&mut self, header: &Header) -> Result<(), Stop> {
+        if !self.settled && header.kind != kind::SETTINGS {
             return Err(fatal(
                 Code::MissingSettings,
                 "the control stream does not start with SETTINGS",
             ));
         }
         match header.kind {
-            kind::SETTINGS if !first => {
+            kind::SETTINGS if self.settled => {
                 return Err(fatal(Code::FrameUnexpected, "a second SETTINGS frame"));
             }
             kind::SETTINGS => {
                 if header.len > MAX_SETTINGS_FRAME {
                     return Err(fatal(Code::ExcessiveLoad, "a SETTINGS frame too large"));
                 }
-                let payload = critical_payload(r, header.len as usize).await?;
-                // Nothing in them changes what this server sends: it has
-                // no dynamic table to fill, and its field sections are
-                // small. They are checked all the same.
-                Settings::parse(&payload)?;
+                self.settled = true;
             }
-            // The client is going away: it will open no more requests.
-            // The identifier it names may only go down (section 5.2).
-            kind::GOAWAY => {
-                let id = single_id(r, header.len).await?;
-                if conn.goaway.get().is_some_and(|last| id > last) {
-                    return Err(fatal(Code::IdError, "the identifier in GOAWAY went up"));
+            kind::GOAWAY | kind::MAX_PUSH_ID | kind::CANCEL_PUSH => {
+                // A length no control frame of this server's could have is
+                // refused for what it asks the server to hold; one that is
+                // merely wrong for an integer is a frame error.
+                if header.len > MAX_SETTINGS_FRAME {
+                    return Err(fatal(Code::ExcessiveLoad, "a control frame too large"));
                 }
-                conn.goaway.set(Some(id));
-            }
-            kind::MAX_PUSH_ID => {
-                let id = single_id(r, header.len).await?;
-                if conn.max_push_id.get().is_some_and(|max| id < max) {
-                    return Err(fatal(Code::IdError, "MAX_PUSH_ID went down"));
-                }
-                conn.max_push_id.set(Some(id));
-            }
-            kind::PRIORITY_UPDATE_REQUEST | kind::PRIORITY_UPDATE_PUSH
-                if header.len <= MAX_PRIORITY_UPDATE =>
-            {
-                // Counted as unknown frames are: each costs a little.
-                if !unknown.take() {
-                    return Err(fatal(Code::ExcessiveLoad, "too many frames in a second"));
-                }
-                let payload = critical_payload(r, header.len as usize).await?;
-                let Some((id, used)) = frame::read_varint(&payload) else {
-                    return Err(fatal(Code::FrameError, "PRIORITY_UPDATE without an ID"));
-                };
-                let value = &payload[used..];
-                if header.kind == kind::PRIORITY_UPDATE_PUSH {
-                    // This server never pushes: a push ID it did not allow
-                    // is an error, any other names nothing (section 7.2).
-                    if conn.max_push_id.get().map_or(true, |max| id > max) {
-                        return Err(fatal(
-                            Code::IdError,
-                            "PRIORITY_UPDATE for a push id that was not allowed",
-                        ));
-                    }
-                } else if id % 4 != 0 {
+                if header.len > 8 {
                     return Err(fatal(
-                        Code::IdError,
-                        "PRIORITY_UPDATE for a stream that is not a request stream",
-                    ));
-                } else if let Some(urgency) = priority::urgency(value) {
-                    conn.update_priority(id, urgency);
-                }
-            }
-            kind::CANCEL_PUSH => {
-                // This server never pushes, so no push id was ever used:
-                // one the client did not allow is an error, any other is
-                // a push that will never come.
-                let id = single_id(r, header.len).await?;
-                if conn.max_push_id.get().map_or(true, |max| id > max) {
-                    return Err(fatal(
-                        Code::IdError,
-                        "CANCEL_PUSH for a push id that was not allowed",
+                        Code::FrameError,
+                        "a frame that holds one integer has another length",
                     ));
                 }
             }
+            // Each costs a little.
             _ => {
-                if !unknown.take() {
+                if !self.unknown.take() {
                     return Err(fatal(
                         Code::ExcessiveLoad,
                         "too many unknown frames in a second",
                     ));
                 }
-                match r.skip(header.len).await {
-                    Err(Stop::Gone) => return Err(closed_critical()),
-                    other => other?,
-                }
             }
         }
-        first = false;
+        Ok(())
     }
 }
 
-/// The integer that GOAWAY, MAX_PUSH_ID and CANCEL_PUSH hold.
-async fn single_id(r: &mut Reader, len: u64) -> Result<u64, Stop> {
-    // A length no control frame of this server's could have is refused for
-    // what it asks the server to hold; one that is merely wrong for an
-    // integer is a frame error.
-    if len > MAX_SETTINGS_FRAME {
-        return Err(fatal(Code::ExcessiveLoad, "a control frame too large"));
+/// Whether the server reads what such a frame on the control stream holds:
+/// the kinds it knows.
+fn is_read(header: &Header) -> bool {
+    match header.kind {
+        kind::SETTINGS | kind::GOAWAY | kind::MAX_PUSH_ID | kind::CANCEL_PUSH => true,
+        kind::PRIORITY_UPDATE_REQUEST | kind::PRIORITY_UPDATE_PUSH => {
+            header.len <= MAX_PRIORITY_UPDATE
+        }
+        _ => false,
     }
-    if len > 8 {
-        return Err(fatal(
-            Code::FrameError,
-            "a frame that holds one integer has another length",
-        ));
-    }
-    let payload = critical_payload(r, len as usize).await?;
-    Ok(frame::parse_single_id(&payload)?)
 }
 
-/// The payload of a control frame; the stream going away under it is the
-/// loss of a critical stream.
-async fn critical_payload(r: &mut Reader, len: usize) -> Result<Vec<u8>, Stop> {
-    match r.exact(len).await {
-        Err(Stop::Gone) => Err(closed_critical()),
-        other => other,
+/// Acts on a whole frame of the client's control stream.
+fn on_control_frame(conn: &Conn, kind: u64, payload: &[u8]) -> Result<(), Stop> {
+    match kind {
+        // Nothing in them changes what this server sends: it has no dynamic
+        // table to fill, and its field sections are small. They are checked
+        // all the same.
+        kind::SETTINGS => {
+            Settings::parse(payload)?;
+        }
+        // The client is going away: it will open no more requests. The
+        // identifier it names may only go down (section 5.2).
+        kind::GOAWAY => {
+            let id = frame::parse_single_id(payload)?;
+            if conn.goaway.get().is_some_and(|last| id > last) {
+                return Err(fatal(Code::IdError, "the identifier in GOAWAY went up"));
+            }
+            conn.goaway.set(Some(id));
+        }
+        kind::MAX_PUSH_ID => {
+            let id = frame::parse_single_id(payload)?;
+            if conn.max_push_id.get().is_some_and(|max| id < max) {
+                return Err(fatal(Code::IdError, "MAX_PUSH_ID went down"));
+            }
+            conn.max_push_id.set(Some(id));
+        }
+        // This server never pushes, so no push id was ever used: one the
+        // client did not allow is an error, any other is a push that will
+        // never come.
+        kind::CANCEL_PUSH => {
+            let id = frame::parse_single_id(payload)?;
+            if conn.max_push_id.get().map_or(true, |max| id > max) {
+                return Err(fatal(
+                    Code::IdError,
+                    "CANCEL_PUSH for a push id that was not allowed",
+                ));
+            }
+        }
+        kind::PRIORITY_UPDATE_REQUEST | kind::PRIORITY_UPDATE_PUSH => {
+            let Some((id, used)) = read_varint(payload) else {
+                return Err(fatal(Code::FrameError, "PRIORITY_UPDATE without an ID"));
+            };
+            if kind == kind::PRIORITY_UPDATE_PUSH {
+                // This server never pushes: a push ID it did not allow is an
+                // error, any other names nothing (section 7.2).
+                if conn.max_push_id.get().map_or(true, |max| id > max) {
+                    return Err(fatal(
+                        Code::IdError,
+                        "PRIORITY_UPDATE for a push id that was not allowed",
+                    ));
+                }
+            } else if id % 4 != 0 {
+                return Err(fatal(
+                    Code::IdError,
+                    "PRIORITY_UPDATE for a stream that is not a request stream",
+                ));
+            } else if let Some(urgency) = priority::urgency(&payload[used..]) {
+                conn.update_priority(id, urgency);
+            }
+        }
+        _ => unreachable!("only the kinds that `is_read` names"),
     }
+    Ok(())
 }
 
 /// Serves one request stream.

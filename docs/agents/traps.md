@@ -90,7 +90,7 @@ Files: `src/pq/` of giong-tls and of giong-quic, `giong-tls/src/key_process.rs`.
 ## Code that runs on giong
 
 - **Crates from the Tokio ecosystem.** Prefer the giong crate for the job
-  ([Choosing crates](../../README.md#choosing-crates)). A crate that takes a stream and is driven by your task (h2, tokio-rustls,
+  ([Choosing crates](../guides/choosing-crates.md)). A crate that takes a stream and is driven by your task (h2, tokio-rustls,
   tokio-tungstenite, hyper's `conn`, tokio-util's codecs) runs over
   `giong_compat::Compat`; flush after writing, as with `BufWriter`. One that needs Tokio's
   reactor, timers or `tokio::spawn` panics with "there is no reactor running": `Compat`
@@ -118,7 +118,7 @@ Files: `src/pq/` of giong-tls and of giong-quic, `giong-tls/src/key_process.rs`.
 - **Pull requests in flight conflict in the merge queue.** One that merges first can put
   another out of date while the queue is testing it, and the queue ejects it. Before
   enqueueing, `scripts/preflight.sh --against <open pull requests>` names the files that
-  conflict; the usual ones are README test counts and shared platform files. Two pull
+  conflict; the usual ones are the README and shared platform files. Two pull
   requests can also each pass alone and fail together: `bench/instr/baseline.csv` limits
   are the usual case (both add a little heap to the same path). Merge `main` in and run
   `scripts/instr.py check` again when the other one lands first.

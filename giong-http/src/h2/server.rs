@@ -55,6 +55,7 @@
 //!   the client's flow control keeps from sending, `idle_timeout` with no
 //!   stream open.
 
+use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -66,6 +67,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use giong::error::Code;
+use giong::net::TcpStream;
 use giong::observe::RequestTrace;
 use giong::time::{turn_clock, Alarm, Rang};
 
@@ -76,9 +78,13 @@ use super::wake::Wakers;
 use crate::body::{Failure, Next, Pipe, RateClock, StreamBody};
 use crate::budget::{self, Charge};
 use crate::heap::HeapFuture;
+use crate::park::Reserved;
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, FileBody, Response};
-use crate::server::{catching, drop_quietly, give_buffer, take_buffer, Config, Handler, Transport};
+use crate::server::{
+    catching, drop_quietly, give_buffer, take_buffer, Config, Handler, Slot, Transport,
+};
+use crate::stall::Stall;
 use crate::trailers::Trailers;
 
 /// How long the client has to acknowledge our SETTINGS before the
@@ -144,6 +150,18 @@ const ERROR_LINGER: Duration = Duration::from_secs(1);
 /// once, or it would be held for all of them at the same time and stay in
 /// the process's resident memory after it was freed.
 const KEEP_STREAMS: Duration = Duration::from_secs(1);
+/// A connection that was parked for less than this many times `park_after`
+/// saved little memory for the work of a park, about a quarter of what a
+/// short request takes: from then on it is patient, and waits
+/// `PATIENT_PARK` times `park_after` before it parks. One with a request
+/// every few seconds so parks once and then stays in its task; one that is
+/// left alone for long parks all the same, if later, and is back to
+/// `park_after` after that.
+const BACK_SOON: u32 = 8;
+/// More than `BACK_SOON` and the first wait: a connection whose requests come
+/// at regular times is then either parked for `BACK_SOON` in every pause or
+/// in none.
+const PATIENT_PARK: u32 = 10;
 
 /// The larger of `max_body_size` and 1 MiB: what one connection may hold of
 /// request bodies, and of responses not sent yet (over HTTP/3 too).
@@ -214,6 +232,12 @@ impl Budget {
             per_sec: per_sec.max(1),
             last: Instant::now(),
         }
+    }
+
+    /// Every token is there again: as good as a new one.
+    fn full(&self) -> bool {
+        let missing = u128::from(self.burst - self.tokens);
+        self.last.elapsed().as_millis() * u128::from(self.per_sec) / 1000 >= missing
     }
 
     /// Takes one token; `false` when there is none left.
@@ -401,6 +425,15 @@ struct Block {
     deadline: Instant,
 }
 
+/// What a parked HTTP/2 connection keeps of its [`Session`] (see
+/// `crate::park`), as bytes: no stream is open, nothing waits to be sent, and
+/// the rest is as in a new session.
+pub(crate) struct Rested(pub(crate) Vec<u8>);
+
+/// A connection that parks: its place in the `Parking` of its accept loop,
+/// which its socket's receive now wakes, and what it keeps.
+pub(crate) type Parks = (Reserved, Rested);
+
 /// What the loop must do for the handlers.
 pub(crate) enum Event {
     /// Drop the handler of this slot: its stream is gone.
@@ -408,8 +441,8 @@ pub(crate) enum Event {
 }
 
 /// The protocol state of one connection.
-pub(crate) struct Session {
-    cfg: Config,
+pub(crate) struct Session<'a> {
+    cfg: &'a Config,
     peer: Option<SocketAddr>,
     decoder: Decoder,
     encoder: Encoder,
@@ -482,13 +515,15 @@ pub(crate) struct Session {
     /// It grew past four again after that: bursts keep coming, and it is
     /// kept until the memory for streams is given back.
     keep_starts: bool,
+    /// The last park was a short one (see `BACK_SOON`).
+    patient: bool,
     /// A buffer reused for lowercased response header names, and for the
     /// fields of a request header block while it is decoded.
     name: Vec<u8>,
 }
 
-impl Session {
-    pub(crate) fn new(cfg: Config, peer: Option<SocketAddr>) -> Self {
+impl<'a> Session<'a> {
+    pub(crate) fn new(cfg: &'a Config, peer: Option<SocketAddr>) -> Self {
         // Streams cancelled before their answer, a second: what
         // `Server::max_stream_resets` says, or as many as may be open.
         let resets = match cfg.max_stream_resets {
@@ -507,12 +542,12 @@ impl Session {
             conn_recv: i64::from(CONN_WINDOW),
             conn_unacked: 0,
             held: 0,
-            body_budget: budget(&cfg),
-            initial_window: initial_window(&cfg),
+            body_budget: budget(cfg),
+            initial_window: initial_window(cfg),
             settings_acked: false,
             unsent: 0,
             out_unsent: 0,
-            unsent_budget: budget(&cfg),
+            unsent_budget: budget(cfg),
             starts: VecDeque::new(),
             grant_due: false,
             streams: Vec::new(),
@@ -537,8 +572,111 @@ impl Session {
             released: false,
             starts_shrunk: false,
             keep_starts: false,
+            patient: false,
             name: Vec::new(),
         }
+    }
+
+    /// The session of a connection that parked, as it was. `epoch`: as given
+    /// to [`rest`](Self::rest).
+    fn resumed(
+        cfg: &'a Config,
+        peer: Option<SocketAddr>,
+        epoch: Instant,
+        Rested(bytes): Rested,
+    ) -> Self {
+        fn take<const N: usize>(from: &mut &[u8]) -> [u8; N] {
+            let (taken, rest) = from.split_at(N);
+            *from = rest;
+            taken.try_into().expect("as many bytes as asked for")
+        }
+        let from = &mut &bytes[..];
+        let mut int = || i32::from_le_bytes(take(from));
+        let (peer_window, conn_send, conn_recv) = (int(), int(), int());
+        let mut number = || u32::from_le_bytes(take(from));
+        let (peer_frame, conn_unacked) = (number(), number());
+        let (last_id, window_credit) = (number(), number());
+        let mut time = || epoch + Duration::from_nanos(u64::from_le_bytes(take(from)));
+        let (idle_since, parked_at) = (time(), time());
+        let session = Self {
+            decoder: Decoder::load(from, TABLE_SIZE),
+            encoder: Encoder::load(from),
+            // What is left: the closed streams.
+            closed: from
+                .chunks_exact(4)
+                .map(|id| (u32::from_le_bytes([id[0], id[1], id[2], id[3]]), true))
+                .collect(),
+            peer_window: i64::from(peer_window),
+            peer_frame: peer_frame as usize,
+            conn_send: i64::from(conn_send),
+            conn_recv: i64::from(conn_recv),
+            conn_unacked,
+            settings_acked: true,
+            settings_seen: true,
+            last_id,
+            window_credit,
+            idle_since,
+            released: true,
+            patient: parked_at.elapsed() < cfg.park_after.saturating_mul(BACK_SOON),
+            ..Self::new(cfg, peer)
+        };
+        give_buffer(bytes);
+        session
+    }
+
+    /// What the connection parks with; `None` if there is more to its session
+    /// than a [`Rested`] keeps: a stream, a frame to send, a limit partly
+    /// used. `epoch`: a time before the connection was there.
+    ///
+    /// Not looked at: `queue`, which with no stream open names only closed
+    /// ones, that [`fill`](Self::fill) would skip.
+    fn rest(&self, epoch: Instant) -> Option<Rested> {
+        let quiet = self.settings_seen
+            && self.settings_acked
+            && self.ids.is_empty()
+            && self.out.is_empty()
+            && self.block.is_none()
+            && self.starts.is_empty()
+            && self.events.is_empty()
+            && self.held == 0
+            && self.unsent == 0
+            && !self.grant_due
+            && !self.peer_closed
+            && self.goaway.is_none()
+            && !self.failed
+            && self.resets.full()
+            && self.cheap.full();
+        if !quiet {
+            return None;
+        }
+        // Windows are at most 2^31 - 1, and with no stream open none is
+        // below zero.
+        let window = |n: i64| i32::try_from(n).ok();
+        let windows = [
+            window(self.peer_window)?,
+            window(self.conn_send)?,
+            window(self.conn_recv)?,
+        ];
+        let numbers = [
+            u32::try_from(self.peer_frame).ok()?,
+            self.conn_unacked,
+            self.last_id,
+            self.window_credit,
+        ];
+        let times = [self.idle_since, Instant::now()]
+            .map(|at| at.saturating_duration_since(epoch).as_nanos() as u64);
+        let mut out = take_buffer();
+        out.extend(windows.iter().flat_map(|n| n.to_le_bytes()));
+        out.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        out.extend(times.iter().flat_map(|n| n.to_le_bytes()));
+        self.decoder.save(&mut out);
+        self.encoder.save(&mut out);
+        // Of the streams closed last, those we reset, whose late frames are
+        // ignored. One on a stream the client ended is answered as on any
+        // stream closed longer ago.
+        let ours = self.closed.iter().filter(|&&(_, by_us)| by_us);
+        out.extend(ours.flat_map(|(id, _)| id.to_le_bytes()));
+        Some(Rested(out))
     }
 
     /// Our SETTINGS, and the connection window we grant beyond the default.
@@ -2638,6 +2776,10 @@ enum Wake<R, W> {
 /// Not an `async fn`, and `cfg` and `peer` are borrowed: an `async fn`
 /// keeps its arguments twice (as received, and moved into its body), and
 /// this future lives as long as the connection.
+///
+/// `parked`: `input` is what the connection parked with ([`Rested`]), and it
+/// goes on from there. Returns what it parks with if it does, which only a
+/// connection with a `slot` does: the caller then puts it there.
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn serve<'a, T: Transport, H: Handler>(
     io: &'a T,
@@ -2645,43 +2787,54 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
     peer: &'a Option<SocketAddr>,
     handler: &'a H,
     mut input: Vec<u8>,
-    slot: Option<&'a crate::server::Slot>,
-) -> impl Future<Output = ()> + 'a {
+    parked: bool,
+    slot: Option<&'a Slot>,
+) -> impl Future<Output = Option<Parks>> + 'a {
     async move {
-        let mut s = Session::new(*cfg, *peer);
-        s.start();
-        if let Some(slot) = slot {
-            slot.allow_idle();
-        }
+        let mut s = match slot.and_then(Slot::parking).filter(|_| parked) {
+            Some(parking) => {
+                let rested = Rested(mem::take(&mut input));
+                Session::resumed(cfg, *peer, parking.epoch(), rested)
+            }
+            None => Session::new(cfg, *peer),
+        };
+        if !parked {
+            s.start();
+            if let Some(slot) = slot {
+                slot.allow_idle();
+            }
 
-        // The client's preface, within the request timeout.
-        let preface_deadline = Instant::now() + cfg.request_timeout;
-        while input.len() < PREFACE.len() {
-            if !PREFACE.starts_with(&input) {
-                break;
+            // The client's preface, within the request timeout. (In a block,
+            // or the deadline would take 16 bytes for as long as the connection
+            // lives.)
+            let preface_deadline = Instant::now() + cfg.request_timeout;
+            while input.len() < PREFACE.len() {
+                if !PREFACE.starts_with(&input) {
+                    break;
+                }
+                let left = preface_deadline.saturating_duration_since(Instant::now());
+                // On the heap, like the write below: over TLS this receive is
+                // larger than any state of the loop that follows.
+                match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
+                    Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
+                    _ => return None,
+                }
             }
-            let left = preface_deadline.saturating_duration_since(Instant::now());
-            // On the heap, like the write below: over TLS this receive is
-            // larger than any state of the loop that follows.
-            match HeapFuture::with(move || giong::time::timeout(left, io.recv())).await {
-                Ok(Ok(chunk)) if !chunk.is_empty() => input.extend_from_slice(&chunk),
-                _ => return,
+            if !input.starts_with(PREFACE) {
+                s.fail(protocol(
+                    "the connection did not start with the HTTP/2 preface",
+                ));
+                let out = mem::take(&mut s.out);
+                // On the heap: inline, this write would be kept beside every state
+                // of the connection's future, as large as the largest of them.
+                let _ = HeapFuture::with(move || {
+                    giong::time::timeout(cfg.write_timeout, io.write_all(out))
+                })
+                .await;
+                return None;
             }
+            input.drain(..PREFACE.len());
         }
-        if !input.starts_with(PREFACE) {
-            s.fail(protocol(
-                "the connection did not start with the HTTP/2 preface",
-            ));
-            let out = mem::take(&mut s.out);
-            // On the heap: inline, this write would be kept beside every state
-            // of the connection's future, as large as the largest of them.
-            let _ = HeapFuture::with(move || {
-                giong::time::timeout(cfg.write_timeout, io.write_all(out))
-            })
-            .await;
-            return;
-        }
-        input.drain(..PREFACE.len());
 
         let mut tasks: Vec<Option<HeapFuture<_>>> = Vec::new();
         let mut traces = Traces(0);
@@ -2690,7 +2843,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         let mut parked: Vec<usize> = Vec::new();
         let mut recv = pin!(Some(io.recv()));
         let mut write = pin!(None);
-        let mut write_deadline: Option<Instant> = None;
+        let mut write_stall: Option<Stall> = None;
         // The bytes of the write in flight that count against the budget for
         // responses (`Session::take_out`).
         let mut writing = 0;
@@ -2699,9 +2852,13 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // entry, where a `Sleep` reset left the wheel and joined it again.
         let mut alarm = Alarm::new();
         let mut shutting_down = false;
-        // A TLS connection idle for `park_after` gives its record keys back
-        // (`Transport::idle`), once per idle spell (see `rest_at`).
-        let mut rested = false;
+        // When the client last sent something, for the time to park (see
+        // `rest_at`); `None` once that has come and the connection stayed.
+        let mut heard = Some(turn_clock());
+        // The stream need not be told that the connection is idle, or has
+        // been since: only a TLS one has something to give back.
+        let plain = TypeId::of::<T>() == TypeId::of::<TcpStream>();
+        let mut told = plain;
         if false {
             // Names the type of the write future for `write`.
             write.set(Some(io.write_all(Vec::new())));
@@ -2778,7 +2935,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 let (out, counted) = s.take_out();
                 writing = counted;
                 write.set(Some(io.write_all(out)));
-                write_deadline = Some(turn_clock() + cfg.write_timeout);
+                write_stall = Some(Stall::new(turn_clock(), cfg.write_timeout));
             }
             if s.finished() && write.is_none() {
                 break;
@@ -2792,9 +2949,6 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     tasks = Vec::new();
                     traces.clear();
                 }
-            }
-            if !idle {
-                rested = false;
             }
             if let Some(slot) = slot {
                 slot.set_idle(idle);
@@ -2811,17 +2965,15 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 continue;
             }
 
-            let deadline = [
-                s.next_deadline(),
-                write_deadline,
-                rest_at::<T>(cfg, &s, idle, rested),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
+            let rest = rest_at(&s, idle, heard, told);
+            let look = write_stall.as_ref().map(Stall::look_at);
+            let deadline = [s.next_deadline(), look, rest]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or_else(|| turn_clock() + Duration::from_secs(3600));
             let reading = !s.failed() && !s.paused() && !s.finished();
-            let woke = poll_fn(|cx| {
+            let mut woke = poll_fn(|cx| {
                 if let Some(w) = write.as_mut().as_pin_mut() {
                     if let Poll::Ready(done) = w.poll(cx) {
                         return Poll::Ready(Wake::Wrote(done));
@@ -2839,6 +2991,10 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 }
                 let rang = if shutting_down {
                     alarm.poll_deadline(deadline, cx)
+                } else if rest == Some(deadline) {
+                    // Parked together with others: on a worker with little to
+                    // do, waking up for each took more CPU than the parks.
+                    alarm.poll_until_about(deadline, cx)
                 } else {
                     alarm.poll_until(deadline, cx)
                 };
@@ -2849,11 +3005,37 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 }
             })
             .await;
+            if matches!(woke, Wake::Timer) {
+                let now = Instant::now();
+                if let Some(stall) = write_stall.as_mut().filter(|s| s.look_at() <= now) {
+                    if stall.given_up(now, cfg.write_timeout, io.taken()) {
+                        // The client does not read.
+                        return None;
+                    }
+                }
+                s.on_timer(now);
+                let idle = write.is_none() && s.open_streams() == 0;
+                if rest_at(&s, idle, heard, told).is_some_and(|at| at <= now) {
+                    if !told {
+                        told = true;
+                        io.idle();
+                    }
+                    if rest_at(&s, idle, heard, told).is_some_and(|at| at <= now) {
+                        heard = None;
+                        let slot = slot.filter(|_| input.is_empty());
+                        match went_idle::<T, _>(&s, slot, recv.as_mut()) {
+                            Rest::Stays => {}
+                            Rest::Received(got) => woke = Wake::Read(got),
+                            Rest::Parks(parks) => return Some(parks),
+                        }
+                    }
+                }
+            }
             match woke {
                 Wake::Wrote((Ok(()), mut buf)) => {
                     write.set(None);
                     s.wrote(mem::take(&mut writing));
-                    write_deadline = None;
+                    write_stall = None;
                     buf.clear();
                     if s.out.is_empty() {
                         give_buffer(mem::replace(&mut s.out, buf));
@@ -2861,8 +3043,10 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                         give_buffer(buf);
                     }
                 }
-                Wake::Wrote((Err(_), _)) => return,
+                Wake::Wrote((Err(_), _)) => return None,
                 Wake::Read(Ok(chunk)) if !chunk.is_empty() => {
+                    heard = Some(turn_clock());
+                    told = plain;
                     if input.is_empty() && !s.failed() && !s.paused() {
                         // Frames straight from the received buffer; only a
                         // partial frame at its end is copied.
@@ -2888,25 +3072,14 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     s.on_eof();
                 }
                 // The connection broke.
-                Wake::Read(Err(_)) => return,
+                Wake::Read(Err(_)) => return None,
                 Wake::Streams => {}
                 Wake::Shutdown => {
                     shutting_down = true;
                     s.go_away();
                 }
-                Wake::Timer => {
-                    let now = Instant::now();
-                    if write_deadline.is_some_and(|d| d <= now) {
-                        // The client does not read.
-                        return;
-                    }
-                    let idle = write.is_none() && s.open_streams() == 0;
-                    if rest_at::<T>(cfg, &s, idle, rested).is_some_and(|at| at <= now) {
-                        io.idle();
-                        rested = true;
-                    }
-                    s.on_timer(now);
-                }
+                // Handled above.
+                Wake::Timer => {}
             }
         }
 
@@ -2918,18 +3091,66 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // On the heap, like the preface's receive: once per connection, and
         // inline its states would be kept beside every state of the loop.
         HeapFuture::with(move || close_and_linger(io, cfg.write_timeout)).await;
+        None
     }
 }
 
-/// When an idle TLS connection gives its record keys back: `park_after`
-/// into its idle spell, once (`rested`). Worked out where it is needed
+/// When an idle connection parks, or at least gives its TLS record keys back:
+/// `park_after` into its idle spell, or after the last frame `heard` in it
+/// (a PING brings a parked connection back); a patient one later, but its
+/// stream is `told` at the same time as any. Worked out where it is needed
 /// rather than kept across the loop's await, so that the connection's
-/// future, which lives as long as the connection, does not grow for it;
-/// never for other transports.
+/// future, which lives as long as the connection, does not grow for it.
 #[inline(always)]
-fn rest_at<T: 'static>(cfg: &Config, s: &Session, idle: bool, rested: bool) -> Option<Instant> {
-    (crate::server::is_tls::<T>() && idle && !rested && !cfg.park_after.is_zero())
-        .then(|| s.idle_since + cfg.park_after)
+fn rest_at(s: &Session, idle: bool, heard: Option<Instant>, told: bool) -> Option<Instant> {
+    let after = s.cfg.park_after;
+    let heard = heard.filter(|_| idle && !after.is_zero())?;
+    let mut at = heard.max(s.idle_since) + after;
+    if s.patient && told {
+        at += after.saturating_mul(PATIENT_PARK - 1);
+    }
+    Some(at)
+}
+
+/// What became of an idle connection at its time to park.
+enum Rest<C> {
+    /// It waits on in its task.
+    Stays,
+    /// It received something just then.
+    Received(std::io::Result<C>),
+    Parks(Parks),
+}
+
+/// An idle connection's time to park has come: it parks if its accept loop has a
+/// place for it and its session is at rest (see [`Session::rest`]): its
+/// receive is polled once more, with the waker of that place. Out of line,
+/// so that the loop keeps no room for it.
+#[cold]
+#[inline(never)]
+fn went_idle<T: Transport, F: Future<Output = std::io::Result<T::Chunk>>>(
+    s: &Session,
+    slot: Option<&Slot>,
+    recv: Pin<&mut Option<F>>,
+) -> Rest<T::Chunk> {
+    let parking = slot
+        .and_then(Slot::parking)
+        .filter(|p| p.holds(TypeId::of::<T>()));
+    let (Some(parking), Some(recv)) = (parking, recv.as_pin_mut()) else {
+        return Rest::Stays;
+    };
+    let deadline = s.idle_since + s.cfg.idle_timeout;
+    let Some(rested) = s.rest(parking.epoch()) else {
+        return Rest::Stays;
+    };
+    let (reserved, waker) = parking.reserve(deadline);
+    match recv.poll(&mut Context::from_waker(&waker)) {
+        Poll::Pending => Rest::Parks((reserved, rested)),
+        Poll::Ready(got) => {
+            parking.unreserve(reserved);
+            give_buffer(rested.0);
+            Rest::Received(got)
+        }
+    }
 }
 
 /// Closes our side of the connection, and reads what is still on its way
@@ -2951,8 +3172,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_parks_only_at_rest_and_goes_on_as_it_was() {
+        let mut cfg = crate::Server::new().cfg;
+        cfg.park_after = Duration::from_secs(3600);
+        let epoch = Instant::now();
+        // An idle session, no number of which is a new one's.
+        let quiet = || {
+            let mut s = Session::new(&cfg, None);
+            s.settings_seen = true;
+            s.settings_acked = true;
+            s.peer_window = i64::from(i32::MAX);
+            s.peer_frame = frame::MAX_FRAME_SIZE_LIMIT as usize;
+            s.conn_send = 0;
+            s.conn_recv = 12_345;
+            s.conn_unacked = 678;
+            s.last_id = u32::MAX >> 1;
+            s.window_credit = 9;
+            s.idle_since = epoch + Duration::from_micros(1_234_567);
+            s.closed.extend([(3, false), (5, true), (9, true)]);
+            s
+        };
+        let mut before = quiet();
+        let field = |s: &mut Session| {
+            let mut block = Vec::new();
+            s.encoder.begin(&mut block);
+            s.encoder
+                .field(b"x-name", b"a value", Index::Yes, &mut block);
+            block
+        };
+        let whole = field(&mut before);
+        let rested = before.rest(epoch).expect("at rest");
+        let mut after = Session::resumed(&cfg, None, epoch, rested);
+        assert!(after.settings_seen && after.settings_acked);
+        assert_eq!(after.peer_window, before.peer_window);
+        assert_eq!(after.peer_frame, before.peer_frame);
+        assert_eq!(after.conn_send, before.conn_send);
+        assert_eq!(after.conn_recv, before.conn_recv);
+        assert_eq!(after.conn_unacked, before.conn_unacked);
+        assert_eq!(after.last_id, before.last_id);
+        assert_eq!(after.window_credit, before.window_credit);
+        assert_eq!(after.idle_since, before.idle_since);
+        assert_eq!(after.closed, [(5, true), (9, true)]);
+        // The answers' header table: a field sent before is a number now.
+        assert!(whole.len() > 1 && field(&mut after).len() == 1);
+        // It was parked for no time: the next park waits for longer. After
+        // one that was worth it, it does not.
+        assert!(!before.patient && after.patient);
+        let rested = after.rest(epoch).expect("at rest");
+        let mut short = crate::Server::new().cfg;
+        short.park_after = Duration::from_nanos(1);
+        std::thread::sleep(short.park_after * BACK_SOON);
+        assert!(!Session::resumed(&short, None, epoch, rested).patient);
+
+        // Whatever is not kept holds it back. The limits on resets and on
+        // frames that do no work above all: a client that waits for its
+        // connection to park would have them whole again.
+        type Busy = (&'static str, fn(&mut Session));
+        let busy: [Busy; 9] = [
+            ("SETTINGS to come", |s| s.settings_seen = false),
+            ("SETTINGS not acknowledged", |s| s.settings_acked = false),
+            ("resets", |s| assert!(s.resets.take())),
+            ("frames without work", |s| assert!(s.cheap.take())),
+            ("a frame to send", |s| s.out.push(0)),
+            ("a stream", |s| {
+                let _ = s.open(11, true, None, false);
+            }),
+            ("closing", |s| s.goaway = Some(0)),
+            ("the client's side closed", |s| s.peer_closed = true),
+            ("failed", |s| s.failed = true),
+        ];
+        for (what, change) in busy {
+            let mut s = quiet();
+            change(&mut s);
+            assert!(s.rest(epoch).is_none(), "parks with {what}");
+        }
+        // Earned back, they are as good as new.
+        let mut s = quiet();
+        assert!(s.resets.take() && s.cheap.take());
+        let ago = |last: Instant| last.checked_sub(Duration::from_secs(1));
+        if let (Some(resets), Some(cheap)) = (ago(s.resets.last), ago(s.cheap.last)) {
+            (s.resets.last, s.cheap.last) = (resets, cheap);
+            assert!(s.rest(epoch).is_some());
+        }
+    }
+
+    #[test]
     fn stream_memory_is_kept_while_requests_follow_and_released_when_idle() {
-        let mut s = Session::new(crate::Server::new().cfg, None);
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
         s.settings_acked = true;
         // One request, then idle: given back at once.
         let slot = s.open(1, true, None, false);
@@ -2994,7 +3301,8 @@ mod tests {
 
     #[test]
     fn a_client_that_never_acknowledges_our_settings_is_cut_off() {
-        let mut s = Session::new(crate::Server::new().cfg, None);
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
         let deadline = s.settings_deadline;
         assert_eq!(s.next_deadline(), Some(deadline));
         s.on_timer(deadline - Duration::from_millis(1));
@@ -3015,7 +3323,8 @@ mod tests {
         assert_eq!(code, Some(Reason::SettingsTimeout as u32));
 
         // Acknowledged in time: no such deadline any more.
-        let mut s = Session::new(crate::Server::new().cfg, None);
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
         s.on_settings(
             Head::parse(&[0, 0, 0, frame::SETTINGS, frame::ACK, 0, 0, 0, 0]),
             &[],
@@ -3027,7 +3336,8 @@ mod tests {
 
     #[test]
     fn the_handler_queue_is_given_back_after_one_burst_and_kept_while_bursts_follow() {
-        let mut s = Session::new(crate::Server::new().cfg, None);
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
         let req = || Request::from_bytes(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").expect("a request");
         let burst = |s: &mut Session| {
             for slot in 0..8 {

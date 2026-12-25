@@ -253,6 +253,13 @@ when it is no longer raised.
 | [GIONG-E2016](E2016.md) | `TlsNotPostQuantum` | the peer has no post-quantum key exchange |
 | [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
 | [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
+| [GIONG-E2040](E2040.md) | `AcmeConfig` | automatic certificates cannot work as configured |
+| [GIONG-E2041](E2041.md) | `AcmeUnreachable` | the certificate authority cannot be reached |
+| [GIONG-E2042](E2042.md) | `AcmeRefused` | the certificate authority refused |
+| [GIONG-E2043](E2043.md) | `AcmeNotValidated` | the certificate authority could not check a name |
+| [GIONG-E2044](E2044.md) | `AcmeNoCertificate` | no certificate has been issued yet |
+| [GIONG-E2045](E2045.md) | `AcmeCheck` | a check by the certificate authority |
+| [GIONG-E2046](E2046.md) | `AcmeExpiring` | a certificate is about to expire and cannot be renewed |
 
 ## giong-postgres
 

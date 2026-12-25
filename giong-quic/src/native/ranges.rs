@@ -19,8 +19,8 @@ pub struct RangeSet {
 }
 
 impl RangeSet {
-    pub fn new() -> RangeSet {
-        RangeSet::default()
+    pub const fn new() -> RangeSet {
+        RangeSet { ranges: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {

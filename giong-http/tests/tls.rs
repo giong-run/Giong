@@ -15,6 +15,10 @@ use giong_tls::{Certificates, TlsAcceptor};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
+#[cfg(target_os = "linux")]
+#[path = "support/slow_reader.rs"]
+mod slow_reader;
+
 // ------------------------------------------------------------------ harness
 
 struct TestServer {
@@ -357,6 +361,23 @@ fn large_bodies_survive_in_both_directions_over_tls() {
     let mut expected = body;
     expected.reverse();
     assert!(r.body == expected);
+}
+
+/// A client that takes a little all the time gets its answer whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_that_takes_a_little_all_the_time_is_not_cut_off_over_tls() {
+    const LEN: usize = 6 << 20;
+    async fn large(_req: Request) -> Response {
+        Response::new(200).body(vec![b'x'; LEN])
+    }
+    let timeout = Duration::from_millis(1500);
+    let server = TestServer::start(Server::new().write_timeout(timeout), large);
+    slow_reader::gets_it_whole(timeout, LEN, || {
+        let mut c = server.client();
+        c.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        c.stream
+    });
 }
 
 #[test]
@@ -870,4 +891,52 @@ fn a_tls_connection_that_sends_no_request_is_closed_at_the_first_deadline() {
     std::thread::sleep(Duration::from_millis(500));
     c.send("GET /later HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(c.reply().status, 200);
+}
+
+/// An HTTP/2 connection over TLS parks and serves its next request with the
+/// header table it had, and tells its client when the server shuts down.
+#[test]
+fn parked_http2_connections_over_tls_go_on_where_they_were() {
+    let mut server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(50)),
+        echo,
+    );
+    let base = server.tasks();
+    let mut config = (*server.client_config).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let mut c = server.client_with(&Arc::new(config));
+    // The preface, an empty SETTINGS and the acknowledgement of the server's.
+    c.send(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\0\x04\x01\0\0\0\0");
+    // The payload of the next frame of `kind`, with its flags.
+    let next = |c: &mut Client, kind: u8| loop {
+        while c.buf.len() < 9
+            || c.buf.len() < 9 + usize::from(c.buf[2]) + 256 * usize::from(c.buf[1])
+        {
+            assert!(c.fill(), "closed");
+        }
+        let len = usize::from(c.buf[2]) + 256 * usize::from(c.buf[1]);
+        let frame: Vec<u8> = c.buf.drain(..9 + len).collect();
+        if frame[3] == kind {
+            break (frame[4], frame[9..].to_vec());
+        }
+    };
+    // GET https /indexed, authority "t": the path goes into the header
+    // table, and the later requests name it by its place there (62, or 63
+    // once the authority is in too).
+    let mut first = vec![0, 0, 15, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x44, 8];
+    first.extend_from_slice(b"/indexed");
+    first.extend_from_slice(&[0x41, 1, b't']);
+    c.send(&first);
+    let (_, body) = next(&mut c, 0);
+    assert!(String::from_utf8_lossy(&body).starts_with("GET /indexed "));
+    for id in [3, 5, 7] {
+        server.wait_for_tasks(base);
+        c.send([0, 0, 4, 1, 5, 0, 0, 0, id, 0x82, 0x87, 0x80 | 63, 0x80 | 62]);
+        let (_, again) = next(&mut c, 0);
+        assert_eq!(again, body, "stream {id}");
+    }
+    server.wait_for_tasks(base);
+    server.stop();
+    let (_, goaway) = next(&mut c, 7);
+    assert_eq!(goaway, [0, 0, 0, 7, 0, 0, 0, 0]);
 }

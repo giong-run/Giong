@@ -136,6 +136,26 @@ half of the first one's connections. What that means for a restart:
   the load balancer stop sending to the old process first, and give it a
   `Builder::shutdown_grace` to answer what it already has.
 
+## Certificates that renew themselves
+
+A server with giong-http's `acme` feature
+([how to use it](../giong-http/README.md#certificates-that-renew-themselves)) needs three
+things from where it runs:
+
+- **A state directory that lasts**, writable by the server's user: `StateDirectory=` in a
+  systemd unit, a named volume in Docker, a persistent volume in Kubernetes. A container that
+  loses it orders a new certificate at every start, and Let's Encrypt refuses the sixth in a
+  week.
+- **Port 443 as raw TCP** from the internet, over IPv4 and, if the name has an AAAA record,
+  IPv6. A load balancer in front works in TCP mode only.
+- **HTTPS to the authority** through the egress firewall
+  (`acme-v02.api.letsencrypt.org` for Let's Encrypt).
+
+Several machines behind one address have to share the directory (a network file system with
+`flock`), because the authority's check can reach any of them. Without one, end TLS in front of
+them. Watch the logs for `GIONG-E2046`: a certificate that is about to expire and cannot be
+renewed.
+
 ## Sizing memory
 
 What a giong-http server holds is bounded by its settings, per worker (each worker runs its
@@ -154,10 +174,10 @@ memory per worker  ≈  max_buffered_request_bytes
   ([GIONG-E1120](errors/E1120.md)). Bodies read as a stream (`Handler::stream_body`) hold
   one piece at a time and are not counted.
 - An idle connection costs about 1.2 KiB over HTTP/1.1 (190 bytes once parked, see
-  `Server::park_idle_after`), 2.5 KiB over HTTP/2, 5.0 KiB over HTTPS (1.2 KiB once parked)
-  and 5.5 KiB over HTTP/2 with TLS in the process, and the kernel about 4 KiB more per socket (charged to the
-  container's memory under cgroup v2). `max_connections` (10,000 per `serve` call by
-  default) bounds the count.
+  `Server::park_idle_after`), 2.5 KiB over HTTP/2 (350 bytes once parked), 5.0 KiB over
+  HTTPS (1.2 KiB once parked) and 5.5 KiB over HTTP/2 with TLS (1.8 KiB once parked) in the
+  process, and the kernel about 4 KiB more per socket (charged to the container's memory
+  under cgroup v2). `max_connections` (10,000 per `serve` call by default) bounds the count.
 
 The defaults fit the budget to the container, but not the number of connections: 10,000
 idle HTTPS connections take about 60 MiB with the kernel's share, once parked. Past what fits, the

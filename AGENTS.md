@@ -108,8 +108,10 @@ tests on io_uring and on epoll, `instr`, the constant-time check, the burn-in of
 The merge queue runs every job with every repetition on `main` with the change merged, and
 merges only if all pass. So Miri, Kani, ThreadSanitizer, the kernels, macOS and Windows see
 a change first in the queue, and a failure there ejects it: for a change to the unsafe core,
-a driver or the scheduler, dispatch CI on the branch first. Push a finished step, not each
-edit: a push cancels the run in progress.
+a driver or the scheduler, dispatch CI on the branch first, once the pull request's own checks
+are green. Such a run lets the merge queue go first and may wait an hour before most of its
+jobs start: leave it, and do not start another. Push a finished step, not each edit: a push
+cancels the run in progress.
 
 ## Rules that are checked in review
 
@@ -183,13 +185,15 @@ edit: a push cancels the run in progress.
   entries grouped by crate).
 - Documentation is in English only: the READMEs, the docs and the comments. Each crate has
   one `README.md`. `scripts/release.py check` verifies the images and install snippets in
-  them, not the test counts or benchmark numbers: update those by hand when a change moves
-  them.
+  them, not the benchmark numbers: update those by hand when a change moves them. The
+  results chart and table in the root README are written by `site/readme.py` from
+  `site/content.py`: change the number there and run it.
 - The public API was settled for 1.0 in 0.7.0 ([docs/reviews/2026-11-api-freeze.md](docs/reviews/2026-11-api-freeze.md)):
   add, do not break. A change that would break code written for 0.7 (a removed or renamed
   item, a changed signature, an enum made exhaustive) needs an issue first; additions to
   `#[non_exhaustive]` types and new methods are fine.
-- A Rust sample in a README, `docs/DEPLOYMENT.md` or `docs/errors/README.md` is compiled by
+- A Rust sample in the root README, `docs/API.md`, `docs/DEPLOYMENT.md`, `docs/errors/README.md` or a
+  crate README listed in `examples/rest-api/src/lib.rs` is compiled by
   `cargo test -p rest-api --doc` (and run unless it is marked `no_run`): change the sample
   with the API. A new Markdown file with Rust samples goes into `markdown` in
   `examples/rest-api/src/lib.rs`.
@@ -216,8 +220,8 @@ for the job first (HTTP server and client, routing, TLS, PostgreSQL, MySQL, Redi
 names, timers); then a crate that needs no runtime; then a Tokio-ecosystem crate that takes
 a stream, over `giong_compat::Compat`, only for a protocol giong has no crate for; never a
 crate that needs the Tokio runtime on a worker. The table with each giong crate, what it
-replaces and how it measured against it is under
-[Choosing crates](README.md#choosing-crates) in the README.
+replaces and how it measured against it is in
+[docs/guides/choosing-crates.md](docs/guides/choosing-crates.md).
 
 ## Looking inside a running service
 

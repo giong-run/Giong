@@ -144,7 +144,7 @@ jobs:
   # Every job above passed, or `plan` chose to skip them. One name to require.
   macos-checks:
     needs: [plan, test, macos-tsan]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - env:

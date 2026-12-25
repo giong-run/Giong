@@ -1,6 +1,6 @@
 [package]
 name = "giong-http"
-version = "1.6.36"
+version = "1.6.37"
 edition = "2021"
 rust-version = "1.80"
 description = "A small, strict HTTP/1.1 and HTTP/2 server and client for the giong thread-per-core runtime"
@@ -18,6 +18,9 @@ tls = ["dep:giong-tls"]
 # The HTTP/1.1 and HTTP/2 client in `giong_http::client`, with HTTPS through giong-tls
 # and gzip/deflate bodies decoded with giong-flate.
 client = ["dep:giong-tls", "dep:libc", "dep:giong-flate"]
+# Certificates from Let's Encrypt or another ACME authority that get and renew
+# themselves, `giong_http::acme`. Off by default.
+acme = ["tls", "client", "dep:giong-json"]
 # HTTP/3 (RFC 9114) over giong-quic: `Server::serve_h3`, and with `client`
 # the client's `http3` and `http3_prior_knowledge`. Stable from 1.6.0.
 http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
@@ -40,10 +43,11 @@ unstable-grants = ["client", "giong/unstable-grants", "giong-tls/unstable-grants
 unstable-handoff = ["giong/unstable-handoff", "giong-tls?/unstable-handoff"]
 
 [dependencies]
-giong = { path = "..", version = "1.6.36" }
-giong-tls = { path = "../giong-tls", version = "1.6.36", optional = true }
-giong-quic = { path = "../giong-quic", version = "1.6.36", optional = true }
-giong-flate = { path = "../giong-flate", version = "1.6.36", optional = true }
+giong = { path = "..", version = "1.6.37" }
+giong-tls = { path = "../giong-tls", version = "1.6.37", optional = true }
+giong-quic = { path = "../giong-quic", version = "1.6.37", optional = true }
+giong-flate = { path = "../giong-flate", version = "1.6.37", optional = true }
+giong-json = { path = "../giong-json", version = "1.6.37", optional = true }
 libc = { version = "0.2.172", optional = true }
 
 # The server's accept loop peeks at sockets before closing idle connections.
@@ -72,7 +76,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 # A TCP socket that is bound but does not listen. Already a dependency of giong.
 socket2 = "0.6"
 # Tests build their QUIC configurations from rustls ones.
-giong-quic = { path = "../giong-quic", version = "1.6.36", features = ["unstable-rustls"] }
+giong-quic = { path = "../giong-quic", version = "1.6.37", features = ["unstable-rustls"] }
 # An HTTP/3 client that is not giong's own, on Tokio in a thread of its own,
 # against `Server::serve_h3`.
 bytes = "1.9"
@@ -88,6 +92,14 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 [[test]]
 name = "tls"
 required-features = ["tls"]
+
+[[test]]
+name = "acme"
+required-features = ["acme"]
+
+[[test]]
+name = "acme_pebble"
+required-features = ["acme"]
 
 [[test]]
 name = "client"

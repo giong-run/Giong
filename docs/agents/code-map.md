@@ -8,7 +8,7 @@ rules; this page is for finding the place.
 | Path | Crate | What it is |
 |---|---|---|
 | `.` | `giong` | the runtime: executor, io_uring and epoll drivers, TCP/UDP/Unix sockets, files, timers, channels, child processes, pipes, signals |
-| `giong-http/` | `giong-http` | a strict HTTP/1.1 and HTTP/2 server library (bodies whole or streamed both ways; HTTP/2 through ALPN or prior knowledge, `src/h2/`), HTTPS behind the `tls` feature; an HTTP/1.1 and HTTP/2 client (proxies, gzip, streamed bodies; HTTP/2 in `src/client/h2.rs`) behind `client`; HTTP/3 for both behind `http3` (Rust 1.85; `unstable-http3` is its old name); WebSocket for both behind `websocket` (`src/websocket/`, `src/client/websocket.rs`; Autobahn in `autobahn/`) |
+| `giong-http/` | `giong-http` | a strict HTTP/1.1 and HTTP/2 server library (bodies whole or streamed both ways; HTTP/2 through ALPN or prior knowledge, `src/h2/`), HTTPS behind the `tls` feature; an HTTP/1.1 and HTTP/2 client (proxies, gzip, streamed bodies; HTTP/2 in `src/client/h2.rs`) behind `client`; HTTP/3 for both behind `http3` (Rust 1.85; `unstable-http3` is its old name); WebSocket for both behind `websocket` (`src/websocket/`, `src/client/websocket.rs`; Autobahn in `autobahn/`); certificates that renew themselves behind `acme` (`src/acme/`, tests in `tests/acme.rs` and `scripts/acme-pebble.sh`; the answer to the authority's check is giong-tls' `src/acme.rs`) |
 | `giong-tls/` | `giong-tls` | TLS on rustls' handshake, with its own TLS 1.3 record layer and its own ML-KEM, ML-DSA, X25519 and P-384 (`src/pq/`) beside *ring*; post-quantum key exchange on by default |
 | `giong-postgres/` | `giong-postgres` | a PostgreSQL client and per-worker pool |
 | `giong-mysql/` | `giong-mysql` | a MySQL and MariaDB client and per-worker pool |
@@ -42,6 +42,10 @@ unless the task is about benchmarks.
 | `src/driver/mod.rs` | the driver facade: `Io` (one operation, driver-neutral), `DriverKind`, choosing a driver and falling back |
 | `src/driver/uring.rs` | io_uring setup, submission and completion, the ring tiers |
 | `src/driver/epoll.rs` | the epoll driver: readiness, edge-triggered registration, the per-task budget |
+| `src/driver/readiness.rs`, `src/driver/kqueue.rs` | the readiness driver that epoll and kqueue share; kqueue, for macOS |
+| `src/driver/iocp.rs`, `src/driver/iocp/` | I/O completion ports, for Windows |
+| `src/sys/` | the system calls outside the drivers, one module per operating system |
+| `src/kbox.rs` | heap memory the kernel uses while an operation is in flight |
 | `src/driver/blocking.rs` | the epoll driver's file-operation pool (an instance of `src/pool.rs`) and its completions |
 | `src/pool.rs`, `src/lane.rs` | the growable thread pool (FIFO, or fair queues per budget for the compute lane); the public blocking and compute lanes on it (`spawn_blocking`, `spawn_compute`) |
 | `src/arena.rs` | `Arena` (feature `allocator-api`, Rust 1.100): a per-request bump arena that implements `std::alloc::Allocator`; first blocks on a per-thread free list, larger ones from `taskbox`'s cache. The database clients' `query_in` puts rows in it (each crate's `src/store.rs`, the only module there that needs Rust 1.100) |
@@ -49,6 +53,10 @@ unless the task is about benchmarks.
 | `src/op.rs` | `Op`: an in-flight operation that owns its buffers until the kernel is done |
 | `src/task/` | `giong::task`: `Scope` and its deadline (`scope.rs`; the thread-local deadline and task-locals in `context.rs`), `TaskGroup` (`group.rs`), `task_local!` (`local.rs`); io_uring links the deadline in `Driver::start` and `Uring::submit_op_linked` |
 | `src/net.rs`, `src/net/` | TCP, UDP, Unix sockets; `src/net/addr.rs` for addresses and `ToSocketAddrs`, `src/net/dns.rs` for `lookup_host` and `Resolver`, `src/net/share.rs` for the ports `bind` shares between workers only, `src/net/balance.rs` for `TcpListener::bind_balanced` |
+| `src/net/spread.rs`, `src/net/udp_spread.rs` | one port shared by several workers on Windows, which has no `SO_REUSEPORT` |
+| `src/fs/windows.rs` | files on Windows |
+| `src/ipc.rs`, `src/ipc/` | messages between processes through shared memory (Linux) |
+| `src/record.rs`, `src/record/` | record and replay (`unstable-record`) |
 | `src/fs.rs`, `src/time.rs`, `src/buf.rs` | files, timers (`time::interval` too), buffer pool |
 | `src/sync.rs`, `src/sync/` | channels (`mpsc` in `sync.rs` and `bounded.rs`, `oneshot.rs`, `broadcast.rs`, `watch.rs`, `local.rs` behind `unstable-local-sync`) and the waiting primitives (`mutex.rs`, `rwlock.rs`, `semaphore.rs`, `notify.rs`, on the waiter queue in `wait.rs`); each cross-thread handshake has a loom model in `loom_models.rs` |
 | `src/metrics.rs` | `giong::metrics`: `Registry`, counters, gauges and histograms with one set of cells per CPU, the workers' and the process's families, OpenMetrics and Prometheus text |

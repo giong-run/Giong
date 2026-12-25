@@ -31,7 +31,7 @@ use crate::native::endpoint::{Endpoint, EndpointConfig, Received};
 use crate::native::recovery::EcnCodepoint;
 use crate::native::stream::{self, Initiator, StreamId};
 use crate::native::token::{ResetKey, TokenKey};
-use crate::route::{self, Forwarded, Inbox, Member};
+use crate::route::{Door, Forwarded, Inbox, Member};
 
 /// Datagrams one GSO send may carry.
 const GSO_SEGMENTS: usize = 10;
@@ -45,6 +45,8 @@ const SPARE_MAX: usize = 64;
 
 pub(crate) struct Shared {
     sock: UdpSocket,
+    /// A server endpoint's, to close.
+    door: Option<Door>,
     st: RefCell<State>,
 }
 
@@ -69,6 +71,9 @@ struct Conn {
     lost: Option<(Why, String)>,
     /// Waiting for the handshake, a stream to accept or one to open.
     waiters: Vec<Waker>,
+    /// Waiting for a unidirectional stream of the peer. Apart from the
+    /// others, so that a request does not wake who reads control streams.
+    uni_waiters: Vec<Waker>,
     streams: HashMap<u64, StreamWait>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -112,6 +117,7 @@ impl Conn {
             connected: false,
             lost: None,
             waiters: Vec::new(),
+            uni_waiters: Vec::new(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -143,6 +149,7 @@ impl Conn {
             self.lost = Some((why, what));
         }
         wake_all(&mut self.waiters);
+        wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
         wake_all(&mut self.room);
         for w in self.streams.values_mut() {
@@ -291,6 +298,11 @@ struct State {
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
     closed: bool,
+    /// New clients that came while this endpoint is closed, for the driver
+    /// to pass on to an open one.
+    late: Vec<Forwarded>,
+    /// There is none: they are refused.
+    refuses: bool,
     /// Server: early data is taken.
     early_data: bool,
     /// A datagram, copied to be decrypted in place.
@@ -348,6 +360,17 @@ impl State {
         let seg = seg.unwrap_or(data.len()).max(1);
         let ecn = EcnCodepoint::from_bits(ecn);
         for one in data.chunks_mut(seg) {
+            if self.closed && !self.refuses && self.ep.is_new_client(one) {
+                self.late.push(Forwarded {
+                    data: (&one[..]).into(),
+                    from,
+                    ecn: ecn.map_or(0, |e| e as u8),
+                    segment: None,
+                    local,
+                });
+                self.mark(usize::MAX);
+                continue;
+            }
             match self.ep.handle(now, from, one, ecn, &mut self.answer) {
                 Received::Conn(i) => {
                     if let Some(Some(c)) = self.conns.get_mut(i) {
@@ -395,6 +418,12 @@ impl State {
             }
             c.armed = None;
             let conn = self.ep.conn(i);
+            if c.dirty && conn.is_closing() {
+                // Closed since the last turn: the peer is told first (as in
+                // `proto`).
+                self.process_one(i, now);
+                continue;
+            }
             if conn.next_timeout().is_some_and(|t| t <= now) {
                 conn.on_timeout(now);
                 self.mark(i);
@@ -481,10 +510,15 @@ impl State {
                         c.saw_early = true;
                     }
                     match id.dir() {
-                        stream::Dir::Bi => c.incoming_bi.push_back(id.0),
-                        stream::Dir::Uni => c.incoming_uni.push_back(id.0),
+                        stream::Dir::Bi => {
+                            c.incoming_bi.push_back(id.0);
+                            wake_all(&mut c.waiters);
+                        }
+                        stream::Dir::Uni => {
+                            c.incoming_uni.push_back(id.0);
+                            wake_all(&mut c.uni_waiters);
+                        }
                     }
-                    wake_all(&mut c.waiters);
                 }
                 Event::Readable(id) => {
                     if let Some(w) = c.streams.get_mut(&id.0).and_then(|w| w.read.take()) {
@@ -664,6 +698,17 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
     let mut alarm = giong::time::Alarm::new();
     loop {
         let now = Instant::now();
+        let late = std::mem::take(&mut sh.st.borrow_mut().late);
+        for mut d in late {
+            // As in `proto`.
+            let passed = member.as_mut().is_some_and(|m| m.pass_new(&d));
+            if !passed {
+                let mut st = sh.st.borrow_mut();
+                st.refuses = true;
+                st.handle(now, d.from, d.local, d.ecn, &mut d.data, d.segment);
+                st.refuses = false;
+            }
+        }
         let (deadline, sends, done) = {
             let mut st = sh.st.borrow_mut();
             let deadline = st.process(now);
@@ -737,7 +782,11 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
                 let (seg, ecn, local) = (dg.segment_size(), dg.ecn(), dg.local_ip());
                 match member.as_mut() {
                     Some(member) => {
-                        deliver(&sh, member, now, (from, local), ecn, dg.as_slice(), seg);
+                        // Handled here, or passed on to the endpoint that
+                        // owns its connection (see [`route`]).
+                        member.deliver(dg.as_slice(), seg, (from, local), ecn, |data, seg| {
+                            here(&sh, now, (from, local), ecn, data, seg);
+                        });
                     }
                     None => here(&sh, now, (from, local), ecn, dg.as_slice(), seg),
                 }
@@ -781,43 +830,6 @@ fn here(
     buf.extend_from_slice(data);
     st.handle(now, from, local, ecn, &mut buf, seg);
     st.recv = buf;
-}
-
-/// A receive of a server endpoint: handled here, or passed on to the
-/// worker that owns its connection (see [`route`]).
-fn deliver(
-    sh: &Shared,
-    member: &mut Member,
-    now: Instant,
-    (from, local): (SocketAddr, Option<IpAddr>),
-    ecn: u8,
-    data: &[u8],
-    seg: Option<usize>,
-) {
-    let me = member.worker();
-    #[cfg(not(target_os = "linux"))]
-    if let Some(worker) = member.long_owner(data) {
-        if member.forward(worker, data, from, ecn, seg, local) {
-            return;
-        }
-    }
-    let whole = seg.unwrap_or(data.len()).max(1);
-    let (step, seg) = match route::owner_of_all(data, whole, me) {
-        Ok(None) => return here(sh, now, (from, local), ecn, data, seg),
-        Ok(Some(_)) => (data.len().max(1), seg),
-        Err(route::Mixed) => (whole, None),
-    };
-    for part in data.chunks(step) {
-        let mut stay = true;
-        if let Some(worker) = crate::native::cid::owner(part, me) {
-            if member.forward(worker, part, from, ecn, seg, local) {
-                stay = false;
-            }
-        }
-        if stay {
-            here(sh, now, (from, local), ecn, part, seg);
-        }
-    }
 }
 
 /// Sends one batch, then gives its buffer back to the spare ones.
@@ -875,10 +887,18 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
     };
     let worker = giong::worker_id() as u16;
     let transport = server.map_or_else(TransportConfig::default, |c| c.transport.clone());
+    let route = match server {
+        Some(c) => Some(Member::join(sock.local_addr()?, worker, &c.token_key)),
+        None => None,
+    };
     let mut config =
         EndpointConfig::new(transport.to_native(), server.map(|c| c.tls.clone()), worker);
+    if let Some((member, _)) = &route {
+        config.home = member.home();
+    }
     if let Some(c) = server {
-        config.reset_key = Arc::new(ResetKey::new(&c.reset_key));
+        let key = c.reset_key.at(sock.local_addr()?);
+        config.reset_key = Arc::new(ResetKey::new(&key));
         let mut key = [0; 32];
         key.copy_from_slice(&c.token_key[..32]);
         config.token_key = Arc::new(TokenKey::new(&key));
@@ -887,12 +907,9 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
     if std::env::var_os("GIONG_QUIC_RETRY").is_some_and(|v| v == "always") {
         config.retry_above = 0;
     }
-    let route = match server {
-        Some(_) => Some(Member::join(sock.local_addr()?, worker)),
-        None => None,
-    };
     let sh = Rc::new(Shared {
         sock,
+        door: route.as_ref().map(|(member, _)| member.door()),
         st: RefCell::new(State {
             ep: Endpoint::new(config),
             conns: Vec::new(),
@@ -902,6 +919,8 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             driver_waker: None,
             wake: false,
             closed: false,
+            late: Vec::new(),
+            refuses: false,
             early_data: server.is_some_and(|c| c.early_data),
             recv: Vec::with_capacity(65_536),
             answer: vec![0; MAX_UDP],
@@ -957,6 +976,10 @@ impl Shared {
     }
 
     pub(crate) fn close(&self) {
+        // Its socket still gets clients that would open a connection.
+        if let Some(door) = &self.door {
+            door.close();
+        }
         let mut st = self.st.borrow_mut();
         st.closed = true;
         st.ep.close();
@@ -1153,7 +1176,12 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
-                    add_waker(&mut c.waiters, cx.waker());
+                    let list = if !open && dir == Dir::Uni {
+                        &mut c.uni_waiters
+                    } else {
+                        &mut c.waiters
+                    };
+                    add_waker(list, cx.waker());
                     Poll::Pending
                 }
             }
