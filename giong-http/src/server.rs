@@ -196,7 +196,11 @@ pub(crate) fn take_buffer() -> Vec<u8> {
             pool.bytes -= buf.capacity();
             Some(buf)
         })
-        .unwrap_or_else(|| Vec::with_capacity(BUFFER_SIZE))
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            tests::BUFFERS_MADE.set(tests::BUFFERS_MADE.get() + 1);
+            Vec::with_capacity(BUFFER_SIZE)
+        })
 }
 
 pub(crate) fn give_buffer(mut buf: Vec<u8>) {
@@ -3807,10 +3811,7 @@ impl<T: Transport> Conn<T> {
                 (stream, keep_alive)
             };
             if let Some(body) = stream {
-                if HeapFuture::with(|| self.write_stream(&body, minor == 1))
-                    .await
-                    .is_err()
-                {
+                if self.write_stream(&body, minor == 1).await.is_err() {
                     return Ran::Done;
                 }
             }
@@ -4135,58 +4136,69 @@ impl<T: Transport> Conn<T> {
     /// written as soon as it arrives. `Err` if the client stopped reading
     /// or the producer aborted: the connection then closes without ending
     /// the body, so the client can tell it is incomplete.
-    async fn write_stream(&mut self, body: &StreamBody, chunked: bool) -> Result<(), End> {
-        // A large piece went out without the CRLF that ends its chunk.
-        let mut open = false;
-        loop {
-            let mut next = pin!(body.next());
-            let next = match poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
-                Poll::Ready(next) => next,
-                Poll::Pending => {
-                    // Nothing more yet: what is waiting goes out now.
-                    self.flush().await?;
-                    next.await
+    ///
+    /// Part of every connection's future, so it keeps little across its waits
+    /// (and is not an `async fn`, which keeps its arguments twice).
+    #[allow(clippy::manual_async_fn)]
+    fn write_stream<'a>(
+        &'a mut self,
+        body: &'a StreamBody,
+        chunked: bool,
+    ) -> impl Future<Output = Result<(), End>> + 'a {
+        async move {
+            // A large piece went out without the CRLF that ends its chunk.
+            let mut open = false;
+            loop {
+                let waiting = body.is_waiting();
+                if waiting && self.buf.capacity() != 0 {
+                    self.release_read_buffer();
                 }
-            };
-            // Nothing may be appended after a separate body.
-            if !matches!(self.body, Body::Empty) {
-                self.flush().await?;
-            }
-            self.reserve_out();
-            if open {
-                self.out.extend_from_slice(b"\r\n");
-                open = false;
-            }
-            match next {
-                Next::Piece(piece) => {
-                    if chunked {
-                        push_hex(&mut self.out, piece.len());
-                        self.out.extend_from_slice(b"\r\n");
-                    }
-                    if piece.len() >= SEPARATE_BODY_AT {
-                        // Sent from where it is.
-                        self.body = Body::Owned(piece);
-                        open = chunked;
-                    } else {
-                        self.out.extend_from_slice(&piece);
+                // Nothing more yet: what there is goes out now. And nothing may
+                // be appended after a separate body.
+                if waiting || !matches!(self.body, Body::Empty) {
+                    self.flush().await?;
+                }
+                // The next piece may be minutes away: neither buffer is kept.
+                if body.is_waiting() {
+                    give_buffer(mem::take(&mut self.out));
+                }
+                let next = poll_fn(|cx| body.poll_next(cx.waker())).await;
+                self.reserve_out();
+                if open {
+                    self.out.extend_from_slice(b"\r\n");
+                    open = false;
+                }
+                match next {
+                    Next::Piece(piece) => {
                         if chunked {
+                            push_hex(&mut self.out, piece.len());
                             self.out.extend_from_slice(b"\r\n");
                         }
-                    }
-                }
-                Next::End(trailers) => {
-                    if chunked {
-                        self.out.extend_from_slice(b"0\r\n");
-                        if let Some(trailers) = trailers {
-                            trailers.write_lines(&mut self.out);
+                        if piece.len() >= SEPARATE_BODY_AT {
+                            // Sent from where it is.
+                            self.body = Body::Owned(piece);
+                            open = chunked;
+                        } else {
+                            self.out.extend_from_slice(&piece);
+                            if chunked {
+                                self.out.extend_from_slice(b"\r\n");
+                            }
                         }
-                        self.out.extend_from_slice(b"\r\n");
                     }
-                    return Ok(());
-                }
-                Next::Aborted => {
-                    let _ = self.flush().await;
-                    return Err(End::Close);
+                    Next::End(trailers) => {
+                        if chunked {
+                            self.out.extend_from_slice(b"0\r\n");
+                            if let Some(trailers) = trailers {
+                                trailers.write_lines(&mut self.out);
+                            }
+                            self.out.extend_from_slice(b"\r\n");
+                        }
+                        return Ok(());
+                    }
+                    Next::Aborted => {
+                        let _ = self.flush().await;
+                        return Err(End::Close);
+                    }
                 }
             }
         }
@@ -5475,6 +5487,103 @@ mod tests {
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
             })
             .expect("runtime");
+    }
+
+    thread_local! {
+        /// Buffers `take_buffer` made on this thread.
+        pub(super) static BUFFERS_MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Reads from `stream` until what was received ends with `end`.
+    async fn read_until(stream: &TcpStream, end: &[u8]) {
+        let mut got = Vec::new();
+        while !got.ends_with(end) {
+            let chunk = giong::time::timeout(Duration::from_secs(30), stream.recv());
+            let chunk = chunk.await.expect("an answer in time").expect("recv");
+            let so_far = String::from_utf8_lossy(&got);
+            assert!(!chunk.is_empty(), "closed after {so_far:?}");
+            got.extend_from_slice(&chunk);
+        }
+    }
+
+    /// Opens event streams with `request`, whose first event ends with
+    /// `first`, and checks that the server keeps no buffer for one that waits
+    /// for its producer: every buffer made is back in the worker's pool. The
+    /// same after another event, which comes with `more` around it.
+    fn quiet_event_streams_keep_no_buffer(request: Vec<u8>, first: &'static [u8], more: &[u8]) {
+        async fn all_buffers_are_back() {
+            let start = Instant::now();
+            while BUFFERS.with_borrow(|pool| pool.buffers.len()) < BUFFERS_MADE.get() {
+                let kept = BUFFERS_MADE.get() - BUFFERS.with_borrow(|pool| pool.buffers.len());
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{kept} buffers kept"
+                );
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        giong::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let senders: Rc<RefCell<Vec<crate::BodySender>>> = Rc::default();
+            let kept = senders.clone();
+            let handler = move |_: Request| {
+                let kept = kept.clone();
+                async move {
+                    let (tx, body) = Body::channel();
+                    tx.send("data: one\n\n").await.expect("the first event");
+                    kept.borrow_mut().push(tx);
+                    Response::new(200).body(body)
+                }
+            };
+            let server = Server::new().http2_prior_knowledge(true);
+            let _server = giong::spawn(async move { server.serve(listener, handler).await });
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let client = TcpStream::connect(addr).await.expect("connect");
+                client.write_all(request.clone()).await.0.expect("write");
+                read_until(&client, first).await;
+                clients.push(client);
+                all_buffers_are_back().await;
+            }
+            assert!(BUFFERS_MADE.get() > 0, "the test counts no buffer");
+            let senders = mem::take(&mut *senders.borrow_mut());
+            for (tx, client) in senders.iter().zip(&clients) {
+                tx.send("data: two\n\n").await.expect("the second event");
+                read_until(client, more).await;
+            }
+            all_buffers_are_back().await;
+        });
+    }
+
+    #[test]
+    fn a_quiet_http1_event_stream_keeps_no_buffer() {
+        quiet_event_streams_keep_no_buffer(
+            b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            b"b\r\ndata: one\n\n\r\n",
+            b"b\r\ndata: two\n\n\r\n",
+        );
+    }
+
+    /// The future that writes a streamed body is part of the connection's:
+    /// it must not become the largest state of it, for idle connections pay
+    /// for that one.
+    #[test]
+    fn a_streamed_body_adds_nothing_to_a_connection_future() {
+        giong::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let mut conn = Conn::new(stream, Rc::new(Server::new().cfg), None);
+            let handler = |_: Request| async { Response::new(200) };
+            let waits = mem::size_of_val(&conn.next_request(&handler));
+            let (_tx, body) = crate::body::channel();
+            let writes = mem::size_of_val(&conn.write_stream(&body, true));
+            assert!(
+                writes <= waits,
+                "writing a body takes {writes} bytes, waiting for a request {waits}"
+            );
+        });
     }
 
     /// What an idle connection costs is mostly its task, the connection's
