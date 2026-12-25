@@ -1,0 +1,18 @@
+[package]
+name = "jwtremembered"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong = { path = "../../.." }
+giong-web = { path = "../../../giong-web", features = ["jwt", "serde"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+lto = true
+codegen-units = 1
