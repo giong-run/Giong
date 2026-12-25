@@ -397,6 +397,39 @@ fn a_reset_of_a_stopped_stream_keeps_the_peers_code() {
     });
 }
 
+/// A writer that waits for room in the connection's window, which data of
+/// another stream takes up, hears that the peer has stopped its stream: no
+/// room may come for long. So does one that writes after the connection
+/// ended.
+#[test]
+fn a_writer_without_room_hears_that_its_stream_was_stopped() {
+    giong::block_on(async {
+        const WINDOW: u32 = 1 << 20;
+        let small = TransportConfig::default().windows(WINDOW, WINDOW);
+        let e = ends(small, TransportConfig::default());
+        let (c, s) = e.pair().await;
+        let mut held = c.open_uni().await.unwrap();
+        held.write_all(&vec![0; WINDOW as usize - 1]).await.unwrap();
+        let mut send = c.open_uni().await.unwrap();
+        send.write_all(b"x").await.unwrap();
+        let _held = s.accept_uni().await.unwrap();
+        let mut recv = s.accept_uni().await.unwrap();
+        // More than an engine takes to send later.
+        let more = vec![0; 16 << 20];
+        let writer = giong::spawn(async move {
+            let r = within(3, "still waits for room", send.write_all(&more)).await;
+            (r, send)
+        });
+        a_while().await;
+        recv.stop(9);
+        let (r, mut send) = writer.await.unwrap();
+        let code = |r: std::io::Result<()>| r.as_ref().err().and_then(giong_quic::reset_code);
+        assert_eq!(code(r), Some(9));
+        c.close(0, b"");
+        assert_eq!(code(send.write_all(b"x").await), Some(9), "after the end");
+    });
+}
+
 /// A sending half that is over leaves the connection as it was, and the
 /// error says which of the two is closed.
 #[test]

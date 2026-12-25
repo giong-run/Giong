@@ -1702,9 +1702,12 @@ impl Shared {
                 }
                 match src.write_to(&mut c.c.send_stream(id)) {
                     Ok(()) => wrote = true,
-                    Err(WriteError::Blocked) => match &c.lost {
-                        Some(e) => break Poll::Ready(Err(error::lost(e))),
-                        None => {
+                    // quinn-proto looks at the connection's limit, and at
+                    // its end, before it looks at a stop of the peer's.
+                    Err(WriteError::Blocked) => match (c.stopped(s), &c.lost) {
+                        (Ok(Some(code)), _) => break Poll::Ready(Err(error::reset(code))),
+                        (_, Some(e)) => break Poll::Ready(Err(error::lost(e))),
+                        (_, None) => {
                             c.streams.entry(id).or_default().write = Some(cx.waker().clone());
                             break Poll::Pending;
                         }
