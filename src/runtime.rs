@@ -870,13 +870,13 @@ thread_local! {
     /// non-blocking from the start (see `Driver::nonblocking_sockets`):
     /// asked once per connection, so kept here rather than behind the
     /// worker's `RefCell`s.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     static NONBLOCKING_SOCKETS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// See `Driver::nonblocking_sockets`: `false` outside a worker, and while
 /// replaying.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
     #[cfg(feature = "unstable-record")]
@@ -1206,7 +1206,7 @@ impl Worker {
             *slot = Some(self.clone());
         });
         CURRENT_UID.with(|c| c.set(self.shared.uid));
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
         // Tear down on every exit path, including a panic in the main future.
