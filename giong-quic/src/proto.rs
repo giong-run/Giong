@@ -1877,6 +1877,13 @@ impl Shared {
             if !matches!(rs.received_reset(), Ok(Some(_))) {
                 let _ = rs.stop(code.into());
             }
+            // The same goes for one the peer has finished: quinn-proto lets
+            // go of it, but gives its place back only with the next packet
+            // or read. The limit it has, set again, makes it look.
+            let dir = qid(s).dir();
+            let places = c.c.max_concurrent_streams(dir).try_into();
+            let places = places.expect("a limit it was given");
+            c.c.set_max_concurrent_streams(dir, places);
         }
         st.mark(h);
     }
@@ -2537,6 +2544,38 @@ mod tests {
                 peer.is_answered(&sh, now);
             }
             assert_eq!(sh.remote_addr(0), next);
+        });
+    }
+
+    /// A stream that is stopped after the peer has ended it gives its place
+    /// back at once: a peer that waits for it with nothing under way sends
+    /// nothing that would have quinn-proto look.
+    #[test]
+    fn a_stopped_stream_gives_its_place_back() {
+        giong::block_on(async {
+            let (server_tls, client_tls) = tls();
+            let one = crate::TransportConfig::default().max_streams(1, 1);
+            let sc = crate::ServerConfig::new(server_tls).unwrap().transport(one);
+            let cc = crate::ClientConfig::new(client_tls).unwrap();
+            let sh = server_at("127.0.0.1:0".parse().unwrap(), &sc);
+            let mut peer = Peer::new(&sh, &cc, "203.0.113.66:1");
+            peer.starts(&sh);
+            let now = Instant::now();
+            let id = peer.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            peer.c.send_stream(id).write(b"unread").unwrap();
+            peer.c.send_stream(id).finish().unwrap();
+            for _ in 0..4 {
+                peer.send(&sh);
+                peer.is_answered(&sh, now);
+            }
+            let s = crate::engine::Sid {
+                id: id.into(),
+                epoch: 0,
+                early: false,
+            };
+            sh.stop(0, s, 0);
+            peer.is_answered(&sh, now);
+            assert!(peer.c.streams().open(quinn_proto::Dir::Uni).is_some());
         });
     }
 

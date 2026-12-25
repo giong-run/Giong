@@ -50,3 +50,6 @@
   waited until its stream was acknowledged and then closed could have the whole stream lost.
 - **giong-quic**: an endpoint keeps at most 64 send buffers for reuse, on the default engine. It
   kept as many as its busiest moment had needed (4.6 MB after 1 MiB each to 200 connections).
+- **giong-quic**: a stream the peer has finished and this side drops unread gives its place back
+  at once, on the default engine. The peer heard of it with its next packet, and one that waited
+  for the place with nothing else to send waited for good.
