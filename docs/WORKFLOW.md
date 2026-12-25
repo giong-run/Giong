@@ -6,10 +6,11 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3.2** (2026-12-24): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.3** (2026-12-25): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
-that nothing can come of. v3.2 lets the queue have the runners first.
+that nothing can come of. v3.2 lets the queue have the runners first. v3.3 runs the same
+tests on fewer of them.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -184,6 +185,46 @@ The gain is the time of whoever waits in the queue, more than the machines'.
 
 The price: a stopped run shows its first failure and not what else would have failed. To see
 everything, dispatch CI on the branch.
+
+## Workflow v3.3
+
+The runners are the limit: 60 for everything, and a merge group used 15.5 hours of them. Of
+the last 12 full groups that passed (2026-12-24 13:55Z to 2026-12-25 01:42Z) four found the
+runners free and took 35 to 37 minutes; the other eight took 44 to 70, six of them waiting
+for a `fallback` job, which had itself waited up to 32 minutes for a runner. v3.3 changes how
+two groups of jobs use theirs, and no test, round, driver or tier.
+
+**Four test binaries at once.** `cargo test` runs the test binaries one after another, and a
+test mostly waits, for a timer or a peer. One round of giong's 190 binaries, without the doc
+tests, on a cloud machine with four CPUs:
+
+| binaries at once | time | CPU time |
+|---|---|---|
+| 1 | 368 s | 159 s, 11% of the machine |
+| 2 | 182 s | 159 s |
+| 4 | 92 s | 149 s |
+| 8 | 49 s | 140 s |
+
+In the merge queue `scripts/check.sh test` and `fallback` now run four at once
+(`TEST_JOBS=4`, `scripts/side-by-side.py`), and one job holds the five rounds of a tier that
+three held: 6 jobs instead of 18. Cargo still builds and lists the binaries and gives each its
+directory and environment. What a binary prints comes in one piece when it ends, so the gate
+names a failed test as before; one that hangs is named every minute, and again when the job is
+stopped. A pull request still runs its round one binary after another, as a developer's `cargo
+test` does, so that a test that needs the machine for itself, or cannot bear company, is met by
+both.
+
+Tests that held only alone had to be mended first. In the first 45 rounds with eight or four
+at once, four were red, by three tests: one bounded CPU work by the clock on the wall, one had
+two processes share a file that the second rewrote, and one gave a small hash table a random
+key, which failed once in 3,000 runs whatever ran beside it. With those three mended, 100
+rounds with four at once and 100 with eight were all green, over the default io_uring, epoll,
+three older forms of io_uring and the sandbox ([each round](workflow/data/v3.3/rounds.tsv)).
+That machine had no MySQL and no PgBouncer, so the tests that need them were not tried there.
+
+**Linux arm64 links its tests once.** Each of its four test jobs built every binary for itself,
+25 minutes, before 10 minutes of tests. Four `arm64-build` jobs now make one build in parts,
+as `build` does for x86_64, and two jobs run the tests on it, one for each driver.
 
 ## Workflow v3.2
 
@@ -412,6 +453,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.3** (2026-12-25): in the merge queue four test binaries run at once, and one job holds
+  the five rounds of a tier; the arm64 tests share one release build.
 - **v3.2** (2026-12-24): a run of CI dispatched on a branch waits, an hour at most, until the
   merge queue has the runners it needs and no earlier dispatched run is going on; no job
   goes on in a stopped run; the short fuzz runs take 16 jobs instead of 85; the gate reads

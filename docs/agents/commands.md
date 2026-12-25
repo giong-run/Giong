@@ -19,6 +19,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 scripts/msrv.sh                     # the minimum Rust versions (1.80, 1.85 for giong-quic), libraries only; CI runs the same
 
 scripts/check.sh test        # release build, every test 5 times (doctests once); ROUNDS=1 for one pass
+TEST_JOBS=4 scripts/check.sh test   # the same, four test binaries at once, as in the merge queue
 scripts/check.sh fallback    # the same on the ring setups of kernels older than 6.1, then on epoll
 scripts/check.sh epoll       # the tests on the epoll driver only
 scripts/check.sh seccomp     # io_uring blocked as in Docker (scripts/no-io-uring.py): giong picks epoll
