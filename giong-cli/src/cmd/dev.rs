@@ -217,12 +217,19 @@ const LEFT_OVER_LEAVES: Duration = Duration::from_secs(1);
 /// How many ports after the project's own a linked git worktree looks at for
 /// a free one: more worktrees than that are hardly served at once.
 const OTHER_PORTS: u16 = 50;
-/// How long a new build must stay up after it binds before it counts as
-/// started and the running one is retired: a build that binds and then
-/// fails in its start-up is a failed start (#431). The running one stops
-/// taking new connections at the bind already, so no client waits for this.
+/// How long a new build must stay up after it binds, when not all of its
+/// listeners say that they accept, before it counts as started and the
+/// running one is retired: a build that binds and then fails in its start-up
+/// is a failed start (#431). The running one stops taking new connections at
+/// the bind already, so no client waits for this.
 #[cfg_attr(not(unix), allow(dead_code))] // the shared-socket path is Unix only
 const SETTLE_AFTER_READY: Duration = Duration::from_millis(200);
+/// How long after the last sign from its listeners a new build counts as
+/// started once each of them is asked for connections (giong says so): what a
+/// worker does before it accepts, the start-up that may fail, is then behind
+/// it. Time for the other workers to bind.
+#[cfg_attr(not(unix), allow(dead_code))]
+const SETTLE_ACCEPTING: Duration = Duration::from_millis(30);
 /// How long a program without an address must run before it counts as
 /// started: a program that fails in its start-up is a failed start. The
 /// time counts from the first sign that its own code runs (a line of
@@ -2173,11 +2180,12 @@ impl Dev {
         spawned.map_err(|e| start_failed(format!("the service cannot be started: {e}")))
     }
 
-    /// Waits for the new build's first ready byte, then a moment more: a
-    /// build that binds and then fails in its start-up must not replace
-    /// the running one. At that first byte the running build is asked to
-    /// stop taking connections, so that every new one goes to the new
-    /// build (giong dev never serves code older than the files once newer
+    /// Waits for the new build's first ready byte, then until each of its
+    /// listeners is asked for connections, or a moment more (an older giong
+    /// does not say so): a build that binds and then fails in its start-up
+    /// must not replace the running one. At that first byte the running build
+    /// is asked to stop taking connections, so that every new one goes to the
+    /// new build (giong dev never serves code older than the files once newer
     /// code accepts); it keeps finishing what it took. Gives the number of
     /// binds seen.
     #[cfg(unix)]
@@ -2186,21 +2194,25 @@ impl Dev {
         service: &mut Service,
         ours: &std::os::unix::net::UnixStream,
     ) -> Result<usize, Finding> {
-        let _ = ours.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = ours.set_read_timeout(Some(Duration::from_millis(10)));
         let deadline = Instant::now() + self.ready_timeout;
-        let mut settle_until: Option<Instant> = None;
-        let mut binds = 0;
+        let (mut first_bind, mut last_sign) = (None, Instant::now());
+        let (mut binds, mut accepting) = (0, 0);
         let mut buf = [0u8; 64];
         loop {
-            if let Ok(n) = (&*ours).read(&mut buf) {
-                // 0: every copy of the other end is closed (it exited).
-                binds += buf[..n].iter().filter(|b| **b == b'\n').count();
+            // 0: every copy of the other end is closed (it exited).
+            let n = (&*ours).read(&mut buf).unwrap_or(0);
+            let count = |sign: u8| buf[..n].iter().filter(|b| **b == sign).count();
+            binds += count(b'\n');
+            accepting += count(b'a');
+            if n > 0 {
+                last_sign = Instant::now();
             }
-            if binds > 0 && settle_until.is_none() {
+            if binds > 0 && first_bind.is_none() {
                 // As in `start`: a main-thread panic before the first bind
                 // was caught, one after it still counts.
                 service.main_panicked.store(false, Ordering::Relaxed);
-                settle_until = Some(Instant::now() + SETTLE_AFTER_READY);
+                first_bind = Some(Instant::now());
                 if let Some(old) = self.current.as_mut() {
                     Self::stop_accepting(old);
                 }
@@ -2211,7 +2223,10 @@ impl Dev {
                 }
                 return Err(self.exited_finding(service, Some(status)));
             }
-            let settled = settle_until.is_some_and(|t| Instant::now() >= t);
+            let settled = first_bind.is_some_and(|bound| {
+                bound.elapsed() >= SETTLE_AFTER_READY
+                    || (accepting >= binds && last_sign.elapsed() >= SETTLE_ACCEPTING)
+            });
             if settled && !service.main_panicked.load(Ordering::Relaxed) {
                 return Ok(binds);
             }
