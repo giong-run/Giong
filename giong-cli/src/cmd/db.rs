@@ -3384,7 +3384,8 @@ mod tests {
         for lines in ["/app.db\n/app.db-*\n", "*.db\n*.db-*\n"] {
             let ignore = crate::watch::Ignore::parse(lines);
             for file in [second.clone(), beside(&second, "-wal")] {
-                assert!(ignore.ignores(Path::new(&name(&file)), false), "{lines}");
+                let says = ignore.says(Path::new(&name(&file)), false);
+                assert_eq!(says, Some(true), "{lines}");
             }
         }
 

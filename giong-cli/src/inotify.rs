@@ -138,6 +138,17 @@ impl Inotify {
         }
     }
 
+    /// Stops watching `dir` and what is below it, because it was moved: the
+    /// kernel's watches went with it. Whatever is at these paths now is
+    /// another directory, which would otherwise count as watched and raise
+    /// no event.
+    fn forget(&mut self, dir: &Path) {
+        let below = self.wds.keys().filter(|d| d.starts_with(dir));
+        for d in below.cloned().collect::<Vec<_>>() {
+            self.remove(&d);
+        }
+    }
+
     /// Whether `dir` is watched.
     pub fn watches(&self, dir: &Path) -> bool {
         self.wds.contains_key(dir)
@@ -192,6 +203,9 @@ impl Inotify {
                             self.wds.remove(&d);
                         }
                     }
+                }
+                if mask & libc::IN_MOVE_SELF != 0 {
+                    self.forget(&dir);
                 }
                 events.push(Event { dir, name, mask });
             }
@@ -313,6 +327,19 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             ino.read(Duration::from_millis(100)).unwrap();
         }
+        assert!(ino.watches(&d));
+
+        // One that is moved away: neither it nor what was in it counts as
+        // watched, so that what is put in its place is.
+        std::fs::create_dir_all(d.join("api/v1")).unwrap();
+        ino.add(&d.join("api")).unwrap();
+        ino.add(&d.join("api/v1")).unwrap();
+        std::fs::rename(d.join("api"), d.join("old")).unwrap();
+        events_until(&mut ino, "a move", |e| {
+            e.iter()
+                .any(|e| e.name.is_none() && e.path() == d.join("api"))
+        });
+        assert!(!ino.watches(&d.join("api")) && !ino.watches(&d.join("api/v1")));
         assert!(ino.watches(&d));
 
         // A directory no longer watched raises nothing.

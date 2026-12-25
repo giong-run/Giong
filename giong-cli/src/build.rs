@@ -3,10 +3,10 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use giong_json::Value;
 
@@ -14,6 +14,7 @@ use crate::code::Code;
 use crate::leash::{kill_tree, leashed, let_go, Priority};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
+use crate::watch;
 
 /// What one cargo run produced.
 #[derive(Debug, Default)]
@@ -46,6 +47,25 @@ pub struct Outcome {
     pub leaving: Option<std::thread::JoinHandle<()>>,
     /// How many crates were compiled so far, not those that were fresh.
     pub compiled: usize,
+    /// When the last build script of a package read from disk had run, by
+    /// cargo's messages: such a script may write files of the project. Cargo
+    /// names one that did not have to run too, but does so at once. `None`
+    /// without any.
+    pub scripts_until: Option<SystemTime>,
+    /// The packages whose script was compiled, and that did not end yet.
+    scripts: BTreeSet<String>,
+    /// It was ended before it was done, or is older than a save.
+    pub given_up: bool,
+}
+
+impl Outcome {
+    /// The build is over: a script that failed, or was ended with it, is not
+    /// named again.
+    fn over(&mut self) {
+        if !self.scripts.is_empty() {
+            self.scripts_until = Some(SystemTime::now());
+        }
+    }
 }
 
 /// Whether cargo compiles without its incremental cache only because the
@@ -179,7 +199,8 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
 }
 
 /// [`run_for_service`], but given up, with every process cargo started, as
-/// soon as `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
+/// soon as `give_up` says so ([`Outcome::given_up`]). It is asked every
+/// [`ASK_EVERY`].
 pub fn run_unless(
     dir: &Path,
     subcommand: &str,
@@ -187,7 +208,7 @@ pub fn run_unless(
     env: &[(&str, &str)],
     said: Option<Said>,
     give_up: &mut dyn FnMut() -> bool,
-) -> Result<Option<Outcome>, Failure> {
+) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let program = cargo().get_program().to_os_string();
     let mut cmd = leashed(&program, Priority::Normal);
@@ -195,7 +216,7 @@ pub fn run_unless(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run_for_service(dir, subcommand, args, env, said, &mut |_| {}).map(Some),
+        Err(_) => return run_for_service(dir, subcommand, args, env, said, &mut |_| {}),
     };
     let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
@@ -210,12 +231,14 @@ pub fn run_unless(
         }
         if told(&out) {
             leave(&mut out, child, start);
-            return Ok(Some(out));
+            return Ok(out);
         }
         if asked.elapsed() >= ASK_EVERY {
             if give_up() {
                 kill_tree(&mut child);
-                return Ok(None);
+                out.over();
+                out.given_up = true;
+                return Ok(out);
             }
             asked = Instant::now();
         }
@@ -227,7 +250,42 @@ pub fn run_unless(
         return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
     }
     finish(&mut out, status, err_thread, start);
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// The files and directories in `list`, which cargo writes beside a program
+/// (`app.d`), for make (`target/debug/app: a.rs b.sql`): what its build read
+/// from disk but for the packages of a registry, with what `include_str!`
+/// names and what a build script asked to be run again for. The watcher names
+/// `/p/app/src/../../a.sql` as `/p/a.sql`, and so does this.
+pub fn files_read(list: &str, root: &Path) -> BTreeSet<PathBuf> {
+    let mut read = BTreeSet::new();
+    let named = |path: PathBuf| match path.components().any(|c| c == Component::ParentDir) {
+        true => watch::resolved(&path),
+        false => path,
+    };
+    for line in list.lines() {
+        // The program's own path may have a colon in it (`C:\...`).
+        let Some((_, files)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut path = String::new();
+        // A space in a path has a backslash before it.
+        for part in files.split_inclusive(' ') {
+            match part.strip_suffix("\\ ") {
+                Some(start) => {
+                    path.push_str(start);
+                    path.push(' ');
+                }
+                None => {
+                    path.push_str(part.trim_end_matches(' '));
+                    // Relative when `build.dep-info-basedir` is set.
+                    read.insert(named(root.join(std::mem::take(&mut path))));
+                }
+            }
+        }
+    }
+    read
 }
 
 fn set_up(
@@ -500,9 +558,8 @@ fn lines_without_bars(stream: impl std::io::Read, mut said: Said) -> impl Iterat
 pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
     // `path+file:///p/shared#0.1.0`; before Cargo 1.77, `shared 0.1.0
     // (path+file:///p/shared)`.
-    let from_disk = v["package_id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("path+file:") || id.contains("(path+file:"));
+    let id = v["package_id"].as_str().unwrap_or("");
+    let from_disk = id.starts_with("path+file:") || id.contains("(path+file:");
     if let Some(manifest) = v["manifest_path"].as_str().filter(|_| from_disk) {
         if let Some(dir) = Path::new(manifest).parent() {
             if !out.local.contains(dir) {
@@ -511,7 +568,14 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
         }
     }
     match v["reason"].as_str() {
-        Some("build-finished") => out.finished = v["success"].as_bool(),
+        Some("build-finished") => {
+            out.finished = v["success"].as_bool();
+            out.over();
+        }
+        Some("build-script-executed") if from_disk => {
+            out.scripts.remove(id);
+            out.scripts_until = Some(SystemTime::now());
+        }
         Some("compiler-message") => {
             if let Some((finding, rendered)) = diagnostic(&v["message"], dir) {
                 // Errors first, in the order they came; `rendered` stays
@@ -530,7 +594,11 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
         }
         Some("compiler-artifact") => {
             // A build script is a part of its crate, not one of its own.
-            if v["fresh"] == false && v["target"]["kind"][0] != "custom-build" {
+            let script = v["target"]["kind"][0] == "custom-build";
+            if script && from_disk {
+                out.scripts.insert(id.to_string());
+            }
+            if v["fresh"] == false && !script {
                 out.compiled += 1;
             }
             if let Some(exe) = v["executable"].as_str() {
@@ -787,6 +855,56 @@ mod tests {
         }
         let want = ["/p/app", "/p/old", "/p/shared"].map(PathBuf::from);
         assert_eq!(out.local, BTreeSet::from(want));
+    }
+
+    /// The scripts of packages read from disk count, until each has run. One
+    /// that failed is not named again: the end of the build tells of it.
+    #[test]
+    fn a_build_says_until_when_the_scripts_of_the_project_ran() {
+        let app = "path+file:///p/app#0.1.0";
+        let libc = "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.1";
+        let compiled = |id: &str, kind: &str| json!({"reason": "compiler-artifact", "package_id": id, "target": {"kind": [kind]}});
+        let ran = |id: &str| json!({"reason": "build-script-executed", "package_id": id});
+        let end = json!({"reason": "build-finished", "success": true});
+        let until = |messages: &[Value]| {
+            let mut out = Outcome::default();
+            for message in messages {
+                absorb(message, Path::new("/p/app"), &mut out);
+            }
+            out.scripts_until
+        };
+        let theirs = [
+            compiled(libc, "custom-build"),
+            ran(libc),
+            compiled(app, "bin"),
+            end.clone(),
+        ];
+        assert_eq!(until(&theirs), None);
+        assert!(until(&[ran(app)]).is_some());
+        assert_eq!(until(&[compiled(app, "custom-build")]), None);
+        assert!(until(&[compiled(app, "custom-build"), end.clone()]).is_some());
+        // The compiler ran after it: the end of the build is not its end.
+        let mut out = Outcome::default();
+        for message in [compiled(app, "custom-build"), ran(app)] {
+            absorb(&message, Path::new("/p/app"), &mut out);
+        }
+        let had = out.scripts_until;
+        absorb(&end, Path::new("/p/app"), &mut out);
+        assert_eq!(out.scripts_until, had);
+    }
+
+    /// As cargo writes them: the program, a colon, and the paths with each
+    /// space escaped. A file outside the package has the way there in its
+    /// path, which no other name of it has.
+    #[test]
+    fn the_files_a_program_was_built_from_are_read_from_cargos_list() {
+        let root = Path::new("/p/my app");
+        let list = "/p/my\\ app/target/debug/app: /p/my\\ app/src/../../a\\ \\ b.sql \
+                    /p/my\\ app/src/main.rs build.rs\n\n";
+        let want = ["/p/a  b.sql", "/p/my app/build.rs", "/p/my app/src/main.rs"];
+        let got = files_read(list, root);
+        assert_eq!(got, BTreeSet::from(want.map(PathBuf::from)));
+        assert_eq!(files_read("", root), BTreeSet::new());
     }
 
     #[test]

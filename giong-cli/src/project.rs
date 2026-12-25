@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use giong_json::Value;
@@ -11,6 +11,7 @@ use crate::code::Code;
 use crate::dotenv;
 use crate::manifest;
 use crate::report::Failure;
+use crate::watch::plain;
 
 /// A Cargo project: the package or workspace that contains the current
 /// directory.
@@ -205,22 +206,6 @@ pub fn declared_packages(from: impl IntoIterator<Item = PathBuf>) -> BTreeSet<Pa
         }
     }
     found
-}
-
-/// A path without its `.` and `..` parts, as cargo writes it: `/p/app/../shared`
-/// is `/p/shared`.
-fn plain(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            part => out.push(part),
-        }
-    }
-    out
 }
 
 /// `cargo`, as the environment names it (`CARGO` when run through cargo).

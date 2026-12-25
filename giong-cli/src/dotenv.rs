@@ -5,9 +5,9 @@
 //! The format is the common subset every tool agrees on: `KEY=value`, an
 //! optional `export ` in front, `#` comments on their own line, values in
 //! single quotes (taken as they are) or double quotes (with `\n`, `\"`, `\\`,
-//! and over several lines), and unquoted values cut at ` #`. A leading byte
-//! order mark is skipped. No variable expansion: a value is what is
-//! written.
+//! and over several lines), and unquoted values cut at a `#` after a space
+//! or a tab. A leading byte order mark is skipped. No variable expansion: a
+//! value is what is written.
 
 use std::path::{Path, PathBuf};
 
@@ -61,6 +61,7 @@ pub fn parse(text: &str) -> (Vec<Var>, Vec<BadLine>) {
             });
             continue;
         }
+        let given = value;
         let value = value.trim();
         let value = if let Some(rest) = value.strip_prefix('\'') {
             match rest.find('\'') {
@@ -98,8 +99,11 @@ pub fn parse(text: &str) -> (Vec<Var>, Vec<BadLine>) {
                 }
             }
         } else {
-            match value.find(" #") {
-                Some(at) => value[..at].trim_end().to_string(),
+            // The space before a comment may be the one right after the `=`:
+            // `KEY= # to fill in` is empty.
+            let comment = [given.find(" #"), given.find("\t#")];
+            match comment.into_iter().flatten().min() {
+                Some(at) => given[..at].trim().to_string(),
                 None => value.to_string(),
             }
         };
@@ -242,6 +246,9 @@ mod tests {
 DATABASE_URL=postgres://u:p@localhost/db
 export WORKERS = 2
 EMPTY=
+TO_FILL= # a comment
+TABBED=value\t# comment
+COLOUR=#fff
 QUOTED='a # b $HOME'
 DOUBLE=\"line\\nnext \\\"q\\\"\"
 TRAILING=value # comment
@@ -253,6 +260,9 @@ HASH=a#b
         assert_eq!(get("DATABASE_URL"), "postgres://u:p@localhost/db");
         assert_eq!(get("WORKERS"), "2");
         assert_eq!(get("EMPTY"), "");
+        assert_eq!(get("TO_FILL"), "");
+        assert_eq!(get("TABBED"), "value");
+        assert_eq!(get("COLOUR"), "#fff");
         assert_eq!(get("QUOTED"), "a # b $HOME");
         assert_eq!(get("DOUBLE"), "line\nnext \"q\"");
         assert_eq!(get("TRAILING"), "value");

@@ -491,6 +491,13 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
             json!([])
         },
         "warnings": if running { state["warnings"].clone() } else { Value::Null },
+        // What the project writes itself as it is built or starts: no change
+        // to build again for when it is written then.
+        "own_files": if running && state["own_files"].is_array() {
+            state["own_files"].clone()
+        } else {
+            json!([])
+        },
         // `giong dev --warm`: where the builds of giong check and giong
         // test run ahead are (null without --warm).
         "warm": if running { state["warm"].clone() } else { Value::Null },

@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use giong_json::Value;
@@ -738,4 +738,949 @@ fn a_shell_with_ci_set_still_builds_incrementally() {
         let kept = cache.is_ok_and(|mut entries| entries.next().is_some());
         assert_eq!(kept, incremental, "with {profile:?}: {}", dev.log());
     }
+}
+
+/// What a build reads is watched wherever it is: a file outside the project
+/// that `include_str!` names, a directory a build script asks to run again
+/// for, code behind a link, a front end's output that git ignores. A save
+/// there is built, and `giong dev wait` is true about it.
+#[cfg(unix)]
+#[test]
+fn what_the_build_reads_is_watched_wherever_it_is() {
+    if !toolchain("what_the_build_reads_is_watched_wherever_it_is") {
+        return;
+    }
+    let dir = TempDir::new("layout-read");
+    let port = free_port();
+    let code = |w: &str| format!("pub const WORD: &str = \"{w}\";\n");
+    dir.write("app/.env", &listen(port));
+    dir.write("app/.gitignore", "/target\n/.giong\n.env\n");
+    dir.write("app/web/.gitignore", "dist\n");
+    dir.write("app/web/dist/index.html", "page");
+    dir.write("shared/greeting.txt", "hello");
+    dir.write("proto/a b.proto", "proto");
+    dir.write("common/word.rs", &code("code"));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    dir.write(
+        "app/build.rs",
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=../proto\");\n    \
+         let text = std::fs::read_to_string(\"../proto/a b.proto\").unwrap();\n    \
+         println!(\"cargo:rustc-env=PROTO={text}\");\n}\n",
+    );
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::os::unix::fs::symlink(dir.join("common"), dir.join("app/src/common")).unwrap();
+    let answer = "format!(\"{} {} {} {}\", include_str!(\"../../shared/greeting.txt\"), \
+                  env!(\"PROTO\"), common::word::WORD, include_str!(\"../web/dist/index.html\"))";
+    let modules = "mod common {\n    pub mod word;\n}\n";
+    dir.write("app/src/main.rs", &(service(answer) + modules));
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.answers(port, "hello proto code page");
+
+    dir.write("shared/greeting.txt", "bye");
+    dev.wait(0);
+    dev.answers(port, "bye proto code page");
+    dir.write("proto/a b.proto", "message");
+    dev.wait(0);
+    dev.answers(port, "bye message code page");
+    dir.write("common/word.rs", &code("linked"));
+    dev.wait(0);
+    dev.answers(port, "bye message linked page");
+    // As a front end's build does it: the directory goes, and comes back.
+    std::fs::remove_dir_all(dir.join("app/web/dist")).unwrap();
+    dir.write("app/web/dist/index.html", "new page");
+    dev.wait(0);
+    dev.answers(port, "bye message linked new page");
+
+    // What git ignores and the build does not read is no change.
+    let builds = dev.events("build").len();
+    dir.write("app/web/dist/unused.js", "1");
+    dev.wait(0);
+    assert_eq!(dev.events("build").len(), builds, "{}", dev.log());
+}
+
+/// A build script that writes into `src/` runs again at each build, since
+/// what it wrote is newer than its last run. That is no reason to build again
+/// when the file holds what it held before.
+#[test]
+fn a_build_script_that_writes_code_does_not_build_without_end() {
+    if !toolchain("a_build_script_that_writes_code_does_not_build_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-generated");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write("Cargo.toml", &alone("app", ""));
+    dir.write("word.txt", "one");
+    let script =
+        "fn main() {\n    let word = std::fs::read_to_string(\"word.txt\").unwrap();\n    \
+                  let code = format!(\"pub const WORD: &str = {word:?};\\n\");\n    \
+                  std::fs::write(\"src/word.rs\", code).unwrap();\n}\n";
+    dir.write("build.rs", script);
+    let main = service("word::WORD.to_string()") + "mod word;\n";
+    dir.write("src/main.rs", &main);
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    // The first wait may build once more, for the file that was new.
+    dev.wait(0);
+    dev.answers(port, "one");
+    let builds = dev.events("build").len();
+    assert!(builds <= 4, "{}", dev.log());
+    dev.wait(0);
+    dev.wait(0);
+    assert_eq!(dev.events("build").len(), builds, "{}", dev.log());
+
+    // What the script reads counts, and so does what it makes of it.
+    dir.write("word.txt", "two");
+    dev.wait(0);
+    dev.answers(port, "two");
+}
+
+/// A service that writes a file of the project as it starts was started again
+/// for it, which wrote the file again.
+#[test]
+fn a_service_that_writes_a_file_as_it_starts_is_not_started_without_end() {
+    if !toolchain("a_service_that_writes_a_file_as_it_starts_is_not_started_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-log");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write("Cargo.toml", &alone("app", ""));
+    let writes = "fn main() {\n    let now = std::time::SystemTime::now();\n    \
+                  std::fs::write(\"started.log\", format!(\"{now:?}\")).unwrap();\n";
+    let main = |answer| service(answer).replacen("fn main() {\n", writes, 1);
+    dir.write("src/main.rs", &main("\"one\".into()"));
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    let notes = |dev: &Dev| {
+        let notes = dev.events("note").into_iter();
+        let ours = notes.filter(|n| n["files"][0].as_str().is_some());
+        ours.count()
+    };
+    let start = Instant::now();
+    while notes(&dev) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(advises_to_ignore(&dev), "{}", dev.log());
+    // From here on the file is known: neither a look nor a start for another
+    // change starts the service for it again.
+    dev.wait(0);
+    let ready = dev.events("ready").len();
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready, "{}", dev.log());
+    dir.write("src/main.rs", &main("\"two\".into()"));
+    dev.wait(0);
+    dev.answers(port, "two");
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 1, "{}", dev.log());
+    // A save of it at another time is a change like any other.
+    dir.write("started.log", "by hand");
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 2, "{}", dev.log());
+}
+
+/// A build script that makes a front end's output, which git ignores and the
+/// binary has in it. What it writes does not end the build it runs in, which
+/// would start it from the beginning, and the build that follows for it keeps
+/// the service.
+#[test]
+fn a_build_script_that_makes_a_front_end_runs_once_for_a_save() {
+    if !toolchain("a_build_script_that_makes_a_front_end_runs_once_for_a_save") {
+        return;
+    }
+    let dir = TempDir::new("layout-front-end");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write(".gitignore", "/target\n/.giong\n.env\ndist\n");
+    dir.write("Cargo.toml", &alone("app", ""));
+    dir.write("web/app.ts", "one");
+    // Slow enough for a look at the files between two of them.
+    let script = "fn main() {\n    println!(\"cargo:rerun-if-changed=web/app.ts\");\n    \
+                  let page = std::fs::read_to_string(\"web/app.ts\").unwrap();\n    \
+                  std::fs::create_dir_all(\"web/dist\").unwrap();\n    \
+                  for name in [\"a\", \"b\", \"c\"] {\n        \
+                  std::fs::write(format!(\"web/dist/{name}.js\"), &page).unwrap();\n        \
+                  std::thread::sleep(std::time::Duration::from_millis(200));\n    }\n}\n";
+    dir.write("build.rs", script);
+    let answer = "[include_str!(\"../web/dist/a.js\"), include_str!(\"../web/dist/b.js\"), \
+                  include_str!(\"../web/dist/c.js\")].join(\" \")";
+    dir.write("src/main.rs", &service(answer));
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    dev.wait(0);
+    dev.answers(port, "one one one");
+    let count = |event: &str| dev.events(event).len();
+    let restarts = || {
+        let ready = dev.events("ready");
+        ready.iter().filter(|r| r["kept"] == false).count()
+    };
+    let started = restarts();
+
+    dir.write("web/app.ts", "two");
+    dev.wait(0);
+    dev.answers(port, "two two two");
+    dev.wait(0);
+    assert_eq!(count("build"), count("built"), "{}", dev.log());
+    assert_eq!(restarts(), started + 1, "{}", dev.log());
+}
+
+/// The same with something else in the output each time, and a script that
+/// asks to run again for it: each build is followed by another one, until the
+/// output is no longer watched.
+#[test]
+fn a_front_end_that_differs_at_each_build_does_not_build_without_end() {
+    if !toolchain("a_front_end_that_differs_at_each_build_does_not_build_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-stamped");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write(".gitignore", "/target\n/.giong\n.env\ndist\n");
+    dir.write("Cargo.toml", &alone("app", ""));
+    dir.write("web/app.ts", "one");
+    // It sleeps so that what it writes is newer than its start, whatever the
+    // file system's clock: that is why cargo runs it again.
+    let script = "fn main() {\n    println!(\"cargo:rerun-if-changed=web\");\n    \
+                  let page = std::fs::read_to_string(\"web/app.ts\").unwrap();\n    \
+                  let now = std::time::SystemTime::now();\n    \
+                  std::thread::sleep(std::time::Duration::from_millis(50));\n    \
+                  std::fs::create_dir_all(\"web/dist\").unwrap();\n    \
+                  std::fs::write(\"web/dist/a.js\", format!(\"{page} {now:?}\")).unwrap();\n}\n";
+    dir.write("build.rs", script);
+    dir.write(
+        "src/main.rs",
+        &service("include_str!(\"../web/dist/a.js\")[..3].into()"),
+    );
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    let noted = |dev: &Dev| dev.events("note").iter().any(|n| n["files"][0].is_string());
+    let start = Instant::now();
+    while !noted(&dev) {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    dev.wait(0);
+    let builds = dev.events("build").len();
+    dev.wait(0);
+    dev.wait(0);
+    assert_eq!(dev.events("build").len(), builds, "{}", dev.log());
+    // The source of it still counts.
+    dir.write("web/app.ts", "two");
+    dev.wait(0);
+    dev.answers(port, "two");
+}
+
+/// A build that no save ends (one that may compile dependencies) can read a
+/// save that is taken back before it is over. The files are then again what
+/// they were when it began, and still not what it built.
+#[test]
+fn a_save_taken_back_during_a_build_is_built() {
+    if !toolchain("a_save_taken_back_during_a_build_is_built") {
+        return;
+    }
+    let dir = TempDir::new("layout-taken-back");
+    let port = free_port();
+    let word = |w: &str| {
+        dir.write(
+            "app/word/src/lib.rs",
+            &format!("pub const W: &str = {w:?};\n"),
+        )
+    };
+    // Each build script says that it runs, and waits to be let go. The one of
+    // `word` runs before `word` is compiled, and that of the service after.
+    let gate = |name: &str| dir.join(format!("gates/{name}"));
+    let waits = |name: &str, says: &str| {
+        let (at, open) = (
+            gate(&format!("{name}-waits")),
+            gate(&format!("{name}-goes")),
+        );
+        format!(
+            "fn main() {{\n    println!(\"cargo:rerun-if-changed={{}}\", {:?});\n    {says}\n    \
+             std::fs::write({at:?}, \"\").unwrap();\n    \
+             while !std::path::Path::new({open:?}).exists() {{\n        \
+             std::thread::sleep(std::time::Duration::from_millis(5));\n    }}\n}}\n",
+            dir.join("app/Cargo.toml")
+        )
+    };
+    let manifest = alone("app", "[build-dependencies]\nword = { path = \"word\" }");
+    dir.write("app/.env", &listen(port));
+    dir.write("app/Cargo.toml", &manifest);
+    dir.write("app/word/Cargo.toml", &member("word", ""));
+    dir.write("app/word/build.rs", &waits("word", ""));
+    let says = "println!(\"cargo:rustc-env=W={}\", word::W);";
+    dir.write("app/build.rs", &waits("app", says));
+    dir.write("app/src/main.rs", &service("env!(\"W\").into()"));
+    word("one");
+    dir.write("gates/word-goes", "");
+    dir.write("gates/app-goes", "");
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.wait(0);
+    dev.answers(port, "one");
+
+    for file in ["word-goes", "word-waits", "app-goes", "app-waits"] {
+        std::fs::remove_file(gate(file)).unwrap();
+    }
+    let runs = |name: &str| {
+        let start = Instant::now();
+        while !gate(name).exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    dir.write("app/Cargo.toml", &(manifest + "# a change\n"));
+    word("two");
+    runs("word-waits");
+    word("three");
+    dir.write("gates/word-goes", "");
+    // `word` is compiled by now.
+    runs("app-waits");
+    word("two");
+    dir.write("gates/app-goes", "");
+    dev.wait(0);
+    dev.answers(port, "two");
+}
+
+/// The files that `giong dev` says the project writes itself, once it does.
+fn own_files(dev: &Dev) -> Vec<PathBuf> {
+    let start = Instant::now();
+    loop {
+        for note in dev.events("note") {
+            let files = note["files"].as_array().into_iter().flatten();
+            let files: Vec<_> = files.filter_map(Value::as_str).map(PathBuf::from).collect();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether a note says to list a file in `.gitignore`.
+fn advises_to_ignore(dev: &Dev) -> bool {
+    let notes = dev.events("note");
+    let mut said = notes.iter().filter_map(|n| n["message"].as_str());
+    said.any(|m| m.contains(".gitignore"))
+}
+
+/// Waits for a file that a program of the test writes.
+fn comes(dev: &Dev, file: &Path) {
+    let start = Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// For a service that writes to a log in its project: `log` adds a line, and
+/// `at_end` calls `last` once the service is asked to end, and ends it.
+#[cfg(unix)]
+const LOGS: &str = r#"
+static ENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" {
+    fn signal(signal: i32, action: usize) -> usize;
+}
+
+extern "C" fn ends(_: i32) {
+    ENDS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn at_end(last: impl FnOnce() + Send + 'static) {
+    unsafe { signal(15, ends as *const () as usize) };
+    std::thread::spawn(move || {
+        while !ENDS.load(std::sync::atomic::Ordering::Relaxed) {
+            pause(5);
+        }
+        last();
+        std::process::exit(0);
+    });
+}
+
+fn log(file: &str, line: &str) {
+    let mut to = std::fs::File::options().create(true).append(true).open(file).unwrap();
+    writeln!(to, "{line}").unwrap();
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+"#;
+
+/// A project whose service does what `main` says first, with [`LOGS`], and
+/// shares its sockets with the one before it. Gives what writes its code
+/// with another answer.
+#[cfg(unix)]
+fn logging<'a>(dir: &'a TempDir, port: u16, main: &'a str) -> impl Fn(&str) + 'a {
+    dir.write(".env", &listen(port));
+    let giong = "[dependencies]\ngiong = { path = \"fakegiong\" }\n";
+    dir.write("Cargo.toml", &alone("app", giong));
+    dir.write("fakegiong/Cargo.toml", &member("giong", ""));
+    dir.write("fakegiong/src/lib.rs", "");
+    move |answer| {
+        let code = service(&format!("{answer:?}.into()"));
+        let main = format!("fn main() {{\n    {main}\n");
+        dir.write(
+            "src/main.rs",
+            &(code.replacen("fn main() {\n", &main, 1) + LOGS),
+        );
+    }
+}
+
+/// A service that keeps a log in the project writes to it as it ends too,
+/// which is after the next one started, when the two share the sockets.
+#[cfg(unix)]
+#[test]
+fn a_service_that_writes_a_file_as_it_ends_is_not_started_without_end() {
+    if !toolchain("a_service_that_writes_a_file_as_it_ends_is_not_started_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-last-words");
+    let port = free_port();
+    let main = r#"log("app.log", "starts"); at_end(|| { pause(100); log("app.log", "ends") });"#;
+    let answer = logging(&dir, port, main);
+    answer("one");
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    let log = dir.join("app.log");
+    assert_eq!(own_files(&dev), [&*log]);
+    let v = dev.wait(0);
+    let log = log.display().to_string();
+    assert_eq!(v["data"]["own_files"], giong_json::json!([log]), "{v:#}");
+    let ready = dev.events("ready").len();
+    dev.wait(0);
+    answer("two");
+    dev.wait(0);
+    dev.answers(port, "two");
+    // The old build has written its last line by the time this one is over.
+    while dir.read("app.log").lines().last() != Some("ends") {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 1, "{}", dev.log());
+}
+
+/// The same with a service that takes its time to end, and writes nothing
+/// before: each start is followed by the last line of the build before it,
+/// when that one has been ending for longer than a start takes.
+#[cfg(unix)]
+#[test]
+fn a_service_that_writes_a_file_after_a_long_end_is_not_started_without_end() {
+    if !toolchain("a_service_that_writes_a_file_after_a_long_end_is_not_started_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-long-end");
+    let port = free_port();
+    let main = r#"at_end(|| { pause(1500); log("app.log", "closes"); pause(200) });"#;
+    let answer = logging(&dir, port, main);
+    answer("one");
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    answer("two");
+    let log = dir.join("app.log");
+    assert_eq!(own_files(&dev), [&*log]);
+    dev.wait(0);
+    let ends = || dir.read("app.log").lines().count();
+    let (ready, ended) = (dev.events("ready").len(), ends());
+    answer("three");
+    dev.wait(0);
+    dev.answers(port, "three");
+    let start = Instant::now();
+    while ends() == ended {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 1, "{}", dev.log());
+}
+
+/// The two together: a log for each start, with a last line as that service
+/// ends. By then the log is a file like any other, that only changed.
+#[cfg(unix)]
+#[test]
+fn a_service_that_ends_a_log_for_each_start_is_not_started_without_end() {
+    if !toolchain("a_service_that_ends_a_log_for_each_start_is_not_started_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-log-each");
+    let port = free_port();
+    dir.write("logs/README", "what the service says");
+    let main = r#"let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let to = format!("logs/{now}.log");
+    log(&to, "starts");
+    at_end(move || log(&to, "ends"));"#;
+    let answer = logging(&dir, port, main);
+    answer("one");
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    assert_eq!(own_files(&dev), [dir.join("logs")]);
+    // Every service but the one that serves has written its last line, and
+    // giong dev has looked at it.
+    let settle = || {
+        let start = Instant::now();
+        let logs = || {
+            let logs = std::fs::read_dir(dir.join("logs")).unwrap().flatten();
+            let texts = logs.map(|f| std::fs::read_to_string(f.path()).unwrap());
+            let (ended, open): (Vec<_>, Vec<_>) = texts
+                .filter(|text| text.starts_with("starts"))
+                .partition(|text| text.ends_with("ends\n"));
+            (ended.len(), open.len())
+        };
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+            let before = logs();
+            dev.wait(0);
+            if before == logs() && before.1 == 1 {
+                return dev.events("ready").len();
+            }
+        }
+    };
+    let ready = settle();
+    answer("two");
+    dev.wait(0);
+    dev.answers(port, "two");
+    assert_eq!(settle(), ready + 1, "{}", dev.log());
+    // The directory stands for the files in it.
+    let v = dev.wait(0);
+    let logs = dir.join("logs").display().to_string();
+    assert_eq!(v["data"]["own_files"], giong_json::json!([logs]), "{v:#}");
+}
+
+/// A log with another name at each start, the one before it taken away.
+#[test]
+fn a_service_that_writes_a_new_file_at_each_start_is_not_started_without_end() {
+    if !toolchain("a_service_that_writes_a_new_file_at_each_start_is_not_started_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-new-logs");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write("Cargo.toml", &alone("app", ""));
+    dir.write("logs/README", "what the service says");
+    let writes =
+        "fn main() {\n    for old in std::fs::read_dir(\"logs\").unwrap().flatten() {\n        \
+                  if old.path().extension().is_some_and(|e| e == \"log\") {\n            \
+                  std::fs::remove_file(old.path()).unwrap();\n        }\n    }\n    \
+                  let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();\n    \
+                  std::fs::write(format!(\"logs/{now}.log\"), \"starts\").unwrap();\n";
+    let main = |answer| service(answer).replacen("fn main() {\n", writes, 1);
+    dir.write("src/main.rs", &main("\"one\".into()"));
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    // Known by the directory they come into.
+    assert_eq!(own_files(&dev), [dir.join("logs")]);
+    dev.wait(0);
+    let ready = dev.events("ready").len();
+    dir.write("src/main.rs", &main("\"two\".into()"));
+    dev.wait(0);
+    dev.answers(port, "two");
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 1, "{}", dev.log());
+    // A file that somebody else makes there is a change like any other.
+    dir.write("logs/by-hand.txt", "x");
+    dev.wait(0);
+    assert_eq!(dev.events("ready").len(), ready + 2, "{}", dev.log());
+}
+
+/// What a bundler does: files named by what they hold, a page that names
+/// them, and an output directory that is emptied first. The build script asks
+/// to run again for that directory, so that a deleted one is made again.
+#[test]
+fn a_front_end_with_new_names_at_each_build_does_not_build_without_end() {
+    if !toolchain("a_front_end_with_new_names_at_each_build_does_not_build_without_end") {
+        return;
+    }
+    let dir = TempDir::new("layout-hashed");
+    let port = free_port();
+    dir.write(".env", &listen(port));
+    dir.write(".gitignore", "/target\n/.giong\n.env\ndist\n");
+    dir.write("Cargo.toml", &alone("app", ""));
+    dir.write("web/app.ts", "one");
+    // It sleeps so that what it writes is newer than its start, and for a look
+    // at the files while it runs, which must not end it.
+    let script = "fn main() {\n    println!(\"cargo:rerun-if-changed=web/app.ts\");\n    \
+                  println!(\"cargo:rerun-if-changed=web/dist\");\n    \
+                  let page = std::fs::read_to_string(\"web/app.ts\").unwrap();\n    \
+                  let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();\n    \
+                  std::thread::sleep(std::time::Duration::from_millis(50));\n    \
+                  let _ = std::fs::remove_dir_all(\"web/dist\");\n    \
+                  std::fs::create_dir_all(\"web/dist/assets\").unwrap();\n    \
+                  std::fs::write(format!(\"web/dist/assets/index-{now}.js\"), &page).unwrap();\n    \
+                  std::fs::write(\"web/dist/index.html\", format!(\"{page} {now}\")).unwrap();\n    \
+                  std::thread::sleep(std::time::Duration::from_millis(200));\n}\n";
+    dir.write("build.rs", script);
+    let answer = "include_str!(\"../web/dist/index.html\")[..3].into()";
+    dir.write("src/main.rs", &service(answer));
+    let dev = Dev { dir: &dir, at: "." };
+    dev.start();
+    let page = dir.join("web/dist/index.html");
+    assert!(own_files(&dev).contains(&page), "{}", dev.log());
+    // Git ignores it already.
+    assert!(!advises_to_ignore(&dev), "{}", dev.log());
+    dev.wait(0);
+    let count = |event: &str| dev.events(event).len();
+    let builds = count("build");
+    // None was ended by what its own script wrote.
+    assert_eq!(builds, count("built"), "{}", dev.log());
+    dev.wait(0);
+    assert_eq!(count("build"), builds, "{}", dev.log());
+    dir.write("web/app.ts", "two");
+    dev.wait(0);
+    dev.answers(port, "two");
+    dev.wait(0);
+    assert_eq!(count("build"), builds + 1, "{}", dev.log());
+    assert_eq!(count("built"), builds + 1, "{}", dev.log());
+}
+
+/// Somebody who saves a page again and again while a slow service starts:
+/// each save falls into a start, as what the service writes itself does, and
+/// each is served all the same.
+#[test]
+fn saves_that_all_fall_into_a_start_are_served() {
+    if !toolchain("saves_that_all_fall_into_a_start_are_served") {
+        return;
+    }
+    let dir = TempDir::new("layout-busy");
+    let port = free_port();
+    dir.write("app/.env", &listen(port));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    dir.write("app/page.txt", "first");
+    dir.write("starts/none", "");
+    // It says that it has read the page, outside of the project.
+    let starts = format!(
+        "fn main() {{\n    let page = std::fs::read_to_string(\"page.txt\").unwrap();\n    \
+         PAGE.set(page).unwrap();\n    \
+         std::fs::write(std::path::Path::new({:?}).join(std::process::id().to_string()), \"\")\
+         .unwrap();\n    std::thread::sleep(std::time::Duration::from_millis(700));\n",
+        dir.join("starts")
+    );
+    let main = service("PAGE.get().unwrap().clone()").replacen("fn main() {\n", &starts, 1)
+        + "static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n";
+    dir.write("app/src/main.rs", &main);
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    let starts = || std::fs::read_dir(dir.join("starts")).unwrap().count();
+    let begun = Instant::now();
+    let (first, mut saves, mut pause) = (starts(), 0, Duration::ZERO);
+    while starts() < first + 9 {
+        assert!(begun.elapsed() < Duration::from_secs(120), "{}", dev.log());
+        saves += 1;
+        let saved = Instant::now();
+        dir.write("app/page.txt", &format!("save {saves}"));
+        std::thread::sleep(Duration::from_millis(400));
+        pause = pause.max(saved.elapsed());
+    }
+    dev.wait(0);
+    if pause > Duration::from_secs(1) {
+        // `giong dev` waits for a save for a few seconds only.
+        eprintln!("SKIP: the machine stopped for {pause:?}, and nobody saved meanwhile");
+        return;
+    }
+    // The last one right after a service has read the page.
+    dir.write("app/page.txt", "nearly the last");
+    let last = starts();
+    while starts() == last {
+        assert!(begun.elapsed() < Duration::from_secs(120), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    dir.write("app/page.txt", "the last");
+    dev.wait(0);
+    dev.answers(port, "the last");
+    assert_eq!(dev.wait(0)["data"]["own_files"], giong_json::json!([]));
+}
+
+/// The same with the code of the service, which no service writes: nothing
+/// waits for another save then, however many of them fall into a start.
+#[test]
+fn code_that_is_saved_in_every_start_is_no_work_of_the_service() {
+    if !toolchain("code_that_is_saved_in_every_start_is_no_work_of_the_service") {
+        return;
+    }
+    let dir = TempDir::new("layout-code-in-starts");
+    let port = free_port();
+    dir.write("app/.env", &listen(port));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    // It says that it starts, and does so once the next one is saved.
+    let save = |n: u32| {
+        let starts = format!(
+            "fn main() {{\n    std::fs::write({:?}, \"\").unwrap();\n    \
+             while !std::path::Path::new({:?}).exists() {{\n        \
+             std::thread::sleep(std::time::Duration::from_millis(2));\n    }}\n",
+            dir.join(format!("starts-{n}")),
+            dir.join(format!("saved-{}", n + 1)),
+        );
+        let code = service(&format!("\"{n}\".into()"));
+        dir.write(
+            "app/src/main.rs",
+            &code.replacen("fn main() {\n", &starts, 1),
+        );
+        dir.write(&format!("saved-{n}"), "");
+    };
+    save(0);
+    dir.write("saved-1", "");
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.wait(0);
+    save(1);
+    for n in 1..7 {
+        comes(&dev, &dir.join(format!("starts-{n}")));
+        save(n + 1);
+    }
+    dir.write("saved-8", "");
+    let own = &dev.wait(0)["data"]["own_files"];
+    assert_eq!(own, &giong_json::json!([]), "{}", dev.log());
+    dev.answers(port, "7");
+    let notes = dev.events("note");
+    let mut said = notes.iter().filter_map(|n| n["message"].as_str());
+    assert!(!said.any(|m| m.contains("waiting")), "{}", dev.log());
+}
+
+/// Holds the lock that cargo takes on a build directory while it builds.
+#[allow(clippy::incompatible_msrv)] // The tests need a newer compiler.
+fn hold_builds(target: &Path) -> Vec<std::fs::File> {
+    // The second one before cargo 1.100.
+    let names = [".cargo-build-lock", ".cargo-lock"].iter();
+    let files = names.filter_map(|name| {
+        let path = target.join("debug").join(name);
+        std::fs::File::options().write(true).open(path).ok()
+    });
+    let files: Vec<_> = files.collect();
+    assert!(!files.is_empty(), "no lock in {}", target.display());
+    for file in &files {
+        file.lock().unwrap();
+    }
+    files
+}
+
+/// Saves that fall into starts, up to the one that `giong dev` waits for
+/// another save after, then one that gives up the build which follows. That
+/// one is nobody's but a person's, so the next one is served, though it falls
+/// into a start as well.
+#[test]
+fn a_save_that_gives_up_a_build_is_no_work_of_the_service() {
+    if !toolchain("a_save_that_gives_up_a_build_is_no_work_of_the_service") {
+        return;
+    }
+    let dir = TempDir::new("layout-given-up");
+    let port = free_port();
+    dir.write("app/.env", &listen(port));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    let page = |text: &str| dir.write("app/page.txt", text);
+    page("first");
+    dir.write("starts/free", "");
+    // It says that it has read the page, and starts once there is a new one.
+    let starts = format!(
+        "fn main() {{\n    let starts = std::path::Path::new({:?});\n    \
+         let read = || std::fs::read_to_string(\"page.txt\").unwrap();\n    \
+         let page = PAGE.get_or_init(read);\n    \
+         std::fs::write(starts.join(std::process::id().to_string()), \"\").unwrap();\n    \
+         while read() == *page && !starts.join(\"free\").exists() {{\n        \
+         std::thread::sleep(std::time::Duration::from_millis(2));\n    }}\n",
+        dir.join("starts")
+    );
+    let main = service("PAGE.get().unwrap().clone()").replacen("fn main() {\n", &starts, 1)
+        + "static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n";
+    dir.write("app/src/main.rs", &main);
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.wait(0);
+    dev.answers(port, "first");
+    std::fs::remove_file(dir.join("starts/free")).unwrap();
+
+    let begun = Instant::now();
+    let until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(begun.elapsed() < Duration::from_secs(120), "{}", dev.log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let started = || std::fs::read_dir(dir.join("starts")).unwrap().count();
+    let builds = || dev.events("build").len();
+    let waits = || {
+        let notes = dev.events("note");
+        let mut said = notes.iter().filter_map(|n| n["message"].as_str());
+        said.any(|m| m.contains("waiting"))
+    };
+    let (mut starts, mut saves) = (started(), 0);
+    page("save 0");
+    let held = loop {
+        until(&|| started() > starts);
+        starts = started();
+        // No build runs, and the next one is held.
+        let held = hold_builds(&dir.join("app/target"));
+        let builds_before = builds();
+        saves += 1;
+        page(&format!("save {saves}"));
+        until(&|| builds() > builds_before);
+        if waits() {
+            break held;
+        }
+    };
+    let builds_before = builds();
+    page("given up for");
+    until(&|| builds() > builds_before);
+    drop(held);
+    until(&|| started() > starts);
+    page("the last");
+    dir.write("starts/free", "");
+    dev.wait(0);
+    dev.answers(port, "the last");
+    assert_eq!(dev.wait(0)["data"]["own_files"], giong_json::json!([]));
+}
+
+/// The service reads a save as it starts, and the save is taken back before
+/// it serves: the file is again what it was at the last build, and still not
+/// what the service has. A start of over a second is one that a save may end.
+#[test]
+fn a_save_taken_back_while_the_service_starts_is_served() {
+    if !toolchain("a_save_taken_back_while_the_service_starts_is_served") {
+        return;
+    }
+    let dir = TempDir::new("layout-taken-back-start");
+    let port = free_port();
+    dir.write("app/.env", &listen(port));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    let page = |text: &str| dir.write("app/page.txt", text);
+    page("one");
+    let gate = |name: &str| dir.join(format!("gates/{name}"));
+    let starts = format!(
+        "fn main() {{\n    let gates = std::path::Path::new({:?});\n    \
+         let wait = |name: &str| while !gates.join(name).exists() {{\n        \
+         std::thread::sleep(std::time::Duration::from_millis(2));\n    }};\n    \
+         std::fs::write(gates.join(\"runs\"), \"\").unwrap();\n    wait(\"may-read\");\n    \
+         PAGE.set(std::fs::read_to_string(\"page.txt\").unwrap()).unwrap();\n    \
+         std::fs::write(gates.join(\"has-read\"), \"\").unwrap();\n    wait(\"may-serve\");\n",
+        dir.join("gates")
+    );
+    let main = service("PAGE.get().unwrap().clone()").replacen("fn main() {\n", &starts, 1)
+        + "static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n";
+    dir.write("app/src/main.rs", &main);
+    dir.write("gates/may-read", "");
+    dir.write("gates/may-serve", "");
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.wait(0);
+    dev.answers(port, "one");
+    for file in ["runs", "may-read", "has-read", "may-serve"] {
+        std::fs::remove_file(gate(file)).unwrap();
+    }
+    page("two");
+    comes(&dev, &gate("runs"));
+    page("three");
+    dir.write("gates/may-read", "");
+    comes(&dev, &gate("has-read"));
+    page("two");
+    std::thread::sleep(Duration::from_millis(1500));
+    dir.write("gates/may-serve", "");
+    dev.wait(0);
+    dev.answers(port, "two");
+}
+
+/// `.env` as a link to a file that several checkouts share, made while
+/// `giong dev` runs: it is read at once, and so is each save behind it.
+#[cfg(unix)]
+#[test]
+fn a_dotenv_that_becomes_a_link_is_read_and_watched() {
+    if !toolchain("a_dotenv_that_becomes_a_link_is_read_and_watched") {
+        return;
+    }
+    let dir = TempDir::new("layout-env-link");
+    let port = free_port();
+    dir.write("app/.env.example", &listen(port));
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    let word = "std::env::var(\"SETTING\").unwrap_or(\"none\".into())";
+    dir.write("app/src/main.rs", &service(word));
+    dir.write("shared/env", "SETTING=one\n");
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.wait(0);
+    dev.answers(port, "none");
+    let env = dir.join("app/.env");
+    std::os::unix::fs::symlink("../shared/env", &env).unwrap();
+    dev.wait(0);
+    dev.answers(port, "one");
+    dir.write("shared/env", "SETTING=two\n");
+    dev.wait(0);
+    dev.answers(port, "two");
+    // A file in its place, and the link again.
+    std::fs::remove_file(&env).unwrap();
+    dir.write("app/.env", "SETTING=three\n");
+    dev.wait(0);
+    dev.answers(port, "three");
+    std::fs::remove_file(&env).unwrap();
+    std::os::unix::fs::symlink("../shared/env", &env).unwrap();
+    dev.wait(0);
+    dev.answers(port, "two");
+    dir.write("shared/env", "SETTING=four\n");
+    dev.wait(0);
+    dev.answers(port, "four");
+    std::fs::remove_file(&env).unwrap();
+    dev.wait(0);
+    dev.answers(port, "none");
+    assert_eq!(dev.events("build").len(), 1, "{}", dev.log());
+}
+
+/// The watcher of a front end empties `dist` while the build that has it in
+/// the binary ends, and writes it again after: the build that read it is over
+/// by then, and the new page is no less a change.
+#[test]
+fn a_file_that_was_away_when_the_build_ended_is_watched() {
+    if !toolchain("a_file_that_was_away_when_the_build_ended_is_watched") {
+        return;
+    }
+    let dir = TempDir::new("layout-away");
+    let port = free_port();
+    dir.write("app/.env", &listen(port));
+    dir.write("app/.gitignore", "/target\n/.giong\n.env\ndist\n");
+    dir.write("app/Cargo.toml", &alone("app", ""));
+    dir.write("app/dist/index.html", "one");
+    // The service takes the page away as it starts, the first time.
+    let takes = format!(
+        "fn main() {{\n    if std::fs::remove_file({:?}).is_ok() {{\n        \
+         std::fs::remove_file(\"dist/index.html\").unwrap();\n    }}\n",
+        dir.write("once", "")
+    );
+    let main = service("include_str!(\"../dist/index.html\").into()");
+    dir.write(
+        "app/src/main.rs",
+        &main.replacen("fn main() {\n", &takes, 1),
+    );
+    let dev = Dev {
+        dir: &dir,
+        at: "app",
+    };
+    dev.start();
+    dev.answers(port, "one");
+    let start = Instant::now();
+    while dev.events("watching").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", dev.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    dir.write("app/dist/index.html", "two");
+    dev.wait(0);
+    dev.answers(port, "two");
 }
