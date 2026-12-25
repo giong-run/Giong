@@ -2959,19 +2959,21 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             }
 
             // Streams woken while the others were polled: let the rest of the
-            // worker run first, then poll them.
-            if s.wakers.drain(&mut polls) {
+            // worker run first, then poll them. The wait below is gone through
+            // all the same, without waiting: a handler that is woken each time
+            // it is polled must not hold up the write, the frames received,
+            // the timers and the shutdown.
+            let busy = s.wakers.drain(&mut polls);
+            if busy {
                 giong::yield_now().await;
-                continue;
-            }
-            if (!parked.is_empty() || s.starts_waiting()) && !s.handlers_wait() {
+            } else if (!parked.is_empty() || s.starts_waiting()) && !s.handlers_wait() {
                 // The client took enough of the responses meanwhile.
                 continue;
             }
 
             // Streams may be open and quiet for minutes, as an event stream
             // is: nothing to send keeps no buffer meanwhile.
-            if s.out.is_empty() && s.out.capacity() > 0 {
+            if !busy && s.out.is_empty() && s.out.capacity() > 0 {
                 give_buffer(mem::take(&mut s.out));
             }
 
@@ -2996,7 +2998,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                         }
                     }
                 }
-                if s.wakers.take(cx.waker(), &mut polls) {
+                if !busy && s.wakers.take(cx.waker(), &mut polls) {
                     return Poll::Ready(Wake::Streams);
                 }
                 let rang = if shutting_down {
@@ -3011,6 +3013,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 match rang {
                     Poll::Ready(Rang::Shutdown) => Poll::Ready(Wake::Shutdown),
                     Poll::Ready(Rang::Deadline) => Poll::Ready(Wake::Timer),
+                    Poll::Pending if busy => Poll::Ready(Wake::Streams),
                     Poll::Pending => Poll::Pending,
                 }
             })

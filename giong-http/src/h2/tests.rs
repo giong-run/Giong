@@ -153,6 +153,13 @@ impl App {
                 }
                 Response::text("released")
             }
+            "/spin" => {
+                // Woken again each time it is polled.
+                while !state.released.load(Ordering::SeqCst) {
+                    giong::yield_now().await;
+                }
+                Response::text("spun")
+            }
             "/sleep" => {
                 sleep(Duration::from_millis(query_number(&req, "ms") as u64)).await;
                 Response::text("slept")
@@ -824,6 +831,25 @@ fn trailers_past_the_head_limit_matter_only_where_they_are_kept() {
     );
     // The connection goes on.
     assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+}
+
+/// A handler that is woken again each time it is polled (one that computes
+/// in slices, with `yield_now` between them) holds up neither the frames
+/// received nor the answers of the other streams.
+#[test]
+fn a_handler_that_never_rests_does_not_hold_up_the_others() {
+    let mut server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let spins = c.get("/spin");
+    assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+    // Nor a shutdown: the client hears of it at once.
+    server.handle.shutdown();
+    while c.goaway.is_none() {
+        c.frame().expect("a GOAWAY");
+    }
+    server.state.released.store(true, Ordering::SeqCst);
+    assert_eq!(c.reply(spins).unwrap().text(), "spun");
+    server.stop();
 }
 
 #[test]
