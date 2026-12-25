@@ -3008,6 +3008,77 @@ fn a_runner_told_to_end_takes_its_service_along() {
     assert!(!answers(port));
 }
 
+/// The time of `event` number `n` (from 0) in the runner's log, in unix ms.
+#[cfg(unix)]
+fn event_time(dir: &TempDir, event: &str, n: usize) -> u64 {
+    std::fs::read_to_string(dir.join(".giong/runner.log"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == event)
+        .nth(n)
+        .and_then(|v| v["time"].as_u64())
+        .unwrap_or_else(|| panic!("no {event} number {n}"))
+}
+
+/// A build whose listener says that it is asked for connections has started:
+/// `giong dev` used to look on for 200 ms more, at every save.
+#[cfg(unix)]
+#[test]
+fn a_build_that_says_it_accepts_has_started() {
+    if !has_command("dev") || !toolchain("a_build_that_says_it_accepts_has_started") {
+        return;
+    }
+    let dir = TempDir::new("devctl-accepts");
+    new_package(
+        &dir,
+        "devctl",
+        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
+    );
+    dir.write(
+        "fakegiong/Cargo.toml",
+        "[package]\nname = \"giong\"\nversion = \"1.6.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("fakegiong/src/lib.rs", "");
+    let bound = "ready.write_all(b\"\\n\").unwrap();";
+    assert!(HOLDS_A_REQUEST.contains(bound));
+    let service = HOLDS_A_REQUEST.replace(
+        bound,
+        "let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    std::fs::write(\"target/bound\", now.to_string()).unwrap();
+    ready.write_all(b\"\\na\").unwrap();",
+    );
+    dir.write("src/main.rs", &service);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background", "--grace", "0"], port)
+        .run()
+        .expect_code(0);
+    // The best of a few: a busy machine makes any one of them late, and none
+    // of them could be under 200 ms.
+    let mut waited = Vec::new();
+    for round in 0..6 {
+        if round > 0 {
+            // Another binary: one that is the same is not started.
+            let main = "fn main() {";
+            let next = service.replacen(main, &format!("{main} println!(\"round {round}\");"), 1);
+            dir.write("src/main.rs", &next);
+            dev(&dir, &["wait"], port).run().expect_code(0);
+        }
+        let bound: u64 = std::fs::read_to_string(dir.join("target/bound"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        waited.push(event_time(&dir, "ready", round).saturating_sub(bound));
+        if waited[round] < 150 {
+            return;
+        }
+    }
+    panic!("ready came {waited:?} ms after each build said that it accepts");
+}
+
 /// A runner ends at once at Ctrl-C or a signal of its own, its service a
 /// moment later, or never when nobody told it. Started again right away,
 /// `giong dev` was refused its port by the service it had just stopped.

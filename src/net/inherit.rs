@@ -13,7 +13,10 @@
 //!
 //! After each such bind, a byte (`\n`) is written to the socket numbered in
 //! `GIONG_DEV_READY`, if set: `giong dev` reads it as "the new build is
-//! accepting" and only then retires the old one, in two steps. First it
+//! accepting" and only then retires the old one, in two steps. Each listener
+//! writes `a` once, when its `accept` is first asked for: the code before it,
+//! the rest of a worker's start-up, has gone well, so `giong dev` need not
+//! wait to see whether the build stays up. First it
 //! writes `s` to the old build's socket: its inherited listeners stop taking
 //! connections from the shared queue, and each answers `d`. A listener
 //! holds no connection it has not returned: on io_uring it waits for the
@@ -230,6 +233,7 @@ pub(crate) fn poll_accept_uring(
             )
         };
         if res >= 0 {
+            asked(fd);
             // SAFETY: a fresh descriptor returned by accept.
             let sock = unsafe { Socket::from_raw_fd(res) };
             return Poll::Ready(Ok(Accepted::unknown(sock)));
@@ -253,6 +257,7 @@ pub(crate) fn poll_accept_uring(
             }
             Poll::Pending => {
                 drop(readable);
+                asked(fd);
                 wait_for_stop(cx.waker());
                 return Poll::Pending;
             }
@@ -278,6 +283,7 @@ pub(crate) fn poll_accept(
     loop {
         match driver.poll_multi(key, cx.waker()) {
             MultiPoll::Item(res) if res >= 0 => {
+                asked(sock.as_raw_fd());
                 return Poll::Ready(Ok(Accepted {
                     // SAFETY: a fresh descriptor returned by accept.
                     sock: unsafe { Socket::from_raw_fd(res) },
@@ -299,6 +305,7 @@ pub(crate) fn poll_accept(
                 );
             }
             MultiPoll::Pending => {
+                asked(sock.as_raw_fd());
                 wait_for_stop(cx.waker());
                 return Poll::Pending;
             }
@@ -321,12 +328,26 @@ fn wait_for_stop(waker: &Waker) {
 }
 
 /// One `d` to `giong dev`: this listener holds no connection. Once per
-/// listener (its descriptor), however often its task is polled after the
-/// stop: `giong dev` counts one `d` per bind, and a second from one listener
-/// would end the count while another still holds connections.
+/// listener, however often its task is polled after the stop: `giong dev`
+/// counts one `d` per bind, and a second from one listener would end the
+/// count while another still holds connections.
 fn stopped(listener: RawFd) {
     static SAID: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
-    let first = SAID.lock().is_ok_and(|mut said| {
+    say_once(&SAID, listener, b'd');
+}
+
+/// One `a` to `giong dev`: this listener takes connections. Once per
+/// listener, for `giong dev` compares the count with the binds: it takes the
+/// build as started once all of them are asked for connections.
+fn asked(listener: RawFd) {
+    static SAID: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
+    say_once(&SAID, listener, b'a');
+}
+
+/// Sends `byte` to `giong dev` unless `said` has this listener (its
+/// descriptor) already.
+fn say_once(said: &Mutex<Vec<RawFd>>, listener: RawFd, byte: u8) {
+    let first = said.lock().is_ok_and(|mut said| {
         let first = !said.contains(&listener);
         if first {
             said.push(listener);
@@ -338,7 +359,7 @@ fn stopped(listener: RawFd) {
     }
     if let Some(Ok(i)) = INHERITED.get() {
         if let Some(fd) = i.ready {
-            send_byte(fd, b'd');
+            send_byte(fd, byte);
         }
     }
 }
