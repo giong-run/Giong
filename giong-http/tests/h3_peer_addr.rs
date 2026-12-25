@@ -92,12 +92,8 @@ impl Relayed {
         })
     }
 
-    /// The client's packets leave from this socket from now on. What it
-    /// got before is acknowledged by then: quinn-proto has a debug assertion
-    /// that does not hold when the timer of a connection that moved with
-    /// data in flight goes off.
-    async fn moves(&self, to: usize) {
-        giong::time::sleep(Duration::from_millis(60)).await;
+    /// The client's packets leave from this socket from now on.
+    fn moves(&self, to: usize) {
         self.from.store(to, Ordering::SeqCst);
     }
 
@@ -145,7 +141,7 @@ fn a_forged_source_address_is_not_a_requests_peer_addr() {
             };
             let own = relayed.addr(0);
             assert_eq!(relayed.gets("/own").await, own);
-            relayed.moves(1).await;
+            relayed.moves(1);
             assert_eq!(relayed.asks("/forged").await.0, own);
         }
     });
@@ -163,7 +159,7 @@ fn a_client_that_moves_is_seen_at_its_new_address() {
             };
             let (old, new) = (relayed.addr(0), relayed.addr(1));
             assert_eq!(relayed.gets("/old").await, old);
-            relayed.moves(1).await;
+            relayed.moves(1);
             let start = Instant::now();
             while relayed.gets("/moved").await == old {
                 assert!(start.elapsed() < Duration::from_secs(10), "still at {old}");

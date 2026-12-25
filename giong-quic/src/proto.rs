@@ -78,6 +78,8 @@ struct Conn {
     at: SocketAddr,
     /// The PATH_RESPONSEs that had come by then, whatever they answered.
     answers: u64,
+    /// quinn-proto took another address for the peer's since the last turn.
+    moved: bool,
     /// The name quinn-proto has for it. It gives the name to a new
     /// connection as soon as this one has drained, which can be before
     /// the last handle to this one is dropped: handles are slots of
@@ -176,6 +178,11 @@ impl Conn {
             self.at = to;
             self.answers = self.c.stats().frame_rx.path_response;
         }
+    }
+
+    /// Which path it is on, by its congestion controller: each has its own.
+    fn path(&self) -> *const () {
+        std::ptr::from_ref(self.c.congestion_state()).cast()
     }
 
     /// Every stream this side finished or reset is acknowledged (or the
@@ -370,6 +377,7 @@ impl State {
             from: c.remote_address().ip(),
             at: c.remote_address(),
             answers: 0,
+            moved: false,
             c,
             ch,
             connected: false,
@@ -527,8 +535,10 @@ impl State {
                     if let Some(Some(c)) = self.conns.get_mut(slot) {
                         if c.ch == ch {
                             let handshaking = c.c.is_handshaking();
+                            let was = c.c.remote_address();
                             let closing = c.closing.clone();
                             Closable::building_for(&closing, || c.c.handle_event(ev));
+                            c.moved |= c.c.remote_address() != was;
                             c.take_early(handshaking);
                             if c.c.is_closed() {
                                 // The next datagram may need its place.
@@ -629,11 +639,17 @@ impl State {
                 // Done, by a datagram that just came.
                 c.handshake_until = None;
             }
-            if c.dirty && c.closing.load(Ordering::Relaxed) {
+            if c.dirty && (c.moved || c.closing.load(Ordering::Relaxed)) {
                 // Closed since the last turn: the peer is told first. The
                 // timers may be over already, after a turn that was long in
                 // coming, and with them the connection. They come up again
                 // at once.
+                //
+                // On a new path since then: what goes out there first sets
+                // the timer for lost packets anew. It was set for the old
+                // path's, which quinn-proto no longer counts: a debug
+                // assertion of its fails when it goes off with none in
+                // flight.
                 self.process_one(i, now);
                 continue;
             }
@@ -641,7 +657,13 @@ impl State {
             tests::LOOKS.with(|n| n.set(n.get() + 1));
             if c.c.poll_timeout().is_some_and(|t| t <= now) {
                 let closing = c.closing.clone();
+                let path = c.path();
                 Closable::building_for(&closing, || c.c.handle_timeout(now));
+                if c.path() != path {
+                    // No answer from the new one, so it is back on the one
+                    // before: a packet there sets that timer anew, too.
+                    c.c.ping();
+                }
                 self.mark(i);
             } else {
                 // The deadline moved later since it was armed.
@@ -694,6 +716,7 @@ impl State {
         };
         let ch = conn.ch;
         conn.dirty = false;
+        conn.moved = false;
         if !conn.flushed.is_empty() && conn.is_flushed() {
             wake_all(&mut conn.flushed);
         }
@@ -2237,6 +2260,46 @@ mod tests {
             }
             assert_eq!(sh.remote_addr(0), next);
         });
+    }
+
+    /// The server comes to a move late, and nothing it sends is answered.
+    /// quinn-proto then has no packet of the path it is on in flight, and
+    /// the timer for one is still set, which it asserts never happens.
+    #[test]
+    fn a_move_leaves_no_timer_behind() {
+        // The round-trip time, and with it the timers, is that of before.
+        let next = "203.0.113.66:2".parse().unwrap();
+        for (back, answers, late) in (0..16).map(|n| (n & 1 > 0, n & 2 > 0, n >> 2)) {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                // All that the server sent so far is acknowledged.
+                for _ in 0..10 {
+                    let now = peer.now() + Duration::from_millis(30);
+                    peer.still = Some(now);
+                    peer.is_answered(&sh, now);
+                    peer.c.handle_timeout(now);
+                    peer.send(&sh);
+                }
+                let (home, now) = (peer.from, peer.now());
+                if answers {
+                    let mut st = sh.st.borrow_mut();
+                    let down = st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                    let _ = st.conn(0).c.send_stream(down).write(&[7; 5000]);
+                    st.mark(0);
+                    st.process(now);
+                }
+                peer.says(&sh, id, next);
+                if back {
+                    peer.says(&sh, id, home);
+                }
+                let late = now + Duration::from_millis([1, 20, 100, 400][late]);
+                for n in 0..600 {
+                    unheard(&sh, late + n * Duration::from_millis(10), [home]);
+                }
+                assert_eq!(sh.remote_addr(0), home);
+            });
+        }
     }
 
     /// While the server waits for an answer from the forged address, the
