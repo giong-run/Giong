@@ -492,3 +492,37 @@ fn a_place_comes_back_though_the_others_are_held() {
         }
     });
 }
+
+/// What the peer acknowledged reaches the application, though the
+/// connection ended before it asked. Not after a close of its own.
+#[test]
+fn a_stream_that_came_before_the_end_is_handed_over() {
+    giong::block_on(async {
+        for own in [false, true] {
+            let e = ends(TransportConfig::default(), TransportConfig::default());
+            let (c, s) = e.pair().await;
+            let (mut two, _answer) = c.open_bi().await.unwrap();
+            for send in [&mut c.open_uni().await.unwrap(), &mut two] {
+                send.write_all(b"last words").await.unwrap();
+                send.finish().unwrap();
+                send.acknowledged().await.unwrap();
+            }
+            if own {
+                s.close(0, b"done");
+                assert!(s.accept_uni().await.is_err());
+                assert!(s.accept_bi().await.is_err());
+                continue;
+            }
+            c.close(0, b"done");
+            while s.open_uni().await.is_ok() {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            let uni = s.accept_uni().await.map_err(|e| format!("uni: {e}"));
+            let bi = s.accept_bi().await.map_err(|e| format!("bi: {e}"));
+            for mut recv in [uni.unwrap(), bi.unwrap().1] {
+                assert_eq!(recv.read_to_end(99).await.unwrap(), b"last words");
+            }
+            assert!(within(3, "no end", s.accept_uni()).await.is_err());
+        }
+    });
+}

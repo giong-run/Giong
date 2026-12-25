@@ -45,3 +45,6 @@
   default engine. With a limit of eight or more (the default is 100) it was told only once more
   than an eighth of the places were free, so that one with 88 long-lived streams open could wait
   for good while 12 places were free.
+- **giong-quic**: `Connection::accept_bi` and `accept_uni` hand over the streams that came before
+  the peer closed the connection or went silent, and only then report its end. A peer that
+  waited until its stream was acknowledged and then closed could have the whole stream lost.

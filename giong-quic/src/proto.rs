@@ -1560,8 +1560,13 @@ impl Shared {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
-            if let Some(e) = &c.lost {
-                return Poll::Ready(Err(error::lost(e)));
+            // What came before the peer closed or went silent is still to
+            // be had: it may have been acknowledged.
+            match &c.lost {
+                Some(e) if open || *e == ConnectionError::LocallyClosed => {
+                    return Poll::Ready(Err(error::lost(e)));
+                }
+                _ => {}
             }
             let (id, early, counted) = if open {
                 // Opened before the handshake ends: its bytes go in 0-RTT.
@@ -1600,6 +1605,9 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
+                    if let Some(e) = &c.lost {
+                        return Poll::Ready(Err(error::lost(e)));
+                    }
                     let list = if !open && dir == Dir::Uni {
                         &mut c.uni_waiters
                     } else {

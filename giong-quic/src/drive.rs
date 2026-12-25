@@ -1142,8 +1142,13 @@ impl Shared {
             let mut st = self.st.borrow_mut();
             let st = &mut *st;
             let c = st.conns[h].as_mut().expect("a handle keeps its connection");
-            if let Some(e) = c.lost_error() {
-                return Poll::Ready(Err(e));
+            // What came before the peer closed or went silent is still to
+            // be had: it may have been acknowledged.
+            let closed_here = matches!(c.lost, Some((Why::LocallyClosed, _)));
+            if open || closed_here {
+                if let Some(e) = c.lost_error() {
+                    return Poll::Ready(Err(e));
+                }
             }
             let conn = st.ep.conn(h);
             let (id, early) = if open {
@@ -1176,6 +1181,9 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
+                    if let Some(e) = c.lost_error() {
+                        return Poll::Ready(Err(e));
+                    }
                     let list = if !open && dir == Dir::Uni {
                         &mut c.uni_waiters
                     } else {
