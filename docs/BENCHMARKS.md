@@ -708,31 +708,38 @@ connections on io_uring, 5% behind in one run and level in another
 
 ## File I/O
 
-`bench/fs.sh`: 200,000 operations per measurement, five rounds, all data in the page cache,
+`bench/fs.sh`: 200,000 operations per measurement, eleven rounds, all data in the page cache,
 so this measures what one operation costs, not the disk. giong, Monoio, compio and `std` use
 one thread. Tokio hands every file operation to its blocking thread pool, so it is measured
-pinned to one core and free to use all four. Raw data: [bench/results/fs](../bench/results/fs/summary.txt).
+pinned to one core and free to use all four. It has no read at an offset: the two ways to write
+one are std's `read_at` in `spawn_blocking`, and a seek and a read on `tokio::fs::File`.
+Raw data: [bench/results/fs](../bench/results/fs/summary.txt).
 
 | Operations per second | Whole 4 KiB file, 1 task | 64 tasks | 4 KiB at a random offset, 1 task | 64 tasks |
 |---|---|---|---|---|
-| `std` (blocking) | 567k | | 1.31M | |
-| **giong** | **437k** (395–445k) | **517k** | **1.33M** (1.28–1.35M) | **1.30M** |
-| Monoio 0.2 | 375k | 338k | 968k | 1.23M |
-| compio 0.19 | 141k | 130k | 892k | 1.10M |
-| Tokio, one core | 135k | 125k | 163k | 157k |
-| Tokio, 4 cores | 33k | 98k | 38k | 96k |
+| `std` (blocking) | 572k | | 1.26M | |
+| **giong** | **410k** (355–445k) | **503k** (264–558k) | **1.21M** (0.91–1.31M) | **1.18M** (0.88–1.21M) |
+| Monoio 0.2 | 380k | 355k | 923k | 1.09M |
+| compio 0.19 | 125k | 138k | 813k | 1.06M |
+| Tokio, one core: `tokio::fs::read`, `spawn_blocking` | 121k | 114k | 158k | 123k |
+| Tokio, one core: `tokio::fs::File` | | | 80k | 75k |
+| Tokio, 4 cores: `tokio::fs::read`, `spawn_blocking` | 33k | 88k | 38k | 88k |
 
-- **Reads at an offset: 8 times Tokio, level with a blocking `std` call.** giong first copies
-  from the page cache with `preadv2(RWF_NOWAIT)`, one system call that never waits for the
-  disk, and goes through the ring only when the data is not cached. On Tokio every read is a
-  hand-off to another thread and back.
-- **Whole small files (open, fstat, read, close): 3.2 to 4.1 times Tokio, 1.2 to 1.5 times
+- **Reads at an offset: 7.7 to 9.6 times Tokio at its best, 15 times `tokio::fs::File`, level
+  with a blocking `std` call.** giong first copies from the page cache with
+  `preadv2(RWF_NOWAIT)`, one system call that never waits for the disk, and goes through the
+  ring only when the data is not cached. On Tokio every read is a hand-off to another thread
+  and back, and through `tokio::fs::File` two of them.
+- **Whole small files (open, fstat, read, close): 3.4 to 4.4 times Tokio, 1.1 to 1.4 times
   Monoio.**
-- **A blocking `std` call is still faster for whole small files** (567k against 437k): opening
+- **A blocking `std` call is still faster for whole small files** (572k against 410k): opening
   and closing go through the ring. What giong buys is a worker that never waits when the data
   is not cached, which this benchmark does not measure.
 
-Measured on 2026-11-17 on the same machine; the run before the page-cache path is in
+Measured on 2026-12-25 on a 4-vCPU cloud VM (Linux 6.18). Until then this table and the README
+gave Tokio's 163k on one task, `read_at` in `spawn_blocking`, the name `tokio::fs`. That run is
+in [bench/results/fs/2026-11-17](../bench/results/fs/2026-11-17/summary.txt), and the one before
+the page-cache path in
 [bench/results/fs/before-core-pr](../bench/results/fs/before-core-pr/summary.txt).
 
 ## Core primitives
@@ -1087,23 +1094,30 @@ same jobs.
 ## Build time and size
 
 [`bench/build.sh`](../bench/build.sh): the same three-route JSON service with the same
-layers (request ids, a log line per request, compression, a timeout), on giong-web 1.3.0
-from crates.io and on axum 0.8 + tokio + tower-http, built on a 4-vCPU cloud VM with
-Rust 1.97. Mean of two rounds; times ±10% on a VM, sizes exact. Raw data and the full
-table: [`bench/results/build/cloud-4vcpu/`](../bench/results/build/cloud-4vcpu/summary.md).
+layers (request ids, a log line per request, gzip, a timeout), on giong-web 1.6.37 from
+crates.io and on axum 0.8 + tokio + tower-http 0.7 with only the features the service uses,
+built on a 4-vCPU cloud VM with Rust 1.100. Mean of three rounds; times ±10% on a VM, sizes
+exact. Raw data and the full table:
+[`bench/results/build/cloud-4vcpu-1.6.37/`](../bench/results/build/cloud-4vcpu-1.6.37/summary.md).
 
 | | giong-web | axum + tokio + tower-http |
 |---|---|---|
-| Crates in the build | **22** | 83 |
-| Clean debug build | **7.4 s** | 18.8 s |
-| Rebuild after a one-line edit | **0.56 s** | 0.87 s |
-| `target/` after a debug build | **181 MB** | 403 MB |
-| Clean release build | **11.4 s** | 33.9 s |
-| Release binary, stripped | **1.45 MB** | 3.60 MB |
+| Crates in the build | **14** | 72 |
+| Clean debug build | **9.0 s** | 12.3 s |
+| Rebuild after a one-line edit | 0.59 s | 0.65 s |
+| `target/` after a debug build | **210 MB** | 302 MB |
+| Clean release build | 16.4 s | 18.1 s |
+| Release binary, stripped | 1.96 MB | **1.86 MB** |
 
-For a service this small an edit rebuilds in under a second on both; the gap is in
-clean builds (CI, Docker without a cache, a new checkout) and disk. A larger service has
+giong builds a fifth of the crates and its clean debug build is a quarter shorter. An edit and a
+release build take about as long on both, and giong's binary is 5% larger. A larger service has
 not been measured.
+
+Until December 2026 this section compared giong-web 1.3.0 with an axum service that also built
+brotli, zstd and all of Tokio (`compression-full`, `full`), which giong-web has no part for: 7.4
+against 18.8 s for the debug build, 11.4 against 33.9 s for the release build, 1.45 against
+3.60 MB. That was not the same work
+([its raw data](../bench/results/build/cloud-4vcpu/summary.md)).
 
 ## What has not been measured
 

@@ -376,8 +376,8 @@ SCOREBOARD = dict(
     rows=[
         ("Memory per idle HTTP/2 connection", "giong-http", "axum",
          2.7, 23.8, "2.7 KiB", "23.8 KiB", "8.8×", "lower is better", "bench/h2.sh", "lower"),
-        ("File reads", "giong::fs", "tokio::fs",
-         1328, 163, "1.33M", "163k", "8×", "4 KiB reads/s, cached", "bench/fs.sh"),
+        ("File reads", "giong::fs", "Tokio, spawn_blocking",
+         1212, 158, "1.21M", "158k", "7.7×", "4 KiB reads/s, cached", "bench/fs.sh"),
         ("MySQL", "giong-mysql", "SQLx",
          150.7, 29.3, "150.7k", "29.3k", "5.1×", "statements/s, one row by key", "bench/mysql.sh"),
         ("HTTP/2 over TLS", "giong-http", "axum",
@@ -452,30 +452,31 @@ DEVKIT_BENCH = dict(
 )
 
 BUILD = dict(
-    h2="Light enough to build in seconds",
+    h2="Fourteen crates to build",
     lede=("giong's stack is its own crates, with no macros in the runtime or the framework. The "
-          "same small JSON service, with request ids, logging, compression and a timeout, built "
-          "on giong-web and on axum with tower-http:"),
+          "same small JSON service, with request ids, logging, gzip and a timeout, on giong-web and "
+          "on axum with tower-http, each with only the features it uses. The clean debug build is a "
+          "quarter shorter; an edit, a release build and the binary come out about the same:"),
     rows=[  # (what, giong, axum, giong value, axum value) -- lower is better on every row
-        ("Crates in the build", "22", "83", 22, 83),
-        ("Clean debug build", "7.4 s", "18.8 s", 7.4, 18.8),
-        ("Rebuild after a one-line edit", "0.56 s", "0.87 s", 0.56, 0.87),
-        ("`target/` after a debug build", "181 MB", "403 MB", 181, 403),
-        ("Clean release build", "11.4 s", "33.9 s", 11.4, 33.9),
-        ("Release binary, stripped", "1.45 MB", "3.60 MB", 1.45, 3.60),
+        ("Crates in the build", "14", "72", 14, 72),
+        ("Clean debug build", "9.0 s", "12.3 s", 8.96, 12.26),
+        ("Rebuild after a one-line edit", "0.59 s", "0.65 s", 0.587, 0.648),
+        ("`target/` after a debug build", "210 MB", "302 MB", 210, 302),
+        ("Clean release build", "16.4 s", "18.1 s", 16.37, 18.15),
+        ("Release binary, stripped", "1.96 MB", "1.86 MB", 1.958, 1.861),
     ],
-    foot=("Measured with giong-web 1.3.0 in November 2026 on a 4-vCPU cloud VM with Rust 1.97, mean of two "
+    foot=("Measured with giong-web 1.6.37 in December 2026 on a 4-vCPU cloud VM with Rust 1.100, mean of three "
           "rounds; times ±10%, sizes exact. A larger service has not been measured."),
-    src="bench/results/build/cloud-4vcpu/summary.md",
+    src="bench/results/build/cloud-4vcpu-1.6.37/summary.md",
     # The terminal types this: the measured service, built from a checkout of the
-    # repository. The build time is the second round's.
+    # repository. The output is from a run of its own beside the three rounds.
     term=[
         ("note", "# the service the table measures"),
         ("cmd", "cd bench/build-giong && cargo build"),
-        ("out", "   Compiling giong v1.3.0"),
-        ("out", "   Compiling giong-web v1.3.0"),
+        ("out", "   Compiling giong v1.6.37"),
+        ("out", "   Compiling giong-web v1.6.37"),
         ("out", "   Compiling ghello v0.1.0"),
-        ("ok", "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.37s"),
+        ("ok", "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.02s"),
         ("cmd", "cargo run &"),
         ("cmd", "curl localhost:8080/hello/agent"),
         ("out", "Hello, agent!"),
@@ -674,10 +675,11 @@ CHARTS = [
         title="File reads on one core",
         sub="4 KiB at a random offset, one task, operations per second · higher is better",
         max=1500,
-        rows=[("giong", 1328, "1.33M", 1282, 1346), ("std", 1313, "1.31M", 1153, 1449),
-              ("tokio1", 163, "163k", 159, 173), ("tokio4", 38, "38k", 35, 39)],
-        note=("8 times Tokio, where every read is a hand-off to another thread and back, and level "
-              "with a blocking `std` call. giong first copies from the page cache with "
+        rows=[("std", 1261, "1.26M", 1117, 1359), ("giong", 1212, "1.21M", 907, 1314),
+              ("tokio1", 158, "158k", 126, 170), ("tokio4", 38, "38k", 35, 40)],
+        note=("7.7 times Tokio, where every read is a hand-off to another thread and back, and level "
+              "with a blocking `std` call. Tokio is measured at its best, std's `read_at` in "
+              "`spawn_blocking`; a `tokio::fs::File` has to seek first and reads 80k. giong first copies from the page cache with "
               "`preadv2(RWF_NOWAIT)`, one system call that never waits for the disk, and goes "
               "through the ring only when the data is not cached, so a worker never waits on the "
               "disk. This benchmark reads cached data only."),
@@ -851,7 +853,7 @@ FAQ = [
     ("Is it faster than Tokio?",
      "Often, not always, and the benchmarks page says where. With 8 workers on bare metal a small "
      "hand-written server answered 2.80M requests/s on giong and 2.42M on raw Tokio (giong-http, the full "
-     "server, 2.55M). giong reads 4 KiB pieces of a cached file 8 times as fast, and on most workloads "
+     "server, 2.55M). giong reads 4 KiB pieces of a cached file 7.7 times as fast, and on most workloads "
      "measured its crates serve 1.1 to 5.1 times the requests or statements of the Tokio crates they "
      "replace. Short requests that share two cores with long computations wait longer than on Tokio, and "
      "one PostgreSQL connection shared by every task is 6% behind."),

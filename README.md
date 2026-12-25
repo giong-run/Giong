@@ -149,7 +149,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 | | giong | the other | |
 |---|---|---|---|
 | **Memory per idle HTTP/2 connection**, lower is better | 2.7 KiB (giong-http) | 23.8 KiB (axum) | **8.8×** less, [bench/h2.sh](bench/h2.sh) |
-| **File reads**, 4 KiB reads/s, cached | 1.33M (giong::fs) | 163k (tokio::fs) | **8×**, [bench/fs.sh](bench/fs.sh) |
+| **File reads**, 4 KiB reads/s, cached | 1.21M (giong::fs) | 158k (Tokio, spawn_blocking) | **7.7×**, [bench/fs.sh](bench/fs.sh) |
 | **MySQL**, statements/s, one row by key | 150.7k (giong-mysql) | 29.3k (SQLx) | **5.1×**, [bench/mysql.sh](bench/mysql.sh) |
 | **HTTP/2 over TLS**, requests/s, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
 | **PostgreSQL**, statements/s, one row by key | 311.4k (giong-postgres) | 93.8k (tokio-postgres, deadpool) | **3.3×**, [bench/postgres.sh](bench/postgres.sh) |

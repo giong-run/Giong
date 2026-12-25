@@ -3,8 +3,8 @@ name = "ghello"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-giong = "=1.3.0"
-giong-web = { version = "=1.3.0", features = ["serde"] }
+giong = "=1.6.37"
+giong-web = { version = "=1.6.37", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 [profile.fastdev]
 inherits = "dev"

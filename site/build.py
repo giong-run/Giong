@@ -2138,7 +2138,7 @@ Facts that are easy to get wrong:
   `giong-postgres`, not sqlx or tokio-postgres; MySQL: `giong-mysql`; Redis: `giong-redis`,
   not redis-rs;{more_crates} files: `giong::fs`; names: `giong::net::lookup_host`; timers: `giong::time`.
   Measured against those Tokio crates on Tokio, one core each, they serve 1.3 to 5.1 times
-  the requests, statements or commands, and cached file reads 8 times; over one
+  the requests, statements or commands, and cached file reads 7.7 times; over one
   PostgreSQL connection shared by every task giong-postgres is behind tokio-postgres,
   so use a `Pool` ({bench_ref} has each table and the exceptions). Next, crates that need no runtime (serde, rustls) work as
   they are. {websocket}Only for a protocol giong has no crate for, a crate generic

@@ -10,6 +10,8 @@
 #   * giong and std use one thread, pinned to CPU. Tokio hands every file
 #     operation to its blocking thread pool, so it is measured twice: pinned
 #     to the same single core, and free to use all cores (`tokio-all`).
+#     `tokio-file` is the random read through `tokio::fs::File` (seek, then
+#     read) instead of `read_at` in `spawn_blocking`.
 #   * Runs are interleaved; the report shows the median of all rounds and the
 #     min/max.
 #
@@ -34,8 +36,9 @@ echo "runtime,workload,tasks,round,ops_per_sec" > "$CSV"
 for round in $(seq 1 "$ROUNDS"); do
   for workload in small-files random-read; do
     for tasks in 1 64; do
-      for runtime in std giong monoio compio tokio tokio-all; do
+      for runtime in std giong monoio compio tokio tokio-file tokio-all; do
         [ "$runtime" = std ] && [ "$tasks" != 1 ] && continue
+        [ "$runtime" = tokio-file ] && [ "$workload" != random-read ] && continue
         case "$runtime" in
           tokio-all) rate=$("$BIN" tokio "$workload" "$tasks" "$OPS" "$DIR") ;;
           *) rate=$(taskset -c "$CPU" "$BIN" "$runtime" "$workload" "$tasks" "$OPS" "$DIR") ;;
