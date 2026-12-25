@@ -23,8 +23,7 @@ use crate::types::ToSql;
 /// shared statements avoid that connection.
 const STALLED: Duration = Duration::from_millis(5);
 
-/// The most statements the pool's statement methods keep on one connection
-/// at a time; past it they use another connection, or wait.
+/// The default of [`Pool::max_pipeline`].
 const MAX_PIPELINE: usize = 1024;
 
 /// Connections to one server, for the tasks of one worker thread.
@@ -57,8 +56,9 @@ const MAX_PIPELINE: usize = 1024;
 /// steers new statements away from a connection whose oldest statement has
 /// been running for more than 5 ms. Run statements known to be slow (reports,
 /// migrations) on a connection of their own, from [`get`](Self::get). At most
-/// 1024 statements run on one connection at a time; past that, statements
-/// use another connection or wait for room.
+/// 1024 statements ([`max_pipeline`](Self::max_pipeline)) run on one
+/// connection at a time; past that, statements use another connection or
+/// wait for room.
 ///
 /// **How many connections.** Because statements pipeline, a few connections
 /// keep the server busy: start with the server's cores, shared among the
@@ -190,6 +190,8 @@ fn stats_of(st: &State) -> PoolStats {
 struct State {
     /// Open connections that are not taken.
     shared: Vec<Member>,
+    /// See [`Pool::max_pipeline`].
+    max_pipeline: usize,
     taken: usize,
     connecting: usize,
     waiting: usize,
@@ -266,12 +268,12 @@ impl Member {
     /// The tasks holding the connection count, not only the requests sent:
     /// tasks waiting for a statement to be prepared have sent nothing yet.
     /// Abandoned requests count too, though nobody holds them.
-    fn free_room(&self, now: Instant) -> usize {
+    fn free_room(&self, now: Instant, max_pipeline: usize) -> usize {
         if self.draining || self.is_retiring(now) {
             return 0;
         }
         let users = Rc::strong_count(&self.client) - 1;
-        MAX_PIPELINE.saturating_sub(users.max(self.client.in_flight()))
+        max_pipeline.saturating_sub(users.max(self.client.in_flight()))
     }
 
     /// Busy only with requests whose tasks stopped waiting (a timeout
@@ -324,7 +326,12 @@ impl State {
     /// How many more statements the statement methods may send now, or
     /// connections they may open for one.
     fn free_room(&self, now: Instant, max: usize) -> usize {
-        let open = self.shared.iter().map(|m| m.free_room(now)).sum::<usize>();
+        let limit = self.max_pipeline;
+        let open = self
+            .shared
+            .iter()
+            .map(|m| m.free_room(now, limit))
+            .sum::<usize>();
         open + usize::from(self.room(max))
     }
 
@@ -579,7 +586,10 @@ impl Pool {
             max_size > 0,
             "a pool needs room for at least one connection"
         );
-        let state = Rc::new(RefCell::default());
+        let state = Rc::new(RefCell::new(State {
+            max_pipeline: MAX_PIPELINE,
+            ..State::default()
+        }));
         let observed = Rc::new(Observed {
             name: config.describe(),
             max_size,
@@ -620,6 +630,59 @@ impl Pool {
     pub fn wait_timeout(mut self, timeout: Duration) -> Self {
         self.settings("wait timeout").wait_timeout =
             timeout.min(Duration::from_secs(100 * 365 * 24 * 3600));
+        self
+    }
+
+    /// The most statements the statement methods ([`query`](Self::query) and
+    /// the others) keep on one connection at a time: 1024 by default. When
+    /// every connection has that many, further ones wait in the pool, up to
+    /// the [wait timeout](Self::wait_timeout), in the order they came.
+    ///
+    /// A statement that waits in the pool is given up when its future is
+    /// dropped or its wait times out. One that was sent cannot be taken
+    /// back: the server runs it although nobody wants the answer any more.
+    /// So with the default, a server that slows down collects work for
+    /// callers that have left: 1024 statements of 10 ms are ten seconds of
+    /// it on each connection. When those callers try again, a service can
+    /// stay down after its server has recovered.
+    ///
+    /// To prevent that, set this **together with
+    /// [`wait_timeout`](Self::wait_timeout)**, so that
+    ///
+    /// limit × time of one statement + wait timeout < time your callers wait
+    ///
+    /// with the time a statement takes when the server is slow, if callers
+    /// are to be answered then too. The limit alone does not do it, since
+    /// statements then wait in the pool until they are too late. For callers
+    /// that wait a second and statements that take up to 30 ms:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use giong_postgres::{Config, Pool};
+    /// # fn pool(config: Config) -> Pool {
+    /// Pool::new(config, 8)
+    ///     .max_pipeline(16)
+    ///     .wait_timeout(Duration::from_millis(300))
+    /// # }
+    /// ```
+    ///
+    /// Do not go lower than the rule asks. Statements much faster than the
+    /// round trip to the server are answered at most `statements` at a time
+    /// per round trip and connection: with statements of 0.05 ms and 512
+    /// clients, a limit of 16 cost a pool up to 17% of its throughput, one
+    /// of 2 up to 51%.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `statements` is 0, or if other clones of this pool exist;
+    /// set it right after [`new`](Self::new).
+    pub fn max_pipeline(mut self, statements: usize) -> Self {
+        assert!(
+            statements > 0,
+            "a pool's connections need room for at least one statement"
+        );
+        let inner = self.settings("maximum pipeline");
+        inner.state.borrow_mut().max_pipeline = statements;
         self
     }
 
@@ -900,12 +963,15 @@ impl Pool {
         let client = self
             .acquire(Waiter::Shared, |st, now| {
                 let room = st.room(max);
+                let limit = st.max_pipeline;
                 // Busy means used by other tasks right now.
                 let best = st
                     .shared
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| m.free_room(now) > 0 && m.client.waiting_for(now) <= STALLED)
+                    .filter(|(_, m)| {
+                        m.free_room(now, limit) > 0 && m.client.waiting_for(now) <= STALLED
+                    })
                     .min_by_key(|(_, m)| Rc::strong_count(&m.client))
                     .map(|(i, m)| (i, m.is_free()));
                 let pick = match best {
@@ -921,7 +987,7 @@ impl Pool {
                         .shared
                         .iter()
                         .enumerate()
-                        .filter(|(_, m)| m.free_room(now) > 0)
+                        .filter(|(_, m)| m.free_room(now, limit) > 0)
                         .min_by_key(|(_, m)| m.client.waiting_for(now))
                         .map(|(i, _)| i),
                 };
