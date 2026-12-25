@@ -682,6 +682,7 @@ fn field(meminfo: &str, name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn the_reserve_is_a_tenth_between_16_and_256_mib() {
@@ -742,9 +743,14 @@ mod tests {
             fs::write(dir.join(file), text).unwrap();
         }
 
-        /// The limits of a process in `own`, for as long as the test runs.
+        /// The limits of a process in `own`. A [`Watch`] keeps them for good,
+        /// as it does the process's, so they stay reachable from here: no
+        /// leak for LeakSanitizer to report.
         fn limits(&self, own: &str) -> &'static Limits {
-            Box::leak(Box::new(Limits::open(&self.0, own)))
+            static KEPT: Mutex<Vec<&'static Limits>> = Mutex::new(Vec::new());
+            let limits: &'static Limits = Box::leak(Box::new(Limits::open(&self.0, own)));
+            KEPT.lock().unwrap().push(limits);
+            limits
         }
     }
 
