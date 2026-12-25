@@ -69,6 +69,9 @@ struct Wakers {
 
 struct Conn {
     c: quinn_proto::Connection,
+    /// The address it began from. The one its last packet came from may be
+    /// forged.
+    from: IpAddr,
     /// The name quinn-proto has for it. It gives the name to a new
     /// connection as soon as this one has drained, which can be before
     /// the last handle to this one is dropped: handles are slots of
@@ -325,6 +328,7 @@ impl State {
         }
         self.slots[ch.0] = slot;
         self.conns[slot] = Some(Conn {
+            from: c.remote_address().ip(),
             c,
             ch,
             connected: false,
@@ -485,6 +489,10 @@ impl State {
                             let closing = c.closing.clone();
                             Closable::building_for(&closing, || c.c.handle_event(ev));
                             c.take_early(handshaking);
+                            if c.c.is_closed() {
+                                // The next datagram may need its place.
+                                self.unaccepted.over(slot);
+                            }
                             self.mark(slot);
                         }
                     }
@@ -532,7 +540,7 @@ impl State {
             } else {
                 Stage::Done
             };
-            Some((stage, c.c.remote_address().ip()))
+            Some((stage, c.from))
         })
     }
 
@@ -788,6 +796,9 @@ impl State {
             self.conns[i] = None;
             self.free.push(i);
             return;
+        }
+        if conn.incoming && conn.c.is_closed() {
+            self.unaccepted.over(i);
         }
         self.arm(i);
     }
@@ -2311,6 +2322,86 @@ mod tests {
             // One that answers it gets a place.
             let _conn = gets_a_place(&sh, &cc).await;
             assert_ne!(held(&sh), before);
+        });
+    }
+
+    /// Who holds how many places goes by the addresses the clients proved,
+    /// not by those they put on their last packets.
+    #[test]
+    fn a_forged_address_does_not_hide_who_holds_the_places() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            let mut peers = Vec::new();
+            for port in [1, 2] {
+                let mut peer = Peer::new(&sh, &cc, &format!("203.0.113.66:{port}"));
+                peer.starts(&sh);
+                peer.send(&sh);
+                sh.st.borrow_mut().process(Instant::now());
+                peers.push(peer);
+            }
+            assert_eq!(sh.st.borrow().accepted.len(), 2);
+            // No turn of the driver's after these: what a connection has in
+            // flight when it moves trips a debug assertion of quinn-proto's
+            // once its probe timeout comes.
+            for (mut peer, forged) in peers.into_iter().zip(["20.0.0.1:1", "21.0.0.1:1"]) {
+                peer.from = forged.parse().unwrap();
+                peer.c.ping();
+                peer.send(&sh);
+            }
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+        });
+    }
+
+    /// Whether the connection of the client at `from` goes on.
+    fn goes_on(sh: &Shared, from: &str) -> bool {
+        let (st, from) = (sh.st.borrow(), from.parse().unwrap());
+        let mut conns = st.conns.iter().flatten().map(|c| &c.c);
+        conns.any(|c| c.remote_address() == from && !c.is_closed())
+    }
+
+    /// A connection that is over goes before a handshake that is not, also
+    /// when the places were counted a moment before it ended.
+    #[test]
+    fn one_that_just_ended_goes_before_a_handshake() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            let mut ends = Peer::new(&sh, &cc, "203.0.113.66:2");
+            ends.send(&sh);
+            // Refused: the places are counted.
+            first_flight(&sh, &cc, "203.0.113.66:3");
+            ends.c
+                .close(Instant::now(), 0u32.into(), Default::default());
+            ends.send(&sh);
+            assert!(!goes_on(&sh, "203.0.113.66:2"));
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+            assert!(goes_on(&sh, "203.0.113.66:1"));
+        });
+    }
+
+    /// The same for one that the application had in its early data, and
+    /// closed.
+    #[test]
+    fn one_the_application_closed_goes_before_a_handshake() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = sh.local_addr().unwrap();
+            let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+            let h = sh.accept().await.unwrap();
+            let mut early = resumes(&sh, &cc, "203.0.113.66:2", h).await;
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            early.send(&sh);
+            let taken = sh.accept().await.unwrap();
+            assert_eq!(sh.st.borrow().unaccepted.len(), 2);
+            first_flight(&sh, &cc, "203.0.113.66:3");
+            sh.close_conn(taken, 0, b"");
+            sh.st.borrow_mut().process(Instant::now());
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+            assert!(goes_on(&sh, "203.0.113.66:1"));
         });
     }
 
