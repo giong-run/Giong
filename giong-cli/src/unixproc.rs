@@ -8,8 +8,8 @@
 //! restart; `giong dev wait` asks when the runner started, to tell it from
 //! another process with the same pid, many times a second.
 //!
-//! With `noinherit`, `winproc`, `devsock` and `inotify`, one of the five
-//! modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
+//! With `noinherit`, `winproc`, `devsock`, `inotify` and `fsevents`, one of the
+//! six modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
 //! keeps it to them.
 #![allow(unsafe_code)]
 
