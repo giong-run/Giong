@@ -163,6 +163,11 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 
 </details>
 
+In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a
+fixed string; the routing row compares like with like. On 8 KB answers HTTP/2 is 2.4 times axum and
+HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres
+sends the statements of 64 tasks over 3.
+
 **Where giong loses:**
 
 - Short requests that share two cores with long computations wait longer than on Tokio, which
@@ -178,7 +183,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
   twice as fast.
 - Quinn is faster over QUIC on one bare-metal core: 14.8 Gbit/s against 10.5 in bulk, and 680k small
   requests/s against 498k. That was a test server on giong's sockets, before giong-quic could send
-  without a copy; giong-quic itself has been measured in a VM only.
+  without a copy; giong-quic's own raw streams have been measured in a VM only.
 
 Most of these runs are from November 2026, before 1.6, on a 4-vCPU cloud VM, or on an 8-core AMD
 EPYC 4345P where a row says bare metal. They compare designs and are not a promise about the
@@ -290,7 +295,8 @@ lists what giong does not do. Measure your own workload before you switch.
 [SECURITY.md](SECURITY.md) describes. Everyone is held to the [code of
 conduct](CODE_OF_CONDUCT.md).
 
-giong is written by [@thekivashyn](https://github.com/thekivashyn), with contributions from:
+giong is designed and directed by [@thekivashyn](https://github.com/thekivashyn); AI coding agents
+write most of its code ([how](docs/DEVELOPMENT.md)). With contributions from:
 
 - [@alejandrodev-vn](https://github.com/alejandrodev-vn): found the file descriptors left
   open at runtime shutdown ([#4](https://github.com/giong-run/Giong/issues/4), fixed in 0.2.1).

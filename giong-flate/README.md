@@ -68,13 +68,16 @@ loss in [bench/results/flate](../bench/results/flate/README.md)):
 | decompression, same stream | **909 MB/s** | 454 MB/s |
 | 8 KiB JSON body, level 1 / level 6 | **10.3 / 39.1 µs** | 14.7 / 66.2 µs |
 
-It is not the fastest: libdeflate (C) compresses 1.1 to 1.6 times as fast over the
-corpus, and libdeflate 1.27 decompresses 1.04 to 1.06 times as fast (967 against 909
-MB/s on the same stream). Both the decoder and, from level 2, the compressor follow
-libdeflate's design, in safe Rust (the decoder's fast loop has a BMI2 copy, as
-libdeflate's does); at levels 6, 8 and 9 the output is within 0.06% of libdeflate's size.
-Where giong-flate loses to miniz_oxide, per file: mr compresses at 0.87 times its speed
-at level 1, and x-ray, reymont and xml are up to 1.5% larger at some levels.
+Compression rows are from 2026-12-06, the decompression row from 2026-12-07.
+
+It is not the fastest: libdeflate 1.27 (C) compresses 1.1 to 1.8 times as fast over the
+corpus. It decompresses 1.04 to 1.06 times as fast when each allocates its output (967
+against 909 MB/s on the same stream), and about 1.3 times as fast into a buffer it reuses.
+Both the decoder and, from level 2, the compressor follow libdeflate's design, in safe
+Rust (the decoder's fast loop has a BMI2 copy, as libdeflate's does); at levels 6, 8 and 9
+the output is within 0.06% of libdeflate's size. Where giong-flate loses to miniz_oxide,
+per file: mr compresses at 0.87 times its speed at level 1, and x-ray, reymont and xml are
+up to 1.5% larger at some levels.
 
 ## How it is checked
 

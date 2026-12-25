@@ -9,7 +9,7 @@ no index. Medians of 3 rounds, range in brackets; every run is in `raw.csv`, the
 
 | | giong-postgres | Bun 1.4.4 | psql `\copy` (libpq) |
 |---|---|---|---|
-| COPY FROM STDIN, MiB/s | **69** (68-72) | 63 (59-67) | 62 (61-71) |
+| COPY FROM STDIN, MiB/s | 69 (68-72) | 63 (59-67), with a `count(*)` | 62 (61-71) |
 | client CPU for 1000 MiB | **0.49 s** | 1.05 s | 1.19 s |
 | client peak RSS | **4.5 MiB** | 36.3 MiB | 13.0 MiB |
 | COPY TO STDOUT, MiB/s | 114 (106-127) | 124 (104-130) | ~123 |
@@ -19,13 +19,15 @@ no index. Medians of 3 rounds, range in brackets; every run is in `raw.csv`, the
 - **The server is the limit for every client**: its one backend is busy for the whole copy
   (server CPU seconds about equal to wall seconds), so the speeds differ by what the client
   costs the server between reads, within run-to-run noise for COPY TO (the ranges overlap;
-  Bun's median is 8% higher there, ours is 10% higher for COPY FROM).
+  Bun's median is 8% higher there).
+- **Bun's COPY FROM time is not comparable**: it includes a `count(*)` of the 13.9 million
+  rows just loaded, which giong-postgres and psql do not run.
 - **What the client costs**: giong-postgres uses half of Bun's CPU to send 1000 MiB, and a
   tenth of its memory both ways: the copy buffers at most 256 KiB each way, and the rest of
   the 4.5 MiB is the runtime.
 - **Bun's own figure** (255 MiB/s at 59 MiB peak RSS, from its 1.4.4 announcement) was
-  taken on a machine and table it does not name; on this VM Bun's COPY FROM runs at 63 MiB/s
-  and 36 MiB. Speeds here are this VM's server, not a ceiling of either client.
+  taken on a machine and table it does not name; on this VM Bun's COPY FROM, with the count,
+  runs at 63 MiB/s and 36 MiB. Speeds here are this VM's server, not a ceiling of either client.
 
 COPY against batched INSERT, the same rows (the file's first million; INSERT of 1000 rows
 per statement, 5000 parameters, 4 statements in flight on the connection):
@@ -34,11 +36,11 @@ per statement, 5000 parameters, 4 statements in flight on the connection):
 |---|---|---|
 | giong-postgres `copy_in` | **960k** (953k-995k) | **1.06 s** |
 | giong-postgres batched INSERT | 290k (237k-333k) | 2.24 s |
-| Bun batched INSERT (`sql(rows)`) | 203k (176k-216k) | 2.27 s |
 
-COPY loads 3.3 times as many rows per second as giong-postgres's own batched INSERT, at half
-the server CPU per row. (The INSERT clients' peak RSS, 1.2 GB and 2.1 GB, is the whole file
-read into memory before the timing starts, not the client.)
+COPY takes half the server CPU per row of a batched INSERT. The INSERT time includes reading
+the whole 1000 MiB file and parsing its first million rows, so the 290k is too low, and the
+client's peak RSS of 1.2 GB is that file. Bun's INSERT runs are in `raw.csv` only: its script
+splits all 13.9 million lines inside the time, so it does not do the same work.
 
 Client CPU per statement, 200,000 statements, 64 at a time on one connection (Bun 1.4.4
 reports user-space instructions; this VM exposes no hardware counters to `perf`, so this is

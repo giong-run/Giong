@@ -198,9 +198,10 @@ impl<S: 'static> Middleware<S> for RequireAuth {
 | `Otlp::from_env()` or `Otlp::new(endpoint, service)` (feature `otlp`) | one OpenTelemetry span per request, sent to a collector as OTLP over HTTP (protobuf); W3C `traceparent` and `tracestate` read and continued, `req.trace()` for the ids (see [below](#traces-to-opentelemetry)) | every request recorded; `.sample_ratio(r)` keeps a share of new traces and follows the caller's choice; spans sent every 5 s or 512 at a time, never waited for |
 | `Trace::new()` (feature `tracing`) | runs each request in a `tracing` span with OpenTelemetry's field names (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`, `client.address`) plus `request_id` and `worker`, ended by one event; a `5xx` at `ERROR` with its code and cause | instead of `Logger`, or beside it |
 
-`Compression` compresses with giong-flate, Gióng's own deflate in Rust. It
-takes 12% to 60% less time per body than miniz_oxide, which it replaced, with
-output of the same size or smaller
+`Compression` compresses with giong-flate, Gióng's own deflate in Rust. At
+level 1, on bodies of 1.4 to 16 KiB, it takes 12% to 60% less time per body than
+miniz_oxide, which it replaced, with output of the same size or smaller (4 bytes
+larger in one of ten cases)
 ([bench/results/web-fast-gzip/giong-flate](../bench/results/web-fast-gzip/giong-flate/README.md)).
 
 With the `fast-gzip` feature, `Compression` gzips bodies of up to 16 KiB at
@@ -368,7 +369,7 @@ let api = Router::new()
     .layer(Jwt::new(keys).issuer("https://auth.example.com/").audience("orders-api"));
 ```
 
-The key decides the algorithm, never the token: `EdDSA`, `ES256`, `ES384`, `RS256`/`384`/`512`, `PS256`/`384`/`512` and `HS256`/`384`/`512` are checked with ring (`ES384` with giong-tls's own P-384, 1.3 times as fast as aws-lc), each only with a key made for it, so `alg: none` and HMAC signed with a public key are refused. A token must be at most 8 KiB, carry an `exp` that has not passed, and match the issuer and audience set; `nbf` and `iat` are checked when present, with 60 s of leeway (`.leeway(..)`). A missing or bad token is answered `401` with `GIONG-E1217`, the check that failed in the detail and `WWW-Authenticate: Bearer`. `.optional()` lets requests without a token through, for routes that serve everyone. Keys that cannot be used (RSA under 2,048 bits, a curve not supported, a private key given as the public one) are refused when added, with `GIONG-E1220`. Fetching a JWK Set from the issuer's URL and refreshing it is not built in yet: fetch it with giong-http's client at startup.
+The key decides the algorithm, never the token: `EdDSA`, `ES256`, `ES384`, `RS256`/`384`/`512`, `PS256`/`384`/`512` and `HS256`/`384`/`512` are checked with ring (`ES384` with giong-tls's own P-384: on x86-64 with BMI2 and ADX, a token is checked 1.24 to 1.35 times as fast as by jsonwebtoken on aws-lc-rs), each only with a key made for it, so `alg: none` and HMAC signed with a public key are refused. A token must be at most 8 KiB, carry an `exp` that has not passed, and match the issuer and audience set; `nbf` and `iat` are checked when present, with 60 s of leeway (`.leeway(..)`). A missing or bad token is answered `401` with `GIONG-E1217`, the check that failed in the detail and `WWW-Authenticate: Bearer`. `.optional()` lets requests without a token through, for routes that serve everyone. Keys that cannot be used (RSA under 2,048 bits, a curve not supported, a private key given as the public one) are refused when added, with `GIONG-E1220`. Fetching a JWK Set from the issuer's URL and refreshing it is not built in yet: fetch it with giong-http's client at startup.
 
 ## Testing
 
@@ -408,12 +409,12 @@ The list is made once, when the router is built; nothing runs while requests are
 
 ## Performance
 
-Measured with `bench/web.sh`: the same handlers on giong-web and on axum 0.8.9 (Tokio 1.54, hyper 1.12), both with serde_json 1.0 (giong-web has used giong-json since; these numbers were not measured again), each server on one core and `wrk` on another of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), 50 connections. `/json` serializes a one-field struct, `/users` a list of 100 users (8 KB), `/users/{id}` reads a path parameter, `/compute?n=25` a typed query and then computes a Fibonacci number. The middleware rows add request ids, gzip at level 1 from 1 KiB and a 10 s timeout: giong-web's own, and tower-http 0.6.11's for axum; `wrk` asks for gzip. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s.
+Measured with `bench/web.sh` (giong 0.4.0, 13 November 2026): the same handlers on giong-web and on axum 0.8.9 (Tokio 1.54, hyper 1.12), both with serde_json 1.0 (giong-web has used giong-json since; these numbers were not measured again), each server on one core and `wrk` on another of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), 50 connections. `/json` serializes a one-field struct, `/users` a list of 100 users (8 KB), `/users/{id}` reads a path parameter, `/compute?n=25` a typed query and then computes a Fibonacci number. The middleware rows add request ids, gzip at level 1 from 1 KiB and a 10 s timeout: giong-web's own, and tower-http 0.6.11's for axum; `wrk` asks for gzip. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s.
 
 | | `/json` | p99 | `/users` | p99 | `/users/{id}` | `/compute` | Pipelined `/json` |
 |---|---|---|---|---|---|---|---|
 | **giong-web** | **152.5k** (147–187k) | **0.93 ms** | **28.0k** (25–31k) | **3.9 ms** | **140.5k** (124–162k) | 3.7k | **804k** |
-| axum | 118.3k (111–141k) | 1.26 ms | 15.2k (14–16k) | 5.3 ms | 107.1k (74–124k) | 3.9k | 18k |
+| axum | 118.3k (111–141k) | 1.26 ms | 15.2k (14–16k) | 5.3 ms | 107.1k (74–124k) | 3.9k | 18k (see below) |
 | giong-http, a bare handler | 160.4k (159–168k) | 0.81 ms | 48.3k (43–51k) | 2.6 ms | | 3.5k | 1.16M |
 
 With middleware:
@@ -425,7 +426,7 @@ With middleware:
 
 - **1.3 times axum on small JSON answers, 1.8 times on the list of users, 1.9 to 2.3 times with middleware.** The routes, the parameters and serde cost giong-web about 5% against giong-http's bare handler on `/json`. giong-http's `/users` is faster because it writes its JSON by hand, without serde or the 200 small strings the handler builds; giong-web and axum run the same handler.
 - **`/compute` is the handler's time,** the same for both within noise (giong-web's range 3.66–4.01k, axum's 3.58–4.07k). Its p99 is higher on giong-web (22.9 against 18.5 ms), as it is on giong-http (24.2 ms). Our guess, not measured: a worker runs every ready request before it reads its sockets again, so when each costs 250 µs of CPU, some wait for a whole batch.
-- **Pipelined requests** (16 per write): axum stays at 18k, as in the [main benchmark](../docs/BENCHMARKS.md#throughput-at-50-connections); we have not looked into why. giong-http reads a pipeline and answers it as a batch.
+- **Pipelined requests** (16 per write): axum's 18k does not show its speed. `axum::serve` leaves Nagle's algorithm on, and 800 requests in flight at 18k a second is 44 ms a batch, the length of a delayed ACK. giong-http reads a pipeline and answers it as a batch.
 - Resident memory after the run: 6.6 MB for giong-web, 5.2 MB for axum.
 
 HTTPS and a database behind the handlers are measured with the [example REST API](../examples/rest-api/README.md#performance). Not measured yet: several cores, and middleware one at a time. Results are in `bench/results/web/`.

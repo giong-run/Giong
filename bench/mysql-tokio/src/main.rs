@@ -84,15 +84,20 @@ fn main() {
                 let opts = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap())
                     .pool_opts(
                         mysql_async::PoolOpts::default()
-                            .with_constraints(mysql_async::PoolConstraints::new(1, size).unwrap())
+                            // At least `size` too: the pool closes what is idle above its minimum,
+                            // and would reconnect all the time.
+                            .with_constraints(mysql_async::PoolConstraints::new(size, size).unwrap())
                             .with_reset_connection(reset),
                     );
                 Target::Async(mysql_async::Pool::new(opts))
             }
             _ => {
-                // SQLx would try TLS on its own (its default is PREFERRED).
+                // By default SQLx pings a connection before it hands it out, a
+                // round trip per statement; `sqlx` turns that off. It would try TLS on
+                // its own (its default is PREFERRED).
                 let pool = sqlx::mysql::MySqlPoolOptions::new()
                     .max_connections(size as u32)
+                    .test_before_acquire(driver == "sqlx-default")
                     .connect(&format!("{url}?ssl-mode=DISABLED"))
                     .await
                     .unwrap();

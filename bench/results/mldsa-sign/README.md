@@ -34,7 +34,7 @@ number of attempts (4.25 on average for ML-DSA-44, 5.1 for 65, 3.85 for
   ([`../mldsa`](../mldsa/README.md)); the mask y is sampled four
   polynomials at a time.
 - Without AVX2 (`--cfg giong_pq_portable`, or an old processor) it is
-  2.1 to 2.3 times slower than aws-lc-rs, which has assembly for that case
+  1.9 to 2.2 times slower than aws-lc-rs, which has assembly for that case
   too.
 
 ## One key pair (`keygen.tsv`)
