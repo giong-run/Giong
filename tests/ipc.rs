@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -672,6 +673,70 @@ fn a_client_that_sends_no_handshake_does_not_hold_up_the_next() {
                 }
             };
             assert_eq!(timeout(Duration::from_secs(10), closed).await.unwrap(), 0);
+        }
+    });
+}
+
+/// Several tasks may wait in `accept` of one listener. A handshake that is
+/// done goes to one that still waits, not to nobody because the task that
+/// looked at it last has given up.
+#[test]
+fn an_accept_given_up_leaves_the_channel_to_the_others() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let waits = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        // A client whose handshake is under way: connected, nothing sent.
+        let slow = StdUnixStream::connect(&path.0).unwrap();
+        let mut given_up = Box::pin(listener.accept());
+        // Until the connection is accepted and its handshake waits.
+        for _ in 0..50 {
+            sleep(Duration::from_millis(1)).await;
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(given_up.as_mut().poll(cx).is_pending())
+            });
+            assert!(polled.await);
+        }
+        drop(given_up);
+        // Its handshake ends now (it sends nonsense), which ends one accept.
+        std::io::Write::write_all(&mut &slow, b"nonsense").unwrap();
+        let err = timeout(Duration::from_secs(4), waits)
+            .await
+            .expect("the handshake ended and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
+/// The same with two handshakes that end together: each ends one accept.
+#[test]
+fn handshakes_that_end_together_end_an_accept_each() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let accepts: Vec<_> = (0..8)
+            .map(|_| {
+                let listener = listener.clone();
+                giong::spawn(async move { listener.accept().await.map(drop) })
+            })
+            .collect();
+        let clients: Vec<_> = (0..8)
+            .map(|_| StdUnixStream::connect(&path.0).unwrap())
+            .collect();
+        sleep(Duration::from_millis(50)).await;
+        for mut c in &clients {
+            std::io::Write::write_all(&mut c, b"nonsense").unwrap();
+        }
+        for accept in accepts {
+            timeout(Duration::from_secs(4), accept)
+                .await
+                .expect("a handshake ended and nobody was told")
+                .unwrap()
+                .unwrap_err();
         }
     });
 }
