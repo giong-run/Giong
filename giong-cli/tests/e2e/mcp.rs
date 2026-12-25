@@ -695,3 +695,135 @@ fn named_parameters_and_words_together_are_refused() {
         .contains("not both"));
     assert!(by_id(&msgs, 4)["result"]["tools"].is_array());
 }
+
+/// Bytes that are no UTF-8 are one bad message: they ended the server, and
+/// with it every tool of the session, without a word.
+#[test]
+fn bytes_that_are_no_text_do_not_end_the_session() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-bytes");
+    let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\xfe\"}\n".to_vec();
+    input.extend(req(2, "ping", json!({})).into_bytes());
+    let out = giong(["mcp"]).dir(dir.path()).stdin(input).run();
+    out.expect_code(0);
+    let msgs: Vec<Value> = out
+        .stdout
+        .lines()
+        .map(|l| giong_json::parse(l).unwrap())
+        .collect();
+    assert_eq!(msgs.len(), 2, "{}", out.dump());
+    assert_eq!(msgs[0]["error"]["code"], -32700, "{}", out.dump());
+    assert_eq!(by_id(&msgs, 2)["result"], json!({}), "{}", out.dump());
+}
+
+/// A `dir` that is not there was answered with "giong dev could not run: No
+/// such file or directory", as if giong were missing, and by `dev_status` with
+/// a project where nothing runs.
+#[test]
+fn a_dir_that_is_not_there_is_named() {
+    if !has_command("mcp") {
+        return;
+    }
+    let dir = TempDir::new("mcp-dir");
+    dir.write("a-file", "");
+    let call = |id, name: &str, arguments: Value| {
+        let params = json!({"name": name, "arguments": arguments});
+        req(id, "tools/call", params)
+    };
+    let gone = dir.join("gone").display().to_string();
+    let lines = [
+        call(1, "dev", json!({"action": "status", "dir": gone.as_str()})),
+        call(2, "dev_status", json!({"dir": gone.as_str()})),
+        call(3, "explain", json!({"code": "E5001", "dir": "a-file"})),
+        call(4, "dev_status", json!({"dir": ""})),
+        call(5, "explain", json!({"code": "E5001", "dir": ""})),
+    ];
+    let (_, msgs) = session(dir.path(), &lines);
+    for (id, name) in [(1, "gone"), (2, "gone"), (3, "a-file")] {
+        let m = by_id(&msgs, id);
+        let why = m["error"]["message"].as_str().unwrap_or("");
+        assert!(why.contains(name), "{m:#}");
+        assert!(why.contains("is not a directory here"), "{m:#}");
+    }
+    // An empty one is none given.
+    for id in [4, 5] {
+        let m = by_id(&msgs, id);
+        assert_eq!(m["result"]["isError"], false, "{m:#}");
+    }
+}
+
+/// `giong upgrade --self` and `cargo install` put a new file in the place of
+/// the giong that an agent's session keeps running. Its tools go on, with the
+/// new one, and it still knows the giong dev that runs. Every call failed with
+/// "No such file or directory", and `dev_status` said that nothing ran.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_tools_go_on_when_giong_is_replaced() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if !has_command("mcp") || !toolchain("the_tools_go_on_when_giong_is_replaced") {
+        return;
+    }
+    let dir = TempDir::new("mcp-replaced");
+    dir.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"sleeper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    dir.write(
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"up\");\n    loop {\n        std::thread::park();\n    }\n}\n",
+    );
+    // Beside the project, where a new file is no change to build for.
+    let exe = dir.join("bin/giong");
+    // By cp and a rename, as an installer does: never through a file that
+    // this process holds open for writing ([`fake_tool`]).
+    let install = || {
+        let new = dir.join("bin/new");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let cp = Command::new("cp").arg(GIONG).arg(&new).status().unwrap();
+        assert!(cp.success());
+        std::fs::rename(&new, &exe).unwrap();
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(&exe);
+        cmd.args(args)
+            .current_dir(dir.join("app"))
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("LISTEN")
+            .env_remove("CARGO_TARGET_DIR");
+        cmd
+    };
+    install();
+    let mut server = run(&["mcp", "--allow-writes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = server.stdin.take().unwrap();
+    let mut from = BufReader::new(server.stdout.take().unwrap());
+    let mut tool = |name: &str, arguments: Value| {
+        let params = json!({"name": name, "arguments": arguments});
+        writeln!(to, "{}", req(1, "tools/call", params)).unwrap();
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        giong_json::parse(&line).unwrap()["result"]["structuredContent"].clone()
+    };
+    let started = tool("dev", json!({"background": true}));
+    let before = tool("dev_status", json!({}));
+    install();
+    let status = tool("dev", json!({"action": "status"}));
+    let after = tool("dev_status", json!({}));
+    let stopped = tool("dev", json!({"action": "stop"}));
+    // Before any assert can end the test with the runner still there.
+    let _ = run(&["dev", "stop"]).output();
+    drop(to);
+    let _ = server.wait();
+    assert_eq!(started["data"]["state"], "serving", "{started:#}");
+    assert_eq!(before["running"], true, "{before:#}");
+    assert_eq!(status["data"]["state"], "serving", "{status:#}");
+    assert_eq!(after["running"], true, "{after:#}");
+    assert_eq!(stopped["data"]["stopped"][0]["kind"], "dev", "{stopped:#}");
+}

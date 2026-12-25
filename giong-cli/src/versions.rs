@@ -100,7 +100,9 @@ pub fn cargo_offline() -> bool {
 /// [`CACHE_FOR`] (what `doctor` does; `upgrade` always asks). The error says
 /// why it is not known, in words for a person.
 pub fn latest(cached: bool) -> Result<Latest, String> {
-    if let Ok(v) = std::env::var("GIONG_LATEST") {
+    // Empty is not set, as for every other variable giong reads: a CI job
+    // passes one on whose value was never given.
+    if let Some(v) = std::env::var("GIONG_LATEST").ok().filter(|v| !v.is_empty()) {
         return match host::parse_version(&v) {
             Some(version) => Ok(Latest {
                 version,

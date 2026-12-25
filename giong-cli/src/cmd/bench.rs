@@ -696,6 +696,18 @@ struct Worktree {
     path: PathBuf,
 }
 
+impl Worktree {
+    /// Where the directory `dir` of the repository is in it.
+    fn at(&self, dir: &Path) -> PathBuf {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let rel = canon(dir)
+            .strip_prefix(canon(&self.repo))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        self.path.join(rel)
+    }
+}
+
 impl Drop for Worktree {
     fn drop(&mut self) {
         let path = self.path.display().to_string();
@@ -705,7 +717,7 @@ impl Drop for Worktree {
     }
 }
 
-fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, String), Failure> {
+fn against(cwd: &Path, reference: &str) -> Result<(Worktree, String, String), Failure> {
     let fail = |what: String, fix: &str| Failure::new(Code::BENCH_AGAINST, what, fix);
     let top = git(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
         fail(
@@ -754,12 +766,6 @@ fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, St
         repo: top.clone(),
         path,
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let rel = canon(cwd)
-        .strip_prefix(canon(&top))
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let dir = wt.path.join(rel);
     let head = git(cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
     let dirty = !git(cwd, &["status", "--porcelain", "--untracked-files=no"])
         .unwrap_or_default()
@@ -770,7 +776,7 @@ fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, St
         format!("HEAD {}", &head[..head.len().min(10)])
     };
     let base = format!("{reference} {short}");
-    Ok((wt, dir, base, change))
+    Ok((wt, base, change))
 }
 
 /// A number taken from one round's outcome.
@@ -1162,8 +1168,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             "run giong bench inside the service's project, or give the URL of a running service",
         )
     })?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-    let project = Project::at(&cwd)?;
+    let project = Project::at(&root)?;
     // --path says that the service answers there, whatever it looks like.
     if args.value("path").is_none() {
         takes_http(&project)?;
@@ -1182,13 +1187,13 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
     let mut worktree = None;
     if let Some(reference) = reference {
-        let (wt, dir, base_label, change_label) = against(&cwd, reference)?;
+        let (wt, base_label, change_label) = against(&root, reference)?;
         progress(talk, &format!("building {base_label} (release)"));
         // Its own target directory: sharing the project's would let cargo
         // take one build's binary for the other's (same package, same
         // output file, newer than the sources). Kept between runs.
         let base_target = project.target_dir.join("giong-bench-base");
-        let base_bin = build(&dir, Some(&base_target), bin, json_out).map_err(|f| {
+        let base_bin = build(&wt.at(&root), Some(&base_target), bin, json_out).map_err(|f| {
             Failure::new(
                 Code::BENCH_AGAINST,
                 format!("{reference} does not build: {}", f.what),
@@ -1197,18 +1202,18 @@ fn run(args: &Args) -> Result<Report, Failure> {
         })?;
         let base_bin = keep(&base_bin, &root, "base")?;
         progress(talk, &format!("building {change_label} (release)"));
-        let change_bin = keep(&build(&cwd, None, bin, json_out)?, &root, "change")?;
+        let change_bin = keep(&build(&root, None, bin, json_out)?, &root, "change")?;
         builds.push(Build {
             role: "base",
             label: base_label,
             binary: base_bin,
-            dir: dir.clone(),
+            dir: wt.at(&project.root),
         });
         builds.push(Build {
             role: "change",
             label: change_label,
             binary: change_bin,
-            dir: cwd.clone(),
+            dir: project.root.clone(),
         });
         worktree = Some(wt);
         let same_bytes =
@@ -1218,7 +1223,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         }
     } else {
         progress(talk, "building the service (release)");
-        let b = keep(&build(&cwd, None, bin, json_out)?, &root, "service")?;
+        let b = keep(&build(&root, None, bin, json_out)?, &root, "service")?;
         let label = b
             .file_name()
             .unwrap_or_default()
@@ -1228,7 +1233,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             role: "service",
             label,
             binary: b,
-            dir: cwd.clone(),
+            dir: project.root.clone(),
         });
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());

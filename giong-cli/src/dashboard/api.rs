@@ -519,7 +519,7 @@ fn record_save(req: &Req, target: &Target) -> Resp {
             "run giong dashboard inside the project",
         );
     };
-    let exe = match std::env::current_exe() {
+    let exe = match crate::project::this_giong() {
         Ok(e) => e,
         Err(e) => {
             return Resp::error(

@@ -16,9 +16,8 @@ use crate::scaffold::{self, Options, Template};
 pub const COMMAND: Command = Command {
     name: "new",
     summary: "start a project: an HTTP API, a gRPC service or a worker",
-    usage:
-        "giong new <path> [--template web|grpc|worker] [--db sqlite|postgres|mysql|none[,redis]] \
-            [--tls]\n\n\
+    usage: "giong new <path> [--template web|grpc|worker] \
+            [--db none|redis|sqlite|postgres|mysql[,redis]] [--tls]\n\n\
             Writes a project that builds and passes its tests: Cargo.toml with fast dev \
             builds, the service (one worker per core, graceful shutdown, giong-mcp), an end to \
             end test, .env.example, a Dockerfile, a GitHub Actions workflow, and the files \

@@ -286,7 +286,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         return devctl::background(args, &argv);
     }
-    let project = Project::here()?;
+    let project = devctl::project_here()?;
     let mut dev = Dev::new(project, args)?;
     let result = dev.serve();
     dev.shutdown();
@@ -1381,24 +1381,32 @@ impl Dev {
     fn start_stopped_databases(&mut self) {
         let root = self.project.root.clone();
         let stopped = crate::procs::stopped_by_dev(&root);
-        let names: Vec<String> = crate::procs::list(&root)
-            .into_iter()
-            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
-            .map(|e| e.name)
-            .collect();
-        if names.is_empty() {
-            return;
+        let packages = self.project.package_dirs();
+        let mut members: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        for e in crate::procs::list(&root) {
+            if e.kind == "db" && e.is_safe() && stopped.contains(&e.name) {
+                if let Some(dir) = e.folder(&root, &packages) {
+                    members.entry(dir).or_default().push(e.name);
+                }
+            }
         }
+        for (dir, names) in members {
+            self.start_databases_of(&dir, &names);
+        }
+    }
+
+    /// `giong db up` in `dir`, the package the containers `names` are for.
+    fn start_databases_of(&mut self, dir: &Path, names: &[String]) {
         let shown = names.join(", ");
         self.say(
             "note",
             format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
             json!({"containers": names}),
         );
-        let ran = std::env::current_exe().and_then(|exe| {
+        let ran = crate::project::this_giong().and_then(|exe| {
             Process::new(exe)
                 .args(["db", "up", "--json"])
-                .current_dir(&root)
+                .current_dir(dir)
                 .env_remove(devctl::BACKGROUND_VAR)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -3975,13 +3983,42 @@ fn start_as(pid: u64, when: &str) -> Option<String> {
 /// start time alone could aim `giong dev stop` at another program). Never
 /// pid 0 or 1.
 pub(crate) fn is_runner(pid: Option<u64>, when: &Value) -> bool {
-    let own = std::env::current_exe()
+    let own = crate::project::this_giong()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     pid.is_some_and(|p| p > 1)
         && is_process(pid, when)
         && own.is_some()
         && program_name(pid.unwrap_or(0)) == own
+}
+
+/// The giong dev that `state`, the `dev.json` of `root`, tells of when it runs
+/// as another user, which users who share a project can meet: the system does
+/// not say which program that is, so it is none for [`is_runner`], and its
+/// files are not those of a runner that was killed.
+pub(crate) fn anothers_runner(root: &Path, state: &Value) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pid = state["pid"].as_u64()?;
+        let file = fs::symlink_metadata(state::dir(root).join("dev.json")).ok()?;
+        // macOS does not say either when it started.
+        let same = cfg!(target_os = "macos") || is_process(Some(pid), &state["pid_started"]);
+        let runs = u32::try_from(pid).is_ok_and(crate::unixproc::is_anothers);
+        (file.uid() != crate::unixproc::user() && same && runs).then_some(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, state);
+        None
+    }
+}
+
+/// Whether the giong dev that `state`, the `dev.json` of `root`, tells of runs,
+/// whoever started it.
+pub(crate) fn runs_here(root: &Path, state: &Value) -> bool {
+    is_runner(state["pid"].as_u64(), &state["pid_started"])
+        || anothers_runner(root, state).is_some()
 }
 
 /// Whether `pid` is the service of the runner `runner`: the start time
@@ -4140,7 +4177,9 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
         return Ok(Vec::new());
     };
     if let Some(pid) = v["pid"].as_u64() {
-        if is_runner(Some(pid), &v["pid_started"]) {
+        let root = state_dir.parent().unwrap_or(state_dir);
+        let other = anothers_runner(root, &v).is_some();
+        if other || is_runner(Some(pid), &v["pid_started"]) {
             let urls: Vec<String> = v["addresses"]
                 .as_array()
                 .into_iter()
@@ -4150,7 +4189,8 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
             return Err(Failure::new(
                 Code::DEV_RUNNING,
                 format!(
-                    "giong dev already serves this project (pid {pid}{})",
+                    "giong dev already serves this project (pid {pid}{}{})",
+                    if other { ", of another user" } else { "" },
                     if urls.is_empty() {
                         String::new()
                     } else {

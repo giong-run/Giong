@@ -351,13 +351,8 @@ impl Drop for Warm {
 /// to wait until it has been idle again ([`YIELD_FILE`]). Nothing when no
 /// runner warms.
 pub(crate) fn make_way(root: &Path) {
-    let dir = state::dir(root);
-    let Ok(text) = state::read_to_string(&dir.join("dev.json")) else {
-        return;
-    };
-    let warms = giong_json::parse(&text).is_ok_and(|v| v["warm"].is_object());
-    if warms {
-        let _ = state::create(&dir.join(YIELD_FILE));
+    if super::devctl::state_here(root).is_some_and(|v| v["warm"].is_object()) {
+        let _ = state::create(&state::dir(root).join(YIELD_FILE));
     }
 }
 

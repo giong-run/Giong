@@ -487,6 +487,46 @@ pub fn path_values(text: &str) -> Vec<String> {
     out
 }
 
+/// The strings of the setting `wanted`, with the name of its table before it
+/// (`package.workspace`, `workspace.exclude`): the one it is, or those of an
+/// array, over several lines too.
+pub fn strings_of(text: &str, wanted: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut table = "";
+    let mut in_array = false;
+    for line in text.lines() {
+        let line = line[..content_end(line)].trim();
+        let value = if in_array {
+            line
+        } else if line.starts_with('[') {
+            table = line.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace());
+            continue;
+        } else {
+            let Some((key, value)) = key_value(line) else {
+                continue;
+            };
+            if format!("{table}.{key}").trim_start_matches('.') != wanted {
+                continue;
+            }
+            in_array = line[value.clone()].starts_with('[');
+            &line[value]
+        };
+        let mut open = None;
+        for (at, c) in value.char_indices() {
+            match (open, c) {
+                (None, '"' | '\'') => open = Some((c, at + 1)),
+                (Some((quote, from)), c) if c == quote => {
+                    out.push(value[from..at].to_string());
+                    open = None;
+                }
+                (None, ']') => in_array = false,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// Whether a Cargo.toml or a `.cargo/config.toml` rules incremental
 /// compilation out for the dev profile: `incremental = false` in
 /// `[profile.dev]` or, in the configuration, in `[build]`, or a wrapper

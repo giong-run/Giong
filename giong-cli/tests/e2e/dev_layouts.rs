@@ -446,6 +446,115 @@ fn a_workspace_members_own_settings_win() {
     assert_eq!(out.code(), 0, "{}", out.dump());
 }
 
+/// A relative SQLite path is one file for the service and for `giong db`,
+/// whichever `.env` of the workspace names it, and the one that `giong db
+/// reset` starts over. For the member's own `.env`, `giong db` meant a file in
+/// the member's directory, which it said was not made yet while the service
+/// had it open at the root.
+#[test]
+fn a_relative_sqlite_path_is_one_file_for_the_service_and_giong_db() {
+    if !toolchain("a_relative_sqlite_path_is_one_file_for_the_service_and_giong_db") {
+        return;
+    }
+    let dir = TempDir::new("layout-sqlite");
+    let port = free_port();
+    let at = "ws/crates/api";
+    dir.write("ws/Cargo.toml", "[workspace]\nmembers = [\"crates/api\"]\n");
+    // In a table that cargo ignores, so the build stays offline.
+    let sqlite = "\n[package.metadata.e2e]\nrusqlite = \"1\"\n";
+    dir.write("ws/crates/api/Cargo.toml", &member("api", sqlite));
+    dir.write(
+        "ws/crates/api/src/main.rs",
+        &service(
+            "let url = std::env::var(\"DATABASE_URL\").unwrap();\n    \
+             let file = std::path::Path::new(url.strip_prefix(\"sqlite:\").unwrap());\n    \
+             std::fs::create_dir_all(file.parent().unwrap()).unwrap();\n    \
+             std::fs::write(file, \"SQLite format 3\\0\").unwrap();\n    \
+             std::fs::canonicalize(file).unwrap().display().to_string()",
+        ),
+    );
+    dir.write("ws/.env", "DATABASE_URL=sqlite:data/root.db\n");
+    dir.write("ws/crates/api/.env", &listen(port));
+    let dev = Dev { dir: &dir, at };
+    let db = |words: &[&str]| {
+        // Without the sqlite3 shell, whatever this machine has.
+        let run = dev.giong(at, words).env("PATH", "");
+        let run = run.env("CARGO", env!("CARGO"));
+        run.env_remove("DATABASE_URL").run().report("db")
+    };
+    let real = |p: &str| std::fs::canonicalize(PathBuf::from(p)).unwrap();
+    dev.start();
+    for name in ["root", "member"] {
+        if name == "member" {
+            let url = format!("{}DATABASE_URL=sqlite:data/member.db\n", listen(port));
+            dir.write("ws/crates/api/.env", &url);
+            dev.wait(0);
+        }
+        let opened = PathBuf::from(body_of(port).unwrap_or_else(|| panic!("{}", dev.log())));
+        assert!(opened.ends_with(format!("data/{name}.db")), "{opened:?}");
+        let v = db(&["db", "status"]);
+        assert_eq!(real(v["data"]["file"].as_str().unwrap()), opened, "{v:#}");
+        let v = db(&["db", "reset", "--yes"]);
+        assert_eq!(
+            real(v["data"]["moved"]["to"].as_str().unwrap()).parent(),
+            opened.parent()
+        );
+        assert!(!opened.exists() || dev.wait(0)["ok"] == true, "{v:#}");
+    }
+    assert!(!dir.join("ws/crates/api/data").exists());
+}
+
+/// A member can lie beside the root of its workspace, which its Cargo.toml
+/// then names: nothing above it tells of one. `giong dev` starts its service at
+/// that root too, so a relative SQLite path of `giong db` counts from there.
+#[test]
+fn a_member_beside_its_workspaces_root_has_the_same_sqlite_file() {
+    if !toolchain("a_member_beside_its_workspaces_root_has_the_same_sqlite_file") {
+        return;
+    }
+    let dir = TempDir::new("layout-beside");
+    dir.write("root/Cargo.toml", "[workspace]\nmembers = [\"../api\"]\n");
+    let rest = "workspace = \"../root\"\n\n[package.metadata.e2e]\nrusqlite = \"1\"\n";
+    dir.write("api/Cargo.toml", &member("api", rest));
+    dir.write("api/src/main.rs", "fn main() {}\n");
+    dir.write("api/.env", "DATABASE_URL=sqlite:data/shop.db\n");
+    let db = |words: &[&str]| {
+        giong(words.iter().copied())
+            .arg("--json")
+            .dir(dir.join("api"))
+            .env("GIONG_HOME", dir.join("home"))
+            // Without the sqlite3 shell, which would make the file again.
+            .env("PATH", "")
+            .env("CARGO", env!("CARGO"))
+            .env_remove("DATABASE_URL")
+            .run()
+    };
+    let out = db(&["db", "status"]);
+    let v = out.report("db");
+    let file = PathBuf::from(v["data"]["file"].as_str().unwrap_or(""));
+    assert_eq!(file, dir.join("root/data/shop.db"), "{}", out.dump());
+
+    // The files of the project are those of the root and of the member.
+    for (url, file, moved) in [
+        ("../root/data/a.db", "root/data/a.db", true),
+        ("../api/data/b.db", "api/data/b.db", true),
+        ("../other/c.db", "other/c.db", false),
+    ] {
+        dir.write("api/.env", &format!("DATABASE_URL=sqlite:{url}\n"));
+        dir.write(file, "SQLite format 3\0");
+        let out = db(&["db", "reset", "--yes"]);
+        let v = out.report("db");
+        assert_eq!(
+            v["data"]["moved"]["to"].is_string(),
+            moved,
+            "{}",
+            out.dump()
+        );
+        let left = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        assert_eq!(left.is_empty(), moved, "{}", out.dump());
+    }
+}
+
 /// One `giong dev` serves one binary of a workspace: a second start that asks
 /// for another one says so, and what to run. One that asks for the same is
 /// met by what runs.

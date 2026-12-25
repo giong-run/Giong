@@ -172,11 +172,13 @@ fn inside_giong(root: &Path, p: PathBuf) -> Option<PathBuf> {
 /// The nearest directory at or above `start`, in the same checkout, where
 /// `giong dev` runs or ran. Not above the checkout's own top: a git worktree
 /// is often kept inside the main checkout (`.claude/worktrees/<name>`), and
-/// a command said there is not about the main one.
+/// a command said there is not about the main one. A `.giong` that somebody
+/// else could have left there is passed by ([`ours`]).
 pub fn served_above(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let state = dir.join(".giong");
-        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+        if (state.join("dev.json").is_file() || state.join("dev.log").is_file()) && ours(dir, start)
+        {
             return Some(dir.to_path_buf());
         }
         if crate::watch::checkout_top(dir) {
@@ -186,11 +188,60 @@ pub fn served_above(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether the project at `root` may be taken for the one of `start`: it has
+/// no `.giong`, or one that is [`trusted`]. Asked of every root whose `.giong`
+/// is then read, also of one that a Cargo.toml or cargo names: whoever can
+/// leave a `.giong` above `start` can leave a Cargo.toml beside it, and cargo
+/// looks at no owner.
+pub fn ours(root: &Path, start: &Path) -> bool {
+    let state = crate::state::dir(root);
+    !crate::state::exists(&state) || trusted(&state, start)
+}
+
+/// Whether the `.giong` folder `state`, found at or above `start`, may speak for
+/// it: it belongs to this user, to root, or to whoever owns `start` (a
+/// project mounted into a container, where the user is another one). Outside
+/// a checkout the search goes up to the root of the file system, through
+/// folders where everybody may write, such as `/tmp`. The files of a
+/// stranger there would name the process and the container that `giong dev
+/// stop` stops.
+///
+/// In `start` itself the owner does not matter, unless everybody may write
+/// there: users who share a project share its `.giong`, and whoever may write
+/// in its root may change its build script too.
+#[cfg(unix)]
+fn trusted(state: &Path, start: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // A link is not followed: `crate::state` refuses it with its reason.
+    let owner = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.uid());
+    let kept = || std::fs::metadata(start).is_ok_and(|m| m.mode() & 0o002 == 0);
+    owner(state).is_some_and(|uid| speaks(uid, crate::unixproc::user(), owner(start)))
+        || (state.parent() == Some(start) && kept())
+}
+
+/// [`trusted`] by the owners alone: of the folder, of this process and of
+/// where the command was said.
+#[cfg(unix)]
+fn speaks(folder: u32, me: u32, start: Option<u32>) -> bool {
+    folder == 0 || folder == me || Some(folder) == start
+}
+
+#[cfg(not(unix))]
+fn trusted(_: &Path, _: &Path) -> bool {
+    true
+}
+
 /// The directory whose `.giong` tells of the `giong dev` of the project
 /// around `dir`: a workspace has one, at its root, for every member. With
 /// none, the project's own.
 pub fn served_from(dir: &Path) -> Option<PathBuf> {
-    served_above(dir).or_else(|| find_manifest_dir(dir))
+    served_above(dir).or_else(|| project_of(dir))
+}
+
+/// The nearest directory at or above `dir` with a Cargo.toml, unless it is
+/// not [`ours`].
+fn project_of(dir: &Path) -> Option<PathBuf> {
+    find_manifest_dir(dir).filter(|root| ours(root, dir))
 }
 
 /// What the `giong dev` of the project here wrote, if any.
@@ -200,7 +251,7 @@ pub fn dev_state() -> Option<DevState> {
 
 /// The project root of the current directory, if in one.
 pub fn project_root() -> Option<PathBuf> {
-    find_manifest_dir(&std::env::current_dir().ok()?)
+    project_of(&std::env::current_dir().ok()?)
 }
 
 /// The project root, or the current directory when not in a project.
@@ -268,13 +319,55 @@ pub fn locate(mcp_flag: Option<&str>) -> Result<Service, Failure> {
             });
         }
     }
-    Err(Failure::new(
-        Code::NO_SERVICE,
-        "no running service to ask: no --mcp, no GIONG_MCP and no giong dev running here",
-        "start the service with giong dev, or run it with GIONG_MCP=127.0.0.1:7777 and \
-         GIONG_MCP_TOKEN set and pass --mcp 127.0.0.1:7777 (the service must keep \
-         giong_mcp::start_from_env(&handle) alive)",
-    ))
+    Err(no_service())
+}
+
+/// Why there is nothing to ask. `giong dev` may well run here: after a build
+/// that failed, or before the first one serves, it has no service, and to be
+/// told to start it would send people the wrong way.
+fn no_service() -> Failure {
+    let dev = std::env::current_dir()
+        .ok()
+        .and_then(|dir| served_from(&dir))
+        .map(|root| crate::cmd::devctl::project_status(&root));
+    let (state, why) = match &dev {
+        Some((p, findings)) if p["running"] == true => (
+            p["state"].as_str().unwrap_or(""),
+            findings.first().map(|f| f.title.as_str()),
+        ),
+        _ => ("", None),
+    };
+    match state {
+        "building" | "starting" => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: giong dev runs here, but no build serves yet",
+            "giong dev wait returns once it serves: run it, then ask again",
+        ),
+        "failed" => Failure::new(
+            Code::NO_SERVICE,
+            format!(
+                "no running service to ask: giong dev runs here, but nothing serves{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
+            "giong dev status shows the errors: fix the code and save, and giong dev builds and \
+             starts it again; giong dev wait returns once it serves",
+        ),
+        // Its giong-mcp listens where that says, which dev.json does not have.
+        "serving" => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: giong dev runs here, but GIONG_MCP is set for its service, \
+             in .env or where giong dev was started",
+            "pass that address with --mcp, and set GIONG_MCP_TOKEN to the service's token; without \
+             GIONG_MCP there, giong dev sets one that this command finds by itself",
+        ),
+        _ => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: no --mcp, no GIONG_MCP and no giong dev running here",
+            "start the service with giong dev, or run it with GIONG_MCP=127.0.0.1:7777 and \
+             GIONG_MCP_TOKEN set and pass --mcp 127.0.0.1:7777 (the service must keep \
+             giong_mcp::start_from_env(&handle) alive)",
+        ),
+    }
 }
 
 impl Service {
@@ -880,6 +973,60 @@ mod tests {
         }
         std::fs::write(dir.join(".giong/dev.json"), "not json").unwrap();
         assert_eq!(DevState::read(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Outside a checkout the search for `.giong` goes up to the root, past
+    /// folders where everybody may write: what a stranger left in one is not
+    /// this project's, and the one above it is still found.
+    #[cfg(unix)]
+    #[test]
+    fn a_giong_folder_of_a_stranger_is_passed_by() {
+        let (root, me, stranger) = (0, 1000, 1001);
+        assert!(speaks(me, me, Some(me)));
+        assert!(speaks(root, me, Some(me)));
+        assert!(!speaks(stranger, me, Some(me)));
+        assert!(!speaks(stranger, me, None));
+        assert!(!speaks(stranger, root, Some(root)));
+        // The user of a container in a project mounted from outside.
+        assert!(speaks(me, root, Some(me)));
+
+        let dir = std::env::temp_dir().join(format!("giong-cli-stranger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mine = dir.join("open/mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        for at in [&dir, &dir.join("open")] {
+            std::fs::create_dir(at.join(".giong")).unwrap();
+            std::fs::write(at.join(".giong/dev.json"), "{}").unwrap();
+        }
+        assert_eq!(served_above(&mine), Some(dir.join("open")));
+        // Only root can give a folder away: elsewhere the owners above are
+        // all that is checked.
+        if crate::unixproc::user() == 0 {
+            std::os::unix::fs::chown(dir.join("open/.giong"), Some(65534), None).unwrap();
+            assert_eq!(served_above(&mine), Some(dir.clone()));
+
+            // Several users share a project: said in its root, unless everyone
+            // may leave a .giong there.
+            use std::os::unix::fs::PermissionsExt;
+            let open = dir.join("open");
+            for (mode, found) in [(0o775, &open), (0o777, &dir)] {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&open, mode).unwrap();
+                assert_eq!(served_above(&open).as_ref(), Some(found));
+                assert_eq!(served_above(&mine).as_ref(), Some(&dir));
+            }
+        }
+
+        // Nor does a Cargo.toml beside it make it this project's.
+        std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+        std::fs::write(dir.join("open/Cargo.toml"), "[workspace]\n").unwrap();
+        if crate::unixproc::user() == 0 {
+            assert_eq!(served_from(&mine), None);
+        }
+        // Without a .giong it is a project like any other.
+        std::fs::remove_dir_all(dir.join("open/.giong")).unwrap();
+        assert_eq!(served_from(&mine), Some(dir.join("open")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

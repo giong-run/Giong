@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use super::dev::{is_runner, is_service, listen_by_flag, pick_binary, unix_ms};
+use super::dev::{
+    anothers_runner, is_runner, is_service, listen_by_flag, pick_binary, runs_here, unix_ms,
+};
 use crate::args::Args;
 use crate::code::Code;
 use crate::procs;
@@ -183,7 +185,7 @@ pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
     let state = read_state(&root).unwrap_or(Value::Null);
     // A runner of an older giong does not know the request, nor the field, and
     // one with `--once` leaves it out.
-    is_runner(state["pid"].as_u64(), &state["pid_started"])
+    runs_here(&root, &state)
         && state.get("restart_taken_at").is_some()
         && (!only_failed || may_miss_a_database(&state))
         && state::create(&state::dir(&root).join(super::dev::RESTART_FILE)).is_ok()
@@ -196,8 +198,7 @@ pub fn ask_let_go(root: &Path) -> Option<LetGo> {
     let root = served_above(root)?;
     let state = read_state(&root)?;
     // As for [`ask_restart`]: a runner that knows the one request knows both.
-    let takes = is_runner(state["pid"].as_u64(), &state["pid_started"])
-        && state.get("restart_taken_at").is_some();
+    let takes = runs_here(&root, &state) && state.get("restart_taken_at").is_some();
     let request = state::dir(&root).join(super::dev::LET_GO_FILE);
     let asked =
         takes && state::replace(&request, std::process::id().to_string().as_bytes()).is_ok();
@@ -248,6 +249,36 @@ pub fn read_state(root: &Path) -> Option<Value> {
     giong_json::parse(&text).ok()
 }
 
+/// [`read_state`] for the root that cargo names for the current directory;
+/// `None` when it is not [`crate::service::ours`].
+pub(crate) fn state_here(root: &Path) -> Option<Value> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::service::ours(root, &cwd)
+        .then(|| read_state(root))
+        .flatten()
+}
+
+/// The Cargo project around the current directory, for `giong dev` and its
+/// words, which stop the processes and the containers that its `.giong`
+/// names: refused when it is not [`crate::service::ours`].
+pub(crate) fn project_here() -> Result<Project, Failure> {
+    let project = Project::here()?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if crate::service::ours(&project.root, &cwd) {
+        return Ok(project);
+    }
+    let root = project.root.display();
+    Err(Failure::new(
+        Code::NOT_A_PROJECT,
+        format!("the project here is {root}, as cargo says, and its .giong is another user's"),
+        format!(
+            "in a project that you share with that user, run giong in {root} itself, where not \
+             everyone may write (chmod o-w {root}); else move yours out of {root}, or give it a \
+             [workspace] table in a Cargo.toml of its own"
+        ),
+    ))
+}
+
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
@@ -255,17 +286,11 @@ pub fn read_state(root: &Path) -> Option<Value> {
 /// git worktree kept inside the main checkout must not stop the main one's
 /// runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Code::NOT_A_PROJECT,
-            format!("the current directory cannot be read: {e}"),
-            "run giong from inside a project",
-        )
-    })?;
-    if let Some(dir) = served_above(&cwd) {
-        return Ok(dir);
+    let served = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    match served {
+        Some(dir) => Ok(dir),
+        None => Ok(project_here()?.root),
     }
-    Ok(Project::at(&cwd)?.root)
 }
 
 /// How long after its answer a request that failed is in `dev.json`:
@@ -293,10 +318,12 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
     let pid = state["pid"].as_u64();
     // A pid counts only while it is still the process dev.json names: a
     // killed runner leaves the file behind, and its pids get reused.
-    let running = is_runner(pid, &state["pid_started"]);
-    let service_pid = state["service_pid"]
-        .as_u64()
-        .filter(|p| running && is_service(Some(*p), &state["service_started"], pid.unwrap_or(0)));
+    let anothers = anothers_runner(root, &state).is_some();
+    let running = anothers || is_runner(pid, &state["pid_started"]);
+    let service_pid = state["service_pid"].as_u64().filter(|p| {
+        // Of another user's service the system may say nothing.
+        anothers || (running && is_service(Some(*p), &state["service_started"], pid.unwrap_or(0)))
+    });
     let addresses: Vec<String> = state["addresses"]
         .as_array()
         .or_else(|| state["listen"].as_array())
@@ -427,7 +454,7 @@ fn unsafe_entry(e: &procs::Entry) -> Finding {
             e.name, e.engine
         ),
     )
-    .detail("giong only runs docker or podman, on a plain container name")
+    .detail("giong only runs docker or podman, on a container that giong db up named")
     .fix("remove the entry from .giong/processes.json (giong db up writes valid ones)")
 }
 
@@ -670,7 +697,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
     };
     let started = Instant::now();
     let state = read_state(&root).unwrap_or(Value::Null);
-    if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+    if !runs_here(&root, &state) {
         return Err(not_running(format!(
             "giong dev does not run in {}, so there is no build to wait for",
             root.display()
@@ -694,7 +721,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
     })?;
     loop {
         let state = read_state(&root).unwrap_or(Value::Null);
-        if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+        if !runs_here(&root, &state) {
             return Err(not_running(format!(
                 "giong dev stopped in {} before the build of the files served",
                 root.display()
@@ -979,7 +1006,7 @@ pub fn stop(args: &Args) -> Result<Report, Failure> {
     for root in &roots {
         stop_project(root, &mut report, &mut stopped);
     }
-    if stopped.is_empty() {
+    if stopped.is_empty() && report.ok() {
         report.line(if args.has("all") {
             "Nothing to stop: no giong dev runs on this machine.".to_string()
         } else {
@@ -996,6 +1023,22 @@ pub fn stop(args: &Args) -> Result<Report, Failure> {
 fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let state_dir = root.join(".giong");
     let state = read_state(root).unwrap_or(Value::Null);
+    if let Some(pid) = anothers_runner(root, &state) {
+        // Its database containers are in use too.
+        report.push(
+            Finding::new(
+                Code::DEV_RUNNING,
+                Severity::Error,
+                format!(
+                    "the giong dev that runs in {} is another user's (pid {pid}): it was not \
+                     stopped",
+                    root.display()
+                ),
+            )
+            .fix("whoever started it stops it, with giong dev stop in that project"),
+        );
+        return;
+    }
     let pid = state["pid"].as_u64();
     let started = &state["pid_started"];
     let runs = |pid: u64| is_runner(Some(pid), started);
@@ -1211,7 +1254,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
              to keep it running and rebuilding",
         ));
     }
-    let project = Project::here()?;
+    let project = project_here()?;
     let root = project.root.clone();
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);
@@ -1249,7 +1292,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     state::ensure(&root).map_err(cannot)?;
     let log = state::create(&log_path).map_err(cannot)?;
     let err = log.try_clone().map_err(cannot)?;
-    let exe = std::env::current_exe().map_err(|e| {
+    let exe = crate::project::this_giong().map_err(|e| {
         Failure::new(
             Code::USAGE,
             format!("giong cannot find itself: {e}"),
@@ -1674,15 +1717,7 @@ fn netstat_listeners(text: &str, port: u16) -> Vec<u32> {
 fn linux_port_owner(port: u16) -> Option<(u32, String)> {
     let pid = *linux_listeners(port).first()?;
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let mut text = String::from_utf8_lossy(&cmdline)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.chars().count() > 100 {
-        text = text.chars().take(100).collect::<String>() + "...";
-    }
-    Some((pid, text))
+    Some((pid, command_line(&cmdline)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1725,6 +1760,22 @@ fn linux_listeners(port: u16) -> Vec<u32> {
         .collect();
     crate::order::sort(&mut pids);
     pids
+}
+
+/// `/proc/PID/cmdline` as a part of a sentence: the words of the command, cut
+/// after 100 characters. A script given on the command line has lines of its
+/// own, and no control character of another program reaches the terminal.
+#[cfg(target_os = "linux")]
+fn command_line(cmdline: &[u8]) -> String {
+    let text = String::from_utf8_lossy(cmdline)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.chars().count() > 100 {
+        return text.chars().take(100).collect::<String>() + "...";
+    }
+    text
 }
 
 /// The project whose `giong dev`, or its service, is process `pid`.
@@ -2197,5 +2248,19 @@ mod tests {
         }
         let (pid, _) = port_owner(port).expect("this process listens");
         assert_eq!(pid, std::process::id());
+    }
+
+    /// `python3 -c` with a script of several lines, and a command that would
+    /// clear the terminal it is shown on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_that_holds_a_port_is_told_on_one_line() {
+        assert_eq!(
+            command_line(b"python3\0-c\0\nimport socket\ns = 1\0"),
+            "python3 -c import socket s = 1"
+        );
+        assert_eq!(command_line(b"x\0\x1b[2Jy\0"), "x [2Jy");
+        assert_eq!(command_line(&[b'a'; 300]).len(), 103);
+        assert_eq!(command_line(b""), "");
     }
 }

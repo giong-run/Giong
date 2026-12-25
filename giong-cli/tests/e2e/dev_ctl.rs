@@ -963,6 +963,243 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     out.expect_code(0);
 }
 
+/// The same in a workspace: `giong db up` is said in the member whose database
+/// it is, and the one `giong dev` of the workspace is at its root. The
+/// container was not in `giong dev status`, and `giong dev stop` left it
+/// running.
+#[cfg(unix)]
+#[test]
+fn a_members_database_stops_and_starts_with_the_workspaces_dev() {
+    if !toolchain("a_members_database_stops_and_starts_with_the_workspaces_dev") {
+        return;
+    }
+    let dir = TempDir::new("devctl-member-db");
+    members_database(&dir, "svc/api", "");
+    // A member need not lie below the root: it names its workspace then.
+    let dir = TempDir::new("devctl-beside-db");
+    let beside = TempDir::new("devctl-beside-api");
+    let root = format!("workspace = \"{}\"\n", dir.path().display());
+    members_database(&dir, &beside.path().display().to_string(), &root);
+}
+
+/// The database of the member at `api` of the workspace in `dir`.
+#[cfg(unix)]
+fn members_database(dir: &TempDir, api: &str, workspace: &str) {
+    dir.write(
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = [\"{api}\"]\n"),
+    );
+    dir.write(
+        &format!("{api}/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{workspace}\n\
+             [package.metadata.e2e]\ngiong-redis = \"1\"\n"
+        ),
+    );
+    dir.write(&format!("{api}/src/main.rs"), SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(dir);
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let port = free_port();
+    let with_docker = |run: Run| {
+        run.env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+    };
+    let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+    // The database answers on its port once giong db up has recorded it.
+    let (redis, db_json) = (free_port(), dir.join(api).join(".giong/db.json"));
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", redis)).unwrap()
+    });
+    let db = |words: &[&str]| {
+        let run = giong(["db", "--json"].iter().chain(words))
+            .dir(dir.join(api))
+            .env("GIONG_HOME", dir.join("home"));
+        let out = with_docker(run).timeout(Duration::from_secs(120)).run();
+        out.expect_code(0);
+    };
+    db(&["up", "--port", &redis.to_string()]);
+    let _redis = listener.join().unwrap();
+
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    let listed = &v["data"]["processes"][0];
+    assert_eq!(listed["dir"], api, "{v:#}");
+    let out = with_docker(dev(dir, &["stop"], port)).run();
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["kind"], "db", "{}", out.dump());
+    assert!(calls().contains("\nstop giong-api-redis-"), "{}", calls());
+
+    let out = with_docker(dev(dir, &["--background"], port)).run();
+    out.expect_code(0);
+    assert_eq!(calls().matches("\nstart ").count(), 1, "{}", calls());
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+
+    db(&["down"]);
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+}
+
+/// Users who share a project can meet the giong dev of another one. The system
+/// tells less of it, but it runs: it was taken for one that had been killed,
+/// and `giong dev stop` deleted its state.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_users_giong_dev_runs_and_is_left_alone() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = TempDir::new("devctl-anothers");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    );
+    dir.write("src/main.rs", "fn main() {}\n");
+    // This process is the runner.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let mut after_name = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
+    let started = after_name.nth(19).unwrap().to_string();
+    let pid = std::process::id();
+    let port = free_port();
+    dir.write(
+        ".giong/dev.json",
+        &format!(
+            "{{\"pid\": {pid}, \"pid_started\": \"{started}\", \"synced_at\": null, \
+             \"addresses\": [\"127.0.0.1:{port}\"], \"build\": {{\"state\": \"ok\"}}}}\n"
+        ),
+    );
+    // Whoever may write in the project may delete the file.
+    for shared in [".", ".giong"] {
+        let mode = std::fs::Permissions::from_mode(0o777);
+        std::fs::set_permissions(dir.join(shared), mode).unwrap();
+    }
+    let exe = dir.join("giong");
+    std::fs::copy(GIONG, &exe).unwrap();
+    let run = |words: &[&str]| {
+        std::process::Command::new(&exe)
+            .args(words)
+            .arg("--json")
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .uid(65534)
+            .output()
+    };
+    let status = match run(&["dev", "status"]) {
+        Ok(out) => giong_json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap(),
+        Err(e) => {
+            eprintln!("skipped: only root can run a program as another user: {e}");
+            return;
+        }
+    };
+    assert_eq!(status["data"]["running"], true, "{status:#}");
+    let out = run(&["dev", "stop"]).unwrap();
+    let v = giong_json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v:#}");
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5022", "{v:#}");
+    let title = v["findings"][0]["title"].as_str().unwrap();
+    assert!(title.contains("is another user's"), "{title}");
+    assert!(dir.join(".giong/dev.json").exists());
+}
+
+/// Outside a checkout the folders above may be anybody's, and whoever leaves
+/// a `.giong` in one can leave a Cargo.toml beside it: cargo then names that
+/// folder as the project, or as the workspace of the package. Its files would
+/// say what `giong dev stop` stops.
+#[cfg(unix)]
+#[test]
+fn a_project_above_with_a_strangers_giong_folder_is_refused() {
+    let name = "a_project_above_with_a_strangers_giong_folder_is_refused";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = TempDir::new("devctl-stranger");
+    dir.write(
+        "open/.giong/dev.json",
+        "{\"mcp_socket\": \"/nowhere/mcp.sock\"}\n",
+    );
+    dir.write(
+        "open/.giong/processes.json",
+        "{\"processes\": [{\"kind\": \"db\", \"name\": \"giong-mine-postgres-3fa2c1\", \
+         \"engine\": \"docker\"}]}\n",
+    );
+    if let Err(e) = std::os::unix::fs::chown(dir.join("open/.giong"), Some(65534), None) {
+        eprintln!("skipped: only root can give a folder away: {e}");
+        return;
+    }
+    std::fs::create_dir_all(dir.join("open/work")).unwrap();
+    let fake = dir.join("fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let run_in = |at: &str, words: &[&str]| {
+        giong(words.iter().copied())
+            .arg("--json")
+            .dir(dir.join(at))
+            .env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("GIONG_MCP")
+            .env_remove("LISTEN")
+            .timeout(Duration::from_secs(300))
+            .run()
+    };
+    let run = |words: &[&str]| run_in("open/work", words);
+    let refused_in = |at: &str, words: &[&str]| {
+        let out = run_in(at, words);
+        let error = &out.report("dev")["error"];
+        assert_eq!(error["code"], "GIONG-E5001", "{}", out.dump());
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(message.contains("another user"), "{}", out.dump());
+        let fix = error["fix"].as_str().unwrap_or("");
+        assert!(fix.contains("chmod o-w "), "{}", out.dump());
+        let calls = std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+        assert!(!calls.contains("stop "), "{calls}");
+    };
+    let refused = |words: &[&str]| refused_in("open/work", words);
+
+    dir.write("open/Cargo.toml", "[workspace]\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "status"]);
+    let out = run(&["routes"]);
+    let v = out.report("routes");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+
+    dir.write("open/Cargo.toml", "[workspace]\nmembers = [\"work\"]\n");
+    dir.write(
+        "open/work/Cargo.toml",
+        "[package]\nname = \"work\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("open/work/src/main.rs", "fn main() {}\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "--once"]);
+    let out = run(&["dev", "--background"]);
+    run(&["dev", "stop", "--all"]);
+    let v = out.report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5001", "{}", out.dump());
+
+    // A project that several users share has the .giong of the first of them:
+    // it counts for a command said in the root, unless everyone may write
+    // there. What the message says to do is what helps.
+    let open_to = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(dir.join("open"), mode).unwrap();
+    };
+    open_to(0o777);
+    refused_in("open", &["dev", "status"]);
+    refused_in("open", &["dev", "--once"]);
+    open_to(0o775);
+    let v = run_in("open", &["dev", "status"]).report("dev");
+    assert_eq!(v["data"]["running"], false, "{v:#}");
+    let v = run_in("open", &["dev", "wait"]).report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{v:#}");
+
+    // Without a .giong the workspace is one like any other.
+    std::fs::remove_dir_all(dir.join("open/.giong")).unwrap();
+    run(&["dev", "stop"]).expect_code(0);
+}
+
 /// A coding agent's git worktree inside the main checkout
 /// (`.claude/worktrees/<name>`): what is saved there is no change to the main
 /// project, and `giong dev`'s words said there are about the worktree, so its
@@ -2044,6 +2281,25 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert_eq!(v["data"]["state"], "failed", "{}", out.dump());
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+    // A command that asks the service says that giong dev runs and why it has
+    // none to ask, not that giong dev has to be started.
+    let routes_say = |why: &str| {
+        let out = giong(["routes", "--json"])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("GIONG_MCP")
+            .run();
+        let v = out.report("routes");
+        assert_eq!(out.code(), 2, "{}", out.dump());
+        assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+        let message = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("giong dev runs here") && message.contains(why),
+            "{}",
+            out.dump()
+        );
+    };
+    routes_say("the build failed");
 
     // Fixed: it serves again.
     dir.write("src/main.rs", &service_saying("dev-wait-4"));
@@ -2056,6 +2312,13 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     out.expect_code(0);
     assert_eq!(out.report("dev")["data"]["state"], "serving");
     assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+
+    // As .env.example offers it: the service then has no socket of giong dev.
+    dir.write(".env", "GIONG_MCP=127.0.0.1:7777\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    assert_eq!(out.report("dev")["data"]["state"], "serving");
+    routes_say("GIONG_MCP is set for its service");
 }
 
 /// A service that takes giong dev's sockets as giong does (the protocol is in
