@@ -665,7 +665,7 @@ mod tests {
         (child, under)
     }
 
-    /// Killed, and a zombie at most until init reaps it.
+    /// Killed, and at most a zombie until init reaps it (X while it does).
     #[cfg(unix)]
     fn gone(pid: u32) -> bool {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -677,7 +677,7 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-            || state.as_deref() == Some("Z")
+            || matches!(state.as_deref(), Some("Z" | "X"))
     }
 
     #[cfg(unix)]
