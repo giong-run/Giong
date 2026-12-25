@@ -109,7 +109,7 @@ pub(crate) fn give(buf: Vec<u8>) {
 /// The runtime's memory limit is near, or the process or the machine has
 /// little left.
 fn memory_is_short() -> bool {
-    memlimit::stage() != MemoryStage::Normal || memory::low(memory::auto_reserve())
+    memlimit::stage() != MemoryStage::Normal || memory::low(memory::AUTO)
 }
 
 /// Frees what is kept.
