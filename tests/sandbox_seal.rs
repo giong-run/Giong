@@ -406,6 +406,41 @@ fn sealing_a_required_sandbox_needs_every_layer() {
     run_case("require", &[]);
 }
 
+/// A free port of 127.0.0.1 and the socket that holds it: until that is
+/// dropped the kernel gives the port to no other process, neither for port 0
+/// nor for a connection. It never listens, so a listener that names the port
+/// can still bind it (both set `SO_REUSEADDR`).
+#[cfg(feature = "unstable-grants")]
+fn held_port() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: plain socket calls; the descriptor is new and ours, and each
+    // pointer is to a live value of the length passed.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(fd);
+        let fd = socket.as_raw_fd();
+        let on: libc::c_int = 1;
+        let r = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&raw const on).cast(),
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        );
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        let r = libc::bind(fd, (&raw const addr).cast(), len);
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        let r = libc::getsockname(fd, (&raw mut addr).cast(), &mut len);
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        (socket, u16::from_be(addr.sin_port))
+    }
+}
+
 /// An effect manifest: outside its directories nothing by path (as
 /// `FileAccess::None`), a directory read only, one read and write, and one
 /// TCP port to listen on and connect to. Where Landlock covers every thread,
@@ -420,11 +455,7 @@ fn case_manifest() {
     std::fs::create_dir_all(&ro).unwrap();
     std::fs::create_dir_all(&rw).unwrap();
     std::fs::write(ro.join("data.txt"), b"seed").unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_held, port) = held_port();
     let manifest = Grant::builder("service")
         .files(&ro, Access::ReadOnly)
         .files(&rw, Access::ReadWrite)
