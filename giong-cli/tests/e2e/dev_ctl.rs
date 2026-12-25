@@ -1156,6 +1156,40 @@ fn a_worktree_is_served_on_a_free_port() {
     assert!(said(&log.replace(r"\\", r"\")), "{log}");
 }
 
+/// `git clean -fdx` deletes `.giong` with everything else that git ignores.
+/// `giong dev status` said that nothing runs, and nothing could stop the runner
+/// that served on.
+#[test]
+fn a_runner_whose_state_was_deleted_is_found_again() {
+    if !has_command("dev") || !toolchain("a_runner_whose_state_was_deleted_is_found_again") {
+        return;
+    }
+    let dir = project("devctl-cleaned");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    let before = status(&dir, port);
+    for gone in [".giong", "target"] {
+        std::fs::remove_dir_all(dir.join(gone)).unwrap();
+    }
+    wait_for("the runner to be found", Duration::from_secs(60), || {
+        status(&dir, port)["data"]["running"] == true
+    });
+    let v = status(&dir, port);
+    for same in ["pid", "service_pid"] {
+        assert_eq!(v["data"][same], before["data"][same], "{v:#}");
+    }
+    assert!(answers(port));
+
+    dir.write("src/main.rs", &service_saying("cleaned-up"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("cleaned-up"));
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert!(!answers(port));
+}
+
 /// A project deleted while `giong dev` runs, as an agent's worktree is once
 /// its work is merged: the runner stops the service, gives the port back and
 /// leaves, since no `giong dev stop` can name it any more. Unix only: Windows

@@ -542,6 +542,8 @@ struct Dev {
     warm: Option<warm::Warm>,
     /// Since when the project's directory is missing ([`Dev::project_deleted`]).
     missing_since: Option<Instant>,
+    /// The same of its `.giong` ([`Dev::keep_state`]).
+    stateless_since: Option<Instant>,
     /// What changed and has no build yet: a newer save gave its build up.
     unbuilt: Vec<PathBuf>,
     /// From when to when the last start took, by the system's clock.
@@ -837,6 +839,7 @@ impl Dev {
             warm: (args.has("warm") && !args.has("once"))
                 .then(|| warm::Warm::new(&project.root, project.settings_here())),
             missing_since: None,
+            stateless_since: None,
             unbuilt: Vec::new(),
             given_up: 0,
             deps_built: false,
@@ -1152,6 +1155,7 @@ impl Dev {
                 std::thread::sleep(watch::POLL);
                 continue;
             }
+            self.keep_state();
             self.reap();
             self.check_current();
             self.make_way_if_asked();
@@ -1727,6 +1731,42 @@ impl Dev {
                 .status();
         }
         true
+    }
+
+    /// Writes `.giong` again when it was deleted under the runner, by `git
+    /// clean -fdx` for one: `giong dev status` and `stop` said that nothing
+    /// runs, and a second `giong dev` was refused its port. Not at once, nor
+    /// while something else is missing: a project that is being deleted must
+    /// not get a new directory.
+    fn keep_state(&mut self) {
+        let root = &self.project.root;
+        let dir = state::dir(root);
+        if state::exists(&dir.join("dev.json")) {
+            self.stateless_since = None;
+            return;
+        }
+        let since = *self.stateless_since.get_or_insert_with(Instant::now);
+        let half = !self.exe.as_ref().is_some_and(|exe| exe.is_file())
+            && fs::symlink_metadata(&self.project.target_dir).is_ok();
+        if since.elapsed() < DELETED_AFTER || half || !root.join("Cargo.toml").is_file() {
+            return;
+        }
+        // Not its parents, as `state::ensure` would.
+        let _ = fs::create_dir(&dir);
+        let Ok(log) = DevLog::create(&self.log_path, LOG_CAP) else {
+            return;
+        };
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) = log;
+        if let Some(s) = self.current.as_mut().filter(|s| !s.mcp.exists()) {
+            // Its socket went too. The next start has one again.
+            s.mcp = PathBuf::new();
+        }
+        self.write_state();
+        self.say(
+            "note",
+            ".giong was deleted while giong dev runs: written again".into(),
+            json!({}),
+        );
     }
 
     /// Builds, and restarts if the build worked, unless the build is the
