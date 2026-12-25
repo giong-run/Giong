@@ -19,7 +19,19 @@ use std::time::{Duration, Instant};
 
 const ITERATIONS: u64 = 300_000;
 
-fn race(spin: bool) -> u64 {
+/// Where the task that is woken waits.
+#[derive(Clone, Copy, PartialEq)]
+enum In {
+    /// In a future of its own.
+    Task,
+    /// In the body of a [`giong::task::Scope`] with a child: the scope has
+    /// a waker, and a flag, for each of the two.
+    ScopeBody,
+    /// In that child.
+    ScopeChild,
+}
+
+fn race(spin: bool, place: In) -> u64 {
     let event = Arc::new(AtomicU64::new(0));
     let seen = Arc::new(AtomicU64::new(0));
     let slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -94,7 +106,7 @@ fn race(spin: bool) -> u64 {
     builder
         .block_on(async move {
             let mut registered = false;
-            poll_fn(|cx| {
+            let waits = poll_fn(move |cx| {
                 if !registered {
                     registered = true;
                     *slot.lock().unwrap() = Some(cx.waker().clone());
@@ -110,8 +122,26 @@ fn race(spin: bool) -> u64 {
                 } else {
                     Poll::Pending
                 }
-            })
-            .await
+            });
+            if place == In::Task {
+                return waits.await;
+            }
+            let scope = giong::task::Scope::new();
+            if place == In::ScopeChild {
+                drop(scope.spawn(async {
+                    waits.await;
+                    Ok(())
+                }));
+                scope.run(async { Ok(()) }).await.unwrap();
+            } else {
+                drop(scope.spawn(std::future::pending::<std::io::Result<()>>()));
+                let body = async {
+                    waits.await;
+                    scope.cancel();
+                    Ok(())
+                };
+                let _: Result<(), _> = scope.run(body).await;
+            }
         })
         .unwrap();
     waker_thread.join().unwrap()
@@ -120,13 +150,25 @@ fn race(spin: bool) -> u64 {
 #[test]
 #[ignore = "takes about 10 seconds; run with --ignored"]
 fn no_wake_up_is_lost_while_parked() {
-    assert_eq!(race(false), 0, "wake-ups lost");
+    assert_eq!(race(false, In::Task), 0, "wake-ups lost");
 }
 
 #[test]
 #[ignore = "takes about 10 seconds; run with --ignored"]
 fn no_wake_up_is_lost_while_spinning() {
-    assert_eq!(race(true), 0, "wake-ups lost");
+    assert_eq!(race(true, In::Task), 0, "wake-ups lost");
+}
+
+#[test]
+#[ignore = "takes about 10 seconds; run with --ignored"]
+fn no_wake_up_of_a_scope_body_is_lost() {
+    assert_eq!(race(true, In::ScopeBody), 0, "wake-ups lost");
+}
+
+#[test]
+#[ignore = "takes about 10 seconds; run with --ignored"]
+fn no_wake_up_of_a_scope_child_is_lost() {
+    assert_eq!(race(true, In::ScopeChild), 0, "wake-ups lost");
 }
 
 /// A job for any worker, queued at a random moment while the only worker is
