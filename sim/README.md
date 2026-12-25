@@ -17,7 +17,7 @@ cd sim && cargo test --release
 
 A test binary that links `giong-sim` defines the libc functions the runtime
 calls (`socket`, `connect`, `send`, `recv`, `recvmmsg`, `sendmmsg`,
-`epoll_wait`, `eventfd`, `clock_gettime`, `nanosleep`, `futex` through
+`epoll_wait`, `poll`, `eventfd`, `clock_gettime`, `nanosleep`, `futex` through
 `syscall`, `getrandom`, `pthread_create`, `openat`, `pread64` and more), and
 the dynamic linker prefers the executable's symbols to libc's. Inside `Sim::run`:
 
