@@ -139,6 +139,10 @@ impl Client {
         let mut stderr = self.child.stderr.take().unwrap();
         stderr.read_to_string(&mut log).unwrap();
         assert!(self.child.wait().unwrap().success(), "{log}");
+        // Where io_uring is blocked, such as in Docker, the runtime says so.
+        if log.starts_with("giong: running on the epoll driver") {
+            log = log.split_once('\n').unwrap().1.to_owned();
+        }
         (rest, log)
     }
 }
