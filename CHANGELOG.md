@@ -8,6 +8,42 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+This release closes four security holes: take it soon if you serve HTTP/2 or HTTP/3, or use the
+`Cluster` of `giong-redis`. Over HTTP/2, in every release since 1.0.0, 16 KiB of request trailers
+could cost a worker up to 40 ms, so about 400 KB/s from one client kept it busy; it takes 0.2 ms
+now. Over HTTP/3, one UDP packet with a forged source address was enough for a request to count
+as coming from that address, in every release since 1.3.0, so an allow list, `RateLimit` by
+address or a log took the wrong one; now it counts only once the client has shown that it
+receives there. Also since 1.3.0, a client that reset streams a handler had not read to the end
+got their bytes back twice, and could so have one connection hold 180 MiB of unread data in the
+server, where the limit is 8 MiB; over HTTP/3 this takes a handler that streams request bodies.
+The Redis client followed a redirection to whatever address its text named, and sent the password
+there, so whoever could have a script run on the client's connection could learn the password;
+now it goes only to a node that the cluster itself lists. New is that a `giong-http` server gets
+its own certificates: with the `acme` feature, off by default, it orders them from Let's Encrypt,
+or any authority that speaks ACME, and renews them without a restart, for HTTP/1.1 and HTTP/2,
+not for wildcard names or HTTP/3. CI tests it against Pebble, Let's Encrypt's own test authority;
+it has not ordered from the production servers yet. A container's memory limit that changes while
+the server runs, as when a Kubernetes pod is resized in place, now counts within a tenth of a
+second; it was read once at the start, so a server whose limit was lowered went on taking work
+until the kernel killed it. An idle HTTP/2 connection parks, as HTTP/1.1 ones do: with 8,000 of
+them on io_uring each takes 613 bytes, process and kernel together, the socket itself not
+counted, instead of 3,297, or 2,686 once it had been silent for half a minute (epoll: 731 instead
+of 2,724). The price is CPU: about 20 µs more for a request that ends a pause of more than about
+nine seconds, and 0.2% to 0.7% more instructions on a busy connection. An idle HTTP/3 connection
+takes 33.2 KB instead of 35.6, and 16.1 KB instead of 30.8 on Gióng's own QUIC engine, which is
+not the default. A `giong-quic` server whose 1,024 places for new connections are all taken turns
+a client away for 5 to 7 µs of CPU time instead of 119 to 246. At such a server, forged source
+addresses no longer hide who holds those places. The code a peer closes a QUIC connection with is
+no longer lost when a stateless reset arrives right behind it. In a sandbox, a blocking socket
+read with a timeout inside `spawn_blocking` no longer fails once with `Interrupted`. The build
+store no longer skips a project now and then when its build directory is reached through a
+symlink. Published comparisons that were not fair to the other side are measured again:
+`giong-mysql` does 1.6 times the statements of mysql_async on one row by key, and 4 times those
+of SQLx, not 5.1; `giong-postgres` 3.1 times those of tokio-postgres with a pool, not 3.3; and a
+clean debug build takes 9.0 s against 12.3 for axum's, not 7.4 against 18.8. The rest is tests
+and CI.
+
 ## [1.6.37] - 2026-12-24
 
 This release fixes three faults of `giong-quic` servers, HTTP/3 included, two of them security
