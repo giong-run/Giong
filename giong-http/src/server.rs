@@ -1997,7 +1997,7 @@ impl Server {
         if let Some(parking) = handing_over {
             let wait = poll_fn(|cx| {
                 // Slots are given back as connections close or are sent.
-                slots.waiter.set(Some(cx.waker().clone()));
+                slots.waiting.add(cx.waker());
                 match parking.poll_handed_over(cx.waker()) {
                     // Requests being answered: their connections follow.
                     Poll::Ready(true) if slots.open.get() > slots.staying.get() => Poll::Pending,
@@ -2113,7 +2113,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
 struct Slots {
     open: Cell<usize>,
     max: usize,
-    waiter: Cell<Option<Waker>>,
+    waiting: Waiting,
     /// Per place: the connection's socket, and when it last became idle.
     places: RefCell<Vec<Place>>,
     /// A bit per place: a connection is in it.
@@ -2136,6 +2136,33 @@ struct Slots {
     /// [`Slot::stays`]).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     staying: Cell<usize>,
+}
+
+/// The tasks that wait for a change in [`Slots`]: the accept loop, and those
+/// that take connections over from an older process.
+#[derive(Default)]
+struct Waiting(RefCell<Vec<Waker>>);
+
+impl Waiting {
+    fn add(&self, waker: &Waker) {
+        let mut waiting = self.0.borrow_mut();
+        if !waiting.iter().any(|w| w.will_wake(waker)) {
+            waiting.push(waker.clone());
+        }
+    }
+
+    /// Wakes them all: each looks again whether it can go on, and waits
+    /// again if not.
+    fn wake(&self) {
+        let waiting = self.0.borrow().len();
+        for _ in 0..waiting {
+            // Not under the borrow.
+            let waker = self.0.borrow_mut().pop();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
 }
 
 /// The counts behind `Server::max_connections_per_ip`, in [`Slots`].
@@ -2185,7 +2212,7 @@ impl Slots {
         Self {
             open: Cell::new(0),
             max,
-            waiter: Cell::new(None),
+            waiting: Waiting::default(),
             places: RefCell::new(Vec::new()),
             used: RefCell::new(Vec::new()),
             idle: RefCell::new(Vec::new()),
@@ -2227,7 +2254,7 @@ impl Slots {
         poll_fn(|cx| match self.try_take() {
             Some(slot) => Poll::Ready(slot),
             None => {
-                self.waiter.set(Some(cx.waker().clone()));
+                self.waiting.add(cx.waker());
                 if evict && self.evicting.get() == 0 {
                     self.evict_one();
                 }
@@ -2377,9 +2404,7 @@ impl Slot {
         let slots = &*self.slots;
         slots.idle.borrow_mut()[place / 64] |= 1u64 << (place % 64);
         if slots.full() {
-            if let Some(waker) = slots.waiter.take() {
-                waker.wake();
-            }
+            slots.waiting.wake();
         }
     }
 
@@ -2427,9 +2452,7 @@ impl Slot {
             slots.next_idle.set(order.wrapping_add(1));
             slots.places.borrow_mut()[place].since = order;
             if slots.full() {
-                if let Some(waker) = slots.waiter.take() {
-                    waker.wake();
-                }
+                slots.waiting.wake();
             }
         }
     }
@@ -2455,9 +2478,7 @@ impl Slot {
         if !self.stays.replace(true) {
             let slots = &*self.slots;
             slots.staying.set(slots.staying.get() + 1);
-            if let Some(waker) = slots.waiter.take() {
-                waker.wake();
-            }
+            slots.waiting.wake();
         }
     }
 
@@ -2539,9 +2560,7 @@ impl Drop for Slot {
         if self.stays.get() {
             slots.staying.set(slots.staying.get() - 1);
         }
-        if let Some(waker) = slots.waiter.take() {
-            waker.wake();
-        }
+        slots.waiting.wake();
     }
 }
 
@@ -5219,6 +5238,27 @@ mod tests {
             (cleared.is_err(), handed_back().is_none())
         });
         assert_eq!(leftover, (true, true));
+    }
+
+    /// The accept loop and a hand-over can wait for a slot at once: each gets
+    /// one as they come free, whichever began to wait last.
+    #[test]
+    fn everyone_who_waits_for_a_slot_gets_one() {
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let held = [slots.take(false).await, slots.take(false).await];
+            let wait = |slots: Rc<Slots>| giong::spawn(async move { slots.take(false).await });
+            let first = wait(slots.clone());
+            giong::yield_now().await;
+            let second = wait(slots.clone());
+            giong::yield_now().await;
+            drop(held);
+            for taken in [first, second] {
+                let taken = giong::time::timeout(Duration::from_secs(20), taken).await;
+                taken.expect("a slot").expect("taken");
+            }
+            assert_eq!(slots.open.get(), 0);
+        });
     }
 
     /// A connection's place in the accept loop's bookkeeping follows the
