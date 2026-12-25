@@ -614,6 +614,10 @@
 # a list has nothing to drop as the block goes. Measured by CI on the change
 # (run of 82956109) and the same on a 4-vCPU cloud VM (Linux 6.18).
 #   oneshot: io_uring and epoll 190.1 -> 172.1 (-9.5%)
+# The h2 rows start from what main measures (07cb7bfa, the same VM, 3 rounds):
+# since they were set, parking added 0.2% to 0.7% to a busy connection
+# (changelog of 1.6.38, bench/results/h2-park/) and #1189 a little.
+#   h2: io_uring 24238.6 -> 24376.3 (+0.6%), epoll 24850.2 -> 25037.7 (+0.8%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
@@ -639,7 +643,7 @@ io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
 io_uring,http1-client,instructions,16140.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24238.6,1
+io_uring,h2,instructions,24376.3,1
 io_uring,h2,allocations,13.001,1
 io_uring,h2-streams,instructions,197001.5,0.5
 io_uring,h2-streams,allocations,130.004,0.5
@@ -689,7 +693,7 @@ epoll,http1-browser,instructions,14272.6,1
 epoll,http1-browser,allocations,0.000,1
 epoll,http1-client,instructions,16795.2,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,24850.2,1
+epoll,h2,instructions,25037.7,1
 epoll,h2,allocations,13.000,1
 epoll,h2-streams,instructions,197566.8,0.5
 epoll,h2-streams,allocations,130.004,0.5
