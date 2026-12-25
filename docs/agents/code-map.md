@@ -73,4 +73,5 @@ unless the task is about benchmarks.
 | `src/observe/hang.rs` | `Builder::hang_guard`: the thread that reads each worker's pulse, the JSON line on stderr (`GIONG-E0027`), `Handle::hangs()` |
 | `src/observe/waits.rs` | `Builder::wait_guard`: the list of queued `giong::sync` waits, the thread that reads it and finds why one does not end, the JSON line on stderr (`GIONG-E0029`), `Handle::stuck_waits()`; the tag of worker and task that `Mutex` keeps of its last owner |
 | `src/observe/memory.rs` | `Builder::memory_limit`: the thread that reads the cgroup's working set and PSI pressure, the stages (`MemoryStage`), `Handle::memory()`; giong-http acts on the stages in `giong-http/src/memlimit.rs` |
+| `src/observe/files.rs` | files read again and again (`/proc/self/stat`, cgroup limits), kept open for a process that `sandbox::seal` lets open none; the number of open descriptors |
 | `tests/` | integration tests, one file per area; `tests/cancel.rs` for dropped operations |

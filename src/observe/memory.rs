@@ -39,10 +39,12 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use super::files::keep_file;
 use crate::error::{Code, Error};
 use crate::runtime::RuntimeShared;
 
@@ -701,43 +703,19 @@ fn cgroup_files(v2: bool) -> (&'static [&'static str], &'static str) {
     }
 }
 
-/// What [`keep_files`] opened, by path.
-static KEPT: OnceLock<Vec<(PathBuf, File)>> = OnceLock::new();
-
-/// Opens the files that say how much memory the process may use and does
-/// use, and keeps them for [`memory_file`]: `sandbox::seal` calls it before
-/// it takes away the right to open them.
-pub(crate) fn keep_files() {
-    #[cfg(target_os = "linux")]
-    KEPT.get_or_init(|| {
-        let own = Path::new("/proc/self/cgroup");
-        let mut paths = vec![own.to_path_buf(), PathBuf::from("/proc/meminfo")];
-        let own = std::fs::read_to_string(own).unwrap_or_default();
-        for (dir, v2) in cgroup_dirs(Path::new("/sys/fs/cgroup"), &own) {
-            let (limits, usage) = cgroup_files(v2);
-            let names = limits.iter().chain([&usage, &"memory.stat"]);
-            paths.extend(names.map(|name| dir.join(name)));
-        }
-        let open = |path: PathBuf| File::open(&path).ok().map(|file| (path, file));
-        paths.into_iter().filter_map(open).collect()
-    });
-}
-
-/// Opens `path`, one of the files that say how much memory the process may
-/// use and does use (`/proc/meminfo`, `/proc/self/cgroup` and its cgroups'
-/// files), also in a sealed sandbox that lets no file be opened: there it is
-/// another descriptor for the one [`keep_files`] opened. Those share a file
-/// position and the text the kernel made for the last read at offset 0, so
-/// read by offset (`read_at`), with a buffer that holds the whole at once.
-/// For giong-http, whose server may start after the seal; not part of the
-/// API.
-#[doc(hidden)]
-pub fn memory_file(path: &Path) -> io::Result<File> {
-    File::open(path).or_else(|e| {
-        let mut kept = KEPT.get().into_iter().flatten();
-        let kept = kept.find(|(at, _)| at == path);
-        kept.map_or(Err(e), |(_, file)| file.try_clone())
-    })
+/// Keeps the files that say how much memory the process may use and does use
+/// open, for a server that starts after `sandbox::seal`.
+#[cfg(target_os = "linux")]
+pub(super) fn keep_files() {
+    let own = Path::new("/proc/self/cgroup");
+    keep_file(own);
+    keep_file(Path::new("/proc/meminfo"));
+    let own = std::fs::read_to_string(own).unwrap_or_default();
+    for (dir, v2) in cgroup_dirs(Path::new("/sys/fs/cgroup"), &own) {
+        let (limits, usage) = cgroup_files(v2);
+        let names = limits.iter().chain([&usage, &"memory.stat"]);
+        names.for_each(|name| keep_file(&dir.join(name)));
+    }
 }
 
 /// What the memory thread reads, kept open.

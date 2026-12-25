@@ -74,6 +74,7 @@ use std::time::{Duration, Instant};
 use crate::runtime;
 use crate::DriverKind;
 
+mod files;
 mod hang;
 mod memory;
 mod panic_hook;
@@ -87,19 +88,36 @@ pub use requests::{
 };
 
 pub use crate::runtime::{worker_stats, WorkerStats};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use files::open_fds;
+#[doc(hidden)]
+pub use files::{keep_file, open_file, read_file};
 pub use hang::Hang;
 pub(crate) use hang::{
     Guard as HangGuard, Reports as HangReports, MAX_AFTER as HANG_MAX, MIN_AFTER as HANG_MIN,
 };
-pub(crate) use memory::{keep_files, State as MemoryState, Watcher as MemoryWatcher};
 #[doc(hidden)]
-pub use memory::{memory_file, MemoryGauge};
+pub use memory::MemoryGauge;
 pub use memory::{Memory, MemoryStage};
+pub(crate) use memory::{State as MemoryState, Watcher as MemoryWatcher};
 pub use panic_hook::install_panic_hook;
 pub(crate) use waits::{
     Guard as WaitGuard, Reports as WaitReports, MAX_AFTER as WAIT_MAX, MIN_AFTER as WAIT_MIN,
 };
 pub use waits::{StuckWait, WaitCause, WaitHolder, WaitKind};
+
+/// Opens what giong reads again and again (how much memory is left, what
+/// `/metrics` says about the process) and keeps it: `sandbox::seal` calls
+/// this before it takes away the right to open files.
+pub(crate) fn keep_files() {
+    #[cfg(target_os = "linux")]
+    {
+        memory::keep_files();
+        files::keep_file("/proc/self/stat".as_ref());
+        files::keep_fds();
+    }
+}
 
 /// Where a task was spawned: a file, a line and a column.
 pub type Location = &'static panic::Location<'static>;

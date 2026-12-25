@@ -14,6 +14,9 @@
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use giong::error::{self, Code};
 use giong::sandbox::{FileAccess, Layer, LayerState, Network, Report, Sandbox};
@@ -56,6 +59,9 @@ fn child() {
     match case.as_str() {
         "none" => case_none(),
         "no_network" => case_no_network(),
+        "metrics" => case_metrics(),
+        "before_seal" => case_before_seal(),
+        "no_layers" => case_no_layers(),
         "read_only_no_network" => case_read_only_no_network(),
         "read_write" => case_read_write(),
         "audit" => case_audit(),
@@ -190,6 +196,54 @@ async fn round_trip(a: &giong::net::TcpStream, b: &giong::net::TcpStream) {
     assert_eq!(got, b"ping");
 }
 
+/// Where the kernel gives neither layer, a best effort leaves files open, and
+/// says so.
+fn case_no_layers() {
+    // An outer sandbox that refuses seccomp(2), as a container runtime's can.
+    let op = |code: u32, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let mut program = [
+        // The system call's number is the first word of `seccomp_data`.
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0),
+        libc::sock_filter {
+            jf: 1,
+            ..op(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                libc::SYS_seccomp as u32,
+            )
+        },
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: the program outlives the call, which copies it.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let mode = libc::SECCOMP_MODE_FILTER;
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &program), 0);
+    }
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .block_on(async {
+            let report = giong::sandbox::seal().await.unwrap();
+            assert_eq!(state(&report, Layer::Seccomp), LayerState::Unavailable);
+            let landlock = state(&report, Layer::Landlock) == LayerState::Applied;
+            assert_eq!(std::fs::read("/proc/version").is_err(), landlock);
+            assert_eq!(giong::sandbox::cannot_open_files(), landlock);
+        })
+        .unwrap();
+}
+
 fn case_none() {
     // Empty where no cgroup file system is mounted.
     let cgroup = std::fs::read("/proc/self/cgroup").unwrap();
@@ -197,7 +251,13 @@ fn case_none() {
         .sandbox(Sandbox::best_effort())
         .block_on(async {
             let (a, b) = connected_pair().await;
+            // Who is refused a file finds the seal to blame, at any moment.
+            let blames = std::thread::spawn(|| {
+                while std::fs::File::open("/proc/version").is_ok() {}
+                giong::sandbox::cannot_open_files()
+            });
             let report = giong::sandbox::seal().await.unwrap();
+            assert!(blames.join().unwrap());
             let landlock = check_sealed(&report);
             assert_eq!(report.network, Network::Connect);
             check_advisories(&report);
@@ -222,7 +282,7 @@ fn case_none() {
             for _ in 0..2 {
                 let read = |path| {
                     let mut text = vec![0; 4096];
-                    let file = giong::observe::memory_file(Path::new(path)).unwrap();
+                    let file = giong::observe::open_file(Path::new(path)).unwrap();
                     let n = file.read_at(&mut text, 0).unwrap();
                     text.truncate(n);
                     text
@@ -230,7 +290,7 @@ fn case_none() {
                 assert_eq!(read("/proc/self/cgroup"), cgroup);
                 assert!(read("/proc/meminfo").starts_with(b"MemTotal:"));
             }
-            let e = giong::observe::memory_file(Path::new("/proc/version")).unwrap_err();
+            let e = giong::observe::open_file(Path::new("/proc/version")).unwrap_err();
             assert!(refused(&e), "{e}");
             if landlock {
                 // The runtime's own figures stay readable.
@@ -262,9 +322,107 @@ fn case_no_network() {
         .block_on(async {
             check_sealed(&giong::sandbox::seal().await.unwrap());
             std::fs::File::open("/proc/meminfo").unwrap_err();
-            giong::observe::memory_file(Path::new("/proc/meminfo")).unwrap();
+            giong::observe::open_file(Path::new("/proc/meminfo")).unwrap();
         })
         .unwrap();
+}
+
+/// The process families of `/metrics` go on after the seal.
+fn case_metrics() {
+    /// The families of `text` that say how the process is, by name.
+    fn process(text: &str) -> std::collections::BTreeMap<&str, f64> {
+        let lines = text.lines().filter(|l| l.starts_with("process_"));
+        let split = lines.map(|l| l.split_once(' ').unwrap());
+        split.map(|(name, v)| (name, v.parse().unwrap())).collect()
+    }
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .block_on(async {
+            let registry = giong::metrics::Registry::new().with_runtime(&giong::handle());
+            let before = registry.encode();
+            let before = process(&before);
+            assert_eq!(before.len(), 7, "{before:?}");
+            check_sealed(&giong::sandbox::seal().await.unwrap());
+            // The number of descriptors, by each way to it.
+            let is_open = |fd: &i32| {
+                // SAFETY: `F_GETFD` only reads the descriptor's flags.
+                unsafe { libc::fcntl(*fd, libc::F_GETFD) != -1 }
+            };
+            let open = (0..4096).filter(is_open).count() as u64;
+            std::thread::scope(|s| {
+                let count = || (0..100).all(|_| giong::observe::open_fds() == Some(open));
+                let counts: Vec<_> = (0..4).map(|_| s.spawn(count)).collect();
+                counts.into_iter().for_each(|c| assert!(c.join().unwrap()));
+            });
+            // As many descriptors as before, but for those the seal keeps.
+            let more: Vec<_> = (0..100)
+                .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+                .collect();
+            let sealed = registry.encode();
+            let sealed = process(&sealed);
+            let names = |of: &std::collections::BTreeMap<&str, f64>| {
+                of.keys().map(|k| k.to_string()).collect::<Vec<_>>()
+            };
+            assert_eq!(names(&sealed), names(&before));
+            for same in ["process_start_time_seconds", "process_max_fds"] {
+                assert_eq!(sealed[same], before[same], "{same}");
+            }
+            let opened = sealed["process_open_fds"] - before["process_open_fds"];
+            assert!((200.0..260.0).contains(&opened), "{opened}");
+            drop(more);
+            let closed = registry.encode();
+            let closed = process(&closed)["process_open_fds"];
+            assert_eq!(closed, sealed["process_open_fds"] - 200.0);
+            // The figures are read again, not remembered.
+            let mut heap = vec![0u8; 64 << 20];
+            heap.iter_mut().step_by(4096).for_each(|b| *b = 1);
+            let grown = registry.encode();
+            let grown = process(&grown)["process_resident_memory_bytes"];
+            let sealed = sealed["process_resident_memory_bytes"];
+            assert!(grown > sealed + f64::from(48 << 20), "{sealed} {grown}");
+            drop(heap);
+        })
+        .unwrap();
+}
+
+fn case_before_seal() {
+    static CALLED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    /// Notes the call and, after `ms`, that files can still be opened, or not
+    /// when it is `late`.
+    fn note(name: &'static str, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+        let opened = std::fs::File::open("/proc/version").is_ok();
+        assert_eq!(opened, name != "late", "{name}");
+        assert_eq!(opened, !giong::sandbox::cannot_open_files(), "{name}");
+        CALLED.lock().unwrap().push(name);
+    }
+    giong::Builder::new()
+        .workers(2)
+        // The seals begin at once: neither waits for the other worker first.
+        .sandbox(Sandbox::best_effort().network(Network::None))
+        .build()
+        .unwrap()
+        .run(|_| async {
+            static ASKED: std::sync::Once = std::sync::Once::new();
+            ASKED.call_once(|| {
+                giong::sandbox::before_seal(|| note("first", 0));
+                giong::sandbox::before_seal(|| note("slow", 200));
+            });
+            // Two at once: both go on when the slow one is done.
+            check_sealed(&giong::sandbox::seal().await.unwrap());
+            assert!(giong::sandbox::cannot_open_files());
+            assert_eq!(CALLED.lock().unwrap()[..2], ["first", "slow"]);
+            // Each seal proves itself on both workers: neither leaves before.
+            static SEALED: AtomicUsize = AtomicUsize::new(0);
+            if SEALED.fetch_add(1, Ordering::Relaxed) == 1 {
+                giong::handle().shutdown();
+            }
+            giong::shutdown_signal().await;
+        })
+        .unwrap();
+    // Too late for the seal: called at once, and none of them again.
+    giong::sandbox::before_seal(|| note("late", 0));
+    assert_eq!(*CALLED.lock().unwrap(), ["first", "slow", "late"]);
 }
 
 fn case_read_only_no_network() {
@@ -279,8 +437,12 @@ fn case_read_only_no_network() {
         )
         .block_on(async {
             let (a, b) = connected_pair().await;
+            giong::sandbox::before_seal(|| panic!("nothing needs to be read before"));
+            let open = giong::observe::open_fds();
             let report = giong::sandbox::seal().await.unwrap();
             check_sealed(&report);
+            assert!(!giong::sandbox::cannot_open_files());
+            assert!(giong::observe::open_fds() <= open, "no file is kept");
             assert_eq!(report.network, Network::None);
             exec_is_refused();
             assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"hello");
@@ -334,6 +496,7 @@ fn case_audit() {
             assert_eq!(state(&report, Layer::SelfProof), LayerState::Audit);
             // Nothing is refused.
             assert!(std::fs::read_to_string("/proc/self/status").is_ok());
+            assert!(!giong::sandbox::cannot_open_files());
         })
         .unwrap();
 }
@@ -374,6 +537,21 @@ fn sealing_refuses_exec_files_and_raw_sockets_and_proves_it() {
 #[test]
 fn sealing_with_no_network_and_no_files_keeps_the_memory_figures() {
     run_case("no_network", &[]);
+}
+
+#[test]
+fn sealing_keeps_the_process_figures_of_the_metrics() {
+    run_case("metrics", &[]);
+}
+
+#[test]
+fn what_is_asked_for_before_the_seal_is_done_before_it() {
+    run_case("before_seal", &[]);
+}
+
+#[test]
+fn a_best_effort_that_seals_nothing_leaves_files_open() {
+    run_case("no_layers", &[]);
 }
 
 #[test]
@@ -473,6 +651,7 @@ fn case_manifest() {
             let before = giong::fs::read(ro.join("data.txt")).await;
             let report = giong::sandbox::seal().await.unwrap();
             assert_eq!(report.files, FileAccess::None, "{report:?}");
+            assert!(giong::sandbox::cannot_open_files());
             let landlock = state(&report, Layer::Landlock) == LayerState::Applied;
             let proof = report.layer(Layer::SelfProof).unwrap();
             if expect_complete() {

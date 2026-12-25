@@ -213,6 +213,8 @@ pub(crate) struct RuntimeShared {
     trace_window: AtomicUsize,
     /// The blocking and compute lanes ([`crate::lane`]).
     pub(crate) lanes: Lanes,
+    /// What decided how many workers there are (see [`Handle::workers_from`]).
+    workers_from: &'static str,
     /// Balanced listeners judge workers by their recent CPU time (see
     /// [`Builder::balance_by_cpu_time`]).
     pub(crate) by_cpu_time: bool,
@@ -279,7 +281,7 @@ pub(crate) const WATCHING: u8 = 16;
 
 impl RuntimeShared {
     fn new(
-        workers: usize,
+        (workers, workers_from): (usize, &'static str),
         lanes: LaneConfig,
         by_cpu_time: bool,
         hang_guard: bool,
@@ -300,6 +302,7 @@ impl RuntimeShared {
             measuring: AtomicU8::new(0),
             trace_window: AtomicUsize::new(0),
             lanes: Lanes::new(lanes),
+            workers_from,
             by_cpu_time,
             hang_guard,
             hangs: observe::HangReports::default(),
@@ -3354,12 +3357,17 @@ impl Builder {
         if self.open_files {
             raise_open_files_limit();
         }
-        let workers = self
-            .workers
-            .unwrap_or_else(|| default_workers(allowed_cpus().len(), parallelism()));
+        let workers = match self.workers {
+            Some(n) => (n, "set"),
+            None => {
+                let allowed = allowed_cpus().len();
+                let n = default_workers(allowed, parallelism());
+                (n, default_from(n, allowed))
+            }
+        };
         #[cfg(feature = "unstable-record")]
         let workers = match &cfg.record {
-            Some(crate::record::Plan::Replay(rec)) => rec.workers(),
+            Some(crate::record::Plan::Replay(rec)) => (rec.workers(), "set"),
             _ => workers,
         };
         let shared = RuntimeShared::new(
@@ -3403,7 +3411,7 @@ impl Builder {
             }
         }
         let rt = RuntimeShared::new(
-            1,
+            (1, "set"),
             self.lane_config(),
             self.by_cpu_time,
             !self.hang_guard.is_zero(),
@@ -3920,6 +3928,14 @@ impl Handle {
     /// Number of workers in the runtime.
     pub fn workers(&self) -> usize {
         self.rt.workers.len()
+    }
+
+    /// What decided that number: `set` by the program, or one per CPU the
+    /// process may use, by its affinity mask (`cpus`) or a smaller CPU quota
+    /// (`cpu_quota`). For giong-mcp, not part of the API.
+    #[doc(hidden)]
+    pub fn workers_from(&self) -> &'static str {
+        self.rt.workers_from
     }
 
     /// Asks the runtime to shut down: every [`shutdown_signal`] future resolves.
@@ -4613,6 +4629,16 @@ fn default_workers(allowed: usize, parallelism: Option<usize>) -> usize {
     .max(1)
 }
 
+/// What decided on `workers`, the [`default_workers`] with `allowed` CPUs in
+/// the affinity mask (see [`Handle::workers_from`]).
+fn default_from(workers: usize, allowed: usize) -> &'static str {
+    if workers < allowed {
+        "cpu_quota"
+    } else {
+        "cpus"
+    }
+}
+
 /// Workers are pinned by default only where the process may use every CPU of
 /// its affinity mask. Under a CPU quota smaller than the mask, the CPUs are
 /// shared with other processes, and pinning would stack the workers of every
@@ -4752,7 +4778,9 @@ pub(crate) fn unpinned<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_workers, pin_by_default, thread_limit_error, Deferred};
+    use super::{
+        default_from, default_workers, pin_by_default, thread_limit_error, Builder, Deferred,
+    };
     use crate::error::{code, Code};
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5016,6 +5044,18 @@ mod tests {
         // No memory for the thread's stack: no thread limit to raise.
         assert!(!out_of_threads(&io::Error::from_raw_os_error(libc::ENOMEM)));
         assert!(!out_of_threads(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn a_handle_says_what_decided_the_number_of_workers() {
+        let from = |b: Builder| b.build().unwrap().handle().workers_from();
+        assert_eq!(from(Builder::new().workers(1)), "set");
+        assert_ne!(from(Builder::new()), "set");
+        let one = Builder::new().block_on(async { crate::runtime::handle().workers_from() });
+        assert_eq!(one.unwrap(), "set");
+        assert_eq!(default_from(2, 64), "cpu_quota");
+        assert_eq!(default_from(64, 64), "cpus");
+        assert_eq!(default_from(1, 0), "cpus");
     }
 
     #[test]

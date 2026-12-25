@@ -970,15 +970,12 @@ fn encode_process(out: &mut String, format: Format) {
             );
         }
     }
-    if let Ok(dir) = std::fs::read_dir("/proc/self/fd") {
-        // The directory's own descriptor, open while it is read, is one
-        // of the entries.
-        let fds = dir.count().saturating_sub(1);
+    if let Some(open) = crate::observe::open_fds() {
         one(
             "process_open_fds",
             Kind::Gauge,
             "Open file descriptors.",
-            fds as f64,
+            open as f64,
         );
     }
     if let Some(max) = max_fds() {
@@ -1026,7 +1023,7 @@ fn page_size() -> f64 {
 
 #[cfg(target_os = "linux")]
 fn proc_stat() -> Option<ProcStat> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let stat = crate::observe::read_file("/proc/self/stat".as_ref()).ok()?;
     parse_proc_stat(&stat, clock_ticks(), page_size(), boot_time())
 }
 
@@ -1049,16 +1046,24 @@ fn parse_proc_stat(stat: &str, hz: f64, page: f64, boot: Option<f64>) -> Option<
     })
 }
 
-/// When the machine booted, in seconds since the Unix epoch (`btime` in
-/// `/proc/stat`).
+/// When the machine booted, in seconds since the Unix epoch: what `btime` in
+/// `/proc/stat` is, without the file. Always the same for a process, also
+/// when the clock is set later.
 #[cfg(target_os = "linux")]
 fn boot_time() -> Option<f64> {
     static BOOT: OnceLock<Option<f64>> = OnceLock::new();
     *BOOT.get_or_init(|| {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        stat.lines()
-            .find_map(|l| l.strip_prefix("btime "))
-            .and_then(|v| v.trim().parse().ok())
+        let now = std::time::SystemTime::now();
+        let mut up = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `up` is a writable `timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut up) } != 0 {
+            return None;
+        }
+        let now = now.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(now.as_secs_f64() - up.tv_sec as f64 - up.tv_nsec as f64 / 1e9)
     })
 }
 
@@ -1076,6 +1081,17 @@ fn max_fds() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "reads /proc")]
+    fn the_boot_time_is_the_kernels() {
+        let stat = std::fs::read_to_string("/proc/stat").unwrap();
+        let btime = stat.lines().find_map(|l| l.strip_prefix("btime "));
+        let btime: f64 = btime.unwrap().parse().unwrap();
+        let boot = boot_time().unwrap();
+        assert!((boot - btime).abs() < 2.0, "{boot} {btime}");
+    }
 
     #[test]
     fn numbers_are_written_in_canonical_form() {
