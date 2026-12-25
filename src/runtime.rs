@@ -4622,10 +4622,6 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 0, "workers ran user code");
     }
 
-    /// Every kind of deferred work keeps `close_deferred` from skipping the
-    /// turn: on Windows a socket alone was ignored, and stayed open (#289).
-    /// A burst of tasks and timers leaves neither table behind once it is
-    /// over (#292): the worker gives them back before it sleeps.
     /// Aborted tasks are done too: a server that drops its task groups has
     /// as much to give back as one whose tasks end by themselves.
     #[test]
@@ -4691,6 +4687,10 @@ mod tests {
         });
     }
 
+    /// Every kind of deferred work keeps `close_deferred` from skipping the
+    /// turn: on Windows a socket alone was ignored, and stayed open (#289).
+    /// A burst of tasks and timers leaves neither table behind once it is
+    /// over (#292): the worker gives them back before it sleeps.
     /// A burst of short tasks that is over gives its memory back within a
     /// few quiet seconds; a worker that keeps busy after it stops looking
     /// (its sleeps are its own again) until another burst is done.
