@@ -1258,15 +1258,20 @@ impl Drop for Lent<'_> {
         let free = Rc::strong_count(&client) == 2;
         drop(client);
         let mut st = self.pool.inner.state.borrow_mut();
-        if !st.shared_waiters.is_empty() {
-            st.call_shared(Instant::now(), self.pool.inner.max_size);
+        // The clock is read only when a task waits.
+        let waited_for = (!st.shared_waiters.is_empty()).then(Instant::now);
+        if let Some(now) = waited_for {
+            st.call_shared(now, self.pool.inner.max_size);
         }
         if free {
-            if st
-                .shared
-                .iter()
-                .any(|m| m.is_free() && m.client.should_retire())
-            {
+            // One that is too old has no room for a waiting task: closed, it
+            // makes room for a new connection, and nobody else may come to
+            // close it for a while.
+            let retired = |m: &Member| match waited_for {
+                Some(now) => m.is_retiring(now),
+                None => m.client.should_retire(),
+            };
+            if st.shared.iter().any(|m| m.is_free() && retired(m)) {
                 st.sweep(Instant::now(), self.pool.inner.idle_timeout);
             }
             st.wake_gets();

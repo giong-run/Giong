@@ -855,6 +855,38 @@ fn a_task_that_gives_up_when_called_calls_the_next() {
     });
 }
 
+/// A connection past its lifetime takes no more statements. When its last
+/// one ends it is closed there and then for a task that waits, which opens
+/// a new one: the next round of the pool's own clean-up may be far away.
+#[test]
+fn a_connection_too_old_makes_way_for_a_waiting_task() {
+    run(|s| async move {
+        loop {
+            let pool = Pool::new(s.local(), 1)
+                .max_pipeline(1)
+                .max_lifetime(Duration::from_millis(400));
+            pool.execute("SELECT 1", &[]).await.unwrap();
+            let mut last = Box::pin(pool.execute("SELECT pg_sleep(0.5)", &[]));
+            let mut next = Box::pin(pool.execute("SELECT 1", &[]));
+            poll_fn(|cx| {
+                assert!(last.as_mut().poll(cx).is_pending());
+                assert!(next.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if pool.stats().connecting > 0 {
+                // A slow machine: the connection was too old already.
+                continue;
+            }
+            last.await.unwrap();
+            let stats = pool.stats();
+            assert_eq!((stats.connections, stats.recycled), (0, 1), "{stats:?}");
+            assert_eq!(next.await.unwrap(), 1);
+            break;
+        }
+    });
+}
+
 /// Tasks that give up at any moment, beside others and `get`, never leave
 /// one waiting for room that is there.
 #[test]
