@@ -1552,7 +1552,7 @@ impl Drop for PooledClient {
             // timeout say) may be a BEGIN: the last answer cannot tell.
             // Queued ahead of anything a shared statement sends next.
             if client.in_flight() > 0 || client.in_transaction() {
-                client.send_and_forget("ROLLBACK");
+                client.roll_back();
             }
             if used {
                 client.reset_session();

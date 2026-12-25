@@ -171,6 +171,7 @@ impl Client {
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, Error> {
         check(sql, Direction::In)?;
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        self.conn.begun().await;
         // A statement in flight could still make the reader write (a
         // statement cache eviction's Close), which would end the copy.
         poll_fn(|cx| self.conn.poll_idle(cx)).await;
@@ -232,6 +233,7 @@ impl Client {
     pub async fn copy_out(&self, sql: &str) -> Result<CopyOut, Error> {
         check(sql, Direction::Out)?;
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        self.conn.begun().await;
         let state = CopyState::new(Direction::Out);
         let slot = self
             .conn

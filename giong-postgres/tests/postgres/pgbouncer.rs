@@ -224,6 +224,15 @@ fn through_pgbouncer_the_statement_timeout_must_not_be_sent() {
             let pool = Pool::new(config, 4);
             let errors = workload(&pool, "bouncer_log").await;
             assert!(errors.is_empty(), "cache {cache}: {errors:?}");
+            // BEGIN answered before the first statement comes.
+            let mut conn = pool.get().await.unwrap();
+            let tx = conn.transaction().await.unwrap();
+            while tx.in_flight() > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            tx.query_one("SELECT 1", &[]).await.unwrap();
+            tx.batch_execute("SAVEPOINT s").await.unwrap();
+            tx.commit().await.unwrap();
         }
     });
 }
