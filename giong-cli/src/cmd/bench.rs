@@ -322,7 +322,7 @@ const PORTS: std::ops::Range<u16> = 12_000..20_000;
 /// the system gives out for port 0 and for each connection made from here:
 /// one of those could take this port first, and the service then ended with
 /// "Address already in use". One of those only where nothing below is free.
-fn free_port() -> Result<u16, Failure> {
+pub(crate) fn free_port() -> Result<u16, Failure> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let end = PORTS.end.min(given_out_from());
     let span = u32::from(end.saturating_sub(PORTS.start));

@@ -68,6 +68,12 @@ pub(crate) fn ends_with_us(slot: usize, pid: Option<u32>) {
     });
 }
 
+/// The process that has `slot` of [`WITH_US`]; 0: none.
+#[cfg(test)]
+pub(crate) fn told_with_us(slot: usize) -> i32 {
+    WITH_US[slot].load(Ordering::SeqCst)
+}
+
 extern "C" fn pass_on(signal: libc::c_int) {
     for slot in &WITH_US {
         let pid = slot.load(Ordering::SeqCst);

@@ -148,10 +148,18 @@ mod tests {
         }
     }
 
+    /// On a port that the system gives nobody by itself: these tests bind it
+    /// again.
+    #[cfg(target_os = "linux")]
+    fn listen_alone() -> OwnedFd {
+        let port = crate::cmd::bench::free_port().unwrap();
+        listen_on(([127, 0, 0, 1], port).into()).unwrap()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_closed_port_refuses_although_another_descriptor_holds_the_socket() {
-        let sock = listen_on("127.0.0.1:0".parse().unwrap()).unwrap();
+        let sock = listen_alone();
         // As a service that still finishes its requests holds it.
         let held = sock.try_clone().unwrap();
         let addr = std::net::TcpListener::from(sock.try_clone().unwrap())
@@ -167,5 +175,58 @@ mod tests {
         let _client = std::net::TcpStream::connect(addr).unwrap();
         again.accept().unwrap();
         drop(held);
+    }
+
+    /// Puts `sock` into a message that nobody has read: it stays open, though
+    /// no process has it, until the socket given back is closed.
+    #[cfg(target_os = "linux")]
+    fn in_a_message(sock: OwnedFd) -> std::os::unix::net::UnixStream {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut byte = [0u8];
+        let mut data = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // Room for the header and one descriptor, aligned as the header is.
+        let mut control = [0usize; 8];
+        let size = mem::size_of::<libc::c_int>() as libc::c_uint;
+        // SAFETY: `msg` points at buffers that live until the call returns,
+        // and the control buffer has room for the one header written to it.
+        let sent = unsafe {
+            let mut msg: libc::msghdr = mem::zeroed();
+            msg.msg_iov = &mut data;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(size) as _;
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+            let slot = libc::CMSG_DATA(header).cast::<libc::c_int>();
+            slot.write_unaligned(sock.as_raw_fd());
+            libc::sendmsg(ours.as_raw_fd(), &msg, 0)
+        };
+        assert_eq!(sent, 1, "{}", io::Error::last_os_error());
+        theirs
+    }
+
+    /// The kernel lets go of an io_uring service's socket a moment after the
+    /// process is gone. A `giong dev` started in that moment, right after
+    /// Ctrl-C, was refused the port with GIONG-E5014.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_port_that_no_process_holds_is_waited_for() {
+        let sock = listen_alone();
+        let listener = std::net::TcpListener::from(sock);
+        let addr = listener.local_addr().unwrap();
+        let held = in_a_message(listener.into());
+        assert!(listen_on(addr).is_err(), "the port is taken");
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        crate::cmd::dev::wait_for_ports(&[addr], std::time::Duration::from_secs(60));
+        listen_on(addr).expect("the port is free");
+        let_go.join().unwrap();
     }
 }
