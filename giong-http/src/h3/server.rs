@@ -1030,7 +1030,7 @@ async fn body_piece(
                     return Err(Stop::Stream(Code::ExcessiveLoad));
                 }
                 let block = r.exact(header.len as usize).await?;
-                let mut trailers = TrailerBlock::new(st.keep);
+                let mut trailers = TrailerBlock::new(max_head, st.keep.is_some());
                 decode_section(qpack, id, &block, |name, value| trailers.field(name, value))
                     .await?;
                 if trailers.error.is_some() {
