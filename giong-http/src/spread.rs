@@ -663,6 +663,8 @@ impl Drop for Handlers {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
 
     const EVEN: Seen = Seen {
@@ -766,6 +768,79 @@ mod tests {
             test(&spread);
         };
         giong::Builder::new().block_on(run).unwrap();
+    }
+
+    /// Runs `test` with the parts of two workers that serve the same address,
+    /// on the first one, which has seen the other. The other has nothing to
+    /// do; it leaves once the sender it is given is dropped.
+    fn with_another<F: Future>(
+        address: &'static str,
+        test: impl FnOnce(Rc<Spread>, OtherWorker) -> F + 'static,
+    ) {
+        let run = async move {
+            let (joined, has_joined) = std::sync::mpsc::channel();
+            let (leaves, told) = giong::sync::oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let other = async move {
+                    let other = join(address.into(), 0);
+                    joined.send(()).unwrap();
+                    let _ = told.await;
+                    drop(other);
+                };
+                giong::Builder::new().block_on(other).unwrap();
+            });
+            has_joined.recv().unwrap();
+            let this = join(address.into(), 0);
+            let spread = this.spread();
+            spread.look(Instant::now());
+            assert_eq!(spread.window.borrow().peers.len(), 1);
+            test(spread, OtherWorker { leaves, thread }).await;
+        };
+        giong::Builder::new().block_on(run).unwrap();
+    }
+
+    struct OtherWorker {
+        leaves: giong::sync::oneshot::Sender<()>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl OtherWorker {
+        fn leave(self) {
+            drop(self.leaves);
+            self.thread.join().unwrap();
+        }
+    }
+
+    /// A worker whose accept loop has ended gets no new connections, so it
+    /// is nowhere to send them to, although it has nothing to do.
+    #[test]
+    fn a_worker_that_accepts_no_more_does_not_count() {
+        with_another("a worker that leaves", |spread, other| async move {
+            other.leave();
+            spread.look(Instant::now());
+            assert!(spread.window.borrow().peers.is_empty());
+        });
+    }
+
+    /// After a second or more without an answer, what was seen before and the
+    /// one look since are not taken for an average.
+    #[test]
+    fn a_pause_starts_the_window_again() {
+        with_another("a worker that pauses", |spread, other| async move {
+            spread.full_for.set(WINDOWS);
+            spread.member.waiting.store(100, Relaxed);
+            giong::time::sleep(FRESH + LOOK_EVERY).await;
+            spread.look(Instant::now());
+            assert_eq!(
+                (spread.full_for.get(), spread.seen.get()),
+                Default::default()
+            );
+            // The next window counts, and shows it full.
+            giong::time::sleep(WINDOW).await;
+            spread.look(Instant::now());
+            assert_eq!(spread.full_for.get(), 1, "{:?}", spread.seen.get());
+            other.leave();
+        });
     }
 
     /// One in ten of the answers whose handlers waited as long as most do,

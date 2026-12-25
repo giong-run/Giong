@@ -4,6 +4,7 @@
 //! port, driven by blocking clients that speak raw HTTP/1.1 and HTTP/2.
 #![cfg(target_os = "linux")]
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use giong::net::TcpListener;
 use giong::DriverKind;
-use giong_http::{Request, Response, Server};
+use giong_http::{Handler, Request, Response, Server};
 
 use pauses::Pauses;
 
@@ -49,21 +50,34 @@ fn compute(long: Duration) {
 }
 
 /// `/wait/<ms>` answers after a timer, `/spin/<ms>` after keeping its
-/// worker busy, anything else at once; each with the worker that answers.
-async fn app(req: Request) -> Response {
-    let ms = |ms: &str| Duration::from_millis(ms.parse().unwrap());
-    if let Some(long) = req.path().strip_prefix("/wait/") {
-        giong::time::sleep(ms(long)).await;
-    } else if let Some(long) = req.path().strip_prefix("/spin/") {
-        compute(ms(long));
+/// worker busy, a request with a body once it has read that as it arrived,
+/// anything else at once; each with the worker that answers.
+#[derive(Clone)]
+struct App;
+
+impl Handler for App {
+    async fn call(&self, req: Request) -> Response {
+        let ms = |ms: &str| Duration::from_millis(ms.parse().unwrap());
+        if let Some(body) = req.body_stream() {
+            body.read_to_end(100).await.unwrap();
+        } else if let Some(long) = req.path().strip_prefix("/wait/") {
+            giong::time::sleep(ms(long)).await;
+        } else if let Some(long) = req.path().strip_prefix("/spin/") {
+            compute(ms(long));
+        }
+        Response::text(format!("{}", giong::worker_id()))
     }
-    Response::text(format!("{}", giong::worker_id()))
+
+    fn stream_body(&self, _: &Request) -> Option<u64> {
+        Some(100)
+    }
 }
 
 /// What a worker says of its part in spreading connections.
 #[derive(Clone, Copy, Debug, Default)]
 struct Part {
     waiting: u64,
+    full: bool,
     closed: u64,
 }
 
@@ -108,7 +122,7 @@ impl TestServer {
                 async move {
                     let listener = TcpListener::bind(addr).unwrap();
                     tx.send(()).unwrap();
-                    server.serve(listener, app).await;
+                    server.serve(listener, App).await;
                 }
             })
             .unwrap();
@@ -194,6 +208,7 @@ impl TestServer {
             let stat = |name| part.stats.iter().find(|(n, _)| *n == name).unwrap().1;
             Some(Part {
                 waiting: stat("waiting"),
+                full: stat("full") == 1,
                 closed: stat("connections_closed"),
             })
         })
@@ -425,28 +440,67 @@ fn an_even_load_moves_nothing() {
     }
 }
 
+/// Whether worker 0 has been a full one for half a second.
+struct LongFull<'a> {
+    server: &'a TestServer,
+    from: Instant,
+    /// When it was asked last, and when it first was full.
+    asked: Cell<Instant>,
+    since: Cell<Option<Instant>>,
+}
+
+impl<'a> LongFull<'a> {
+    fn new(server: &'a TestServer) -> Self {
+        Self {
+            server,
+            from: Instant::now(),
+            asked: Cell::new(Instant::now()),
+            since: Cell::new(None),
+        }
+    }
+
+    /// Also true once it took so long that it never will be.
+    fn seen(&self) -> bool {
+        if let Some(since) = self.since.get() {
+            return since.elapsed() >= Duration::from_millis(500);
+        }
+        // Not all the time: that would keep the workers busy.
+        if self.asked.get().elapsed() >= Duration::from_millis(10) {
+            self.asked.set(Instant::now());
+            if self.server.parts()[0].unwrap().full {
+                self.since.set(Some(Instant::now()));
+            }
+        }
+        self.from.elapsed() > NEVER
+    }
+}
+
 /// Requests that wait long make their worker full, but closing the
 /// connections of others would not help it: those stay, over HTTP/1.1 and
 /// HTTP/2.
+///
+/// The others are four, fewer than make a worker full by the tasks that are
+/// ready to run on it (more than four): however little the machine lets it
+/// run, only the long requests can.
 #[test]
 fn long_polls_do_not_drive_short_requests_away() {
     for kind in drivers() {
-        // (Again if the machine was slow: what the workers saw of each other
-        // was then a moment, not an average.)
-        let stay = (0..5).any(|_| {
-            let server = TestServer::spreading(kind);
-            let mut polls = server.on_worker(0, 20, open);
-            for poll in &mut polls {
-                send(poll, "/wait/15000");
-            }
-            let mut clients = server.on_worker(0, 12, open);
-            clients.extend(server.on_worker(1, 12, open));
-            let result = drive(&server, clients, "/", Duration::from_secs(1));
-            let until = Instant::now() + Duration::from_secs(1);
-            let client = server.on_worker(0, 1, Http2::open).remove(0);
-            result == ([12, 12, 0], 0) && client.drive(&server, "/", 5, until) == (0, 0)
-        });
-        assert!(stay, "{kind:?}");
+        let server = TestServer::spreading(kind);
+        let mut polls = server.on_worker(0, 20, open);
+        for poll in &mut polls {
+            send(poll, "/wait/90000");
+        }
+        let clients = server.on_worker(0, 4, open);
+        let long = LongFull::new(&server);
+        let result = drive_while(&server, clients, "/", |_, _| !long.seen());
+        assert!(long.since.get().is_some(), "{kind:?}: never full");
+        assert_eq!(result, ([4, 0, 0], 0), "{kind:?}");
+
+        let client = server.on_worker(0, 1, Http2::open).remove(0);
+        let long = LongFull::new(&server);
+        let result = client.drive(&server, "/", 4, |_| !long.seen());
+        assert!(long.since.get().is_some(), "{kind:?}: never full");
+        assert_eq!(result, (0, 0), "{kind:?}, HTTP/2");
     }
 }
 
@@ -475,7 +529,7 @@ fn nothing_is_closed_while_a_worker_takes_no_connections() {
         let mut held_up = server.on_worker(2, 1, open).remove(0);
         send(&mut held_up, "/spin/2500");
         std::thread::sleep(Duration::from_millis(50));
-        let result = drive(&server, clients, "/wait/20", Duration::from_secs(2));
+        let result = drive(&server, clients, "/wait/20", Duration::from_secs(1));
         assert_eq!(result, ([40, 0, 0], 0), "{kind:?}, held up");
 
         let server = TestServer::start(kind, 3, on().max_connections(40));
@@ -484,6 +538,25 @@ fn nothing_is_closed_while_a_worker_takes_no_connections() {
         let result = drive(&server, clients, "/wait/20", Duration::from_secs(1));
         assert_eq!(result, ([30, 0, 0], 0), "{kind:?}, at its limit");
         drop(full);
+    }
+}
+
+/// A request whose body is read as it arrives counts as one that waits.
+#[test]
+fn an_upload_counts_as_a_request_that_waits() {
+    for kind in drivers() {
+        let server = TestServer::spreading(kind);
+        let mut client = server.on_worker(0, 1, open).remove(0);
+        let waiting = || server.parts()[0].unwrap().waiting;
+        let head = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\n";
+        write!(client, "{head}a").unwrap();
+        let sent = Instant::now();
+        while waiting() != 1 {
+            assert!(sent.elapsed() < NEVER, "{kind:?}: not counted");
+        }
+        write!(client, "b").unwrap();
+        assert_eq!(read_answer(&mut client), (0, false), "{kind:?}");
+        assert_eq!(waiting(), 0, "{kind:?}");
     }
 }
 
@@ -630,13 +703,18 @@ impl Http2 {
         stream
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
             .unwrap();
-        Self {
+        let mut client = Self {
             stream,
             method,
             last: 0,
             open: 0,
             stays: false,
-        }
+        };
+        // All the room there can be for answers on the connection: the 65,535
+        // bytes it has at first are 65,535 answers.
+        let room = (1u32 << 31) - 1 - 65_535;
+        client.frame(8, 0, 0, &room.to_be_bytes());
+        client
     }
 
     fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
@@ -746,15 +824,16 @@ impl Http2 {
         }
     }
 
-    /// Keeps `streams` requests for `path` open until `until`, on a new
-    /// connection whenever it is asked to leave. The worker that answered
-    /// last, and how many times it was asked.
+    /// Keeps `streams` requests for `path` open for as long as `goes_on`,
+    /// which is told how many times the client was asked to leave; each time
+    /// it goes on on a new connection. The worker that answered last, and how
+    /// many times it was asked.
     fn drive(
         mut self,
         server: &TestServer,
         path: &str,
         streams: usize,
-        until: Instant,
+        goes_on: impl Fn(usize) -> bool,
     ) -> (usize, usize) {
         let mut asked = 0;
         let mut at = 0;
@@ -775,7 +854,7 @@ impl Http2 {
                 }
                 got => panic!("{got:?}"),
             }
-            if Instant::now() >= until {
+            if !goes_on(asked) {
                 // (First: meanwhile it would be idle for too long.)
                 asked += self.finish();
                 for last in left {
@@ -811,12 +890,18 @@ fn an_http2_client_is_asked_to_leave_and_loses_nothing() {
                 client.stays = streams > 1;
                 (client, worker)
             });
-            let until = Instant::now() + Duration::from_secs(2);
+            // Two seconds, and until one was asked.
+            let (from, any) = (Instant::now(), AtomicBool::new(false));
+            let goes_on = |asked: usize| {
+                any.fetch_or(asked != 0, SeqCst);
+                let long = from.elapsed();
+                long < Duration::from_secs(2) || !any.load(SeqCst) && long < NEVER
+            };
             let asked: usize = std::thread::scope(|scope| {
-                let server = &server;
+                let (server, goes_on) = (&server, &goes_on);
                 let clients: Vec<_> = clients
                     .into_iter()
-                    .map(|c| scope.spawn(move || c.drive(server, path, streams, until)))
+                    .map(|c| scope.spawn(move || c.drive(server, path, streams, goes_on)))
                     .collect();
                 clients.into_iter().map(|c| c.join().unwrap().1).sum()
             });
@@ -833,8 +918,9 @@ fn one_http2_connection_is_not_sent_around() {
     for kind in drivers() {
         let server = TestServer::spreading(kind);
         let client = server.on_worker(0, 1, Http2::open).remove(0);
-        let until = Instant::now() + Duration::from_secs(1);
-        let result = client.drive(&server, "/wait/20", 60, until);
+        let from = Instant::now();
+        let second = |_| from.elapsed() < Duration::from_secs(1);
+        let result = client.drive(&server, "/wait/20", 60, second);
         assert_eq!(result, (0, 0), "{kind:?}");
     }
 }
