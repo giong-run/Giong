@@ -22,3 +22,7 @@
   nothing more no longer costs the whole timeout: a request it rejected unprocessed is sent again
   at once if nothing of the body was taken, and after another error code the client waits five
   seconds for an answer.
+- **giong-http**: an HTTP/3 client with `ClientBuilder::qpack_table_size` and early data
+  acknowledges the server's QPACK insertions also after the server refused that data. A request
+  given up in it had ended the stream the client says this on, for as long as the connection
+  lasted, or was reported as a later request, which has its stream's number now.

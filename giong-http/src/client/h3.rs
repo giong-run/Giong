@@ -78,9 +78,63 @@ struct State {
     /// The decoder of the server's field sections, when the client allows
     /// the server a dynamic table (`ClientBuilder::qpack_table_size`).
     qpack: Option<Decoder>,
+    /// What became of the early data, for the decoder.
+    early_data: RefCell<EarlyData>,
+}
+
+/// What became of the early data a connection began with.
+enum EarlyData {
+    /// Not known yet. The requests given up meanwhile are told to the
+    /// server's encoder once it is known that the server saw them.
+    Sent(Vec<u64>),
+    /// The server took it, or there was none.
+    Taken,
+    /// The server refused it: it never saw the streams opened in it, and new
+    /// ones have their numbers.
+    Refused,
 }
 
 impl State {
+    /// Stream `id` is given up, with a field section of the server's on its
+    /// way perhaps, or read and not decoded: with a dynamic table, its
+    /// encoder is told not to wait for an acknowledgment (RFC 9204, section
+    /// 4.4.2). `early`: the stream was opened in early data.
+    fn unread(&self, id: u64, early: bool) {
+        let Some(decoder) = &self.qpack else {
+            return;
+        };
+        if early {
+            match &mut *self.early_data.borrow_mut() {
+                EarlyData::Sent(given_up) => return given_up.push(id),
+                EarlyData::Refused => return,
+                EarlyData::Taken => {}
+            }
+        }
+        decoder.cancel(id);
+    }
+
+    /// Writes our decoder stream, from the end of the handshake on: one
+    /// opened in early data would go with it if the server refused it.
+    async fn write_decoder(&self, quic: &giong_quic::Connection) {
+        let Some(decoder) = &self.qpack else {
+            return;
+        };
+        if matches!(*self.early_data.borrow(), EarlyData::Sent(_)) {
+            let Ok(taken) = quic.handshake().await else {
+                return;
+            };
+            let known = if taken {
+                EarlyData::Taken
+            } else {
+                EarlyData::Refused
+            };
+            if let (EarlyData::Sent(given_up), true) = (self.early_data.replace(known), taken) {
+                given_up.into_iter().for_each(|id| decoder.cancel(id));
+            }
+        }
+        decoder.write(quic).await;
+    }
+
     /// Nothing more is decoded: requests waiting for insertions stop.
     fn end_qpack(&self) {
         if let Some(decoder) = &self.qpack {
@@ -155,15 +209,18 @@ impl Connection {
             critical: Cell::new(0),
             control: RefCell::new(Some(control)),
             qpack: (qpack_table_size > 0).then(|| Decoder::new(qpack_table_size)),
+            early_data: RefCell::new(if early {
+                EarlyData::Sent(Vec::new())
+            } else {
+                EarlyData::Taken
+            }),
         });
         drop(giong::spawn(server_streams(quic.clone(), state.clone())));
         if state.qpack.is_some() {
             let (quic, state) = (quic.clone(), state.clone());
-            drop(giong::spawn(async move {
-                if let Some(decoder) = &state.qpack {
-                    decoder.write(&quic).await;
-                }
-            }));
+            drop(giong::spawn(
+                async move { state.write_decoder(&quic).await },
+            ));
         }
         if early {
             drop(giong::spawn(settle(
@@ -1275,17 +1332,13 @@ impl Stream {
         }
     }
 
-    /// Stops reading with `code`, unless the stream is over. A field
-    /// section of the server's may be on its way, or read and not decoded:
-    /// with a dynamic table, its encoder is told not to wait for an
-    /// acknowledgment (RFC 9204, section 4.4.2).
+    /// Stops reading with `code`, unless the stream is over.
     fn cancel_as(&mut self, code: Code) {
         if !self.done {
             self.give_up();
             self.r.recv.stop(code as u32);
-            match &self.conn.shared.state.qpack {
-                Some(decoder) if !self.qpack_waiting => decoder.cancel(self.id),
-                _ => {}
+            if !self.qpack_waiting {
+                self.conn.shared.state.unread(self.id, self.early);
             }
         }
     }

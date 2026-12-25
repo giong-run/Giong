@@ -3,9 +3,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::future::{poll_fn, Future};
 use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use giong_quic::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
@@ -1201,11 +1203,11 @@ fn dynamic_response() -> Vec<u8> {
     out
 }
 
-/// A server that answers one request with [`dynamic_response`], sending
-/// [`SERVER_INSERTS`] before it or, when `late`, 50 ms after it. Records
-/// the client's SETTINGS frame in `settings` and what the client's
-/// decoder stream says in `decoder`.
-fn dynamic_server(endpoint: Endpoint, late: bool, settings: Heard, decoder: Heard) {
+/// A server that answers one request with [`dynamic_response`], after
+/// `skip` others, sending [`SERVER_INSERTS`] before it or, when `late`,
+/// 50 ms after it. Records the client's SETTINGS frame in `settings` and
+/// what the client's decoder stream says in `decoder`.
+fn dynamic_server(endpoint: Endpoint, skip: usize, late: bool, settings: Heard, decoder: Heard) {
     drop(giong::spawn(async move {
         let conn = Rc::new(endpoint.accept().await.unwrap());
         let _control = control(&conn).await;
@@ -1221,6 +1223,10 @@ fn dynamic_server(endpoint: Endpoint, late: bool, settings: Heard, decoder: Hear
         let mut encoder = conn.open_uni().await.unwrap();
         if !late {
             encoder.write_all(SERVER_INSERTS).await.unwrap();
+        }
+        let mut skipped = Vec::new();
+        for _ in 0..skip {
+            skipped.push(conn.accept_bi().await.unwrap());
         }
         let mut send = request(&conn).await;
         send.write_all(&dynamic_response()).await.unwrap();
@@ -1240,7 +1246,7 @@ fn a_server_may_use_the_dynamic_table_the_client_allows() {
         run(|| async move {
             let (endpoint, url, client) = pair_with(|b| b.qpack_table_size(4096));
             let (settings, decoder) = (Heard::default(), Heard::default());
-            dynamic_server(endpoint, late, settings.clone(), decoder.clone());
+            dynamic_server(endpoint, 0, late, settings.clone(), decoder.clone());
             let res = client.get(&format!("{url}/")).send().await.unwrap();
             assert_eq!(res.status(), 200);
             assert_eq!(res.header("server"), Some("giong"));
@@ -1258,6 +1264,95 @@ fn a_server_may_use_the_dynamic_table_the_client_allows() {
             assert!(
                 heard == [0x02, 0x80] || heard == [0x01, 0x01, 0x80],
                 "late {late}: {heard:02x?}"
+            );
+        });
+    }
+}
+
+/// What the client's decoder stream says when a request is given up in early
+/// data, which the server refuses or takes, and another one answered; the
+/// first is given up before the client knows what became of the data, or
+/// `after` that.
+async fn given_up_in_early_data(refused: bool, after: bool) -> Vec<u8> {
+    let (server_tls, client_tls) = tls();
+    let mut other_tls = server_tls.clone();
+    if refused {
+        // It does not know the ticket that the client got from the first.
+        other_tls.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    }
+    let url = early_server(server_tls);
+    let other = ServerConfig::new(other_tls).unwrap().early_data(true);
+    let other = Endpoint::server("127.0.0.1:0".parse().unwrap(), other).unwrap();
+    let to = format!("https://{}/", other.local_addr().unwrap());
+    let quic = ClientConfig::new(client_tls).unwrap().early_data(true);
+    let client = || {
+        Client::builder()
+            .http3_prior_knowledge(quic.clone())
+            .timeout(Duration::from_secs(5))
+            .qpack_table_size(4096)
+            .build()
+    };
+    let first = client();
+    first.get(&format!("{url}/")).send().await.unwrap();
+    drop(first);
+    let (settings, decoder) = (Heard::default(), Heard::default());
+    dynamic_server(
+        other,
+        usize::from(!refused),
+        false,
+        settings,
+        decoder.clone(),
+    );
+    let client = client();
+    // One poll writes the request, before any answer can come.
+    let mut given_up = Some(Box::pin(client.get(&to).send()));
+    poll_fn(|cx| {
+        let request = given_up.as_mut().unwrap().as_mut();
+        assert!(request.poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    if !after {
+        given_up = None;
+    }
+    let res = client.get(&to).send().await.unwrap();
+    assert_eq!((res.status(), res.header("x-tag")), (200, Some("dyn")));
+    drop(given_up);
+    heard_len(&decoder, if refused { 2 } else { 3 }).await;
+    giong::time::sleep(Duration::from_millis(50)).await;
+    let heard = decoder.borrow().clone();
+    heard
+}
+
+/// A server that refuses early data refuses the decoder stream opened in it
+/// too, for a request given up. What its encoder waits for later comes all
+/// the same, and nothing of the request it never saw, given up before the
+/// refusal is known or after: a new request has its stream's number.
+#[test]
+fn the_decoder_stream_outlives_refused_early_data() {
+    for after in [false, true] {
+        run(|| async move {
+            let heard = given_up_in_early_data(true, after).await;
+            assert!(
+                heard == [0x02, 0x80] || heard == [0x01, 0x01, 0x80],
+                "after {after}: {heard:02x?}"
+            );
+        });
+    }
+}
+
+/// A server that took the data saw the request, and its encoder is told that
+/// nothing of an answer to it is read: Stream Cancellation of stream 0,
+/// beside what it is told of the answer on stream 4.
+#[test]
+fn a_request_given_up_in_accepted_early_data_is_cancelled_for_the_encoder() {
+    for after in [false, true] {
+        run(|| async move {
+            let mut heard = given_up_in_early_data(false, after).await;
+            heard.sort_unstable();
+            assert!(
+                heard == [0x02, 0x40, 0x84] || heard == [0x01, 0x01, 0x40, 0x84],
+                "after {after}: {heard:02x?}"
             );
         });
     }
