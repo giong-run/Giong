@@ -35,6 +35,10 @@
   `accept_bi`, `Endpoint::accept` and the like) and ended are let go. Each was kept, its memory
   with it, until what it had waited for came: with a peer that lets no stream be opened, 2,000
   small tasks held 760 KB more each time.
+- **giong-quic**: what a closed connection still had to send is freed after five seconds at most
+  once nothing holds the connection, on the default engine. It was kept for a time the client
+  chooses: 4.2 MB for 49 seconds, measured with an answer of 4 MiB to a client that closed and
+  had said that its acknowledgements may take 16 seconds.
 - **giong-http**: an HTTP/3 client's connection survives requests whose body the server does not
   take. An answer that came while the body was still being sent, such as 413, cost a stream of
   the connection for good: after 100 of them every request to that server ran into its timeout,

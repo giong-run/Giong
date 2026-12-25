@@ -140,8 +140,9 @@ struct Conn {
     /// Server: the peer opened a stream in 0-RTT data.
     saw_early: bool,
     /// Server: when the client must be done with its handshake, until it
-    /// is.
-    handshake_until: Option<Instant>,
+    /// is. Then, once the connection is closed and nobody has a handle to
+    /// it: when it goes (see [`Conn::lingers`]).
+    ends_by: Option<Instant>,
     /// Closed by this side without a hand to hold it: it goes with its
     /// CONNECTION_CLOSE, not after quinn-proto's closing period, in which a
     /// client that opens one after another would pile them up.
@@ -317,6 +318,17 @@ impl Conn {
         }
         let asked = self.asked.iter().position(|&a| a == to);
         asked.is_some_and(|i| self.asked.swap_remove(i) == to)
+    }
+
+    /// How long it stays once it is closed and without a handle, to answer
+    /// what still comes with its CONNECTION_CLOSE. quinn-proto keeps it for
+    /// three probe timeouts (RFC 9000, 10.2), and with it all that it had to
+    /// send. But the peer says how long its acknowledgements may take, which
+    /// is in the probe timeout: a client that asked for much and closed had
+    /// it kept for up to 49 seconds. What comes later gets a stateless
+    /// reset.
+    fn lingers(&self) -> Duration {
+        (6 * self.c.rtt()).clamp(Duration::from_secs(1), Duration::from_secs(5))
     }
 
     /// Which path it is on, by its congestion controller: each has its own.
@@ -596,7 +608,7 @@ impl State {
         if let Some(now) = incoming {
             self.unaccepted.push(slot, now);
         }
-        let handshake_until = incoming.and_then(|now| now.checked_add(HANDSHAKE_TIMEOUT));
+        let ends_by = incoming.and_then(|now| now.checked_add(HANDSHAKE_TIMEOUT));
         let incoming = incoming.is_some();
         if self.slots.len() <= ch.0 {
             self.slots.resize(ch.0 + 1, usize::MAX);
@@ -628,7 +640,7 @@ impl State {
             early_bi: VecDeque::new(),
             closing,
             saw_early: false,
-            handshake_until,
+            ends_by,
             given_up: false,
             armed: None,
             sending: 0,
@@ -861,7 +873,7 @@ impl State {
             return;
         };
         self.unaccepted.remove(i);
-        c.handshake_until = None;
+        c.ends_by = None;
         c.c.close(now, 0u32.into(), Bytes::from_static(why.as_bytes()));
         // With early data the application may have it.
         c.lose(ConnectionError::TimedOut);
@@ -889,13 +901,14 @@ impl State {
                 continue;
             }
             c.armed = None;
-            if c.handshake_until.is_some_and(|t| t <= now) {
+            if c.ends_by.is_some_and(|t| t <= now) {
                 if c.c.is_handshaking() || c.c.is_closed() {
+                    // A close that went before keeps its reason.
                     self.give_up(i, now, "the handshake took too long");
                     continue;
                 }
                 // Done, by a datagram that just came.
-                c.handshake_until = None;
+                c.ends_by = None;
             }
             if c.dirty && (c.moved || c.closing.load(Ordering::Relaxed)) {
                 // Closed since the last turn: the peer is told first. The
@@ -949,7 +962,7 @@ impl State {
         };
         #[cfg(test)]
         tests::LOOKS.with(|n| n.set(n.get() + 1));
-        let at = c.c.poll_timeout().into_iter().chain(c.handshake_until);
+        let at = c.c.poll_timeout().into_iter().chain(c.ends_by);
         let Some(at) = at.min() else {
             return;
         };
@@ -1010,7 +1023,7 @@ impl State {
                     }
                     Event::Connected => {
                         conn.connected = true;
-                        conn.handshake_until = None;
+                        conn.ends_by = None;
                         if conn.handed && !conn.queued {
                             // Taken before, in its early data.
                             self.unaccepted.remove(i);
@@ -1134,8 +1147,14 @@ impl State {
             self.free.push(i);
             return;
         }
-        if conn.incoming && conn.c.is_closed() {
-            self.unaccepted.over(i);
+        if conn.c.is_closed() {
+            if conn.refs == 0 {
+                let at = now + conn.lingers();
+                conn.ends_by = Some(conn.ends_by.map_or(at, |t| t.min(at)));
+            }
+            if conn.incoming {
+                self.unaccepted.over(i);
+            }
         }
         self.arm(i);
     }
@@ -3231,6 +3250,57 @@ mod tests {
             own[1],
             "seed {seed}, before: {addresses:b}"
         );
+    }
+
+    /// A server had much to send, and nobody has a hand on the connection
+    /// any more when either side closes it. What it keeps for a client that
+    /// takes long to answer is gone after five seconds.
+    #[test]
+    fn a_closed_connection_does_not_stay_as_long_as_the_client_says() {
+        for by_the_client in [false, true] {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                // Its answers take 20 seconds.
+                let down = {
+                    let mut st = sh.st.borrow_mut();
+                    st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap()
+                };
+                for _ in 0..12 {
+                    let mut st = sh.st.borrow_mut();
+                    st.conn(0).c.send_stream(down).write(&[1; 3000]).unwrap();
+                    st.mark(0);
+                    drop(st);
+                    peer.is_answered(&sh, peer.now());
+                    peer.still = Some(peer.now() + Duration::from_secs(20));
+                    peer.says(&sh, id, peer.from);
+                }
+                let now = peer.now();
+                assert!(sh.st.borrow_mut().conn(0).c.rtt() > Duration::from_secs(5));
+                let h = sh.accept().await.unwrap();
+                sh.st.borrow_mut().process(now);
+                let nothing = bytes::Bytes::new();
+                if by_the_client {
+                    peer.c.close(now, 7u32.into(), nothing);
+                    peer.send(&sh);
+                } else {
+                    // As `release` does, by this clock.
+                    sh.st
+                        .borrow_mut()
+                        .conn(h)
+                        .c
+                        .close(now, 7u32.into(), nothing);
+                }
+                sh.release(h);
+                let held = |ms| {
+                    let mut st = sh.st.borrow_mut();
+                    st.process(now + Duration::from_millis(ms));
+                    st.conns.iter().flatten().count()
+                };
+                assert_eq!([0, 4900, 5100, 5200].map(held), [1, 1, 0, 0]);
+                assert_eq!(sh.st.borrow().ep.open_connections(), 0);
+            });
+        }
     }
 
     /// The first flight of a client that sends nothing more reaches `sh`.
