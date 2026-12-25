@@ -91,20 +91,46 @@ impl TransportConfig {
     }
 
     /// A connection with no packet for this long is closed (default 30 s).
+    /// The shorter of the two sides' timeouts holds. Zero is none of this
+    /// side's: where the peer has none either, a connection whose peer is
+    /// gone without a word stays until the application closes it. Neither
+    /// [`keep_alive`](Self::keep_alive) nor a write ends it, and a connect
+    /// that nobody answers may not end by itself: put a time limit around
+    /// it.
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
     }
 
-    /// Sends a keep-alive this often while idle (default never).
+    /// Sends a keep-alive this often while idle (default never; an interval
+    /// of zero is never too).
     pub fn keep_alive(mut self, interval: Option<Duration>) -> Self {
         self.keep_alive = interval;
         self
     }
 
+    /// None, too, where the interval is longer than an [`Instant`] can be
+    /// moved by for certain: the engines add the one to the other. And where
+    /// it is zero, with which they would send without a pause.
+    ///
+    /// [`Instant`]: std::time::Instant
+    fn keep_alive_interval(&self) -> Option<Duration> {
+        const LONGEST: Duration = Duration::from_secs(1 << 40);
+        self.keep_alive.filter(|&k| !k.is_zero() && k < LONGEST)
+    }
+
+    /// Zero is none. A shorter one than the millisecond the peer is told it
+    /// in is a millisecond, and not none with it.
+    fn idle(&self) -> Duration {
+        match self.idle_timeout {
+            Duration::ZERO => Duration::ZERO,
+            t => t.max(Duration::from_millis(1)),
+        }
+    }
+
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::TransportConfig> {
         let mut t = quinn_proto::TransportConfig::default();
-        let idle = quinn_proto::IdleTimeout::try_from(self.idle_timeout).map_err(|_| {
+        let idle = quinn_proto::IdleTimeout::try_from(self.idle()).map_err(|_| {
             error::config(
                 format!("idle timeout {:?} is out of range", self.idle_timeout),
                 "use an idle timeout under 2^62 milliseconds, such as 30 seconds.",
@@ -115,8 +141,10 @@ impl TransportConfig {
             .stream_receive_window(self.stream_window.into())
             .receive_window(self.connection_window.into())
             .send_window(u64::from(self.connection_window))
-            .max_idle_timeout(Some(idle))
-            .keep_alive_interval(self.keep_alive)
+            // Zero is `None` there: with `Some(0)` a server takes every
+            // client's first packet for a stale one and answers nobody.
+            .max_idle_timeout((!self.idle_timeout.is_zero()).then_some(idle))
+            .keep_alive_interval(self.keep_alive_interval())
             // No DATAGRAM frames (RFC 9221): giong-quic has no API to read
             // them, and the engine's default would let a peer park 1.25 MB
             // of them on every connection. Each one also holds the whole
@@ -138,8 +166,8 @@ impl TransportConfig {
             conn_window: self.connection_window.into(),
             max_streams_bidi: self.max_bidi_streams.into(),
             max_streams_uni: self.max_uni_streams.into(),
-            idle_timeout: self.idle_timeout,
-            keep_alive: self.keep_alive,
+            idle_timeout: self.idle(),
+            keep_alive: self.keep_alive_interval(),
             // As much in flight unacknowledged as the peer may have
             // unread, as with quinn-proto's `send_window`.
             send_buffer: self.connection_window.into(),
@@ -274,6 +302,11 @@ impl ServerConfig {
         }
         let cfg = Self::build(tls)?;
         cfg.to_proto()?;
+        // Which versions a configuration allows it does not say; that TLS
+        // for QUIC starts with it does, before a client is there to see it
+        // fail (quinn-proto panics then).
+        rustls::quic::ServerConnection::new(cfg.tls.clone(), rustls::quic::Version::V1, Vec::new())
+            .map_err(|e| no_tls13("server", e))?;
         Ok(cfg)
     }
 
@@ -379,13 +412,7 @@ impl ServerConfig {
                 Some(suite) => QuicServerConfig::with_initial(self.tls.clone(), suite),
                 None => Err(e),
             })
-            .map_err(|e| {
-                error::config(
-                    format!("the server's TLS configuration cannot carry QUIC: {e}"),
-                    "enable TLS 1.3 (with_protocol_versions(&[&rustls::version::TLS13])) and a \
-                     TLS 1.3 cipher suite that QUIC allows.",
-                )
-            })?;
+            .map_err(|e| no_tls13("server", e))?;
         // With the check of the ClientHello that rustls leaves open.
         let crypto = crate::crypto::ServerCrypto(Arc::new(crypto));
         let token_key =
@@ -456,6 +483,16 @@ impl ClientConfig {
         }
         let cfg = Self::build(tls);
         cfg.to_proto()?;
+        // As for the server. A name no server has, so that no ticket kept
+        // for one is spent.
+        let name = "giong.invalid".try_into().expect("a name");
+        rustls::quic::ClientConnection::new(
+            cfg.tls.clone(),
+            rustls::quic::Version::V1,
+            name,
+            Vec::new(),
+        )
+        .map_err(|e| no_tls13("client", e))?;
         Ok(cfg)
     }
 
@@ -505,12 +542,7 @@ impl ClientConfig {
                 Some(suite) => QuicClientConfig::with_initial(self.tls.clone(), suite),
                 None => Err(e),
             })
-            .map_err(|e| {
-                error::config(
-                    format!("the client's TLS configuration cannot carry QUIC: {e}"),
-                    "enable TLS 1.3 and a TLS 1.3 cipher suite that QUIC allows.",
-                )
-            })?;
+            .map_err(|e| no_tls13("client", e))?;
         let mut cfg = quinn_proto::ClientConfig::new(Arc::new(crypto));
         cfg.transport_config(Arc::new(self.transport.to_proto()?));
         cfg.token_store(self.tokens.clone());
@@ -536,6 +568,14 @@ fn initial_apart(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::qu
     rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()?
         .quic_suite()
+}
+
+fn no_tls13(side: &str, why: impl std::fmt::Display) -> io::Error {
+    error::config(
+        format!("the {side}'s TLS configuration cannot carry QUIC: {why}"),
+        "enable TLS 1.3 (with_protocol_versions(&[&rustls::version::TLS13])) and a TLS 1.3 \
+         cipher suite that QUIC allows.",
+    )
 }
 
 fn no_alpn_server() -> io::Error {

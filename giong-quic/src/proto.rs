@@ -65,6 +65,9 @@ struct Wakers {
     /// The handles of the stream still held: two for a bidirectional
     /// stream, one for a unidirectional one. The entry goes with the last.
     halves: u8,
+    /// The code the peer reset the stream with, for a reader that asks
+    /// again: quinn-proto tells it once, and then the end of the stream.
+    reset: Option<u64>,
 }
 
 struct Conn {
@@ -354,7 +357,8 @@ struct State {
     free: Vec<usize>,
     dirty: Vec<usize>,
     accepted: VecDeque<usize>,
-    accept_waker: Option<Waker>,
+    /// Every task that waits in `accept`.
+    accept_wakers: Vec<Waker>,
     driver_waker: Option<Waker>,
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
@@ -422,7 +426,7 @@ fn hand_over(
     i: usize,
     closed: bool,
     accepted: &mut VecDeque<usize>,
-    accept_waker: &mut Option<Waker>,
+    accept_wakers: &mut Vec<Waker>,
     now: Instant,
 ) {
     if closed {
@@ -434,9 +438,7 @@ fn hand_over(
     conn.queued = true;
     conn.refs += 1;
     accepted.push_back(i);
-    if let Some(w) = accept_waker.take() {
-        w.wake();
-    }
+    wake_all(accept_wakers);
 }
 
 /// Adds `w`, unless the last one added wakes the same task: a future polled
@@ -900,7 +902,7 @@ impl State {
                             i,
                             self.closed,
                             &mut self.accepted,
-                            &mut self.accept_waker,
+                            &mut self.accept_wakers,
                             now,
                         );
                     }
@@ -917,7 +919,7 @@ impl State {
                                 i,
                                 self.closed,
                                 &mut self.accepted,
-                                &mut self.accept_waker,
+                                &mut self.accept_wakers,
                                 now,
                             );
                         }
@@ -1279,7 +1281,7 @@ pub(crate) fn bind(
             free: Vec::new(),
             dirty: Vec::new(),
             accepted: VecDeque::new(),
-            accept_waker: None,
+            accept_wakers: Vec::new(),
             driver_waker: None,
             wake: false,
             closed: false,
@@ -1363,9 +1365,7 @@ impl Shared {
             }
             st.mark(h);
         }
-        if let Some(w) = st.accept_waker.take() {
-            w.wake();
-        }
+        wake_all(&mut st.accept_wakers);
         st.mark(usize::MAX);
     }
 
@@ -1383,7 +1383,7 @@ impl Shared {
             if st.closed {
                 return Poll::Ready(None);
             }
-            st.accept_waker = Some(cx.waker().clone());
+            add_waker(&mut st.accept_wakers, cx.waker());
             Poll::Pending
         })
         .await
@@ -1559,6 +1559,9 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
+            if let Some(code) = c.streams.get(&id).and_then(|w| w.reset) {
+                return Poll::Ready(Err(error::reset(code)));
+            }
             let mut rs = c.c.recv_stream(id);
             let mut chunks = match rs.read(true) {
                 Ok(chunks) => chunks,
@@ -1569,7 +1572,13 @@ impl Shared {
             let out = match res {
                 Ok(Some(chunk)) => Poll::Ready(Ok(Some(chunk.bytes))),
                 Ok(None) => Poll::Ready(Ok(None)),
-                Err(ReadError::Reset(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
+                Err(ReadError::Reset(code)) => {
+                    let code = code.into_inner();
+                    if let Some(w) = c.streams.get_mut(&id) {
+                        w.reset = Some(code);
+                    }
+                    Poll::Ready(Err(error::reset(code)))
+                }
                 Err(ReadError::Blocked) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
@@ -1629,7 +1638,7 @@ impl Shared {
                     Err(WriteError::ClosedStream) => {
                         break Poll::Ready(Err(match &c.lost {
                             Some(e) => error::lost(e),
-                            None => error::lost(&ConnectionError::LocallyClosed),
+                            None => error::stream_closed(),
                         }))
                     }
                 }
@@ -1661,7 +1670,7 @@ impl Shared {
                 },
                 Err(_) => Poll::Ready(Err(match &c.lost {
                     Some(e) => error::lost(e),
-                    None => error::lost(&ConnectionError::LocallyClosed),
+                    None => error::stream_closed(),
                 })),
             }
         })
@@ -1685,8 +1694,9 @@ impl Shared {
             match c.c.send_stream(qid(s)).stopped() {
                 // A finished stream is let go once all of it is acknowledged.
                 Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
-                Ok(Some(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
-                Ok(None) if c.lost.is_none() => {
+                // The peer's stop does not end the wait for a reset.
+                Ok(Some(code)) if !reset => Poll::Ready(Err(error::reset(code.into_inner()))),
+                Ok(_) if c.lost.is_none() => {
                     if reset {
                         add_waker(&mut c.resets, cx.waker());
                     } else {
@@ -1697,7 +1707,7 @@ impl Shared {
                 }
                 _ => Poll::Ready(Err(match &c.lost {
                     Some(e) => error::lost(e),
-                    None => error::lost(&ConnectionError::LocallyClosed),
+                    None => error::stream_closed(),
                 })),
             }
         })
@@ -1715,7 +1725,7 @@ impl Shared {
         r.map_err(|e| match e {
             // The peer asked to stop sending: its code, as `write` gives it.
             quinn_proto::FinishError::Stopped(code) => error::reset(code.into_inner()),
-            quinn_proto::FinishError::ClosedStream => error::lost(&ConnectionError::LocallyClosed),
+            quinn_proto::FinishError::ClosedStream => error::stream_closed(),
         })
     }
 

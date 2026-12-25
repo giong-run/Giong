@@ -1,9 +1,10 @@
 //! What an application sees must not depend on the engine: every test
-//! here passes on quinn-proto; run them with `GIONG_QUIC_ENGINE=native`
-//! for the native one.
+//! here passes on quinn-proto, the default one. `GIONG_QUIC_ENGINE=native`
+//! runs them on the native engine, which still fails some.
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 
 use giong_quic::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
@@ -22,6 +23,10 @@ struct Ends {
 }
 
 fn ends(server: TransportConfig, client: TransportConfig) -> Ends {
+    ends_at(any(), server, client)
+}
+
+fn ends_at(at: SocketAddr, server: TransportConfig, client: TransportConfig) -> Ends {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let pem = cert.cert.pem();
     let sc = ServerConfig::from_pem(pem.as_bytes(), cert.key_pair.serialize_pem().as_bytes())
@@ -32,7 +37,7 @@ fn ends(server: TransportConfig, client: TransportConfig) -> Ends {
         .unwrap()
         .alpn(&[ALPN])
         .transport(client);
-    let server = Endpoint::server(any(), sc).unwrap();
+    let server = Endpoint::server(at, sc).unwrap();
     let addr = server.local_addr().unwrap();
     Ends {
         server,
@@ -53,10 +58,274 @@ impl Ends {
     }
 }
 
+async fn a_while() {
+    giong::time::sleep(Duration::from_millis(50)).await;
+}
+
 async fn within<T>(secs: u64, what: &str, f: impl Future<Output = T>) -> T {
     giong::time::timeout(Duration::from_secs(secs), f)
         .await
         .unwrap_or_else(|_| panic!("{what}"))
+}
+
+/// `idle_timeout(0)` is no idle timeout (RFC 9000, 18.2): the other
+/// side's holds, if it has one. (quinn-proto takes a timeout of zero for
+/// "over at once": it is told of none.)
+#[test]
+fn a_side_without_an_idle_timeout_stays_connected() {
+    let off = || TransportConfig::default().idle_timeout(Duration::ZERO);
+    for (server, client) in [
+        (off(), TransportConfig::default()),
+        (TransportConfig::default(), off()),
+        (off(), off()),
+    ] {
+        giong::block_on(async {
+            let e = ends(server, client);
+            let (c, s) = within(5, "the server answers no one", e.pair()).await;
+            giong::time::sleep(Duration::from_millis(1500)).await;
+            let mut send = c.open_uni().await.unwrap();
+            send.write_all(b"still here").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            let got = recv.read().await.unwrap();
+            assert_eq!(got.as_deref(), Some(&b"still here"[..]));
+        });
+    }
+}
+
+/// An interval longer than the clock can count to is one that never comes.
+#[test]
+fn a_keep_alive_that_never_comes_is_none() {
+    giong::block_on(async {
+        let long = TransportConfig::default().keep_alive(Some(Duration::MAX));
+        let e = ends(long.clone(), long);
+        let (c, s) = within(5, "no connection", e.pair()).await;
+        let mut send = c.open_uni().await.unwrap();
+        send.write_all(b"x").await.unwrap();
+        s.accept_uni().await.unwrap().read().await.unwrap();
+    });
+}
+
+/// It would come without a pause: thousands of packets in this half second.
+#[test]
+fn a_keep_alive_of_zero_is_none() {
+    giong::block_on(async {
+        let zero = TransportConfig::default().keep_alive(Some(Duration::ZERO));
+        let e = ends(TransportConfig::default(), zero);
+        let (c, _s) = e.pair().await;
+        giong::time::sleep(Duration::from_millis(200)).await;
+        let before = c.stats().sent_packets;
+        giong::time::sleep(Duration::from_millis(500)).await;
+        let sent = c.stats().sent_packets - before;
+        assert!(sent < 100, "{sent} packets of an idle connection");
+    });
+}
+
+/// The peer is told it in whole milliseconds, where none is zero.
+#[test]
+fn an_idle_timeout_under_a_millisecond_is_one() {
+    giong::block_on(async {
+        let short = TransportConfig::default().idle_timeout(Duration::from_micros(999));
+        let e = ends(short, TransportConfig::default());
+        let connect = e.client.connect(e.addr, "localhost", &e.cfg);
+        let c = within(5, "the server answers no one", connect).await;
+        let c = c.unwrap();
+        let end = within(5, "it never times out", c.accept_uni()).await;
+        assert!(end.is_err());
+    });
+}
+
+/// Never "the end": that would make a stream cut short a whole one.
+#[test]
+fn a_stream_the_peer_reset_says_so_each_time_it_is_read() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, s) = e.pair().await;
+        let mut send = c.open_uni().await.unwrap();
+        send.write_all(b"some").await.unwrap();
+        let mut recv = s.accept_uni().await.unwrap();
+        recv.read().await.unwrap();
+        send.reset(9);
+        for time in ["first", "second", "third"] {
+            let r = within(3, "the read never ends", recv.read()).await;
+            let code = r.as_ref().err().and_then(giong_quic::reset_code);
+            assert_eq!(code, Some(9), "{time}: {r:?}");
+        }
+        assert!(recv.read_to_end(10).await.is_err());
+    });
+}
+
+/// The two address families, through sockets of both: a server at `[::]`
+/// has IPv4 clients too (it sees their addresses mapped into IPv6) and
+/// answers each from the address it wrote to, and a client endpoint at
+/// `[::]` reaches a server by its IPv4 address. Skipped where there is no
+/// IPv6, or its sockets take no IPv4 (Windows); without `::1` where only
+/// that is missing (a container with `disable_ipv6`).
+#[test]
+fn ipv4_and_ipv6_meet_on_sockets_of_both() {
+    // On Linux all of 127.0.0.0/8 is this machine, and the route back to
+    // the client leaves from 127.0.0.1.
+    let v4 = if cfg!(target_os = "linux") {
+        "127.0.0.2"
+    } else {
+        "127.0.0.1"
+    };
+    giong::block_on(async {
+        let both: SocketAddr = "[::]:0".parse().unwrap();
+        let Ok(probe) = giong::net::UdpSocket::bind(both) else {
+            eprintln!("no IPv6 here; skipped");
+            return;
+        };
+        let to = SocketAddr::new(v4.parse().unwrap(), probe.local_addr().unwrap().port());
+        let from = giong::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        from.send_to(b"x".to_vec(), to).await.0.unwrap();
+        let got = giong::time::timeout(Duration::from_secs(2), probe.recv_from()).await;
+        if got.is_err() {
+            eprintln!("IPv6 sockets take no IPv4 here; skipped");
+            return;
+        }
+        for (client, host) in [("0.0.0.0:0", v4), ("[::]:0", v4), ("[::]:0", "::1")] {
+            if giong::net::UdpSocket::bind(SocketAddr::new(host.parse().unwrap(), 0)).is_err() {
+                eprintln!("no {host} here; skipped");
+                continue;
+            }
+            let what = format!("a client at {client} to {host}");
+            let mut e = ends_at(both, TransportConfig::default(), TransportConfig::default());
+            e.client = Endpoint::client(client.parse().unwrap()).unwrap();
+            e.addr = SocketAddr::new(host.parse().unwrap(), e.addr.port());
+            let (c, s) = within(10, &what, e.pair()).await;
+            assert_eq!(c.remote_addr().ip().to_canonical(), e.addr.ip(), "{what}");
+            assert_eq!(
+                s.remote_addr().ip().to_canonical().is_ipv4(),
+                e.addr.is_ipv4(),
+                "{what}"
+            );
+            let (mut send, mut recv) = c.open_bi().await.unwrap();
+            send.write_all(&[7; 100_000]).await.unwrap();
+            send.finish().unwrap();
+            let (mut back, mut got) = s.accept_bi().await.unwrap();
+            let got = within(10, &what, got.read_to_end(1 << 20)).await.unwrap();
+            back.write_all(&got).await.unwrap();
+            back.finish().unwrap();
+            let echo = within(10, &what, recv.read_to_end(1 << 20)).await;
+            assert_eq!(echo.unwrap().len(), 100_000, "{what}");
+        }
+    });
+}
+
+/// A client whose socket cannot send to the server's kind of address is
+/// told so by `connect`, not by the handshake's timeout.
+#[test]
+fn a_server_of_the_other_address_family_is_refused_at_once() {
+    for (client, server) in [("127.0.0.1:0", "[::1]:443"), ("[::1]:0", "127.0.0.1:443")] {
+        giong::block_on(async {
+            let e = ends(TransportConfig::default(), TransportConfig::default());
+            let Ok(client) = Endpoint::client(client.parse().unwrap()) else {
+                eprintln!("no {client} here; skipped");
+                return;
+            };
+            let what = format!("no answer to connect to {server}");
+            let to = server.parse().unwrap();
+            let e = match within(5, &what, client.connect(to, "localhost", &e.cfg)).await {
+                Ok(_) => panic!("connected to {server}"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                giong::error::code(&e),
+                Some(giong::error::Code::QuicConnect),
+                "{e}"
+            );
+            assert!(e.to_string().contains("cannot reach"), "{e}");
+        });
+    }
+}
+
+#[test]
+fn two_tasks_may_wait_in_accept() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let server = Rc::new(e.server);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let server = server.clone();
+                giong::spawn(async move { server.accept().await.is_some() })
+            })
+            .collect();
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let _a = e.client.connect(e.addr, "localhost", &e.cfg).await.unwrap();
+        let _b = e.client.connect(e.addr, "localhost", &e.cfg).await.unwrap();
+        for t in tasks {
+            assert!(within(3, "a task was never woken", t).await.unwrap());
+        }
+    });
+}
+
+#[test]
+fn a_reset_is_acknowledged_though_the_peer_had_stopped_the_stream() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, s) = e.pair().await;
+        // Asked before the acknowledgement is here, and after.
+        for later in [0, 100] {
+            let mut send = c.open_uni().await.unwrap();
+            send.write_all(b"some").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            recv.stop(1);
+            assert_eq!(send.stopped().await.unwrap(), 1);
+            send.reset(2);
+            giong::time::sleep(Duration::from_millis(later)).await;
+            let r = within(3, "no answer", send.acknowledged()).await;
+            assert!(r.is_ok(), "{later} ms after the reset: {}", r.unwrap_err());
+        }
+    });
+}
+
+/// The peer answers a stop with a reset: whoever stopped the stream reads
+/// its end before that and after.
+#[test]
+fn a_reader_that_stopped_does_not_see_the_reset_that_answers() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, s) = e.pair().await;
+        for reset_first in [false, true] {
+            let mut send = c.open_uni().await.unwrap();
+            send.write_all(b"some").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            if reset_first {
+                send.reset(9);
+                a_while().await;
+            }
+            recv.stop(1);
+            for _ in 0..2 {
+                let r = within(3, "the read never ends", recv.read()).await;
+                assert!(matches!(r, Ok(None)), "{reset_first}: {r:?}");
+                send.reset(9);
+                a_while().await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_stream_that_is_over_is_not_called_a_closed_connection() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, _s) = e.pair().await;
+        let mut finished = c.open_uni().await.unwrap();
+        finished.write_all(b"some").await.unwrap();
+        finished.finish().unwrap();
+        let mut reset = c.open_uni().await.unwrap();
+        reset.write_all(b"some").await.unwrap();
+        reset.reset(1);
+        for mut send in [finished, reset] {
+            for e in [send.write_all(b"x").await, send.finish()] {
+                let e = e.expect_err("taken by a stream that is over");
+                let e = e.to_string();
+                assert!(e.contains("the stream is closed"), "{e}");
+                assert!(!e.contains("connection was lost"), "{e}");
+            }
+        }
+        c.open_uni().await.unwrap();
+    });
 }
 
 /// The peer may open another stream once one is over, and the application

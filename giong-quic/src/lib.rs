@@ -85,7 +85,10 @@ impl Endpoint {
         })
     }
 
-    /// A client endpoint bound to `addr` (`0.0.0.0:0` for any port).
+    /// A client endpoint bound to `addr` (`0.0.0.0:0` for any port). One
+    /// bound to `[::]` reaches IPv4 servers too, where the system's IPv6
+    /// sockets take IPv4 (macOS, and Linux unless `net.ipv6.bindv6only` is
+    /// set there; not Windows).
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             sh: Engine::client(addr)?,
@@ -257,6 +260,11 @@ impl Connection {
     /// not answer from there so keeps its old address, though what it sends
     /// is still read: from eight such addresses in a row, and one more each
     /// second. Past that it is dropped.
+    ///
+    /// An endpoint bound to `[::]` has an IPv4 peer mapped into IPv6
+    /// (`::ffff:192.0.2.1`): [`IpAddr::to_canonical`] gives the IPv4 address.
+    ///
+    /// [`IpAddr::to_canonical`]: std::net::IpAddr::to_canonical
     ///
     /// A connection accepted with [early data](ServerConfig::early_data)
     /// has the address it began from until the handshake is over, and
@@ -442,7 +450,8 @@ impl SendStream {
         self.sh.acknowledged(self.h, self.id, self.was_reset).await
     }
 
-    /// Ends the stream after what was written.
+    /// Ends the stream after what was written. Fails with the peer's code
+    /// when it asked to stop sending: the stream is then abandoned.
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
             self.finished = true;
@@ -486,7 +495,7 @@ impl RecvStream {
     }
 
     /// Asks the peer to stop sending, with `code` (`STOP_SENDING`). What
-    /// arrives afterwards is dropped.
+    /// arrives afterwards is dropped, a reset too: `read` returns `None`.
     pub fn stop(&mut self, code: u32) {
         if !self.done {
             self.done = true;

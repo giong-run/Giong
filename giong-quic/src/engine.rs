@@ -5,7 +5,7 @@
 //! endpoint, a stream a [`Sid`] in its connection.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -46,6 +46,37 @@ pub(crate) enum Engine {
 #[cfg(feature = "unstable-native-quic")]
 fn native() -> bool {
     std::env::var_os("GIONG_QUIC_ENGINE").is_some_and(|v| v == "native")
+}
+
+/// The address `to` as a socket bound to `local` knows it. One bound to
+/// IPv6 has the IPv4 peers mapped into IPv6 (`::ffff:192.0.2.1`): macOS and
+/// Windows send to no other form, and Linux does, but what the server
+/// answers comes from the mapped address on every system, and a client
+/// takes nothing from an address it did not connect to. An address the
+/// socket cannot send to is refused here: the drivers take a send that
+/// fails for a lost packet, so that the handshake's timeout would say it.
+fn reach(local: SocketAddr, to: SocketAddr) -> io::Result<SocketAddr> {
+    let ip = to.ip().to_canonical();
+    if ip.is_unspecified() {
+        // Nobody's: the engine refuses it.
+        return Ok(SocketAddr::new(ip, to.port()));
+    }
+    let reaches = match local.ip().to_canonical() {
+        IpAddr::V4(_) => ip.is_ipv4(),
+        // Bound to all of IPv6 it has IPv4 too, but for Windows, where a
+        // socket has to ask for it (IPV6_V6ONLY); bound to one address of
+        // IPv6 it has not.
+        IpAddr::V6(at) => ip.is_ipv6() || (at.is_unspecified() && !cfg!(windows)),
+    };
+    if !reaches {
+        return Err(crate::error::other_family(local, to));
+    }
+    Ok(match ip {
+        IpAddr::V4(ip) if local.is_ipv6() => SocketAddr::new(ip.to_ipv6_mapped().into(), to.port()),
+        IpAddr::V4(_) => SocketAddr::new(ip, to.port()),
+        // As it came, with its scope.
+        IpAddr::V6(_) => to,
+    })
 }
 
 /// Runs `$e` with `$sh` bound to whichever engine `$self` is.
@@ -95,6 +126,7 @@ impl Engine {
         name: &str,
         early: bool,
     ) -> io::Result<usize> {
+        let to = reach(self.local_addr()?, to)?;
         match self {
             Engine::Quinn(sh) => sh.connect(config.to_proto()?, to, name, early).await,
             #[cfg(feature = "unstable-native-quic")]
@@ -190,5 +222,48 @@ impl Engine {
 
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
         each!(self, sh => sh.forget_stream(h, s, write))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What needs no IPv6 on the machine; `tests/parity.rs` connects.
+    #[test]
+    fn a_peer_is_known_by_the_address_family_of_the_socket() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let reach = |local, to| reach(at(local), at(to));
+        let (v4, v6, mapped) = ("0.0.0.0:1", "[::]:1", "[::ffff:192.0.2.9]:1");
+        for (local, to, known) in [
+            (v4, "192.0.2.1:443", "192.0.2.1:443"),
+            (v4, "[::ffff:192.0.2.1]:443", "192.0.2.1:443"),
+            (v6, "[fe80::1%7]:443", "[fe80::1%7]:443"),
+            ("[2001:db8::1]:1", "[2001:db8::2]:443", "[2001:db8::2]:443"),
+            // An IPv4 address, written as IPv6 has it.
+            (mapped, "192.0.2.1:443", "[::ffff:192.0.2.1]:443"),
+            // Nobody's: refused as such, not for its family.
+            (v4, "[::]:443", "[::]:443"),
+            (v6, "0.0.0.0:443", "0.0.0.0:443"),
+            (v6, "[::ffff:0.0.0.0]:443", "0.0.0.0:443"),
+        ] {
+            assert_eq!(reach(local, to).unwrap(), at(known), "{to} from {local}");
+        }
+        for (local, to) in [
+            (v4, "[2001:db8::1]:443"),
+            (mapped, "[2001:db8::1]:443"),
+            // Bound to one IPv6 address, a socket sends to no IPv4 one.
+            ("[2001:db8::1]:1", "192.0.2.1:443"),
+            ("[2001:db8::1]:1", "[::ffff:192.0.2.1]:443"),
+        ] {
+            let e = reach(local, to).expect_err(local).to_string();
+            assert!(e.contains("GIONG-E3602"), "{e}");
+            assert!(e.contains("bind the client endpoint"), "{e}");
+        }
+        // All of IPv6 has IPv4 in it, but not on Windows.
+        let known = (!cfg!(windows)).then(|| at("[::ffff:192.0.2.1]:443"));
+        for to in ["192.0.2.1:443", "[::ffff:192.0.2.1]:443"] {
+            assert_eq!(reach(v6, to).ok(), known, "{to}");
+        }
     }
 }
