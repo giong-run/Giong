@@ -2229,13 +2229,25 @@ impl<'a> Session<'a> {
             }
             let needs_window = st.has_data();
             if needs_window && conn_send <= 0 {
-                // Everything waits for the connection window.
-                for &slot in &self.queue {
-                    if let Some(st) = self.streams[slot].as_mut().filter(|st| st.has_data()) {
-                        st.blocked_since.get_or_insert(now);
+                // All data waits for the connection window; the end of a
+                // body, which takes none, goes ahead of it.
+                let mut end = None;
+                for (i, &slot) in self.queue.iter().enumerate() {
+                    match self.streams[slot].as_mut() {
+                        Some(st) if st.has_data() => {
+                            st.blocked_since.get_or_insert(now);
+                        }
+                        _ => {
+                            end = Some(i);
+                            break;
+                        }
                     }
                 }
-                break;
+                let Some(slot) = end.and_then(|i| self.queue.remove(i)) else {
+                    break;
+                };
+                self.queue.push_front(slot);
+                continue;
             }
             self.queue.pop_front();
             st.queued = false;

@@ -833,6 +833,25 @@ fn trailers_past_the_head_limit_matter_only_where_they_are_kept() {
     assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
 }
 
+/// The end of a body takes no window: it does not wait behind the data of
+/// another stream for the connection's.
+#[test]
+fn a_body_ends_while_the_connection_window_is_used_up() {
+    let server = TestServer::start(Server::new());
+    let mut c = server.client_with(&[(frame::INITIAL_WINDOW_SIZE, 1 << 20)]);
+    c.auto_window = false;
+    let big = c.get("/bytes?n=100000");
+    while c.conn_window > 0 {
+        c.frame().expect("DATA");
+    }
+    let empty = c.get("/stream?n=0");
+    let reply = c.reply(empty).unwrap();
+    assert_eq!((reply.status, reply.body.len()), (200, 0));
+    c.send(frame::WINDOW_UPDATE, 0, 0, &(1u32 << 20).to_be_bytes());
+    c.conn_window += 1 << 20;
+    assert_eq!(c.reply(big).unwrap().body, pattern(100_000));
+}
+
 /// A handler that is woken again each time it is polled (one that computes
 /// in slices, with `yield_now` between them) holds up neither the frames
 /// received nor the answers of the other streams.
