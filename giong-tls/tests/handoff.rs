@@ -4,8 +4,10 @@
 //! with no new handshake.
 #![cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream as StdTcpStream;
+use std::os::fd::AsRawFd;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -163,4 +165,73 @@ fn a_state_of_another_version_or_cut_short_is_refused() {
             );
         }
     });
+}
+
+/// On io_uring a connection whose client has ended its side does not move,
+/// and `detach` gives the stream back: what the client had sent can still
+/// be read, and answered.
+#[test]
+fn a_stream_given_back_by_detach_still_works() {
+    let (acceptor, client) = setup(None);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let tcp = StdTcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut tls = StreamOwned::new(ClientConnection::new(client, name).unwrap(), tcp);
+        tls.write_all(b"ping").unwrap();
+        let mut pong = [0u8; 4];
+        tls.read_exact(&mut pong).unwrap();
+        tls.write_all(b"last").unwrap();
+        tls.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        ended_tx.send(()).unwrap();
+        // The answer to it, on the half that is still open.
+        tls.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"seen");
+    });
+    giong::block_on(async move {
+        let listener = TcpListener::from_std(listener);
+        let tls = acceptor
+            .accept(listener.accept().await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(recv_exact(&tls, 4).await, b"ping");
+        // A receive the driver goes on with after it is given up.
+        {
+            let mut recv = std::pin::pin!(tls.recv());
+            std::future::poll_fn(|cx| {
+                assert!(recv.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        tls.write_all(&b"pong"[..]).await.0.unwrap();
+        // The end of the client's side is in the socket. On io_uring, wait
+        // until the driver has taken what came before it, too: then the
+        // end is all that is left there, and the stream does not move.
+        ended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let fd = tls.tcp().as_raw_fd();
+        for _ in 0..200 {
+            let mut byte = 0u8;
+            let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+            // SAFETY: at most one byte, written to a live one.
+            let n = unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, flags) };
+            if n == 0 {
+                break;
+            }
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        let tls = match tls.detach().await {
+            Err((tls, _)) => tls,
+            // epoll leaves all of it in the socket, and it moves along.
+            Ok((fd, state)) => {
+                TlsStream::attach(TcpStream::from_std(StdTcpStream::from(fd)), state).unwrap()
+            }
+        };
+        assert_eq!(recv_exact(&tls, 4).await, b"last");
+        tls.write_all(&b"seen"[..]).await.0.unwrap();
+    });
+    client.join().unwrap();
 }

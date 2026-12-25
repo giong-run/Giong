@@ -1718,13 +1718,20 @@ impl TlsStream {
             self.failed.set(failed);
             return Err((self, refuse("the connection failed")));
         }
+        #[cfg(feature = "unstable-grants")]
+        let named = self.named.get();
+        // The stream as it was: idle, its handshake long over.
+        let given_back = |tcp, engine| {
+            let stream = Self::with_engine(tcp, engine, Vec::new(), false);
+            stream.established.set(true);
+            #[cfg(feature = "unstable-grants")]
+            stream.named.set(named);
+            stream
+        };
         let TlsStream { tcp, engine, .. } = self;
         let detached = match tcp.detach().await {
             Ok(detached) => detached,
-            Err((tcp, e)) => {
-                let engine = engine.into_inner();
-                return Err((Self::with_engine(tcp, engine, Vec::new(), false), e));
-            }
+            Err((tcp, e)) => return Err((given_back(tcp, engine.into_inner()), e)),
         };
         let engine = engine.into_inner();
         let Engine::User(user) = &engine else {
@@ -1739,15 +1746,8 @@ impl TlsStream {
             // Not reached: nothing changed since the check.
             Err(why) => {
                 handoff::wipe(&mut state);
-                Err((
-                    Self::with_engine(
-                        TcpStream::from_std(std::net::TcpStream::from(detached.fd)),
-                        engine,
-                        Vec::new(),
-                        false,
-                    ),
-                    refuse(why),
-                ))
+                let tcp = TcpStream::from_std(std::net::TcpStream::from(detached.fd));
+                Err((given_back(tcp, engine), refuse(why)))
             }
         }
     }
