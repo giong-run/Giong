@@ -1764,7 +1764,9 @@ impl State {
 /// response fields to the same rules (RFC 9114, section 4.2).
 pub(super) fn check_field(d: &mut Decoded, max: usize, name: &[u8], value: &[u8]) {
     d.size += name.len() + value.len() + 32;
-    if d.malformed.is_some() {
+    if d.malformed.is_some() || d.size > max {
+        // Past the limit, no field is read through: a short block can name
+        // a long field of the dynamic table thousands of times.
         return;
     }
     if let Some(pseudo) = name.strip_prefix(b":") {
@@ -1824,13 +1826,11 @@ pub(super) fn check_field(d: &mut Decoded, max: usize, name: &[u8], value: &[u8]
         }
         d.content_length = Some(n);
     }
-    if d.size <= max {
-        let start = d.bytes.len();
-        d.bytes.extend_from_slice(name);
-        let mid = d.bytes.len();
-        d.bytes.extend_from_slice(value);
-        d.fields.push((start..mid, mid..d.bytes.len()));
-    }
+    let start = d.bytes.len();
+    d.bytes.extend_from_slice(name);
+    let mid = d.bytes.len();
+    d.bytes.extend_from_slice(value);
+    d.fields.push((start..mid, mid..d.bytes.len()));
 }
 
 /// What woke the connection's task.
@@ -2587,6 +2587,22 @@ mod tests {
             check_field(&mut d, max, n, v);
         }
         d
+    }
+
+    /// Past the limit no field is read through (the invalid one goes unseen):
+    /// the size alone fails the response.
+    #[test]
+    fn a_head_past_the_limit_is_not_read_through() {
+        let status: (&[u8], &[u8]) = (b":status", b"200");
+        let big: (&[u8], &[u8]) = (b"x-a", &[b'v'; 65]);
+        let invalid: (&[u8], &[u8]) = (b"x-b", b"\0");
+        let d = decode_with(1000, &[status, big, invalid]);
+        assert!(d.malformed.is_some() && d.size <= 1000);
+        let mut fields = vec![status];
+        fields.extend([big; 10]);
+        fields.push(invalid);
+        let d = decode_with(1000, &fields);
+        assert!(d.malformed.is_none() && d.size > 1000);
     }
 
     #[test]
