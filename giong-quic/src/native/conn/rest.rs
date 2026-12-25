@@ -339,7 +339,7 @@ impl Connection {
         const STREAM: usize = N + 5 * N + 5 * N + 8;
         const LOCAL: usize = N + Pack::CID + 16;
         const REMOTE: usize = N + Pack::CID + 1 + 16;
-        const REST: usize = Raw::MOST + 1612;
+        const REST: usize = Raw::MOST + 1621;
         REST + self.hs.packed()
             + self.spaces[2].received_packed()
             + self.local_cids.len() * LOCAL
@@ -599,6 +599,7 @@ impl Connection {
             resend_now,
             app_limited,
             window_filled,
+            held_back,
             mtu,
             ecn,
             ce_events,
@@ -624,7 +625,8 @@ impl Connection {
         p.u64s([phase_sent, confidentiality, integrity, auth_failures]);
         p.u64s([datagrams_dropped, next_local_seq, remote_seq]);
         p.u64s([retire_prior_to, bytes_in, opened, bytes_out]);
-        p.u64s([lost_packets, ce_events, moves_end, window_filled]);
+        p.u64s([lost_packets, ce_events, moves_end]);
+        p.u64s([window_filled, held_back]);
         for id in [local_cid, remote_cid, path_dcid, original_dcid] {
             p.cid(id);
         }
@@ -854,7 +856,7 @@ impl Connection {
                 answered_past_window paths moves
                 stats keep_alive_at validated bytes_in opened bytes_out idle_deadline
                 idle_restart rtt cc reordering pacer speedups last_sent lost_packets
-                resend_now app_limited window_filled mtu ecn ce_events
+                resend_now app_limited window_filled held_back mtu ecn ce_events
             }
             as_new {
                 side state prev_remote_until zero_rtt_until handshake_until remembered

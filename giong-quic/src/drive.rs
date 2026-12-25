@@ -1700,9 +1700,9 @@ impl Shared {
         c.away = true;
         c.away_waker = Some(waker.clone());
         c.streams = StreamMap::default();
-        c.waiters = Vec::new();
-        c.uni_waiters = Vec::new();
-        c.flushed = Vec::new();
+        c.waiters = Waiters::default();
+        c.uni_waiters = Waiters::default();
+        c.flushed = Waiters::default();
         c.room = BTreeMap::new();
         // Empty, but for the room they have: a small block each, that would
         // keep a page of what is freed around it.
