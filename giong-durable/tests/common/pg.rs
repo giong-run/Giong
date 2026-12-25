@@ -4,7 +4,7 @@
 //! postgres://postgres@127.0.0.1:5433/postgres). Without it the tests start a
 //! throwaway server once per test binary: a fresh cluster in a temporary
 //! directory, listening on a Unix socket only (so no TCP port can be taken
-//! from under it), killed when the binary exits. Its binaries are found
+//! from under it), stopped when the binary exits. Its binaries are found
 //! through `GIONG_PG_BIN`, then in `/usr/lib/postgresql/<version>/bin`
 //! (Debian, Ubuntu and the GitHub runners), then on `PATH`. Without them the
 //! tests are skipped with a message, unless `GIONG_PG_REQUIRED=1` (CI sets
@@ -12,7 +12,8 @@
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 const PORT: u16 = 5432;
 
 static BASE: OnceLock<Option<String>> = OnceLock::new();
-static SERVER: Mutex<Option<Child>> = Mutex::new(None);
+/// The server's process, and what hears that it ended.
+static SERVER: Mutex<Option<(u32, Receiver<()>)>> = Mutex::new(None);
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// A URL for the database `db` on the server, or `None` (after saying why)
@@ -108,9 +110,13 @@ fn chown_tree(path: &Path, owner: Option<(u32, u32)>) {
 
 extern "C" fn stop_server() {
     let server = SERVER.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some(mut child) = server {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some((pid, ended)) = server {
+        // An immediate shutdown. Killed, a server leaves its shared memory
+        // behind until the machine starts again, and macOS has room for that
+        // of 32.
+        // SAFETY: no memory is involved; the process was not waited for yet.
+        unsafe { libc::kill(pid as i32, libc::SIGQUIT) };
+        let _ = ended.recv_timeout(Duration::from_secs(20));
     }
     if let Some(dir) = DIR.get() {
         let _ = std::fs::remove_dir_all(dir);
@@ -155,8 +161,8 @@ fn start(bin: &Path) -> PathBuf {
     // The server's durability does not matter here: the tests kill the
     // client, never the server.
     let log = dir.join("log");
-    let child = command(bin.join("postgres"), owner)
-        .arg("-D")
+    let mut cmd = command(bin.join("postgres"), owner);
+    cmd.arg("-D")
         .arg(&data)
         .arg("-k")
         .arg(&socket)
@@ -171,10 +177,27 @@ fn start(bin: &Path) -> PathBuf {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .expect("run postgres");
-    *SERVER.lock().unwrap() = Some(child);
+        .stderr(std::fs::File::create(&log).unwrap());
+    // Linux tells the server when the thread that started it ends: when this
+    // process is killed.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl is async-signal-safe and touches only the new process.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGQUIT);
+            Ok(())
+        });
+    }
+    let (started, starts) = channel();
+    let (ends, ended) = channel();
+    std::thread::spawn(move || {
+        let mut child = cmd.spawn().expect("run postgres");
+        started.send(child.id()).unwrap();
+        let _ = child.wait();
+        let _ = ends.send(());
+    });
+    let pid = starts.recv().expect("run postgres");
+    *SERVER.lock().unwrap() = Some((pid, ended));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let ready = Command::new(bin.join("pg_isready"))

@@ -1,5 +1,5 @@
 //! A throwaway PostgreSQL server for the tests: a fresh cluster in a
-//! temporary directory, started once per test binary and killed when the
+//! temporary directory, started once per test binary and stopped when the
 //! binary exits.
 //!
 //! The binaries are found through `GIONG_PG_BIN`, then in
@@ -201,7 +201,7 @@ impl Server {
             // SAFETY: prctl is async-signal-safe and touches only this process.
             unsafe {
                 cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGQUIT);
                     Ok(())
                 });
             }
@@ -247,12 +247,14 @@ fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Kills the process `pid` this binary started and waits for it to go.
+/// Ends the server `pid` this binary started and waits for it to go: an
+/// immediate shutdown. Killed, a server leaves its shared memory behind until
+/// the machine starts again, and macOS has room for that of 32.
 #[cfg(unix)]
 fn kill(pid: i32) {
     // SAFETY: plain system calls on a child process we started.
     unsafe {
-        libc::kill(pid, libc::SIGKILL);
+        libc::kill(pid, libc::SIGQUIT);
         libc::waitpid(pid, std::ptr::null_mut(), 0);
     }
 }
@@ -624,7 +626,7 @@ fn launch(
     port: u16,
     owner: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    // The server is started from a thread that never ends, with SIGKILL as
+    // The server is started from a thread that never ends, with SIGQUIT as
     // its parent-death signal: if this process dies without running its exit
     // handlers, the server goes too.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -646,7 +648,7 @@ fn launch(
         // SAFETY: prctl is async-signal-safe and touches only this process.
         unsafe {
             cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGQUIT);
                 Ok(())
             });
         }

@@ -117,7 +117,8 @@ Holding a million idle connections cost no throughput and no idle CPU (0.00%).
 | 4 | `json` | 1,371,604 | 815,949 |
 | 4 | `users` | 332,118 | 263,239 |
 
-Raw QUIC (`quic/`): many short connections, four workers, 1.50M against 341k. **Losses:**
+Raw QUIC (`quic/`): many short connections, four workers, 1.50M against 341k (quinn's test
+server uses one thread whatever the number of workers, so this is four cores against one). **Losses:**
 request/response over 8 connections of 16 streams, 498k against quinn's 680k (giong's server at 62% CPU, so
 not CPU-bound: a pacing or flow-control limit to find), and bulk transfer on one worker,
 10.5 against 14.8 Gbit/s (15.4 against 16.0 on four).

@@ -3410,8 +3410,9 @@ pub(crate) fn started(pid: u64) -> Option<String> {
         let rest = &stat[stat.rfind(')')? + 1..];
         let mut fields = rest.split_whitespace();
         // state is field 3: a zombie (a runner that ended where nobody
-        // reaps, as under docker without --init) does not run.
-        if fields.next()? == "Z" {
+        // reaps, as under docker without --init) does not run, nor does one
+        // being reaped right now, which is X for a moment.
+        if matches!(fields.next()?, "Z" | "X") {
             return None;
         }
         // starttime is field 22.

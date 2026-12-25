@@ -870,13 +870,13 @@ thread_local! {
     /// non-blocking from the start (see `Driver::nonblocking_sockets`):
     /// asked once per connection, so kept here rather than behind the
     /// worker's `RefCell`s.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     static NONBLOCKING_SOCKETS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// See `Driver::nonblocking_sockets`: `false` outside a worker, and while
 /// replaying.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
     #[cfg(feature = "unstable-record")]
@@ -1205,7 +1205,7 @@ impl Worker {
             *slot = Some(self.clone());
         });
         CURRENT_UID.with(|c| c.set(self.shared.uid));
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
         // Tear down on every exit path, including a panic in the main future.
@@ -2790,6 +2790,11 @@ impl Builder {
     ///   bytes, also the process's resident memory not mapped from files. With both, whichever leaves the
     ///   smaller share of its limit counts, so a limit above the cgroup's is
     ///   the cgroup's.
+    /// - A cgroup's limit that changes under the running process (a
+    ///   Kubernetes pod resized in place, `docker update --memory`) counts
+    ///   within a tenth of a second, lowered or raised.
+    ///   Lowered below what the process holds already, the kernel may kill
+    ///   it before anything can be given back.
     /// - The stages ([`observe::MemoryStage`]), by the share of the limit
     ///   left: at 20% or under, or when the kernel reports memory pressure
     ///   (PSI) of 10% or more, every worker gives back the memory it keeps

@@ -103,14 +103,14 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// Whether `pid` runs. A zombie has ended: in a container whose init does
-/// not reap, a detached runner that exited stays one.
+/// not reap, a detached runner that exited stays one. X is one being reaped.
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         let state = stat
             .rfind(')')
             .and_then(|i| stat[i + 1..].split_whitespace().next());
-        if state == Some("Z") {
+        if matches!(state, Some("Z" | "X")) {
             return false;
         }
     }

@@ -13,7 +13,7 @@ on:
   # pull_request run; prepare-release.yml starts CI on its branch this way.
   workflow_dispatch:
   # A push to main: main.yml runs these jobs for a commit that no run in the
-  # merge queue has tested.
+  # merge queue has tested, and in the night after a change to these workflows.
   workflow_call:
 
 permissions:
@@ -62,10 +62,10 @@ jobs:
   # nothing with code in it lands without every job.
   # If this job fails, every job that needs it is skipped and `all-checks` fails.
   # A run dispatched on a branch waits here for its turn at the runners, an hour at most
-  # (Workflow v3.2); a release's, dispatched by the bot or on its branch, does not.
+  # (Workflow v3.2), and so does main.yml's at night; a release's, dispatched by the bot or on its branch, does not.
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 5 }}
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && 75 || 5 }}
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
       heavy: ${{ steps.plan.outputs.heavy }}
@@ -84,8 +84,9 @@ jobs:
           fetch-depth: 2
       - name: Wait until the merge queue has the runners it needs
         if: >-
-          github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
-          && !startsWith(github.ref_name, 'release/')
+          github.event_name == 'schedule'
+          || (github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+          && !startsWith(github.ref_name, 'release/'))
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -u scripts/ci-gate.py turn --run-id "$GITHUB_RUN_ID"
@@ -856,8 +857,8 @@ jobs:
   # and a well-behaved client mixed in must keep getting answers. One and four
   # workers, on epoll and on io_uring (scripts/slow-uploads.sh). Then in 48 MiB
   # under idle connections until it refuses them for low memory: it must not
-  # be OOM-killed, and must keep serving the ones it holds
-  # (scripts/idle-connections.sh).
+  # be OOM-killed, and must keep serving the ones it holds, also when its
+  # memory was lowered while it ran (scripts/idle-connections.sh).
   slow-uploads:
     needs: [plan, build]
     if: needs.plan.outputs.heavy == 'true'
@@ -1361,7 +1362,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 21 to 27 minutes, by how fast the machine is (December 2026).
+    timeout-minutes: 45
     env:
       GIONG_PG_REQUIRED: "0"
       GIONG_MYSQL_REQUIRED: "0"
@@ -1389,7 +1391,7 @@ jobs:
       - run: >
           sudo prlimit --pid $$ --memlock=unlimited:unlimited &&
           GIONG_TEST_EXPECT_DRIVER=io_uring
-          scripts/ci-watch.py --job-minutes 30 --
+          scripts/ci-watch.py --job-minutes 45 --
           cargo test --workspace --all-features --target x86_64-unknown-linux-musl
       - name: List the test binaries
         run: |
@@ -1407,7 +1409,7 @@ jobs:
         run: scripts/ci-net.sh docker-mirror alpine:3.22
       - name: Run them in Alpine
         run: |
-          scripts/ci-watch.py --job-minutes 30 -- \
+          scripts/ci-watch.py --job-minutes 45 -- \
           docker run --rm -v "$PWD:$PWD" -w "$PWD" \
             -e GIONG_TEST_EXPECT_DRIVER=epoll alpine:3.22 sh -ec '
               for t in $(cat target/musl-test-binaries.txt); do
