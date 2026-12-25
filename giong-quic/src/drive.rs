@@ -891,8 +891,11 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         Some(c) => Some(Member::join(sock.local_addr()?, worker, &c.token_key)),
         None => None,
     };
-    let mut config =
-        EndpointConfig::new(transport.to_native(), server.map(|c| c.tls.clone()), worker);
+    let mut config = EndpointConfig::new(
+        transport.to_native(),
+        server.map(|c| c.endpoint_tls()),
+        worker,
+    );
     if let Some((member, _)) = &route {
         config.home = member.home();
     }

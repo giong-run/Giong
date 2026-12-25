@@ -10,6 +10,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error;
+use crate::sessions::Sessions;
 
 /// The cryptography of every configuration giong-quic builds: *ring*, with
 /// this crate's X25519MLKEM768 (a post-quantum hybrid, [`crate::pq`]) as
@@ -400,16 +401,28 @@ impl ServerConfig {
         self
     }
 
+    /// The TLS configuration of an endpoint. With early data its session
+    /// store goes by the transport settings, which are settled only now.
+    pub(crate) fn endpoint_tls(&self) -> Arc<rustls::ServerConfig> {
+        if !self.early_data {
+            return self.tls.clone();
+        }
+        let mut tls = (*self.tls).clone();
+        tls.session_storage = Arc::new(Sessions::new(tls.session_storage, &self.transport));
+        Arc::new(tls)
+    }
+
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ServerConfig> {
         if self.tls.alpn_protocols.is_empty() {
             return Err(no_alpn_server());
         }
         use quinn_proto::crypto::rustls::QuicServerConfig;
-        let crypto = QuicServerConfig::try_from(self.tls.clone())
-            .or_else(|e| match initial_apart(self.tls.crypto_provider()) {
+        let tls = self.endpoint_tls();
+        let crypto = QuicServerConfig::try_from(tls.clone())
+            .or_else(|e| match initial_apart(tls.crypto_provider()) {
                 // Only other suites (such as ChaCha20 alone): Initial
                 // packets still take AES-128-GCM (RFC 9001, 5.2).
-                Some(suite) => QuicServerConfig::with_initial(self.tls.clone(), suite),
+                Some(suite) => QuicServerConfig::with_initial(tls.clone(), suite),
                 None => Err(e),
             })
             .map_err(|e| no_tls13("server", e))?;

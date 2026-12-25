@@ -526,3 +526,58 @@ fn a_stream_that_came_before_the_end_is_handed_over() {
         }
     });
 }
+
+/// A ticket reminds the client of the limits it came with, and its early
+/// data keeps within them: a server that has lowered one since takes none,
+/// or the client ends the connection over it (RFC 9000, 7.4.1).
+#[test]
+fn a_server_that_lowered_a_limit_refuses_early_data() {
+    giong::block_on(async {
+        let limits = |streams, stream, connection| {
+            TransportConfig::default()
+                .max_streams(streams, streams)
+                .windows(stream, connection)
+        };
+        let uni = |n| limits(50, 1 << 18, 1 << 20).max_streams(50, n);
+        for (now, takes) in [
+            (limits(50, 1 << 18, 1 << 20), true),
+            (limits(60, 1 << 19, 1 << 21), true),
+            (limits(49, 1 << 18, 1 << 20), false),
+            (limits(50, 1 << 17, 1 << 20), false),
+            (limits(50, 1 << 18, 1 << 19), false),
+            (uni(49), false),
+        ] {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let pem = cert.cert.pem();
+            let key = cert.key_pair.serialize_pem();
+            let sc = ServerConfig::from_pem(pem.as_bytes(), key.as_bytes())
+                .unwrap()
+                .alpn(&[ALPN])
+                .early_data(true);
+            let cfg = ClientConfig::with_root_pem(pem.as_bytes())
+                .unwrap()
+                .alpn(&[ALPN])
+                .early_data(true);
+            // Both have the session cache of the one configuration.
+            let first = sc.clone().transport(limits(50, 1 << 18, 1 << 20));
+            let first = Endpoint::server(any(), first).unwrap();
+            let second = Endpoint::server(any(), sc.transport(now.clone())).unwrap();
+            let client = Endpoint::client(any()).unwrap();
+            let to = first.local_addr().unwrap();
+            let c = client.connect_early(to, "localhost", &cfg).await.unwrap();
+            let s = first.accept().await.unwrap();
+            let mut hello = s.open_uni().await.unwrap();
+            hello.write_all(b"x").await.unwrap();
+            // The ticket is with the client by now.
+            c.accept_uni().await.unwrap().read().await.unwrap();
+
+            let to = second.local_addr().unwrap();
+            let c = client.connect_early(to, "localhost", &cfg).await.unwrap();
+            assert!(c.open_bi().await.unwrap().0.is_early());
+            let took = within(5, "the handshake", c.handshake()).await;
+            assert_eq!(took.expect("the connection holds"), takes, "{now:?}");
+            let (mut send, _recv) = c.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+        }
+    });
+}

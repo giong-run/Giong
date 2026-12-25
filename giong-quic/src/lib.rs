@@ -56,6 +56,7 @@ pub mod native;
 mod pq;
 mod proto;
 mod route;
+mod sessions;
 
 pub use config::{ClientConfig, ServerConfig, TransportConfig};
 pub use rustls_pki_types::{CertificateDer, PrivateKeyDer};

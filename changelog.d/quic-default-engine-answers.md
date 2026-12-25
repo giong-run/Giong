@@ -53,3 +53,9 @@
 - **giong-quic**: a stream the peer has finished and this side drops unread gives its place back
   at once, on the default engine. The peer heard of it with its next packet, and one that waited
   for the place with nothing else to send waited for good.
+- **giong-quic**: a server with early data refuses that of a client whose ticket is from before
+  one of its limits (`TransportConfig::windows`, `max_streams`) went down. It took the early
+  data, and the client ended the connection (RFC 9000, section 7.4.1). This happened where two
+  endpoints with different limits come from clones of one `ServerConfig`, or with a session
+  store that outlives the process; with such a store every client goes through one full
+  handshake after this update, too, and gets a new ticket.
