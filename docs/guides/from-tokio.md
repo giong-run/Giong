@@ -50,7 +50,7 @@ What follows for a port: code that relied on Tokio's budget to interleave a busy
 | sqlx, tokio-postgres, redis-rs, reqwest, axum | `giong-postgres`, `giong-mysql`, `giong-redis`, `giong-http`'s client, `giong-web`. Crates that are handed a stream (h2, tokio-rustls, tokio-tungstenite) run through `giong_compat::Compat::new(stream)`; see [Choose a crate for the job](choosing-crates.md) |
 | `TcpListener::bind("localhost:8080")` | `TcpListener::bind("127.0.0.1:8080")`: IP addresses only (`GIONG-E0100`) |
 
-`giong::sync` has what Tokio's `sync` module has: `mpsc`, `oneshot`, `broadcast` and `watch` channels, and `Mutex`, `RwLock`, `Semaphore` and `Notify`, which wait as tasks, serve every worker and plain threads, and are 1.2 to 2.5 times as fast as Tokio's within a worker (level across threads). Two differences on purpose: `watch::Receiver::borrow()` returns an `Arc<T>` snapshot rather than a read guard, and `watch::Sender::send` always stores the value, even with no receiver. `try_acquire_many` and mapped guards are not there.
+`giong::sync` has most of what Tokio's `sync` module has: `mpsc`, `oneshot`, `broadcast` and `watch` channels, and `Mutex`, `RwLock`, `Semaphore` and `Notify`, which wait as tasks, serve every worker and plain threads, and are 1.2 to 2.5 times as fast as Tokio's within a worker (level across threads). Two differences on purpose: `watch::Receiver::borrow()` returns an `Arc<T>` snapshot rather than a read guard, and `watch::Sender::send` always stores the value, even with no receiver. `Barrier`, `OnceCell`, `SetOnce`, `try_acquire_many` and mapped guards are not there.
 
 ## The crate for each job
 

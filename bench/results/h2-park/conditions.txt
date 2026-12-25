@@ -1,0 +1,7 @@
+date: 2026-12-24 06:52:39Z
+kernel: 6.18.44-fc-v5705
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz (4 CPUs)
+MemTotal:       16473148 kB
+rustc: rustc 1.97.0 (2d8144b78 2026-07-07) (servers), callgrind counts the toolchain bench/instr pins
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+main: d7791af9 (1.6.36)

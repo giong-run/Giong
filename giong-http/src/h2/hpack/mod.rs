@@ -185,6 +185,13 @@ impl Entry {
     }
 }
 
+/// The number at the start of `from`, which is moved past it.
+fn load_u16(from: &mut &[u8]) -> usize {
+    let (n, rest) = from.split_at(2);
+    *from = rest;
+    usize::from(u16::from_le_bytes([n[0], n[1]]))
+}
+
 /// A dynamic table: newest entry first.
 struct Table {
     entries: VecDeque<Entry>,
@@ -217,6 +224,43 @@ impl Table {
             // An empty table gives its memory back.
             self.entries = VecDeque::new();
         }
+    }
+
+    /// Writes the table to `out`, for [`load`](Self::load). Tables hold at
+    /// most [`TABLE_SIZE`], so every number of them fits 16 bits.
+    fn save(&self, out: &mut Vec<u8>) {
+        let mut put = |n: usize| out.extend_from_slice(&(n as u16).to_le_bytes());
+        put(self.max);
+        put(self.entries.len());
+        for entry in &self.entries {
+            put(entry.name_len);
+            put(entry.bytes.len());
+        }
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.bytes);
+        }
+    }
+
+    /// The table [`save`](Self::save) wrote at the start of `from`, which is
+    /// moved past it.
+    fn load(from: &mut &[u8]) -> Self {
+        let mut table = Self::new(load_u16(from));
+        let count = load_u16(from);
+        let (mut lengths, mut bytes) = from.split_at(count * 4);
+        table.entries.reserve_exact(count);
+        while !lengths.is_empty() {
+            let name_len = load_u16(&mut lengths);
+            let (entry, rest) = bytes.split_at(load_u16(&mut lengths));
+            bytes = rest;
+            let entry = Entry {
+                bytes: entry.into(),
+                name_len,
+            };
+            table.size += entry.size();
+            table.entries.push_back(entry);
+        }
+        *from = bytes;
+        table
     }
 
     fn set_max(&mut self, max: usize) {
@@ -421,6 +465,20 @@ impl Decoder {
         }
     }
 
+    /// Writes the decoder to `out`, for a connection that parks.
+    pub(crate) fn save(&self, out: &mut Vec<u8>) {
+        self.table.save(out);
+    }
+
+    /// The decoder [`save`](Self::save) wrote at the start of `from`, which
+    /// is moved past it, with the limit it was made with.
+    pub(crate) fn load(from: &mut &[u8], limit: usize) -> Self {
+        Self {
+            table: Table::load(from),
+            limit,
+        }
+    }
+
     /// Decodes one complete header block, calling `field` for each header
     /// field in order. The dynamic table is updated as the block says, so
     /// a block whose fields the caller ignores must still be decoded.
@@ -554,6 +612,27 @@ impl Encoder {
         Self {
             table: Table::new(TABLE_SIZE),
             pending: None,
+        }
+    }
+
+    /// As [`Decoder::save`].
+    pub(crate) fn save(&self, out: &mut Vec<u8>) {
+        // Sizes of a table, at most `TABLE_SIZE`; no table has gone through
+        // `u16::MAX`, for none pending.
+        let none = usize::from(u16::MAX);
+        let (smallest, current) = self.pending.unwrap_or((none, none));
+        for n in [smallest, current] {
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        self.table.save(out);
+    }
+
+    /// As [`Decoder::load`].
+    pub(crate) fn load(from: &mut &[u8]) -> Self {
+        let (smallest, current) = (load_u16(from), load_u16(from));
+        Self {
+            pending: (smallest != usize::from(u16::MAX)).then_some((smallest, current)),
+            table: Table::load(from),
         }
     }
 

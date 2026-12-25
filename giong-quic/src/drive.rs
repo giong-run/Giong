@@ -1094,7 +1094,7 @@ impl Shared {
             .borrow_mut()
             .ep
             .conn(h)
-            .remote_addr()
+            .validated_addr()
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
     }
 

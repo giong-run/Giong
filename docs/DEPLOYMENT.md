@@ -174,10 +174,10 @@ memory per worker  ≈  max_buffered_request_bytes
   ([GIONG-E1120](errors/E1120.md)). Bodies read as a stream (`Handler::stream_body`) hold
   one piece at a time and are not counted.
 - An idle connection costs about 1.2 KiB over HTTP/1.1 (190 bytes once parked, see
-  `Server::park_idle_after`), 2.5 KiB over HTTP/2, 5.0 KiB over HTTPS (1.2 KiB once parked)
-  and 5.5 KiB over HTTP/2 with TLS in the process, and the kernel about 4 KiB more per socket (charged to the
-  container's memory under cgroup v2). `max_connections` (10,000 per `serve` call by
-  default) bounds the count.
+  `Server::park_idle_after`), 2.5 KiB over HTTP/2 (350 bytes once parked), 5.0 KiB over
+  HTTPS (1.2 KiB once parked) and 5.5 KiB over HTTP/2 with TLS (1.8 KiB once parked) in the
+  process, and the kernel about 4 KiB more per socket (charged to the container's memory
+  under cgroup v2). `max_connections` (10,000 per `serve` call by default) bounds the count.
 
 The defaults fit the budget to the container, but not the number of connections: 10,000
 idle HTTPS connections take about 60 MiB with the kernel's share, once parked. Past what fits, the
@@ -206,7 +206,8 @@ OOM-killed or a well-behaved client mixed in stops getting answers
 ([scripts/slow-uploads.sh](../scripts/slow-uploads.sh)). The same job then runs it in 48 MiB
 and opens idle connections until it refuses them, and fails if the container is
 OOM-killed, if the connections it holds stop being served, or if it does not take new ones
-once those close ([scripts/idle-connections.sh](../scripts/idle-connections.sh)).
+once those close; and once more in 512 MiB lowered to 48 MiB while the server runs
+([scripts/idle-connections.sh](../scripts/idle-connections.sh)).
 
 ## Staying under the memory limit
 
@@ -239,6 +240,13 @@ let rt = giong::Builder::new()
 `memory_limit(0)` without a cgroup limit fails at `build()` with
 [GIONG-E0084](errors/E0084.md); pass a number of bytes there instead, which also counts the
 process's resident memory.
+
+The container's limit can change while the server runs: a Kubernetes pod resized in place, or
+`docker update --memory`. `memory_limit`, `min_free_memory` and the default
+`max_buffered_request_bytes` go by the new one within a tenth of a second, lowered or raised;
+a number of bytes you set yourself stays as set. Lowering the limit below what the
+container uses already can still get it killed by the kernel, so look at its use first
+(`memory.current` of its cgroup, `docker stats`).
 
 What it does and does not do, measured with attacks on giong-http in 64, 128 and 256 MiB
 containers ([bench/results/memory-limit](../bench/results/memory-limit/README.md)):

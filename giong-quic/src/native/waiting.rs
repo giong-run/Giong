@@ -74,6 +74,16 @@ impl Waiting {
         }
     }
 
+    /// The connection in `slot` ended. If it holds a place, that is the next
+    /// one to go, whoever holds how many.
+    pub fn over(&mut self, slot: usize) {
+        if let Some(count) = self.count.as_mut().filter(|c| c.over.is_none()) {
+            if self.places.iter().any(|p| p.0 == slot) {
+                count.over = Some(slot);
+            }
+        }
+    }
+
     /// The connection whose place a client at `from` gets when none is
     /// free; `look` tells of the one in a slot how far it is, and the
     /// address of its client. In this order:
@@ -86,7 +96,8 @@ impl Waiting {
     /// - The oldest handshake that had [`PATIENCE`], if its address holds
     ///   as many as the client's at least.
     ///
-    /// `None` may be [`RECOUNT`] old: what ended since is not seen yet.
+    /// Who holds how many may be [`RECOUNT`] old. A connection that ended
+    /// since is seen at once: [`over`](Self::over) tells.
     #[cold]
     pub fn gives_way(
         &mut self,
@@ -406,6 +417,17 @@ mod tests {
         assert_eq!(ask(&mut waiting, start + RECOUNT, 7), (Some(0), 1));
         stage.set(Stage::Handshake);
         waiting.remove(0);
+        // At once if the server was told. One without a place has none to
+        // give up.
+        assert_eq!(ask(&mut waiting, start, 7), (None, 99));
+        waiting.over(0);
+        assert_eq!(ask(&mut waiting, start, 7), (None, 0));
+        stage.set(Stage::Over);
+        waiting.over(9);
+        assert_eq!(ask(&mut waiting, start, 7), (Some(9), 1));
+        stage.set(Stage::Handshake);
+        waiting.remove(9);
+        waiting.push(9, start);
         let late = start + PATIENCE;
         assert_eq!(ask(&mut waiting, late, 7), (Some(1), 99));
         assert_eq!(ask(&mut waiting, late, 7), (Some(1), 1));

@@ -19,11 +19,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run of the push before it. A run
-# on main is never cancelled (each has a group of its own): in a cancelled run
-# `fallback` and `tsan` report a failure, as they must on a pull request, where
-# a skipped required check would count as passed, and main would look broken
-# when it is not.
+# A new push to a pull request cancels the run of the push before it, and waits until
+# every job of that run has ended. So no job may go on in a cancelled run: the jobs that
+# run although one before them failed say `!cancelled()`, not `always()`. What is skipped
+# that way passes nothing: the required check, the CI gate, goes by the run, which ends as
+# cancelled. A run on main is never cancelled (each has a group of its own).
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
@@ -61,9 +61,11 @@ jobs:
   # the merge queue runs the full set on main with the change merged before main moves:
   # nothing with code in it lands without every job.
   # If this job fails, every job that needs it is skipped and `all-checks` fails.
+  # A run dispatched on a branch waits here for its turn at the runners, an hour at most
+  # (Workflow v3.2); a release's, dispatched by the bot or on its branch, does not.
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 5 }}
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
       heavy: ${{ steps.plan.outputs.heavy }}
@@ -80,6 +82,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+      - name: Wait until the merge queue has the runners it needs
+        if: >-
+          github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+          && !startsWith(github.ref_name, 'release/')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/ci-gate.py turn --run-id "$GITHUB_RUN_ID"
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -248,10 +257,11 @@ jobs:
   test:
     name: test (round ${{ matrix.rounds }})
     needs: [plan, build]
-    # A required check that is skipped counts as passed, and a job is skipped
-    # when one it needs fails: this one always runs, and fails by itself. It is
-    # skipped on purpose only for a pull request that `plan` found to change no code.
-    if: always() && needs.plan.outputs.scope != 'docs'
+    # A job is skipped when one it needs fails, and `all-checks` accepts a skipped job on a
+    # pull request: this one runs then too, and fails by itself. It is skipped on purpose
+    # only for a change that `plan` found to hold no code. Not `always()`, which goes on, and
+    # keeps its runners, in a run that was cancelled.
+    if: ${{ !cancelled() && needs.plan.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -700,11 +710,11 @@ jobs:
       # The locked-memory limit is lifted as in the test job.
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
-  # The required check: every tier above passed. It always runs, because a
-  # skipped required check counts as passed.
+  # Every tier above passed. It runs when one of them failed too: skipped, it would count
+  # as passed in `all-checks` on a pull request.
   fallback:
     needs: [plan, fallback-tiers]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -846,8 +856,8 @@ jobs:
   # and a well-behaved client mixed in must keep getting answers. One and four
   # workers, on epoll and on io_uring (scripts/slow-uploads.sh). Then in 48 MiB
   # under idle connections until it refuses them for low memory: it must not
-  # be OOM-killed, and must keep serving the ones it holds
-  # (scripts/idle-connections.sh).
+  # be OOM-killed, and must keep serving the ones it holds, also when its
+  # memory was lowered while it ran (scripts/idle-connections.sh).
   slow-uploads:
     needs: [plan, build]
     if: needs.plan.outputs.heavy == 'true'
@@ -948,10 +958,10 @@ jobs:
           if [ "${{ matrix.driver }}" = epoll ]; then export GIONG_DRIVER=epoll; fi
           ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan "${{ matrix.part }}"
 
-  # The required check: every ThreadSanitizer job above passed.
+  # Every ThreadSanitizer job above passed.
   tsan:
     needs: [plan, tsan-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -985,10 +995,10 @@ jobs:
           components: miri, rust-src
       - run: scripts/check.sh miri ${{ matrix.part }}
 
-  # The required check: every Miri part above passed.
+  # Every Miri part above passed.
   miri:
     needs: [plan, miri-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1511,7 +1521,7 @@ jobs:
   # merge group with code every job must.
   all-checks:
     needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # For the commit status below; the job checks nothing out.
@@ -1540,7 +1550,8 @@ jobs:
       # Prepare release dispatches on its release branch (release.py --dispatch-ci) never
       # got a gate. With the pull request's own runs (opened by the bot as well) in the same
       # case, 1.5.2's release pull request stayed blocked with every check green. Such a run
-      # posts the status itself, with this job's verdict.
+      # posts the status itself, with this job's verdict; a cancelled one, in which this job
+      # does not run, posts none, and its pull request stays blocked.
       - name: Gate a run that ci-gate.yml cannot see
         if: always() && github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]'
         env:

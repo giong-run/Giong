@@ -1,0 +1,5 @@
+binary,round,connections,rss_anon_kib_per_conn,vmrss_kib_per_conn,vmrss_after_mib
+main,1,4000,3.71,3.78,20.9
+new,1,4000,1.90,2.10,13.3
+main,2,4000,3.68,3.80,21.0
+new,2,4000,1.75,1.90,12.8

@@ -1030,7 +1030,7 @@ async fn body_piece(
                     return Err(Stop::Stream(Code::ExcessiveLoad));
                 }
                 let block = r.exact(header.len as usize).await?;
-                let mut trailers = TrailerBlock::new(st.keep);
+                let mut trailers = TrailerBlock::new(max_head, st.keep.is_some());
                 decode_section(qpack, id, &block, |name, value| trailers.field(name, value))
                     .await?;
                 if trailers.error.is_some() {
@@ -1098,8 +1098,9 @@ async fn read_head(conn: &Conn, r: &mut Reader) -> Result<(Built, u8), Stop> {
     })
     .await?;
     // Read for each request: a client that moves (a NAT rebinding, or a
-    // new network) is seen where it is now. For a request that came in
-    // 0-RTT data the address is not validated yet and may be forged.
+    // new network) is seen at its new address once it has answered from
+    // there. For a request that came in 0-RTT data the address is not
+    // validated yet and may be forged.
     let urgency = builder.urgency();
     Ok((builder.finish(Some(conn.quic.remote_addr())), urgency))
 }

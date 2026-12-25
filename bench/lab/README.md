@@ -15,7 +15,7 @@ The lab needs `cargo`, `python3` and `taskset`. The `loss` scenario needs root, 
 
 ## Method
 
-- **The same program on every runtime.** The servers are `bench/giong`, `bench/tokio-raw`, `bench/monoio` and `bench/glommio`. All four use the same HTTP parser, the same buffers and the same routes, so the runtime is the only thing that differs. `giong-epoll` is giong forced onto its epoll driver. Tokio runs with its default multi-threaded, work-stealing scheduler. The others run thread-per-core, with one listener per core.
+- **The same program on every runtime.** The servers are `bench/giong`, `bench/tokio-raw`, `bench/monoio` and `bench/glommio`. All four use the same HTTP parser and the same routes. They differ in the runtime and, on uploads, in the buffer: giong and Tokio read a large body into the connection's own buffer, Monoio and Glommio 8 KiB at a time with a copy. Monoio runs on its default ring; set `MONOIO_RING=defer` or `coop` for the lab to pass another setting on. `giong-epoll` is giong forced onto its epoll driver. Tokio runs with its default multi-threaded, work-stealing scheduler. The others run thread-per-core, with one listener per core.
 - **Separate CPUs.** The server is pinned to the last N CPUs and starts one worker per CPU it may use. The load generator is pinned to the remaining CPUs, so the two never compete for a core.
 - **A neutral load generator.** `bench/lab/loadgen` is built on raw epoll and threads, so it uses none of the runtimes it measures. It sends HTTP/1.1, one request at a time per connection.
   - *Closed loop* gives throughput: each connection sends its next request when the last answer is in.

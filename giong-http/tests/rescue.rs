@@ -885,6 +885,35 @@ fn http2_stays_with_the_connections_own_worker() {
     }
 }
 
+/// With `rescue_after`, the accept loop parks HTTP/1.1 connections only: an
+/// HTTP/2 one keeps its task while it is idle, and is served after it.
+#[test]
+fn an_idle_http2_connection_is_served_past_the_park_time() {
+    for kind in drivers() {
+        let park = Duration::from_millis(20);
+        let server = TestServer::start(kind, 1, rescuing().park_idle_after(park));
+        let mut conn = server.fresh().0;
+        // The preface, an empty SETTINGS and the acknowledgement of the
+        // server's.
+        conn.send_bytes(
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\0\x04\x01\0\0\0\0",
+        );
+        for round in 0..3u8 {
+            std::thread::sleep(park * 4);
+            conn.send_bytes(&[0, 0, 8, 6, 0, 0, 0, 0, 0, round, 1, 2, 3, 4, 5, 6, 7]);
+            loop {
+                let head = conn.take(9);
+                let len = usize::from(head[1]) << 8 | usize::from(head[2]);
+                let payload = conn.take(len);
+                if head[3] == 6 {
+                    assert_eq!(payload, [round, 1, 2, 3, 4, 5, 6, 7], "{kind:?}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The HTTP/2 preface opens a connection or is no preface: after a first
 /// request that another worker answered, the connection's own worker
 /// reads it as the HTTP/1.1 request it is not, as it would after a request
