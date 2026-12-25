@@ -275,6 +275,59 @@ fn data_that_came_for_a_dropped_receive_does_not_keep_the_pool() {
         .unwrap();
 }
 
+/// The buffers that the pool asks back are on their way with data in them,
+/// for connections nobody reads. The connection that waits for a buffer gets
+/// one all the same.
+#[test]
+fn data_nobody_reads_does_not_keep_the_buffers_asked_back() {
+    use std::io::Write;
+    const BUFFERS: usize = 16;
+    const GIVEN_UP: usize = 4;
+    runtime(BUFFERS)
+        .block_on(async {
+            let (l, addr) = listener();
+            let (c, s) = pair(&l, addr).await;
+            let mut other = std::net::TcpStream::connect(addr).unwrap();
+            let reader = l.accept().await.unwrap();
+            let mut given_up = Vec::new();
+            for _ in 0..GIVEN_UP {
+                let client = std::net::TcpStream::connect(addr).unwrap();
+                let s = l.accept().await.unwrap();
+                // In a task of its own: its data wakes that one, not this.
+                let waited = giong::spawn(async move {
+                    let waited = timeout(Duration::from_millis(1), s.recv()).await;
+                    assert!(waited.is_err());
+                    s
+                });
+                given_up.push((client, waited.await.unwrap()));
+            }
+            // User code holds the others.
+            let mut held = Vec::new();
+            for i in 0..BUFFERS - GIVEN_UP {
+                held.push(pass(&c, &s, i as u8).await);
+            }
+            #[cfg(windows)]
+            assert_eq!(worker_stats().free_recv_buffers, 0);
+            // This worker cannot have seen the data yet when the pool is
+            // found empty.
+            for (client, _) in &mut given_up {
+                client.write_all(&[7; 5]).unwrap();
+            }
+            other.write_all(&[1]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let start = Instant::now();
+            let got = timeout(LONG, reader.recv()).await;
+            assert_eq!(got.expect("a buffer").unwrap()[..], [1]);
+            // At its end a timeout asks once more, and finds a buffer then.
+            assert!(start.elapsed() < LONG / 2, "woken only by the timer");
+            for (_client, s) in &given_up {
+                let got = timeout(LONG, s.recv()).await.expect("sent").unwrap();
+                assert_eq!(got[..], [7; 5]);
+            }
+        })
+        .unwrap();
+}
+
 #[test]
 fn receives_dropped_and_mixed_with_recv_into_lose_nothing() {
     const TOTAL: usize = 400_000;

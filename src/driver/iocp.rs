@@ -1647,8 +1647,8 @@ impl Iocp {
     }
 
     /// Cancels a receive that waits with a buffer. Its completion gives the
-    /// buffer back and has the connection wait without one (see
-    /// `buffer_returned`), unless data came first.
+    /// buffer back and has the connection wait without one; if data came
+    /// first, that goes to the heap (see `buffer_returned`).
     fn take_back(rec: &mut Record) {
         if !mem::replace(&mut rec.lent().taken_back, true) {
             Self::cancel(rec);
@@ -1736,6 +1736,14 @@ impl Iocp {
             let multi = self.multi(key);
             multi.big = n as usize >= FIRST_ROOM;
             multi.empty = (n as usize) < room;
+            if lent.taken_back {
+                // Asked back, and the data was faster. Whoever waits for
+                // the buffer must not wait for this connection's reader.
+                let data = RecvBuf::pooled(self.pool.clone(), lent.bid, 0, n);
+                self.direct.moved.insert(key, data.to_vec());
+                self.multi(key).came = Came::Moved;
+                return true;
+            }
             multi.came = Came::Data {
                 bid: lent.bid,
                 len: n,
@@ -1809,7 +1817,8 @@ impl Iocp {
 
     /// The pool has no buffer left: moves data nobody has collected yet to
     /// the heap, and takes back the buffers of the receives that wait with
-    /// one, which come when the kernel has let go of them.
+    /// one. Those come when the kernel has let go of them, with data in
+    /// them or not, and wake whoever waits for a buffer.
     pub(crate) fn evacuate(&mut self) {
         if self.direct.max == 0 {
             return;

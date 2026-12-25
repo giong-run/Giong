@@ -298,6 +298,11 @@ pub(super) struct Completions {
     any: AtomicBool,
     /// Rung after a push that found `done` empty.
     bell: Ring,
+    /// Set while the worker is in [`wait`](Self::wait); changed and read
+    /// under the lock of `done`.
+    waits: AtomicBool,
+    /// Notified after a push while `waits` is set.
+    reported: Condvar,
 }
 
 /// What wakes the worker for its results.
@@ -325,6 +330,8 @@ impl Completions {
             done: Mutex::new(Vec::new()),
             any: AtomicBool::new(false),
             bell,
+            waits: AtomicBool::new(false),
+            reported: Condvar::new(),
         })
     }
 
@@ -357,11 +364,15 @@ impl Completions {
         // taken the results since, and whoever set it rings, so this one
         // goes with them.
         let rung = self.any.swap(true, Ordering::Release);
+        let waits = self.waits.load(Ordering::Relaxed);
         drop(done);
         if !rung {
             // The `Arc` keeps the bell open while any job can still call
             // this.
             self.ring_bell();
+        }
+        if waits {
+            self.reported.notify_one();
         }
     }
 
@@ -379,6 +390,20 @@ impl Completions {
     pub(super) fn quiet(&self) {
         if !self.any() {
             self.drain_bell();
+        }
+    }
+
+    /// Blocks the worker's thread until a result is there, `limit` at most;
+    /// it may end early. The end of a runtime waits here and not for the
+    /// bell: that one may be the worker's own, which any thread rings, and
+    /// one that was rung stays so until the worker takes it.
+    pub(super) fn wait(&self, limit: Duration) {
+        let done = lock(&self.done);
+        if done.is_empty() {
+            self.waits.store(true, Ordering::Relaxed);
+            let woken = self.reported.wait_timeout(done, limit);
+            let (_done, _) = woken.unwrap_or_else(|e| e.into_inner());
+            self.waits.store(false, Ordering::Relaxed);
         }
     }
 
