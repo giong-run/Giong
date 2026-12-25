@@ -1707,7 +1707,7 @@ impl TlsStream {
         }
         // The check without the bytes still to come from the driver.
         let checked = match &*self.engine.borrow() {
-            Engine::User(user) => user.export(&[], &mut Vec::new()),
+            Engine::User(user) => user.can_export(),
             Engine::Kernel(_) => Err("kernel TLS connections are not handed over"),
         };
         if let Err(why) = checked {
@@ -1737,8 +1737,8 @@ impl TlsStream {
         let Engine::User(user) = &engine else {
             unreachable!("checked above");
         };
-        let mut state = Vec::with_capacity(160 + detached.received.len());
         let mut received = detached.received;
+        let mut state = Vec::new();
         let res = user.export(&received, &mut state);
         handoff::wipe(&mut received);
         match res {
