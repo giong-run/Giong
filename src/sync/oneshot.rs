@@ -779,4 +779,36 @@ mod loom_models {
             t.join().unwrap();
         });
     }
+
+    /// One task gives up waiting in `closed` as the receiver goes, another
+    /// goes on: its node leaves the list on one side only, and the one that
+    /// stays is woken.
+    #[test]
+    fn closed_wakes_the_waiter_that_stays_as_another_gives_up() {
+        loom::model(|| {
+            let (tx, rx) = channel::<u32>();
+            let (_, first) = waker();
+            let mut gives_up = Box::pin(tx.closed());
+            let _ = gives_up.as_mut().poll(&mut Context::from_waker(&first));
+            let mut stays = Box::pin(tx.closed());
+            let (count, second) = waker();
+            let mut cx = Context::from_waker(&second);
+            assert!(stays.as_mut().poll(&mut cx).is_pending());
+            let t = thread::spawn(move || drop(rx));
+            drop(gives_up);
+            loop {
+                let seen = count.0.load(Ordering::Acquire);
+                if stays.as_mut().poll(&mut cx).is_ready() {
+                    break;
+                }
+                while count.0.load(Ordering::Acquire) == seen {
+                    thread::yield_now();
+                }
+            }
+            // The block outlives the wake-up, whoever leaves first.
+            drop(stays);
+            drop(tx);
+            t.join().unwrap();
+        });
+    }
 }
