@@ -194,7 +194,8 @@ fn whole_files_of_every_size_survive() {
     let dir = TempDir::new("sizes");
     let path = dir.0.join("file");
     giong::block_on(async {
-        const EDGE: usize = 1 << 20;
+        // Miri is slow, and runs no kqueue: any size does there.
+        const EDGE: usize = if cfg!(miri) { 1 << 14 } else { 1 << 20 };
         for len in [
             0,
             1,
@@ -218,8 +219,11 @@ fn whole_files_of_every_size_survive() {
         assert_eq!(missing.kind(), ErrorKind::NotFound);
         let nowhere = fs::write(dir.0.join("no/file"), "x").await.unwrap_err();
         assert_eq!(nowhere.kind(), ErrorKind::NotFound);
-        let directory = fs::read(&dir.0).await.unwrap_err();
-        assert!(directory.raw_os_error().is_some(), "{directory}");
+        // Miri stops at a read from a directory.
+        if !cfg!(miri) {
+            let directory = fs::read(&dir.0).await.unwrap_err();
+            assert!(directory.raw_os_error().is_some(), "{directory}");
+        }
     });
 }
 
@@ -227,6 +231,7 @@ fn whole_files_of_every_size_survive() {
 /// comes until its writer has gone, and it can be written whole.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(miri, ignore = "Miri has no mkfifo")]
 fn a_named_pipe_is_read_and_written_whole() {
     let dir = TempDir::new("fifo");
     let path = dir.0.join("fifo");
@@ -254,6 +259,7 @@ fn a_named_pipe_is_read_and_written_whole() {
 /// takes nothing, and it learns that the last writer has gone.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(miri, ignore = "Miri has no mkfifo")]
 fn a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end() {
     let dir = TempDir::new("late");
     let path = dir.0.join("fifo");
@@ -315,6 +321,7 @@ fn a_read_into_a_buffer_of_more_than_two_gibibytes_reads_what_is_there() {
 
 /// Whole reads given up at any point leave no descriptor behind.
 #[test]
+#[cfg_attr(miri, ignore = "counts descriptors in /proc, where Miri's do not show")]
 fn whole_reads_given_up_release_their_descriptors() {
     let dir = TempDir::new("given-up");
     let (small, large) = (dir.0.join("small"), dir.0.join("large"));
