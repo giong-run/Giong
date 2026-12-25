@@ -231,6 +231,9 @@ const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
+/// The file in `.giong/` by which `giong db` asks the runner to start the
+/// service again on the database it changed ([`devctl::ask_restart`]).
+pub(crate) const RESTART_FILE: &str = "restart";
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -244,13 +247,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         Some("wait") => return devctl::wait(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
-        Some(word) => {
-            return Err(Failure::new(
-                Code::USAGE,
-                format!("giong dev has no word {word:?}"),
-                "the words are status, wait, logs and stop; arguments for the service go after --",
-            ))
-        }
+        Some(word) => return Err(devctl::unknown_word(word)),
         None => {}
     }
     if args.has("all")
@@ -423,6 +420,9 @@ struct Dev {
     /// began (Unix ms), written once what it found was built and served or
     /// failed: a waiter that asked before then has its answer.
     synced_at: Option<u64>,
+    /// When a request of `giong db` to start the service again was last
+    /// taken ([`Dev::restart_asked`]).
+    restart_taken_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
     /// `.giong/runner.log`, and it has a process group of its own).
@@ -700,6 +700,7 @@ impl Dev {
             failure: None,
             starting: false,
             synced_at: None,
+            restart_taken_at: None,
             recent_errors: Arc::new(Mutex::new(RecentErrors::default())),
             newest: None,
             warnings: Vec::new(),
@@ -716,9 +717,10 @@ impl Dev {
             containers_read: Instant::now(),
             project,
         };
-        // A stop asked of a runner that had already gone, and a warm build
-        // asked to make way.
+        // A stop or a restart asked of a runner that had already gone, and a
+        // warm build asked to make way.
         let _ = fs::remove_file(state_dir.join("stop"));
+        let _ = fs::remove_file(state_dir.join(RESTART_FILE));
         let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
         for note in notes {
             dev.say("note", note, json!({}));
@@ -865,13 +867,16 @@ impl Dev {
             ),
             json!({"watch": watcher.mode()}),
         );
-        let mut asked = None;
+        let (mut asked, mut again) = (None, false);
         loop {
             // `giong dev wait` asked: the files are looked at now, and once
             // what changed is built and served (or failed), the time of the
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
             asked = self.wait_asked().or(asked);
+            // `giong db` asked for a start on the database it changed. What
+            // it wrote (.env) is looked at now too, so one start does both.
+            again |= self.restart_asked();
             // The build starts right after a save, and is given up when
             // another one follows; the files settle before the next.
             watcher.hurry(self.deps_built && self.given_up == 0);
@@ -880,14 +885,15 @@ impl Dev {
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = if asked.is_some() || !self.unbuilt.is_empty() {
+            let changes = if asked.is_some() || again || !self.unbuilt.is_empty() {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
                 // waits for a look at the files rather than for this wait,
-                // or `giong check` or `giong test` asks the warm build to
-                // make way.
+                // `giong db` asks for a start, or `giong check` or `giong
+                // test` asks the warm build to make way.
                 let request = state::dir(&self.project.root).join(WAIT_FILE);
+                let restart = state::dir(&self.project.root).join(RESTART_FILE);
                 let make_way = state::dir(&self.project.root).join(warm::YIELD_FILE);
                 // Both closures need the runner, and never run at once.
                 let runner = RefCell::new(&mut *self);
@@ -896,7 +902,9 @@ impl Dev {
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
-                    state::exists(&request) || (self_warms && state::exists(&make_way))
+                    state::exists(&request)
+                        || state::exists(&restart)
+                        || (self_warms && state::exists(&make_way))
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
                 watcher.next_until(POLL, &mut seen, &mut asked)
@@ -917,10 +925,19 @@ impl Dev {
             self.make_way_if_asked();
             self.tick_warm();
             self.write_state_on_errors();
+            let (starts, looked) = (self.starts, changes.is_some());
             if let Some(changes) = self.with_unbuilt(changes) {
                 self.changed(changes, before, &mut watcher);
             }
             if self.unbuilt.is_empty() {
+                // Not when the changes started it already.
+                if std::mem::take(&mut again) && self.starts == starts {
+                    if self.exe.is_some() {
+                        self.restart(Instant::now());
+                    } else if !looked {
+                        self.rebuild(Instant::now(), &[], None);
+                    }
+                }
                 if let Some(at) = asked.take() {
                     self.synced_at = Some(at);
                     self.write_state();
@@ -1001,6 +1018,22 @@ impl Dev {
         }
         let _ = fs::remove_file(&request);
         Some(unix_ms())
+    }
+
+    /// `giong db` asked for the service to start again (`.giong/restart`).
+    fn restart_asked(&mut self) -> bool {
+        let request = state::dir(&self.project.root).join(RESTART_FILE);
+        if !state::exists(&request) {
+            return false;
+        }
+        let _ = fs::remove_file(&request);
+        self.restart_taken_at = Some(unix_ms());
+        self.say(
+            "note",
+            "giong db changed the database: the service starts again on it".into(),
+            json!({}),
+        );
+        true
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -2402,6 +2435,7 @@ impl Dev {
             "failure": self.failure.as_ref().map(Failed::to_json),
             "starting": self.starting,
             "synced_at": self.synced_at,
+            "restart_taken_at": self.restart_taken_at,
             "recent_errors": self.recent_errors_json(),
             "warnings": {"count": self.build.warnings, "first": self.warnings},
             // `--warm` (null without): state, step, took_ms.
@@ -2712,7 +2746,7 @@ fn is_copy_of(stem: &str, name: &str) -> bool {
 /// project, unless that path is longer than a Unix socket address holds
 /// (104 bytes on macOS, 108 on Linux, counting the final NUL); then a folder
 /// of this process's own under /tmp, readable by this user only.
-fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
+pub(crate) fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
     let local = state_dir.join(format!("mcp-{}-{n}.sock", std::process::id()));
     #[cfg(unix)]
     if local.as_os_str().len() > MAX_SOCKET_PATH {

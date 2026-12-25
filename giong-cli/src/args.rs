@@ -218,18 +218,41 @@ fn unknown_flag(name: &str, flags: &[Flag]) -> Failure {
 }
 
 /// The word of `choices` that `word` most likely misspells: within two
-/// edits, or one for a word of three letters or fewer.
+/// edits, or one for a word of three letters or fewer. Two neighbouring
+/// letters swapped (`stauts`), the commonest slip of all, are one edit.
 pub fn closest<'a>(word: &str, choices: &[&'a str]) -> Option<&'a str> {
     choices
         .iter()
         .copied()
-        .map(|c| (c, distance(c, word)))
+        .map(|c| {
+            (
+                c,
+                if swapped(c, word) {
+                    1
+                } else {
+                    distance(c, word)
+                },
+            )
+        })
         .filter(|(c, d)| {
             let short = c.chars().count().min(word.chars().count()) <= 3;
             *d <= if short { 1 } else { 2 }
         })
         .min_by_key(|(_, d)| *d)
         .map(|(c, _)| c)
+}
+
+/// Whether the two words differ only in two neighbouring letters that
+/// changed places.
+fn swapped(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut differ = (0..a.len().min(b.len())).filter(|i| a[*i] != b[*i]);
+    match (differ.next(), differ.next(), differ.next()) {
+        (Some(i), Some(j), None) => {
+            a.len() == b.len() && j == i + 1 && a[i] == b[j] && a[j] == b[i]
+        }
+        _ => false,
+    }
 }
 
 /// The fix for a word `giong <command>` does not have: a did-you-mean
@@ -277,6 +300,10 @@ mod tests {
         assert_eq!(closest("ls", &db), None);
         assert_eq!(closest("frobnicate", &db), None);
         assert_eq!(closest("log", &["status", "logs", "stop"]), Some("logs"));
+        // Two letters swapped are one slip, in a short word too.
+        assert_eq!(closest("stauts", &["start", "status"]), Some("status"));
+        assert_eq!(closest("pu", &db), Some("up"));
+        assert_eq!(closest("nda", &["and", "dna"]), Some("dna"));
         assert_eq!(
             guess("db", "stats", &db, "write giong db up or down"),
             "did you mean giong db status? (write giong db up or down)"

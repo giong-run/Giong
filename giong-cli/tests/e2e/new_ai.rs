@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use giong_json::Value;
+use giong_json::{json, Value};
 
-use crate::harness::{giong, grep_files, has_command, new_package, toolchain, TempDir};
+use crate::harness::{
+    giong, grep_files, has_command, has_rustfmt, new_package, toolchain, TempDir,
+};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -485,6 +487,88 @@ fn fix_applies_what_the_compiler_suggests_and_dry_run_writes_nothing() {
         fixed,
         "a second giong fix changed the file again"
     );
+}
+
+/// The last thing `giong fix` does is what `cargo fmt` would, which
+/// `giong check` warns about (GIONG-E5089): in every file, also those no
+/// other fix touched, and with --dry-run only on the screen.
+#[test]
+fn fix_formats_the_code_and_dry_run_only_says_so() {
+    let test = "fix_formats_the_code_and_dry_run_only_says_so";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-fmt");
+    new_package(&dir, "fixme", "");
+    let main = "mod other;\n\nfn main() {\n    other::hi()\n}\n";
+    let other = "pub fn hi() { println!( \"hi\" ) }\n";
+    dir.write("src/main.rs", main);
+    dir.write("src/other.rs", other);
+    let fix = |extra: &[&str]| {
+        let mut run = giong(["fix", "--json"]).dir(dir.path());
+        for a in extra {
+            run = run.arg(*a);
+        }
+        let out = run.timeout(Duration::from_secs(300)).run();
+        let v = out.report("fix");
+        out.expect_code(0);
+        v
+    };
+    let v = fix(&["--dry-run"]);
+    assert_eq!(v["data"]["formatted"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(dir.read("src/other.rs"), other, "--dry-run wrote the file");
+    let v = fix(&[]);
+    assert_eq!(v["data"]["formatted"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(v["data"]["files"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(
+        dir.read("src/other.rs"),
+        "pub fn hi() {\n    println!(\"hi\")\n}\n"
+    );
+    assert_eq!(dir.read("src/main.rs"), main);
+    let v = fix(&[]);
+    assert_eq!(v["data"]["formatted"], json!([]), "{v:#}");
+}
+
+/// `cargo fmt` follows `#[path]` out of the project, where `giong fix` writes
+/// nothing: it formatted that file too, without a word. `giong check` said "No
+/// problems found" when it was the only one that differs.
+#[test]
+fn a_file_outside_the_project_is_named_and_not_formatted() {
+    let test = "a_file_outside_the_project_is_named_and_not_formatted";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-outside");
+    let main = "#[path = \"../../shared.rs\"]\nmod shared;\n\nfn main() {\n    shared::hi()\n}\n";
+    let shared = "pub fn hi() { println!( \"hi\" ) }\n";
+    dir.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    dir.write("app/src/main.rs", main);
+    dir.write("shared.rs", shared);
+    let run = |command: &str| {
+        let out = giong([command, "--json"])
+            .dir(dir.join("app"))
+            .timeout(Duration::from_secs(300))
+            .run();
+        let v = out.report(command);
+        out.expect_code(0);
+        v
+    };
+    let v = run("check");
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5089", "{v:#}");
+    let named = v["data"]["unformatted"][0].as_str().unwrap();
+    assert!(named.ends_with("/shared.rs"), "{named}");
+    assert!(Path::new(named).is_absolute(), "{named}");
+
+    dir.write("app/src/main.rs", &main.replace("()\n}", "( )\n}"));
+    let v = run("fix");
+    assert_eq!(dir.read("shared.rs"), shared, "written outside the project");
+    assert_eq!(v["data"]["formatted"], json!([]), "{v:#}");
+    let found = &v["findings"][0];
+    assert_eq!(found["code"], "GIONG-E5081", "{v:#}");
+    assert!(found["detail"].as_str().unwrap().contains("shared.rs"));
 }
 
 /// `giong test`: a failing test is a finding with its name and exit 1, a

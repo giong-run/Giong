@@ -493,6 +493,7 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5074](E5074.md) | `ImageLoad` | the image could not be loaded into Docker or Podman |
 | [GIONG-E5075](E5075.md) | `ImagePush` | the image could not be pushed to the registry |
 | [GIONG-E5076](E5076.md) | `ImageTag` | the image name or tag is not valid |
+| [GIONG-E5077](E5077.md) | `BenchDebugBuild` | the service measured is a debug build |
 | [GIONG-E5080](E5080.md) | `FixDirty` | the project has changes that are not committed |
 | [GIONG-E5081](E5081.md) | `FixFailed` | cargo could not apply its fixes |
 | [GIONG-E5082](E5082.md) | `FixConflict` | a fix no longer matches the code |
@@ -502,6 +503,7 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5086](E5086.md) | `TestTimeout` | the tests took longer than the time limit |
 | [GIONG-E5087](E5087.md) | `GitInitFailed` | git init failed in the new project |
 | [GIONG-E5088](E5088.md) | `DotenvBuildSetting` | .env sets a cargo or rustc setting |
+| [GIONG-E5089](E5089.md) | `NotFormatted` | files are not formatted as cargo fmt writes them |
 | [GIONG-E5090](E5090.md) | `GiongOutdated` | a newer giong release is out |
 | [GIONG-E5091](E5091.md) | `GiongMixed` | the project's giong crates are on different releases |
 | [GIONG-E5092](E5092.md) | `CliOutdated` | this giong command is older than the newest release |

@@ -163,7 +163,7 @@ the cause and the fix.
 `giong new` writes a project that builds and passes its tests: the service, an end to end
 test, migrations, `.env.example`, a Dockerfile, a CI workflow and fast dev builds. Extend it
 rather than starting from an empty `main.rs`. `giong fix` applies only fixes that need no
-judgement (the compiler's, clippy's, and `giong check`'s own); what is left needs a decision.
+judgement (the compiler's, clippy's, `giong check`'s own, `cargo fmt`'s); the rest needs a decision.
 
 ## Local development
 

@@ -2,8 +2,10 @@
 //! the refusals (a changed file, a failing file rolled back), the lock
 //! migrate shares with the services, reset, down.
 //! Skipped, with a message, where no container runtime answers;
-//! `GIONG_DB_REQUIRED=1` turns the skip into a failure.
+//! `GIONG_DB_REQUIRED=1` turns the skip into a failure. The tests of SQLite
+//! need neither a container nor the `sqlite3` shell, and always run.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,6 +48,11 @@ fn skip() -> bool {
     true
 }
 
+/// A container runtime that is not installed. An empty `PATH` alone hides none
+/// on Windows, which looks in its system directory whatever `PATH` says: there
+/// GitHub's runners have their `docker.exe`.
+const NO_RUNTIME: &str = "giong-test-no-runtime";
+
 /// A project directory with a unique package name, cleaned up (database
 /// included) when dropped.
 struct Project {
@@ -68,14 +75,24 @@ impl Project {
     }
 
     fn giong(&self, args: &[&str]) -> (i32, Value) {
-        let out = Command::new(env!("CARGO_BIN_EXE_giong"))
+        self.giong_with_path(args, std::env::var_os("PATH").as_deref())
+    }
+
+    /// With another `PATH`: `Some("")` finds no `sqlite3` and, by
+    /// [`NO_RUNTIME`], no container runtime.
+    fn giong_with_path(&self, args: &[&str], path: Option<&OsStr>) -> (i32, Value) {
+        let mut giong = Command::new(env!("CARGO_BIN_EXE_giong"));
+        giong
             .args(args)
             .arg("--json")
             .current_dir(&self.dir)
+            .env("PATH", path.unwrap_or_default())
             .env_remove("DATABASE_URL")
-            .env_remove("REDIS_URL")
-            .output()
-            .unwrap();
+            .env_remove("REDIS_URL");
+        if path.is_some_and(OsStr::is_empty) {
+            giong.env("GIONG_CONTAINER_RUNTIME", NO_RUNTIME);
+        }
+        let out = giong.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         let v = giong_json::parse(&text).unwrap_or_else(|e| {
             panic!(
@@ -472,6 +489,158 @@ fn redis_up_writes_redis_url() {
     assert!(!procs.contains(&name), "{procs}");
     let (s, r) = p.giong(&["db", "up"]);
     assert_eq!(s, 0, "{r}");
+}
+
+/// The files of `data/` with their contents, sorted.
+fn data_files(p: &Project) -> Vec<(String, String)> {
+    let mut files: Vec<_> = std::fs::read_dir(p.dir.join("data"))
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read_to_string(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Without the `sqlite3` shell a changed migration was a dead end: the
+/// service refused to start and named `giong db reset --yes`, which failed
+/// too. It moves the file aside itself now, and deletes nothing.
+#[test]
+fn a_sqlite_file_is_reset_without_the_sqlite3_shell() {
+    let p = Project::new("sqlitereset", "rusqlite = \"0.43\"\n");
+    p.write(".env", "DATABASE_URL=sqlite:data/app.db\n");
+    p.write("migrations/0001_init.sql", "CREATE TABLE t (a INTEGER);\n");
+    p.write("src/migrations.rs", "// records them in giong_migrations\n");
+    p.write("data/app.db", "SQLite format 3\0rows");
+    p.write("data/app.db-wal", "wal");
+    p.write("data/app.db-shm", "shm");
+    let reset = || p.giong_with_path(&["db", "reset", "--yes"], Some("".as_ref()));
+
+    let (code, v) = reset();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["moved"]["from"], "data/app.db", "{v}");
+    let to = v["data"]["moved"]["to"].as_str().unwrap();
+    let name = to.strip_prefix("data/").unwrap().to_string();
+    assert!(name.starts_with("app.before-reset-2"), "{name}");
+    // The extension stays, so giong dev does not build for the new file.
+    assert!(name.ends_with("Z.db"), "{name}");
+    assert_eq!(
+        data_files(&p),
+        [
+            (name.clone(), "SQLite format 3\0rows".to_string()),
+            (format!("{name}-shm"), "shm".to_string()),
+            (format!("{name}-wal"), "wal".to_string()),
+        ]
+    );
+    // Again, before the service made a new one: nothing to move, no error.
+    let (code, v) = reset();
+    assert_eq!(code, 0, "{v}");
+    assert!(v["data"]["moved"].is_null(), "{v}");
+    assert_eq!(data_files(&p).len(), 3);
+
+    // A service that does not apply the files itself has no tables now, and
+    // is told so.
+    std::fs::remove_file(p.dir.join("src/migrations.rs")).unwrap();
+    p.write("data/app.db", "");
+    let (code, v) = reset();
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(finding_codes(&v), ["GIONG-E5046"]);
+    assert!(v["data"]["moved"]["to"].is_string(), "{v}");
+}
+
+/// A reset that cannot go through is refused before anything changes: the file
+/// was moved first, and the answer then named only what was wrong, so the rows
+/// were gone without a word about where they went.
+#[test]
+fn a_reset_that_is_refused_leaves_the_file_where_it_is() {
+    let p = Project::new("sqliterefused", "rusqlite = \"0.43\"\n");
+    p.write(".env", "DATABASE_URL=sqlite:data/app.db\n");
+    p.write("data/app.db", "SQLite format 3\0rows");
+    let refused = |args: &[&str], code: &str| {
+        let (status, v) = p.giong_with_path(args, Some("".as_ref()));
+        assert_eq!(status, 2, "{v}");
+        assert_eq!(v["error"]["code"], code, "{v}");
+        let there = ("app.db".to_string(), "SQLite format 3\0rows".to_string());
+        assert_eq!(data_files(&p), [there], "{v}");
+    };
+    refused(&["db", "reset", "--yes", "app"], "GIONG-E5000");
+    p.write("migrations/init.sql", "");
+    refused(&["db", "reset", "--yes"], "GIONG-E5045");
+    std::fs::remove_dir_all(p.dir.join("migrations")).unwrap();
+
+    // A Redis that giong db up started, and no runtime to reach it. Its
+    // container has the name that giong gives this checkout's, which the
+    // refusal of another name says.
+    let entry = |name: &str| {
+        let fields =
+            "\"image\":\"redis:8\",\"port\":1,\"user\":\"\",\"password\":\"\",\"database\":\"\"";
+        p.write(
+            ".giong/db.json",
+            &format!(
+                "{{\"redis\":{{\"runtime\":\"{NO_RUNTIME}\",\"container\":\"{name}\",\"volume\":\"{name}-data\",{fields}}}}}"
+            ),
+        );
+    };
+    entry("another");
+    let (_, v) = p.giong_with_path(&["db", "status"], Some("".as_ref()));
+    let title = v["findings"][0]["title"].as_str().unwrap();
+    let name = title.rsplit_once('(').unwrap().1.trim_end_matches(')');
+    entry(name);
+    refused(&["db", "reset", "--yes"], "GIONG-E5046");
+}
+
+/// What fails once the file is moved is a finding of the report that says
+/// where it went, not an answer without it.
+#[cfg(unix)]
+#[test]
+fn a_reset_that_fails_later_still_says_where_the_file_went() {
+    let p = Project::new("sqlitelate", "rusqlite = \"0.43\"\n");
+    p.write(".env", "DATABASE_URL=sqlite:data/app.db\n");
+    p.write("data/app.db", "SQLite format 3\0rows");
+    // A sqlite3 that cannot make the new file.
+    let fails = ["/bin/false", "/usr/bin/false"]
+        .into_iter()
+        .find(|f| Path::new(f).exists())
+        .unwrap();
+    std::fs::create_dir(p.dir.join("bin")).unwrap();
+    std::os::unix::fs::symlink(fails, p.dir.join("bin/sqlite3")).unwrap();
+    let (code, v) = p.giong_with_path(
+        &["db", "reset", "--yes"],
+        Some(p.dir.join("bin").as_os_str()),
+    );
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["findings"][0]["severity"], "error", "{v}");
+    let to = v["data"]["moved"]["to"].as_str().unwrap();
+    let moved = std::fs::read_to_string(p.dir.join(to)).unwrap();
+    assert_eq!(moved, "SQLite format 3\0rows");
+}
+
+/// `DATABASE_URL` can name any file. One outside the project, or one that is
+/// no database, is left alone.
+#[test]
+fn a_reset_moves_only_a_sqlite_database_of_the_project() {
+    let p = Project::new("sqliteguard", "rusqlite = \"0.43\"\n");
+    let outside = p.dir.with_extension("outside.db");
+    std::fs::write(&outside, "SQLite format 3\0").unwrap();
+    for (url, code) in [
+        (format!("sqlite:{}", outside.display()), "GIONG-E5048"),
+        ("sqlite:Cargo.toml".to_string(), "GIONG-E5042"),
+        ("sqlite:src".to_string(), "GIONG-E5042"),
+    ] {
+        p.write(".env", &format!("DATABASE_URL={url}\n"));
+        let (status, v) = p.giong(&["db", "reset", "--yes"]);
+        assert_eq!(status, 2, "{url}: {v}");
+        assert_eq!(v["error"]["code"], code, "{url}: {v}");
+    }
+    assert!(outside.is_file());
+    assert!(p.dir.join("Cargo.toml").is_file());
+    assert!(p.dir.join("src").is_dir());
+    std::fs::remove_file(&outside).unwrap();
 }
 
 #[test]

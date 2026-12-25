@@ -2412,3 +2412,135 @@ fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
     assert_eq!(doc["command"], "dev", "{doc:#}");
     reader.join().unwrap();
 }
+
+/// The numbers of a debug build are not those of the service: `giong bench
+/// <url>` of a service that `giong dev` runs says so, and of its release
+/// build it does not.
+#[test]
+fn a_benchmark_of_the_debug_build_says_so() {
+    if !toolchain("a_benchmark_of_the_debug_build_says_so") {
+        return;
+    }
+    let dir = project("devctl-bench");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let bench = |from: &std::path::Path| {
+        let out = giong(["bench", "--rate", "20", "--conns", "1", "--warmup", "0"])
+            .arg("--duration")
+            .arg("0.2")
+            .arg(format!("http://localhost:{port}/"))
+            .arg("--json")
+            .dir(from)
+            .env("GIONG_HOME", dir.join("home"))
+            .run();
+        let v = out.report("bench");
+        out.expect_code(0);
+        let findings = v["findings"].as_array().unwrap().clone();
+        findings.into_iter().find(|f| f["code"] == "GIONG-E5077")
+    };
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let found = bench(dir.path()).expect("a warning about the debug build");
+    assert_eq!(found["severity"], "warning");
+    assert!(found["fix"].as_str().unwrap().contains("giong bench"));
+    // The same from another folder: the runner is found by its address.
+    let elsewhere = TempDir::new("devctl-bench-elsewhere");
+    assert!(bench(elsewhere.path()).is_some());
+
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    dev(&dir, &["--background", "--release"], port)
+        .run()
+        .expect_code(0);
+    assert_eq!(bench(dir.path()), None);
+}
+
+/// A service that starts only on a database that `giong db` prepared: it
+/// needs the folder of the file, and refuses a file that says `old`.
+const NEEDS_DATABASE: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let text = std::fs::read_to_string("data/devctl.db").unwrap_or_default();
+    if !std::path::Path::new("data").is_dir() || text.ends_with("old") {
+        eprintln!("the database is not ready");
+        std::process::exit(1);
+    }
+    std::fs::write("data/devctl.db", "SQLite format 3\0new").unwrap();
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// The service failed to start for want of its database: `giong db up` or
+/// `giong db reset` prepared it, and giong dev still waited for a save of a
+/// source file that had nothing wrong. It starts again now, and a service
+/// that serves is started again on another file only when it has to be.
+#[test]
+fn giong_db_starts_the_service_that_failed_without_its_database() {
+    if !toolchain("giong_db_starts_the_service_that_failed_without_its_database") {
+        return;
+    }
+    let dir = project("devctl-db");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write("src/main.rs", NEEDS_DATABASE);
+    dir.write(
+        ".env",
+        &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/devctl.db\n"),
+    );
+    let db = |words: &[&str]| {
+        let mut run = giong(["db"]);
+        for w in words {
+            run = run.arg(*w);
+        }
+        let out = run
+            .arg("--json")
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("DATABASE_URL")
+            .run();
+        let v = out.report("db");
+        out.expect_code(0);
+        v
+    };
+    // What serves once the runner has taken every request made so far.
+    let served = || {
+        let out = dev(&dir, &["wait"], port).run();
+        out.report("dev");
+        out.expect_code(0);
+        assert!(answers(port), "{}", out.dump());
+        status(&dir, port)["data"]["service_pid"].as_u64().unwrap()
+    };
+
+    dev(&dir, &["--background"], port).run().expect_code(1);
+    wait_failed(&dir, port, "start");
+    let v = db(&["up", "--engine", "sqlite"]);
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}\n{log}");
+    let first = served();
+    // Nothing waits for the database any more: up leaves the service alone.
+    let v = db(&["up", "--engine", "sqlite"]);
+    assert_eq!(v["data"]["restart_asked"], false, "{v:#}");
+    assert_eq!(served(), first);
+
+    // A reset gives it another file, so the service that serves goes over
+    // to it.
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    assert!(v["data"]["moved"]["to"].is_string(), "{v:#}");
+    let second = served();
+    assert_ne!(second, first);
+    assert_eq!(dir.read("data/devctl.db"), "SQLite format 3\0new");
+
+    // The case of a changed migration: the service refuses its file, and
+    // the reset alone brings it back.
+    dir.write("data/devctl.db", "SQLite format 3\0old");
+    dir.write(".env", &(dir.read(".env") + "TOUCHED=1\n"));
+    wait_failed(&dir, port, "start");
+    let builds = events(&dir, "build");
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    served();
+    assert_eq!(events(&dir, "build"), builds, "it was built again");
+}

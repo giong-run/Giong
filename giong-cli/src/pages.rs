@@ -5127,7 +5127,8 @@ Raised by the `giong` command (giong-cli): `giong doctor` and `giong dev`. In JS
 
 ## How to fix it
 
-- Copy the line from `.env.example` into `.env` and fill in the value.
+- Without a `.env`: `giong env init` writes it from `.env.example`; then check its values.
+- With one: copy the line from `.env.example` into `.env` and fill in the value.
 - Never commit `.env`: it holds secrets. `.env.example` holds the names and safe examples.
 
 [All error codes](README.md)
@@ -5403,11 +5404,12 @@ Raised by the `giong` command (giong-cli): `giong new`, `giong ai init` and `gio
 
 ## What happened
 
-A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. The same code names a bug in giong-cli's own templates, which the message then says.
+A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. `giong db reset` says it when the SQLite file cannot be moved aside: on Windows a file that a running service has open cannot be renamed, and nothing was changed. The same code names a bug in giong-cli's own templates, which the message then says.
 
 ## How to fix it
 
 - Check that you may write to the directory and that the disk has space, then run the command again.
+- For `giong db reset`, stop the service first (`giong dev stop`), then start it again after the reset.
 - If the message says the templates have a bug, report it at https://github.com/giong-run/Giong/issues with the command you ran.
 
 [All error codes](README.md)
@@ -5549,12 +5551,12 @@ Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSO
 
 ## What happened
 
-`giong db` found no database to use: `giong db up` started none in this project and `DATABASE_URL` (or `REDIS_URL`) is set neither in the environment nor in `.env`, or it is set to something that is not a `postgres://`, `mysql://` or `redis://` URL.
+`giong db` found no database to use: `giong db up` started none in this project and `DATABASE_URL` (or `REDIS_URL`) is set neither in the environment nor in `.env`, or it is set to something that is not a `postgres://`, `mysql://`, `sqlite:` or `redis://` URL. `giong db reset` also says it when a `sqlite:` URL names a file that is not a SQLite database, which it leaves alone.
 
 ## How to fix it
 
 - Run `giong db up`, which writes the URL into `.env`.
-- Or set `DATABASE_URL=postgres://user:password@host:5432/db` (or `mysql://...:3306/db`).
+- Or set `DATABASE_URL=postgres://user:password@host:5432/db` (or `mysql://...:3306/db`, or `sqlite:data/app.db`).
 
 [All error codes](README.md)
 "#),
@@ -5569,7 +5571,7 @@ A file in `migrations/` was edited after it was applied: its SHA-256 checksum di
 ## How to fix it
 
 - Undo the edit (`git checkout migrations/<file>`) and put the new SQL in a new migration: `giong db new <name>`.
-- In development, `giong db reset --yes` drops the database giong started and applies every migration from the start.
+- In development, `giong db reset --yes` drops the database giong started, or moves the project's SQLite file aside, and every migration is applied from the start. A `giong dev` that runs here starts the service again by itself.
 
 [All error codes](README.md)
 "#),
@@ -5609,7 +5611,7 @@ Raised by the `giong` command (giong-cli): `giong db` migrate, status and reset.
 
 ## What happened
 
-`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not. For SQLite it needs the `sqlite3` shell.
+`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not. For SQLite it needs the `sqlite3` shell, except for `giong db reset`, which moves the file aside itself: there this code only says that the files of `migrations/` were not applied to the new one, in a project whose service does not apply them.
 
 ## How to fix it
 
@@ -5631,7 +5633,7 @@ Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSO
 ## How to fix it
 
 - Switch to the branch that has it, or restore the file.
-- In development, `giong db reset --yes` starts the database over from the files you have.
+- In development, `giong db reset --yes` starts the database over from the files you have (a SQLite file is moved aside, not deleted).
 
 [All error codes](README.md)
 "#),
@@ -5641,11 +5643,12 @@ Raised by the `giong` command (giong-cli): `giong db` reset. In JSON output: `"c
 
 ## What happened
 
-`giong db reset` drops and recreates the database, so it acts only on a database `giong db up` started in this project (listed in `.giong/db.json`), never on one given by `DATABASE_URL`, which could be shared or in production.
+`giong db reset` drops and recreates the database, so it acts only on a database `giong db up` started in this project (listed in `.giong/db.json`), never on one given by `DATABASE_URL`, which could be shared or in production. For SQLite it moves the file aside, and only one inside the project.
 
 ## How to fix it
 
 - Start the development database with `giong db up` and reset that.
+- SQLite: point `DATABASE_URL` at a file in the project, such as `sqlite:data/app.db`.
 - To empty another database, do it yourself with its own tools, deliberately.
 
 [All error codes](README.md)
@@ -5826,7 +5829,7 @@ Raised by the `giong` command (giong-cli): `giong bench`. In JSON output: `"code
 
 ## What happened
 
-`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time, or the service exited during a round. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
+`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time or answers no HTTP/1.1 request, or the service exited during a round. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
 
 ## How to fix it
 
@@ -5872,11 +5875,12 @@ Raised by the `giong` command (giong-cli): `giong bench`. In JSON output: `"code
 
 ## What happened
 
-Some requests got no answer (the connection was refused, reset or timed out) or got an error status (4xx or 5xx). Their count is in the report; latencies of answered requests are still reported, but a service that fails fast looks faster than it is. More than 1% failed is an error; fewer is a warning. When every answer has an error status (a 404 for a path the service has no route for), `giong bench` stops after the probe or the first round instead of measuring the same error through every round.
+Some requests got no answer (the connection was refused, reset or timed out) or got an error status (4xx or 5xx). Their count is in the report; latencies of answered requests are still reported, but a service that fails fast looks faster than it is. More than 1% failed is an error; fewer is a warning. Before any load, `giong bench` sends the request by itself, and stops when the service refuses it five times in a row (a 404 for a path it has no route for): the load would measure how fast it says no. Without a URL or `--path` it looks for a path that answers first (`/health`, then `/`, then the service's routes without parameters), and this code says when there is none.
 
 ## How to fix it
 
-- Check the path and method: `giong bench --path /health` for a route that exists, `--method POST --data '{...}'` for one that needs a body.
+- Check the path and method: `giong bench --path /health` for a route that exists (`giong routes` lists them), `--method POST --data '{...}'` for one that needs a body.
+- `giong bench` cannot call a gRPC service, which answers 415 to its requests: use a gRPC load generator, such as ghz.
 - Read the service's log (`.giong/bench/service.log` when `giong bench` started it): a pool too small for `--conns`, a database that is not up, or a timeout shorter than the service's work (`--timeout`).
 
 [All error codes](README.md)
@@ -6112,6 +6116,21 @@ An image reference is `[registry/]name[:tag]`: the name in lower case (letters, 
 
 [All error codes](README.md)
 "#),
+    (5077, r#"# GIONG-E5077: the service measured is a debug build
+
+Raised by the `giong` command (giong-cli): `giong bench <url>`. In JSON output: `"code": "GIONG-E5077"`.
+
+## What happened
+
+The URL is that of a service `giong dev` runs, and `giong dev` runs debug builds, because they compile faster. A debug build answers fewer requests than the release build that will serve in production, and how many fewer depends on the service: it is compiled without optimisation. The numbers are still reported, and compare with nothing but another debug build.
+
+## How to fix it
+
+- `giong bench` without a URL, in the project: it builds the service in release mode, starts it by itself and measures that.
+- Or restart the runner with `giong dev --release` and measure the URL again.
+
+[All error codes](README.md)
+"#),
     (5080, r#"# GIONG-E5080: the project has changes that are not committed
 
 Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code": "GIONG-E5080"`.
@@ -6135,10 +6154,13 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 `giong fix` builds the project with `cargo clippy` (or `cargo check`) to read the compiler's and clippy's machine-applicable suggestions, and the build failed: usually because the code does not compile. The suggestions of a build that fails are guesses (an error's suggestion can turn every `//!` into `//`), so nothing was changed, the fixes of giong's own checks included. When a round of fixes made code that compiled fail to build, those fixes were taken back.
 
+As a warning, it says that the fixes were applied and the code was not formatted: `cargo fmt` could not write a file, or would also write one outside the project (a module with `#[path]` can name one), where `giong fix` writes nothing.
+
 ## How to fix it
 
 - Run `giong check` to see the first error, fix it by hand, then run `giong fix` again.
 - The message carries the first line cargo printed.
+- For the warning, run `cargo fmt` yourself: it says why it fails, and formats the files outside the project too.
 
 [All error codes](README.md)
 "#),
@@ -6246,6 +6268,26 @@ Raised by the `giong` command (giong-cli): `giong test`. In JSON output: `"code"
 
 - Put build settings where cargo reads them for every command: `.cargo/config.toml` (`[build] rustflags = [...]`, `[build] target-dir = "..."`), or the shell.
 - Delete the variable from `.env`.
+
+[All error codes](README.md)
+"#),
+    (5089, r#"# GIONG-E5089: files are not formatted as cargo fmt writes them
+
+Raised by the `giong` command (giong-cli): `giong check`. In JSON output: `"code": "GIONG-E5089"`.
+
+## What happened
+
+`cargo fmt --check` would fail: some files differ from what rustfmt writes. The CI workflow that `giong new` writes begins with that command, so the change would be refused there although it compiles. There is one finding for the whole project, with the first files' names; the JSON output has all of them under `unformatted`.
+
+It is a warning, so `giong check` still exits with 0. When most of a project differs and neither a `rustfmt.toml` nor its CI asks for rustfmt, the project is written in a style of its own, and the finding is only a remark.
+
+Nothing is said when rustfmt is not installed (`rustup component add rustfmt`).
+
+## How to fix it
+
+- `cargo fmt`, or `giong fix`, which formats the code after its other fixes (`giong fix --dry-run` shows what would change).
+- When a file outside the project differs (a module with `#[path]` can name one), only `cargo fmt` formats: `giong fix` writes nothing outside the project.
+- To keep a style of your own, put `disable_all_formatting = true` in `rustfmt.toml`: neither `giong check` nor `cargo fmt` looks at the code then. Remove `cargo fmt --check` from the CI if it is there.
 
 [All error codes](README.md)
 "#),
