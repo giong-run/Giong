@@ -1361,7 +1361,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 21 to 27 minutes, by how fast the machine is (December 2026).
+    timeout-minutes: 45
     env:
       GIONG_PG_REQUIRED: "0"
       GIONG_MYSQL_REQUIRED: "0"
@@ -1389,7 +1390,7 @@ jobs:
       - run: >
           sudo prlimit --pid $$ --memlock=unlimited:unlimited &&
           GIONG_TEST_EXPECT_DRIVER=io_uring
-          scripts/ci-watch.py --job-minutes 30 --
+          scripts/ci-watch.py --job-minutes 45 --
           cargo test --workspace --all-features --target x86_64-unknown-linux-musl
       - name: List the test binaries
         run: |
@@ -1407,7 +1408,7 @@ jobs:
         run: scripts/ci-net.sh docker-mirror alpine:3.22
       - name: Run them in Alpine
         run: |
-          scripts/ci-watch.py --job-minutes 30 -- \
+          scripts/ci-watch.py --job-minutes 45 -- \
           docker run --rm -v "$PWD:$PWD" -w "$PWD" \
             -e GIONG_TEST_EXPECT_DRIVER=epoll alpine:3.22 sh -ec '
               for t in $(cat target/musl-test-binaries.txt); do

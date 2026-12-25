@@ -9,7 +9,10 @@ fn main() {
     // Cargo runs this again when a file of migrations/ is added, changed or
     // removed, and only then.
     println!("cargo:rerun-if-changed=migrations");
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    // Read while this runs, not `env!`: a copy of the project keeps this
+    // program, built where the first one was.
+    let project = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let dir = Path::new(&project).join("migrations");
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries {
@@ -24,7 +27,9 @@ fn main() {
                      then lower-case letters, digits or `_` (giong db new <name> writes the next one)"
                 )
             });
-            files.push((version, name, file, path));
+            let sql = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("migrations/{file} cannot be read: {e}"));
+            files.push((version, name, file, sql));
         }
     }
     files.sort();
@@ -37,11 +42,11 @@ fn main() {
         }
     }
     let mut code = String::from("&[\n");
-    for (version, name, file, path) in &files {
-        let path = path.to_str().expect("the project's path is UTF-8");
+    // The SQL itself, not `include_str!` of a path: the project may move.
+    for (version, name, file, sql) in &files {
         code.push_str("    Migration { ");
         code.push_str(&format!(
-            "version: {version}, name: {name:?}, file: {file:?}, sql: include_str!({path:?}) }},\n"
+            "version: {version}, name: {name:?}, file: {file:?}, sql: {sql:?} }},\n"
         ));
     }
     code.push(']');
