@@ -945,14 +945,16 @@ impl BufPool {
         slot.filled.set(0);
         let home = slot.home.get();
         let ring = self.ring(home);
+        // Before the target is looked at: `take_spare` counts a buffer of
+        // the ring of whole buffers as held before that ring starts, too.
+        let out = ring.out.get().saturating_sub(1);
+        ring.out.set(out);
         // A ring with no target lends no buffers: the epoll driver's, which
-        // takes them from the spare ones.
+        // takes them from the spare ones, and one no receive has used yet.
         let target = ring.target.get();
         if target != 0 {
             // Back in the ring while it and the readers of its buffers hold
             // less than the target; `refill` keeps the quarter of `goal`.
-            let out = ring.out.get().saturating_sub(1);
-            ring.out.set(out);
             if ring.published.get() + out < target
                 && !(home == RingId::Packed && self.packed_starved.get())
             {
@@ -1487,6 +1489,24 @@ mod tests {
         pool.release(bid);
         assert_eq!((ring.published.get(), ring.out.get()), (12, 0));
         assert_eq!(pool.next_free().unwrap().0, bid);
+    }
+
+    /// A stream that rested takes a spare buffer when data comes, while no
+    /// receive has used the ring of whole buffers yet. What was given back
+    /// before the ring starts does not count as held once it does.
+    #[test]
+    fn spare_buffers_given_back_before_their_ring_starts_are_not_held() {
+        let pool = pool(256, 64);
+        assert!(pool.ensure_published(Some(RingId::Packed)));
+        for _ in 0..1_000 {
+            let (bid, _, _) = pool.next_free().unwrap();
+            pool.take_spare();
+            pool.release(bid);
+        }
+        assert_eq!(pool.lend_whole(1), 16);
+        let ring = pool.ring(RingId::Whole);
+        assert_eq!((ring.out.get(), ring.target.get()), (0, 16));
+        assert_eq!(pool.lend_whole(100), 32);
     }
 
     #[test]
