@@ -31,3 +31,13 @@
   leave nothing behind on the default engine. In `Connection::accept_bi`, `accept_uni`,
   `open_bi`, `flushed` and the like each new try added an entry until the event came or the
   connection ended.
+- **giong-http**: an HTTP/3 client's connection survives requests whose body the server does not
+  take. An answer that came while the body was still being sent, such as 413, cost a stream of
+  the connection for good: after 100 of them every request to that server ran into its timeout,
+  until the connection was idle for 30 seconds. On the default engine.
+- **giong-quic**: `SendStream::finish` on a stream the peer has stopped, which fails with the
+  peer's code, abandons the stream (RFC 9000, section 3.5), on the default engine. Nothing was
+  sent for it, not even when it was dropped: the peer never got the stream's place back, and
+  `Connection::flushed` never ended.
+- **giong-quic**: `SendStream::acknowledged` returns `Ok` for a stream that was acknowledged
+  before the connection ended, on the default engine. It returned the end of the connection.

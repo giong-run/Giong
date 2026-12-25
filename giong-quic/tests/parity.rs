@@ -279,6 +279,65 @@ fn a_reset_is_acknowledged_though_the_peer_had_stopped_the_stream() {
     });
 }
 
+/// What was acknowledged stays so when the connection ends.
+#[test]
+fn an_acknowledged_stream_is_so_after_the_connection_too() {
+    giong::block_on(async {
+        for by_reset in [false, true] {
+            let e = ends(TransportConfig::default(), TransportConfig::default());
+            let (c, s) = e.pair().await;
+            let mut send = c.open_uni().await.unwrap();
+            send.write_all(b"some").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            recv.read().await.unwrap();
+            if by_reset {
+                send.reset(2);
+            } else {
+                send.finish().unwrap();
+            }
+            while let Ok(Some(_)) = recv.read().await {}
+            within(3, "never flushed", c.flushed()).await;
+            s.close(0, b"thanks");
+            let end = within(3, "not told of the end", c.accept_uni()).await;
+            assert!(end.is_err());
+            let r = send.acknowledged().await;
+            assert!(r.is_ok(), "{by_reset}: {}", r.unwrap_err());
+        }
+    });
+}
+
+/// `finish` is refused once the peer has stopped the stream, and the reset
+/// owed for it goes out all the same: without it the peer never opens
+/// another in its place, and nothing is ever flushed.
+#[test]
+fn a_stream_the_peer_stopped_is_over_once_finish_is_refused() {
+    giong::block_on(async {
+        let one = TransportConfig::default().max_streams(1, 1);
+        let e = ends(one, TransportConfig::default());
+        let (c, s) = e.pair().await;
+        for held in [true, false] {
+            let next = within(3, "no place for another stream", c.open_uni()).await;
+            let mut send = next.unwrap();
+            send.write_all(b"some").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            recv.stop(7);
+            assert_eq!(send.stopped().await.unwrap(), 7);
+            let code = |r: std::io::Result<()>| r.as_ref().err().and_then(giong_quic::reset_code);
+            assert_eq!(code(send.finish()), Some(7));
+            let held = held.then_some(send);
+            within(3, "never flushed", c.flushed()).await;
+            if let Some(mut send) = held {
+                // The reset is acknowledged: the peer's code is still what
+                // became of the stream.
+                assert_eq!(code(send.finish()), Some(7));
+                assert_eq!(code(send.write_all(b"x").await), Some(7));
+                assert_eq!(code(send.acknowledged().await), Some(7));
+                assert_eq!(send.stopped().await.unwrap(), 7);
+            }
+        }
+    });
+}
+
 /// The peer answers a stop with a reset: whoever stopped the stream reads
 /// its end before that and after.
 #[test]
@@ -305,6 +364,8 @@ fn a_reader_that_stopped_does_not_see_the_reset_that_answers() {
     });
 }
 
+/// A sending half that is over leaves the connection as it was, and the
+/// error says which of the two is closed.
 #[test]
 fn a_stream_that_is_over_is_not_called_a_closed_connection() {
     giong::block_on(async {

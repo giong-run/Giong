@@ -68,6 +68,9 @@ struct Wakers {
     /// The code the peer reset the stream with, for a reader that asks
     /// again: quinn-proto tells it once, and then the end of the stream.
     reset: Option<u64>,
+    /// The code the peer stopped the stream with, once `finish` was refused
+    /// for it: the reset that answers it ends the stream for quinn-proto.
+    stopped: Option<u64>,
 }
 
 struct Conn {
@@ -468,6 +471,28 @@ fn add_waker(list: &mut Vec<Waker>, w: &Waker) {
 fn wake_all(w: &mut Vec<Waker>) {
     for w in w.drain(..) {
         w.wake();
+    }
+}
+
+impl Conn {
+    /// The code the peer stopped a stream of this side with, if it has;
+    /// `Err` where the stream is over and nothing of it owed any more.
+    fn stopped(&mut self, s: Sid) -> Result<Option<u64>, quinn_proto::ClosedStream> {
+        if let Some(code) = self.streams.get(&qid(s)).and_then(|w| w.stopped) {
+            return Ok(Some(code));
+        }
+        let code = self.c.send_stream(qid(s)).stopped()?;
+        Ok(code.map(|c| c.into_inner()))
+    }
+
+    /// Why nothing more can be sent on a stream that is over.
+    fn over(&self, s: Sid) -> io::Error {
+        let stopped = self.streams.get(&qid(s)).and_then(|w| w.stopped);
+        match (stopped, &self.lost) {
+            (Some(code), _) => error::reset(code),
+            (None, Some(e)) => error::lost(e),
+            (None, None) => error::stream_closed(),
+        }
     }
 }
 
@@ -1654,12 +1679,7 @@ impl Shared {
                     Err(WriteError::Stopped(code)) => {
                         break Poll::Ready(Err(error::reset(code.into_inner())))
                     }
-                    Err(WriteError::ClosedStream) => {
-                        break Poll::Ready(Err(match &c.lost {
-                            Some(e) => error::lost(e),
-                            None => error::stream_closed(),
-                        }))
-                    }
+                    Err(WriteError::ClosedStream) => break Poll::Ready(Err(c.over(s))),
                 }
             };
             if wrote {
@@ -1677,8 +1697,8 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(qid(s)).stopped() {
-                Ok(Some(code)) => Poll::Ready(Ok(code.into_inner())),
+            match c.stopped(s) {
+                Ok(Some(code)) => Poll::Ready(Ok(code)),
                 Ok(None) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
@@ -1687,10 +1707,7 @@ impl Shared {
                         Poll::Pending
                     }
                 },
-                Err(_) => Poll::Ready(Err(match &c.lost {
-                    Some(e) => error::lost(e),
-                    None => error::stream_closed(),
-                })),
+                Err(_) => Poll::Ready(Err(c.over(s))),
             }
         })
         .await
@@ -1710,12 +1727,14 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(qid(s)).stopped() {
-                // A finished stream is let go once all of it is acknowledged.
-                Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
+            match (c.stopped(s), &c.lost) {
                 // The peer's stop does not end the wait for a reset.
-                Ok(Some(code)) if !reset => Poll::Ready(Err(error::reset(code.into_inner()))),
-                Ok(_) if c.lost.is_none() => {
+                (Ok(Some(code)), _) if !reset => Poll::Ready(Err(error::reset(code))),
+                // A finished stream is let go once all of it is acknowledged,
+                // which the end of the connection does not take back.
+                (Err(_), _) => Poll::Ready(Ok(())),
+                (Ok(_), Some(e)) => Poll::Ready(Err(error::lost(e))),
+                (Ok(_), None) => {
                     if reset {
                         add_waker(&mut c.resets, cx.waker());
                     } else {
@@ -1724,10 +1743,6 @@ impl Shared {
                     }
                     Poll::Pending
                 }
-                _ => Poll::Ready(Err(match &c.lost {
-                    Some(e) => error::lost(e),
-                    None => error::stream_closed(),
-                })),
             }
         })
         .await
@@ -1739,13 +1754,23 @@ impl Shared {
         if c.stale(s) {
             return Err(error::early_rejected());
         }
-        let r = c.c.send_stream(qid(s)).finish();
-        st.mark(h);
-        r.map_err(|e| match e {
+        let mut send = c.c.send_stream(qid(s));
+        let r = match send.finish() {
+            Ok(()) => Ok(()),
             // The peer asked to stop sending: its code, as `write` gives it.
-            quinn_proto::FinishError::Stopped(code) => error::reset(code.into_inner()),
-            quinn_proto::FinishError::ClosedStream => error::stream_closed(),
-        })
+            // The stream is over with the reset that is owed for it
+            // (RFC 9000, section 3.5) and not before: the peer would never
+            // get its place back.
+            Err(quinn_proto::FinishError::Stopped(code)) => {
+                let _ = send.reset(code);
+                let code = code.into_inner();
+                c.streams.entry(qid(s)).or_default().stopped = Some(code);
+                Err(error::reset(code))
+            }
+            Err(quinn_proto::FinishError::ClosedStream) => Err(c.over(s)),
+        };
+        st.mark(h);
+        r
     }
 
     pub(crate) fn set_priority(&self, h: usize, s: Sid, priority: i32) {
