@@ -115,7 +115,10 @@ fn serve(udp_answer: Arc<Answer>, tcp_answer: Arc<Answer>) -> SocketAddr {
             let udp = UdpSocket::bind("127.0.0.1:0").ok()?;
             let addr = udp.local_addr().ok()?;
             let tcp = TcpListener::bind(addr).ok()?;
-            Some((udp, tcp, addr))
+            // Linux 6.0.16 to 6.0.19 report success for a TCP bind to a busy
+            // port and leave the socket unbound, so it listens on another
+            // one (docs/DEPLOYMENT.md): no pair either (#1165).
+            (tcp.local_addr().ok()? == addr).then_some((udp, tcp, addr))
         })
         .expect("a UDP and TCP port pair");
     std::thread::spawn(move || {
