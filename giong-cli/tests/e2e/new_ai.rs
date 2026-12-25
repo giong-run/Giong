@@ -168,6 +168,90 @@ fn every_template_writes_a_project_cargo_reads_and_doctor_accepts() {
 
 /// Whatever name is asked for, `giong new` either refuses it with a code and
 /// writes nothing, or writes a project cargo reads. Never half a project.
+/// The imports of a template are in order for one name and not for the
+/// next, and so are its line breaks: a new project must pass the format step
+/// of its own CI under every name.
+#[test]
+fn a_new_project_is_formatted_whatever_its_name() {
+    let test = "a_new_project_is_formatted_whatever_its_name";
+    let rustfmt = Command::new("rustfmt").arg("--version").output();
+    if !has_command("new") || !toolchain(test) || !rustfmt.is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let combos: &[&[&str]] = &[
+        &["--template", "web"],
+        &["--template", "web", "--db", "postgres,redis", "--tls"],
+        &["--template", "web", "--db", "mysql"],
+        &["--template", "web", "--db", "none", "--tls"],
+        &["--template", "grpc", "--tls"],
+        &["--template", "worker", "--db", "none"],
+        &["--template", "worker", "--db", "redis"],
+        &["--template", "worker", "--db", "postgres"],
+        &["--template", "worker", "--db", "mysql"],
+    ];
+    let mut unformatted = Vec::new();
+    for combo in combos {
+        // Sorts before `giong`, after it, and long enough to break lines.
+        for name in ["api", "zoo", "warehouse_inventory_service"] {
+            let dir = TempDir::new("new-fmt");
+            let out = new_local(dir.path(), name, combo);
+            out.expect_code(0);
+            let check = cargo()
+                .args(["fmt", "--check"])
+                .current_dir(dir.join(name))
+                .output()
+                .unwrap();
+            if !check.status.success() {
+                let diff = String::from_utf8_lossy(&check.stdout).into_owned();
+                unformatted.push(format!("{name} {combo:?}:\n{diff}"));
+            }
+        }
+    }
+    assert!(unformatted.is_empty(), "{}", unformatted.join("\n"));
+}
+
+/// A copy of a project (`cp -r`, with its `target/`) runs the build script
+/// that was compiled in the first one: it must embed the copy's migrations.
+/// And what it writes may name no path, or a project that moved does not
+/// build.
+#[test]
+fn a_copied_or_moved_project_embeds_its_own_migrations() {
+    if !has_command("new") || !toolchain("a_copied_or_moved_project_embeds_its_own_migrations") {
+        return;
+    }
+    let dir = TempDir::new("new-copy");
+    new_local(dir.path(), "first", &[]).expect_code(0);
+    new_local(dir.path(), "copy", &[]).expect_code(0);
+    let (first, copy) = (dir.join("first"), dir.join("copy"));
+    std::fs::write(
+        copy.join("migrations/0002_only_here.sql"),
+        "-- \"quoted\" \\ é\nCREATE TABLE only_here (id INTEGER);\n",
+    )
+    .unwrap();
+    let script = dir.join(format!("script{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into()))
+        .args(["--edition", "2021", "build.rs", "-o"])
+        .arg(&script)
+        .current_dir(&first)
+        .env("CARGO_MANIFEST_DIR", &first)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let ran = Command::new(&script)
+        .current_dir(&copy)
+        .env("CARGO_MANIFEST_DIR", &copy)
+        .env("OUT_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    let list = dir.read("migrations.rs");
+    assert!(list.contains("0001_init.sql"), "{list}");
+    assert!(list.contains("CREATE TABLE only_here"), "{list}");
+    let place = dir.path().display().to_string();
+    assert!(!list.contains(&place), "a path of the project:\n{list}");
+    assert!(!list.contains("include_str!"), "{list}");
+}
+
 #[test]
 fn odd_names_are_refused_or_give_a_valid_package() {
     // It reads the project with cargo.

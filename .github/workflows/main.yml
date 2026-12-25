@@ -12,15 +12,20 @@ name: CI on main
 # question that failed. When in doubt, the jobs run.
 #
 # A push that changes ci.yml, the workflows it calls (macos.yml,
-# windows-runtime.yml) or this file runs the jobs in any case. That run
-# puts the kernel images of the `kernels` jobs into the cache of main, where
-# every pull request finds them (what a run in the merge queue saves, no other
-# run can read), and it is the run that shows the files still work
-# together.
+# windows-runtime.yml) or this file is no exception: the queue ran the changed
+# files. What its run cannot give is caches: what a run in the merge queue
+# saves, no other run can read, and pull requests look for the kernel images of
+# the `kernels` jobs, h2spec and the like in the cache of main. So the jobs run
+# once more in the night after such a push, waiting for their turn behind the
+# merge queue as a dispatched run does (Workflow v3.2), and not right after the
+# merge, where they took half the runners from the pull requests behind it.
+# That run also shows that the files still work called from here.
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 19 * * *"
 
 permissions:
   contents: read
@@ -33,22 +38,30 @@ jobs:
       actions: read
       contents: read
     outputs:
-      # The merge queue's run that passed for this commit, or nothing.
+      # Why the jobs need not run: the merge queue's run that passed for this
+      # commit, or, at night, that no workflow changed. Or nothing.
       by: ${{ steps.ask.outputs.by }}
     steps:
       - id: ask
         env:
           GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
         run: |
           by=
-          # 300 files is all the answer lists: with that many, ci.yml may be
-          # among those it left out.
-          workflows_changed="$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" |
-              jq '(.files | length) >= 300 or any(.files[]; .filename == ".github/workflows/ci.yml"
-                  or .filename == ".github/workflows/main.yml" or .filename == ".github/workflows/macos.yml"
-                  or .filename == ".github/workflows/windows-runtime.yml")')" || workflows_changed=unknown
-          if [ "$workflows_changed" = false ]; then
+          if [ "$EVENT" = schedule ]; then
+              # The files' commits since the last night that passed, whatever it ran. With no
+              # such night, or a question that failed, the jobs run.
+              since="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs" \
+                      -f event=schedule -f status=success -f per_page=1 |
+                  jq -r '.workflow_runs[0].created_at // empty')" || since=
+              changed=0
+              for file in ci.yml macos.yml windows-runtime.yml main.yml; do
+                  n="$(gh api -X GET "repos/$GITHUB_REPOSITORY/commits" -f sha="$GITHUB_SHA" \
+                          -f path=".github/workflows/$file" -f since="$since" | jq length)" || n=1
+                  changed=$((changed + n))
+              done
+              if [ -n "$since" ] && [ "$changed" = 0 ]; then by="no change to the CI workflows since $since"; fi
+          else
               by="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
                       -f head_sha="$GITHUB_SHA" -f event=merge_group -f status=success |
                   jq -r --arg sha "$GITHUB_SHA" '[.workflow_runs[] | select(.head_sha == $sha
@@ -56,11 +69,9 @@ jobs:
           fi
           echo "by=$by" >> "$GITHUB_OUTPUT"
           if [ -n "$by" ]; then
-              echo "This commit passed every job in the merge queue: $by. The jobs do not run again." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$workflows_changed" = false ]; then
-              echo "No run in the merge queue passed for this commit: the jobs run." >> "$GITHUB_STEP_SUMMARY"
+              echo "The jobs do not run again: $by" >> "$GITHUB_STEP_SUMMARY"
           else
-              echo "This push changes the CI workflows (or what it changes could not be read): the jobs run." >> "$GITHUB_STEP_SUMMARY"
+              echo "The jobs run: no run in the merge queue passed for this commit, or, at night, the CI workflows changed." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # Runs when the job above found no such run, and when it failed.

@@ -69,6 +69,17 @@ struct Wakers {
 
 struct Conn {
     c: quinn_proto::Connection,
+    /// The address it began from. The one its last packet came from may be
+    /// forged.
+    from: IpAddr,
+    /// The last address the peer has answered from, which quinn-proto's
+    /// may not be (see [`Conn::sent`]). The first one, until the handshake
+    /// is over, may be forged.
+    at: SocketAddr,
+    /// The PATH_RESPONSEs that had come by then, whatever they answered.
+    answers: u64,
+    /// quinn-proto took another address for the peer's since the last turn.
+    moved: bool,
     /// The name quinn-proto has for it. It gives the name to a new
     /// connection as soon as this one has drained, which can be before
     /// the last handle to this one is dropped: handles are slots of
@@ -136,6 +147,44 @@ fn qid(s: Sid) -> StreamId {
 }
 
 impl Conn {
+    /// If quinn-proto's address for the peer is not [`Conn::at`], and a
+    /// PATH_RESPONSE has come since that was set: the PATH_CHALLENGEs and
+    /// MTU probes sent so far.
+    fn moving(&self) -> Option<(u64, u64)> {
+        if self.c.remote_address() == self.at {
+            return None;
+        }
+        let s = self.c.stats();
+        (s.frame_rx.path_response > self.answers)
+            .then_some((s.frame_tx.path_challenge, s.path.sent_plpmtud_probes))
+    }
+
+    /// After a datagram to `to` was made, with what [`Conn::moving`] said
+    /// before it. quinn-proto takes any source address for the peer's at
+    /// once, though anyone can write any on a packet (RFC 9000, 9.3), and
+    /// does not say when the peer has answered from there. But until then
+    /// it puts a PATH_CHALLENGE into every packet it sends there. The
+    /// exceptions are told apart here: an MTU probe, the end of a closed
+    /// connection, and the answer to a PATH_CHALLENGE from yet another
+    /// address, which goes to that one. There is always room for it: what
+    /// comes before it, with an ACK of all 64 ranges, is under 1,130 bytes,
+    /// and a packet has 1,184 or more.
+    fn sent(&mut self, before: Option<(u64, u64)>, to: SocketAddr) {
+        if before.is_some()
+            && to == self.c.remote_address()
+            && before == self.moving()
+            && !self.c.is_closed()
+        {
+            self.at = to;
+            self.answers = self.c.stats().frame_rx.path_response;
+        }
+    }
+
+    /// Which path it is on, by its congestion controller: each has its own.
+    fn path(&self) -> *const () {
+        std::ptr::from_ref(self.c.congestion_state()).cast()
+    }
+
     /// Every stream this side finished or reset is acknowledged (or the
     /// connection is over).
     fn is_flushed(&mut self) -> bool {
@@ -325,6 +374,10 @@ impl State {
         }
         self.slots[ch.0] = slot;
         self.conns[slot] = Some(Conn {
+            from: c.remote_address().ip(),
+            at: c.remote_address(),
+            answers: 0,
+            moved: false,
             c,
             ch,
             connected: false,
@@ -491,9 +544,15 @@ impl State {
                     if let Some(Some(c)) = self.conns.get_mut(slot) {
                         if c.ch == ch {
                             let handshaking = c.c.is_handshaking();
+                            let was = c.c.remote_address();
                             let closing = c.closing.clone();
                             Closable::building_for(&closing, || c.c.handle_event(ev));
+                            c.moved |= c.c.remote_address() != was;
                             c.take_early(handshaking);
+                            if c.c.is_closed() {
+                                // The next datagram may need its place.
+                                self.unaccepted.over(slot);
+                            }
                             self.mark(slot);
                         }
                     }
@@ -541,7 +600,7 @@ impl State {
             } else {
                 Stage::Done
             };
-            Some((stage, c.c.remote_address().ip()))
+            Some((stage, c.from))
         })
     }
 
@@ -589,11 +648,17 @@ impl State {
                 // Done, by a datagram that just came.
                 c.handshake_until = None;
             }
-            if c.dirty && c.closing.load(Ordering::Relaxed) {
+            if c.dirty && (c.moved || c.closing.load(Ordering::Relaxed)) {
                 // Closed since the last turn: the peer is told first. The
                 // timers may be over already, after a turn that was long in
                 // coming, and with them the connection. They come up again
                 // at once.
+                //
+                // On a new path since then: what goes out there first sets
+                // the timer for lost packets anew. It was set for the old
+                // path's, which quinn-proto no longer counts: a debug
+                // assertion of its fails when it goes off with none in
+                // flight.
                 self.process_one(i, now);
                 continue;
             }
@@ -601,7 +666,13 @@ impl State {
             tests::LOOKS.with(|n| n.set(n.get() + 1));
             if c.c.poll_timeout().is_some_and(|t| t <= now) {
                 let closing = c.closing.clone();
+                let path = c.path();
                 Closable::building_for(&closing, || c.c.handle_timeout(now));
+                if c.path() != path {
+                    // No answer from the new one, so it is back on the one
+                    // before: a packet there sets that timer anew, too.
+                    c.c.ping();
+                }
                 self.mark(i);
             } else {
                 // The deadline moved later since it was armed.
@@ -654,6 +725,7 @@ impl State {
         };
         let ch = conn.ch;
         conn.dirty = false;
+        conn.moved = false;
         if !conn.flushed.is_empty() && conn.is_flushed() {
             wake_all(&mut conn.flushed);
         }
@@ -750,8 +822,10 @@ impl State {
             }
             loop {
                 self.scratch.clear();
+                let before = conn.moving();
                 match conn.c.poll_transmit(now, self.segments, &mut self.scratch) {
                     Some(t) => {
+                        conn.sent(before, t.destination);
                         // The packets go out from the buffer they were
                         // built in: it is swapped for a spare one rather
                         // than copied (a GSO batch is up to 10 datagrams).
@@ -797,6 +871,9 @@ impl State {
             self.conns[i] = None;
             self.free.push(i);
             return;
+        }
+        if conn.incoming && conn.c.is_closed() {
+            self.unaccepted.over(i);
         }
         self.arm(i);
     }
@@ -1219,7 +1296,7 @@ impl Shared {
     }
 
     pub(crate) fn remote_addr(&self, h: usize) -> SocketAddr {
-        self.st.borrow_mut().conn(h).c.remote_address()
+        self.st.borrow_mut().conn(h).at
     }
 
     pub(crate) fn stats(&self, h: usize) -> crate::ConnectionStats {
@@ -1551,7 +1628,15 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.recv_stream(qid(s)).stop(code.into());
+            let mut rs = c.c.recv_stream(qid(s));
+            // A stream the peer has reset is over once the reset is asked
+            // for. `stop` ends it too, but gives the peer its unread bytes
+            // back to send a second time, past the connection's window, and
+            // says that another stream may be opened only once the next
+            // packet comes, which a peer that waits for it may not send.
+            if !matches!(rs.received_reset(), Ok(Some(_))) {
+                let _ = rs.stop(code.into());
+            }
         }
         st.mark(h);
     }
@@ -1798,6 +1883,8 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waker};
+    use crate::crypto::forger::{Forger, Frames};
+    use quinn_proto::crypto::rustls::QuicClientConfig;
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
@@ -1983,6 +2070,10 @@ mod tests {
         c: quinn_proto::Connection,
         ch: quinn_proto::ConnectionHandle,
         from: SocketAddr,
+        /// Frames its next packet has in place of quinn-proto's.
+        frames: Frames,
+        /// The time for it, if its clock stands still.
+        still: Option<Instant>,
     }
 
     impl Peer {
@@ -1990,16 +2081,32 @@ mod tests {
             let config = Arc::new(quinn_proto::EndpointConfig::default());
             let mut ep = quinn_proto::Endpoint::new(config, None, true, None);
             let (now, to) = (Instant::now(), sh.local_addr().unwrap());
-            let client = ep.connect(now, cc.to_proto().unwrap(), to, "localhost");
-            let (ch, c) = client.unwrap();
+            let frames = Frames::default();
+            let tls = QuicClientConfig::try_from(cc.tls.clone()).unwrap();
+            let tls = Forger(Arc::new(tls), frames.clone());
+            let mut config = quinn_proto::ClientConfig::new(Arc::new(tls));
+            config.transport_config(Arc::new(cc.transport.to_proto().unwrap()));
+            config.token_store(cc.tokens.clone());
+            let (ch, c) = ep.connect(now, config, to, "localhost").unwrap();
             let from = from.parse().unwrap();
-            Peer { ep, c, ch, from }
+            Peer {
+                ep,
+                c,
+                ch,
+                from,
+                frames,
+                still: None,
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.still.unwrap_or_else(Instant::now)
         }
 
         /// What it has to send, a datagram each.
         fn flight(&mut self) -> Vec<bytes::BytesMut> {
             let (mut flight, mut buf) = (Vec::new(), Vec::new());
-            while let Some(t) = self.c.poll_transmit(Instant::now(), 1, &mut buf) {
+            while let Some(t) = self.c.poll_transmit(self.now(), 1, &mut buf) {
                 flight.push(bytes::BytesMut::from(&buf[..t.size]));
                 buf.clear();
             }
@@ -2010,14 +2117,14 @@ mod tests {
         fn send(&mut self, sh: &Shared) {
             for datagram in self.flight() {
                 let mut st = sh.st.borrow_mut();
-                st.handle(Instant::now(), self.from, None, 0, datagram, None);
+                st.handle(self.now(), self.from, None, 0, datagram, None);
             }
         }
 
         /// A datagram of the server's reaches it.
         fn receive(&mut self, sh: &Shared, data: &[u8]) {
             use quinn_proto::DatagramEvent::ConnectionEvent;
-            let (now, server) = (Instant::now(), sh.local_addr().unwrap());
+            let (now, server) = (self.now(), sh.local_addr().unwrap());
             let mut out = Vec::new();
             if let Some(ConnectionEvent(ch, ev)) =
                 self.ep
@@ -2038,7 +2145,14 @@ mod tests {
         /// sees the end of the handshake with the next flight.
         fn starts(&mut self, sh: &Shared) {
             self.send(sh);
-            sh.st.borrow_mut().process(Instant::now());
+            self.is_answered(sh, self.now());
+            assert!(!self.c.is_handshaking());
+        }
+
+        /// What the server sends to its address reaches it; timers of the
+        /// server's due by `now` go off before.
+        fn is_answered(&mut self, sh: &Shared, now: Instant) {
+            sh.st.borrow_mut().process(now);
             let sends = std::mem::take(&mut sh.st.borrow_mut().sends);
             let from = self.from;
             for s in sends.iter().filter(|s| s.to == from) {
@@ -2049,8 +2163,305 @@ mod tests {
                 };
                 s.data.chunks(size).for_each(|d| self.receive(sh, d));
             }
-            assert!(!self.c.is_handshaking());
         }
+    }
+
+    /// A client at `203.0.113.66:1` whose connection is up and quiet, with
+    /// a stream to write to. Its clock stands still: after three PTOs
+    /// quinn-proto goes back to the address before, and it paces by the
+    /// round-trip time, which would be that of a machine with much to do.
+    fn settled(sh: &Shared, cc: &crate::ClientConfig) -> (Peer, quinn_proto::StreamId) {
+        let mut peer = Peer::new(sh, cc, "203.0.113.66:1");
+        peer.still = Some(Instant::now());
+        peer.starts(sh);
+        for _ in 0..3 {
+            peer.send(sh);
+            peer.is_answered(sh, peer.now());
+        }
+        assert_eq!(sh.remote_addr(0), peer.from);
+        let id = peer.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+        (peer, id)
+    }
+
+    impl Peer {
+        /// It writes 300 bytes, which reach `sh` as from `from`.
+        fn says(&mut self, sh: &Shared, id: quinn_proto::StreamId, from: SocketAddr) {
+            self.c.send_stream(id).write(&[7; 300]).unwrap();
+            let own = std::mem::replace(&mut self.from, from);
+            self.send(sh);
+            self.from = own;
+        }
+
+        /// A packet with a PATH_CHALLENGE, which is answered to `from` and
+        /// moves nothing, and the answer to one it never got.
+        fn probes(&mut self, sh: &Shared, id: quinn_proto::StreamId, from: SocketAddr) {
+            let frames = [[0x1a, 1, 2, 3, 4, 5, 6, 7, 8], [0x1b; 9]].concat();
+            *self.frames.lock().unwrap() = Some(frames);
+            self.says(sh, id, from);
+            self.frames.lock().unwrap().take();
+        }
+    }
+
+    /// The server's turn at `now`: how many datagrams it sent to each of
+    /// `to`. None of them arrives.
+    fn unheard<const N: usize>(sh: &Shared, now: Instant, to: [SocketAddr; N]) -> [usize; N] {
+        let mut st = sh.st.borrow_mut();
+        st.process(now);
+        let sends = std::mem::take(&mut st.sends);
+        to.map(|to| sends.iter().filter(|s| s.to == to).count())
+    }
+
+    /// The packets of a client come from another address: that is the
+    /// client's once it has answered from there, not before, whatever the
+    /// server has sent there (an MTU probe has no PATH_CHALLENGE).
+    #[test]
+    fn an_address_nobody_has_answered_from_is_not_the_peers() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, next) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            let now = peer.now();
+            let mut sent = 0;
+            // Within the client's congestion window: it gets no ACK.
+            for _ in 0..10 {
+                peer.says(&sh, id, next);
+                sent += unheard(&sh, now, [next])[0];
+                assert_eq!(sh.remote_addr(0), home, "after {sent} datagrams");
+            }
+            assert!(sent > 2, "{sent}");
+            peer.from = next;
+            for _ in 0..5 {
+                peer.says(&sh, id, next);
+                peer.is_answered(&sh, now);
+            }
+            assert_eq!(sh.remote_addr(0), next);
+        });
+    }
+
+    /// The client has answered from its new address, and one more packet
+    /// comes from the old one, where nobody is any more, before the server
+    /// sends anything. quinn-proto goes back to the new one by itself after
+    /// a while, and does not ask there again.
+    #[test]
+    fn a_packet_from_the_old_address_does_not_undo_the_answer_from_the_new_one() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, next) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            let now = peer.now();
+            peer.from = next;
+            peer.says(&sh, id, next);
+            peer.is_answered(&sh, now);
+            peer.says(&sh, id, next);
+            peer.says(&sh, id, home);
+            let taken = || sh.st.borrow_mut().conn(0).c.remote_address();
+            assert_eq!((taken(), sh.remote_addr(0)), (home, home));
+            for tenths in 0..100 {
+                unheard(&sh, now + Duration::from_millis(100 * tenths), [home]);
+            }
+            assert_eq!(taken(), next);
+            for secs in 10..20 {
+                let now = now + Duration::from_secs(secs);
+                peer.still = Some(now);
+                peer.c.handle_timeout(now);
+                peer.says(&sh, id, next);
+                peer.is_answered(&sh, now);
+            }
+            assert_eq!(sh.remote_addr(0), next);
+        });
+    }
+
+    /// The server comes to a move late, and nothing it sends is answered.
+    /// quinn-proto then has no packet of the path it is on in flight, and
+    /// the timer for one is still set, which it asserts never happens.
+    #[test]
+    fn a_move_leaves_no_timer_behind() {
+        // The round-trip time, and with it the timers, is that of before.
+        let next = "203.0.113.66:2".parse().unwrap();
+        for (back, answers, late) in (0..16).map(|n| (n & 1 > 0, n & 2 > 0, n >> 2)) {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                // All that the server sent so far is acknowledged.
+                for _ in 0..10 {
+                    let now = peer.now() + Duration::from_millis(30);
+                    peer.still = Some(now);
+                    peer.is_answered(&sh, now);
+                    peer.c.handle_timeout(now);
+                    peer.send(&sh);
+                }
+                let (home, now) = (peer.from, peer.now());
+                if answers {
+                    let mut st = sh.st.borrow_mut();
+                    let down = st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                    let _ = st.conn(0).c.send_stream(down).write(&[7; 5000]);
+                    st.mark(0);
+                    st.process(now);
+                }
+                peer.says(&sh, id, next);
+                if back {
+                    peer.says(&sh, id, home);
+                }
+                let late = now + Duration::from_millis([1, 20, 100, 400][late]);
+                for n in 0..600 {
+                    unheard(&sh, late + n * Duration::from_millis(10), [home]);
+                }
+                assert_eq!(sh.remote_addr(0), home);
+            });
+        }
+    }
+
+    /// While the server waits for an answer from the forged address, the
+    /// client asks for one at its own: that datagram has no PATH_CHALLENGE,
+    /// and says nothing about the forged address.
+    #[test]
+    fn an_answer_to_the_client_does_not_prove_the_address_it_forged() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, forged) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            let now = peer.now();
+            // Three times what came is all that goes to the forged address.
+            for _ in 0..4 {
+                peer.says(&sh, id, forged);
+                peer.probes(&sh, id, home);
+                assert!(unheard(&sh, now, [home])[0] > 0);
+                assert_eq!(sh.remote_addr(0), home);
+            }
+        });
+    }
+
+    /// A client that resumes sends its 0-RTT data as from elsewhere: until
+    /// the handshake is over a connection has the address it began from.
+    #[test]
+    fn early_data_from_elsewhere_moves_nothing() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let _first = gets_a_place(&sh, &cc).await;
+            assert!(sh.accept().await.is_some());
+            let mut peer = resumes(&sh, &cc, "203.0.113.66:1", 0).await;
+            let (home, forged) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            peer.send(&sh);
+            let h = sh.st.borrow().conns.iter().flatten().count() - 1;
+            let id = peer.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            // From its own address the server reads what it says.
+            for (from, read) in [(forged, 0), (home, 1), (forged, 1)] {
+                peer.says(&sh, id, from);
+                sh.st.borrow_mut().process(Instant::now());
+                let got = sh.st.borrow_mut().conn(h).c.stats().frame_rx.stream;
+                assert_eq!((got, sh.remote_addr(h)), (read, home), "from {from}");
+            }
+        });
+    }
+
+    /// Whatever a client with two addresses of its own does with packets
+    /// from there and from three it cannot be reached at (one of them its
+    /// own IP address with another port), the server takes none of the
+    /// three for its address. And it takes the one the client settles at.
+    ///
+    /// GIONG_ADDRESS_RUNS=5000 runs more, in which time goes by and the
+    /// server sends data. It needs a build without quinn-proto's debug
+    /// assertions: they do not hold when the timer of a connection that
+    /// moved with data in flight goes off.
+    #[test]
+    fn no_order_of_packets_proves_an_address_that_cannot_answer() {
+        let runs = std::env::var("GIONG_ADDRESS_RUNS")
+            .ok()
+            .map(|n| n.parse().unwrap());
+        for seed in 1..=runs.unwrap_or(40) {
+            giong::block_on(async { forges(seed, runs.is_some()) });
+        }
+    }
+
+    fn forges(seed: u64, whole: bool) {
+        /// Enough for the client's pacer, not for a timer of the server's.
+        const PACED: Duration = Duration::from_micros(200);
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 33) % n
+        };
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (sh, cc) = server_with(4);
+        let (mut peer, id) = settled(&sh, &cc);
+        let own = [peer.from, at("198.51.100.7:4")];
+        let forged = [
+            at("203.0.113.66:9"),
+            at("203.0.113.67:2"),
+            at("[2001:db8::1]:3"),
+        ];
+        let any = [own[0], own[1], forged[0], forged[1], forged[2]];
+        let down = sh
+            .st
+            .borrow_mut()
+            .conn(0)
+            .c
+            .streams()
+            .open(quinn_proto::Dir::Uni)
+            .unwrap();
+        let (mut held, mut addresses) = (Vec::new(), 0);
+        for step in 0..120 {
+            let from = any[below(5) as usize];
+            match below(8) {
+                0..=2 => peer.says(&sh, id, from),
+                3 => peer.probes(&sh, id, from),
+                4 if whole => {
+                    let size = [40, 40, 1100, 30_000][below(4) as usize];
+                    let mut st = sh.st.borrow_mut();
+                    let _ = st.conn(0).c.send_stream(down).write(&vec![1; size]);
+                    st.mark(0);
+                }
+                4 | 5 => {
+                    let ms = Duration::from_millis(1 << below(11));
+                    let now = peer.now() + if whole { ms } else { PACED };
+                    peer.c.handle_timeout(now);
+                    peer.still = Some(now);
+                }
+                // What the server sent to the client's addresses reaches it,
+                // late, in another order and not all of it.
+                _ => {
+                    while !held.is_empty() && below(12) > 0 {
+                        let datagram: Vec<u8> = held.swap_remove(below(held.len() as u64) as usize);
+                        peer.receive(&sh, &datagram);
+                    }
+                }
+            }
+            let mut st = sh.st.borrow_mut();
+            st.process(peer.now());
+            for s in std::mem::take(&mut st.sends) {
+                if own.contains(&s.to) {
+                    let size = if s.segment > 0 {
+                        s.segment
+                    } else {
+                        s.data.len()
+                    };
+                    held.extend(s.data.chunks(size).map(<[u8]>::to_vec));
+                }
+            }
+            drop(st);
+            let now_at = sh.remote_addr(0);
+            assert!(own.contains(&now_at), "seed {seed}, step {step}: {now_at}");
+            addresses |= 1 << u32::from(now_at == own[1]);
+        }
+        held.iter().for_each(|datagram| peer.receive(&sh, datagram));
+        peer.from = own[1];
+        // The client may have to find out first that all it had in flight is
+        // lost.
+        for _ in 0..if whole { 200 } else { 8 } {
+            peer.says(&sh, id, own[1]);
+            let ack = Duration::from_millis(30);
+            let now = peer.now() + if whole { ack } else { PACED };
+            peer.still = Some(now);
+            peer.c.handle_timeout(now);
+            peer.is_answered(&sh, now);
+        }
+        assert_eq!(
+            sh.remote_addr(0),
+            own[1],
+            "seed {seed}, before: {addresses:b}"
+        );
     }
 
     /// The first flight of a client that sends nothing more reaches `sh`.
@@ -2320,6 +2731,86 @@ mod tests {
             // One that answers it gets a place.
             let _conn = gets_a_place(&sh, &cc).await;
             assert_ne!(held(&sh), before);
+        });
+    }
+
+    /// Who holds how many places goes by the addresses the clients proved,
+    /// not by those they put on their last packets.
+    #[test]
+    fn a_forged_address_does_not_hide_who_holds_the_places() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            let mut peers = Vec::new();
+            for port in [1, 2] {
+                let mut peer = Peer::new(&sh, &cc, &format!("203.0.113.66:{port}"));
+                peer.starts(&sh);
+                peer.send(&sh);
+                sh.st.borrow_mut().process(Instant::now());
+                peers.push(peer);
+            }
+            assert_eq!(sh.st.borrow().accepted.len(), 2);
+            // No turn of the driver's after these: what a connection has in
+            // flight when it moves trips a debug assertion of quinn-proto's
+            // once its probe timeout comes.
+            for (mut peer, forged) in peers.into_iter().zip(["20.0.0.1:1", "21.0.0.1:1"]) {
+                peer.from = forged.parse().unwrap();
+                peer.c.ping();
+                peer.send(&sh);
+            }
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+        });
+    }
+
+    /// Whether the connection of the client at `from` goes on.
+    fn goes_on(sh: &Shared, from: &str) -> bool {
+        let (st, from) = (sh.st.borrow(), from.parse().unwrap());
+        let mut conns = st.conns.iter().flatten().map(|c| &c.c);
+        conns.any(|c| c.remote_address() == from && !c.is_closed())
+    }
+
+    /// A connection that is over goes before a handshake that is not, also
+    /// when the places were counted a moment before it ended.
+    #[test]
+    fn one_that_just_ended_goes_before_a_handshake() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            let mut ends = Peer::new(&sh, &cc, "203.0.113.66:2");
+            ends.send(&sh);
+            // Refused: the places are counted.
+            first_flight(&sh, &cc, "203.0.113.66:3");
+            ends.c
+                .close(Instant::now(), 0u32.into(), Default::default());
+            ends.send(&sh);
+            assert!(!goes_on(&sh, "203.0.113.66:2"));
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+            assert!(goes_on(&sh, "203.0.113.66:1"));
+        });
+    }
+
+    /// The same for one that the application had in its early data, and
+    /// closed.
+    #[test]
+    fn one_the_application_closed_goes_before_a_handshake() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(2);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = sh.local_addr().unwrap();
+            let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+            let h = sh.accept().await.unwrap();
+            let mut early = resumes(&sh, &cc, "203.0.113.66:2", h).await;
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            early.send(&sh);
+            let taken = sh.accept().await.unwrap();
+            assert_eq!(sh.st.borrow().unaccepted.len(), 2);
+            first_flight(&sh, &cc, "203.0.113.66:3");
+            sh.close_conn(taken, 0, b"");
+            sh.st.borrow_mut().process(Instant::now());
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert!(goes_on(&sh, "198.51.100.1:1"));
+            assert!(goes_on(&sh, "203.0.113.66:1"));
         });
     }
 

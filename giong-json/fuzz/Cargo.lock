@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.37"
+version = "1.6.38"
 dependencies = [
  "serde",
 ]
