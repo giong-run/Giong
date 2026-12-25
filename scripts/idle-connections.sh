@@ -6,9 +6,11 @@
 #   scripts/idle-connections.sh [SERVER]
 #
 # SERVER is the `defaults` example of giong-http (by default
-# target/release/examples/defaults). For each run in RUNS (workers:driver),
-# it starts the server in a Docker container with MEMORY of memory and no
-# swap, then scripts/idle-connections.py opens up to CONNS idle keep-alive
+# target/release/examples/defaults). For each run in RUNS
+# (workers:driver[:first]), it starts the server in a Docker container with
+# MEMORY of memory and no swap (with `first`, in that much memory, lowered to
+# MEMORY by `docker update` once the server runs, as Kubernetes resizes a pod
+# in place), then scripts/idle-connections.py opens up to CONNS idle keep-alive
 # connections until the server refuses them with `503` (GIONG-E1121,
 # Server::min_free_memory) and checks that the held ones are still served
 # and that new ones are taken again once those close. A run fails if the
@@ -30,7 +32,7 @@ image="${IMAGE:-ubuntu:24.04}"
 docker image inspect "$image" > /dev/null 2>&1 ||
     scripts/ci-net.sh retry -n 3 -t 120 -- docker pull -q "$image" > /dev/null
 memory="${MEMORY:-48m}"
-runs="${RUNS:-1:epoll 4:epoll 1:io_uring 4:io_uring}"
+runs="${RUNS:-1:epoll 4:epoll 1:io_uring 4:io_uring 1:epoll:512m 4:io_uring:512m}"
 conns="${CONNS:-30000}"
 port="${PORT:-18081}"
 nofile="${NOFILE:-65536}"
@@ -42,15 +44,15 @@ ulimit -n "$(ulimit -Hn)"
 
 failed=0
 for run in $runs; do
-    workers="${run%%:*}"
-    driver="${run#*:}"
+    IFS=: read -r workers driver first <<< "$run"
+    start="${first:-$memory}"
     extra=()
     if [ "$driver" = io_uring ]; then
         extra=(--security-opt seccomp=unconfined --ulimit memlock=-1)
     fi
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker run -d --name "$name" --network host \
-        --memory "$memory" --memory-swap "$memory" --ulimit "nofile=$nofile:$nofile" "${extra[@]}" \
+        --memory "$start" --memory-swap "$start" --ulimit "nofile=$nofile:$nofile" "${extra[@]}" \
         -e GIONG_WORKERS="$workers" -e GIONG_DRIVER="$driver" \
         -v "$server:/srv/server:ro" "$image" /srv/server "127.0.0.1:$port" >/dev/null
     for _ in $(seq 100); do
@@ -60,7 +62,11 @@ for run in $runs; do
         sleep 0.1
     done
 
-    echo "== $workers worker(s), $driver, $memory: up to $conns idle connections"
+    if [ "$start" != "$memory" ]; then
+        docker update --memory "$memory" --memory-swap "$memory" "$name" >/dev/null
+    fi
+
+    echo "== $workers worker(s), $driver, $memory${first:+ (started in $first)}: up to $conns idle connections"
     client=0
     python3 scripts/idle-connections.py "$port" "$conns" || client=$?
 

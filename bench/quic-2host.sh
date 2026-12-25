@@ -8,8 +8,8 @@
 # Needs: this repository at the same path on both machines (REPO), cargo on
 # both, root ssh from here to SERVER without a password, UDP port 4433 open.
 # Servers (SERVERS):
-#   quinn          quinn 0.11 on Tokio: current-thread for 1 worker, the
-#                  multi-threaded scheduler with W threads otherwise.
+#   quinn          quinn 0.11 on Tokio's current-thread runtime, also when
+#                  W > 1: server-quinn does not read `--threads`.
 #   proto-tokio    quinn-proto engine on Tokio + quinn-udp (1 worker only).
 #   giong          quinn-proto engine on giong with the offload prototype,
 #                  one engine and socket per worker on the same port.
