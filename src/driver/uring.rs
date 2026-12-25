@@ -7019,6 +7019,71 @@ mod tests {
             other => other.unwrap(),
         }
     }
+
+    /// Data that came in this turn stays in the pool, and the one who asks
+    /// for it to be moved is told to ask again: nothing else would bring
+    /// the buffer back. The next turn moves it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn unread_data_of_this_turn_is_reported_and_moved_in_the_next() {
+        use crate::driver::Driver;
+        use crate::net::TcpStream;
+        use std::future::Future;
+        use std::io::Write;
+        use std::task::Poll;
+
+        /// Buffers with unread data, whether asking to move them leaves
+        /// some, and how many it leaves.
+        fn ask() -> (usize, bool, usize) {
+            crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                Driver::Uring(u) => (u.pooled_queued, u.evacuate(), u.pooled_queued),
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("not the io_uring driver"),
+            })
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let s = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut unread = std::pin::pin!(s.recv());
+                // The data wakes this task in the turn it comes in, and the
+                // task asks instead of reading.
+                let mut waits = false;
+                let came = std::future::poll_fn(|cx| {
+                    if !waits {
+                        waits = true;
+                        assert!(unread.as_mut().poll(cx).is_pending());
+                        assert_eq!(ask(), (0, false, 0));
+                        peer.write_all(b"unread").unwrap();
+                        return Poll::Pending;
+                    }
+                    match ask() {
+                        (0, left, _) => {
+                            assert!(!left);
+                            Poll::Pending
+                        }
+                        came => Poll::Ready(came),
+                    }
+                });
+                let came = crate::time::timeout(Duration::from_secs(60), came).await;
+                assert_eq!(came.expect("no data came"), (1, true, 1));
+                assert_eq!(ask(), (1, true, 1), "still the same turn");
+                crate::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(ask(), (1, false, 0));
+                assert_eq!(&unread.await.unwrap()[..], b"unread");
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
 }
 
 /// Kani proofs (`scripts/check.sh kani`) for the lifetime of a single-shot

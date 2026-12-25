@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use giong::error::Code;
 
-use crate::jwt::{Claims, JwtKeys, Rules};
+use crate::jwt::{Claims, JwtKeys, Passed, Rules};
 use crate::{Error, Middleware, Next, Req, Response};
 
 /// Checks the bearer token (a JSON Web Token, RFC 7519, in `Authorization:
@@ -32,13 +32,24 @@ use crate::{Error, Middleware, Next, Req, Response};
 /// carries `WWW-Authenticate: Bearer`, with `error="invalid_token"` when a
 /// token was sent (RFC 6750).
 ///
-/// Verification costs one signature check: microseconds for Ed25519, ECDSA
-/// and RSA, less for HMAC. Put the middleware on the routes that need a
-/// login, inside [`RateLimit`](super::RateLimit) so that a flood of bad
-/// tokens is limited before it is checked.
+/// The first request with a token costs one signature check: tens of
+/// microseconds for Ed25519, ECDSA and RSA, about one for HMAC. A token signed
+/// with one of the first three is remembered once it was let in, not as itself
+/// but as a hash nobody can send, and its next requests skip that check and no
+/// other: its dates, issuer and audience are checked every time. A `Jwt` and
+/// its clones, which have the same keys, share the last 3,584 to 7,168 tokens
+/// on each worker, in about 270 KiB when full.
+///
+/// Put the middleware on the routes that need a login, inside
+/// [`RateLimit`](super::RateLimit) so that a flood of bad tokens is limited
+/// before it is checked.
 #[derive(Clone, Debug)]
 pub struct Jwt {
     keys: Rc<JwtKeys>,
+    /// The signatures `keys` verified lately: shared by the clones, which
+    /// have the same keys whatever their rules. `None` where it would not
+    /// pay.
+    passed: Option<Rc<Passed>>,
     rules: Rules,
     optional: bool,
 }
@@ -57,8 +68,10 @@ impl Jwt {
                 "add the issuer's key: JwtKeys::new().ed25519_pem(..), .ec_pem(..), .rsa_pem(..), .jwks(..) or .hmac(..).",
             );
         }
+        let passed = keys.has_public_key().then(Passed::new).flatten();
         Self {
             keys: Rc::new(keys),
+            passed: passed.map(Rc::new),
             rules: Rules {
                 issuer: None,
                 audience: None,
@@ -126,7 +139,10 @@ impl<S: 'static> Middleware<S> for Jwt {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
-        match self.keys.verify(token, now, &self.rules) {
+        match self
+            .keys
+            .verify(token, now, &self.rules, self.passed.as_deref())
+        {
             Ok(verified) => {
                 req.set_extension(Claims(Rc::new(verified)));
                 Ok(next.run(req).await)
@@ -165,5 +181,45 @@ mod tests {
         assert_eq!(bearer(Some(b"Bearer")), None);
         assert_eq!(bearer(Some(b"Bearer ")), None);
         assert_eq!(bearer(None), None);
+    }
+
+    /// The middleware has a table, and its clones the same one, whatever
+    /// their rules.
+    #[test]
+    fn a_token_let_in_is_remembered_by_every_clone() {
+        let (keys, token) = crate::jwt::tests::signed_until(1, "ada", 99_999_999_999.0);
+        let jwt = Jwt::new(keys).issuer("https://issuer");
+        let held = || jwt.passed.as_ref().unwrap().held();
+        let status = |jwt: Jwt| {
+            let app = crate::Router::new()
+                .get("/", |_: Req| async { Ok::<_, Error>(Response::text("in")) })
+                .layer(jwt)
+                .build(());
+            let raw = format!("GET / HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {token}\r\n\r\n");
+            let req = crate::Request::from_bytes(raw.as_bytes()).unwrap();
+            giong::block_on(app.handle(req)).status()
+        };
+        assert_eq!(status(jwt.clone().audience("admin")), 401);
+        assert_eq!(held(), (0, 0));
+        for _ in 0..2 {
+            assert_eq!(status(jwt.clone().audience("api")), 200);
+            assert_eq!(held(), (1, 0));
+        }
+        assert_eq!(status(jwt.clone().audience("admin")), 401);
+        // What it remembers stays out of logs.
+        assert!(format!("{jwt:?}").contains("passed: Some(Passed { .. })"));
+    }
+
+    #[test]
+    fn only_public_keys_get_a_table() {
+        let secret = JwtKeys::new().hmac(None, crate::jwt::Hmac::Hs256, &[7; 32]);
+        assert!(Jwt::new(secret).passed.is_none());
+    }
+
+    /// It was before it had a table, so losing it would break a user's build.
+    #[test]
+    fn jwt_can_cross_a_caught_panic() {
+        fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        check::<Jwt>();
     }
 }
