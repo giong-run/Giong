@@ -1053,7 +1053,8 @@ impl Server {
     /// memory limit (a container's memory limit, systemd's `MemoryMax`), a
     /// quarter of that limit divided among the workers if that is less; but
     /// never less than one request of `max_head_size` plus `max_body_size`.
-    /// With one worker in 128 MiB that is 32 MiB. `Debug` shows `auto` for
+    /// With one worker in 128 MiB that is 32 MiB. It follows a cgroup limit
+    /// that changes under the running server. `Debug` shows `auto` for
     /// it, since the worker count is only known on the worker.
     ///
     /// What a worker holds is then about this limit plus what its
@@ -1260,7 +1261,9 @@ impl Server {
     /// (`MemAvailable` in `/proc/meminfo`; on macOS, which has no cgroups,
     /// the free and inactive pages the kernel reports). A worker reads it at
     /// most every 50 ms while far from the limit and on every accept close
-    /// to it.
+    /// to it. A cgroup limit that changes under the running server (a
+    /// Kubernetes pod resized in place, `docker update --memory`) counts
+    /// within a tenth of a second, and the default below follows it.
     ///
     /// The default is a tenth of the cgroup's memory limit, or of the
     /// machine's memory without one, but at least 16 MiB, at most 256 MiB,
@@ -1874,10 +1877,8 @@ impl Server {
     ) where
         A: Future<Output = io::Result<S>>,
     {
-        let reserve = match self.min_free_memory {
-            u64::MAX => crate::memory::auto_reserve(),
-            bytes => bytes,
-        };
+        let reserve = self.min_free_memory;
+        crate::memory::open(reserve);
         let max_per_ip = self.max_connections_per_ip;
         let queue_delay = self.cfg.max_queue_delay_us;
         crate::memlimit::attach();
@@ -1893,7 +1894,7 @@ impl Server {
             if crate::memory::low(reserve) {
                 drop(slot);
                 refuse(stream, LOW_MEMORY);
-                note_refused_connection(reserve);
+                note_refused_connection(crate::memory::last_reserve());
             } else if crate::memlimit::refusing(memory_exempt) {
                 drop(slot);
                 refuse(stream, MEMORY_REFUSED);
