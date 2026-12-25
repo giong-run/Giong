@@ -65,6 +65,15 @@ struct Wakers {
     /// The handles of the stream still held: two for a bidirectional
     /// stream, one for a unidirectional one. The entry goes with the last.
     halves: u8,
+    /// The code the peer reset the stream with, for a reader that asks
+    /// again: quinn-proto tells it once, and then the end of the stream.
+    reset: Option<u64>,
+    /// The code the peer stopped the stream with, once `finish` was refused
+    /// for it or this side reset it: the acknowledgement of the reset ends
+    /// the stream for quinn-proto.
+    stopped: Option<u64>,
+    /// The sending half was finished or reset by this side.
+    sent: bool,
 }
 
 struct Conn {
@@ -99,10 +108,10 @@ struct Conn {
     connected: bool,
     lost: Option<ConnectionError>,
     /// Waiting for the handshake, a stream to accept or one to open.
-    waiters: Vec<Waker>,
+    waiters: Waiters,
     /// Waiting for a unidirectional stream of the peer. Apart from the
     /// others, so that a request does not wake who reads control streams.
-    uni_waiters: Vec<Waker>,
+    uni_waiters: Waiters,
     streams: HashMap<StreamId, Wakers>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -131,8 +140,9 @@ struct Conn {
     /// Server: the peer opened a stream in 0-RTT data.
     saw_early: bool,
     /// Server: when the client must be done with its handshake, until it
-    /// is.
-    handshake_until: Option<Instant>,
+    /// is. Then, once the connection is closed and nobody has a handle to
+    /// it: when it goes (see [`Conn::lingers`]).
+    ends_by: Option<Instant>,
     /// Closed by this side without a hand to hold it: it goes with its
     /// CONNECTION_CLOSE, not after quinn-proto's closing period, in which a
     /// client that opens one after another would pile them up.
@@ -145,12 +155,15 @@ struct Conn {
     /// finished and reset ones not yet acknowledged.
     sending: usize,
     /// Waiting for every finished or reset stream to be acknowledged.
-    flushed: Vec<Waker>,
+    flushed: Waiters,
     /// Waiting for the acknowledgement of a stream this side reset, which
     /// quinn-proto gives no event for: woken each time the connection is
     /// driven, to look again.
-    resets: Vec<Waker>,
+    resets: Waiters,
 }
+
+/// Send buffers kept for reuse once their send is done; more are freed.
+const SPARE_MAX: usize = 64;
 
 /// Moves a peer may make without an answer from where it went.
 const MOVES_UNPROVEN: u32 = 8;
@@ -193,6 +206,11 @@ impl Conn {
     /// The peer may have moved on by then. quinn-proto sends a
     /// PATH_CHALLENGE to the address it left, too, if the peer had answered
     /// from there, and to no other.
+    ///
+    /// That a PATH_RESPONSE has come from the peer since the address was
+    /// last set proves nothing by itself, since it may answer nothing. It
+    /// is asked for all the same: nobody is found to have answered who has
+    /// sent no answer, should quinn-proto ever leave out a challenge.
     fn sent(&mut self, before: Option<(u64, u64)>, to: SocketAddr) {
         let Some((challenges, _)) = before else {
             return;
@@ -302,9 +320,37 @@ impl Conn {
         asked.is_some_and(|i| self.asked.swap_remove(i) == to)
     }
 
+    /// How long it stays once it is closed and without a handle, to answer
+    /// what still comes with its CONNECTION_CLOSE. quinn-proto keeps it for
+    /// three probe timeouts (RFC 9000, 10.2), and with it all that it had to
+    /// send. But the peer says how long its acknowledgements may take, which
+    /// is in the probe timeout: a client that asked for much and closed had
+    /// it kept for up to 49 seconds. What comes later gets a stateless
+    /// reset.
+    fn lingers(&self) -> Duration {
+        (6 * self.c.rtt()).clamp(Duration::from_secs(1), Duration::from_secs(5))
+    }
+
     /// Which path it is on, by its congestion controller: each has its own.
     fn path(&self) -> *const () {
         std::ptr::from_ref(self.c.congestion_state()).cast()
+    }
+
+    /// Has the peer told of the places its streams left. quinn-proto waits
+    /// until they are more than an eighth of all, which a peer with most of
+    /// its streams open for long may never see: at its limit it would wait
+    /// for good for the few that are free.
+    fn tell_places(&mut self) {
+        for dir in [Dir::Bi, Dir::Uni] {
+            let max = self.c.max_concurrent_streams(dir);
+            if max >= 8 && self.c.streams().remote_open_streams(dir) + max / 8 >= max {
+                let max = quinn_proto::VarInt::from_u64(max).expect("a limit of ours");
+                // With a limit of one any place is worth telling. It takes
+                // back none, and the limit is what it was before one closes.
+                self.c.set_max_concurrent_streams(dir, 1u32.into());
+                self.c.set_max_concurrent_streams(dir, max);
+            }
+        }
     }
 
     /// Every stream this side finished or reset is acknowledged (or the
@@ -354,7 +400,8 @@ struct State {
     free: Vec<usize>,
     dirty: Vec<usize>,
     accepted: VecDeque<usize>,
-    accept_waker: Option<Waker>,
+    /// Every task that waits in `accept`.
+    accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
@@ -422,7 +469,7 @@ fn hand_over(
     i: usize,
     closed: bool,
     accepted: &mut VecDeque<usize>,
-    accept_waker: &mut Option<Waker>,
+    accept_wakers: &mut Waiters,
     now: Instant,
 ) {
     if closed {
@@ -434,23 +481,92 @@ fn hand_over(
     conn.queued = true;
     conn.refs += 1;
     accepted.push_back(i);
-    if let Some(w) = accept_waker.take() {
-        w.wake();
-    }
+    wake_all(accept_wakers);
 }
+
+/// Tasks that wait for something, to be woken when it is there.
+#[derive(Default)]
+struct Waiters {
+    list: Vec<Waker>,
+    /// When they were woken last to see which of them still wait.
+    asked: Option<Instant>,
+}
+
+/// So many may be over and still in a list of [`Waiters`].
+const MAY_BE_OVER: usize = 32;
+/// Who waits is woken no more often than this only to say so.
+const ASK_AFTER: Duration = Duration::from_secs(1);
 
 /// Adds `w`, unless the last one added wakes the same task: a future polled
 /// again and again before anything happens would otherwise add itself
-/// each time.
-fn add_waker(list: &mut Vec<Waker>, w: &Waker) {
-    if !list.last().is_some_and(|last| last.will_wake(w)) {
-        list.push(w.clone());
+/// each time. So would two tasks that ask in turns, each under a time limit:
+/// before the list grows, those that wake the same task become one. (They
+/// do not leave with the future that put them there: a caller may poll one
+/// once, drop it and count on being woken.)
+///
+/// Nor does a waker say whether its task still lives, and it keeps the
+/// task's memory. A program that gives each request a task and a time limit
+/// would have all of them kept while the peer lets no stream be opened. So
+/// before the list grows, but not twice in [`ASK_AFTER`], everyone in it is
+/// woken: who still waits comes back.
+fn add_waker(waiting: &mut Waiters, w: &Waker) {
+    let list = &mut waiting.list;
+    if list.last().is_some_and(|last| last.will_wake(w)) {
+        return;
+    }
+    if list.len() == list.capacity() {
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|w| seen.insert((w.data(), std::ptr::from_ref(w.vtable()))));
+        if list.len() > MAY_BE_OVER {
+            let now = Instant::now();
+            if waiting.asked.is_none_or(|at| now >= at + ASK_AFTER) {
+                waiting.asked = Some(now);
+                list.drain(..).for_each(Waker::wake);
+                list.shrink_to(MAY_BE_OVER);
+            }
+        }
+        // Room for as many again, so that this is not done for each one.
+        list.reserve_exact(list.len().max(4));
+    }
+    list.push(w.clone());
+}
+
+fn wake_all(waiting: &mut Waiters) {
+    for w in waiting.list.drain(..) {
+        w.wake();
     }
 }
 
-fn wake_all(w: &mut Vec<Waker>) {
-    for w in w.drain(..) {
-        w.wake();
+impl Waiters {
+    fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+impl Conn {
+    /// The code the peer stopped a stream of this side with, if it has;
+    /// `Err` where the stream is over and nothing of it owed any more.
+    fn stopped(&mut self, s: Sid) -> Result<Option<u64>, quinn_proto::ClosedStream> {
+        if let Some(code) = self.streams.get(&qid(s)).and_then(|w| w.stopped) {
+            return Ok(Some(code));
+        }
+        let code = self.c.send_stream(qid(s)).stopped()?;
+        Ok(code.map(|c| c.into_inner()))
+    }
+
+    /// Why nothing more can be sent on a stream that is over.
+    fn over(&self, s: Sid) -> io::Error {
+        let stopped = self.streams.get(&qid(s)).and_then(|w| w.stopped);
+        match (stopped, &self.lost) {
+            (Some(code), _) => error::reset(code),
+            (None, Some(e)) => error::lost(e),
+            (None, None) => error::stream_closed(),
+        }
     }
 }
 
@@ -492,7 +608,7 @@ impl State {
         if let Some(now) = incoming {
             self.unaccepted.push(slot, now);
         }
-        let handshake_until = incoming.and_then(|now| now.checked_add(HANDSHAKE_TIMEOUT));
+        let ends_by = incoming.and_then(|now| now.checked_add(HANDSHAKE_TIMEOUT));
         let incoming = incoming.is_some();
         if self.slots.len() <= ch.0 {
             self.slots.resize(ch.0 + 1, usize::MAX);
@@ -511,8 +627,8 @@ impl State {
             ch,
             connected: false,
             lost: None,
-            waiters: Vec::new(),
-            uni_waiters: Vec::new(),
+            waiters: Waiters::default(),
+            uni_waiters: Waiters::default(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -524,12 +640,12 @@ impl State {
             early_bi: VecDeque::new(),
             closing,
             saw_early: false,
-            handshake_until,
+            ends_by,
             given_up: false,
             armed: None,
             sending: 0,
-            flushed: Vec::new(),
-            resets: Vec::new(),
+            flushed: Waiters::default(),
+            resets: Waiters::default(),
         });
         if let Some(c) = &mut self.conns[slot] {
             // The first datagram may hold 0-RTT packets after the Initial.
@@ -757,7 +873,7 @@ impl State {
             return;
         };
         self.unaccepted.remove(i);
-        c.handshake_until = None;
+        c.ends_by = None;
         c.c.close(now, 0u32.into(), Bytes::from_static(why.as_bytes()));
         // With early data the application may have it.
         c.lose(ConnectionError::TimedOut);
@@ -785,13 +901,14 @@ impl State {
                 continue;
             }
             c.armed = None;
-            if c.handshake_until.is_some_and(|t| t <= now) {
+            if c.ends_by.is_some_and(|t| t <= now) {
                 if c.c.is_handshaking() || c.c.is_closed() {
+                    // A close that went before keeps its reason.
                     self.give_up(i, now, "the handshake took too long");
                     continue;
                 }
                 // Done, by a datagram that just came.
-                c.handshake_until = None;
+                c.ends_by = None;
             }
             if c.dirty && (c.moved || c.closing.load(Ordering::Relaxed)) {
                 // Closed since the last turn: the peer is told first. The
@@ -845,7 +962,7 @@ impl State {
         };
         #[cfg(test)]
         tests::LOOKS.with(|n| n.set(n.get() + 1));
-        let at = c.c.poll_timeout().into_iter().chain(c.handshake_until);
+        let at = c.c.poll_timeout().into_iter().chain(c.ends_by);
         let Some(at) = at.min() else {
             return;
         };
@@ -900,13 +1017,13 @@ impl State {
                             i,
                             self.closed,
                             &mut self.accepted,
-                            &mut self.accept_waker,
+                            &mut self.accept_wakers,
                             now,
                         );
                     }
                     Event::Connected => {
                         conn.connected = true;
-                        conn.handshake_until = None;
+                        conn.ends_by = None;
                         if conn.handed && !conn.queued {
                             // Taken before, in its early data.
                             self.unaccepted.remove(i);
@@ -917,7 +1034,7 @@ impl State {
                                 i,
                                 self.closed,
                                 &mut self.accepted,
-                                &mut self.accept_waker,
+                                &mut self.accept_wakers,
                                 now,
                             );
                         }
@@ -965,6 +1082,8 @@ impl State {
                     _ => {}
                 }
             }
+            let drained = conn.c.is_drained();
+            conn.tell_places();
             loop {
                 self.scratch.clear();
                 let before = conn.moving();
@@ -996,7 +1115,10 @@ impl State {
                     None => break,
                 }
             }
-            if !again {
+            // quinn-proto may end the connection while it builds a packet (a
+            // token that leaves no room for the handshake): its events say
+            // so, and no timer or datagram would ask for them.
+            if !again && conn.c.is_drained() == drained {
                 break;
             }
         }
@@ -1025,8 +1147,14 @@ impl State {
             self.free.push(i);
             return;
         }
-        if conn.incoming && conn.c.is_closed() {
-            self.unaccepted.over(i);
+        if conn.c.is_closed() {
+            if conn.refs == 0 {
+                let at = now + conn.lingers();
+                conn.ends_by = Some(conn.ends_by.map_or(at, |t| t.min(at)));
+            }
+            if conn.incoming {
+                self.unaccepted.over(i);
+            }
         }
         self.arm(i);
     }
@@ -1219,7 +1347,10 @@ async fn send(sh: Rc<Shared>, s: Send) {
     }
     // Other send errors are losses, which QUIC recovers from.
     v.clear();
-    sh.st.borrow_mut().spare.push(v);
+    let spare = &mut sh.st.borrow_mut().spare;
+    if spare.len() < SPARE_MAX {
+        spare.push(v);
+    }
 }
 
 pub(crate) fn bind(
@@ -1279,7 +1410,7 @@ pub(crate) fn bind(
             free: Vec::new(),
             dirty: Vec::new(),
             accepted: VecDeque::new(),
-            accept_waker: None,
+            accept_wakers: Waiters::default(),
             driver_waker: None,
             wake: false,
             closed: false,
@@ -1363,9 +1494,7 @@ impl Shared {
             }
             st.mark(h);
         }
-        if let Some(w) = st.accept_waker.take() {
-            w.wake();
-        }
+        wake_all(&mut st.accept_wakers);
         st.mark(usize::MAX);
     }
 
@@ -1383,7 +1512,7 @@ impl Shared {
             if st.closed {
                 return Poll::Ready(None);
             }
-            st.accept_waker = Some(cx.waker().clone());
+            add_waker(&mut st.accept_wakers, cx.waker());
             Poll::Pending
         })
         .await
@@ -1498,8 +1627,13 @@ impl Shared {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
-            if let Some(e) = &c.lost {
-                return Poll::Ready(Err(error::lost(e)));
+            // What came before the peer closed or went silent is still to
+            // be had: it may have been acknowledged.
+            match &c.lost {
+                Some(e) if open || *e == ConnectionError::LocallyClosed => {
+                    return Poll::Ready(Err(error::lost(e)));
+                }
+                _ => {}
             }
             let (id, early, counted) = if open {
                 // Opened before the handshake ends: its bytes go in 0-RTT.
@@ -1538,6 +1672,9 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
+                    if let Some(e) = &c.lost {
+                        return Poll::Ready(Err(error::lost(e)));
+                    }
                     let list = if !open && dir == Dir::Uni {
                         &mut c.uni_waiters
                     } else {
@@ -1559,6 +1696,9 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
+            if let Some(code) = c.streams.get(&id).and_then(|w| w.reset) {
+                return Poll::Ready(Err(error::reset(code)));
+            }
             let mut rs = c.c.recv_stream(id);
             let mut chunks = match rs.read(true) {
                 Ok(chunks) => chunks,
@@ -1569,7 +1709,13 @@ impl Shared {
             let out = match res {
                 Ok(Some(chunk)) => Poll::Ready(Ok(Some(chunk.bytes))),
                 Ok(None) => Poll::Ready(Ok(None)),
-                Err(ReadError::Reset(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
+                Err(ReadError::Reset(code)) => {
+                    let code = code.into_inner();
+                    if let Some(w) = c.streams.get_mut(&id) {
+                        w.reset = Some(code);
+                    }
+                    Poll::Ready(Err(error::reset(code)))
+                }
                 Err(ReadError::Blocked) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
@@ -1616,9 +1762,17 @@ impl Shared {
                 }
                 match src.write_to(&mut c.c.send_stream(id)) {
                     Ok(()) => wrote = true,
-                    Err(WriteError::Blocked) => match &c.lost {
-                        Some(e) => break Poll::Ready(Err(error::lost(e))),
-                        None => {
+                    // quinn-proto looks at the connection's limit, and at
+                    // its end, before it looks at a stop of the peer's or
+                    // at an end this side gave the stream. No room will wake
+                    // the writer of one that has ended.
+                    Err(WriteError::Blocked) => match (c.stopped(s), &c.lost) {
+                        (Ok(Some(code)), _) => break Poll::Ready(Err(error::reset(code))),
+                        (_, Some(e)) => break Poll::Ready(Err(error::lost(e))),
+                        (_, None) if c.streams.get(&id).is_some_and(|w| w.sent) => {
+                            break Poll::Ready(Err(error::stream_closed()));
+                        }
+                        (_, None) => {
                             c.streams.entry(id).or_default().write = Some(cx.waker().clone());
                             break Poll::Pending;
                         }
@@ -1626,12 +1780,7 @@ impl Shared {
                     Err(WriteError::Stopped(code)) => {
                         break Poll::Ready(Err(error::reset(code.into_inner())))
                     }
-                    Err(WriteError::ClosedStream) => {
-                        break Poll::Ready(Err(match &c.lost {
-                            Some(e) => error::lost(e),
-                            None => error::lost(&ConnectionError::LocallyClosed),
-                        }))
-                    }
+                    Err(WriteError::ClosedStream) => break Poll::Ready(Err(c.over(s))),
                 }
             };
             if wrote {
@@ -1642,27 +1791,30 @@ impl Shared {
         .await
     }
 
-    pub(crate) async fn stopped(self: &Rc<Self>, h: usize, s: Sid) -> io::Result<u64> {
+    /// `reset`: this side reset the stream, whose acknowledgement ends the
+    /// wait, too.
+    pub(crate) async fn stopped(self: &Rc<Self>, h: usize, s: Sid, reset: bool) -> io::Result<u64> {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(qid(s)).stopped() {
-                Ok(Some(code)) => Poll::Ready(Ok(code.into_inner())),
+            match c.stopped(s) {
+                Ok(Some(code)) => Poll::Ready(Ok(code)),
                 Ok(None) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
-                        // `StreamEvent::Stopped` wakes the writer.
+                        // `StreamEvent::Stopped` wakes the writer, but says
+                        // nothing of a stream that was reset.
                         c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
+                        if reset {
+                            add_waker(&mut c.resets, cx.waker());
+                        }
                         Poll::Pending
                     }
                 },
-                Err(_) => Poll::Ready(Err(match &c.lost {
-                    Some(e) => error::lost(e),
-                    None => error::lost(&ConnectionError::LocallyClosed),
-                })),
+                Err(_) => Poll::Ready(Err(c.over(s))),
             }
         })
         .await
@@ -1682,11 +1834,20 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match c.c.send_stream(qid(s)).stopped() {
-                // A finished stream is let go once all of it is acknowledged.
-                Err(_) if c.lost.is_none() => Poll::Ready(Ok(())),
-                Ok(Some(code)) => Poll::Ready(Err(error::reset(code.into_inner()))),
-                Ok(None) if c.lost.is_none() => {
+            // The peer's stop does not end the wait for a reset, and its code
+            // is kept after the stream is over.
+            let owed = if reset {
+                c.c.send_stream(qid(s)).stopped().map(|_| None)
+            } else {
+                c.stopped(s)
+            };
+            match (owed, &c.lost) {
+                (Ok(Some(code)), _) => Poll::Ready(Err(error::reset(code))),
+                // A finished stream is let go once all of it is acknowledged,
+                // which the end of the connection does not take back.
+                (Err(_), _) => Poll::Ready(Ok(())),
+                (Ok(_), Some(e)) => Poll::Ready(Err(error::lost(e))),
+                (Ok(_), None) => {
                     if reset {
                         add_waker(&mut c.resets, cx.waker());
                     } else {
@@ -1695,10 +1856,6 @@ impl Shared {
                     }
                     Poll::Pending
                 }
-                _ => Poll::Ready(Err(match &c.lost {
-                    Some(e) => error::lost(e),
-                    None => error::lost(&ConnectionError::LocallyClosed),
-                })),
             }
         })
         .await
@@ -1710,13 +1867,23 @@ impl Shared {
         if c.stale(s) {
             return Err(error::early_rejected());
         }
-        let r = c.c.send_stream(qid(s)).finish();
-        st.mark(h);
-        r.map_err(|e| match e {
+        let mut send = c.c.send_stream(qid(s));
+        let r = match send.finish() {
+            Ok(()) => Ok(()),
             // The peer asked to stop sending: its code, as `write` gives it.
-            quinn_proto::FinishError::Stopped(code) => error::reset(code.into_inner()),
-            quinn_proto::FinishError::ClosedStream => error::lost(&ConnectionError::LocallyClosed),
-        })
+            // The stream is over with the reset that is owed for it
+            // (RFC 9000, section 3.5) and not before: the peer would never
+            // get its place back.
+            Err(quinn_proto::FinishError::Stopped(code)) => {
+                let _ = send.reset(code);
+                let code = code.into_inner();
+                c.streams.entry(qid(s)).or_default().stopped = Some(code);
+                Err(error::reset(code))
+            }
+            Err(quinn_proto::FinishError::ClosedStream) => Err(c.over(s)),
+        };
+        st.mark(h);
+        r
     }
 
     pub(crate) fn set_priority(&self, h: usize, s: Sid, priority: i32) {
@@ -1752,6 +1919,9 @@ impl Shared {
         let c = st.conn(h);
         if !c.stale(s) {
             c.sending -= 1;
+            if let Some(w) = c.streams.get_mut(&qid(s)) {
+                w.sent = true;
+            }
         }
     }
 
@@ -1773,7 +1943,11 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
+            let stopped = c.stopped(s).ok().flatten();
             let _ = c.c.send_stream(qid(s)).reset(code.into());
+            if let Some(w) = c.streams.get_mut(&qid(s)) {
+                w.stopped = stopped;
+            }
         }
         st.mark(h);
     }
@@ -1791,6 +1965,13 @@ impl Shared {
             if !matches!(rs.received_reset(), Ok(Some(_))) {
                 let _ = rs.stop(code.into());
             }
+            // The same goes for one the peer has finished: quinn-proto lets
+            // go of it, but gives its place back only with the next packet
+            // or read. The limit it has, set again, makes it look.
+            let dir = qid(s).dir();
+            let places = c.c.max_concurrent_streams(dir).try_into();
+            let places = places.expect("a limit it was given");
+            c.c.set_max_concurrent_streams(dir, places);
         }
         st.mark(h);
     }
@@ -2036,7 +2217,7 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waker};
+    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waiters, Waker, ASK_AFTER};
     use crate::crypto::forger::{Forger, Frames};
     use quinn_proto::crypto::rustls::QuicClientConfig;
     use std::cell::Cell;
@@ -2190,7 +2371,7 @@ mod tests {
         }
         let a = Waker::from(Arc::new(Task));
         let b = Waker::from(Arc::new(Task));
-        let mut list = Vec::new();
+        let mut list = Waiters::default();
         for _ in 0..100 {
             add_waker(&mut list, &a);
         }
@@ -2198,6 +2379,64 @@ mod tests {
         add_waker(&mut list, &b);
         add_waker(&mut list, &b);
         assert_eq!(list.len(), 2);
+        // Many of them, in turns: the list stays within twice their number,
+        // and has all of them, the first first.
+        let tasks: Vec<_> = (0..20).map(|_| Waker::from(Arc::new(Task))).collect();
+        let mut list = Waiters::default();
+        for w in tasks.iter().cycle().take(2000) {
+            add_waker(&mut list, w);
+        }
+        assert!(list.len() <= 2 * tasks.len(), "{}", list.len());
+        for (kept, w) in list.list.iter().zip(&tasks) {
+            assert!(kept.will_wake(w));
+        }
+    }
+
+    /// What a list of [`Waiters`] keeps of tasks that are over, each of which
+    /// waited once, is bounded; those that still wait are woken for it, but
+    /// not again and again.
+    #[test]
+    fn tasks_that_are_over_do_not_pile_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Task(AtomicUsize);
+        impl std::task::Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut list = Waiters::default();
+        // They wait for good, and ask again when they are woken.
+        let waiting: Vec<Arc<Task>> = (0..100).map(|_| Arc::default()).collect();
+        let mut woken = vec![0; waiting.len()];
+        let mut over = Vec::new();
+        for round in 0..10_000 {
+            for (task, was) in waiting.iter().zip(&mut woken) {
+                let is = task.0.load(Ordering::Relaxed);
+                if is > *was || round == 0 {
+                    *was = is;
+                    add_waker(&mut list, &task.clone().into());
+                }
+            }
+            let task = Arc::<Task>::default();
+            over.push(Arc::downgrade(&task));
+            add_waker(&mut list, &task.into());
+            // A hundred of them a second.
+            if round % 100 == 99 {
+                list.asked = list.asked.and_then(|at| at.checked_sub(ASK_AFTER));
+            }
+        }
+        let kept = over.iter().filter(|t| t.strong_count() > 0).count();
+        assert!(kept <= 400, "{kept} of {} tasks kept", over.len());
+        for (n, task) in waiting.iter().enumerate() {
+            let w = Waker::from(task.clone());
+            assert!(
+                list.list.iter().any(|k| k.will_wake(&w)),
+                "the {n}th is not there"
+            );
+        }
+        assert!(woken.iter().all(|&n| n <= 100), "{woken:?}");
     }
 
     /// A server on this worker with `places`, and a client's configuration
@@ -2215,6 +2454,27 @@ mod tests {
 
     fn server_at(addr: SocketAddr, sc: &crate::ServerConfig) -> Rc<Shared> {
         super::bind(addr, Some(sc)).unwrap()
+    }
+
+    /// A burst to many clients at once leaves a few buffers behind, not all
+    /// that it took.
+    #[test]
+    fn a_burst_leaves_few_spare_buffers() {
+        giong::block_on(async {
+            let (sh, _) = server_with(1);
+            let to = sh.sock.local_addr().unwrap();
+            for _ in 0..2 * super::SPARE_MAX {
+                let one = super::Send {
+                    data: vec![0; 1200],
+                    to,
+                    segment: 0,
+                    ecn: 0,
+                    src: None,
+                };
+                super::send(sh.clone(), one).await;
+            }
+            assert_eq!(sh.st.borrow().spare.len(), super::SPARE_MAX);
+        });
     }
 
     /// A client without a socket: its packets are given to the server by
@@ -2440,6 +2700,38 @@ mod tests {
                 peer.is_answered(&sh, now);
             }
             assert_eq!(sh.remote_addr(0), next);
+        });
+    }
+
+    /// A stream that is stopped after the peer has ended it gives its place
+    /// back at once: a peer that waits for it with nothing under way sends
+    /// nothing that would have quinn-proto look.
+    #[test]
+    fn a_stopped_stream_gives_its_place_back() {
+        giong::block_on(async {
+            let (server_tls, client_tls) = tls();
+            let one = crate::TransportConfig::default().max_streams(1, 1);
+            let sc = crate::ServerConfig::new(server_tls).unwrap().transport(one);
+            let cc = crate::ClientConfig::new(client_tls).unwrap();
+            let sh = server_at("127.0.0.1:0".parse().unwrap(), &sc);
+            let mut peer = Peer::new(&sh, &cc, "203.0.113.66:1");
+            peer.starts(&sh);
+            let now = Instant::now();
+            let id = peer.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            peer.c.send_stream(id).write(b"unread").unwrap();
+            peer.c.send_stream(id).finish().unwrap();
+            for _ in 0..4 {
+                peer.send(&sh);
+                peer.is_answered(&sh, now);
+            }
+            let s = crate::engine::Sid {
+                id: id.into(),
+                epoch: 0,
+                early: false,
+            };
+            sh.stop(0, s, 0);
+            peer.is_answered(&sh, now);
+            assert!(peer.c.streams().open(quinn_proto::Dir::Uni).is_some());
         });
     }
 
@@ -2827,6 +3119,25 @@ mod tests {
         });
     }
 
+    /// The server closes the connection while it waits for an answer from
+    /// the forged address, where the end of it then goes without a
+    /// PATH_CHALLENGE. The client has sent the answer to one it never got.
+    #[test]
+    fn the_end_of_a_connection_does_not_prove_an_address() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, forged) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            let now = peer.now();
+            peer.probes(&sh, id, home);
+            unheard(&sh, now, [home]);
+            peer.says(&sh, id, forged);
+            sh.close_conn(0, 0, b"");
+            assert_eq!(unheard(&sh, now, [forged]), [1]);
+            assert_eq!(sh.remote_addr(0), home);
+        });
+    }
+
     /// A client that resumes sends its 0-RTT data as from elsewhere: until
     /// the handshake is over a connection has the address it began from.
     #[test]
@@ -2962,6 +3273,57 @@ mod tests {
         );
     }
 
+    /// A server had much to send, and nobody has a hand on the connection
+    /// any more when either side closes it. What it keeps for a client that
+    /// takes long to answer is gone after five seconds.
+    #[test]
+    fn a_closed_connection_does_not_stay_as_long_as_the_client_says() {
+        for by_the_client in [false, true] {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                // Its answers take 20 seconds.
+                let down = {
+                    let mut st = sh.st.borrow_mut();
+                    st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap()
+                };
+                for _ in 0..12 {
+                    let mut st = sh.st.borrow_mut();
+                    st.conn(0).c.send_stream(down).write(&[1; 3000]).unwrap();
+                    st.mark(0);
+                    drop(st);
+                    peer.is_answered(&sh, peer.now());
+                    peer.still = Some(peer.now() + Duration::from_secs(20));
+                    peer.says(&sh, id, peer.from);
+                }
+                let now = peer.now();
+                assert!(sh.st.borrow_mut().conn(0).c.rtt() > Duration::from_secs(5));
+                let h = sh.accept().await.unwrap();
+                sh.st.borrow_mut().process(now);
+                let nothing = bytes::Bytes::new();
+                if by_the_client {
+                    peer.c.close(now, 7u32.into(), nothing);
+                    peer.send(&sh);
+                } else {
+                    // As `release` does, by this clock.
+                    sh.st
+                        .borrow_mut()
+                        .conn(h)
+                        .c
+                        .close(now, 7u32.into(), nothing);
+                }
+                sh.release(h);
+                let held = |ms| {
+                    let mut st = sh.st.borrow_mut();
+                    st.process(now + Duration::from_millis(ms));
+                    st.conns.iter().flatten().count()
+                };
+                assert_eq!([0, 4900, 5100, 5200].map(held), [1, 1, 0, 0]);
+                assert_eq!(sh.st.borrow().ep.open_connections(), 0);
+            });
+        }
+    }
+
     /// The first flight of a client that sends nothing more reaches `sh`.
     fn first_flight(sh: &Shared, cc: &crate::ClientConfig, from: &str) {
         Peer::new(sh, cc, from).send(sh);
@@ -2991,6 +3353,41 @@ mod tests {
         assert!(st.conns.iter().flatten().count() <= st.places);
         assert!(st.ep.open_connections() <= st.places);
         conn
+    }
+
+    /// A token goes in every Initial packet of the client, beside its
+    /// handshake. In a Retry, which anyone who sees the client's first
+    /// packet can make, one that leaves no room ends the attempt at once.
+    /// One that a server gave for the next connection is not used then.
+    #[test]
+    fn a_token_too_long_to_send_does_not_hang_a_connect() {
+        use crate::native::packet;
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let long = Duration::from_secs(10);
+            for len in [1143, 1200] {
+                let wire = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let to = wire.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0; 2048];
+                    let (n, from) = wire.recv_from(&mut buf).unwrap();
+                    let h = packet::parse(&buf[..n], 8).unwrap();
+                    let (mut retry, token) = ([0; 2048], vec![7; len]);
+                    let n = packet::write_retry(&mut retry, h.scid, &[9; 8], h.dcid, &token);
+                    wire.send_to(&retry[..n.unwrap()], from).unwrap();
+                });
+                let r = giong::time::timeout(long, client.connect(to, "localhost", &cc)).await;
+                let e = r.expect("still waits").err().expect("no connection");
+                assert!(e.to_string().contains("packet space"), "{len}: {e}");
+            }
+            for len in [512, 513, 1200] {
+                quinn_proto::TokenStore::insert(&*cc.tokens, "localhost", vec![7; len].into());
+                let to = sh.local_addr().unwrap();
+                let r = giong::time::timeout(long, client.connect(to, "localhost", &cc)).await;
+                r.expect("still waits").expect("a connection");
+            }
+        });
     }
 
     /// Clients that never finish their handshakes hold every place. One
