@@ -33,7 +33,9 @@ impl DeadlineAt {
     pub(crate) fn new(at: Instant) -> Self {
         let (base, base_ns) = clock_base();
         // Instants before the base cannot be deadlines still to come.
-        let ns = base_ns.saturating_add(at.saturating_duration_since(base).as_nanos() as u64);
+        let away = at.saturating_duration_since(base).as_nanos();
+        // Nor do those past the clock's 584 years wrap around into the past.
+        let ns = base_ns.saturating_add(u64::try_from(away).unwrap_or(u64::MAX));
         Self {
             at,
             sec: ns / 1_000_000_000,
@@ -244,6 +246,32 @@ impl Snapshot {
             f()
         } else {
             with_frame(Frame::Many(&self.locals), f)
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A deadline too far for the kernel's clock in nanoseconds is as far
+    /// as that goes, not a time that wrapped into the past (which would cut
+    /// every operation under it as soon as it started).
+    #[test]
+    fn a_deadline_centuries_away_does_not_wrap() {
+        let near = DeadlineAt::new(Instant::now());
+        for secs in [1 << 34, 1 << 40, 1 << 55, 1 << 60, 1 << 62] {
+            let Some(at) = Instant::now().checked_add(Duration::from_secs(secs)) else {
+                continue;
+            };
+            let far = DeadlineAt::new(at);
+            assert!(
+                far.sec >= near.sec + (1 << 33),
+                "{secs} s away became {} s (now: {} s)",
+                far.sec,
+                near.sec
+            );
         }
     }
 }
