@@ -767,6 +767,29 @@ codes! {
     /// for a handshake: it exited, was killed, or did not answer in time. The
     /// handshake failed.
     KeyProcessLost = 2031, BrokenPipe, "the key process stopped answering";
+    /// giong-http's `acme` client cannot start or go on as configured: a
+    /// name that cannot have a certificate, terms of service not agreed to,
+    /// or a state directory that cannot be used.
+    AcmeConfig = 2040, InvalidInput, "automatic certificates cannot work as configured";
+    /// The certificate authority could not be reached, or could not answer.
+    /// The certificate in use stays in use, and the order is tried again.
+    AcmeUnreachable = 2041, NotConnected, "the certificate authority cannot be reached";
+    /// The certificate authority refused an order, or answered something
+    /// that is not ACME.
+    AcmeRefused = 2042, PermissionDenied, "the certificate authority refused";
+    /// The certificate authority connected to a name on port 443 and did not
+    /// find this server there.
+    AcmeNotValidated = 2043, PermissionDenied, "the certificate authority could not check a name";
+    /// A client connected to a server whose certificates come from an ACME
+    /// authority (giong-http's `acme` feature) before the first one was
+    /// issued. The handshake was refused.
+    AcmeNoCertificate = 2044, NotConnected, "no certificate has been issued yet";
+    /// This connection was the certificate authority checking a name of the
+    /// server (TLS-ALPN-01). It has been answered and carries no data.
+    AcmeCheck = 2045, ConnectionAborted, "a check by the certificate authority";
+    /// A certificate has less than a sixth of its life left, and the
+    /// attempts to renew it fail.
+    AcmeExpiring = 2046, Other, "a certificate is about to expire and cannot be renewed";
 
     // ---------------------------------------------------- giong-postgres
     /// The configuration or connection URL is not valid.

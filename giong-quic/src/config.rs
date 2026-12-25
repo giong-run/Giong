@@ -1,7 +1,9 @@
 //! Configuration, independent of the engine underneath.
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls_pki_types::pem::PemObject;
@@ -147,6 +149,49 @@ impl TransportConfig {
     }
 }
 
+/// What stateless resets are made with, one for a configuration and its
+/// clones.
+#[derive(Clone)]
+pub(crate) struct ResetSecret {
+    key: [u8; 32],
+    /// The addresses endpoints were bound to with it, each with how many
+    /// came before it.
+    addresses: Arc<Mutex<HashMap<SocketAddr, u32>>>,
+}
+
+impl ResetSecret {
+    fn new(key: [u8; 32]) -> ResetSecret {
+        ResetSecret {
+            key,
+            addresses: Arc::default(),
+        }
+    }
+
+    /// The key of the endpoints bound to `at`. Not the same for every
+    /// address: who sees a client's packets could send one to an endpoint
+    /// at another address, which does not know the connection, and would
+    /// get the token that ends it (RFC 9000, section 21.11). The first
+    /// address has the key as it is, the others one each by their order:
+    /// servers that share the key bind the same addresses in the eyes of
+    /// their clients, but each may have its own behind a load balancer.
+    pub(crate) fn at(&self, at: SocketAddr) -> [u8; 32] {
+        let mut addresses = self.addresses.lock().unwrap_or_else(|e| e.into_inner());
+        let next = addresses.len() as u32;
+        let nth = *addresses.entry(at).or_insert(next);
+        if nth == 0 {
+            return self.key;
+        }
+        // Longer than a connection ID can be: a token, which is made of one
+        // with the same function, never tells a part of a key.
+        let mut name = *b"giong-quic: stateless resets of address \0\0\0\0";
+        let at = name.len() - 4;
+        name[at..].copy_from_slice(&nth.to_be_bytes());
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        let tag = ring::hmac::sign(&key, &name);
+        tag.as_ref().try_into().expect("SHA-256 gives 32 bytes")
+    }
+}
+
 /// What a server endpoint needs: its TLS 1.3 configuration (certificate,
 /// ALPN protocols) and transport settings.
 #[derive(Clone)]
@@ -154,7 +199,7 @@ pub struct ServerConfig {
     pub(crate) tls: Arc<rustls::ServerConfig>,
     pub(crate) transport: TransportConfig,
     pub(crate) early_data: bool,
-    pub(crate) reset_key: [u8; 32],
+    pub(crate) reset_key: ResetSecret,
     /// The secret address validation tokens (Retry, NEW_TOKEN) are made
     /// with: one for every endpoint built from this configuration, so that
     /// a token one worker gave is good on another.
@@ -249,7 +294,7 @@ impl ServerConfig {
             tls: Arc::new(tls),
             transport: TransportConfig::default(),
             early_data: false,
-            reset_key,
+            reset_key: ResetSecret::new(reset_key),
             token_key: Arc::new(token_key),
             #[cfg(feature = "unstable-native-quic")]
             token_log: Arc::default(),
@@ -308,8 +353,17 @@ impl ServerConfig {
     /// by every endpoint built from this configuration (one per worker).
     /// Give the same key to the servers behind one address and across
     /// restarts, and keep it secret: who has it can end connections.
+    ///
+    /// Endpoints of one configuration at several addresses (IPv4 and IPv6,
+    /// say) do not reset each other's connections: those at the first
+    /// address bound use the key as it is, those at each further one a key
+    /// made from it and from how many came before. Bind them in the same
+    /// order on every server and after a restart. Two configurations know
+    /// nothing of each other: give those for different addresses different
+    /// keys, or who sees the packets of a client of one can have the other
+    /// end its connection.
     pub fn stateless_reset_key(mut self, key: [u8; 32]) -> Self {
-        self.reset_key = key;
+        self.reset_key = ResetSecret::new(key);
         self
     }
 
@@ -497,4 +551,27 @@ pub(crate) fn no_alpn_client() -> io::Error {
         "name the protocol the server speaks with ClientConfig::alpn, for example \
          &[b\"h3\"].",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResetSecret;
+
+    /// The second address has its own key, and the same one on another
+    /// server or after a restart that binds as many addresses in the same
+    /// order, whichever they are there.
+    #[test]
+    fn each_address_has_a_reset_key_by_its_order() {
+        let at = |s: &str| s.parse().unwrap();
+        let one = ResetSecret::new([7; 32]);
+        assert_eq!(one.at(at("10.0.0.1:443")), [7; 32]);
+        let second = one.clone().at(at("[2001:db8::1]:443"));
+        let third = one.at(at("10.0.0.1:8443"));
+        assert!(second != [7; 32] && third != [7; 32] && second != third);
+        assert_eq!(one.at(at("10.0.0.1:443")), [7; 32]);
+        assert_eq!(one.at(at("[2001:db8::1]:443")), second);
+        let other = ResetSecret::new([7; 32]);
+        assert_eq!(other.at(at("10.0.0.2:443")), [7; 32]);
+        assert_eq!(other.at(at("[2001:db8::2]:443")), second);
+    }
 }

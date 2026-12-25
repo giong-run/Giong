@@ -107,8 +107,8 @@ together with the verification that needed no extra hardware.
 - [x] Verify the declared minimum Rust version in CI (1.80, libraries).
 - [x] Exercise the ring setup fallbacks by forcing them on a new kernel
       (`GIONG_RING_TIER`).
-- [x] Compare against Monoio and Glommio on one core over loopback (see the README).
-- [x] A first two-core measurement (the load generator is the limit; see the README).
+- [x] Compare against Monoio and Glommio on one core over loopback (see docs/BENCHMARKS.md).
+- [x] A first two-core measurement (the load generator is the limit; see docs/BENCHMARKS.md).
 - [x] Fuzz-style tests for the HTTP parser: 500,000 random inputs for the request parser
       and the chunked decoder in `giong-http`.
 
@@ -118,7 +118,7 @@ The numbers so far come from a 4-vCPU virtual machine over loopback. Before addi
 features, find out what is actually true.
 
 - [x] Benchmark on a multi-core machine: 1 to 10 workers on a 14-core i5-13500 under WSL2,
-      over loopback (see the README). The load generator on a separate host and a
+      over loopback (see docs/BENCHMARKS.md). The load generator on a separate host and a
       physical network card move to 0.5.
 - [x] Measure throughput from 1 to N workers with `bench/workers.sh`. Under WSL2 the
       one-worker baseline is unreliable, so scaling efficiency still needs bare metal
@@ -248,7 +248,7 @@ the repository, and a benchmark of it against the same API on axum.
 - [x] Carried over from 0.3 and 0.4: `bench/workers.sh` on bare-metal Linux with the
       load generator on a second machine: two EPYC 4345P (8 cores) over 25 GbE, 1 to 16
       workers, with Monoio, Glommio and Tokio
-      ([results](bench/results/bare-metal-epyc-4345p/); see the README).
+      ([results](bench/results/bare-metal-epyc-4345p/); see docs/BENCHMARKS.md).
 - [x] HTTP/2 in `giong-http`'s server, over TLS with ALPN and over plain TCP with prior
       knowledge, for the same handlers (`giong-web` included). Hardened against rapid reset,
       frame and CONTINUATION floods, HPACK bombs and readers that stall, with coded errors
@@ -602,6 +602,9 @@ handlers.
 - [ ] Automatic HTTPS: certificates from Let's Encrypt or any ACME server (RFC 8555,
       TLS-ALPN-01), renewed in the background, and one call that serves HTTP/1.1, HTTP/2
       and HTTP/3 for a domain. Tested against Pebble, Let's Encrypt's test server.
+      *Status (after 1.6.37):* `giong_http::acme` (feature `acme`) gets and renews
+      certificates for HTTP/1.1 and HTTP/2, with ACME Renewal Information (RFC 9773), and
+      Pebble runs in CI. HTTP/3 is left: its server takes its certificate once.
 - [ ] Tested with h3spec, the QUIC interop runner and browsers (Chromium and Firefox in
       CI), with packet loss and reordering injected; benchmarked on bare metal against
       HTTP/2 on giong and against quinn with h3 on Tokio.
@@ -654,7 +657,7 @@ Windows is published with its method.
 
 Hardware, memory above all, is expensive, so a service should carry heavy load on a small
 machine and never fall over for lack of memory. giong already spends 5 to 10 times less
-memory per idle connection than Tokio and Go (see the README); what no Rust runtime offers
+memory per idle connection than Tokio and Go (see docs/BENCHMARKS.md); what no Rust runtime offers
 is a memory limit it keeps whatever clients do. Like the releases above, this one breaks nothing:
 everything is opt-in, and code written for 1.0 behaves as before. It stays a runtime
 feature: the limit and its ledger live in `giong`, and the protocol crates charge what they

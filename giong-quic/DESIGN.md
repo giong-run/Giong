@@ -64,7 +64,10 @@ win and GSO/GRO either way.
 - **Routing after migration.** When a client's address changes (NAT
   rebinding, Wi-Fi to cellular), its packets may hash to another worker.
   Every connection ID a giong server issues names its worker
-  (`native::cid`, QUIC-LB style: 8 bytes, worker index in bytes 1-2). Step
+  (`native::cid`, QUIC-LB style: 8 bytes, worker index in bytes 1-2), and
+  which of the worker's endpoints on the address issued it (6 bits of byte
+  0): a service that binds its new endpoint before it drops the old has
+  two, and the kernel gives each packets of the other's clients. Step
   one: the receiving worker forwards the datagram to the owner over a
   cross-worker queue (done, `src/route.rs`). Step two, only
   with a benchmark: a `SO_REUSEPORT` eBPF program reads the same bytes and
@@ -140,11 +143,14 @@ Done on the branch:
 - giong-quic API on quinn-proto: own client and server, quinn interop test,
   GRO/GSO/ECN used when available.
 - Routing after migration, step one: the connection IDs of every endpoint
-  name its worker (`route::WorkerCids`), and a server endpoint passes a
-  short-header packet of another worker's connection on to that worker's
-  endpoint over a bounded queue (`src/route.rs`; a full queue drops, an
-  unknown worker is answered here). `tests/route.rs`: four workers and a
-  client seen at twelve addresses keep one connection on one worker.
+  name it (`route::HomeCids`), and a server endpoint passes a packet of
+  another one's connection on to it over a bounded queue (`src/route.rs`;
+  a full queue drops, one for an endpoint that is gone is answered here).
+  A closed endpoint, whose socket receives until its last connection has
+  ended, passes new clients on to an open one, also those that got a Retry
+  from it if both have the token key of one configuration.
+  `tests/route.rs`: four workers and a client seen at twelve addresses
+  keep one connection on one worker.
 - Native: varints (RFC 9000 A.1 examples), packet numbers (A.2, A.3),
   headers for v1 and v2, in-place seal/open checked byte for byte against
   the RFC 9369 server Initial, worker-routable connection IDs; fuzz target
@@ -375,8 +381,8 @@ Done on the branch:
 
 - Native endpoint (done):
   - `native::endpoint`, without I/O like the connection: datagrams are
-    routed by Destination Connection ID (ours name the worker, as
-    quinn-proto's do through `route::WorkerCids`), and a client's
+    routed by Destination Connection ID (ours name the endpoint, as
+    quinn-proto's do through `route::HomeCids`), and a client's
     Initial is routed by the ID it chose until the handshake ends. A
     first Initial of 1,200 bytes or more makes a connection, draws a
     Retry once `retry_above` connections wait to be accepted, or a

@@ -2909,6 +2909,134 @@ The private key lives in a separate process, which signs each full handshake for
 
 [All error codes](README.md)
 "#),
+    (2040, r#"# GIONG-E2040: automatic certificates cannot work as configured
+
+Raised by giong-http's `acme` feature, by `Acme::start`; later, if the state directory stops working, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeConfig`.
+
+## What happened
+
+One of these, which the message names:
+
+- A name that cannot have a certificate from ACME: a wildcard, an IP address, a name of one label (`localhost`), a URL, or a name with letters outside ASCII.
+- `Acme::agree_to_terms` was not called.
+- The directory URL is not `https`, or the HMAC key given to `Acme::external_account` is not base64url.
+- The state directory cannot be created, read or written.
+
+## How to fix it
+
+- List the names one by one, as clients type them: `www.example.com`. Other scripts go in their `xn--` form. A wildcard needs changes to DNS records, which this client does not make.
+- Read the authority's terms and call `Acme::agree_to_terms`.
+- Give `Acme::new` a directory that the server's user owns, on a disk with room. In a container with a read-only root, mount a volume there.
+
+[All error codes](README.md)
+"#),
+    (2041, r#"# GIONG-E2041: the certificate authority cannot be reached
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeUnreachable`.
+
+## What happened
+
+An order for a certificate stopped because the authority did not answer: no connection, a TLS error, a status of 500 or more, or an order that did not finish in five minutes. The certificate in use stays in use. The next attempt comes after 1, 10 and 100 minutes, then daily, or when the authority's `Retry-After` says.
+
+## How to fix it
+
+- An outage of the authority passes by itself: a renewal starts weeks before the old certificate expires.
+- Otherwise open an HTTPS connection to the directory URL from the server's machine or container (`curl` will do). What stops it is usually an egress firewall, DNS, a proxy, or a clock that is wrong.
+- For an authority of your own, trust its certificate with `Acme::tls`.
+
+[All error codes](README.md)
+"#),
+    (2042, r#"# GIONG-E2042: the certificate authority refused
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeRefused`.
+
+## What happened
+
+The authority answered an order with an error, and the message has its words. A certificate in use stays in use, and the order is tried again later. Common ones:
+
+- `rateLimited`: too many certificates or failed attempts. Let's Encrypt issues five certificates for the same names in a week, except for renewals it advised itself.
+- `caa`: a CAA record of the domain does not allow this authority.
+- `rejectedIdentifier`: the authority issues no certificates for this name.
+- `externalAccountRequired`, or a message that asks for `Acme::external_account`: the authority serves known customers only.
+- An answer that is not ACME: the directory URL leads somewhere else.
+
+## How to fix it
+
+- Do what the authority's message says. For a rate limit, wait: the next attempt keeps to its `Retry-After`.
+- Keep the state directory from one start to the next (in a container, on a volume). Without it every start orders a new certificate, which is how most limits are reached.
+- Try a new configuration with `LETS_ENCRYPT_STAGING` first, whose limits are far higher.
+
+[All error codes](README.md)
+"#),
+    (2043, r#"# GIONG-E2043: the certificate authority could not check a name
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeNotValidated`.
+
+## What happened
+
+Before it issues a certificate, the authority connects to each name on port 443 and offers the protocol `acme-tls/1` (the TLS-ALPN-01 challenge). It did not get this server's answer. The message has the name and what the authority saw.
+
+## How to fix it
+
+- `dig A name` and `dig AAAA name` must give addresses of this server only. A forgotten AAAA record is a common cause: authorities prefer IPv6.
+- Port 443 of those addresses must reach the server from the whole internet, as raw TCP. An authority checks from several places, so an allow list or a geographic block fails.
+- Nothing in front may end TLS. A CDN or a load balancer in HTTPS mode answers the check itself. Use its TCP mode, or let it have the certificate.
+- Several machines behind one address must share the state directory, or the check reaches one that does not know the answer.
+- The server must be accepting connections, with an acceptor made from `Renewer::certificates`.
+
+Let's Encrypt allows five failed checks of a name in an hour. giong stays below that by itself.
+
+[All error codes](README.md)
+"#),
+    (2044, r#"# GIONG-E2044: no certificate has been issued yet
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeNoCertificate`.
+
+## What happened
+
+A client connected before the first certificate was issued. The server has nothing to prove its name with, so it refused the handshake. The client sees a TLS alert, not a self-signed certificate it would have to be told to trust.
+
+This happens in the first seconds of a server's first start. Later starts read the certificate from the state directory. The authority's own check is answered during this time: it needs no certificate.
+
+## How to fix it
+
+- Wait for `Renewer::ready` before announcing the server (a load balancer's health check, a DNS change).
+- If it lasts, no certificate is being issued. `Renewer::status` has the last error, and stderr a line for each failed attempt.
+- Keep the state directory on storage that outlives the container. Without it, every start waits for a new certificate.
+
+[All error codes](README.md)
+"#),
+    (2045, r#"# GIONG-E2045: a check by the certificate authority
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeCheck`.
+
+## What happened
+
+Nothing is wrong. The authority connected to see that this server answers for the name it asked a certificate for (TLS-ALPN-01, RFC 8737). giong-tls answered during the handshake and closed the connection, which never carries data, so there is no stream to return. An authority usually connects several times for each name, from several places.
+
+## How to fix it
+
+- Go on accepting, as after any failed handshake. `giong_http::Server::serve_tls` does.
+- A server that calls `accept` itself and logs its errors can leave this code out.
+
+[All error codes](README.md)
+"#),
+    (2046, r#"# GIONG-E2046: a certificate is about to expire and cannot be renewed
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeExpiring`.
+
+## What happened
+
+A certificate has less than a sixth of its life left, and the attempts to renew it have failed. The message has the hours left, or says that it has expired, and the last error, which is one of [E2040](E2040.md) to [E2043](E2043.md). The certificate is still served. Once it expires, clients refuse the server.
+
+## How to fix it
+
+- Do what the page of the last error says. The next attempt comes by itself; starting the server again brings it forward to at most 12 minutes after the last one.
+- If the authority is down for long, use another one: change the directory URL given to `Acme::new`. The old certificate is served until the new one arrives.
+- Set an alert on this code in the logs, or on `failures` in `Renewer::status`.
+
+[All error codes](README.md)
+"#),
     (3001, r#"# GIONG-E3001: invalid PostgreSQL configuration
 
 Raised by giong-postgres, building a `Config` or parsing a URL. In code: `giong::error::Code::PostgresConfig`.

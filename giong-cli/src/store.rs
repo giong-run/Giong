@@ -262,7 +262,10 @@ mod lock {
     /// process did not just hold (a cargo build's) is reported at once.
     pub(super) const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
-    /// The locks this process let go of in the last [`SETTLE`], by path.
+    /// The locks this process let go of in the last [`SETTLE`], by canonical
+    /// path: the same file is reached as a user names it and as the store's
+    /// registry does, and on macOS even the temporary directory is behind a
+    /// symlink (#1160).
     #[cfg_attr(not(giong_file_lock), allow(dead_code))]
     static RELEASED: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Instant)>> =
         std::sync::Mutex::new(Vec::new());
@@ -312,15 +315,11 @@ mod lock {
             .open(path)?;
         #[cfg(giong_file_lock)]
         {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             loop {
                 match file.try_lock() {
-                    Ok(()) => {
-                        return Ok(Some(Held {
-                            _file: file,
-                            path: path.to_path_buf(),
-                        }))
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => match settles_by(path) {
+                    Ok(()) => return Ok(Some(Held { _file: file, path })),
+                    Err(std::fs::TryLockError::WouldBlock) => match settles_by(&path) {
                         Some(by) if std::time::Instant::now() < by => {
                             std::thread::sleep(std::time::Duration::from_millis(2));
                         }
@@ -1829,11 +1828,9 @@ mod tests {
         d
     }
 
-    #[test]
-    fn a_lock_let_go_of_is_not_read_as_held_while_a_copy_of_it_closes() {
-        if !lock::AVAILABLE {
-            return;
-        }
+    /// Lets go of a lock taken as `taken` while a copy of its descriptor is
+    /// open for a moment longer, and tries it as `tried`: it must be free.
+    fn is_free_once_a_copy_closes(taken: &Path, tried: &Path) {
         // A process being started holds a copy of the descriptor, and with
         // it the lock, until its program runs (#535); a copy made here
         // stands in for it.
@@ -1843,12 +1840,9 @@ mod tests {
         // reported as held. Such a round proves nothing and is tried again;
         // a round whose copy closed well inside the window must find the
         // lock free.
-        let t = temp("settle");
-        let path = t.join(".cargo-build-lock");
-        fs::write(&path, "").unwrap();
         let mut late = Vec::new();
         while late.len() < 5 {
-            let held = lock::try_exclusive(&path, false).unwrap().unwrap();
+            let held = lock::try_exclusive(taken, false).unwrap().unwrap();
             let copy = held.file().try_clone().unwrap();
             drop(held);
             let released = std::time::Instant::now();
@@ -1857,10 +1851,10 @@ mod tests {
                 drop(copy);
                 std::time::Instant::now()
             });
-            let got = lock::try_exclusive(&path, false).unwrap();
+            let got = lock::try_exclusive(tried, false).unwrap();
             let closed_after = closer.join().unwrap() - released;
             if got.is_some() {
-                break;
+                return;
             }
             assert!(
                 closed_after + Duration::from_millis(50) >= lock::SETTLE,
@@ -1870,10 +1864,18 @@ mod tests {
             );
             late.push(closed_after);
         }
-        assert!(
-            late.len() < 5,
-            "the copy closed after the window in every round: {late:?}"
-        );
+        panic!("the copy closed after the window in every round: {late:?}");
+    }
+
+    #[test]
+    fn a_lock_let_go_of_is_not_read_as_held_while_a_copy_of_it_closes() {
+        if !lock::AVAILABLE {
+            return;
+        }
+        let t = temp("settle");
+        let path = t.join(".cargo-build-lock");
+        fs::write(&path, "").unwrap();
+        is_free_once_a_copy_closes(&path, &path);
         // A lock this process did not just hold, as a cargo build's, is
         // reported at once.
         let theirs = t.join("theirs");
@@ -1884,6 +1886,25 @@ mod tests {
         assert!(lock::try_exclusive(&theirs, false).unwrap().is_none());
         assert!(started.elapsed() < Duration::from_millis(100));
         drop(cargo);
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// The same file under two names, as a build directory reached through a
+    /// symlink is under the user's and the registry's (#1160).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_let_go_of_under_another_name_is_not_read_as_held() {
+        if !lock::AVAILABLE {
+            return;
+        }
+        let t = temp("settle-link");
+        let (dir, link) = (t.join("dir"), t.join("link"));
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let name = ".cargo-build-lock";
+        fs::write(dir.join(name), "").unwrap();
+        is_free_once_a_copy_closes(&link.join(name), &dir.join(name));
+        is_free_once_a_copy_closes(&dir.join(name), &link.join(name));
         fs::remove_dir_all(&t).unwrap();
     }
 

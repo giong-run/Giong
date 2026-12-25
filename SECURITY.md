@@ -129,17 +129,18 @@ does giong promise, so that breaking that promise is a vulnerability?
 
 ## How giong is checked
 
-What is run, and how often, is listed in the README under
-[Testing and safety](README.md#testing-and-safety); the parts that bear on security:
+What is run, and how often, is listed in [docs/TESTING.md](docs/TESTING.md); the parts that
+bear on security:
 
-- every parser that reads bytes from a peer has a fuzz target, fuzzed every night in CI
-  with a corpus that keeps growing;
+- nearly every parser that reads bytes from a peer has a fuzz target ([what none reaches
+  yet](docs/FUZZ_COVERAGE.md#what-no-target-reaches-yet)), and all but the WebSocket one are
+  fuzzed every night in CI with a corpus that keeps growing;
 - the unsafe code runs under Miri on every merge (the core crate, giong-http's allocator
   and parsers, the database clients' read buffers), under AddressSanitizer and
   LeakSanitizer every night (every test of the workspace) and under ThreadSanitizer on
   every merge; Kani proves the core's buffer and operation lifetimes;
-- giong's own cryptography (the ML-KEM-768, SHA-3, ML-DSA key generation and
-  signing, and P-384 key generation, ECDH and signing in `src/pq`) is checked for
+- giong's own cryptography (X25519, ML-KEM, SHA-3, ML-DSA key generation and signing, and
+  P-384 key generation, ECDH and signing, in `src/pq`) is checked for
   constant time on every pull request, as compiled with the release profile: under
   Valgrind's memcheck with its secrets marked undefined, no branch or memory address may
   depend on a secret (a conditional move may: it takes the same time either way), and no

@@ -35,6 +35,7 @@ pub mod tls;
 #[cfg(feature = "unstable-native-quic")]
 pub mod token;
 pub mod varint;
+pub(crate) mod waiting;
 
 #[cfg(all(test, feature = "unstable-native-quic"))]
 mod interop;

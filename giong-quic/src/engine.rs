@@ -65,12 +65,7 @@ impl Engine {
         if native() {
             return Ok(Engine::Native(drive::bind(addr, Some(config))?));
         }
-        let cfg = std::sync::Arc::new(config.to_proto()?);
-        Ok(Engine::Quinn(proto::bind(
-            addr,
-            Some((cfg, config.reset_key)),
-            config.early_data,
-        )?))
+        Ok(Engine::Quinn(proto::bind(addr, Some(config))?))
     }
 
     pub(crate) fn client(addr: SocketAddr) -> io::Result<Self> {
@@ -78,7 +73,7 @@ impl Engine {
         if native() {
             return Ok(Engine::Native(drive::bind(addr, None)?));
         }
-        Ok(Engine::Quinn(proto::bind(addr, None, false)?))
+        Ok(Engine::Quinn(proto::bind(addr, None)?))
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {

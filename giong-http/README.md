@@ -115,8 +115,8 @@ Other status codes: `408` the request was too slow, `413` the body is too large,
 Turn on the `tls` feature to get `Server::serve_tls`, which uses the [`giong-tls`](../giong-tls/README.md) crate (rustls, TLS 1.2 and 1.3):
 
 ```toml
-giong-http = { version = "1.6.36", features = ["tls"] }
-giong-tls = "1.6.36"
+giong-http = { version = "1.6.37", features = ["tls"] }
+giong-tls = "1.6.37"
 ```
 
 ```rust,no_run
@@ -144,6 +144,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Handlers, limits, timeouts and graceful shutdown are the same as for plain HTTP. Each handshake runs in its connection's own task, so a slow client does not hold up accepting new connections; a client that does not speak TLS (a port scan, plain HTTP sent to the wrong port) is closed when the handshake timeout expires. When it closes a connection the server sends `close_notify`, so the client can tell a complete response from a connection that was cut.
+
+### Certificates that renew themselves
+
+With the `acme` feature (off by default) the server gets its certificates from Let's Encrypt, or any authority that speaks ACME (RFC 8555), and renews them without a restart. There is no certbot, no cron job and no port 80.
+
+```toml
+giong-http = { version = "1.6.37", features = ["acme"] }
+giong-tls = "1.6.37"
+```
+
+```rust,no_run
+use giong::net::TcpListener;
+use giong_http::acme::{Acme, LETS_ENCRYPT};
+use giong_http::{Request, Response, Server};
+
+fn main() -> std::io::Result<()> {
+    let runtime = giong::Builder::new().shutdown_on_signals(true).build()?;
+    let renewer = Acme::new(LETS_ENCRYPT, "/var/lib/my-service/acme")
+        .certificate(&["example.com", "www.example.com"])
+        .agree_to_terms()
+        .start(&runtime.handle())?;
+    let acceptor = giong_tls::TlsAcceptor::with_certificates(renewer.certificates())?;
+    runtime.run(move |_worker| {
+        let acceptor = acceptor.clone();
+        async move {
+            let listener = TcpListener::bind("0.0.0.0:443").expect("bind");
+            let hello = |_: Request| async { Response::text("hello") };
+            Server::new().serve_tls(listener, acceptor, hello).await;
+        }
+    })
+}
+```
+
+- **Checks**: the authority connects to each name on port 443 (TLS-ALPN-01, RFC 8737), and the acceptor answers beside ordinary clients. So port 443 must reach the server as raw TCP: a CDN or load balancer that ends TLS in front of it answers in its place, and the check fails.
+- **When it renews**: when the authority says, through ACME Renewal Information (RFC 9773), asked at least twice a day. An authority that has to revoke a certificate can have it replaced early this way. Without advice, with a third of the life left. No setting changes as certificates get shorter.
+- **When it fails**: the certificate in use stays in use, and the next attempt comes after 1, 10 and 100 minutes, then daily, or when the authority says. Each failure is one line on stderr with a [code](../docs/errors/README.md) (`GIONG-E2040` to `E2046`), and `Renewer::status` has it with the expiry date and the time of the next attempt.
+- **State directory**: the account's key and the certificates with their private keys, in files only their owner can read. Keep it on storage that outlives a container: Let's Encrypt issues five certificates for the same names in a week. Processes that share it order once, and each can answer the check for the others.
+- **Before the first certificate** TLS clients are refused (`GIONG-E2044`). `Renewer::ready` waits for it.
+- **Keys**: a new ECDSA P-384 key for each certificate, which is what Let's Encrypt asks clients to use.
+
+Try a new configuration with `LETS_ENCRYPT_STAGING` first: its limits are far higher, and no client trusts its certificates. Not supported: wildcard names (they need changes to DNS records), and HTTP/3, whose server takes its certificate once.
+
+`tests/acme.rs` runs it against an authority made for the tests: renewal while clients connect, two processes with one directory, a process killed at each of the first 16 requests of an order (the next start finishes it, and no certificate is issued twice), and an authority that is down, refuses, or answers nonsense. `scripts/acme-pebble.sh` runs it against [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test authority.
+
+### Kernel TLS and other transports
 
 To have the kernel encrypt and decrypt the records once rustls has done the handshake (kernel TLS, Linux with the `tls` module), build the acceptor with `.ktls(giong_tls::Ktls::Auto)?`; nothing else changes. When it pays off and when it does not is in [giong-tls's README](../giong-tls/README.md#kernel-tls).
 
@@ -189,7 +234,7 @@ Timeouts are the same as for HTTP/1.1: `request_timeout` for a request's head an
 
 ### Checked
 
-- [h2spec](https://github.com/summerwind/h2spec) passes all 147 cases over TLS in strict mode; CI runs it on every pull request, over TLS and on the plain port.
+- [h2spec](https://github.com/summerwind/h2spec) passes all 147 cases over TLS in strict mode; CI runs it on every change before it merges, over TLS and on the plain port.
 - Two fuzz targets run every night: `hpack` decodes header blocks, encodes them again and compares, and does the same for Huffman codes; `h2` plays whole connections from a client that mostly follows the protocol and checks every frame the server writes against RFC 9113 and the client's flow control. The same checks run in `cargo test` on 100,000 header blocks and 3,000 connections.
 - 22 end-to-end tests on real sockets, with a client that writes its frames by hand: requests with and without bodies, trailers, `100 Continue`, streamed bodies both ways, file bodies (and a file shorter than announced, which resets its stream), the client's flow control, the body budget (also before the client acknowledges the settings, and the worker's budget shared with other connections), the response budget, a handler that panics, a reset that drops its handler, every limit in the table, a client's WINDOW_UPDATEs for data already sent, idle connections, graceful shutdown, HTTP/1.1 and HTTP/2 on one port. 22 unit tests of frames, HPACK (every example in RFC 7541), requests, and the memory a connection keeps for its streams.
 
@@ -250,7 +295,7 @@ with its own copy of the handler, and gives each connection back. Nothing of a c
 between threads, and responses keep the order of their requests.
 
 ```toml
-giong-http = { version = "1.6.36", features = ["rescue"] }
+giong-http = { version = "1.6.37", features = ["rescue"] }
 ```
 
 ```rust,ignore
@@ -295,8 +340,8 @@ have it. Its API is stable from 1.6.0 on, as the rest of giong-http is
 ([docs/STABILITY.md](../docs/STABILITY.md)); `unstable-http3`, its name before, still works.
 
 ```toml
-giong-http = { version = "1.6.36", features = ["http3", "client"] }
-giong-quic = "1.6.36"
+giong-http = { version = "1.6.37", features = ["http3", "client"] }
+giong-quic = "1.6.37"
 ```
 
 ```rust,ignore
@@ -333,10 +378,11 @@ async fn serve() -> std::io::Result<()> {
   `giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])` to trust
   the machine's certificate authorities. With early data on in `quic`, only GET, HEAD and
   OPTIONS requests without a body go in 0-RTT. Not through a proxy.
-- **Checked** with `h3spec` in CI: 85 of 86 cases pass and none fails (the other needs
-  0-RTT, which the example leaves off). `cargo run --release -p giong-http --features
+- **Checked** with `h3spec` in CI: all 86 cases pass (with 0-RTT on, `GIONG_EARLY_DATA=1`,
+  which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
-- **Not measured yet** end to end; the QUIC layer underneath is in
+- **Measured** on bare metal with one worker: 396k requests/s against 308k for h3 on quinn, and
+  1.37M against 816k with four. What giong-quic loses to quinn is beside it, in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
 
 ## WebSocket
@@ -344,7 +390,7 @@ async fn serve() -> std::io::Result<()> {
 The `websocket` feature adds WebSocket (RFC 6455) to the server and, with `client`, to the client, with permessage-deflate (RFC 7692) on [`giong-flate`](../giong-flate/README.md): no third-party crate.
 
 ```toml
-giong-http = { version = "1.6.36", features = ["websocket"] }
+giong-http = { version = "1.6.37", features = ["websocket"] }
 ```
 
 ```rust,ignore
@@ -404,7 +450,7 @@ Losses, as measured:
 The `client` feature adds an HTTP/1.1 and HTTP/2 client, `giong_http::client` (HTTPS included, through giong-tls):
 
 ```toml
-giong-http = { version = "1.6.36", features = ["client"] }
+giong-http = { version = "1.6.37", features = ["client"] }
 ```
 
 ```rust,no_run

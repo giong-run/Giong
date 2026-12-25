@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "giong-json"
-version = "1.6.36"
+version = "1.6.37"
 
 [[package]]
 name = "jobserver"
