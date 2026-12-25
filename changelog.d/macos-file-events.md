@@ -11,6 +11,9 @@
 - **giong-cli**: when two changes in a row raise no file event, `giong dev` says so and polls from
   then on. Each save waited for the look at every file it makes every 2 s. (On macOS a file held
   open, such as a long download, does not count: the system tells of it when it is closed.)
+- **giong-cli**: where the system tells of saves, `giong dev` still looks at every file from time to
+  time in case it missed one: every 2 s, as before, and only every 5 s in a project so large that a
+  look takes 50 ms.
 
 ### Fixed
 

@@ -1,6 +1,7 @@
 //! Runs `cargo build` / `cargo check` / `cargo clippy` with JSON messages and
 //! turns the compiler's diagnostics into findings.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -30,6 +31,58 @@ pub struct Outcome {
     /// Cargo's own warnings about a manifest (its lints, such as
     /// `cargo::unused_dependencies`), which it writes as text on stderr.
     pub manifest: Vec<Finding>,
+    /// The directories of the packages the build read from disk: the
+    /// project's own and its path dependencies, a `[patch]` with a path
+    /// too. Cargo names every package of the build, also one that was
+    /// fresh. After an error, only the packages it came to before.
+    pub local: BTreeSet<PathBuf>,
+}
+
+/// Whether cargo compiles without its incremental cache only because the
+/// environment has `CI`: Cargo 1.99 and later turn it off then, whatever the
+/// value and whatever `[profile.dev]` says, so that an edit costs a whole
+/// compile of its crate. The shell of a coding agent often sets `CI` for its
+/// tools to print plainly, and the builds of `giong dev` are the ones it
+/// waits for. False when the user chose: `CARGO_INCREMENTAL` or
+/// `CARGO_BUILD_INCREMENTAL` is set, or a file or a variable turns it off
+/// for the dev profile, or names a wrapper around rustc. That is most often
+/// sccache, which keeps no incremental build and ends with an error when it
+/// sees `CARGO_INCREMENTAL=1`: no build would work.
+pub fn ci_turned_incremental_off(root: &Path) -> bool {
+    let env = |key: &str| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
+        .or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".cargo")));
+    let configs = root
+        .ancestors()
+        .map(|d| d.join(".cargo"))
+        .chain(cargo_home)
+        .flat_map(|d| [d.join("config.toml"), d.join("config")]);
+    let files = std::iter::once(root.join("Cargo.toml")).chain(configs);
+    only_ci_says_so(&env, files.filter_map(|f| std::fs::read_to_string(f).ok()))
+}
+
+/// The variables that name a wrapper around rustc.
+const RUSTC_WRAPPERS: [&str; 4] = [
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
+fn only_ci_says_so(
+    env: &dyn Fn(&str) -> Option<String>,
+    mut files: impl Iterator<Item = String>,
+) -> bool {
+    env("CI").is_some()
+        && env("CARGO_INCREMENTAL").is_none()
+        && env("CARGO_BUILD_INCREMENTAL").is_none()
+        && env("CARGO_PROFILE_DEV_INCREMENTAL").map_or(true, |v| v != "false")
+        && !RUSTC_WRAPPERS
+            .iter()
+            .any(|key| env(key).is_some_and(|v| !v.is_empty()))
+        && !files.any(|text| crate::manifest::turns_incremental_off(&text))
 }
 
 /// How [`run`] asks cargo for its messages. `giong dev --warm` passes the
@@ -41,9 +94,19 @@ const ASK_EVERY: Duration = Duration::from_millis(25);
 
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
+    run_with(dir, subcommand, args, &[])
+}
+
+/// [`run`] with variables added to cargo's environment.
+pub fn run_with(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
-    set_up(&mut cmd, dir, subcommand, args);
+    set_up(&mut cmd, dir, subcommand, args, env);
     let mut child = cmd.spawn().map_err(cargo_missing)?;
     let err_thread = read_stderr(&mut child);
     let mut out = Outcome::default();
@@ -62,16 +125,17 @@ pub fn run_unless(
     dir: &Path,
     subcommand: &str,
     args: &[String],
+    env: &[(&str, &str)],
     give_up: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Outcome>, Failure> {
     let start = Instant::now();
     let program = cargo().get_program().to_os_string();
     let mut cmd = leashed(&program, Priority::Normal);
-    set_up(&mut cmd, dir, subcommand, args);
+    set_up(&mut cmd, dir, subcommand, args, env);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run(dir, subcommand, args).map(Some),
+        Err(_) => return run_with(dir, subcommand, args, env).map(Some),
     };
     let err_thread = read_stderr(&mut child);
     let stdout = child.stdout.take().expect("piped");
@@ -110,10 +174,11 @@ pub fn run_unless(
     Ok(Some(out))
 }
 
-fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String]) {
+fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String], env: &[(&str, &str)]) {
     cmd.arg(subcommand)
         .arg(MESSAGE_FORMAT)
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -279,6 +344,18 @@ pub(crate) fn lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = St
 
 /// One JSON message of cargo.
 pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
+    // `path+file:///p/shared#0.1.0`; before Cargo 1.77, `shared 0.1.0
+    // (path+file:///p/shared)`.
+    let from_disk = v["package_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("path+file:") || id.contains("(path+file:"));
+    if let Some(manifest) = v["manifest_path"].as_str().filter(|_| from_disk) {
+        if let Some(dir) = Path::new(manifest).parent() {
+            if !out.local.contains(dir) {
+                out.local.insert(dir.to_path_buf());
+            }
+        }
+    }
     match v["reason"].as_str() {
         Some("compiler-message") => {
             if let Some((finding, rendered)) = diagnostic(&v["message"], dir) {
@@ -490,6 +567,67 @@ mod tests {
             out.executables,
             [(PathBuf::from("/p/target/debug/app"), "app".to_string())]
         );
+    }
+
+    #[test]
+    fn incremental_builds_come_back_unless_the_user_turned_them_off() {
+        let asks = |vars: &[(&str, &str)], file: &str| {
+            let env = |key: &str| {
+                let var = vars.iter().find(|(k, _)| *k == key);
+                var.map(|(_, v)| v.to_string())
+            };
+            only_ci_says_so(&env, std::iter::once(file.to_string()))
+        };
+        assert!(!asks(&[], ""));
+        // Cargo takes any value for a CI, an empty one too.
+        for ci in ["1", "true", "false", ""] {
+            assert!(asks(&[("CI", ci)], ""), "CI={ci:?}");
+        }
+        assert!(asks(&[("CI", "1")], "[profile.dev]\nincremental = true\n"));
+        assert!(!asks(
+            &[("CI", "1")],
+            "[profile.dev]\nincremental = false\n"
+        ));
+        for chosen in [
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_INCREMENTAL", "1"),
+            ("CARGO_BUILD_INCREMENTAL", "false"),
+            ("CARGO_PROFILE_DEV_INCREMENTAL", "false"),
+            ("RUSTC_WRAPPER", "/usr/bin/sccache"),
+            ("CARGO_BUILD_RUSTC_WRAPPER", "sccache"),
+        ] {
+            assert!(!asks(&[("CI", "1"), chosen], ""), "{chosen:?}");
+        }
+        // Empty is cargo's way to name none.
+        assert!(asks(&[("CI", "1"), ("RUSTC_WRAPPER", "")], ""));
+        let sccache = "[build]\nrustc-wrapper = \"sccache\"\n";
+        assert!(!asks(&[("CI", "1")], sccache));
+    }
+
+    /// Every message names its package: those read from disk are told from
+    /// the registry's and git's, in the form of an older cargo too.
+    #[test]
+    fn a_build_names_the_packages_it_read_from_disk() {
+        let mut out = Outcome::default();
+        for (id, manifest) in [
+            ("path+file:///p/app#0.1.0", "/p/app/Cargo.toml"),
+            (
+                "path+file:///p/shared#renamed@0.1.0",
+                "/p/shared/Cargo.toml",
+            ),
+            ("old 0.1.0 (path+file:///p/old)", "/p/old/Cargo.toml"),
+            (
+                "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.1",
+                "/home/u/.cargo/registry/src/libc-0.2.1/Cargo.toml",
+            ),
+            ("git+https://h/x#0.1.0", "/home/u/.cargo/git/x/Cargo.toml"),
+        ] {
+            let message =
+                json!({"reason": "compiler-artifact", "package_id": id, "manifest_path": manifest});
+            absorb(&message, Path::new("/p/app"), &mut out);
+        }
+        let want = ["/p/app", "/p/old", "/p/shared"].map(PathBuf::from);
+        assert_eq!(out.local, BTreeSet::from(want));
     }
 
     #[test]
