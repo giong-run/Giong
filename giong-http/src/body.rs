@@ -644,6 +644,10 @@ impl BodySender {
     /// Over HTTP/1.1 a connection that is writing a streamed body does not
     /// read, so a client that goes away is only noticed when the next
     /// piece is written: there, [`send`](Self::send) is what tells.
+    /// Over HTTP/2, a client that closes its connection without resetting
+    /// the stream is noticed after about twice
+    /// [`write_timeout`](crate::Server::write_timeout): until then it may
+    /// have closed its side only, and still read.
     ///
     /// May be awaited in another task than the one that sends, by one task
     /// at a time.

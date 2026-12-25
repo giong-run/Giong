@@ -222,6 +222,17 @@ impl App {
                 }
                 Response::text(format!("read {total}"))
             }
+            "/quiet" => {
+                // An event stream with nothing to say.
+                let (tx, body) = Body::channel();
+                let state = state.clone();
+                drop(giong::spawn(async move {
+                    state.record("quiet");
+                    tx.closed().await;
+                    state.record("hung up");
+                }));
+                Response::new(200).body(body)
+            }
             "/stream" => {
                 let (tx, body) = Body::channel();
                 let pieces = query_number(&req, "n");
@@ -1659,6 +1670,30 @@ fn after_the_client_closes_answers_its_window_holds_back_are_reset() {
     let id = c.get("/bytes?n=5000");
     c.stream.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(c.reply(id).unwrap().body, pattern(5000));
+}
+
+/// A client that closes its side may still read; one that is gone does not,
+/// and the producer of a quiet response hears of it.
+#[test]
+fn a_quiet_response_ends_when_its_client_is_gone() {
+    let server = TestServer::start(Server::new().write_timeout(Duration::from_millis(100)));
+    let mut gone = server.client();
+    gone.get("/quiet");
+    wait_until("the response", || server.state.logged("quiet"));
+    // Read to the last byte, so that closing sends an end and no reset.
+    while gone.replies.is_empty() {
+        gone.frame().expect("the head");
+    }
+    let mut stays = server.client();
+    let id = stays.open("GET", "/wait?stays", &[], true);
+    stays.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(gone);
+    wait_until("the producer to hear of it", || {
+        server.state.logged("hung up")
+    });
+    // The other one still gets its answer.
+    server.state.released.store(true, Ordering::SeqCst);
+    assert_eq!(stays.reply(id).unwrap().text(), "released");
 }
 
 #[test]

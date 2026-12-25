@@ -503,6 +503,9 @@ pub(crate) struct Session<'a> {
     idle_since: Instant,
     /// When the client must have acknowledged our SETTINGS by.
     settings_deadline: Instant,
+    /// The client closed its side, but responses are not over: when to see
+    /// whether it is still there (see [`on_eof`](Self::on_eof)).
+    probe_at: Option<Instant>,
     /// Requests have followed one another within `KEEP_STREAMS`: the memory
     /// for streams is kept between them, and given back once the connection
     /// has been idle for that long.
@@ -568,6 +571,7 @@ impl<'a> Session<'a> {
             wakers: Wakers::default(),
             idle_since: Instant::now(),
             settings_deadline: Instant::now() + SETTINGS_ACK_TIMEOUT,
+            probe_at: None,
             warm: false,
             released: false,
             starts_shrunk: false,
@@ -875,6 +879,16 @@ impl<'a> Session<'a> {
         for slot in waiting {
             self.remove(slot, Failure::Cut, true);
         }
+        self.probe_at = Some(Instant::now() + self.probe_after());
+    }
+
+    /// How long after the client closed its side, and then how often, a PING
+    /// is sent while a response is not over. A client that still reads is
+    /// free to ignore it. From one that is gone it brings a reset, which
+    /// fails the write after it: a response with nothing to send (a quiet
+    /// event stream) would otherwise keep the connection for ever.
+    fn probe_after(&self) -> Duration {
+        self.cfg.write_timeout.max(Duration::from_millis(100))
     }
 
     /// Stops taking new streams: GOAWAY with the last one taken. The
@@ -2349,6 +2363,9 @@ impl<'a> Session<'a> {
         if !self.settings_acked && !self.failed {
             at(self.settings_deadline);
         }
+        if let Some(probe_at) = self.probe_at.filter(|_| !self.ids.is_empty()) {
+            at(probe_at);
+        }
         if self.ids.is_empty() {
             if self.goaway.is_none() {
                 at(self.idle_since + self.cfg.idle_timeout);
@@ -2407,6 +2424,11 @@ impl<'a> Session<'a> {
         {
             self.go_away();
             return;
+        }
+        if self.probe_at.is_some_and(|at| at <= now) {
+            self.reserve_out();
+            frame::write_ping(&mut self.out, false, &[0; 8]);
+            self.probe_at = Some(now + self.probe_after());
         }
         let write_timeout = self.blocked_limit();
         let slots: Vec<usize> = self.ids.iter().map(|&(_, slot)| slot).collect();
