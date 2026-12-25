@@ -42,7 +42,7 @@ fn main() -> std::io::Result<()> {
 - Off by default, for a server that faces clients directly: `Server::max_connections_per_ip` caps the connections one client (an IPv4 address, an IPv6 /64) may hold per worker, refusing the rest with `429` (`GIONG-E1124`) without TLS and before the handshake with it, so one client cannot take every place; `Server::first_request_timeout` closes a new connection that has not sent its first request's head within that time, so connections that send nothing hold their places for seconds instead of the 60 s idle timeout. Behind a load balancer every connection comes from the balancer, so leave the per-address cap to it.
 - A floor under free memory: while less than `Server::min_free_memory` is left to the process (by default a tenth of its cgroup's memory limit, or of the machine's memory, between 16 and 256 MiB), new connections are refused, with `503` and `Retry-After: 1` (`GIONG-E1121`) without TLS and closed before the handshake with it, and the connections the server holds keep being served. Without it, enough idle connections get the process killed by the kernel's out-of-memory killer, connections and all (0.8.0 was killed at 7,900 idle HTTPS connections in a 96 MiB container, under the default connection cap).
 - A cap on the bytes of requests a worker holds while receiving them, shared by all its connections, HTTP/1.1 and HTTP/2: `Server::max_buffered_request_bytes`, by default 64 MiB per worker or, in a container, a quarter of its memory limit divided among the workers if that is less. Without it, a few hundred clients sending large bodies slowly could exhaust a small container's memory (measured with one worker: 130 such clients got a 128 MiB container OOM-killed; with the cap, 450 of them over HTTP/1.1 and HTTP/2 leave it at a 35 MiB peak). Past the cap a request gets `503` with `Retry-After: 1` (`GIONG-E1120`) over HTTP/1.1, `REFUSED_STREAM` over HTTP/2, without its handler being called; the first 4 KiB of each HTTP/1.1 request do not count, so ordinary requests keep being served. Bodies read as a stream do not count. How to size a container: [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#sizing-memory).
-- Off by default, overload control: `Server::max_queue_delay(d)` makes each worker measure how long work waits for it (how late a short timer runs, or how long it has gone without running out of work, which also covers requests the kernel still holds). When that wait stays above `d` for 100 ms, the worker admits only part of the new requests until it keeps up again (CoDel's target and interval, Breakwater's additive increase and multiplicative decrease). The rest get `503` with `Retry-After: 1` over HTTP/1.1, `REFUSED_STREAM` over HTTP/2 and `H3_REQUEST_REJECTED` over HTTP/3, all safe to retry (`GIONG-E1135`); new connections are refused in the same share, TLS ones before their handshake. Open loop at 150% and 200% of one worker's capacity, `max_queue_delay(20 ms)` answered 79% and 84% of that capacity within 100 ms on io_uring (p99 28 ms), where without it, and axum with tower's `ConcurrencyLimit` and `LoadShed`, answered none in time. At 80% load on a cloud VM that stalls now and then it refused 2.9% of requests on io_uring and 7.7% on epoll, for a p99 of 17 ms instead of 38 ([results](../bench/results/overload/README.md)). giong-mcp's `sources` shows each worker's wait, the share it admits and its refusals.
+- Off by default, overload control: `Server::max_queue_delay(d)` makes each worker measure how long work waits for it (how late a short timer runs, or how long it has gone without running out of work, which also covers requests the kernel still holds). When that wait stays above `d` for 100 ms, the worker admits only part of the new requests until it keeps up again (CoDel's target and interval, Breakwater's additive increase and multiplicative decrease). The rest get `503` with `Retry-After: 1` over HTTP/1.1, `REFUSED_STREAM` over HTTP/2 and `H3_REQUEST_REJECTED` over HTTP/3, all safe to retry (`GIONG-E1135`); new connections are refused in the same share, TLS ones before their handshake. Open loop at 150% and 200% of one worker's capacity, `max_queue_delay(20 ms)` answered 79% and 84% of that capacity within 100 ms on io_uring (p99 28 ms), where without it, and axum with tower's `ConcurrencyLimit` and `LoadShed`, answered none in time (the handler computes without awaiting, so a concurrency limit never sees more than one request and refuses nothing). At 80% load on a cloud VM that stalls now and then it refused 2.9% of requests on io_uring and 7.7% on epoll, for a p99 of 17 ms instead of 38 ([results](../bench/results/overload/README.md)). giong-mcp's `sources` shows each worker's wait, the share it admits and its refusals.
 - Under the runtime's memory limit (`giong::Builder::memory_limit`, off by default), servers refuse new connections and requests as memory runs out (`503` with `Retry-After: 1`, `REFUSED_STREAM`, `H3_REQUEST_REJECTED`; `GIONG-E0082`), pause HTTP/1.1 connections that hold part of a request, and close the paused connection holding the most, at most every 100 ms in the process (`GIONG-E0083`). Measured in 64 to 256 MiB containers: [bench/results/memory-limit](../bench/results/memory-limit/README.md).
 - Handlers that keep a worker busy (heavy computation, long responses) leave the kernel's even spread of connections uneven. Bind each worker's listener with `giong::net::TcpListener::bind_balanced` instead of `bind` and a busy worker hands new connections to a quieter one; `Server::serve` takes either.
 - A handler is an `async fn(Request) -> Response`, a closure that returns a future (write its argument's type: `|req: Request| async move { .. }`), or a type of your own that implements `Handler` and borrows from itself while it answers. [`giong-web`](../giong-web/README.md) builds routing, middleware and JSON on it.
@@ -240,7 +240,7 @@ Timeouts are the same as for HTTP/1.1: `request_timeout` for a request's head an
 
 ### Performance
 
-Measured with `bench/h2.sh` against axum 0.8 on hyper's HTTP/2 (through `axum-server` for HTTPS). Both use rustls with the `ring` provider and set `TCP_NODELAY`. The server has one core of a 4-vCPU virtual machine (Xeon 2.3 GHz, Linux 6.18) and h2load (nghttp2) the other three. `json` is a 27-byte answer and `users` an 8.5 KiB one, each over 48 connections with 10 streams at once; `json-mux` is the 27-byte answer over 3 connections with 100 streams each, the way a browser loads a page. Medians of 5 rounds of 5 s, with the range in brackets; requests per second:
+Measured with `bench/h2.sh` (giong 0.5.0, 14 November 2026) against axum 0.8 on hyper's HTTP/2 (through `axum-server` for HTTPS). Both use rustls with the `ring` provider and set `TCP_NODELAY`. The server has one core of a 4-vCPU virtual machine (Xeon 2.3 GHz, Linux 6.18) and h2load (nghttp2) the other three. `json` is a 27-byte answer and `users` an 8.5 KiB one, each over 48 connections with 10 streams at once; `json-mux` is the 27-byte answer over 3 connections with 100 streams each, the way a browser loads a page. Medians of 5 rounds of 5 s, with the range in brackets; requests per second:
 
 | Server | `json` | `users` | `json-mux` |
 |---|---|---|---|
@@ -249,8 +249,8 @@ Measured with `bench/h2.sh` against axum 0.8 on hyper's HTTP/2 (through `axum-se
 | **giong-http**, prior knowledge | **557.3k** (533–580k) | **69.9k** (62–74k) | **696.5k** (618–740k) |
 | axum, prior knowledge | 138.9k (126–146k) | 23.0k (22–26k) | 158.0k (152–171k) |
 
-- **3.8 to 4.4 times axum's requests per second on small answers, 2.5 to 3.0 times on 8.5 KiB ones.** The server's core is the limit in every case (97–100% busy), and no request failed. h2load's mean time per request follows: 0.83 ms against 3.63 ms for `json` over HTTPS, 8.1 against 20.5 ms for `users`.
-- Our reading, not profiled: with 10 or 100 streams in flight on a connection, one read brings many requests and one write takes many answers, much as pipelining does over HTTP/1.1, and giong-http turns that batching into requests served as it does for pipelined ones ([giong-web's benchmark](../giong-web/README.md#performance)). hyper gains far less from either.
+- **3.8 to 4.4 times axum's requests per second on small answers, 2.5 to 3.0 times on 8.5 KiB ones.** Part of that is the handler: giong-http's is bare and writes its JSON by hand, axum's is routed and serializes with serde. Over HTTP/1.1 that difference is worth about 1.7 times on `users` and 5% on `json` (giong-http against [giong-web](../giong-web/README.md#performance), which runs axum's handlers). The server's core is the limit in every case (97–100% busy), and no request failed. h2load's mean time per request follows: 0.83 ms against 3.63 ms for `json` over HTTPS, 8.1 against 20.5 ms for `users`.
+- Our reading, not profiled: with 10 or 100 streams in flight on a connection, one read brings many requests and one write takes many answers, much as pipelining does over HTTP/1.1, and giong-http turns that batching into requests served as it does for pipelined ones ([giong-web's benchmark](../giong-web/README.md#performance)).
 - Not measured yet: several cores, a load generator on another machine, request bodies.
 
 Memory per connection, measured with `bench/hold` over HTTP/2 with prior knowledge: 5,000 connections on one worker thread, the server's resident memory before and after, divided by 5,000. KiB, the same in all rounds within 0.2% (giong-http's row measured again in 1.5.2 with `PARTS=memory MEM_SERVERS=giong-http bench/h2.sh 3`, `bench/results/h2-idle-memory/`):
@@ -320,7 +320,9 @@ the limits: `bench/results/rescue/`); p99 of the short requests:
   CPU with a look every millisecond. Not set, it measures level with a server without it; without the feature, none
   of it is compiled.
 - Handlers of about a millisecond that add up (1 in 20) gain only from a look finer than they
-  are: nothing at 1 ms, a p99 28 to 36% lower at 250 µs.
+  are: nothing at 1 ms, a p99 28 to 36% lower at 250 µs. On that load axum's p99 is 0.80 ms
+  against giong's 1.24 without `rescue_after`; a look every 250 µs brings giong about level
+  (0.78 to 0.90 ms).
 - Another worker answers a request that has arrived in full between two requests of its
   connection. A request still arriving, a body read as a stream, `Expect: 100-continue`, an
   upgrade and HTTP/2 stay with the connection's own worker, as do the request that worker is in
@@ -381,8 +383,11 @@ async fn serve() -> std::io::Result<()> {
 - **Checked** with `h3spec` in CI: all 86 cases pass (with 0-RTT on, `GIONG_EARLY_DATA=1`,
   which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
-- **Measured** on bare metal with one worker: 396k requests/s against 308k for h3 on quinn, and
-  1.37M against 816k with four. What giong-quic loses to quinn is beside it, in
+- **Measured** on bare metal (giong 1.5, 2026-11-27) on 27-byte answers: 396k requests/s against
+  308k for h3 on quinn with one worker, and 1.37M against 816k with four, where giong has an
+  endpoint per worker and quinn one endpoint on a four-thread Tokio runtime (one per core was not
+  measured). On 8 KB answers they are level with one worker, and 332k against 263k with four.
+  What giong-quic loses to quinn is beside it, in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
 
 ## WebSocket
@@ -433,12 +438,12 @@ Against Bun (uWebSockets underneath), fastwebsockets (on hyper), tokio-tungsteni
 | Case | giong | Best other |
 |---|---|---|
 | Echo, 100 connections × 16 messages of 1 KiB in flight | **883k msg/s** | Bun 731k (fastwebsockets 204k) |
-| Echo, 1 connection, 20 B to 16 KiB | 24k to 30k msg/s, p99 59 to 72 µs | the same within 5% (fastwebsockets, tungstenite, Bun) |
+| Echo, 1 connection, 20 B to 16 KiB | 24k to 30k msg/s, p99 59 to 72 µs | within 6% (fastwebsockets, tungstenite, Bun), except Bun at 16 KiB: 10% fewer, p99 117 µs against 72 |
 | Echo, 100 connections, 20 B / 1 KiB / 16 KiB | 236k / 171k / 72k msg/s | Bun 258k, fastwebsockets 226k / 102k |
 | Broadcast to 10,000 subscribers, one message at a time | **206k deliveries/s**, p99 78 ms | Bun 203k, p99 76 ms |
 | Broadcast to 1,000 subscribers, one message at a time | 273k deliveries/s | Bun 328k |
 | Broadcast bursts (16 messages in flight) to 1,000 / 10,000 subscribers | 1.93M / 1.30M deliveries/s | Bun 3.46M / 2.52M (fastwebsockets 0.45M / 0.29M) |
-| Memory per idle connection (10,000 open) | 1.25 KB | Bun 0.99 KB, fastwebsockets 5.8 KB, gorilla 19.6 KB, tungstenite 133 KB |
+| Memory per idle connection (10,000 open) | 1.25 KB | Bun 0.99 KB, fastwebsockets 5.8 KB, gorilla 19.6 KB, tungstenite 133 KB (its default 128 KiB read buffer; its docs suggest about 4 KiB for many connections, not measured) |
 
 Losses, as measured:
 - Burst broadcast runs at about half of Bun's rate. Each subscriber that has frames waiting costs giong a writer task and a write submitted to the driver. Bun writes to each socket straight from the publishing call.
@@ -494,7 +499,7 @@ The client is not `Send`, like everything in giong: make one per worker (in the 
 
 ### Client performance
 
-Measured with `bench/http-client.sh` against reqwest 0.12 (rustls, HTTP/2 on, on a current-thread Tokio runtime). Each client runs on one core and shares one client between 64 tasks that send `GET` requests back to back and read every body; giong-http's server answers on the other three cores of a 4-vCPU virtual machine (Xeon 2.3 GHz, Linux 6.18), over TCP on 127.0.0.1. `json` is a 27-byte answer, `users` an 8.5 KiB one. Medians of 5 rounds of 5 s, with the range in brackets; requests per second.
+Measured with `bench/http-client.sh` (giong 0.5.0, November 2026) against reqwest 0.12 (rustls, HTTP/2 on, on a current-thread Tokio runtime). Each client runs on one core and shares one client between 64 tasks that send `GET` requests back to back and read every body; giong-http's server answers on the other three cores of a 4-vCPU virtual machine (Xeon 2.3 GHz, Linux 6.18), over TCP on 127.0.0.1. `json` is a 27-byte answer, `users` an 8.5 KiB one. Medians of 5 rounds of 5 s, with the range in brackets; requests per second.
 
 Over HTTP/1.1 (both clients told to speak it, since the server also offers HTTP/2):
 

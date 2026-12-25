@@ -15,18 +15,23 @@
 #   * Clients: `giong` is giong-mysql's Pool of POOL_SIZE connections (4 by
 #     default; statements share connections and pipeline); `async` and
 #     `sqlx` are mysql_async's and SQLx's pools of the same size (a
-#     connection per statement while it runs). `async` keeps connections as
-#     they are when they go back to the pool; `async-default` keeps
-#     mysql_async's default of resetting them (COM_RESET_CONNECTION, which
-#     also drops their prepared statements). `giong-client` is one giong
-#     Client shared by every task.
+#     connection per statement while it runs), which keep every connection
+#     open. `async` keeps connections as they are when they go back to the
+#     pool; `async-default` keeps mysql_async's default of resetting them
+#     (COM_RESET_CONNECTION, which also drops their prepared statements).
+#     `sqlx` does not ping a connection before it hands it out;
+#     `sqlx-default` keeps SQLx's default, a ping before each statement.
+#     SQLx also pings each connection that comes back, with no setting to
+#     turn that off. `giong-client` is one giong Client shared by every
+#     task. `name:N` gives one client a pool of N, so that pools of
+#     different sizes take turns in one run.
 #   * TASKS concurrent tasks issue statements back to back. 2 s of warm-up,
 #     then SECS measured. `cpu%` is the client's core; `srv%` the server's
 #     cores together (100 per core), from /proc/stat. A client below 100% was
 #     waiting for the server.
 #
 # WORKLOADS and CLIENTS pick a subset, for example
-#   POOL_SIZE=16 WORKLOADS=point CLIENTS=async OUT=results/x bench/mysql.sh 3
+#   WORKLOADS=point CLIENTS="giong:3 sqlx:64" OUT=results/x bench/mysql.sh 3
 #
 # Requires: mysqld and the mysql client (MYSQL_BIN, the directory holding
 # mysqld, or /usr/sbin and PATH), cargo, python3. Results:
@@ -41,7 +46,7 @@ SERVER_CPUS=${SERVER_CPUS:-0,1,2}
 TASKS=${TASKS:-64}
 export POOL_SIZE=${POOL_SIZE:-4}
 WORKLOADS=${WORKLOADS:-point list}
-CLIENTS=${CLIENTS:-giong async async-default sqlx giong-client}
+CLIENTS=${CLIENTS:-giong async async-default sqlx sqlx-default giong-client}
 OUT=${OUT:-results/mysql}
 mkdir -p "$OUT"
 CSV="$OUT/raw.csv"
@@ -102,13 +107,15 @@ echo "client,workload,round,ops,p50,p99,cpu,srv" > "$CSV"
 for round in $(seq 1 "$ROUNDS"); do
   for workload in $WORKLOADS; do
     for client in $CLIENTS; do
-      case $client in
+      name=${client%%:*} size=$POOL_SIZE
+      [ "$name" = "$client" ] || size=${client#*:}
+      case $name in
         giong) cmd=(mysql-giong/target/release/bench-mysql-giong "$URL" "$workload" pool) ;;
         giong-client) cmd=(mysql-giong/target/release/bench-mysql-giong "$URL" "$workload" client) ;;
-        *) cmd=(mysql-tokio/target/release/bench-mysql-tokio "$URL" "$workload" "$client") ;;
+        *) cmd=(mysql-tokio/target/release/bench-mysql-tokio "$URL" "$workload" "$name") ;;
       esac
       out_file="$TMP/out"
-      taskset -c "$CLIENT_CPU" "${cmd[@]}" "$TASKS" "$SECS" >"$out_file" &
+      POOL_SIZE=$size taskset -c "$CLIENT_CPU" "${cmd[@]}" "$TASKS" "$SECS" >"$out_file" &
       cpid=$!
       sleep 2.2
       before=$(server_ticks)
@@ -129,14 +136,14 @@ import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 med = statistics.median
 print(sys.argv[6])
-print(f"{sys.argv[2]} tasks, pools of {sys.argv[3]}, {sys.argv[4]} rounds of {sys.argv[5]} s; median, min and max of the rounds")
-print(f"{'workload':<9}{'client':<14}{'ops/s median':>13}{'min':>9}{'max':>9}{'p50 us':>8}{'p99 us':>8}{'cpu%':>6}{'srv%':>6}")
+print(f"{sys.argv[2]} tasks, pools of {sys.argv[3]} unless the name has a size, {sys.argv[4]} rounds of {sys.argv[5]} s; median, min and max of the rounds")
+print(f"{'workload':<9}{'client':<17}{'ops/s median':>13}{'min':>9}{'max':>9}{'p50 us':>8}{'p99 us':>8}{'cpu%':>6}{'srv%':>6}")
 for w in ("point", "list"):
-    for c in ("giong", "async", "async-default", "sqlx", "giong-client"):
+    for c in dict.fromkeys(r["client"] for r in rows):
         sel = [r for r in rows if (r["workload"], r["client"]) == (w, c)]
         if not sel: continue
         ops = [float(r["ops"]) for r in sel]
-        print(f"{w:<9}{c:<14}{med(ops):13.0f}{min(ops):9.0f}{max(ops):9.0f}"
+        print(f"{w:<9}{c:<17}{med(ops):13.0f}{min(ops):9.0f}{max(ops):9.0f}"
               f"{med(float(r['p50']) for r in sel):8.0f}{med(float(r['p99']) for r in sel):8.0f}"
               f"{med(float(r['cpu']) for r in sel):6.0f}{med(float(r['srv']) for r in sel):6.0f}")
     print()

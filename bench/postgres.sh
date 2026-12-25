@@ -23,8 +23,9 @@
 #     cores together (100 per core), from /proc/stat. A client below 100% was
 #     waiting for the server.
 #
-# WORKLOADS, MODES and CLIENTS pick a subset, for example
-#   POOL_SIZE=16 WORKLOADS=point MODES=pool CLIENTS=tokio OUT=results/x bench/postgres.sh 3
+# WORKLOADS, MODES and CLIENTS pick a subset, and `name:N` gives a client a pool
+# of N, so that pools of different sizes take turns in one run, for example
+#   WORKLOADS=point MODES=pool CLIENTS="giong:3 tokio:64" OUT=results/x bench/postgres.sh 3
 #
 # Requires: PostgreSQL server binaries (initdb, postgres, psql), cargo,
 # python3. Results: bench/results/postgres/.
@@ -96,9 +97,11 @@ for round in $(seq 1 "$ROUNDS"); do
   for workload in $WORKLOADS; do
     for mode in $MODES; do
       for client in $CLIENTS; do
-        if [ "$client" != giong ] && { [ "$mode" = batch ] || [ "$mode" = gather ]; }; then continue; fi
+        name=${client%%:*} size=$POOL_SIZE
+        [ "$name" = "$client" ] || size=${client#*:}
+        if [ "$name" != giong ] && { [ "$mode" = batch ] || [ "$mode" = gather ]; }; then continue; fi
         out_file="$TMP/out"
-        taskset -c "$CLIENT_CPU" "postgres-$client/target/release/bench-postgres-$client" \
+        POOL_SIZE=$size taskset -c "$CLIENT_CPU" "postgres-$name/target/release/bench-postgres-$name" \
           "$URL" "$workload" "$mode" "$TASKS" "$SECS" >"$out_file" &
         cpid=$!
         sleep 2.2
@@ -120,15 +123,15 @@ python3 - "$CSV" "$TASKS" "$POOL_SIZE" "$ROUNDS" "$SECS" <<'PY' | tee "$OUT/summ
 import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 med = statistics.median
-print(f"{sys.argv[2]} tasks, pool of {sys.argv[3]}, {sys.argv[4]} rounds of {sys.argv[5]} s; median, min and max of the rounds")
-print(f"{'workload':<9}{'mode':<8}{'client':<8}{'ops/s median':>13}{'min':>9}{'max':>9}{'p50 us':>8}{'p99 us':>8}{'cpu%':>6}{'srv%':>6}")
+print(f"{sys.argv[2]} tasks, pool of {sys.argv[3]} unless the name has a size, {sys.argv[4]} rounds of {sys.argv[5]} s; median, min and max of the rounds")
+print(f"{'workload':<9}{'mode':<8}{'client':<10}{'ops/s median':>13}{'min':>9}{'max':>9}{'p50 us':>8}{'p99 us':>8}{'cpu%':>6}{'srv%':>6}")
 for w in ("point", "list"):
     for m in ("pool", "batch", "client", "gather"):
-        for c in ("giong", "tokio"):
+        for c in dict.fromkeys(r["client"] for r in rows):
             sel = [r for r in rows if (r["workload"], r["mode"], r["client"]) == (w, m, c)]
             if not sel: continue
             ops = [float(r["ops"]) for r in sel]
-            print(f"{w:<9}{m:<8}{c:<8}{med(ops):13.0f}{min(ops):9.0f}{max(ops):9.0f}"
+            print(f"{w:<9}{m:<8}{c:<10}{med(ops):13.0f}{min(ops):9.0f}{max(ops):9.0f}"
                   f"{med(float(r['p50']) for r in sel):8.0f}{med(float(r['p99']) for r in sel):8.0f}"
                   f"{med(float(r['cpu']) for r in sel):6.0f}{med(float(r['srv']) for r in sel):6.0f}")
         print()

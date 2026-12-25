@@ -21,7 +21,9 @@
 # `giong`, `monoio`, `tokio-raw` and `native-epoll` are deliberately the same
 # program (same parser, same buffers, no timeouts), so they compare runtimes.
 # `giong-http` is the library: strict parsing, a Date header, timeouts, limits.
-# `monoio-tuned` is Monoio with the io_uring flags giong uses.
+# `monoio-tuned` is Monoio with the io_uring flags giong uses, `axum-nodelay` is
+# axum with TCP_NODELAY set, as the other Rust servers have it. Without it the
+# pipelined row measures a delayed ACK of about 40 ms per batch.
 #
 # Requires: wrk, cargo, python3, and node / bun for those two servers.
 # Results: bench/results/ (or $OUT).
@@ -46,6 +48,7 @@ declare -A CMD=(
   [node]="node node/server.js"
   [bun]="bun bun/server.js"
   [axum]="axum/target/release/bench-axum"
+  [axum-nodelay]="env TCP_NODELAY=1 axum/target/release/bench-axum"
   [tokio-raw]="tokio-raw/target/release/bench-tokio-raw"
   [native-epoll]="native-epoll/target/release/bench-native-epoll"
   [monoio]="monoio/target/release/bench-monoio"
@@ -54,7 +57,7 @@ declare -A CMD=(
   [giong]="giong/target/release/bench-giong"
   [giong-http]="giong-http/target/release/bench-giong-http"
 )
-declare -A PORT=([node]=3001 [bun]=3002 [axum]=3003 [native-epoll]=3004 [tokio-raw]=3005 [giong]=3006 [monoio]=3007 [monoio-tuned]=3007 [glommio]=3008 [giong-http]=3009)
+declare -A PORT=([node]=3001 [bun]=3002 [axum]=3003 [axum-nodelay]=3003 [native-epoll]=3004 [tokio-raw]=3005 [giong]=3006 [monoio]=3007 [monoio-tuned]=3007 [glommio]=3008 [giong-http]=3009)
 
 echo "server,endpoint,round,rps,p50,p99,rss_kb" > "$CSV"
 for round in $(seq 1 "$ROUNDS"); do
