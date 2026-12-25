@@ -54,6 +54,7 @@ fn child() {
         "epoll" => case_epoll(),
         "run" => case_run(),
         "env" => case_env(),
+        "blocking_read" => case_blocking_read(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -387,6 +388,28 @@ fn case_env() {
     });
 }
 
+/// Blocking threads that each wait in a socket read with a timeout, as
+/// ordinary blocking code does. Nothing arrives and nobody sends a signal,
+/// so every read ends by its timeout.
+fn case_blocking_read() {
+    giong::block_on(async {
+        assert!(giong::sandbox::report().is_some());
+        let reads: Vec<_> = (0..4)
+            .map(|_| {
+                giong::spawn_blocking(|| {
+                    let (mut a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+                    a.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                        .unwrap();
+                    std::io::Read::read(&mut a, &mut [0; 8]).unwrap_err().kind()
+                })
+            })
+            .collect();
+        for read in reads {
+            assert_eq!(read.await.unwrap(), std::io::ErrorKind::WouldBlock);
+        }
+    });
+}
+
 #[test]
 fn sandbox_without_file_access_refuses_paths_and_keeps_the_network() {
     run_case("none", &[]);
@@ -443,6 +466,16 @@ fn every_thread_of_a_running_runtime_is_covered() {
 #[test]
 fn giong_sandbox_gives_a_runtime_a_sandbox() {
     run_case("env", &[("GIONG_SANDBOX", "read-only")]);
+}
+
+/// Issue #1157: each thread had a ring of its own for a moment, and the
+/// kernel interrupted it when it freed the ring.
+#[test]
+fn a_blocking_read_in_a_sandbox_is_not_interrupted() {
+    let sandbox = ("GIONG_SANDBOX", "read-write");
+    // The driver giong chooses here, then epoll, whose workers have no ring.
+    run_case("blocking_read", &[sandbox]);
+    run_case("blocking_read", &[sandbox, ("GIONG_DRIVER", "epoll")]);
 }
 
 #[test]
