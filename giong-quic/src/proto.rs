@@ -1596,7 +1596,15 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.recv_stream(qid(s)).stop(code.into());
+            let mut rs = c.c.recv_stream(qid(s));
+            // A stream the peer has reset is over once the reset is asked
+            // for. `stop` ends it too, but gives the peer its unread bytes
+            // back to send a second time, past the connection's window, and
+            // says that another stream may be opened only once the next
+            // packet comes, which a peer that waits for it may not send.
+            if !matches!(rs.received_reset(), Ok(Some(_))) {
+                let _ = rs.stop(code.into());
+            }
         }
         st.mark(h);
     }
