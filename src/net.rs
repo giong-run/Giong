@@ -88,8 +88,7 @@ use crate::op::Op;
 use crate::runtime::{self, Worker};
 #[cfg(windows)]
 use crate::sys::fd::{AsRawFd, FromRawFd, IntoRawFd};
-pub(crate) use seats::Owed;
-use seats::{Seat, Seats};
+pub(crate) use seats::{Owed, Seat, Seats};
 
 /// The most buffers one `sendmsg` takes (`IOV_MAX` on Linux); a vectored
 /// write with more sends them in several calls.

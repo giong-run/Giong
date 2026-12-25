@@ -312,8 +312,33 @@ impl User {
     /// `crate::handoff`), with `received`, bytes that arrived after those
     /// this connection holds and were not processed, as the ciphertext to
     /// open next. `Err` with the reason when the connection cannot move now.
+    ///
+    /// `out` is grown once, before the first secret is in it: growing it
+    /// later would free a copy of them that nobody wipes.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn export(&self, received: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let records = self.exportable()?;
+        let unopened = self.partial.len() + received.len();
+        out.reserve_exact(crate::handoff::HEADER_LEN + records.export_len() + 4 + unopened);
+        let reserved = out.capacity();
+        crate::handoff::header(out);
+        records.export(out);
+        out.extend_from_slice(&(unopened as u32).to_be_bytes());
+        out.extend_from_slice(&self.partial);
+        out.extend_from_slice(received);
+        debug_assert_eq!(out.capacity(), reserved);
+        Ok(())
+    }
+
+    /// Whether [`export`](Self::export) would work now, without writing the
+    /// secrets anywhere.
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    pub(crate) fn can_export(&self) -> Result<(), &'static str> {
+        self.exportable().map(drop)
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn exportable(&self) -> Result<&Records, &'static str> {
         let Side::Records(records) = &self.side else {
             return Err("the connection is not TLS 1.3 with its keys in the process");
         };
@@ -326,13 +351,7 @@ impl User {
         if !records.can_hand_over() {
             return Err("a post-handshake message is half received");
         }
-        crate::handoff::header(out);
-        records.export(out);
-        let unopened = self.partial.len() + received.len();
-        out.extend_from_slice(&(unopened as u32).to_be_bytes());
-        out.extend_from_slice(&self.partial);
-        out.extend_from_slice(received);
-        Ok(())
+        Ok(records)
     }
 
     /// The connection [`export`](Self::export) wrote, and the application
