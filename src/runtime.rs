@@ -2790,6 +2790,11 @@ impl Builder {
     ///   bytes, also the process's resident memory not mapped from files. With both, whichever leaves the
     ///   smaller share of its limit counts, so a limit above the cgroup's is
     ///   the cgroup's.
+    /// - A cgroup's limit that changes under the running process (a
+    ///   Kubernetes pod resized in place, `docker update --memory`) counts
+    ///   within a tenth of a second, lowered or raised.
+    ///   Lowered below what the process holds already, the kernel may kill
+    ///   it before anything can be given back.
     /// - The stages ([`observe::MemoryStage`]), by the share of the limit
     ///   left: at 20% or under, or when the kernel reports memory pressure
     ///   (PSI) of 10% or more, every worker gives back the memory it keeps

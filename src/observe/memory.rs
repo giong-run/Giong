@@ -76,6 +76,11 @@ const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
 /// Pressure (PSI some avg10, in percent) from which memory is given back
 /// whatever is left.
 const PRESSURE_GIVE_BACK: f32 = 10.0;
+/// How often the cgroups' limits are read again, however often what is used
+/// is.
+const LIMITS_EVERY: Duration = FAR;
+/// No limit, where a limit is stored as a number.
+const NONE: u64 = u64::MAX;
 
 /// How close the process is to its memory limit: see
 /// [`Builder::memory_limit`](crate::Builder::memory_limit). The stages are
@@ -132,7 +137,8 @@ impl MemoryStage {
 pub struct Memory {
     /// The limit the runtime keeps to, in bytes: the one given to
     /// [`Builder::memory_limit`](crate::Builder::memory_limit), or the
-    /// cgroup's when that leaves less. `None` without a memory limit.
+    /// cgroup's, as it is now, when that leaves less. `None` without a
+    /// memory limit, and while the cgroup has none any more.
     pub limit: Option<u64>,
     /// The memory used against [`limit`](Self::limit), in bytes: the
     /// cgroup's use less its inactive page cache (its working set), or the
@@ -159,6 +165,7 @@ impl Memory {
 /// everyone who asks.
 #[derive(Debug)]
 pub(crate) struct State {
+    /// [`NONE`] while the cgroup it is taken from has none.
     limit: AtomicU64,
     used: AtomicU64,
     /// An `f32`, as bits.
@@ -175,11 +182,8 @@ impl State {
     /// process has no cgroup memory limit.
     pub(crate) fn new(bytes: u64) -> io::Result<Arc<Self>> {
         let sources = Sources::open(bytes)?;
-        let limit = sources.explicit.unwrap_or(0);
-        let limit = match &sources.cgroup {
-            Some(cg) if limit == 0 || cg.limit < limit => cg.limit,
-            _ => limit,
-        };
+        let cgroup = sources.cgroup.bound().map_or(NONE, |(limit, _)| limit);
+        let limit = sources.explicit.unwrap_or(NONE).min(cgroup);
         Ok(Arc::new(Self {
             limit: AtomicU64::new(limit),
             used: AtomicU64::new(0),
@@ -195,7 +199,7 @@ impl State {
 
     pub(crate) fn memory(&self) -> Memory {
         Memory {
-            limit: Some(self.limit.load(Ordering::Relaxed)),
+            limit: Some(self.limit.load(Ordering::Relaxed)).filter(|&limit| limit != NONE),
             used: self.used.load(Ordering::Relaxed),
             pressure_percent: f32::from_bits(self.pressure.load(Ordering::Relaxed)),
             stage: self.stage(),
@@ -291,12 +295,13 @@ fn watch(rt: &RuntimeShared, state: &State, mut sources: Sources, stop: &(Mutex<
         if *stopped {
             return;
         }
-        let Some(reading) = sources.read() else {
+        let now = Instant::now();
+        let Some(reading) = sources.read(now) else {
             every = Duration::from_secs(1);
             continue;
         };
         let before = ladder.stage;
-        let stage = ladder.step(&reading, Instant::now());
+        let stage = ladder.step(&reading, now);
         state.publish(&reading, stage);
         if stage != before {
             eprintln!("{}", stage_line(stage, before, &reading));
@@ -322,6 +327,7 @@ fn watch(rt: &RuntimeShared, state: &State, mut sources: Sources, stop: &(Mutex<
 /// One reading of the memory the process has against its limit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Reading {
+    /// [`NONE`] while the cgroup it is taken from has none.
     limit: u64,
     used: u64,
     pressure: f32,
@@ -343,6 +349,8 @@ struct Ladder {
     stage: MemoryStage,
     /// Use at the last reading.
     last_used: u64,
+    /// The limit at the last reading.
+    last_limit: u64,
     /// When the stage last changed.
     since: Option<Instant>,
     /// The readings of the last [`BURST_WINDOW`], oldest first.
@@ -359,6 +367,7 @@ impl Default for Ladder {
         Self {
             stage: MemoryStage::Normal,
             last_used: 0,
+            last_limit: 0,
             since: None,
             recent: VecDeque::with_capacity(64),
             burst: 0.0,
@@ -378,6 +387,14 @@ impl Ladder {
     /// limit, is past a fixed threshold before any reading sees it, so the
     /// thresholds move back by what such an instant has taken before.
     fn step(&mut self, r: &Reading, now: Instant) -> MemoryStage {
+        // What counts as used changes with the limit, without any growth:
+        // it may be another cgroup's use now, or include the page cache
+        // that counted as free nearer to the limit.
+        if r.limit != self.last_limit {
+            self.last_limit = r.limit;
+            self.last_used = r.used;
+            self.recent.clear();
+        }
         let rising = r.used > self.last_used;
         self.last_used = r.used;
         let burst = self.burst(r.used, now);
@@ -476,7 +493,10 @@ fn stage_line(stage: MemoryStage, before: MemoryStage, r: &Reading) -> String {
         ",\"stage\":\"{}\",\"was\":\"{}\",\"limit\":{},\"used\":{},\"left_percent\":{:.1},\"pressure_percent\":{:.1}",
         stage.as_str(),
         before.as_str(),
-        r.limit,
+        match r.limit {
+            NONE => "null".to_owned(),
+            limit => limit.to_string(),
+        },
         r.used,
         r.left_share() * 100.0,
         r.pressure,
@@ -505,13 +525,139 @@ fn stage_fix(stage: MemoryStage) -> &'static str {
     }
 }
 
-/// The process's cgroup memory limit and the files that say its use.
+/// The memory limits of the cgroups on the process's path. The smallest one
+/// bounds the process, and any of them can change while it runs (a
+/// Kubernetes pod resized in place, `docker update --memory`, `systemctl
+/// set-property MemoryMax=`), so they are read again every
+/// [`LIMITS_EVERY`]. Their files are opened when the runtime is built and
+/// kept open, for a sandbox sealed later may refuse to open them.
+#[derive(Debug, Default)]
+struct Cgroups {
+    /// The process's own cgroup first, the hierarchy's root last.
+    levels: Vec<Level>,
+    /// When to read the limits again.
+    next: Option<Instant>,
+}
+
+/// A cgroup that can limit its processes' memory, whether it does or not.
 #[derive(Debug)]
-struct CgroupFiles {
-    limit: u64,
+struct Level {
+    /// `memory.max` and `memory.high`, or `memory.limit_in_bytes`, each with
+    /// the limit it last held ([`NONE`] for `max`): what counts while it
+    /// cannot be read.
+    limits: Vec<(File, u64)>,
     usage: File,
     stat: Option<File>,
+    /// `memory.pressure` (cgroup v2).
+    #[cfg(target_os = "linux")]
+    pressure: Option<File>,
+    /// cgroup v2 (`memory.current`, `memory.stat`), or v1
+    /// (`memory.usage_in_bytes`, `memory.stat` with `total_` names).
     v2: bool,
+}
+
+impl Cgroups {
+    /// The cgroups of this process.
+    fn own() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            Self::open(Path::new("/sys/fs/cgroup"), &own)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::default()
+    }
+
+    /// The cgroups of a process whose `/proc/self/cgroup` reads `own`, with
+    /// the cgroup file systems mounted at `root`: cgroup v2's `memory.max`
+    /// and `memory.high`, or v1's `memory.limit_in_bytes` under
+    /// `root/memory`. In a container the path in `own` may not exist (it
+    /// names the host's cgroup) and the container's own cgroup is the
+    /// mount's root: every directory from the path up to the root counts.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn open(root: &Path, own: &str) -> Self {
+        let mut found = Self::default();
+        for line in own.lines() {
+            let mut fields = line.splitn(3, ':');
+            let (Some(_), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let (base, files, v2): (PathBuf, &[&str], bool) = if controllers.is_empty() {
+                (root.to_path_buf(), &["memory.max", "memory.high"], true)
+            } else if controllers.split(',').any(|c| c == "memory") {
+                (root.join("memory"), &["memory.limit_in_bytes"], false)
+            } else {
+                continue;
+            };
+            let mut dir: PathBuf = base.join(path.trim_start_matches('/'));
+            loop {
+                found.levels.extend(Level::open(&dir, files, v2));
+                if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                    break;
+                }
+            }
+        }
+        found.read_limits(&mut Vec::with_capacity(64));
+        found
+    }
+
+    /// Reads the limits again if that was [`LIMITS_EVERY`] ago by `now`.
+    fn follow(&mut self, now: Instant, buf: &mut Vec<u8>) {
+        if self.next.map_or(true, |next| now >= next) {
+            self.next = Some(now + LIMITS_EVERY);
+            self.read_limits(buf);
+        }
+    }
+
+    fn read_limits(&mut self, buf: &mut Vec<u8>) {
+        for (file, last) in self.levels.iter_mut().flat_map(|level| &mut level.limits) {
+            if let Some(limit) = read_all(file, buf).ok().and_then(parse_limit) {
+                *last = limit;
+            }
+        }
+    }
+
+    /// The smallest limit when they were last read and the cgroup that sets
+    /// it (the innermost of equals); `None` if none of them has one.
+    fn bound(&self) -> Option<(u64, &Level)> {
+        let limits = self.levels.iter().flat_map(|level| {
+            let files = level.limits.iter();
+            files.map(move |&(_, last)| (last, level))
+        });
+        limits
+            .min_by_key(|&(limit, _)| limit)
+            .filter(|&(limit, _)| limit != NONE)
+    }
+}
+
+impl Level {
+    /// The cgroup `dir`, if it has any of `files`, which hold its limits,
+    /// and says what it uses.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn open(dir: &Path, files: &[&str], v2: bool) -> Option<Self> {
+        let limits: Vec<(File, u64)> = files
+            .iter()
+            .filter_map(|name| Some((File::open(dir.join(name)).ok()?, NONE)))
+            .collect();
+        if limits.is_empty() {
+            return None;
+        }
+        let usage = if v2 {
+            "memory.current"
+        } else {
+            "memory.usage_in_bytes"
+        };
+        Some(Self {
+            limits,
+            usage: File::open(dir.join(usage)).ok()?,
+            stat: File::open(dir.join("memory.stat")).ok(),
+            #[cfg(target_os = "linux")]
+            pressure: File::open(dir.join("memory.pressure")).ok(),
+            v2,
+        })
+    }
 }
 
 /// What the memory thread reads, kept open.
@@ -519,12 +665,12 @@ struct CgroupFiles {
 pub(crate) struct Sources {
     /// The limit given to `Builder::memory_limit` (`None`: the cgroup's).
     explicit: Option<u64>,
-    cgroup: Option<CgroupFiles>,
+    cgroup: Cgroups,
     /// The process's resident memory (`/proc/self/statm`), for a limit
     /// given in bytes.
     #[cfg(target_os = "linux")]
     statm: Option<File>,
-    /// PSI of the cgroup, or of the machine.
+    /// PSI of the machine, for a cgroup without one.
     #[cfg(target_os = "linux")]
     pressure: Option<File>,
     buf: Vec<u8>,
@@ -532,20 +678,8 @@ pub(crate) struct Sources {
 
 impl Sources {
     fn open(bytes: u64) -> io::Result<Self> {
-        let files = cgroup().and_then(|cg| {
-            let usage = if cg.v2 {
-                "memory.current"
-            } else {
-                "memory.usage_in_bytes"
-            };
-            Some(CgroupFiles {
-                limit: cg.limit,
-                usage: File::open(cg.dir.join(usage)).ok()?,
-                stat: File::open(cg.dir.join("memory.stat")).ok(),
-                v2: cg.v2,
-            })
-        });
-        if bytes == 0 && files.is_none() {
+        let cgroup = Cgroups::own();
+        if bytes == 0 && cgroup.bound().is_none() {
             return Err(Error::new(
                 Code::MemoryLimitUnknown,
                 "memory_limit(0) asks for the limit of the process's cgroup, and the process \
@@ -557,12 +691,9 @@ impl Sources {
         }
         Ok(Self {
             explicit: (bytes != 0).then_some(bytes),
+            cgroup,
             #[cfg(target_os = "linux")]
-            pressure: cgroup()
-                .filter(|cg| cg.v2)
-                .and_then(|cg| File::open(cg.dir.join("memory.pressure")).ok())
-                .or_else(|| File::open("/proc/pressure/memory").ok()),
-            cgroup: files,
+            pressure: File::open("/proc/pressure/memory").ok(),
             #[cfg(target_os = "linux")]
             statm: (bytes != 0)
                 .then(|| File::open("/proc/self/statm").ok())
@@ -572,8 +703,10 @@ impl Sources {
     }
 
     /// The reading whose share of its limit left is the smaller: the
-    /// cgroup's or the process's own. `None` if neither could be read.
-    fn read(&mut self) -> Option<Reading> {
+    /// cgroup's, by its limit at `now`, or the process's own. `None` if
+    /// neither could be read.
+    fn read(&mut self, now: Instant) -> Option<Reading> {
+        self.cgroup.follow(now, &mut self.buf);
         let pressure = self.pressure().unwrap_or(0.0);
         let cgroup = self.cgroup_used().map(|(limit, used)| Reading {
             limit,
@@ -594,31 +727,41 @@ impl Sources {
             } else {
                 b
             }),
+            // The cgroup's limit was all there was to keep to, and it was
+            // lifted: the stages must not stay where they were.
+            (None, None) if self.explicit.is_none() && self.cgroup.bound().is_none() => {
+                Some(Reading {
+                    limit: NONE,
+                    used: 0,
+                    pressure,
+                })
+            }
             (a, b) => a.or(b),
         }
     }
 
     fn cgroup_used(&mut self) -> Option<(u64, u64)> {
-        let cg = self.cgroup.as_ref()?;
+        let (limit, cg) = self.cgroup.bound()?;
         let usage = read_all(&cg.usage, &mut self.buf).ok()?;
         let usage: u64 = std::str::from_utf8(usage).ok()?.trim().parse().ok()?;
         let reclaimable = match cg.stat.as_ref() {
             // Far from the limit even counting all its page cache: what of it
             // is inactive changes no stage, and reading memory.stat costs
             // tens of microseconds (it sums every CPU's counters).
-            Some(_) if usage <= cg.limit / 10 * 7 => 0,
+            Some(_) if usage <= limit / 10 * 7 => 0,
             Some(stat) => {
                 let text = read_all(stat, &mut self.buf).ok()?;
                 reclaimable(std::str::from_utf8(text).ok()?, cg.v2)
             }
             None => 0,
         };
-        Some((cg.limit, usage.saturating_sub(reclaimable)))
+        Some((limit, usage.saturating_sub(reclaimable)))
     }
 
     #[cfg(target_os = "linux")]
     fn pressure(&mut self) -> Option<f32> {
-        let text = read_all(self.pressure.as_ref()?, &mut self.buf).ok()?;
+        let cgroup = self.cgroup.bound().and_then(|(_, cg)| cg.pressure.as_ref());
+        let text = read_all(cgroup.or(self.pressure.as_ref())?, &mut self.buf).ok()?;
         some_avg10(std::str::from_utf8(text).ok()?)
     }
 
@@ -679,84 +822,15 @@ fn some_avg10(psi: &str) -> Option<f32> {
     value.parse().ok()
 }
 
-/// The cgroup that bounds the process's memory: the one with the smallest
-/// limit along its path.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Cgroup {
-    pub(crate) limit: u64,
-    dir: PathBuf,
-    /// cgroup v2 (`memory.current`, `memory.stat`), or v1
-    /// (`memory.usage_in_bytes`, `memory.stat` with `total_` names).
-    v2: bool,
-}
-
-/// The process's cgroup memory limit, found once. `None` without one.
-pub(crate) fn cgroup() -> Option<&'static Cgroup> {
-    static CGROUP: std::sync::OnceLock<Option<Cgroup>> = std::sync::OnceLock::new();
-    CGROUP
-        .get_or_init(|| {
-            #[cfg(target_os = "linux")]
-            {
-                let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-                cgroup_in(Path::new("/sys/fs/cgroup"), &own)
-            }
-            #[cfg(not(target_os = "linux"))]
-            None
-        })
-        .as_ref()
-}
-
-/// The cgroup that bounds a process whose `/proc/self/cgroup` reads `own`,
-/// with the cgroup file systems mounted at `root`: cgroup v2's `memory.max`
-/// (or `memory.high`, if lower), or v1's `memory.limit_in_bytes` under
-/// `root/memory`. In a container the path in `own` may not exist (it names
-/// the host's cgroup) and the container's own cgroup is the mount's root:
-/// every directory from the path up to the root is read, and the smallest
-/// limit wins.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn cgroup_in(root: &Path, own: &str) -> Option<Cgroup> {
-    let mut found: Option<Cgroup> = None;
-    for line in own.lines() {
-        let mut fields = line.splitn(3, ':');
-        let (Some(_), Some(controllers), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let (base, files, v2): (PathBuf, &[&str], bool) = if controllers.is_empty() {
-            (root.to_path_buf(), &["memory.max", "memory.high"], true)
-        } else if controllers.split(',').any(|c| c == "memory") {
-            (root.join("memory"), &["memory.limit_in_bytes"], false)
-        } else {
-            continue;
-        };
-        let mut dir: PathBuf = base.join(path.trim_start_matches('/'));
-        loop {
-            for file in files {
-                if let Some(limit) = read_limit(&dir.join(file)) {
-                    if found.as_ref().map_or(true, |f| limit < f.limit) {
-                        found = Some(Cgroup {
-                            limit,
-                            dir: dir.clone(),
-                            v2,
-                        });
-                    }
-                }
-            }
-            if dir == base || !dir.pop() || !dir.starts_with(&base) {
-                break;
-            }
-        }
+/// What a limit file says: a number of bytes, or `max` (v2) or a number near
+/// `i64::MAX` (v1) for [`NONE`]. `None` if it is neither.
+fn parse_limit(text: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(text).ok()?.trim();
+    if text == "max" {
+        return Some(NONE);
     }
-    found
-}
-
-/// A limit file: a number of bytes, or `max` (v2) or a number near
-/// `i64::MAX` (v1) for none.
-fn read_limit(file: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let limit: u64 = text.trim().parse().ok()?;
-    (limit < 1 << 60).then_some(limit)
+    let limit: u64 = text.parse().ok()?;
+    Some(if limit < 1 << 60 { limit } else { NONE })
 }
 
 /// What of a cgroup's use the kernel reclaims first: the inactive page
@@ -978,36 +1052,338 @@ mod tests {
         assert_eq!(reclaimable("", true), 0);
     }
 
+    /// A directory for a test that stands in for `/sys/fs/cgroup`, removed
+    /// when dropped.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("giong-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            Self(root)
+        }
+
+        /// Writes `text` to `file` of the cgroup `dir`.
+        fn write(&self, dir: &str, file: &str, text: &str) {
+            let dir = self.0.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn the_cgroup_is_the_one_with_the_smallest_limit() {
-        let root = std::env::temp_dir().join(format!("giong-memlimit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let service = root.join("system.slice/app.service");
-        std::fs::create_dir_all(&service).unwrap();
-        std::fs::write(root.join("system.slice/memory.max"), "1073741824\n").unwrap();
-        std::fs::write(service.join("memory.max"), "max\n").unwrap();
-        std::fs::write(service.join("memory.high"), "536870912\n").unwrap();
+        let root = Root::new("memlimit");
+        let bound = |own: &str| {
+            let cgroups = Cgroups::open(&root.0, own);
+            cgroups.bound().map(|(limit, level)| (limit, level.v2))
+        };
+        root.write("system.slice", "memory.max", "1073741824\n");
+        root.write("system.slice", "memory.current", "0\n");
+        root.write("system.slice/app.service", "memory.max", "max\n");
+        root.write("system.slice/app.service", "memory.high", "536870912\n");
+        root.write("system.slice/app.service", "memory.current", "0\n");
         assert_eq!(
-            cgroup_in(&root, "0::/system.slice/app.service\n"),
-            Some(Cgroup {
-                limit: 512 << 20,
-                dir: service.clone(),
-                v2: true
-            })
+            bound("0::/system.slice/app.service\n"),
+            Some((512 << 20, true))
         );
-        let v1 = root.join("memory/docker/abc");
-        std::fs::create_dir_all(&v1).unwrap();
-        std::fs::write(v1.join("memory.limit_in_bytes"), "67108864\n").unwrap();
+        root.write("memory/docker/abc", "memory.limit_in_bytes", "67108864\n");
+        root.write("memory/docker/abc", "memory.usage_in_bytes", "0\n");
         assert_eq!(
-            cgroup_in(&root, "5:memory:/docker/abc\n4:cpu:/docker/abc\n"),
-            Some(Cgroup {
-                limit: 64 << 20,
-                dir: v1,
-                v2: false
-            })
+            bound("5:memory:/docker/abc\n4:cpu:/docker/abc\n"),
+            Some((64 << 20, false))
         );
-        assert_eq!(cgroup_in(&root, "0::/nowhere\n"), None);
-        let _ = std::fs::remove_dir_all(&root);
+        root.write(
+            "memory/docker/abc",
+            "memory.limit_in_bytes",
+            "9223372036854771712\n",
+        );
+        assert_eq!(bound("5:memory:/docker/abc\n"), None);
+        assert_eq!(bound("0::/nowhere\n"), None);
+    }
+
+    /// The limit can change while the process runs. The stage follows it: up
+    /// at once when it is lowered under what is used, back down when it is
+    /// raised or lifted, with what the cgroup that sets it uses.
+    #[test]
+    fn a_limit_that_changes_is_followed() {
+        let root = Root::new("memlimit-follow");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("pod", "memory.max", "max\n");
+        root.write("pod", "memory.current", &mib(300));
+        root.write("pod/app", "memory.max", &mib(512));
+        root.write("pod/app", "memory.current", &mib(245));
+        let mut sources = Sources {
+            explicit: None,
+            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
+            #[cfg(target_os = "linux")]
+            statm: None,
+            #[cfg(target_os = "linux")]
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let mut ladder = Ladder::default();
+        let mut now = Instant::now();
+        let mut later = |time: Duration| {
+            now += time;
+            let reading = sources.read(now).unwrap();
+            let stage = ladder.step(&reading, now);
+            (reading.limit, reading.used >> 20, stage)
+        };
+        let normal = MemoryStage::Normal;
+        assert_eq!(later(Duration::ZERO), (512 << 20, 245, normal));
+        // 256 MiB: 4% are left.
+        root.write("pod/app", "memory.max", &mib(256));
+        assert_eq!(
+            later(Duration::ZERO),
+            (512 << 20, 245, normal),
+            "read a moment ago"
+        );
+        let refuse = MemoryStage::Refuse;
+        assert_eq!(later(LIMITS_EVERY), (256 << 20, 245, refuse));
+        // Not a limit: the last one counts, never none.
+        root.write("pod/app", "memory.max", "");
+        assert_eq!(later(DWELL), (256 << 20, 245, refuse));
+        // Raised: down again, a stage at a time.
+        root.write("pod/app", "memory.max", &mib(1024));
+        assert_eq!(later(DWELL).0, 1 << 30);
+        later(DWELL);
+        assert_eq!(later(DWELL), (1 << 30, 245, normal));
+        // The parent's limit is the smaller, and what the parent uses counts.
+        root.write("pod", "memory.max", &mib(310));
+        assert_eq!(later(DWELL), (310 << 20, 300, refuse));
+        // No limit left: nothing to refuse for.
+        root.write("pod", "memory.max", "max\n");
+        root.write("pod/app", "memory.max", "max\n");
+        assert_eq!(later(DWELL).0, NONE);
+        later(DWELL);
+        assert_eq!(later(DWELL), (NONE, 0, normal));
+        // And one again.
+        root.write("pod/app", "memory.max", &mib(256));
+        assert_eq!(later(DWELL), (256 << 20, 245, refuse));
+    }
+
+    /// A limit given in bytes stays what it is, whatever the cgroup's does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limit_given_in_bytes_is_kept_beside_the_cgroups() {
+        let root = Root::new("memlimit-given");
+        root.write("app", "memory.max", "max\n");
+        root.write("app", "memory.current", &(96u64 << 20).to_string());
+        let mut sources = Sources {
+            explicit: Some(1 << 40),
+            cgroup: Cgroups::open(&root.0, "0::/app\n"),
+            statm: File::open("/proc/self/statm").ok(),
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let now = Instant::now();
+        assert_eq!(sources.read(now).unwrap().limit, 1 << 40);
+        // A cgroup limit set later counts too, if it leaves less.
+        root.write("app", "memory.max", &(100u64 << 20).to_string());
+        let reading = sources.read(now + LIMITS_EVERY).unwrap();
+        assert_eq!((reading.limit, reading.used), (100 << 20, 96 << 20));
+        root.write("app", "memory.max", "max\n");
+        let reading = sources.read(now + LIMITS_EVERY * 2).unwrap();
+        assert_eq!(reading.limit, 1 << 40);
+    }
+
+    /// Raising one cgroup's limit until another one of the path counts is no
+    /// growth of use: half of the limit is left, so nothing is held back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_cgroup_s_use_is_no_burst() {
+        let root = Root::new("memlimit-switch");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("pod", "memory.max", &mib(1000));
+        root.write("pod", "memory.current", &mib(500));
+        root.write("pod/app", "memory.max", &mib(512));
+        root.write("pod/app", "memory.current", &mib(300));
+        let mut sources = Sources {
+            explicit: None,
+            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
+            statm: None,
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let mut ladder = Ladder::default();
+        let start = Instant::now();
+        // 41% left at first: the thread reads every 5 ms.
+        for i in 0..40 {
+            if i == 20 {
+                root.write("pod/app", "memory.max", &mib(1024));
+            }
+            let now = start + CLOSE * i;
+            let reading = sources.read(now).unwrap();
+            let stage = ladder.step(&reading, now);
+            assert_eq!(stage, MemoryStage::Normal, "{reading:?}");
+        }
+        assert_eq!(sources.cgroup.bound().unwrap().0, 1000 << 20);
+    }
+
+    /// Every kind of limit file is read again, not only `memory.max`.
+    #[test]
+    fn every_kind_of_limit_is_followed() {
+        for (own, dir, limit, usage) in [
+            ("0::/app\n", "app", "memory.max", "memory.current"),
+            ("0::/app\n", "app", "memory.high", "memory.current"),
+            (
+                "4:memory:/app\n",
+                "memory/app",
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+            ),
+        ] {
+            let root = Root::new("memlimit-kinds");
+            root.write(dir, "memory.max", "max\n");
+            root.write(dir, limit, "536870912\n");
+            root.write(dir, usage, "0\n");
+            let mut cgroups = Cgroups::open(&root.0, own);
+            let now = Instant::now();
+            let mut buf = Vec::new();
+            cgroups.follow(now, &mut buf);
+            root.write(dir, limit, "268435456\n");
+            cgroups.follow(now + LIMITS_EVERY, &mut buf);
+            let bound = cgroups.bound().map(|(limit, _)| limit);
+            assert_eq!(bound, Some(256 << 20), "{limit}");
+        }
+    }
+
+    /// Use that cannot be read gives no reading: only a limit that was
+    /// lifted is no limit, or the stages would open the doors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn use_that_cannot_be_read_is_no_lifted_limit() {
+        let root = Root::new("memlimit-unread");
+        root.write("app", "memory.max", "268435456\n");
+        root.write("app", "memory.current", "");
+        let mut sources = Sources {
+            explicit: None,
+            cgroup: Cgroups::open(&root.0, "0::/app\n"),
+            statm: None,
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let now = Instant::now();
+        assert_eq!(sources.read(now), None);
+        // Nor is a limit given in bytes gone with the cgroup's.
+        sources.explicit = Some(1 << 30);
+        root.write("app", "memory.max", "max\n");
+        assert_eq!(sources.read(now + LIMITS_EVERY), None);
+    }
+
+    /// The pressure and the page cache are those of the cgroup whose limit
+    /// counts now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_and_page_cache_are_of_the_cgroup_that_sets_the_limit() {
+        let root = Root::new("memlimit-pressure");
+        for (dir, limit, inactive, avg10) in [("pod", "max\n", 30, 12), ("pod/app", "100\n", 10, 1)]
+        {
+            root.write(dir, "memory.max", limit);
+            root.write(dir, "memory.current", "90\n");
+            root.write(dir, "memory.stat", &format!("inactive_file {inactive}\n"));
+            let psi = format!("some avg10={avg10}.00 avg60=0.00 avg300=0.00 total=1\n");
+            root.write(dir, "memory.pressure", &psi);
+        }
+        let mut sources = Sources {
+            explicit: None,
+            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
+            statm: None,
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let now = Instant::now();
+        assert_eq!(sources.read(now), Some(reading(100, 80, 1.0)));
+        root.write("pod", "memory.max", "95\n");
+        let later = sources.read(now + LIMITS_EVERY);
+        assert_eq!(later, Some(reading(95, 60, 12.0)));
+    }
+
+    /// `Handle::memory` says the limit there is now, and `None` once it was
+    /// lifted.
+    #[test]
+    fn the_limit_published_is_the_one_now() {
+        let state = State {
+            limit: AtomicU64::new(512),
+            used: AtomicU64::new(0),
+            pressure: AtomicU32::new(0),
+            stage: AtomicU8::new(0),
+            sources: Mutex::new(None),
+        };
+        assert_eq!(state.memory().limit, Some(512));
+        for (limit, published) in [(256, Some(256)), (NONE, None), (1024, Some(1024))] {
+            state.publish(&reading(limit, 0, 0.0), MemoryStage::Normal);
+            assert_eq!(state.memory().limit, published);
+        }
+    }
+
+    /// Whatever the cgroup's limit is, a smaller one given in bytes holds
+    /// from the start. (Says something only in a cgroup with a limit.)
+    #[test]
+    fn a_smaller_limit_given_in_bytes_holds_from_the_start() {
+        assert_eq!(State::new(4096).unwrap().memory().limit, Some(4096));
+    }
+
+    /// A limit given in bytes that leaves less than the cgroup's is the one
+    /// kept to, also once the cgroup's changes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_smaller_limit_given_in_bytes_is_not_overridden() {
+        let root = Root::new("memlimit-smaller");
+        root.write("app", "memory.max", "1073741824\n");
+        root.write("app", "memory.current", "0\n");
+        let mut sources = Sources {
+            // One page: less than the process holds.
+            explicit: Some(4096),
+            cgroup: Cgroups::open(&root.0, "0::/app\n"),
+            statm: File::open("/proc/self/statm").ok(),
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let now = Instant::now();
+        assert_eq!(sources.read(now).unwrap().limit, 4096);
+        root.write("app", "memory.max", "536870912\n");
+        assert_eq!(sources.read(now + LIMITS_EVERY).unwrap().limit, 4096);
+    }
+
+    /// Nor is the page cache that counts as used once a raised limit is far
+    /// enough away.
+    #[test]
+    fn page_cache_that_counts_under_a_raised_limit_is_no_burst() {
+        let root = Root::new("memlimit-raised");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("app", "memory.max", &mib(512));
+        root.write("app", "memory.current", &mib(510));
+        let stat = format!("inactive_file {}\n", mib(210));
+        root.write("app", "memory.stat", &stat);
+        let mut sources = Sources {
+            explicit: None,
+            cgroup: Cgroups::open(&root.0, "0::/app\n"),
+            #[cfg(target_os = "linux")]
+            statm: None,
+            #[cfg(target_os = "linux")]
+            pressure: None,
+            buf: Vec::new(),
+        };
+        let mut ladder = Ladder::default();
+        let start = Instant::now();
+        for i in 0..40 {
+            if i == 20 {
+                root.write("app", "memory.max", &mib(750));
+            }
+            let now = start + CLOSE * i;
+            let reading = sources.read(now).unwrap();
+            assert_eq!(reading.used, if i < 20 { 300 << 20 } else { 510 << 20 });
+            let stage = ladder.step(&reading, now);
+            assert_eq!(stage, MemoryStage::Normal, "{reading:?}");
+        }
     }
 
     #[test]
@@ -1026,5 +1402,11 @@ mod tests {
             &reading(100, 10, 0.0),
         );
         assert!(!quiet.contains("code"), "{quiet}");
+        let lifted = stage_line(
+            MemoryStage::Pause,
+            MemoryStage::Refuse,
+            &reading(NONE, 0, 0.0),
+        );
+        assert!(lifted.contains("\"limit\":null,\"used\":0,"), "{lifted}");
     }
 }
