@@ -381,11 +381,12 @@ fn awake<'a>(
     watch: &mut Watch,
     slot: usize,
 ) -> Option<&'a mut Slot> {
-    if matches!(slots[slot], Some(Held::Resting(_))) {
-        wake(&mut slots[slot], rests);
+    let held = &mut slots[slot];
+    if matches!(held, Some(Held::Resting(_))) {
+        wake(held, rests);
         watch.used(slot);
     }
-    match slots[slot].as_mut()? {
+    match held.as_mut()? {
         Held::Awake(s) => Some(s),
         Held::Resting(_) => unreachable!("just woken"),
     }
@@ -816,7 +817,16 @@ impl Endpoint {
 
     /// The clients' first Destination Connection IDs whose time is up are no
     /// longer routed.
+    #[inline]
     fn forget_late(&mut self, now: Instant) {
+        if self.late_initials.front().is_some_and(|l| l.0 <= now) {
+            self.forget_due(now);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_due(&mut self, now: Instant) {
         while self.late_initials.front().is_some_and(|l| l.0 <= now) {
             let Some((_, id, slot)) = self.late_initials.pop_front() else {
                 return;
@@ -911,8 +921,8 @@ impl Endpoint {
     /// the last look ([`REST_EVERY`]), each until its next use. Returns when
     /// to call this again; `None` until a connection is used.
     pub fn rest_silent(&mut self, now: Instant) -> Option<Instant> {
-        self.forget_late(now);
         if self.watch.slots.is_empty() && self.rests.is_done() {
+            self.forget_late(now);
             self.watch.next = None;
             // Those of one second together.
             return Some(self.late_initials.front()?.0 + REST_EVERY);
@@ -921,6 +931,7 @@ impl Endpoint {
         if now < next {
             return Some(next);
         }
+        self.forget_late(now);
         if self.watch.left == 0 {
             self.watch.left = self.watch.slots.len();
         }
@@ -1050,9 +1061,11 @@ impl Endpoint {
         out: &mut [u8],
     ) -> Option<super::conn::Transmit> {
         // Once for the datagrams that came and the ones that go together.
-        if std::mem::take(&mut self.slot(slot)?.touched) {
-            self.after(slot, now);
+        let s = self.slot(slot)?;
+        if !std::mem::take(&mut s.touched) {
+            return s.conn.poll_transmit_to(now, out);
         }
+        self.after(slot, now);
         self.slot(slot)?.conn.poll_transmit_to(now, out)
     }
 
