@@ -1,6 +1,6 @@
 [package]
 name = "giong-mcp-server"
-version = "1.6.37"
+version = "1.6.38"
 edition = "2021"
 rust-version = "1.80"
 description = "Write MCP servers on the giong runtime: a tool is an async fn, its JSON Schema comes from serde"
@@ -16,16 +16,16 @@ exclude = ["fuzz/", "conformance/"]
 publish = false
 
 [dependencies]
-giong = { path = "..", version = "1.6.37" }
-giong-http = { path = "../giong-http", version = "1.6.37" }
-giong-json = { path = "../giong-json", version = "1.6.37", features = ["serde"] }
+giong = { path = "..", version = "1.6.38" }
+giong-http = { path = "../giong-http", version = "1.6.38" }
+giong-json = { path = "../giong-json", version = "1.6.38", features = ["serde"] }
 # The types of tool arguments and answers; the JSON Schema of an argument
 # type is asked of its `Deserialize`.
 serde = "1.0.200"
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.37", features = ["client"] }
-giong-web = { path = "../giong-web", version = "1.6.37" }
+giong-http = { path = "../giong-http", version = "1.6.38", features = ["client"] }
+giong-web = { path = "../giong-web", version = "1.6.38" }
 serde = { version = "1.0.200", features = ["derive"] }
 
 # The stdio transport against itself as a child process: the harness would

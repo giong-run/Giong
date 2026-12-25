@@ -1323,79 +1323,107 @@ Raised by `giong::sandbox::seal()`. In code: `giong::error::Code::SandboxNotConf
 "#),
     (700, r#"# GIONG-E0700: the durable journal could not be written or read
 
-Raised by giong-durable, writing or reading a workflow journal (its own file journal, SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
+Raised by giong-durable, writing or reading the journal (its own file journal or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
 
 ## What happened
 
-The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's table is missing.
+The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's tables are missing.
 
-For `FileJournal`: the file could not be written or synced (a full disk, an I/O error; the journal then writes nothing more until it is opened again), the file is not a journal, another journal has it open, or the file is damaged before its last batch. That last one is a record that fails its checksum with later batches after it: those batches were written after the damaged one was acknowledged, so the journal refuses to open rather than drop acknowledged records, and leaves the file as it is.
+What the workflows of the engine record is not lost by this: they stop where they are, and go on from the journal once it answers again. A call from outside a workflow (`Durable::start`, `send`, `status`) returns the error, and may or may not have been recorded. `Durable::call` waits for the journal instead, as the workflow it runs does: put a timeout around it where the caller must have an answer.
+
+A journal whose tables were made by a newer version of giong-durable is refused with this error too, and left as it is.
+
+For `FileJournal`: a write that failed is not retried on the open file, whose state is then unknown. The journal opens the file again and goes on by itself once that works (the disk has space again, say). When it cannot be opened in the first place: the file could not be written or synced (a full disk, an I/O error), the file is not a journal, another journal has it open, or the file is damaged before its last batch. That last one is a record that fails its check with later batches after it: those batches were written after the damaged one was acknowledged, so the journal refuses to open rather than drop acknowledged records, and leaves the file as it is.
 
 ## How to fix it
 
-- Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` once.
-- For a damaged journal file, restore it from a backup or a replica. To keep what can be read, copy the file and cut the copy at the damaged byte the message names; the records after it are lost.
-- The step that was being recorded may have had its effects: continue the workflow from `Durable::recover` rather than from the start, so that its recorded steps replay.
+- Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` when the service starts.
+- After a rollback to an older version: run the newer one in every process that shares the journal.
+- Ask again: `start` and `call` with the same id and input do nothing twice, and neither does `send_once`.
+- For a damaged journal file, restore it from a backup or a replica. To keep what can be read, copy the file and cut the copy at the byte the message names; the records after it are lost.
 
 [All error codes](README.md)
 "#),
     (701, r#"# GIONG-E0701: the workflow took another path than its journal
 
-Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDivergence`.
+Raised by giong-durable, running a workflow again from its journal. In code: `giong::error::Code::DurableDivergence`.
 
 ## What happened
 
-On replay, the workflow asked for a step whose position or name differs from the one its journal recorded there. The workflow's code chose its steps from something other than its input and its earlier steps' values (the clock, a random number, a configuration that changed), or its code changed while it was in flight. giong-durable stops it rather than feed it values recorded for another step.
+The workflow's code did not ask for the steps its journal holds: it asked for another step, or returned before it reached one it had recorded. It chose its steps from something other than its input and its earlier steps' values (the clock, a random number, a setting that changed), or its code changed while the workflow was running. The error names the step it asked for and the one the journal has.
+
+An older release that takes over a workflow which a newer one ran past a change meets it too, while a deploy is under way: there the code is right, and the newer release goes on with the workflow once the older one is gone.
+
+It is also raised when a step was dropped before it ended (inside a `select` or a timeout): nobody can say whether the step happened.
+
+giong-durable stops the workflow rather than give it values recorded for another step. `Durable::stuck` lists it, and it is tried again when the process starts next.
 
 ## How to fix it
 
 - Make the choice of steps depend only on the workflow's input and on values earlier steps returned; read the clock or draw random numbers inside a step, so that the value is recorded.
-- Deploy a change to a workflow's steps only once the workflows started on the old code have finished, or give the new path new step names in a new workflow.
+- Where a deploy changes a workflow's steps, branch on `Run::version`, so that workflows started by the old code keep their path.
+- Await each step where it is made: limit the time inside the step's body. `Run::recv` and `Run::join` take a timeout of their own.
+- A workflow that no code can finish any more is removed by hand: the README of giong-durable has the SQL under "Limits".
 
 [All error codes](README.md)
 "#),
     (702, r#"# GIONG-E0702: a recorded step value does not decode
 
-Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDecode`.
+Raised by giong-durable, reading a value back from the journal, or writing one. In code: `giong::error::Code::DurableDecode`.
 
 ## What happened
 
-A value recorded in the journal cannot be read as the type the step now returns: the step's return type changed since the workflow recorded it.
+A value recorded in the journal cannot be read as the type the code now asks for: the type of a step, an input or an output changed since it was recorded, or a message was sent as another type than `Run::recv` asks for. The error names both types, and whose value it is: a step, an input, an output or a message.
+
+`Durable::start` and `Durable::call` give it for an input of another type than the workflow's function takes. Nothing is started then, and the id stays free.
+
+A workflow whose own steps or input do not read is stopped, and listed in `Durable::stuck` until the process starts next. A message of another type is received all the same: `Run::recv` returns this error, and the workflow decides what comes next.
+
+A record that a newer version of giong-durable wrote, and this one does not know, is this error too.
+
+It is also raised for a value that cannot be written: one over 256 MiB, or one serde refuses.
 
 ## How to fix it
 
-- Keep a step's return type for workflows already in flight; to change it, give the changed step a new name.
+- Keep a step's type for the workflows already running. To change it, give the changed step a new name, behind `Run::version`: a new name alone is another path (GIONG-E0701).
+- Give a workflow an input of its type: `&1042i64` for a function that takes an `i64`, since a plain `&1042` is an `i32`.
+- With `Json<T>`, give new fields `#[serde(default)]`, so that old values still read.
+- Record a reference to large data (a file, an object's key) instead of the data.
 
 [All error codes](README.md)
 "#),
-    (703, r#"# GIONG-E0703: a transactional step failed and was rolled back
+    (703, r#"# GIONG-E0703: a step failed after its last attempt
 
-Raised by giong-durable, running `Run::tx_step` or `Run::tx_finish`. In code: `giong::error::Code::DurableStep`.
+Raised by giong-durable, running `Run::step` or `Run::tx_step`. In code: `giong::error::Code::DurableStep`.
 
 ## What happened
 
-A statement of the step's own transaction failed. The transaction was rolled back with the step's writes, and nothing was recorded.
+Every attempt at the step failed, or one failed with a `Failure::permanent`. The failure is recorded: the step does not run again, and returns this error on every replay. The last failure's text is in the message.
+
+The attempts of a transactional step were rolled back, with all they wrote.
 
 ## How to fix it
 
-- Fix the cause the message names (the PostgreSQL error is included).
-- Run the workflow again from `Durable::recover`: the step runs again, from the start of its transaction.
+- Handle it in the workflow: compensate for earlier steps, take another way, or pass it on with `?`, which finishes the workflow as failed.
+- For more attempts, or longer waits between them, use `Run::step_with` or `Run::tx_step_with` with a `Retry`; `Retry::new().attempts(u32::MAX)` has no end. Do not put a loop around the step instead: each turn is another step with another key, and a service that had acted, and whose answer was lost, acts again.
 
 [All error codes](README.md)
 "#),
     (705, r#"# GIONG-E0705: the workflow was already started
 
-Raised by giong-durable, `Durable::start` (or a deferred start's first step). In code: `giong::error::Code::DurableAlreadyStarted`.
+Raised by giong-durable, `Durable::start`, `Durable::call` or `Run::start`. In code: `giong::error::Code::DurableAlreadyStarted`.
 
 ## What happened
 
-A workflow with this id is already in the journal: running, finished, or kept by `Journal::compact`. A deferred start that fails this way rolls back its first step's writes.
+A workflow with this name and id is in the journal, running or finished, and was started with another input. (With the same input this is no error: the earlier start answers.)
 
 ## How to fix it
 
-- Workflow ids are unique: pick a new id for a new workflow.
-- To get the output of the finished one, call `Durable::output`; to continue an unfinished one, run it from `Durable::recover`.
-- To reuse ids, remove finished workflows with `Journal::forget`.
+- Give each piece of work an id of its own: an order's number, a request's idempotency key.
+- If it is the same work, start it with the same input, byte for byte: leave out what differs between two requests for the same thing, such as a time.
+- An id can be used again once its workflow has finished and is forgotten (`Builder::forget_after`). Do not call `Durable::forget` for the sake of one id: it deletes every workflow that finished before the age it is given, and with them what protects their ids from being started twice.
+- Inputs are compared as they are recorded. A `HashMap` in a `Json<T>` is written in another order each time: use a `BTreeMap`.
+- A field that new code adds to a `Json` input is written too, and makes the request another one than before the deploy: give it `#[serde(default, skip_serializing_if = "Option::is_none")]`.
 
 [All error codes](README.md)
 "#),
@@ -1405,29 +1433,128 @@ Raised by giong-durable, recording a step. In code: `giong::error::Code::Durable
 
 ## What happened
 
-Two executions of the same workflow run at once (two processes recovered it, or it was recovered while still running), and the other one recorded this step first. The journal keeps the first record; a transactional step that loses is rolled back with its writes.
+Two executions of the same workflow ran at once, and the other one recorded this step first. That happens when a worker stopped answering for longer than its lease, another worker took its workflows over, and the first came back in the middle of a step. The journal keeps the first record; a transactional step that comes second is rolled back with its writes.
+
+The engine handles this by itself: the second execution stops, and the workflow goes on where its lease is.
 
 ## How to fix it
 
-- Stop this execution: the other one owns the workflow.
-- Recover each workflow in one process only, for example by giving each process its own journal, or by recovering only after the previous process is gone.
+- Nothing, if it is rare.
+- If it is not, workers lose their lease while they still run: look for what blocks them (a long computation belongs on `giong::blocking`), or give the engine a longer `Builder::lease`.
 
 [All error codes](README.md)
 "#),
-    (707, r#"# GIONG-E0707: a request step failed before it had a response
+    (707, r#"# GIONG-E0707: a request step got no response
 
 Raised by giong-durable, running `Run::http`. In code: `giong::error::Code::DurableRequest`.
 
 ## What happened
 
-The request could not be sent, or no response came back (a refused connection, a timeout, a TLS failure). Nothing was recorded: the step has no result yet. The server may still have received the request and acted on it.
+No attempt at the request got a response (a refused connection, a timeout, a TLS failure), or the request could not be made at all. That is recorded: the step does not run again, and returns this error on every replay. The server may still have received a request and acted on it.
 
-A response with any status, 404 and 500 included, is not this error: it is the step's result, and it is recorded.
+A response with any status is not this error: it is the step's result. One that says "not now" (408, 425, 429, 500, 502, 503, 504) is tried again first, and is the result if the last attempt gets it too.
 
 ## How to fix it
 
-- Call `Run::http` again for the same step, now or after a pause: it sends the same `Idempotency-Key`, so a server that honours the header acts on the request at most once.
-- Or stop the workflow and run it again from `Durable::recover` later: the step is sent again, with the same key.
+- Handle it in the workflow, as for GIONG-E0703. To learn whether the server acted, ask it for the piece of work by a name of your own: put the order's number, say, in the request.
+- For more attempts, use `Run::http_with` with a `Retry`.
+
+[All error codes](README.md)
+"#),
+    (708, r#"# GIONG-E0708: the workflow failed
+
+Raised by giong-durable, `Durable::call`, `Durable::output` or `Run::join`. In code: `giong::error::Code::DurableWorkflowFailed`.
+
+## What happened
+
+The workflow finished, with a failure: its code returned an error. The message has the failure's text. It is recorded, so asking for the same id again returns the same failure and runs nothing.
+
+## How to fix it
+
+- Fix what the message names. To do the work again, start it with another id: this one stands for this outcome until the workflow is forgotten (`Builder::forget_after`).
+- If the workflow should have tried longer, give the step that failed a longer `Retry`.
+
+[All error codes](README.md)
+"#),
+    (709, r#"# GIONG-E0709: no running workflow has that id
+
+Raised by giong-durable, `Durable::send`, `Durable::send_once` or `Run::send`. In code: `giong::error::Code::DurableNotRunning`.
+
+## What happened
+
+A message is stored for a running workflow, and this one was never started, or has finished. Nothing was stored.
+
+`Durable::call` returns it, with another text, if the workflow finished on another worker and was forgotten before the call read its output.
+
+## How to fix it
+
+- Send after `Durable::start` returned: the workflow is there from then on.
+- Check the workflow's name and id; `Durable::status` says where it stands.
+- For a call: keep finished workflows for longer than a call may wait (`Builder::forget_after`, the age given to `Durable::forget`).
+
+[All error codes](README.md)
+"#),
+    (710, r#"# GIONG-E0710: no workflow is registered under that name
+
+Raised by giong-durable, `Durable::start`, `Durable::call` or `Run::start`. In code: `giong::error::Code::DurableUnknownWorkflow`.
+
+## What happened
+
+The engine has no code for the workflow's name, so it cannot run it. Nothing was started.
+
+## How to fix it
+
+- Register it with `Builder::workflow` before `Builder::open`, in every process that starts it.
+- To send a message to a workflow that other processes run, or to read its output, no registration is needed: `send`, `status` and `output` work with any name.
+
+[All error codes](README.md)
+"#),
+    (711, r#"# GIONG-E0711: a workflow's name or id, or a topic, is not valid
+
+Raised by giong-durable, `Builder::open`, or a call with a workflow's id. In code: `giong::error::Code::DurableConfig`.
+
+## What happened
+
+A workflow's name and id together are its key in the journal, as `name/id`. The name was empty or had a `/` or a NUL byte in it, the id was empty or had a NUL byte in it, the two were longer than 511 bytes together, or two workflows were registered under one name.
+
+A message's topic, and the key it is sent once for, have at most 512 bytes each and no NUL byte.
+
+## How to fix it
+
+- Use a short name without a `/`, and register each name once.
+- For an id that may be long, use a hash of it.
+
+[All error codes](README.md)
+"#),
+    (712, r#"# GIONG-E0712: the durable engine was shut down
+
+Raised by giong-durable, any call that starts or waits for a workflow. In code: `giong::error::Code::DurableClosed`.
+
+## What happened
+
+`Durable::shutdown` was called on this engine. It begins no step and starts nothing any more, and calls that waited for a workflow end with this error. The unfinished workflows are in the journal: another process that shares it takes them over within a second (`Builder::poll`), or this one goes on with them when it starts next.
+
+## How to fix it
+
+- Stop taking requests before `Durable::shutdown`.
+- A caller that got this error can ask again, with the same id, another process or this one after its restart.
+
+[All error codes](README.md)
+"#),
+    (713, r#"# GIONG-E0713: a workflow panicked
+
+Raised by giong-durable, running a workflow. In code: `giong::error::Code::DurablePanicked`.
+
+## What happened
+
+The workflow's code panicked. The step it was in recorded nothing; the steps before it are recorded. A panic is a bug, and would come again at once, so the engine does not try the workflow again by itself: `Durable::stuck` lists it, calls for it get this error on every worker, and it is tried again when the process starts next.
+
+If a `Durable::call` ran the code and it panicked before its first step, nothing is in the journal: the call gets the error, and the id is as free as before.
+
+## How to fix it
+
+- Fix the panic and deploy: the workflow goes on after its last recorded step.
+- For a failure that is expected, return a `Failure` instead.
 
 [All error codes](README.md)
 "#),
@@ -2906,6 +3033,134 @@ The private key lives in a separate process, which signs each full handshake for
 
 - Look for the key process (`giong-tls-key-process`) in the system log: `dmesg` shows an OOM kill, or an `audit: type=1326` line naming the system call its seccomp filter refused. Report the latter as a giong-tls bug, with the line.
 - Start a new key process by loading the certificates again: `certs.replace_pem_isolated(&[(chain, key_file)])`. Every acceptor made from the set uses it from the next handshake on.
+
+[All error codes](README.md)
+"#),
+    (2040, r#"# GIONG-E2040: automatic certificates cannot work as configured
+
+Raised by giong-http's `acme` feature, by `Acme::start`; later, if the state directory stops working, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeConfig`.
+
+## What happened
+
+One of these, which the message names:
+
+- A name that cannot have a certificate from ACME: a wildcard, an IP address, a name of one label (`localhost`), a URL, or a name with letters outside ASCII.
+- `Acme::agree_to_terms` was not called.
+- The directory URL is not `https`, or the HMAC key given to `Acme::external_account` is not base64url.
+- The state directory cannot be created, read or written.
+
+## How to fix it
+
+- List the names one by one, as clients type them: `www.example.com`. Other scripts go in their `xn--` form. A wildcard needs changes to DNS records, which this client does not make.
+- Read the authority's terms and call `Acme::agree_to_terms`.
+- Give `Acme::new` a directory that the server's user owns, on a disk with room. In a container with a read-only root, mount a volume there.
+
+[All error codes](README.md)
+"#),
+    (2041, r#"# GIONG-E2041: the certificate authority cannot be reached
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeUnreachable`.
+
+## What happened
+
+An order for a certificate stopped because the authority did not answer: no connection, a TLS error, a status of 500 or more, or an order that did not finish in five minutes. The certificate in use stays in use. The next attempt comes after 1, 10 and 100 minutes, then daily, or when the authority's `Retry-After` says.
+
+## How to fix it
+
+- An outage of the authority passes by itself: a renewal starts weeks before the old certificate expires.
+- Otherwise open an HTTPS connection to the directory URL from the server's machine or container (`curl` will do). What stops it is usually an egress firewall, DNS, a proxy, or a clock that is wrong.
+- For an authority of your own, trust its certificate with `Acme::tls`.
+
+[All error codes](README.md)
+"#),
+    (2042, r#"# GIONG-E2042: the certificate authority refused
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeRefused`.
+
+## What happened
+
+The authority answered an order with an error, and the message has its words. A certificate in use stays in use, and the order is tried again later. Common ones:
+
+- `rateLimited`: too many certificates or failed attempts. Let's Encrypt issues five certificates for the same names in a week, except for renewals it advised itself.
+- `caa`: a CAA record of the domain does not allow this authority.
+- `rejectedIdentifier`: the authority issues no certificates for this name.
+- `externalAccountRequired`, or a message that asks for `Acme::external_account`: the authority serves known customers only.
+- An answer that is not ACME: the directory URL leads somewhere else.
+
+## How to fix it
+
+- Do what the authority's message says. For a rate limit, wait: the next attempt keeps to its `Retry-After`.
+- Keep the state directory from one start to the next (in a container, on a volume). Without it every start orders a new certificate, which is how most limits are reached.
+- Try a new configuration with `LETS_ENCRYPT_STAGING` first, whose limits are far higher.
+
+[All error codes](README.md)
+"#),
+    (2043, r#"# GIONG-E2043: the certificate authority could not check a name
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeNotValidated`.
+
+## What happened
+
+Before it issues a certificate, the authority connects to each name on port 443 and offers the protocol `acme-tls/1` (the TLS-ALPN-01 challenge). It did not get this server's answer. The message has the name and what the authority saw.
+
+## How to fix it
+
+- `dig A name` and `dig AAAA name` must give addresses of this server only. A forgotten AAAA record is a common cause: authorities prefer IPv6.
+- Port 443 of those addresses must reach the server from the whole internet, as raw TCP. An authority checks from several places, so an allow list or a geographic block fails.
+- Nothing in front may end TLS. A CDN or a load balancer in HTTPS mode answers the check itself. Use its TCP mode, or let it have the certificate.
+- Several machines behind one address must share the state directory, or the check reaches one that does not know the answer.
+- The server must be accepting connections, with an acceptor made from `Renewer::certificates`.
+
+Let's Encrypt allows five failed checks of a name in an hour. giong stays below that by itself.
+
+[All error codes](README.md)
+"#),
+    (2044, r#"# GIONG-E2044: no certificate has been issued yet
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeNoCertificate`.
+
+## What happened
+
+A client connected before the first certificate was issued. The server has nothing to prove its name with, so it refused the handshake. The client sees a TLS alert, not a self-signed certificate it would have to be told to trust.
+
+This happens in the first seconds of a server's first start. Later starts read the certificate from the state directory. The authority's own check is answered during this time: it needs no certificate.
+
+## How to fix it
+
+- Wait for `Renewer::ready` before announcing the server (a load balancer's health check, a DNS change).
+- If it lasts, no certificate is being issued. `Renewer::status` has the last error, and stderr a line for each failed attempt.
+- Keep the state directory on storage that outlives the container. Without it, every start waits for a new certificate.
+
+[All error codes](README.md)
+"#),
+    (2045, r#"# GIONG-E2045: a check by the certificate authority
+
+Raised by giong-tls, `TlsAcceptor::accept`, on a server whose certificates come from an ACME authority through giong-http's `acme` feature. In code: `giong::error::Code::AcmeCheck`.
+
+## What happened
+
+Nothing is wrong. The authority connected to see that this server answers for the name it asked a certificate for (TLS-ALPN-01, RFC 8737). giong-tls answered during the handshake and closed the connection, which never carries data, so there is no stream to return. An authority usually connects several times for each name, from several places.
+
+## How to fix it
+
+- Go on accepting, as after any failed handshake. `giong_http::Server::serve_tls` does.
+- A server that calls `accept` itself and logs its errors can leave this code out.
+
+[All error codes](README.md)
+"#),
+    (2046, r#"# GIONG-E2046: a certificate is about to expire and cannot be renewed
+
+Raised by giong-http's `acme` feature, on stderr and in `Renewer::status`. In code: `giong::error::Code::AcmeExpiring`.
+
+## What happened
+
+A certificate has less than a sixth of its life left, and the attempts to renew it have failed. The message has the hours left, or says that it has expired, and the last error, which is one of [E2040](E2040.md) to [E2043](E2043.md). The certificate is still served. Once it expires, clients refuse the server.
+
+## How to fix it
+
+- Do what the page of the last error says. The next attempt comes by itself; starting the server again brings it forward to at most 12 minutes after the last one.
+- If the authority is down for long, use another one: change the directory URL given to `Acme::new`. The old certificate is served until the new one arrives.
+- Set an alert on this code in the logs, or on `failures` in `Renewer::status`.
 
 [All error codes](README.md)
 "#),

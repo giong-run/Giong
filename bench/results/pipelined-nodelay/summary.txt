@@ -1,0 +1,21 @@
+endpoint        server         req/s median       min       max   p50 ms   p99 ms
+json            axum                 174819    156906    176620     0.29     0.38
+json            axum-nodelay         172510    165986    173914     0.29     0.41
+json            giong-http           202054    186217    203813     0.12     0.27
+
+users           axum                  18160     17678     18715     2.81     3.13
+users           axum-nodelay          18142     16394     18311     2.83     3.21
+users           giong-http            60051     58485     61152     0.79     0.96
+
+compute?n=25    axum                   3956      3857      4032    12.98    14.42
+compute?n=25    axum-nodelay           3905      3768      4227    12.93    14.91
+compute?n=25    giong-http             4378      4196      4413    11.11    12.90
+
+pipelined-json  axum                  18257     18148     18351        -        -
+pipelined-json  axum-nodelay         133824    122182    139233        -        -
+pipelined-json  giong-http          1797366   1786792   1843446        -        -
+
+memory after load (RSS, MB, median):
+  axum             5.2
+  axum-nodelay     5.2
+  giong-http       6.9

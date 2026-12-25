@@ -185,7 +185,7 @@ jobs:
   # Every job above passed, or `plan` chose to skip them. One name to require.
   windows-checks:
     needs: [plan, runtime, runtime-repeat, crates, windows-msrv]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - env:

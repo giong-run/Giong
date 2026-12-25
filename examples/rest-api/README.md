@@ -37,7 +37,7 @@ Errors are problem+json bodies with a code (`{"status":404,"code":"user_not_foun
 | `LISTEN` | `127.0.0.1:8443` | this machine only; `0.0.0.0:8443` to take connections from the network |
 | `TLS_CERT`, `TLS_KEY` | (none) | PEM files; without both, plain HTTP (behind a proxy that does TLS) |
 | `WORKERS` | every core | |
-| `DB_POOL`, `CACHE_POOL` | `2`, `1` | connections per worker: statements and commands pipeline over them, so a few go a long way |
+| `DB_POOL`, `CACHE_POOL` | `2`, `1` | connections per worker: statements and commands pipeline over them, so a few go a long way for reads; writes need more (see [Performance](#performance)) |
 | `CACHE_TTL_SECS` | `60` | |
 | `ACCESS_LOG` | `stdout` | one JSON line per request, or `off` |
 | `GIONG_MCP`, `GIONG_MCP_TOKEN` | (off) | [giong-mcp](../../giong-mcp/README.md), so an agent can look inside the running service |
@@ -60,18 +60,19 @@ At startup the service applies the files of `migrations/` it has not applied yet
 
 ## Against axum
 
-[`bench/rest-api-axum`](../../bench/rest-api-axum) is the same API on axum 0.8, tokio-postgres with deadpool-postgres, redis-rs and rustls: the same routes, SQL, validation, cache and middleware. `bench/rest-api.sh` measures both; see [Performance](#performance).
+[`bench/rest-api-axum`](../../bench/rest-api-axum) is the same API on axum 0.8, tokio-postgres with deadpool-postgres, redis-rs and rustls: the same routes except the export, and the same SQL, validation, cache and middleware. `bench/rest-api.sh` measures both; see [Performance](#performance).
 
 ## Performance
 
-Measured with `bench/rest-api.sh`: this example against the same API on axum 0.8.9 (Tokio 1.54, tokio-postgres 0.7.18 with deadpool-postgres 0.14.2, redis-rs 1.8.1, rustls 0.23.46 through axum-server 0.7.3, tower-http 0.6.11), on a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18). Each server runs one worker on its own core and serves HTTPS (TLS 1.3, a P-256 certificate); `wrk` 4.1 runs on a second core with 50 connections; PostgreSQL 16.15 (with `fsync` off, so writes measure the servers and not the disk) and Redis 7.0.15 share the last two, with 10,000 users. `get` reads one of the first 1,000 users, from the cache; `list` reads a page of 20 from PostgreSQL; `create` inserts a user. Neither writes an access log; both add request ids, gzip and the 10 s timeout. giong keeps 2 PostgreSQL connections, axum 32, its best in a sweep of 4, 8, 16, 32 and 64. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s. Every response was a 2xx.
+Measured with `bench/rest-api.sh`: this example against the same API on axum 0.8.9 (Tokio 1.54, tokio-postgres 0.7.18 with deadpool-postgres 0.14.2, redis-rs 1.8.1, rustls 0.23.46 through axum-server 0.7.3, tower-http 0.6.11), on a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18). Each server runs one worker on its own core and serves HTTPS (TLS 1.3, a P-256 certificate); `wrk` 4.1 runs on a second core with 50 connections; PostgreSQL 16.15 (with `fsync` off, so writes measure the servers and not the disk) and Redis 7.0.15 share the last two, with 10,000 users. `get` reads one of the first 1,000 users, from the cache; `list` reads a page of 20 from PostgreSQL; `create` inserts a user. Neither writes an access log; both add request ids, gzip and the 10 s timeout. giong keeps 2 PostgreSQL connections, axum 32, its best in a quick sweep (one 3 s round each) of 4, 8, 16, 32 and 64. Requests per second, median of 5 interleaved rounds of 5 s, with the range; p99 is the median of the rounds' p99s. Every response was a 2xx.
 
-| | `get` (cache) | p99 | `list` (PostgreSQL) | p99 | `create` | p99 |
+| | `get` (cache) | p99 | `list` (PostgreSQL) | p99 | `create`, `fsync` off | p99 |
 |---|---|---|---|---|---|---|
 | **giong** | **65.7k** (60.0–71.6k) | **2.22 ms** | **28.2k** (25.8–36.1k) | **4.11 ms** | **47.7k** (46.9–48.5k) | **3.78 ms** |
 | axum | 43.6k (41.8–44.6k) | 3.39 ms | 18.1k (16.9–18.8k) | 7.74 ms | 23.6k (21.2–26.6k) | 5.91 ms |
 
-- **1.5 times axum on cached reads, 1.6 times on pages from PostgreSQL, 2.0 times on inserts.**
+- **1.5 times axum on cached reads, 1.6 times on pages from PostgreSQL, 2.0 times on inserts with `fsync` off.**
+- **Inserts are slower than axum's when a commit waits for the disk and `DB_POOL` stays at 2, and far slower when the disk is slow.** On the test machine's disk (0.06 ms a flush) giong does 12.9k inserts a second and axum, with its 32 connections, 17.7k. With commits that take 1 ms, giong does 820 and axum 13.9k: the inserts of all requests stand in line on two connections, and each commits before the next starts. With `DB_POOL=32` giong does 12.8k. Raise `DB_POOL` for a service that writes ([the measurement](../../bench/results/rest-api/commit-latency/README.md)).
 - The server's core was what limited every run: 94 to 97% busy for both. On `list`, giong kept the two database cores 179% busy out of 200, axum 171%.
 - Resident memory, read after each measurement: 8.1 to 8.4 MiB for giong, 9.2 to 9.5 MiB for axum. Of giong's 8.4 MiB, about 3.1 MiB are the pages of its own code, 2.2 MiB those of libc and the other shared libraries, and 2.9 MiB its data; heaptrack puts the peak of the heap under this load at 2.2 MiB, of which about 0.5 MiB are buffers and future blocks kept for reuse.
 

@@ -1,5 +1,10 @@
 # giong-durable: the file journal against the SQLite journal
 
+Measured with the prototype of giong-durable (2026-11-29 to 12-02), before its engine and
+its file format were written anew. That is what made the file journal the one to keep: the
+SQLite journal is gone, and `bench/durable-journal.sh` with it (commit `2930195` has both).
+[`bench/durable`](../../durable/README.md) measures the present one.
+
 `bench/durable-journal.sh` on the machine in machine.txt: 5-step workflows with plain
 steps (`v + 1`, so the journal is the whole cost), `conc` tasks on one giong worker, each
 journal on a fresh file on the same disk, 5 s measured after 1 s of warm-up, 5 rounds

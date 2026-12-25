@@ -36,10 +36,18 @@
 //! wait for the next request arms the connection's alarm for the park time
 //! instead of the idle deadline (`Config::park_after`), and parking itself
 //! is out of line.
+//!
+//! An HTTP/2 connection parks when no stream of it is open and nothing is
+//! left to send (`h2::server::Session::rest`). What its session cannot make
+//! again (the header tables, the windows, the last stream) is written into
+//! some hundred bytes on the [`Shelves`], and read back when the client
+//! sends its next frame. It never moves to a new process, and is served
+//! again to say GOAWAY when it expires or the server shuts down.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::cmp::Ordering as Order;
+use std::collections::{BinaryHeap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::{Rc, Weak};
@@ -51,17 +59,28 @@ use std::time::{Duration, Instant};
 
 use giong::time::{Alarm, Rang};
 
-use crate::server::Slot;
+use crate::h2::Rested;
+use crate::server::{give_buffer, take_buffer, Slot};
+use crate::shelf::{Place, Shelves};
 
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 use crate::handoff;
 
 /// What a parked connection's task is rebuilt with: the stream and the
 /// slot, given to a new connection task of the accept loop's server, with
-/// bytes received for it that the stream does not hold (a plain TCP
-/// connection handed over from another process; otherwise empty). The
-/// address is the client's, if the parked entry kept it.
-pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Option<SocketAddr>, Vec<u8>)>;
+/// what the connection was. The address is the client's, if the parked entry
+/// kept it.
+pub(crate) type Revive<S> = Box<dyn Fn(S, Slot, Option<SocketAddr>, Was)>;
+
+/// What a connection was when it parked.
+pub(crate) enum Was {
+    /// HTTP/1.1 between requests, with bytes received for it that the stream
+    /// does not hold (a plain TCP connection handed over from another
+    /// process; otherwise empty).
+    Http1(Vec<u8>),
+    /// HTTP/2 with no stream open.
+    Http2(Rested),
+}
 
 /// A stream that can park: its receive is left armed in the driver with the
 /// parked entry's waker, and what it no longer needs while parked goes.
@@ -170,6 +189,10 @@ pub(crate) trait AnyParking {
     fn unreserve(&self, reserved: Reserved);
     fn wake_sweeper(&self);
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
+    /// Whether connections on streams of the type `stream` park here.
+    fn holds(&self, stream: TypeId) -> bool;
+    /// A time before any of the accept loop's connections was there.
+    fn epoch(&self) -> Instant;
     /// The accept loop hands its connections to a new process at shutdown
     /// (or will try): a connection answers without `Connection: close`, and
     /// once idle in a shutdown parks at once.
@@ -274,12 +297,59 @@ struct Inner<S> {
     entries: Vec<Entry<S>>,
     /// Free entries, by index.
     free: Vec<u32>,
-    /// Parked entries in the order they parked, with their idle deadlines.
-    /// Entries revived since stay until they reach the front, and are then
-    /// skipped (their generation has moved on).
-    queue: VecDeque<Queued>,
+    /// Parked entries, with their idle deadlines. Entries revived since stay
+    /// until they reach the front, and are then skipped (their generation has
+    /// moved on).
+    queue: Deadlines,
+    /// Where in `rested` is what the HTTP/2 connections among them keep, by
+    /// entry: apart from the entries, which cost HTTP/1.1 connections nothing
+    /// for it, and only as long as the highest entry an HTTP/2 connection has
+    /// been in.
+    http2: Vec<Option<Place>>,
+    rested: Shelves,
     /// Connections parked now.
     parked: usize,
+}
+
+/// A connection taken out of its entry.
+struct Taken<S> {
+    stream: S,
+    slot: Slot,
+    peer: Option<SocketAddr>,
+    http2: Option<Rested>,
+}
+
+impl<S> Inner<S> {
+    /// Queues a parked connection by its idle deadline.
+    fn enqueue(&mut self, queued: Queued) {
+        // Entries of connections revived since are left in the queue: once
+        // they are most of it, they go.
+        if self.queue.len() >= 2 * self.parked + STALE_KEPT {
+            let entries = &self.entries;
+            self.queue
+                .retain(|q| entries[q.idx as usize].generation == q.generation);
+        }
+        self.queue.push(queued);
+    }
+
+    /// Takes the connection parked in entry `idx` out, and frees the entry.
+    fn take(&mut self, idx: u32) -> Option<Taken<S>> {
+        let at = idx as usize;
+        let (stream, slot, peer) = self.entries.get_mut(at)?.take()?;
+        let http2 = self.http2.get_mut(at).and_then(Option::take).map(|place| {
+            let mut bytes = take_buffer();
+            self.rested.take(place, &mut bytes);
+            Rested(bytes)
+        });
+        free(self, idx);
+        self.parked -= 1;
+        Some(Taken {
+            stream,
+            slot,
+            peer,
+            http2,
+        })
+    }
 }
 
 /// 12 bytes: one for every connection parked, and for each revived since
@@ -292,12 +362,94 @@ struct Queued {
     deadline: u32,
 }
 
+/// The heap of [`Deadlines`] has the earliest on top.
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> Order {
+        (other.deadline.wrapping_sub(self.deadline) as i32).cmp(&0)
+    }
+}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+    }
+}
+
+impl Eq for Queued {}
+
+/// Parked entries by their idle deadlines, the earliest first.
+#[derive(Default)]
+struct Deadlines {
+    /// Those that parked in the order of their deadlines, as nearly all do.
+    in_order: VecDeque<Queued>,
+    /// Those that parked after one with a later deadline: HTTP/2 connections
+    /// that park again after a PING, which does not make them less idle. Put
+    /// in their place in `in_order`, each would move up to half of it: 8 µs
+    /// with 100,000 parked, 0.15 ms with a million.
+    late: BinaryHeap<Queued>,
+}
+
+impl Deadlines {
+    fn len(&self) -> usize {
+        self.in_order.len() + self.late.len()
+    }
+
+    fn push(&mut self, queued: Queued) {
+        match self.in_order.back() {
+            Some(last) if after(last.deadline, queued.deadline) => self.late.push(queued),
+            _ => self.in_order.push_back(queued),
+        }
+    }
+
+    /// Whether the earliest is in `late`.
+    fn late_first(&self) -> bool {
+        match (self.late.peek(), self.in_order.front()) {
+            (Some(late), Some(front)) => after(front.deadline, late.deadline),
+            (late, _) => late.is_some(),
+        }
+    }
+
+    fn front(&self) -> Option<&Queued> {
+        if self.late_first() {
+            self.late.peek()
+        } else {
+            self.in_order.front()
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Queued> {
+        if self.late_first() {
+            self.late.pop()
+        } else {
+            self.in_order.pop_front()
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Queued) -> bool) {
+        self.in_order.retain(&keep);
+        self.late.retain(&keep);
+    }
+
+    fn clear(&mut self) {
+        self.in_order.clear();
+        self.late.clear();
+    }
+}
+
 impl<S> Default for Inner<S> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            queue: VecDeque::new(),
+            queue: Deadlines::default(),
+            http2: Vec::new(),
+            rested: Shelves::default(),
             parked: 0,
         }
     }
@@ -340,6 +492,10 @@ const RELEASE_QUIET: Duration = Duration::from_millis(50);
 /// The longest a release waits for parking to pause, and the shortest time
 /// between two releases.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// How many entries of revived connections the queue of deadlines may hold
+/// beyond twice as many as are parked.
+const STALE_KEPT: usize = 64;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(0);
 
@@ -430,13 +586,15 @@ impl<S: Parkable> Parking<S> {
     }
 
     /// Parks a connection in the entry `reserved`, until its idle deadline
-    /// at most. `peer`: its client's address.
+    /// at most. `peer`: its client's address. `http2`: what it keeps, if it is
+    /// an HTTP/2 connection.
     pub(crate) fn park(
         &self,
         reserved: Reserved,
         mut stream: S,
         slot: Slot,
         peer: Option<SocketAddr>,
+        http2: Option<Rested>,
     ) {
         let idx = reserved.0;
         let generation = self.inner.borrow().entries[idx as usize].generation;
@@ -456,7 +614,15 @@ impl<S: Parkable> Parking<S> {
                 _ => 0,
             });
             entry.conn = Some((stream, slot));
-            inner.queue.push_back(Queued {
+            if let Some(Rested(bytes)) = http2 {
+                let at = idx as usize;
+                if inner.http2.len() <= at {
+                    inner.http2.resize_with(at + 1, || None);
+                }
+                inner.http2[at] = Some(inner.rested.put(&bytes));
+                give_buffer(bytes);
+            }
+            inner.enqueue(Queued {
                 idx,
                 generation,
                 deadline,
@@ -564,23 +730,41 @@ impl<S: Parkable> Parking<S> {
 
     /// Takes the connection out of entry `idx` if it is still the one
     /// `generation` names (any, for `None`).
-    fn take(&self, idx: u32, generation: Option<u32>) -> Option<(S, Slot, Option<SocketAddr>)> {
+    fn take(&self, idx: u32, generation: Option<u32>) -> Option<Taken<S>> {
         let mut inner = self.inner.borrow_mut();
-        let entry = inner.entries.get_mut(idx as usize)?;
+        let entry = inner.entries.get(idx as usize)?;
         if generation.is_some_and(|g| g != entry.generation) {
             return None;
         }
-        let conn = entry.take()?;
-        free(&mut inner, idx);
-        inner.parked -= 1;
-        Some(conn)
+        inner.take(idx)
+    }
+
+    /// Serves a connection taken out of its entry again.
+    fn serve_again(&self, conn: Taken<S>) {
+        let was = conn.http2.map_or(Was::Http1(Vec::new()), Was::Http2);
+        (self.revive)(conn.stream, conn.slot, conn.peer, was);
+    }
+
+    /// At shutdown: serves the parked HTTP/2 connections again, which tell
+    /// their clients (GOAWAY) and close. They never move to a new process.
+    fn revive_http2(&self) {
+        let conns: Vec<_> = {
+            let mut inner = self.inner.borrow_mut();
+            let at = |(idx, http2): (usize, &Option<_>)| http2.is_some().then_some(idx as u32);
+            let idxs: Vec<u32> = inner.http2.iter().enumerate().filter_map(at).collect();
+            idxs.into_iter().filter_map(|i| inner.take(i)).collect()
+        };
+        for conn in conns {
+            self.serve_again(conn);
+        }
     }
 
     /// Closes the parked connections whose deadline (or `shut_at`, the
     /// end of the shutdown's linger) is not after `now`, and returns the
-    /// next deadline. Before a shutdown, a connection whose stream says it
-    /// was not idle until now ([`Parkable::expires`]) is served again
-    /// instead.
+    /// next deadline. An HTTP/2 connection is served again instead, to
+    /// tell its client (GOAWAY) before it closes, and so is, before a
+    /// shutdown, one whose stream says it was not idle until now
+    /// ([`Parkable::expires`]).
     fn expire(&self, now: Instant, shut_at: Option<Instant>) -> Option<Instant> {
         let now_ms = self.millis(now);
         let shut_ms = shut_at.map(|at| self.millis(at));
@@ -610,10 +794,8 @@ impl<S: Parkable> Parking<S> {
                     break Some(now + Duration::from_millis(u64::from(wait)));
                 }
                 inner.queue.pop_front();
-                if let Some(mut conn) = inner.entries[idx as usize].take() {
-                    free(&mut inner, idx);
-                    inner.parked -= 1;
-                    if shut_ms.is_none() && !conn.0.expires() {
+                if let Some(mut conn) = inner.take(idx) {
+                    if conn.http2.is_some() || (shut_ms.is_none() && !conn.stream.expires()) {
                         revived.push(conn);
                     } else {
                         expired.push(conn);
@@ -623,8 +805,8 @@ impl<S: Parkable> Parking<S> {
         };
         // Closed out of the borrow: dropping a slot may wake the accept loop.
         drop(expired);
-        for (stream, slot, peer) in revived {
-            (self.revive)(stream, slot, peer, Vec::new());
+        for conn in revived {
+            self.serve_again(conn);
         }
         next
     }
@@ -717,7 +899,7 @@ impl<S: Parkable> Parking<S> {
     /// Serves a connection another process handed over, as a revived one.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn adopt(&self, stream: S, slot: Slot, received: Vec<u8>) {
-        (self.revive)(stream, slot, None, received);
+        (self.revive)(stream, slot, None, Was::Http1(received));
     }
 
     /// Drops every parked connection (the sweeper task is gone: the runtime
@@ -729,6 +911,8 @@ impl<S: Parkable> Parking<S> {
             inner.queue.clear();
             inner.parked = 0;
             inner.free.clear();
+            inner.http2.clear();
+            inner.rested = Shelves::default();
             inner.entries.drain(..).filter_map(|e| e.conn).collect()
         };
         drop(conns);
@@ -750,6 +934,14 @@ impl<S: Parkable> AnyParking for Parking<S> {
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
+    }
+
+    fn holds(&self, stream: TypeId) -> bool {
+        stream == TypeId::of::<S>()
+    }
+
+    fn epoch(&self) -> Instant {
+        self.epoch
     }
 
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -862,8 +1054,8 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
                 parking.take_remote(cx.waker());
                 std::mem::swap(&mut woken, &mut *parking.ready.borrow_mut());
                 for (idx, generation) in woken.drain(..) {
-                    if let Some((stream, slot, peer)) = parking.take(idx, generation) {
-                        (parking.revive)(stream, slot, peer, Vec::new());
+                    if let Some(conn) = parking.take(idx, generation) {
+                        parking.serve_again(conn);
                     }
                 }
                 let now = giong::time::turn_clock();
@@ -907,6 +1099,7 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Rang::Deadline) => {}
                     Poll::Ready(Rang::Shutdown) => {
+                        parking.revive_http2();
                         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
                         if parking.hands_over() {
                             return Poll::Ready(Swept::HandOver);
@@ -1175,7 +1368,87 @@ fn wake_shared(data: *const ()) {
 
 #[cfg(test)]
 mod tests {
-    use super::after;
+    use super::*;
+
+    fn entry(inner: &mut Inner<()>) -> u32 {
+        inner.entries.push(Entry {
+            generation: 0,
+            note: 0,
+            conn: None,
+        });
+        inner.parked += 1;
+        inner.entries.len() as u32 - 1
+    }
+
+    #[test]
+    fn a_connection_that_parks_again_is_queued_by_its_own_deadline() {
+        let mut inner = Inner::<()>::default();
+        // Around the wrap of the count.
+        for ms in [0u32, 10, 20, 20, 30, 15, 5, 20, 40] {
+            let idx = entry(&mut inner);
+            inner.enqueue(Queued {
+                idx,
+                generation: 0,
+                deadline: ms.wrapping_sub(18),
+            });
+        }
+        let sorted = [0u32, 5, 10, 15, 20, 20, 20, 30, 40].map(|ms| ms.wrapping_sub(18));
+        assert_eq!(inner.queue.len(), sorted.len());
+        // As the sweeper reads them.
+        for deadline in sorted {
+            assert_eq!(inner.queue.front().map(|q| q.deadline), Some(deadline));
+            assert_eq!(inner.queue.pop_front().map(|q| q.deadline), Some(deadline));
+        }
+        assert!(inner.queue.front().is_none() && inner.queue.pop_front().is_none());
+        // The one it was put before is gone.
+        for (generation, deadline) in [(1, 10), (0, 5)] {
+            inner.enqueue(Queued {
+                idx: 0,
+                generation,
+                deadline,
+            });
+        }
+        inner.queue.retain(|q| q.generation == 0);
+        assert_eq!(inner.queue.pop_front().map(|q| q.deadline), Some(5));
+    }
+
+    /// A connection that parks between any two of its requests leaves an
+    /// entry in the queue each time: with a long idle timeout they would add
+    /// up to thousands.
+    #[test]
+    fn the_queue_of_deadlines_does_not_grow_with_every_park() {
+        let later = |park: u32| 1 + park;
+        let earlier = |park: u32| 20_000 - park;
+        does_not_grow(0, later);
+        // A connection that pings: its deadline is before one that parked.
+        does_not_grow(30_000, earlier);
+        does_not_grow(30_000, |_| 20_000);
+    }
+
+    fn does_not_grow(still_at: u32, busy_at: impl Fn(u32) -> u32) {
+        let mut inner = Inner::<()>::default();
+        let still = entry(&mut inner);
+        inner.enqueue(Queued {
+            idx: still,
+            generation: 0,
+            deadline: still_at,
+        });
+        let busy = entry(&mut inner);
+        for deadline in (0..10_000).map(busy_at) {
+            let generation = inner.entries[busy as usize].generation;
+            inner.enqueue(Queued {
+                idx: busy,
+                generation,
+                deadline,
+            });
+            assert!(inner.queue.len() <= 2 * 2 + STALE_KEPT + 1);
+            // Woken, and its entry freed and taken again.
+            free(&mut inner, busy);
+            inner.free.clear();
+        }
+        let mut left = std::iter::from_fn(|| inner.queue.pop_front());
+        assert!(left.any(|q| q.idx == still));
+    }
 
     #[test]
     fn deadlines_compare_across_the_wrap_of_the_millisecond_count() {

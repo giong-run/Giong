@@ -120,7 +120,7 @@ impl Default for AckPolicy {
 }
 
 impl Space {
-    pub fn new(id: SpaceId) -> Space {
+    pub const fn new(id: SpaceId) -> Space {
         Space {
             id,
             next_pn: 0,
@@ -132,7 +132,11 @@ impl Space {
             unacked_eliciting: 0,
             ack_deadline: None,
             ack_now: false,
-            ecn_received: Ecn::default(),
+            ecn_received: Ecn {
+                ect0: 0,
+                ect1: 0,
+                ce: 0,
+            },
             last_eliciting: None,
             eliciting_in_flight: 0,
             loss_time: None,
@@ -421,12 +425,62 @@ impl Space {
     /// Drops everything sent and received: the space's keys were discarded
     /// (RFC 9001, 4.9). Returns the packets that were in flight so their
     /// bytes leave the congestion window.
-    pub fn discard(&mut self) -> Vec<Sent> {
+    pub fn discard(&mut self) -> VecDeque<Sent> {
         self.received = RangeSet::new();
         self.on_ack_sent();
         self.eliciting_in_flight = 0;
         self.loss_time = None;
-        self.sent.drain(..).collect()
+        std::mem::take(&mut self.sent)
+    }
+}
+
+/// A connection's three spaces, by index (Initial, Handshake, Data). The
+/// first two go when the handshake is confirmed.
+#[derive(Debug)]
+pub struct Spaces {
+    early: Option<Box<[Space; 2]>>,
+    data: Space,
+}
+
+impl Default for Spaces {
+    fn default() -> Spaces {
+        Spaces {
+            early: Some(Self::early()),
+            data: Space::new(SpaceId::Data),
+        }
+    }
+}
+
+impl Spaces {
+    fn early() -> Box<[Space; 2]> {
+        Box::new([Space::new(SpaceId::Initial), Space::new(SpaceId::Handshake)])
+    }
+
+    /// Frees the Initial and Handshake spaces, both discarded. Looked at
+    /// again, they are empty.
+    pub fn drop_early(&mut self) {
+        self.early = None;
+    }
+}
+
+impl std::ops::Index<usize> for Spaces {
+    type Output = Space;
+
+    fn index(&self, i: usize) -> &Space {
+        static GONE: [Space; 2] = [Space::new(SpaceId::Initial), Space::new(SpaceId::Handshake)];
+        match i {
+            2 => &self.data,
+            _ => &self.early.as_deref().unwrap_or(&GONE)[i],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Spaces {
+    fn index_mut(&mut self, i: usize) -> &mut Space {
+        match i {
+            2 => &mut self.data,
+            _ => &mut self.early.get_or_insert_with(Self::early)[i],
+        }
     }
 }
 

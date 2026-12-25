@@ -3,7 +3,8 @@
 # uses and how big its binary is. The same three-route JSON service (a path
 # parameter, a JSON body, a 404) with the same layers (request ids, a log line per
 # request, compression, a timeout), written twice: on giong-web from crates.io
-# (build-giong/) and on axum + tokio + tower-http (build-axum/).
+# (build-giong/) and on axum + tokio + tower-http (build-axum/), each with only the
+# features main.rs uses.
 #
 #   bench/build.sh [rounds]
 #

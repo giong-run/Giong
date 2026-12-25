@@ -24,8 +24,9 @@ spawn +1 instruction, 0.1%; every other case equal).
 
 `run.sh 7 5`: one server core, at once wrk with 16 connections on `/json` (short) and
 wrk with 8 connections on `/compute?n=27` (about 370 us of CPU each); then `/json`
-alone with 50 connections. Off, on, and Tokio (current-thread). Medians of 7
-rounds; latencies in microseconds.
+alone with 50 connections. Off, on, and Tokio (multi-thread runtime, one worker).
+giong's server was built with functions aligned to 64 bytes, Tokio's was not. Medians
+of 7 rounds; latencies in microseconds.
 
 GitHub runner, 4-vCPU Intel Xeon 6975P (`ubuntu-24.04`):
 

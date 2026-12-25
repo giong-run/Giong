@@ -3,13 +3,15 @@ name = "durable-bench"
 version = "0.0.0"
 edition = "2021"
 publish = false
+default-run = "durable-bench"
 
 [workspace]
 
 [dependencies]
 giong = { path = "../../.." }
 giong-postgres = { path = "../../../giong-postgres" }
-giong-durable = { path = "../../../giong-durable", features = ["sqlite", "postgres", "listen"] }
+giong-durable = { path = "../../../giong-durable", features = ["listen"] }
+libc = "0.2"
 
 [profile.release]
 debug = 1

@@ -30,7 +30,7 @@ impl Node {
 }
 
 /// A cluster of primaries, each with `replicas` replicas, the slots split
-/// evenly between the primaries.
+/// evenly between the primaries, then nodes that joined it and serve none.
 struct TestCluster {
     nodes: Vec<Node>,
     primaries: usize,
@@ -202,10 +202,10 @@ async fn connect(port: u16) -> Client {
 }
 
 impl TestCluster {
-    async fn start(primaries: usize, replicas: usize) -> TestCluster {
+    async fn start(primaries: usize, replicas: usize, spare: usize) -> TestCluster {
         let bin = crate::server::find_bin().expect("redis-server");
         let dir = crate::server::new_dir("giong-rc");
-        let total = primaries * (1 + replicas);
+        let total = primaries * (1 + replicas) + spare;
         let mut ports = Vec::new();
         for _ in 0..total {
             ports.push(node_port(&ports));
@@ -283,7 +283,7 @@ impl TestCluster {
     /// The primary that serves `slot` now, as the first node sees it.
     async fn owner(&self, slot: u16) -> u16 {
         let c = connect(self.nodes[0].port).await;
-        let slots: Vec<(i64, i64, (String, u16))> = c
+        let slots: Vec<(i64, i64, u16)> = c
             .query(&cmd("CLUSTER").arg("SLOTS"))
             .await
             .map(|v: Vec<Value>| {
@@ -295,13 +295,7 @@ impl TestCluster {
                                 _ => panic!("{v:?}"),
                             };
                             let node = match &r[2] {
-                                Value::Array(n) => (
-                                    match &n[0] {
-                                        Value::Bulk(b) => String::from_utf8(b.clone()).unwrap(),
-                                        v => panic!("{v:?}"),
-                                    },
-                                    int(&n[1]) as u16,
-                                ),
+                                Value::Array(n) => int(&n[1]) as u16,
                                 v => panic!("{v:?}"),
                             };
                             (int(&r[0]), int(&r[1]), node)
@@ -314,7 +308,7 @@ impl TestCluster {
         slots
             .into_iter()
             .find(|(a, b, _)| (*a..=*b).contains(&i64::from(slot)))
-            .map(|(_, _, (_, port))| port)
+            .map(|(_, _, port)| port)
             .expect("an owner")
     }
 
@@ -329,13 +323,58 @@ where
     F: FnOnce(Rc<TestCluster>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    run_with_spare(primaries, replicas, 0, f);
+}
+
+/// The same with `spare` nodes that serve no slot.
+fn run_with_spare<F, Fut>(primaries: usize, replicas: usize, spare: usize, f: F)
+where
+    F: FnOnce(Rc<TestCluster>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     if !crate::nodes::have_redis() {
         return;
     }
     giong::block_on(async move {
-        let tc = Rc::new(TestCluster::start(primaries, replicas).await);
+        let tc = Rc::new(TestCluster::start(primaries, replicas, spare).await);
         f(tc).await;
     });
+}
+
+/// The ways a cluster can announce its nodes, as `CONFIG SET` settings: by
+/// address, by host name, and by the port alone, for a client to use with
+/// the host it asked (a cluster behind one address).
+const ANNOUNCED: [&str; 3] = ["ip", "hostname", "unknown-endpoint"];
+
+impl TestCluster {
+    /// Has every node announce the cluster in one of the ways of
+    /// [`ANNOUNCED`]; `false` when this server knows only the first.
+    async fn announce(&self, how: &str) -> bool {
+        let hostname = if how == "hostname" { "localhost" } else { "" };
+        for n in &self.nodes {
+            let c = connect(n.port).await;
+            for (name, value) in [
+                ("cluster-announce-hostname", hostname),
+                ("cluster-preferred-endpoint-type", how),
+            ] {
+                let set = cmd("CONFIG").arg("SET").arg(name).arg(value);
+                if c.query::<()>(&set).await.is_err() {
+                    return how == "ip";
+                }
+            }
+        }
+        // The nodes tell each other their names.
+        for n in &self.nodes {
+            let c = connect(n.port).await;
+            wait_until("every node to know the others' names", || async {
+                let nodes: String = c.query(&cmd("CLUSTER").arg("NODES")).await.unwrap();
+                let named = |l: &str| l.contains(",localhost") == !hostname.is_empty();
+                nodes.lines().all(named)
+            })
+            .await;
+        }
+        true
+    }
 }
 
 async fn slot_of(c: &Client, key: &str) -> u16 {
@@ -659,6 +698,116 @@ fn follows_a_slot_being_moved() {
             .await
             .unwrap();
         assert_eq!(replies, [Some("before".into()), Some("asked".into())]);
+    });
+}
+
+/// A node that joined the cluster and serves no slot yet is in no slot map:
+/// a slot being moved to it is followed there because the node that
+/// redirects lists it, however the cluster names its nodes.
+#[test]
+fn follows_a_slot_to_a_node_that_had_none() {
+    for how in ANNOUNCED {
+        run_with_spare(2, 0, 1, |tc| async move {
+            if !tc.announce(how).await {
+                return;
+            }
+            // Not by the address the nodes know: where they announce no
+            // host, this is the one to go on with.
+            let seed = tc.seed().host("localhost");
+            let cluster = Cluster::connect(&[seed]).await.unwrap();
+            assert_eq!(cluster.primaries(), 2);
+            let k = key("first");
+            let slot = slot_of(&connect(tc.nodes[0].port).await, &k).await;
+            let old = tc.node(tc.owner(slot).await);
+            let new = &tc.nodes[2];
+            let (src, dst) = (connect(old.port).await, connect(new.port).await);
+            let setslot = |what: &str, id: &str| {
+                let cmd = cmd("CLUSTER").arg("SETSLOT").arg(slot);
+                cmd.arg(what.to_owned()).arg(id.to_owned())
+            };
+            let _: () = dst.query(&setslot("IMPORTING", &old.id)).await.unwrap();
+            let _: () = src.query(&setslot("MIGRATING", &new.id)).await.unwrap();
+            // A key the old node does not have: ASK.
+            cluster.set(&k, how).await.unwrap();
+            let get = Pipeline::new().add(cmd("GET").arg(&k));
+            let piped: Vec<String> = cluster.pipeline(&get).await.unwrap();
+            assert_eq!(piped, [how]);
+            let v: Option<String> = dst.query(&cmd("GET").arg(&k)).await.unwrap_or(None);
+            assert_eq!(v, None, "the slot is still the old node's");
+            assert_eq!(cluster.primaries(), 2);
+            // The new owner is told first, as redis-cli does it.
+            for n in tc.nodes.iter().rev() {
+                let c = connect(n.port).await;
+                let _: () = c.query(&setslot("NODE", &new.id)).await.unwrap();
+            }
+            // MOVED.
+            let v: String = cluster.get(&k).await.unwrap();
+            assert_eq!(v, how);
+            assert_eq!(cluster.primaries(), 3);
+            let v: String = dst.get(&k).await.unwrap();
+            assert_eq!(v, how);
+        });
+    }
+}
+
+/// A redirection is a text, which a script can answer with too: one that
+/// leads to no node of the cluster is not followed, since the connection
+/// would start with the password, but given back as the error it is.
+#[test]
+fn a_redirection_that_a_script_made_up_leads_nowhere() {
+    run(3, 0, |tc| async move {
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let port = elsewhere.local_addr().unwrap().port();
+        let untouched = |how: &str, line: &str| {
+            let reached = elsewhere.accept().map(|(_, from)| from);
+            assert!(reached.is_err(), "{how}: {line} was followed: {reached:?}");
+        };
+        for how in ANNOUNCED {
+            if !tc.announce(how).await {
+                continue;
+            }
+            let seed = tc.seed().user("default").password("of-the-operator");
+            let cluster = Cluster::connect(&[seed]).await.unwrap();
+            let k = key("script");
+            let slot = slot_of(&connect(tc.nodes[0].port).await, &k).await;
+            for code in ["MOVED", "ASK"] {
+                for host in ["127.0.0.1", "localhost", "", "?"] {
+                    // The nodes list what they were told to meet for 2 s, if it
+                    // does not answer on the bus port given last here.
+                    for n in &tc.nodes {
+                        let c = connect(n.port).await;
+                        wait_until("the address to be listed", || async {
+                            let meet = cmd("CLUSTER").arg("MEET").arg("127.0.0.1");
+                            c.query::<()>(&meet.arg(port).arg(1)).await.unwrap();
+                            let list = cmd("CLUSTER").arg("NODES");
+                            let nodes: String = c.query(&list).await.unwrap();
+                            nodes.contains(&format!(":{port}@1 handshake"))
+                        })
+                        .await;
+                    }
+                    let line = format!("{code} {slot} {host}:{port}");
+                    let script = format!("return redis.error_reply('{line}')");
+                    let eval = cmd("EVAL").arg(script).arg(1).arg(&k);
+                    let e = cluster.query::<Value>(&eval).await.unwrap_err();
+                    untouched(how, &line);
+                    assert_eq!(e.kind(), ErrorKind::Server, "{how} {line}: {e}");
+                    assert_eq!(e.server_code(), Some(code), "{how} {line}: {e}");
+                    let pipe = Pipeline::new()
+                        .add(cmd("SET").arg(&k).arg(&line))
+                        .add(eval)
+                        .add(cmd("GET").arg(&k));
+                    let replies: Vec<Value> = cluster.pipeline(&pipe).await.unwrap();
+                    assert!(matches!(&replies[1], Value::Error(e) if e.code() == code));
+                    untouched(how, &line);
+                    assert_eq!(replies[2], Value::Bulk(line.into_bytes()));
+                }
+            }
+            // The slot is still where it was, for everybody.
+            assert!(!format!("{cluster:?}").contains(&port.to_string()));
+            cluster.set(&k, "kept").await.unwrap();
+            assert_eq!(cluster.primaries(), 3);
+        }
     });
 }
 

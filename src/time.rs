@@ -199,7 +199,11 @@ impl Timers {
     /// and, beyond its range, at its last tick (the timer then fires early;
     /// `Sleep` and `Alarm` simply re-arm themselves).
     fn place(&self, deadline: Instant) -> u64 {
-        let at = self.nanos(deadline);
+        self.within_range(self.nanos(deadline))
+    }
+
+    /// `at`, or the wheel's last tick if it is beyond that.
+    fn within_range(&self, at: u64) -> u64 {
         let last = self.elapsed + MAX_TICKS - 1;
         if tick_of(at) > last {
             last * NANOS_PER_TICK as u64
@@ -209,12 +213,12 @@ impl Timers {
     }
 
     fn insert(&mut self, deadline: Instant, waker: Waker) -> TimerKey {
-        self.insert_entry(deadline, waker, false)
+        self.insert_entry(self.place(deadline), waker, false)
     }
 
+    /// Registers a timer at `at`, from [`place`](Self::place).
     #[inline]
-    fn insert_entry(&mut self, deadline: Instant, waker: Waker, alarm: bool) -> TimerKey {
-        let at = self.place(deadline);
+    fn insert_entry(&mut self, at: u64, waker: Waker, alarm: bool) -> TimerKey {
         self.seq += 1;
         let uid = self.seq;
         let idx = self.entries.insert(Entry {
@@ -231,7 +235,8 @@ impl Timers {
         (idx, uid)
     }
 
-    /// Moves a registered timer to `deadline` and refreshes its waker;
+    /// Moves a registered timer to `at` (from [`place`](Self::place)) and
+    /// refreshes its waker;
     /// `false` if it is gone (it fired). A later deadline is only noted in
     /// the entry: the entry stays where it is, and when the wheel reaches it
     /// it goes on to the slot of its new deadline (see [`expired`]), as a
@@ -239,8 +244,7 @@ impl Timers {
     /// already on the due list, moves now.
     ///
     /// [`expired`]: Self::expired
-    fn retarget(&mut self, key: TimerKey, deadline: Instant, waker: &Waker) -> bool {
-        let at = self.place(deadline);
+    fn retarget(&mut self, key: TimerKey, at: u64, waker: &Waker) -> bool {
         let Some(entry) = self.entries.get_mut(key.0) else {
             return false;
         };
@@ -773,17 +777,38 @@ impl Alarm {
     ///
     /// Outside of a giong runtime.
     pub fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<Rang> {
-        self.poll(deadline, true, cx)
+        self.poll(deadline, true, 0, cx)
     }
+
+    /// As [`poll_until`](Self::poll_until), but goes off up to
+    /// [`ABOUT`](Self::ABOUT) late, together with the other alarms of the
+    /// worker that do: for work that can wait a moment, and that thousands of
+    /// tasks each have after a pause of theirs. A worker with little to do
+    /// wakes up once for a group of them, where it would for each.
+    pub fn poll_until_about(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<Rang> {
+        self.poll(deadline, true, Self::ABOUT.as_nanos() as u64 - 1, cx)
+    }
+
+    /// How late [`poll_until_about`](Self::poll_until_about) may go off: 17
+    /// ms.
+    pub const ABOUT: Duration = Duration::from_nanos(1 << 24);
 
     /// As [`poll_until`](Self::poll_until), without the shutdown: for the
     /// wait that goes on after one, which then ends only at `deadline`.
     pub fn poll_deadline(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<Rang> {
-        self.poll(deadline, false, cx)
+        self.poll(deadline, false, 0, cx)
     }
 
+    /// `step`: the alarm goes off when all the bits of `step` are set in the
+    /// time of the wheel, in nanoseconds.
     #[inline]
-    fn poll(&mut self, deadline: Instant, shutdown: bool, cx: &mut Context<'_>) -> Poll<Rang> {
+    fn poll(
+        &mut self,
+        deadline: Instant,
+        shutdown: bool,
+        step: u64,
+        cx: &mut Context<'_>,
+    ) -> Poll<Rang> {
         runtime::with_worker(|w| {
             // As `ShutdownSignal`: the flag is set before the wake-up is
             // handed to this worker, which wakes armed alarms only after this
@@ -802,10 +827,11 @@ impl Alarm {
                 self.uid = 0;
                 return Poll::Ready(Rang::Deadline);
             }
-            if armed && timers.retarget((self.idx as usize, self.uid), deadline, cx.waker()) {
+            let at = timers.within_range(timers.nanos(deadline) | step);
+            if armed && timers.retarget((self.idx as usize, self.uid), at, cx.waker()) {
                 return Poll::Pending;
             }
-            let (idx, uid) = timers.insert_entry(deadline, cx.waker().clone(), true);
+            let (idx, uid) = timers.insert_entry(at, cx.waker().clone(), true);
             self.idx = u32::try_from(idx).expect("fewer than 2^32 timers");
             self.worker = worker;
             self.uid = uid;
@@ -991,7 +1017,7 @@ mod tests {
                         let entry = live.get_mut(&id).unwrap();
                         let deadline = start + Duration::from_nanos(deadline_ns as u64);
                         assert!(
-                            wheel.retarget(entry.1, deadline, &waker),
+                            wheel.retarget(entry.1, wheel.place(deadline), &waker),
                             "seed {seed}: live timer {id} could not be moved"
                         );
                         entry.0 = deadline_ns;
@@ -1175,7 +1201,7 @@ mod tests {
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);
         let key = wheel.insert(at(100), waker.clone());
-        assert!(wheel.retarget(key, at(300), &waker));
+        assert!(wheel.retarget(key, wheel.place(at(300)), &waker));
         // Still where it was: the wheel may wake up for it, but it does not
         // fire until its new deadline.
         assert!(wheel.next_deadline().unwrap() <= at(300));
@@ -1184,7 +1210,7 @@ mod tests {
         assert!(wheel.next_deadline().unwrap() <= at(300));
         assert_eq!(wheel.expired(at(300)).len(), 1);
         assert!(
-            !wheel.retarget(key, at(400), &waker),
+            !wheel.retarget(key, wheel.place(at(400)), &waker),
             "a fired timer cannot be moved"
         );
         assert_eq!(wheel.len(), 0);
@@ -1258,14 +1284,14 @@ mod tests {
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);
         let key = wheel.insert(at(60_000), waker.clone());
-        assert!(wheel.retarget(key, at(20), &waker));
+        assert!(wheel.retarget(key, wheel.place(at(20)), &waker));
         assert!(wheel.next_deadline().unwrap() <= at(20));
         assert!(wheel.expired(at(19)).is_empty());
         assert_eq!(wheel.expired(at(20)).len(), 1);
         let key = wheel.insert(at(30), waker.clone());
         assert!(wheel.remove(key).is_some());
         assert!(
-            !wheel.retarget(key, at(40), &waker),
+            !wheel.retarget(key, wheel.place(at(40)), &waker),
             "a removed timer cannot be moved"
         );
     }

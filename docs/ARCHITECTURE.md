@@ -101,12 +101,12 @@ The other systems have one driver each, chosen by default (`DriverKind` is
 | Receiving | multishot, kernel-provided buffers | one submission per read, caller's buffer | direct `recv`, io_uring to wait |
 | Accepting | multishot | one submission per accept | one submission per accept |
 | Buffer API | ownership passing | ownership passing | borrowed (`AsyncRead` / `AsyncWrite`) |
-| Timeout around a read | loses no data | needs the separate `cancelable_*` API | not checked |
+| Timeout around a read | `recv()` loses no data; `read(buf)` can | needs the separate `cancelable_*` API | not checked |
 | Ring defaults | `DEFER_TASKRUN` on | no flags; pass your own builder | not checked |
 | Busy-poll option | yes | no | yes |
 | Multi-core | built-in builder with graceful draining and signals | `#[monoio::main(threads = N)]` | executor pools placed by CPU topology |
 | Scheduling | FIFO; on request short polls first, a slot for the task just woken, new work on the least busy worker | FIFO | weighted queues with latency classes |
-| I/O | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, Direct I/O files |
+| I/O | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files (Direct I/O and buffered) |
 | Ecosystem | its own HTTP/1.1, HTTP/2 and HTTP/3 server and client, WebSocket, gRPC, web framework, TLS for both sides (kernel TLS, post-quantum key exchange), DNS, JSON, gzip, PostgreSQL, MySQL and Redis clients, locks and channels, metrics; Tokio's I/O traits for crates such as h2 | TLS, HTTP, codecs, Tokio compatibility layer | channels, semaphores, rate control |
 
-Monoio is the mature choice and runs in production at ByteDance; if you need Tokio-compatible crates today, use it. Glommio is built for storage engines: Direct I/O and priority scheduling are its strengths, not HTTP. giong's case is the receive path (multishot with provided buffers, cancel safe without a second API), good defaults, the latency dial, its own crates for a whole service instead of a compatibility layer, and an API with one way to do each thing. It is younger than both, and one service runs on it so far. How the three measure against each other is in [the benchmark lab](BENCHMARKS.md#benchmark-lab).
+Monoio is the mature choice and runs in production at ByteDance; if you need Tokio-compatible crates today, use it. Glommio is built for storage engines: Direct I/O and priority scheduling are its strengths, not HTTP. giong's case is the receive path (multishot with provided buffers, cancel safe with `recv()`), good defaults, the latency dial, its own crates for a whole service instead of a compatibility layer, and an API with one way to do each thing. It is younger than both, and one service runs on it so far. How the three measure against each other is in [the benchmark lab](BENCHMARKS.md#benchmark-lab).

@@ -1224,8 +1224,13 @@ pub(crate) enum Outcome {
 /// The server or client connection, before the handshake.
 pub(crate) enum Start {
     /// The configuration, and the one for clients that list ChaCha20
-    /// first if it differs (see `TlsAcceptor::with_certificates`).
-    Server(Arc<ServerConfig>, Option<Arc<ServerConfig>>),
+    /// first if it differs (see `TlsAcceptor::with_certificates`), and the
+    /// certificates if an ACME client keeps them (see [`crate::acme`]).
+    Server(
+        Arc<ServerConfig>,
+        Option<Arc<ServerConfig>>,
+        Option<crate::Certificates>,
+    ),
     Client(Arc<ClientConfig>, ServerName<'static>),
 }
 
@@ -1252,7 +1257,7 @@ pub(crate) async fn handshake(
     tcp.recv_stops_short();
     let run = async {
         match start {
-            Start::Server(config, chacha) => {
+            Start::Server(config, chacha, kept) => {
                 let mut handshake = Handshake::new(&tcp);
                 let config = match chacha {
                     // The configuration depends on the ClientHello: read its
@@ -1265,6 +1270,10 @@ pub(crate) async fn handshake(
                             config
                         }
                     }
+                    None => config,
+                };
+                let config = match kept {
+                    Some(kept) => handshake.check(&kept).await?.unwrap_or(config),
                     None => config,
                 };
                 let conn = UnbufferedServerConnection::new(config).map_err(tls_error)?;
@@ -1377,6 +1386,17 @@ impl<'a> Handshake<'a> {
         match self.framing.to_boundary() {
             0 => 5,
             n => n,
+        }
+    }
+
+    /// Reads the whole ClientHello, and gives the configuration that
+    /// answers it if it is a certificate authority's check.
+    async fn check(&mut self, kept: &crate::Certificates) -> io::Result<Option<Arc<ServerConfig>>> {
+        loop {
+            match crate::acme::read_hello(&self.incoming) {
+                crate::acme::Hello::Incomplete => self.read(MAX_RECORD).await?,
+                hello => return crate::acme::config_for(kept, &hello),
+            }
         }
     }
 

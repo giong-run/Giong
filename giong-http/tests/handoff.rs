@@ -425,6 +425,58 @@ fn a_new_process_of_another_executable_gets_nothing() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+/// A parked HTTP/2 connection is not handed over (its header tables and
+/// windows stay in the old process): it gets its GOAWAY at the shutdown and
+/// its client connects again, to the new process. The idle HTTP/1.1
+/// connection beside it moves.
+#[test]
+fn a_parked_http2_connection_gets_goaway_at_the_hand_over() {
+    /// The next frame of `kind`: its payload.
+    fn next(c: &mut TcpStream, kind: u8) -> Vec<u8> {
+        loop {
+            let mut head = [0; 9];
+            c.read_exact(&mut head).unwrap();
+            let mut payload = vec![0; usize::from(head[1]) << 8 | usize::from(head[2])];
+            c.read_exact(&mut payload).unwrap();
+            if head[3] == kind {
+                return payload;
+            }
+        }
+    }
+    let s = setup("h2");
+    let addr = s.listener.local_addr().unwrap();
+    let (handle, old) = start_old(&s, false);
+    let connect = || {
+        let c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c
+    };
+    let mut c = connect();
+    // The preface, an empty SETTINGS, the acknowledgement of the server's,
+    // and a request: GET https "/", authority "t".
+    c.write_all(
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\0\x04\x01\0\0\0\0\
+          \0\0\x06\x01\x05\0\0\0\x01\x82\x87\x84\x41\x01t",
+    )
+    .unwrap();
+    let body = String::from_utf8(next(&mut c, 0)).unwrap();
+    assert_eq!(pid_of(&body), std::process::id());
+    let mut http1 = connect();
+    http1.write_all(GET).unwrap();
+    read_response(&mut http1).unwrap();
+    let child = start_child(&s, false);
+    std::thread::sleep(PARK * 4);
+    handle.shutdown();
+    // The last stream it served, and no error.
+    assert_eq!(next(&mut c, 7), [0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(c.read(&mut [0; 1]).unwrap(), 0);
+    old.join().unwrap();
+    http1.write_all(GET).unwrap();
+    assert_eq!(pid_of(&read_response(&mut http1).unwrap()), child.id());
+    stop(child);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 /// A WebSocket is not an idle HTTP/1.1 connection: it never parks, so it is
 /// never offered to the hand-over. At the shutdown it gets `1001` and
 /// closes (its client connects again, to the new process), and it does not

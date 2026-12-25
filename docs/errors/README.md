@@ -141,10 +141,16 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E0700](E0700.md) | `DurableJournal` | the durable journal could not be written or read |
 | [GIONG-E0701](E0701.md) | `DurableDivergence` | the workflow took another path than its journal |
 | [GIONG-E0702](E0702.md) | `DurableDecode` | a recorded step value does not decode |
-| [GIONG-E0703](E0703.md) | `DurableStep` | a transactional step failed and was rolled back |
+| [GIONG-E0703](E0703.md) | `DurableStep` | a step failed after its last attempt |
 | [GIONG-E0705](E0705.md) | `DurableAlreadyStarted` | the workflow was already started |
 | [GIONG-E0706](E0706.md) | `DurableConflict` | another execution of the workflow recorded this step |
-| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step failed before it had a response |
+| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step got no response |
+| [GIONG-E0708](E0708.md) | `DurableWorkflowFailed` | the workflow failed |
+| [GIONG-E0709](E0709.md) | `DurableNotRunning` | no running workflow has that id |
+| [GIONG-E0710](E0710.md) | `DurableUnknownWorkflow` | no workflow is registered under that name |
+| [GIONG-E0711](E0711.md) | `DurableConfig` | a workflow's name or id, or a topic, is not valid |
+| [GIONG-E0712](E0712.md) | `DurableClosed` | the durable engine was shut down |
+| [GIONG-E0713](E0713.md) | `DurablePanicked` | a workflow panicked |
 
 ## giong-http
 
@@ -262,6 +268,13 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E2016](E2016.md) | `TlsNotPostQuantum` | the peer has no post-quantum key exchange |
 | [GIONG-E2030](E2030.md) | `KeyProcessStart` | the key process did not start |
 | [GIONG-E2031](E2031.md) | `KeyProcessLost` | the key process stopped answering |
+| [GIONG-E2040](E2040.md) | `AcmeConfig` | automatic certificates cannot work as configured |
+| [GIONG-E2041](E2041.md) | `AcmeUnreachable` | the certificate authority cannot be reached |
+| [GIONG-E2042](E2042.md) | `AcmeRefused` | the certificate authority refused |
+| [GIONG-E2043](E2043.md) | `AcmeNotValidated` | the certificate authority could not check a name |
+| [GIONG-E2044](E2044.md) | `AcmeNoCertificate` | no certificate has been issued yet |
+| [GIONG-E2045](E2045.md) | `AcmeCheck` | a check by the certificate authority |
+| [GIONG-E2046](E2046.md) | `AcmeExpiring` | a certificate is about to expire and cannot be renewed |
 
 ## giong-postgres
 

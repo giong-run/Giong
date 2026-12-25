@@ -6,10 +6,10 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3.1** (2026-12-22): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.2** (2026-12-24): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
-that nothing can come of.
+that nothing can come of. v3.2 lets the queue have the runners first.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -185,6 +185,37 @@ The gain is the time of whoever waits in the queue, more than the machines'.
 The price: a stopped run shows its first failure and not what else would have failed. To see
 everything, dispatch CI on the branch.
 
+## Workflow v3.2
+
+v3's queue run is as fast as it was meant to be only when it is alone: 34 minutes, against 42
+to 47 beside other full runs and up to 100 when all 60 Linux runners are taken. GitHub hands
+runners out in the order of asking and knows no priorities, so who can wait has to wait by
+itself.
+
+**A run of CI dispatched on a branch takes its turn.** Its `plan` job
+(`scripts/ci-gate.py turn`) lets the other jobs start when
+
+- no run dispatched earlier is still going on, and
+- every queue run going on has its runners: its last wave of jobs, the tests, exists and
+  none of its Linux jobs waits for a machine;
+
+or after an hour, whatever goes on: a busy queue delays such a run and never stops it. While
+it waits it holds one runner, `lint` and `msrv` run, and the CI gate of the commit is
+pending. A run that Prepare release dispatches, or anybody on a `release/` branch, does not
+wait. Runs that GitHub never ended (one of 2026-12-07 still says queued) are not waited for.
+
+By the 48 hours after v3: 19 dispatched runs would have waited a median of 30 minutes, 9 of
+them the full hour. Those runs took 26% of the Linux hours, and four of them once started
+within two seconds of each other.
+
+Soaks and the long fuzz runs do not take turns yet.
+
+**Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time where
+GitHub answers a page of 100 with 502. It does so for some runs every time, which blinded
+both for 25 minutes on 2026-12-23. And no job goes on in a run that was stopped: the tests
+used to start or run to their end, for up to 19 minutes, and the jobs that only collect
+results still asked for a runner each, which also held back the run of a newer push.
+
 ## Workflow v2.2
 
 One job added to the merge queue: `arm64`, on GitHub's `ubuntu-24.04-arm` runners
@@ -258,7 +289,9 @@ queue.
 **When the fast set is not enough**: a change to the unsafe core, a driver, the scheduler
 or cross-thread wake-ups, or one the queue ejected for a job the fast set does not run.
 Run the full set on the branch before enqueueing: Actions, CI, Run workflow, on the
-branch (or `actions_run_trigger` / `gh workflow run ci.yml --ref <branch>`). It is the
+branch (or `actions_run_trigger` / `gh workflow run ci.yml --ref <branch>`), once the pull
+request's own checks are green, one run at a time; several related pull requests can be
+merged into one branch and share a run. It is the
 queue's run, macOS and Windows included, and the CI gate reports it on the commit.
 `scripts/preflight.sh` already runs what a local machine can (both drivers, TSan for
 unsafe and cross-thread code, loom, Kani for the unsafe core, `instr.py check`); run it
@@ -367,6 +400,9 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.2** (2026-12-24): a run of CI dispatched on a branch waits, an hour at most, until the
+  merge queue has the runners it needs and no earlier dispatched run is going on; no job
+  goes on in a stopped run; the gate reads a run's jobs in pages GitHub does answer.
 - **v3.1** (2026-12-22): queue runs that have failed for good, or whose group is gone, are
   stopped (`.github/workflows/queue-watch.yml`).
 - **v3** (2026-12-22): the release build in four jobs, the rounds of the tests in three, the

@@ -86,6 +86,7 @@
 
 #![warn(missing_docs)]
 
+mod acme;
 mod certs;
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 mod handoff;
@@ -134,6 +135,8 @@ pub use vault::KeyVault;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
+    pub use crate::acme::check_hello;
+    pub use crate::acme::order::check_certificate;
     pub use crate::ktls::{check_handshake_messages, check_record_framing};
     pub use crate::pq::{
         check_key_shares, mldsa_signing, mldsa_verify, mlkem1024, mlkem768, p384_signing,
@@ -173,6 +176,15 @@ pub mod sibling {
         mldsa65_public_key_from_pem, mldsa65_spki_pem, mldsa65_verify, MlDsa65Key, Sha256,
     };
     pub use crate::self_signed::self_signed;
+
+    /// What giong-http's `acme` feature uses.
+    pub mod acme {
+        pub use crate::acme::certificates;
+        pub use crate::acme::order::{
+            base64url, certificate_request, dns_name, from_base64url, hmac_sha256,
+            read_certificate, sha256, utc, AccountKey, Issued, Request,
+        };
+    }
 }
 
 use std::cell::{Cell, RefCell, RefMut};
@@ -182,6 +194,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::mem;
 use std::net::Shutdown;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -194,7 +207,7 @@ use rustls::client::ResolvesClientCert;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{PrivateKeyDer, ServerName};
-use rustls::server::UnbufferedServerConnection;
+use rustls::server::{ResolvesServerCert, UnbufferedServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
 use user::User;
@@ -594,14 +607,14 @@ fn prefers_chacha(hello: &[u8]) -> bool {
 /// client's order, for clients that list ChaCha20 first (see
 /// [`prefers_chacha`]).
 fn server_configs(
-    certificates: &Certificates,
+    certificates: Arc<dyn ResolvesServerCert>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> io::Result<(ServerConfig, ServerConfig)> {
     let mut config = ServerConfig::builder_with_provider(provider_aes128_first())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_client_cert_verifier(verifier)
-        .with_cert_resolver(certificates.resolver());
+        .with_cert_resolver(certificates);
     // Connections hand their keys to giong-tls' own records after the
     // handshake (see `records`), or to the kernel.
     config.enable_secret_extraction = true;
@@ -686,7 +699,7 @@ impl TlsAcceptor {
     /// ```
     pub fn with_certificates(certificates: &Certificates) -> io::Result<Self> {
         let verifier = rustls::server::WebPkiClientVerifier::no_client_auth();
-        let (config, chacha) = server_configs(certificates, verifier)?;
+        let (config, chacha) = server_configs(certificates.resolver(), verifier)?;
         Ok(Self {
             chacha: Some(Arc::new(chacha)),
             certificates: Some(certificates.clone()),
@@ -741,7 +754,7 @@ impl TlsAcceptor {
             builder.allow_unauthenticated()
         };
         let verifier = builder.build().map_err(bad_certificate_data)?;
-        let (mut config, mut chacha) = server_configs(certificates, verifier)?;
+        let (mut config, mut chacha) = server_configs(certificates.resolver(), verifier)?;
         // What the other builder methods set: ALPN, and kTLS's secrets.
         for new in [&mut config, &mut chacha] {
             new.alpn_protocols = self.config.alpn_protocols.clone();
@@ -865,10 +878,26 @@ impl TlsAcceptor {
     /// Cancel safe: if the future is dropped, the TCP connection it took is
     /// closed; nothing else changes.
     pub async fn accept(&self, tcp: TcpStream) -> io::Result<TlsStream> {
+        match &self.certificates {
+            // Boxed: the other acceptors do not carry its state.
+            Some(kept) if kept.answers() => Box::pin(acme::accept(self, kept, tcp)).await,
+            _ => self.handshake(tcp, None).await,
+        }
+    }
+
+    /// The handshake of [`accept`](Self::accept). `kept` is the certificate
+    /// set if an ACME client keeps it: the authority's checks then get their
+    /// answer.
+    async fn handshake(
+        &self,
+        tcp: TcpStream,
+        kept: Option<&Certificates>,
+    ) -> io::Result<TlsStream> {
         let tcp = match &self.ktls {
             ktls::Plan::Off => tcp,
             ktls::Plan::Try { required } => {
-                let start = ktls::Start::Server(self.config.clone(), self.chacha.clone());
+                let start =
+                    ktls::Start::Server(self.config.clone(), self.chacha.clone(), kept.cloned());
                 match ktls::handshake(tcp, start, self.handshake_timeout).await? {
                     ktls::Outcome::Kernel(tls) => return Ok(*tls),
                     ktls::Outcome::Declined(_, e) if *required => return Err(e),
@@ -903,8 +932,17 @@ impl TlsAcceptor {
         if first.is_empty() {
             return Err(handshake_eof());
         }
+        let (check, first) = match kept {
+            None => (None, acme::Start::Received(first)),
+            Some(kept) => {
+                let limit = self.handshake_timeout;
+                let (hello, first) = acme::wait_for_hello(&tcp, first, started, limit).await?;
+                (acme::config_for(kept, &hello)?, first)
+            }
+        };
+        let config = check.unwrap_or_else(|| self.config_for(&first));
         let records = records::allowed(self.config.enable_secret_extraction);
-        let conn = UnbufferedServerConnection::new(self.config_for(&first))
+        let conn = UnbufferedServerConnection::new(config)
             .and_then(|c| User::server(c, records, self.vault.wanted()))
             .map_err(tls_error)?;
         let stream = TlsStream::new(tcp, conn)
@@ -1768,7 +1806,7 @@ impl TlsStream {
         self,
         limit: Duration,
         spent: Duration,
-        first: Option<giong::RecvBuf>,
+        first: Option<acme::Start>,
     ) -> io::Result<Self> {
         let handshake = async {
             if let Some(first) = first {
@@ -2122,7 +2160,7 @@ impl TlsStream {
     /// Decrypts a received `chunk` into `plain`, and sends whatever the
     /// protocol wants to send in response (unless it may wait, see
     /// [`hold_output`](Self::hold_output)).
-    async fn absorb(&self, chunk: giong::RecvBuf) -> io::Result<()> {
+    async fn absorb(&self, chunk: impl Deref<Target = [u8]>) -> io::Result<()> {
         if chunk.is_empty() {
             self.eof.set(true);
             return Ok(());
@@ -2140,7 +2178,7 @@ impl TlsStream {
 
     /// Decrypts a received `chunk` into `plain` (the end of the stream if it
     /// is empty), and gives the chunk back.
-    fn decrypt(&self, chunk: giong::RecvBuf) -> io::Result<()> {
+    fn decrypt(&self, chunk: impl Deref<Target = [u8]>) -> io::Result<()> {
         if chunk.is_empty() {
             self.eof.set(true);
             return Ok(());

@@ -8,6 +8,190 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.38] - 2026-12-25
+
+This release closes four security holes: take it soon if you serve HTTP/2 or HTTP/3, or use the
+`Cluster` of `giong-redis`. Over HTTP/2, in every release since 1.0.0, 16 KiB of request trailers
+could cost a worker up to 40 ms, so about 400 KB/s from one client kept it busy; it takes 0.2 ms
+now. Over HTTP/3, one UDP packet with a forged source address was enough for a request to count
+as coming from that address, in every release since 1.3.0, so an allow list, `RateLimit` by
+address or a log took the wrong one; now it counts only once the client has shown that it
+receives there. Also since 1.3.0, a client that reset streams a handler had not read to the end
+got their bytes back twice, and could so have one connection hold 180 MiB of unread data in the
+server, where the limit is 8 MiB; over HTTP/3 this takes a handler that streams request bodies.
+The Redis client followed a redirection to whatever address its text named, and sent the password
+there, so whoever could have a script run on the client's connection could learn the password;
+now it goes only to a node that the cluster itself lists. New is that a `giong-http` server gets
+its own certificates: with the `acme` feature, off by default, it orders them from Let's Encrypt,
+or any authority that speaks ACME, and renews them without a restart, for HTTP/1.1 and HTTP/2,
+not for wildcard names or HTTP/3. CI tests it against Pebble, Let's Encrypt's own test authority;
+it has not ordered from the production servers yet. A container's memory limit that changes while
+the server runs, as when a Kubernetes pod is resized in place, now counts within a tenth of a
+second; it was read once at the start, so a server whose limit was lowered went on taking work
+until the kernel killed it. An idle HTTP/2 connection parks, as HTTP/1.1 ones do: with 8,000 of
+them on io_uring each takes 613 bytes, process and kernel together, the socket itself not
+counted, instead of 3,297, or 2,686 once it had been silent for half a minute (epoll: 731 instead
+of 2,724). The price is CPU: about 20 µs more for a request that ends a pause of more than about
+nine seconds, and 0.2% to 0.7% more instructions on a busy connection. An idle HTTP/3 connection
+takes 33.2 KB instead of 35.6, and 16.1 KB instead of 30.8 on Gióng's own QUIC engine, which is
+not the default. A `giong-quic` server whose 1,024 places for new connections are all taken turns
+a client away for 5 to 7 µs of CPU time instead of 119 to 246. At such a server, forged source
+addresses no longer hide who holds those places. The code a peer closes a QUIC connection with is
+no longer lost when a stateless reset arrives right behind it. In a sandbox, a blocking socket
+read with a timeout inside `spawn_blocking` no longer fails once with `Interrupted`. The build
+store no longer skips a project now and then when its build directory is reached through a
+symlink. Published comparisons that were not fair to the other side are measured again:
+`giong-mysql` does 1.6 times the statements of mysql_async on one row by key, and 4 times those
+of SQLx, not 5.1; `giong-postgres` 3.1 times those of tokio-postgres with a pool, not 3.3; and a
+clean debug build takes 9.0 s against 12.3 for axum's, not 7.4 against 18.8. The rest is tests
+and CI.
+
+### Added
+
+- **giong-http**: certificates that get and renew themselves, behind the `acme` feature (off by
+  default). `acme::Acme` orders them from Let's Encrypt or any authority that speaks ACME (RFC
+  8555), answers the authority's checks on port 443 beside ordinary clients (TLS-ALPN-01), and
+  renews them when the authority says (ACME Renewal Information, RFC 9773), or with a third of
+  their life left. No restart, no cron job, no port 80. Processes of one machine share a state
+  directory and order once. A failure leaves the certificate in use, and is a coded line on
+  stderr and in `acme::Renewer::status`. Let's Encrypt's certificates last 64 days from February
+  2027 and 45 a year later; nothing has to change here for that. Not supported: wildcard names
+  and HTTP/3.
+- **giong**: the error codes `GIONG-E2040` to `GIONG-E2046`, for the above.
+
+### Changed
+
+- **giong-http**: an idle HTTP/3 connection takes 2.4 KB less memory (35.6 to 33.2 KB): one
+  task reads the client's control and QPACK streams, where each had its own, and a request no
+  longer wakes it.
+- **giong-quic**: with the native engine (`unstable-native-quic`), an idle HTTP/3 connection
+  takes 16 KB instead of 31: the TLS state goes once the client has its session tickets, and
+  so do the packet number spaces of the handshake.
+- **giong-http**: idle HTTP/2 connections of `Server::serve` and `Server::serve_tls` park, as
+  HTTP/1.1 ones do. A second (`Server::park_idle_after`) after its last stream a connection ends its task and
+  keeps its socket, its header tables and its flow-control windows. With
+  8,000 idle connections one takes 613 bytes, process and kernel together, the socket itself not
+  counted, instead of 3,297 (epoll: 731 instead of 2,724), and over TLS 1.8 KiB of the process instead of 3.7,
+  unless all come within about a second, as after a restart: the process then holds about as much
+  as before, or up to 0.5 MB more in all, until later connections use that memory. The client's
+  next frame brings the connection back; at the idle timeout and at a shutdown it still gets its
+  GOAWAY. The price is CPU after long pauses: about 20 µs more for a request that ends a pause of
+  more than about 9 times `park_idle_after`. A connection that comes back sooner than that stays in
+  its task from then on and costs what it did, and a busy one takes 0.2% to 0.7% more
+  instructions. Not with `Server::rescue_after` (`bench/results/h2-park`).
+
+### Fixed
+
+- **Benchmarks**: published comparisons that were not fair to the other side are measured again,
+  and every line that names another project was checked against its program, script and raw data
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+  - *MySQL*: "5.1 times SQLx on one row by key, 3.7 times on 100 rows" was wrong. The benchmark gave
+    mysql_async a pool that kept closing and reopening its connections, and left SQLx's ping before
+    each statement on without saying so. giong-mysql does 1.6 and 1.8 times the statements of
+    mysql_async, the faster of the two, and 4.0 and 2.8 times those of SQLx
+    ([bench/results/mysql](bench/results/mysql/README.md)).
+  - *PostgreSQL*, measured again with all pool sizes in one run: 3.1 and 2.0 times
+    tokio-postgres with deadpool (were 3.3 and 2.5).
+  - *Build time and size* (1.3.0: a clean debug build in 7.4 s against 18.8 s, a stripped binary of
+    1.45 MB against 3.60 MB): axum's side also compiled brotli, zstd and all of Tokio. With the same
+    work on both sides and giong-web 1.6.37 it is 9.0 s against 12.3 s, a release build takes about
+    as long on both, and giong's binary is 5% larger.
+  - *File reads* given as `tokio::fs` were `read_at` in `spawn_blocking`, Tokio's fastest way: 158k a
+    second against giong's 1.21M; a `tokio::fs::File` reads 80k.
+  - *Monoio on one core* was called tuned where it ran its default ring. Measured again with each
+    of its three rings, it is level over 64 connections, and over 16 giong serves up to 10% fewer
+    requests, more than the 4 to 6% stated ([bench/results/monoio-rings](bench/results/monoio-rings/README.md)).
+  - *Pipelined requests to axum* measured a 40 ms delayed ACK, since axum leaves `TCP_NODELAY` off. With `TCP_NODELAY` set
+    it answers 133.8k a second, not 18k (giong-http 1.80M).
+  - `bench/mysql.sh` and `bench/postgres.sh` take `name:N`, so that pools of different sizes take turns
+    in one run; `bench/run.sh` has `axum-nodelay`.
+- **giong-http**: the design of handing live connections to the next process said that no other
+  server does it. MOSN has passed established connections, TLS included, since 2020.
+- **giong**: in a sandbox (`Builder::sandbox`, `GIONG_SANDBOX`), a blocking socket read with
+  a timeout inside `spawn_blocking` no longer fails once with `Interrupted`. Every thread of
+  the runtime opened and closed a small io_uring ring to ask what the kernel supports, and
+  the kernel interrupted the thread when it freed the ring. The thread now asks without one
+  ([#1157](https://github.com/giong-run/Giong/issues/1157)).
+- **giong-cli**: the build store no longer skips a project now and then when its build
+  directory is reached through a symlink, as everything in the temporary directory of macOS
+  is. A lock that `giong` had just let go of could count as taken by someone else, because it
+  was remembered under the other name of the same file
+  ([#1160](https://github.com/giong-run/Giong/issues/1160)).
+- **giong-quic**: a connection closed just before its worker or the machine stalls (for about
+  80 ms on a fast path) still tells the peer the code and the reason. The time a closed
+  connection waits was over by then, and it was dropped before it sent them: the peer saw a
+  reset or a timeout.
+- **giong**, **giong-http**: a container's memory limit that is changed while the server runs
+  (a Kubernetes pod resized in place, `docker update --memory`) now counts.
+  `Builder::memory_limit`, `Server::min_free_memory` and the default
+  `max_buffered_request_bytes` read it once at the start before, so a server started in 512 MiB
+  and lowered to 256 MiB went on taking work until the kernel killed it, and one that was given
+  more memory went on refusing work as if it had not. They now follow the limit within a
+  tenth of a second.
+- **giong-http**: the pool of read buffers no longer keeps the small buffers that the first bytes of
+  HTTP/2 connections came in, thousands of which held the memory around them, and no longer gives
+  one to the next connection to read into.
+- giong-quic: the code and reason that a peer closes a connection with are reported even when a
+  stateless reset arrives right behind the close, as from a server that has already let go of the
+  connection. With both read in one go, the error was `GIONG-E3603`, "reset by peer", and the
+  peer's code was lost. The native engine never lost it.
+- **giong-quic**, **giong-http**: a debug build of a QUIC or HTTP/3 server no longer panics when a
+  client's address changes while an answer to it is under way, or when nothing comes back from the
+  new one. The timer for lost packets was still set for the path before, and quinn-proto has a
+  debug assertion against that. Release builds do not have the assertion.
+- **giong-quic**: a peer at its limit of open streams hears at once that it may open another when
+  the application drops one that was reset, unread. It heard with the next packet it sent, and
+  waited for good if it had none to send.
+
+### Security
+
+- **giong-quic**, **giong-http**: `Connection::remote_addr`, and with it `Request::peer_addr`
+  over HTTP/3, names an address only once the client has answered from it. A client moves to
+  another address without a new connection (RFC 9000, section 9), and the address on its newest
+  packet was taken for its own at once. That address can be forged, so a client that could
+  send packets with a forged source address could have a request of its own handled as another
+  address's: what decides or counts by address (an allow list, `RateLimit` by IP address, the
+  access log) saw the wrong one. HTTP/3 servers since 1.3.0 are affected, HTTP/1.1 and HTTP/2
+  are not. Update; there is no setting that avoids it.
+
+  A client that does move is seen at its new address after about one round trip, and at its
+  old one until then, or for as long as it does not answer. Requests in 0-RTT early data,
+  which a server takes only if told to, still come before anything has proven their address.
+- **giong-http**: a client could keep a worker busy with HTTP/2 request trailers, in every version
+  since 1.0.0. Trailers that no handler reads were checked field by field with no limit, and one
+  16 KiB block can name a 4 KB field of the header table 16,000 times: that took up to 40 ms of
+  a worker (4 vCPU cloud VM), so any client that may open a connection, about 400 KB/s of it, could
+  use one up. It takes 0.2 ms now: nothing is read past `Server::max_head_size`. No request is
+  refused that was answered before: such trailers are dropped as ever, those past the limit
+  unchecked, and trailers that a handler reads are refused past the limit as they were. HTTP/3 and
+  the HTTP client share the code and have the same bound now (the client's is
+  `ClientBuilder::max_head_size`).
+- **giong-redis** (`cluster`): a `Cluster` follows a redirection (`MOVED`, `ASK`) only to a node
+  that the cluster itself lists. It connected to any address in the text of one, and sent the
+  password there, also when a script had made the text up (`redis.error_reply`), so whoever could
+  have a script run on the client's connection could learn the password. Such a redirection now
+  comes back as the server's error. The documentation of `Config::sentinels` says who can make the
+  sentinels name another server.
+- **giong-http**: the client's error for a URL it cannot use (E1101) also leaves out a password
+  with `://` in it.
+- **giong-quic**: at a server whose 1,024 places for new connections are all taken, each
+  connection counts for the address it began from, no longer for the one its last packet came
+  from. Someone who held all places and could forge source addresses made them look like a
+  thousand clients', and everyone else was refused, or like one victim's, whose handshake then
+  gave way. It took an application that lets finished connections wait, at a limit of its own
+  say.
+- **giong-quic**: a server whose places are all taken works out which connection makes room for a
+  new client once in 10 ms, not for every client that asks. One client could have it done with
+  each packet: 5 to 7 µs of CPU time for an Initial it refuses, 119 to 246 µs in 1.6.37
+  ([measured](bench/results/quic/full-server-2026-12/README.md)).
+- **giong-quic**, **giong-http**: a peer can no longer have the server hold more unread data than
+  the connection's window (`TransportConfig::windows`, 8 MiB by default). A stream it reset, and
+  that the application then dropped without reading all that had come, gave the unread bytes back
+  to the window twice. With enough of them only the windows of the streams it may have open were
+  left as a limit: 200 MiB on a connection with the defaults. On the default engine, since 1.3.0.
+  Over HTTP/3 it was enough that a handler streams request bodies (`Handler::stream_body`) and
+  answers without reading one to its end; a handler that gets the whole body is not affected.
+
 ## [1.6.37] - 2026-12-24
 
 This release fixes three faults of `giong-quic` servers, HTTP/3 included, two of them security
@@ -7844,7 +8028,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.37...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.38...HEAD
+[1.6.38]: https://github.com/giong-run/Giong/compare/v1.6.37...v1.6.38
 [1.6.37]: https://github.com/giong-run/Giong/compare/v1.6.36...v1.6.37
 [1.6.36]: https://github.com/giong-run/Giong/compare/v1.6.35...v1.6.36
 [1.6.35]: https://github.com/giong-run/Giong/compare/v1.6.34...v1.6.35

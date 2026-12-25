@@ -1,0 +1,52 @@
+# scripts/instr.py, 1 rounds, 2000 operations after 500 of warm-up, 2000 idle connections
+# rustc: rustc 1.97.0 (2d8144b78 2026-07-07)
+# valgrind: valgrind-3.22.0
+# kernel: 6.18.44-fc-v5705
+# driver io_uring: io_uring (named by GIONG_DRIVER), using packed-buffers, registered-ring, zero-copy-send, linked-deadlines
+# driver epoll: epoll (named by GIONG_DRIVER)
+# cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+round,driver,case,metric,value
+1,io_uring,conn-churn,instructions,8796.308
+1,io_uring,conn-churn,allocations,8.000
+1,io_uring,http1,instructions,6211.590
+1,io_uring,http1,allocations,0.000
+1,io_uring,h2,instructions,24246.917
+1,io_uring,h2,allocations,13.001
+1,io_uring,h2-streams,instructions,197244.926
+1,io_uring,h2-streams,allocations,130.002
+1,io_uring,https,instructions,23439.901
+1,io_uring,https,allocations,8.036
+1,io_uring,idle-http1,heap_bytes,1031.800
+1,io_uring,idle-http1,rss_bytes,1122.300
+1,io_uring,idle-http1,allocations,2.030
+1,io_uring,idle-h2,heap_bytes,2294.200
+1,io_uring,idle-h2,rss_bytes,2523.100
+1,io_uring,idle-h2,allocations,22.070
+1,io_uring,idle-https,heap_bytes,911.400
+1,io_uring,idle-https,rss_bytes,3782.700
+1,io_uring,idle-https,allocations,123.530
+1,io_uring,idle-h2-tls,heap_bytes,3258.300
+1,io_uring,idle-h2-tls,rss_bytes,4694.000
+1,io_uring,idle-h2-tls,allocations,141.510
+1,epoll,conn-churn,instructions,7887.741
+1,epoll,conn-churn,allocations,7.000
+1,epoll,http1,instructions,6783.265
+1,epoll,http1,allocations,0.000
+1,epoll,h2,instructions,24891.458
+1,epoll,h2,allocations,13.000
+1,epoll,h2-streams,instructions,197924.907
+1,epoll,h2-streams,allocations,130.005
+1,epoll,https,instructions,24078.649
+1,epoll,https,allocations,8.000
+1,epoll,idle-http1,heap_bytes,1080.100
+1,epoll,idle-http1,rss_bytes,1169.400
+1,epoll,idle-http1,allocations,2.030
+1,epoll,idle-h2,heap_bytes,2246.100
+1,epoll,idle-h2,rss_bytes,2426.900
+1,epoll,idle-h2,allocations,21.070
+1,epoll,idle-https,heap_bytes,960.000
+1,epoll,idle-https,rss_bytes,3792.900
+1,epoll,idle-https,allocations,122.430
+1,epoll,idle-h2-tls,heap_bytes,3210.700
+1,epoll,idle-h2-tls,rss_bytes,4601.900
+1,epoll,idle-h2-tls,allocations,140.450
