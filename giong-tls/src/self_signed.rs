@@ -15,28 +15,32 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
 use crate::receipts::base64;
 
-const SEQUENCE: u8 = 0x30;
-const SET: u8 = 0x31;
-const INTEGER: u8 = 0x02;
+const BOOLEAN: u8 = 0x01;
+pub(crate) const SEQUENCE: u8 = 0x30;
+pub(crate) const SET: u8 = 0x31;
+pub(crate) const INTEGER: u8 = 0x02;
 const BIT_STRING: u8 = 0x03;
-const OCTET_STRING: u8 = 0x04;
+pub(crate) const OCTET_STRING: u8 = 0x04;
 const UTF8_STRING: u8 = 0x0c;
-const UTC_TIME: u8 = 0x17;
-const GENERALIZED_TIME: u8 = 0x18;
+pub(crate) const UTC_TIME: u8 = 0x17;
+pub(crate) const GENERALIZED_TIME: u8 = 0x18;
 
 /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), as an object identifier.
 const ECDSA_WITH_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 /// `id-ecPublicKey` (1.2.840.10045.2.1).
-const EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+pub(crate) const EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 /// `prime256v1` (1.2.840.10045.3.1.7).
 const PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 /// `id-at-commonName` (2.5.4.3).
 const COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
 /// `id-ce-subjectAltName` (2.5.29.17).
-const SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+pub(crate) const SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+
+/// `id-pe-acmeIdentifier` (1.3.6.1.5.5.7.1.31, RFC 8737).
+const ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
 
 /// One DER value: the tag, the length in its shortest form, the content.
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+pub(crate) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 6);
     out.push(tag);
     let len = content.len();
@@ -52,12 +56,12 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn sequence(parts: &[&[u8]]) -> Vec<u8> {
     tlv(SEQUENCE, &parts.concat())
 }
 
 /// A bit string of whole bytes.
-fn bit_string(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn bit_string(bytes: &[u8]) -> Vec<u8> {
     let mut content = Vec::with_capacity(bytes.len() + 1);
     content.push(0);
     content.extend_from_slice(bytes);
@@ -97,7 +101,7 @@ fn time(at: SystemTime) -> Vec<u8> {
     }
 }
 
-fn pem(label: &str, der: &[u8]) -> String {
+pub(crate) fn pem(label: &str, der: &[u8]) -> String {
     let text = base64(der);
     let mut pem = format!("-----BEGIN {label}-----\n");
     for line in text.as_bytes().chunks(64) {
@@ -127,6 +131,33 @@ pub fn self_signed(
     names: &[&str],
     now: SystemTime,
     valid_for: Duration,
+) -> io::Result<(String, String)> {
+    signed(names, now, valid_for, &[])
+}
+
+/// The certificate that answers an ACME server's TLS-ALPN-01 check of
+/// `name`: as [`self_signed`], with `digest` (the SHA-256 of the key
+/// authorization) in the critical extension RFC 8737 gives it.
+pub(crate) fn acme_challenge(
+    name: &str,
+    digest: &[u8; 32],
+    now: SystemTime,
+    valid_for: Duration,
+) -> io::Result<(String, String)> {
+    let extension = sequence(&[
+        ACME_IDENTIFIER,
+        &tlv(BOOLEAN, &[0xff]),
+        &tlv(OCTET_STRING, &tlv(OCTET_STRING, digest)),
+    ]);
+    signed(&[name], now, valid_for, &extension)
+}
+
+/// [`self_signed`] with `extra` extensions, already in DER.
+fn signed(
+    names: &[&str],
+    now: SystemTime,
+    valid_for: Duration,
+    extra: &[u8],
 ) -> io::Result<(String, String)> {
     let Some(subject) = names.first() else {
         return Err(failed("no name was given"));
@@ -166,10 +197,13 @@ pub fn self_signed(
     let alt_names: Vec<u8> = names.iter().flat_map(|n| tlv(0x82, n.as_bytes())).collect();
     let extensions = tlv(
         0xa3,
-        &sequence(&[&sequence(&[
-            SUBJECT_ALT_NAME,
-            &tlv(OCTET_STRING, &tlv(SEQUENCE, &alt_names)),
-        ])]),
+        &sequence(&[
+            &sequence(&[
+                SUBJECT_ALT_NAME,
+                &tlv(OCTET_STRING, &tlv(SEQUENCE, &alt_names)),
+            ]),
+            extra,
+        ]),
     );
     let to_be_signed = sequence(&[
         // Version 3.

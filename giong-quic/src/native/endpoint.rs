@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,9 @@ pub struct EndpointConfig {
     pub conn: Config,
     /// A server's TLS configuration; `None` for a client endpoint.
     pub server: Option<Arc<rustls::ServerConfig>>,
-    /// The worker the endpoint runs on, named in its connection IDs.
-    pub worker: u16,
+    /// Where the endpoint is, named in its connection IDs: its worker, and
+    /// its place among the endpoints that worker has at the address.
+    pub home: cid::Home,
     /// Stateless reset tokens; endpoints on one address share it, so that
     /// any of them can reset a connection another one lost.
     pub reset_key: Arc<ResetKey>,
@@ -61,7 +63,7 @@ impl EndpointConfig {
         EndpointConfig {
             conn,
             server,
-            worker,
+            home: cid::Home { worker, place: 0 },
             reset_key: Arc::new(ResetKey::random()),
             token_key: Arc::new(TokenKey::random()),
             retry_above: 64,
@@ -105,7 +107,9 @@ struct Slot {
 
 pub struct Endpoint {
     config: EndpointConfig,
-    slots: Vec<Option<Slot>>,
+    /// `config.conn`, as its connections share it.
+    conn_config: Rc<Config>,
+    slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
     /// Every connection ID of ours a peer may address, to its slot.
     cids: HashMap<ConnectionId, usize>,
@@ -180,6 +184,7 @@ impl Endpoint {
     pub fn new(mut config: EndpointConfig) -> Endpoint {
         config.conn.reset_key = Some(config.reset_key.clone());
         Endpoint {
+            conn_config: Rc::new(config.conn.clone()),
             config,
             slots: Vec::new(),
             free: Vec::new(),
@@ -193,11 +198,11 @@ impl Endpoint {
         }
     }
 
-    /// A connection ID of this worker's not in use.
+    /// A connection ID of this endpoint's not in use.
     fn new_cid(&self) -> ConnectionId {
         loop {
             let id =
-                ConnectionId::new(&cid::issue(self.config.worker, random())).expect("eight bytes");
+                ConnectionId::new(&cid::issue(self.config.home, random())).expect("eight bytes");
             if !self.cids.contains_key(&id) {
                 return id;
             }
@@ -211,13 +216,13 @@ impl Endpoint {
         initial: Option<ConnectionId>,
     ) -> usize {
         let local = *conn.local_cid();
-        let slot = Slot {
+        let slot = Box::new(Slot {
             conn,
             unaccepted,
             initial,
             token: None,
             tokens_for: None,
-        };
+        });
         let h = match self.free.pop() {
             Some(h) => {
                 self.slots[h] = Some(slot);
@@ -244,8 +249,8 @@ impl Endpoint {
         server_name: rustls::pki_types::ServerName<'static>,
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
-        let config = self.config.conn.clone();
-        self.connect_with(now, tls, config, server_name, to)
+        let config = self.conn_config.clone();
+        self.connect_shared(now, tls, config, server_name, to)
     }
 
     /// [`connect`](Self::connect) with a configuration of its own (its
@@ -259,6 +264,17 @@ impl Endpoint {
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
         config.reset_key = Some(self.config.reset_key.clone());
+        self.connect_shared(now, tls, Rc::new(config), server_name, to)
+    }
+
+    fn connect_shared(
+        &mut self,
+        now: Instant,
+        tls: Arc<rustls::ClientConfig>,
+        config: Rc<Config>,
+        server_name: rustls::pki_types::ServerName<'static>,
+        to: SocketAddr,
+    ) -> Result<usize, TransportError> {
         let local = self.new_cid();
         // The server's Initial keys come from this one; at least 8 bytes
         // of it are random (RFC 9000, 7.2).
@@ -367,7 +383,7 @@ impl Endpoint {
         if self.closed || self.unaccepted >= self.config.max_unaccepted {
             // Refused at once rather than left to its timeout.
             let Ok(mut c) =
-                Connection::accept(tls, self.config.conn.clone(), local, dcid, scid, now)
+                Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now)
             else {
                 return Received::Dropped;
             };
@@ -415,14 +431,14 @@ impl Endpoint {
         let conn = match retried {
             Some(original) => Connection::accept_retried(
                 tls,
-                self.config.conn.clone(),
+                self.conn_config.clone(),
                 local,
                 dcid,
                 scid,
                 original,
                 now,
             ),
-            None => Connection::accept(tls, self.config.conn.clone(), local, dcid, scid, now),
+            None => Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now),
         };
         let Ok(mut conn) = conn else {
             return Received::Dropped;
@@ -476,7 +492,7 @@ impl Endpoint {
         // reset at all for a datagram too short to hide one in.
         let len = datagram.len().saturating_sub(1).min(out.len()).min(64);
         if dcid.len() < cid::LEN
-            || cid::worker_of(dcid).is_none()
+            || cid::home_of(dcid).is_none()
             || len < packet::MIN_STATELESS_RESET
             || self.last_reset.is_some_and(|t| now < t + RESET_INTERVAL)
         {
@@ -624,6 +640,18 @@ impl Endpoint {
     /// No new connections: clients that try are refused.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// Whether a datagram is from a client that this endpoint has no
+    /// connection with: a first Initial packet, or 0-RTT ahead of it.
+    pub fn is_new_client(&self, datagram: &[u8]) -> bool {
+        let Ok(h) = packet::parse(datagram, cid::LEN) else {
+            return false;
+        };
+        let to = ConnectionId::new(h.dcid);
+        let known =
+            to.is_some_and(|d| self.cids.contains_key(&d) || self.initials.contains_key(&d));
+        matches!(h.kind, Kind::Initial | Kind::ZeroRtt) && !known
     }
 
     /// The connections, by slot.
@@ -979,7 +1007,7 @@ mod tests {
         assert_eq!(n.server.conn(s).local_cids().count(), 4);
         for id in n.server.conn(s).local_cids().copied().collect::<Vec<_>>() {
             assert_eq!(n.server.cids.get(&id), Some(&s));
-            assert_eq!(cid::worker_of(&id), Some(1));
+            assert_eq!(cid::home_of(&id), Some(n.server.config.home));
         }
         // The client's first Destination Connection ID is no longer
         // routed once the handshake is over.
@@ -1137,7 +1165,7 @@ mod tests {
             Received::Dropped
         );
         let mut d = vec![0x40; 60];
-        d[1..9].copy_from_slice(&cid::issue(1, [7; 8]));
+        d[1..9].copy_from_slice(&cid::issue(n.server.config.home, [7; 8]));
         n.now += Duration::from_secs(1);
         assert!(matches!(
             n.server.handle(n.now, n.client_at, &mut d.clone(), None, &mut out),

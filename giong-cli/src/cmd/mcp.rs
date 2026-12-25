@@ -27,7 +27,10 @@
 //! and `idempotentHint`, so a client can ask before a write.
 //!
 //! The protocol: JSON-RPC 2.0, one message per line (MCP's stdio transport),
-//! version 2025-06-18 (older clients get the version they ask for).
+//! in the versions [`VERSIONS`] lists. Up to 2025-06-18 a client begins with
+//! `initialize` and gets the version it asks for ([`handle`]). 2026-07-28 has
+//! no handshake: every request names the version in `params._meta`, which is
+//! how the two are told apart ([`stateless`]).
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -63,7 +66,23 @@ pub const COMMAND: Command = Command {
     run,
 };
 
+/// The newest version with an `initialize` handshake.
 const PROTOCOL: &str = "2025-06-18";
+
+/// The version without one.
+const STATELESS: &str = "2026-07-28";
+
+/// Every version served, newest first.
+const VERSIONS: &[&str] = &[STATELESS, PROTOCOL, "2025-03-26", "2024-11-05"];
+
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
+const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
+
+/// How long a client may keep the tool list, in milliseconds: it is fixed
+/// while the server runs, and an updated giong serves another one.
+const TTL_MS: u64 = 5 * 60 * 1000;
 
 /// What one use of a tool does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -428,26 +447,175 @@ fn run(args: &Args) -> Result<Report, Failure> {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match giong_json::parse(&line) {
-            Ok(Value::Array(batch)) => {
-                let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, writes)).collect();
-                (!replies.is_empty()).then_some(Value::Array(replies))
-            }
-            Ok(msg) => handle(&msg, writes),
-            Err(e) => Some(error(Value::Null, -32700, &format!("not JSON: {e}"))),
+        let replies = match giong_json::parse(&line) {
+            Ok(msg) => answer(&msg, writes),
+            Err(e) => vec![error(Value::Null, -32700, &format!("not JSON: {e}"))],
         };
-        if let Some(reply) = reply {
-            if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
-                break;
-            }
+        let sent = replies
+            .iter()
+            .try_for_each(|reply| writeln!(out, "{reply}"))
+            .and_then(|()| out.flush());
+        if sent.is_err() {
+            break;
         }
     }
     // The client closed the connection: nothing to print.
     Ok(Report::new("mcp").quiet())
 }
 
-/// The answer to one message; `None` for a notification. `writes`: the
-/// server was started with `--allow-writes`.
+/// The messages to send back for one line of input, in whichever version of
+/// the protocol it is in.
+fn answer(msg: &Value, writes: bool) -> Vec<Value> {
+    let claimed = |m: &Value| m["params"]["_meta"][META_VERSION].clone();
+    if let Value::Array(batch) = msg {
+        if batch.iter().any(|m| claimed(m) == STATELESS) {
+            let why = format!("MCP {STATELESS} has no batches: send one message per line");
+            return vec![without_id(error(Value::Null, -32600, &why))];
+        }
+        let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, writes)).collect();
+        return if replies.is_empty() {
+            vec![]
+        } else {
+            vec![Value::Array(replies)]
+        };
+    }
+    let id = match msg.get("id") {
+        Some(id) if !claimed(msg).is_null() => id.clone(),
+        // A notification, or a client that begins with a handshake.
+        _ => return handle(msg, writes).into_iter().collect(),
+    };
+    if !matches!(id, Value::String(_) | Value::Number(_)) {
+        let why = "id must be a string or a number";
+        return vec![without_id(error(id, -32600, why))];
+    }
+    match claimed(msg).as_str() {
+        Some(STATELESS) => stateless(id, msg, writes),
+        Some(known) if VERSIONS.contains(&known) => handle(msg, writes).into_iter().collect(),
+        Some(unknown) => {
+            let mut e = error(id, -32022, "unsupported protocol version");
+            e["error"]["data"] = json!({"supported": VERSIONS, "requested": unknown});
+            vec![e]
+        }
+        None => {
+            let why = format!("_meta: {META_VERSION} must be a string");
+            vec![error(id, -32602, &why)]
+        }
+    }
+}
+
+/// Answers a request of a client of [`STATELESS`].
+fn stateless(id: Value, msg: &Value, writes: bool) -> Vec<Value> {
+    if !msg["params"]["_meta"][META_CAPABILITIES].is_object() {
+        let why =
+            format!("every request of MCP {STATELESS} needs {META_CAPABILITIES} in params._meta");
+        return vec![error(id, -32602, &why)];
+    }
+    let mut acknowledged = None;
+    let mut result = match msg["method"].as_str().unwrap_or("") {
+        "server/discover" => json!({
+            "supportedVersions": VERSIONS,
+            "capabilities": {"tools": {"listChanged": false}},
+            "instructions": instructions(writes),
+            "ttlMs": TTL_MS,
+            "cacheScope": "public",
+        }),
+        "tools/list" => json!({
+            "tools": tools(writes),
+            "ttlMs": TTL_MS,
+            "cacheScope": "public",
+        }),
+        "tools/call" => match call_tool(msg, writes) {
+            Ok(result) => result,
+            Err(why) => return vec![refused(id, why)],
+        },
+        // Nothing a client can listen for changes while the server runs:
+        // it is told so, and that this is all.
+        "subscriptions/listen" => {
+            if !msg["params"]["notifications"].is_object() {
+                let why = "subscriptions/listen needs a notifications object";
+                return vec![error(id, -32602, why)];
+            }
+            let mut first = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {"_meta": {}, "notifications": {}},
+            });
+            first["params"]["_meta"][META_SUBSCRIPTION] = id.clone();
+            acknowledged = Some(first);
+            json!({})
+        }
+        other => return vec![no_method(id, other)],
+    };
+    result["resultType"] = "complete".into();
+    result["_meta"] = json!({});
+    result["_meta"][META_SERVER] = server_info();
+    if acknowledged.is_some() {
+        result["_meta"][META_SUBSCRIPTION] = id.clone();
+    }
+    acknowledged.into_iter().chain([ok(id, result)]).collect()
+}
+
+/// `e` for a request whose id is not known: [`STATELESS`] has no null ids.
+fn without_id(mut e: Value) -> Value {
+    if let Some(e) = e.as_object_mut() {
+        e.remove("id");
+    }
+    e
+}
+
+fn server_info() -> Value {
+    json!({"name": "giong", "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// What the server tells a model about its tools.
+fn instructions(writes: bool) -> &'static str {
+    if writes {
+        "giong's commands as tools. Each answers with the command's JSON \
+                        document: findings carry a GIONG-E code, a fix and, when giong fix can apply \
+                        it, edits. Pass `dir` to run in a project other than the current directory. \
+                        Writes are allowed (dev --background and dev stop, clean, fix, env init, \
+                        db up/migrate/new, record save, bench, image, upgrade); db reset, db \
+                        down, clean --all, upgrade --self and secrets are not tools: ask the person to run them. To run the \
+                        service: dev with background once (it serves on localhost and rebuilds on \
+                        every save), then after each edit dev wait (it returns once the build of \
+                        the files serves or has failed), dev status and dev logs; dev stop when \
+                        done. Not cargo \
+                        run, a release build or a container."
+    } else {
+        "giong's commands as tools. Each answers with the command's JSON \
+                        document: findings carry a GIONG-E code, a fix and, when giong fix can apply \
+                        it, edits. Pass `dir` to run in a project other than the current directory. \
+                        The tools only read: for a change (giong fix, clean, env init, db up, ...) \
+                        tell the person the command, or ask them to restart giong mcp with \
+                        --allow-writes. The service runs under one giong dev per project (the \
+                        person starts it with giong dev --background): after an edit, dev wait \
+                        returns once the build of the files serves or has failed; read it with dev \
+                        status and dev logs; do not start another with cargo run or a container."
+    }
+}
+
+/// The result of a `tools/call` message.
+fn call_tool(msg: &Value, writes: bool) -> Result<Value, ToolError> {
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    call(name, &msg["params"]["arguments"], writes)
+}
+
+/// The answer to a call that was not run.
+fn refused(id: Value, why: ToolError) -> Value {
+    let mut e = error(id, -32602, &why.message);
+    if let Some(usage) = why.usage {
+        e["error"]["data"] = json!({"code": Code::USAGE.to_string(), "usage": usage});
+    }
+    e
+}
+
+fn no_method(id: Value, method: &str) -> Value {
+    error(id, -32601, &format!("giong mcp has no method {method:?}"))
+}
+
+/// The answer to one message of a client that begins with a handshake;
+/// `None` for a notification. `writes`: the server was started with
+/// `--allow-writes`.
 pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg["method"].as_str().unwrap_or("");
@@ -466,51 +634,18 @@ pub fn handle(msg: &Value, writes: bool) -> Option<Value> {
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "giong", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": if writes {
-                        "giong's commands as tools. Each answers with the command's JSON \
-                        document: findings carry a GIONG-E code, a fix and, when giong fix can apply \
-                        it, edits. Pass `dir` to run in a project other than the current directory. \
-                        Writes are allowed (dev --background and dev stop, clean, fix, env init, \
-                        db up/migrate/new, record save, bench, image, upgrade); db reset, db \
-                        down, clean --all, upgrade --self and secrets are not tools: ask the person to run them. To run the \
-                        service: dev with background once (it serves on localhost and rebuilds on \
-                        every save), then after each edit dev wait (it returns once the build of \
-                        the files serves or has failed), dev status and dev logs; dev stop when \
-                        done. Not cargo \
-                        run, a release build or a container."
-                    } else {
-                        "giong's commands as tools. Each answers with the command's JSON \
-                        document: findings carry a GIONG-E code, a fix and, when giong fix can apply \
-                        it, edits. Pass `dir` to run in a project other than the current directory. \
-                        The tools only read: for a change (giong fix, clean, env init, db up, ...) \
-                        tell the person the command, or ask them to restart giong mcp with \
-                        --allow-writes. The service runs under one giong dev per project (the \
-                        person starts it with giong dev --background): after an edit, dev wait \
-                        returns once the build of the files serves or has failed; read it with dev \
-                        status and dev logs; do not start another with cargo run or a container."
-                    },
+                    "serverInfo": server_info(),
+                    "instructions": instructions(writes),
                 }),
             )
         }
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({"tools": tools(writes)})),
-        "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
-            let args = &msg["params"]["arguments"];
-            match call(name, args, writes) {
-                Ok(result) => ok(id, result),
-                Err(why) => {
-                    let mut e = error(id, -32602, &why.message);
-                    if let Some(usage) = why.usage {
-                        e["error"]["data"] =
-                            json!({"code": Code::USAGE.to_string(), "usage": usage});
-                    }
-                    e
-                }
-            }
-        }
-        _ => error(id, -32601, &format!("giong mcp has no method {method:?}")),
+        "tools/call" => match call_tool(msg, writes) {
+            Ok(result) => ok(id, result),
+            Err(why) => refused(id, why),
+        },
+        other => no_method(id, other),
     })
 }
 

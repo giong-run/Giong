@@ -85,7 +85,7 @@ def render(src, link=lambda url: url, heading_shift=0, heading_ids=True, code=No
             i += 1
             cls = f' class="lang-{lang}"' if lang else ""
             inner = code(lang, chr(10).join(body)) if code else html.escape(chr(10).join(body), quote=False)
-            out.append(f'<pre class="code"><code{cls}>{inner}</code></pre>')
+            out.append(f'<pre class="code" tabindex="0"><code{cls}>{inner}</code></pre>')
             continue
         m = HEADING.match(line)
         if m:
@@ -107,7 +107,9 @@ def render(src, link=lambda url: url, heading_shift=0, heading_ids=True, code=No
         if stripped.startswith("|") and i + 1 < n and re.match(r"^\s*\|[\s:|-]+\|\s*$", lines[i + 1]):
             para(buf); buf = []
             def cells(row):
-                return [c.strip() for c in row.strip().strip("|").split("|")]
+                # As GitHub: `\|` is a bar in the text, in a code span too.
+                row = re.sub(r"^\||(?<!\\)\|$", "", row.strip())
+                return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", row)]
             head = cells(line)
             i += 2
             rows = []
@@ -116,7 +118,7 @@ def render(src, link=lambda url: url, heading_shift=0, heading_ids=True, code=No
                 i += 1
             th = "".join(f"<th>{inline(c, link)}</th>" for c in head)
             tb = "".join("<tr>" + "".join(f"<td>{inline(c, link)}</td>" for c in r) + "</tr>" for r in rows)
-            out.append(f'<div class="table-scroll"><table><thead><tr>{th}</tr></thead><tbody>{tb}</tbody></table></div>')
+            out.append(f'<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table><thead><tr>{th}</tr></thead><tbody>{tb}</tbody></table></div>')
             continue
         if LIST_ITEM.match(line) and not buf:
             i = _list(lines, i, out, link, code)
@@ -151,7 +153,7 @@ def _list(lines, i, out, link, code=None):
             text = chr(10).join(body)
             inner = code(lang, text) if code else html.escape(text, quote=False)
             cls = f' class="lang-{lang}"' if lang else ""
-            items[-1][3].append(["code", f'<pre class="code"><code{cls}>{inner}</code></pre>'])
+            items[-1][3].append(["code", f'<pre class="code" tabindex="0"><code{cls}>{inner}</code></pre>'])
             continue
         if not line.strip():
             # A blank line ends the list unless the next text belongs to it.

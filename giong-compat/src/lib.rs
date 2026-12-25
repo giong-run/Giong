@@ -29,8 +29,8 @@
 //! giong-mysql and giong-redis are built on giong's owned buffers and
 //! batched system calls; measured against the Tokio crates they replace on
 //! Tokio, they serve 1.1 to 5.1 times the requests or statements per core
-//! on the workloads measured (the "Choosing crates" table in giong's
-//! README). A Tokio crate run through `Compat` keeps its own design and
+//! on the workloads measured (the tables in giong's
+//! `docs/guides/choosing-crates.md`). A Tokio crate run through `Compat` keeps its own design and
 //! adds a copy per byte written, and per byte read through `AsyncRead`
 //! ("What it costs" in this crate's README). `Compat` is the bridge for
 //! protocols giong has no crate for yet.

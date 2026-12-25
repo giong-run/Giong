@@ -136,6 +136,26 @@ half of the first one's connections. What that means for a restart:
   the load balancer stop sending to the old process first, and give it a
   `Builder::shutdown_grace` to answer what it already has.
 
+## Certificates that renew themselves
+
+A server with giong-http's `acme` feature
+([how to use it](../giong-http/README.md#certificates-that-renew-themselves)) needs three
+things from where it runs:
+
+- **A state directory that lasts**, writable by the server's user: `StateDirectory=` in a
+  systemd unit, a named volume in Docker, a persistent volume in Kubernetes. A container that
+  loses it orders a new certificate at every start, and Let's Encrypt refuses the sixth in a
+  week.
+- **Port 443 as raw TCP** from the internet, over IPv4 and, if the name has an AAAA record,
+  IPv6. A load balancer in front works in TCP mode only.
+- **HTTPS to the authority** through the egress firewall
+  (`acme-v02.api.letsencrypt.org` for Let's Encrypt).
+
+Several machines behind one address have to share the directory (a network file system with
+`flock`), because the authority's check can reach any of them. Without one, end TLS in front of
+them. Watch the logs for `GIONG-E2046`: a certificate that is about to expire and cannot be
+renewed.
+
 ## Sizing memory
 
 What a giong-http server holds is bounded by its settings, per worker (each worker runs its

@@ -941,6 +941,19 @@ fn breaking_the_protocol_closes_the_connection_with_its_code() {
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x107") || seen.contains("263"), "{seen}");
 
+        // SETTINGS as long, before any other: the same.
+        let (conn, endpoint) = connect_bare(Server::new()).await;
+        let mut control = conn.open_uni().await.unwrap();
+        let out = [0x00, 0x04, 0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00];
+        control.write_all(&out).await.unwrap();
+        let client = Client {
+            conn,
+            control,
+            _endpoint: endpoint,
+        };
+        let seen = closed_with(&client).await;
+        assert!(seen.contains("0x107") || seen.contains("263"), "{seen}");
+
         // One that is only too long for its integer: H3_FRAME_ERROR.
         let mut client = connect().await;
         let mut out = Vec::new();
@@ -956,6 +969,54 @@ fn breaking_the_protocol_closes_the_connection_with_its_code() {
         push.write_all(&[0x01, 0x00]).await.unwrap();
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x103") || seen.contains("259"), "{seen}");
+    });
+}
+
+#[test]
+fn a_control_stream_cut_inside_a_frame_is_told_from_one_that_closed() {
+    run(|| async {
+        let mut goaway = Vec::new();
+        super::frame::write_goaway(&mut goaway, 1 << 20);
+        let mut unknown = Vec::new();
+        Header::write(&mut unknown, 0x21, 9);
+        // Inside a frame's header, a payload that is read and one that is
+        // skipped: H3_FRAME_ERROR (0x106 = 262).
+        for cut in [&goaway[..1], &goaway[..3], &unknown[..], b"\x21\x09ab"] {
+            let mut client = connect().await;
+            client.control.write_all(cut).await.unwrap();
+            client.control.finish().unwrap();
+            let seen = closed_with(&client).await;
+            assert!(seen.contains("262"), "{cut:?}: {seen}");
+        }
+        // Reset there, it is the loss of a critical stream (0x104 = 260).
+        let mut client = connect().await;
+        client.control.write_all(&goaway[..3]).await.unwrap();
+        // Once the server has read that far: a reset may overtake the bytes.
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        client.control.reset(0);
+        let seen = closed_with(&client).await;
+        assert!(seen.contains("260"), "{seen}");
+    });
+}
+
+#[test]
+fn a_control_stream_is_read_however_it_is_cut() {
+    run(|| async {
+        let mut client = connect().await;
+        let mut frames = Vec::new();
+        super::frame::write_goaway(&mut frames, 1 << 20);
+        // Unknown frames, one of them empty, and MAX_PUSH_ID 5.
+        frames.extend_from_slice(b"\x21\x03abc\x21\x00\x0d\x01\x05");
+        for byte in frames {
+            client.control.write_all(&[byte]).await.unwrap();
+            // The server has it before the next one is sent.
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        }
+        // Each was taken for what it is: MAX_PUSH_ID may not go down
+        // (H3_ID_ERROR, 0x108 = 264).
+        client.control.write_all(b"\x0d\x01\x04").await.unwrap();
+        let seen = closed_with(&client).await;
+        assert!(seen.contains("264"), "{seen}");
     });
 }
 

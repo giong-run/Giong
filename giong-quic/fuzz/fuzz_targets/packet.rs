@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
             Ok(h) => {
                 assert!(h.pn_offset <= h.len && h.len <= rest.len());
                 assert!(h.dcid.len() <= rest.len() && h.scid.len() <= rest.len());
-                let _ = cid::worker_of(h.dcid);
+                let _ = cid::home_of(h.dcid);
                 if h.len == 0 {
                     break;
                 }
@@ -27,14 +27,17 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => break,
         }
     }
-    // Where a datagram that reached the wrong worker is passed on to:
-    // only one with a short header, to the worker its ID names, never
-    // back to the worker that has it.
-    let me = u16::from_be_bytes([cid_len as u8, data.len() as u8]) % 5;
-    if let Some(worker) = cid::owner(data, me) {
-        assert!(worker != me && data[0] & 0x80 == 0);
-        assert_eq!(cid::worker_of(&data[1..1 + cid::LEN]), Some(worker));
-        assert_eq!(cid::owner(data, worker), None);
+    // Where a datagram that reached the wrong endpoint is passed on to:
+    // only one with a short header, to the endpoint its ID names, never
+    // back to the one that has it.
+    let me = cid::Home {
+        worker: u16::from(cid_len as u8 % 5),
+        place: data.len() as u8 % 3,
+    };
+    if let Some(home) = cid::owner(data, me) {
+        assert!(home != me && data[0] & 0x80 == 0);
+        assert_eq!(cid::home_of(&data[1..1 + cid::LEN]), Some(home));
+        assert_eq!(cid::owner(data, home), None);
     }
     if let Some((v, n)) = varint::decode(data) {
         assert!(v <= varint::MAX && n <= 8);

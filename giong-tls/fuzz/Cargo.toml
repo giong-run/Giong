@@ -28,6 +28,20 @@ ring = "0.17.14"
 [workspace]
 
 [[bin]]
+name = "acme_certificate"
+path = "fuzz_targets/acme_certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acme_hello"
+path = "fuzz_targets/acme_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "key_shares"
 path = "fuzz_targets/key_shares.rs"
 test = false
