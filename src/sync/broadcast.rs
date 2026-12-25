@@ -214,7 +214,7 @@ impl<T: Clone> Sender<T> {
         if tail.waiters.is_empty() {
             drop(tail);
         } else {
-            wake_all(&shared.tail, tail, wait::DONE);
+            wake_all(&shared.tail, tail, wait::DONE, pos + 1);
         }
         // Dropped outside the locks: its destructor may use this channel.
         drop(old);
@@ -244,14 +244,22 @@ fn subscribe<T>(shared: &Arc<Shared<T>>) -> Receiver<T> {
 }
 
 /// Unlinks every waiter, marks it `state` and wakes it, with the tail's
-/// lock held (and released to wake each batch of wakers). A waiter that
-/// queues while the lock is released is woken too: it finds nothing new and
-/// waits again.
-fn wake_all<'a>(mutex: &'a Mutex<Tail>, mut tail: MutexGuard<'a, Tail>, state: usize) {
+/// lock held (and released to wake each batch of wakers). A waiter for a
+/// position from `end` on queued while the lock was released, having taken
+/// what there was: it is left to wait. Woken too, it could come back before
+/// the next batch, and this call would go on for as long as enough of them
+/// did.
+fn wake_all<'a>(mutex: &'a Mutex<Tail>, mut tail: MutexGuard<'a, Tail>, state: usize, end: u64) {
     let mut wakers = WakeList::new();
     loop {
         let mut full = false;
         while let Some(node) = tail.waiters.front() {
+            // SAFETY: a linked node is alive and we hold the tail's lock.
+            let waits_for = unsafe { node.as_ref().links().tag };
+            // Positions only grow, so the list is in their order.
+            if (waits_for.wrapping_sub(end as usize) as isize) >= 0 {
+                break;
+            }
             if !wakers.has_room() {
                 full = true;
                 break;
@@ -283,7 +291,9 @@ impl<T> Drop for Sender<T> {
         if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
             let mut tail = lock(&self.shared.tail);
             tail.closed = true;
-            wake_all(&self.shared.tail, tail, wait::CLOSED);
+            // Nobody queues from here on.
+            let end = tail.pos + 1;
+            wake_all(&self.shared.tail, tail, wait::CLOSED, end);
         }
     }
 }
@@ -361,7 +371,11 @@ impl<T: Clone> Receiver<T> {
                 // SAFETY: we hold the tail's lock; the node is pinned in the
                 // `Recv` future, whose `Drop` unlinks it before it goes.
                 unsafe {
-                    node.links().waker = Some(cx.waker().clone());
+                    let links = node.links();
+                    links.waker = Some(cx.waker().clone());
+                    // An empty channel: the position we wait for is the
+                    // next one written.
+                    links.tag = *next as usize;
                     tail.waiters.push_back(NonNull::from(node));
                 }
                 None

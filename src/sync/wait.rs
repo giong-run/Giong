@@ -41,7 +41,8 @@ pub(crate) struct Links {
     linked: bool,
     pub(crate) waker: Option<Waker>,
     /// What the node waits for: permits for a semaphore, the generation of
-    /// `notify_waiters` it was queued in for a `Notify`.
+    /// `notify_waiters` it was queued in for a `Notify`, the position of the
+    /// next value for a broadcast channel (its low bits, on 32 bits).
     pub(crate) tag: usize,
 }
 
