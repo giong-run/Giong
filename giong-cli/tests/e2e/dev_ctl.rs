@@ -12,6 +12,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -839,9 +841,9 @@ fn the_watching_event_says_how_a_save_is_seen() {
     }
 }
 
-/// A container runtime that runs nothing: `docker` for `giong db up` and
-/// `giong dev`, keeping the one container's state in `FAKE_DOCKER_DIR` and
-/// every call in its `calls` file.
+/// A container runtime that runs nothing: `docker` for `giong db` and
+/// `giong dev`, keeping the one container's state, its name and its volume in
+/// `FAKE_DOCKER_DIR` and every call in its `calls` file.
 #[cfg(unix)]
 const FAKE_DOCKER: &str = r#"echo "$*" >> "$FAKE_DOCKER_DIR/calls"
 st="$FAKE_DOCKER_DIR/state"
@@ -853,13 +855,37 @@ case "$1" in
       *State.Running*) if [ "$(cat "$st")" = running ]; then echo true; else echo false; fi ;;
       *) cat "$st" ;;
     esac ;;
-  run) echo running > "$st"; echo 0123456789ab ;;
+  run) echo "$4" > "$FAKE_DOCKER_DIR/name"; echo running > "$st"; echo 0123456789ab ;;
   start) echo running > "$st"; echo "$2" ;;
-  stop) echo exited > "$st"; echo "$2" ;;
+  stop)
+    [ -f "$st" ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    echo exited > "$st"; echo "$2" ;;
+  ps) if [ -f "$st" ]; then cat "$FAKE_DOCKER_DIR/name"; fi ;;
+  rm) rm -f "$st" ;;
   exec) cat > /dev/null; echo PONG ;;
-  volume) if [ "$2" = inspect ]; then exit 1; fi ;;
+  volume)
+    case "$2" in
+      create) : > "$FAKE_DOCKER_DIR/volume" ;;
+      inspect) [ -f "$FAKE_DOCKER_DIR/volume" ] || exit 1 ;;
+    esac ;;
 esac
 exit 0"#;
+
+/// A port for the Redis of `giong db up`, which has to be free until that has
+/// written `db_json`, and the thread that then listens there.
+#[cfg(unix)]
+fn redis_once_recorded(db_json: PathBuf) -> (u16, std::thread::JoinHandle<TcpListener>) {
+    let port = free_port();
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", port)).unwrap()
+    });
+    (port, listener)
+}
 
 /// `giong dev stop` stops the database container `giong db up` started
 /// (its data kept): the next `giong dev` starts it again, rather than
@@ -891,17 +917,7 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     };
     let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
     let port = free_port();
-    let redis = free_port();
-    // The database answers on its port once giong db up has recorded it.
-    let db_json = dir.join(".giong/db.json");
-    let listener = std::thread::spawn(move || {
-        let start = Instant::now();
-        while !db_json.exists() {
-            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        TcpListener::bind(("127.0.0.1", redis)).unwrap()
-    });
+    let (redis, listener) = redis_once_recorded(dir.join(".giong/db.json"));
     let out = with_docker(
         giong(["db", "up", "--json", "--port", &redis.to_string()])
             .dir(dir.path())
@@ -1008,16 +1024,7 @@ fn members_database(dir: &TempDir, api: &str, workspace: &str) {
             .env("FAKE_DOCKER_DIR", &fake)
     };
     let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
-    // The database answers on its port once giong db up has recorded it.
-    let (redis, db_json) = (free_port(), dir.join(api).join(".giong/db.json"));
-    let listener = std::thread::spawn(move || {
-        let start = Instant::now();
-        while !db_json.exists() {
-            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        TcpListener::bind(("127.0.0.1", redis)).unwrap()
-    });
+    let (redis, listener) = redis_once_recorded(dir.join(api).join(".giong/db.json"));
     let db = |words: &[&str]| {
         let run = giong(["db", "--json"].iter().chain(words))
             .dir(dir.join(api))
@@ -1042,9 +1049,16 @@ fn members_database(dir: &TempDir, api: &str, workspace: &str) {
     let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
     assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
 
+    // As `git clean -fdx` does. The runner writes what both held again.
+    let db_json = format!("{api}/.giong/db.json");
+    let recorded = dir.read(&db_json);
+    for giong in [".giong".into(), format!("{api}/.giong")] {
+        std::fs::remove_dir_all(dir.join(giong)).unwrap();
+    }
     db(&["down"]);
     let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
     assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+    assert_eq!(dir.read(&db_json), recorded);
 }
 
 /// Users who share a project can meet the giong dev of another one. The system
@@ -1749,6 +1763,327 @@ fn a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port() {
         at(waits + 1) - at(waits) < 2000
     });
     assert!(quick, "{}", dir.read(".giong/runner.log"));
+}
+
+/// [`status`] once the runner has written its state again: a busy machine may
+/// not let it do so within the time a command waits for it.
+fn status_again(dir: &TempDir, port: u16) -> giong_json::Value {
+    let mut last = giong_json::Value::Null;
+    wait_for("the runner's state", Duration::from_secs(60), || {
+        last = status(dir, port);
+        assert_eq!(last["data"]["running"], true, "{last:#}");
+        last["data"]["restarts"].is_u64()
+    });
+    last
+}
+
+/// `git clean -fdx` deletes `.giong` with everything else that git ignores.
+/// `giong dev status` said that nothing runs, and nothing could stop the runner
+/// that served on: the next command of the project has it write `.giong` again.
+#[test]
+fn a_runner_whose_state_was_deleted_is_found_again() {
+    if !has_command("dev") || !toolchain("a_runner_whose_state_was_deleted_is_found_again") {
+        return;
+    }
+    let dir = project("devctl-cleaned");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    let before = status(&dir, port);
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    // Windows does not delete the program of a service that runs.
+    if !cfg!(windows) {
+        std::fs::remove_dir_all(dir.join("target")).unwrap();
+        // `cargo check` or an editor's own makes one without the program.
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    }
+    let v = status_again(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    for same in ["pid", "service_pid"] {
+        assert_eq!(v["data"][same], before["data"][same], "{v:#}");
+    }
+
+    // The log goes on in a new file.
+    let logged = || {
+        let v = dev(&dir, &["logs"], port).run().report("dev");
+        v["data"]["lines"].to_string().contains("served a request")
+    };
+    assert!(!logged());
+    assert!(answers(port));
+    wait_for("the request in the log", Duration::from_secs(60), logged);
+
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    dir.write("src/main.rs", &service_saying("cleaned-up"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("cleaned-up"));
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    let out = dev(&dir, &["stop"], port).run();
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["pid"], before["data"]["pid"]);
+    assert!(!out.stdout.contains("with a signal"), "{}", out.dump());
+    assert!(!answers(port));
+}
+
+/// Two runners served a git worktree whose `.giong` was deleted: the second
+/// `giong dev` found none, and took the next free port. `giong dev stop` then
+/// stopped one of them.
+#[test]
+fn a_second_start_finds_the_runner_whose_state_was_deleted() {
+    let test = "a_second_start_finds_the_runner_whose_state_was_deleted";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = project("devctl-cleaned-twice");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", &service_by_listen());
+    dir.write(".git", "gitdir: /w/.git/worktrees/tree\n");
+    let port = free_ports(8);
+    known_address(&dir, port);
+    let start = |words: &[&str]| {
+        let run = dev(&dir, words, port).timeout(Duration::from_secs(120));
+        run.run()
+    };
+    // As a runner that was killed leaves it in the list.
+    let killed = giong_json::json!({"pid": 3999999, "pid_started": "1", "started_at": 1,
+                                    "root": dir.path().display().to_string()});
+    let killed = dir.write("home/run/3999999.json", &killed.to_string());
+    start(&["--background"]).expect_code(0);
+    assert!(!killed.exists());
+    let pid = status(&dir, port)["data"]["pid"].clone();
+    let clean = || std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+
+    clean();
+    let out = start(&["--background"]);
+    assert_eq!(out.report("dev")["data"]["pid"], pid, "{}", out.dump());
+    assert!(!answers(port + 1), "a second one runs: {}", out.dump());
+    clean();
+    let out = start(&[]);
+    let v = out.report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5022", "{}", out.dump());
+
+    clean();
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(status(&dir, port)["data"]["running"], false);
+    assert!(!answers(port));
+}
+
+/// A project may be deleted slowly, `.giong` first and a `target` of many
+/// gigabytes after it. The runner took that for `git clean` and made `.giong`
+/// again, and the directory could not go: nobody has asked it to. Nor do
+/// commands about other projects, which know it by the list of runners alone.
+/// Unix only: on Windows no other project is told who holds the port.
+#[cfg(unix)]
+#[test]
+fn a_deletion_that_takes_long_is_not_disturbed() {
+    if !has_command("dev") || !toolchain("a_deletion_that_takes_long_is_not_disturbed") {
+        return;
+    }
+    let dir = project("devctl-slowly");
+    let _stop = StopOnDrop(&dir);
+    let other = takes_sockets("devctl-slowly-other", HOLDS_A_REQUEST);
+    let port = free_port();
+    known_address(&dir, port);
+    known_address(&other, port);
+    // One list of runners, where neither project watches.
+    let home = other.join("target/home");
+    let at = |dir: &TempDir, words: &[&str]| {
+        let run = dev(dir, words, port).env("GIONG_HOME", &home);
+        run.timeout(Duration::from_secs(120)).run()
+    };
+    at(&dir, &["--background"]).expect_code(0);
+    let pid = status(&dir, port)["data"]["pid"].clone();
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+
+    for _ in 0..2 {
+        let out = at(&other, &["--background"]);
+        let v = out.report("dev");
+        assert_eq!(v["error"]["code"], "GIONG-E5014", "{}", out.dump());
+        let holder = format!("giong dev of {} listens there", dir.path().display());
+        let fix = v["error"]["fix"].as_str().unwrap_or("");
+        assert!(fix.contains(&holder), "{}", out.dump());
+        let out = at(&other, &["status", "--all"]);
+        let v = out.report("dev");
+        let listed = &v["data"]["projects"][0];
+        assert_eq!(listed["pid"], pid, "{}", out.dump());
+        assert_eq!(listed["running"], true, "{}", out.dump());
+        // Longer than a runner waits before it takes a project for deleted.
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    assert!(!dir.join(".giong").exists());
+
+    let out = at(&other, &["stop", "--all"]);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["pid"], pid, "{}", out.dump());
+    assert!(!answers(port));
+}
+
+/// The database container of the project is in `.giong` too, and the password
+/// its data was made with. After `git clean -fdx` nothing stopped the container,
+/// `giong db up` could not start it again, and what `giong db down` removed came
+/// back with the state of the runner.
+#[cfg(unix)]
+#[test]
+fn a_database_stays_known_though_giong_was_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let test = "a_database_stays_known_though_giong_was_deleted";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = TempDir::new("devctl-cleaned-db");
+    let redis = "\n[package.metadata.e2e]\ngiong-redis = \"1\"\n";
+    new_package(&dir, "devctl", redis);
+    dir.write("src/main.rs", SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(&dir);
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let port = free_port();
+    known_address(&dir, port);
+    let with_docker = |run: Run| {
+        let run = run.env("FAKE_DOCKER_DIR", &fake);
+        run.env("PATH", path_with(&fake)).run()
+    };
+    let at = |words: &[&str]| with_docker(dev(&dir, words, port));
+    let db = |words: &[&str]| {
+        let run = giong(["db", "--json"].iter().chain(words)).dir(dir.path());
+        let run = run.env("GIONG_HOME", dir.join("home"));
+        let out = with_docker(run.timeout(Duration::from_secs(120)));
+        out.expect_code(0);
+        out.report("db")["data"].clone()
+    };
+    // The runner may write there at that moment, right after a start.
+    let clean = || {
+        wait_for("the deletion", Duration::from_secs(60), || {
+            std::fs::remove_dir_all(dir.join(".giong")).is_ok()
+        })
+    };
+    let calls = |what: &str| dir.read("target/fake/calls").matches(what).count();
+
+    let (redis, listener) = redis_once_recorded(dir.join(".giong/db.json"));
+    db(&["up", "--port", &redis.to_string()]);
+    let _redis = listener.join().unwrap();
+    let recorded = dir.read(".giong/db.json");
+    let name = dir.read("target/fake/name").trim().to_string();
+    at(&["--background"]).expect_code(0);
+
+    clean();
+    status_again(&dir, port);
+    let out = at(&["stop"]);
+    let stopped = &out.report("dev")["data"]["stopped"];
+    assert_eq!(stopped[0]["kind"], "dev", "{}", out.dump());
+    assert_eq!(stopped[1]["name"], name, "{}", out.dump());
+    assert_eq!(dir.read(".giong/db.json"), recorded);
+    let file = std::fs::metadata(dir.join(".giong/db.json")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    at(&["--background"]).expect_code(0);
+    assert_eq!(calls("\nstart "), 1);
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+
+    clean();
+    assert_eq!(db(&["down"])["removed"][0], name);
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+    let out = at(&["stop"]);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][1], giong_json::Value::Null, "{v:#}");
+    at(&["--background"]).expect_code(0);
+    assert_eq!(calls("\nrun "), 1, "{}", dir.read("target/fake/calls"));
+
+    // The data was kept, and so was what opens it.
+    clean();
+    assert_eq!(db(&["up"])["databases"][0]["action"], "created");
+    assert_eq!(dir.read(".giong/db.json"), recorded);
+
+    // Removed by hand: neither stopped nor started again.
+    std::fs::remove_file(fake.join("state")).unwrap();
+    let v = at(&["stop"]).report("dev");
+    assert_eq!(v["data"]["stopped"][1], giong_json::Value::Null, "{v:#}");
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+}
+
+/// `git clean -fdx` deletes `.env` and `target` as well. A change of `.env` only
+/// starts the last build again, whose program was gone: nothing served until
+/// the next save. Unix only: Windows does not delete the program of a service
+/// that runs.
+#[cfg(unix)]
+#[test]
+fn a_changed_env_builds_what_was_deleted() {
+    if !has_command("dev") || !toolchain("a_changed_env_builds_what_was_deleted") {
+        return;
+    }
+    let dir = project("devctl-cleaned-env");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dir.write(".env", "GREETING=hello\n");
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let before = status(&dir, port)["data"]["service_pid"].clone();
+    std::fs::remove_dir_all(dir.join("target")).unwrap();
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_ne!(v["data"]["service_pid"], before, "{v:#}");
+    assert!(answers(port));
+}
+
+/// A runner is asked for its state while it builds, while it waits for a start
+/// and while it runs the service once, too.
+#[test]
+fn a_busy_runner_whose_state_was_deleted_is_found_again() {
+    let test = "a_busy_runner_whose_state_was_deleted_is_found_again";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = project("devctl-cleaned-busy");
+    let nap = "std::thread::sleep(std::time::Duration::from_millis(20));";
+    dir.write(
+        "build.rs",
+        &format!("fn main() {{ while !std::path::Path::new(\"target/go\").exists() {{ {nap} }} }}"),
+    );
+    dir.write(
+        "src/main.rs",
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(500)); }\n",
+    );
+    let port = free_port();
+    known_address(&dir, port);
+    let found = |state: &str| {
+        wait_for(state, Duration::from_secs(240), || {
+            status(&dir, port)["data"]["state"] == state
+        });
+        std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+        let v = status_again(&dir, port);
+        assert_eq!(v["data"]["state"], state, "{v:#}");
+    };
+    let stop = || {
+        let out = dev(&dir, &["stop"], port).run();
+        out.expect_code(0);
+        assert!(!out.stdout.contains("with a signal"), "{}", out.dump());
+    };
+    let start = ["--background", "--grace", "0", "--ready-timeout", "600"];
+    std::thread::scope(|s| {
+        // In here: what the threads wait for has to end when the test fails.
+        let _stop = StopOnDrop(&dir);
+        let started = s.spawn(|| dev(&dir, &start, port).run());
+        found("building");
+        dir.write("target/go", "");
+        found("starting");
+        stop();
+        started.join().unwrap();
+
+        dir.write("src/main.rs", SERVICE);
+        let once = s.spawn(|| dev(&dir, &["--once"], port).run());
+        found("serving");
+        stop();
+        once.join().unwrap().expect_code(0);
+    });
+    assert!(!answers(port));
 }
 
 /// A project deleted while `giong dev` runs, as an agent's worktree is once

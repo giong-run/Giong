@@ -5186,6 +5186,7 @@ The command could not reach the giong-mcp server inside the service: the service
 
 - Keep `let _mcp = giong_mcp::start_from_env(&rt.handle());` in `main` (projects from `giong new` have it).
 - Check `GIONG_MCP` and `GIONG_MCP_TOKEN`; under `giong dev` they are set for you.
+- When `.giong` was deleted while `giong dev` runs, as `git clean -fdx` does, the socket went with it: `giong dev restart` starts the service again with a new one.
 
 [All error codes](README.md)
 "#),

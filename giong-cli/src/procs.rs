@@ -14,6 +14,7 @@
 //!  "stopped_by_dev": ["giong-shop-postgres-3fa2c1"]}
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use giong_json::{json, Value};
@@ -78,7 +79,10 @@ fn read(root: &Path) -> Value {
 
 /// The entries, oldest first; none when the file is missing or unreadable.
 pub fn list(root: &Path) -> Vec<Entry> {
-    let doc = read(root);
+    entries(&read(root))
+}
+
+fn entries(doc: &Value) -> Vec<Entry> {
     doc["processes"]
         .as_array()
         .into_iter()
@@ -94,6 +98,70 @@ pub fn list(root: &Path) -> Vec<Entry> {
             })
         })
         .collect()
+}
+
+/// What a runner last read of the list, and of the `.giong/db.json` of each
+/// package with a database: it has the password the data was made with, and
+/// without it `giong db up` cannot start a container of the list again. The
+/// runner writes both where `.giong` was deleted: what they name still runs.
+#[derive(Default)]
+pub struct Kept {
+    /// The text of the list, empty as long as there was none.
+    list: String,
+    /// The text of each `db.json`, by the directory of its package.
+    databases: BTreeMap<PathBuf, String>,
+}
+
+impl Kept {
+    /// Reads them again. Without a list, what was read last stays. With one,
+    /// a `db.json` that is gone was removed on purpose. `packages` as for
+    /// [`Entry::folder`].
+    pub fn read(&mut self, root: &Path, packages: &[PathBuf]) {
+        let Ok(list) = state::read_to_string(&path(root)) else {
+            return;
+        };
+        self.list = list;
+        // Not only those of the list: `giong db down` takes the container out
+        // of it, and leaves the data and its password.
+        let mut dirs: BTreeSet<PathBuf> = std::mem::take(&mut self.databases)
+            .into_keys()
+            .chain(std::fs::canonicalize(root))
+            .collect();
+        let entries = self.entries();
+        dirs.extend(entries.iter().filter_map(|e| e.folder(root, packages)));
+        for dir in dirs {
+            if let Ok(text) = state::read_to_string(&db_json(&dir)) {
+                self.databases.insert(dir, text);
+            }
+        }
+    }
+
+    /// The entries of the list.
+    pub fn entries(&self) -> Vec<Entry> {
+        entries(&giong_json::parse(&self.list).unwrap_or(Value::Null))
+    }
+
+    /// Writes them where the list was deleted with the `.giong` it was in and
+    /// there is a `.giong` again. Never over a file that is there.
+    pub fn put_back(&self, root: &Path) {
+        if self.list.is_empty()
+            || state::exists(&path(root))
+            || state::replace(&path(root), self.list.as_bytes()).is_err()
+        {
+            return;
+        }
+        for (dir, text) in &self.databases {
+            // A member of the workspace has a `.giong` of its own.
+            let _ = std::fs::create_dir(state::dir(dir));
+            if !state::exists(&db_json(dir)) {
+                let _ = state::replace_private(&db_json(dir), text.as_bytes());
+            }
+        }
+    }
+}
+
+fn db_json(dir: &Path) -> PathBuf {
+    state::dir(dir).join("db.json")
 }
 
 /// Records `entry`, replacing one of the same kind and name; it runs, so
@@ -252,6 +320,76 @@ mod tests {
         remove(&root, "db", "b").unwrap();
         fs::write(path(&root), "not json").unwrap();
         assert!(list(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_runner_read_is_put_back_where_giong_was_deleted() {
+        let root = std::env::temp_dir().join(format!("giong-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let member = root.join("svc/api");
+        fs::create_dir_all(member.join(".giong")).unwrap();
+        let entry = |name: &str, dir: &str| Entry {
+            kind: "db".into(),
+            name: name.into(),
+            engine: "docker".into(),
+            started_by: "giong db up".into(),
+            started_at: 1,
+            dir: dir.into(),
+        };
+        let both = [entry("a", ""), entry("b", "svc/api")];
+        both.iter().for_each(|e| add(&root, e.clone()).unwrap());
+        fs::write(db_json(&root), "of the root").unwrap();
+        fs::write(db_json(&member), "of the member").unwrap();
+        let clean = || {
+            for dir in [&root, &member] {
+                let _ = fs::remove_dir_all(dir.join(".giong"));
+            }
+        };
+        let mut kept = Kept::default();
+        kept.read(&root, &[]);
+
+        // Into a new .giong, never making the one of the project.
+        clean();
+        kept.read(&root, &[]);
+        kept.put_back(&root);
+        assert!(!root.join(".giong").exists() && !member.join(".giong").exists());
+        fs::create_dir(root.join(".giong")).unwrap();
+        kept.put_back(&root);
+        assert_eq!(list(&root), both);
+        let text = |dir: &Path| fs::read_to_string(db_json(dir)).unwrap();
+        assert_eq!(text(&root), "of the root");
+        assert_eq!(text(&member), "of the member");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(db_json(&member)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Never over a file that is there. One that is gone beside a list was
+        // removed on purpose.
+        remove(&root, "db", "a").unwrap();
+        fs::remove_file(db_json(&root)).unwrap();
+        kept.put_back(&root);
+        assert_eq!(list(&root), [entry("b", "svc/api")]);
+        assert!(!db_json(&root).exists());
+
+        // giong db down leaves the data, and what opens it.
+        kept.read(&root, &[]);
+        remove(&root, "db", "b").unwrap();
+        kept.read(&root, &[]);
+        clean();
+        fs::create_dir(root.join(".giong")).unwrap();
+        fs::create_dir(member.join(".giong")).unwrap();
+        fs::write(db_json(&member), "a new one").unwrap();
+        kept.put_back(&root);
+        assert!(list(&root).is_empty() && !db_json(&root).exists());
+        assert_eq!(text(&member), "a new one");
+        fs::remove_file(db_json(&member)).unwrap();
+        fs::remove_file(path(&root)).unwrap();
+        kept.put_back(&root);
+        assert_eq!(text(&member), "of the member");
         let _ = fs::remove_dir_all(&root);
     }
 }

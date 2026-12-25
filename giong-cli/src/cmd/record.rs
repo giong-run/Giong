@@ -164,6 +164,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             )));
         }
     }
+    super::devctl::ask_here();
     match sub.as_str() {
         "list" => list(args, rest),
         "show" => show(args, rest),

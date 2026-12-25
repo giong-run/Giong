@@ -1077,7 +1077,7 @@ fn dev_status(dir: Option<PathBuf>) -> Value {
     let dir = dir
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let root = crate::service::served_from(&dir);
+    let root = super::devctl::runner_above(&dir).or_else(|| crate::service::served_from(&dir));
     if let Some(root) = &root {
         super::devctl::let_the_log_arrive(root);
     }

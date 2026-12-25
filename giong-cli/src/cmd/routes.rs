@@ -53,6 +53,7 @@ pub type App = (Vec<u64>, Vec<Route>);
 
 /// The routes of each distinct app, with the workers that serve it.
 pub fn fetch(mcp: Option<&str>) -> Result<Vec<App>, Failure> {
+    super::devctl::ask_here();
     let svc = service::locate(mcp)?;
     let answer = svc.call("routes", json!({}))?;
     parse(&answer)

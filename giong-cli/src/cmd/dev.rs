@@ -286,6 +286,10 @@ pub(crate) const LET_GO_FILE: &str = "let-go";
 /// How long the service stays stopped for a `giong db reset` that does not end:
 /// one that Ctrl-Z stopped, say.
 const LET_GO_AT_MOST: Duration = Duration::from_secs(120);
+/// The file in `.giong/` by which a command that finds the runner in the list
+/// of running ones, but no `dev.json`, asks for it
+/// ([`devctl::ask_for_state`]).
+pub(crate) const STATE_FILE: &str = "state";
 /// What [`RESTART_FILE`] holds when `giong dev restart` asks.
 pub(crate) const RESTART_WORD: &str = "giong dev restart";
 /// The last lines of a service's output kept for a report, once its
@@ -570,9 +574,9 @@ struct Dev {
     /// The dependencies are built, as far as this runner knows: what is left
     /// to build is the project's own code.
     deps_built: bool,
-    /// What `giong db up` started for the project, as of `containers_read`.
-    containers: Vec<crate::procs::Entry>,
-    containers_read: Instant,
+    /// What `giong db up` left in `.giong`, as of `kept_at`.
+    kept: crate::procs::Kept,
+    kept_at: Instant,
 }
 
 /// What became of a build ([`Dev::build_once`]).
@@ -630,18 +634,26 @@ impl DevLog {
             // old one reads it to its end. Where the move fails, the file
             // starts again empty.
             let _ = fs::rename(&self.path, rotated(&self.path));
-            match state::create(&self.path) {
-                Ok(f) => {
-                    self.file = f;
-                    self.written = 0;
-                }
-                // Not writable now: stop counting until it is.
-                Err(_) => self.written = 0,
-            }
+            self.start_again();
         }
         if self.file.write_all(line).is_ok() {
             self.written += line.len() as u64;
         }
+    }
+
+    /// Goes on in a new file when somebody deleted this one.
+    fn put_back(&mut self) {
+        if !state::exists(&self.path) {
+            self.start_again();
+        }
+    }
+
+    /// Goes on in a new file. Not writable now: stop counting until it is.
+    fn start_again(&mut self) {
+        if let Ok(file) = state::create(&self.path) {
+            self.file = file;
+        }
+        self.written = 0;
     }
 }
 
@@ -760,7 +772,7 @@ impl Dev {
                  its own, not a link",
             )
         })?;
-        let (left_over, was_on) = refuse_if_running(&state_dir, &project.target_dir)?;
+        let (left_over, was_on) = refuse_if_running(&project)?;
         let (package, bin, package_dir) = pick_binary(&project, args.value("bin"))?;
         let workers = match args.number::<u32>("workers")? {
             Some(0) => {
@@ -855,8 +867,8 @@ impl Dev {
             unbuilt: Vec::new(),
             given_up: 0,
             deps_built: false,
-            containers: crate::procs::list(&project.root),
-            containers_read: Instant::now(),
+            kept: crate::procs::Kept::default(),
+            kept_at: Instant::now(),
             project,
         };
         // A stop or a restart asked of a runner that had already gone, and a
@@ -1121,9 +1133,14 @@ impl Dev {
     }
 
     fn serve(&mut self) -> Result<Report, Failure> {
-        devctl::register(&self.project.root);
         // Before the files are first looked at: giong db up writes .env.
         self.start_stopped_databases();
+        self.keep_databases();
+        // In this order: whoever finds a runner in the list and no state of it
+        // takes that for deleted.
+        self.starting = true;
+        self.write_state();
+        devctl::register(&self.project.root);
         let mut watcher = Watcher::new(vec![self.project.root.clone()]);
         self.say_of_watcher(&mut watcher, false);
         self.links = self.env_links();
@@ -1219,6 +1236,7 @@ impl Dev {
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
+                    runner.borrow().write_state_if_asked();
                     requests.iter().any(|r| state::asked(r))
                         || devctl::let_go_asked(&root).is_some()
                         || runner.borrow().keys.as_ref().is_some_and(Keys::pending)
@@ -1250,8 +1268,7 @@ impl Dev {
             // Not when the changes started it already, or failed to. A start
             // that was given up is due once the files were looked at again.
             if self.restart_wanted && self.unbuilt.is_empty() && self.starts == starts {
-                // `cargo clean` takes the binary away.
-                if self.exe.as_ref().is_some_and(|exe| exe.is_file()) {
+                if self.has_program() {
                     self.restart(Instant::now(), Some(&mut watcher));
                 } else {
                     // It may compile the dependencies, and is not given up.
@@ -1578,6 +1595,12 @@ impl Dev {
         package.is_some_and(|dir| watch::build_only(dir, path))
     }
 
+    /// Whether the program of the last build is there: `cargo clean` takes it
+    /// away, and the dependencies with it.
+    fn has_program(&self) -> bool {
+        self.exe.as_ref().is_some_and(|exe| exe.is_file())
+    }
+
     /// Builds or restarts for what changed, as the change asks.
     fn changed(&mut self, changes: watch::Changes, before: &'static str, watcher: &mut Watcher) {
         let (changed_at, changed) = (changes.seen_at, changes.files);
@@ -1608,10 +1631,10 @@ impl Dev {
         let found = |p: &PathBuf| watcher.made(p) && written(p).is_ok_and(while_built);
         self.found = changed.iter().all(found);
         match watch::classify(&changed) {
-            // Without a binary of the code as it is (the last build
-            // failed), a change to .env builds: the binary before the
-            // failure is old code.
-            Some(Change::Env) if self.exe.is_some() => {
+            // Without a binary of the code as it is, a change to .env builds:
+            // the one from before a failed build is old code, and `git clean
+            // -fdx` deletes it together with .env.
+            Some(Change::Env) if self.has_program() => {
                 // No build: the last one stands.
                 self.build.state = before;
                 self.restart(changed_at, Some(watcher));
@@ -1887,9 +1910,8 @@ impl Dev {
         if !gone {
             self.missing_since = None;
             // Read while it can be: the list is in the project too.
-            if self.containers_read.elapsed() >= watch::RESCAN {
-                self.containers_read = Instant::now();
-                self.containers = crate::procs::list(&self.project.root);
+            if self.kept_at.elapsed() >= watch::RESCAN {
+                self.keep_databases();
             }
             return false;
         }
@@ -1906,7 +1928,8 @@ impl Dev {
             json!({}),
         );
         for e in self
-            .containers
+            .kept
+            .entries()
             .iter()
             .filter(|e| e.kind == "db" && e.is_safe())
         {
@@ -1931,7 +1954,8 @@ impl Dev {
         changed: &[PathBuf],
         mut watcher: Option<&mut Watcher>,
     ) {
-        if changed.iter().any(|p| watch::builds_dependencies(p)) {
+        let deleted = self.exe.is_some() && !self.has_program();
+        if deleted || changed.iter().any(|p| watch::builds_dependencies(p)) {
             self.deps_built = false;
         }
         let may = self.deps_built && self.given_up < GIVE_UP_AT_MOST;
@@ -2028,25 +2052,29 @@ impl Dev {
 
     /// `--once`: the service runs until it exits.
     fn wait_once(&mut self) -> Result<Report, Failure> {
-        let Some(mut service) = self.current.take() else {
+        if self.current.is_none() {
             // The build failed or the service did not start: the findings
             // say why, unless the start was given up for `giong dev stop`.
             self.stop_asked();
             self.report.data("build", self.build_json());
             return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
-        };
+        }
         let status = loop {
-            match service.child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if self.stop_asked() => {
-                    self.current = Some(service);
+            let service = self.current.as_mut();
+            match service.and_then(|s| s.child.try_wait().transpose()) {
+                None if self.stop_asked() => {
                     return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
                 }
-                Ok(None) => std::thread::sleep(POLL),
-                Err(_) => break None,
+                None => {
+                    self.write_state_if_asked();
+                    std::thread::sleep(POLL);
+                }
+                Some(ended) => break ended.ok(),
             }
         };
-        self.service_ended(&service, status);
+        if let Some(service) = self.current.take() {
+            self.service_ended(&service, status);
+        }
         self.report.data("build", self.build_json());
         self.report
             .data("exit_code", json!(status.and_then(|s| s.code())));
@@ -2132,8 +2160,10 @@ impl Dev {
             Some(w) if may => {
                 // `giong dev stop` and the key `q` end it as a save does.
                 let stop = state::dir(root).join(STOP_FILE);
-                let mut give_up =
-                    || keys.is_some_and(Keys::quit) || state::asked(&stop) || w.saved_since(false);
+                let mut give_up = || {
+                    self.write_state_if_asked();
+                    keys.is_some_and(Keys::quit) || state::asked(&stop) || w.saved_since(false)
+                };
                 let mut ran =
                     build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
                 if let Ok(o) = &mut ran {
@@ -2150,6 +2180,7 @@ impl Dev {
                 // The progress line says as much already.
                 let quiet = said.is_some();
                 let mut tell = |compiled: usize| {
+                    self.write_state_if_asked();
                     // A save that is taken back before the build ends is one
                     // that the build may have read.
                     if let Some(w) = watcher.as_deref_mut() {
@@ -2509,6 +2540,7 @@ impl Dev {
     /// which the port is still held: `--grace` at most.
     fn wait_for_stopped(&mut self) {
         while self.retiring.iter().any(|r| r.stopped) {
+            self.write_state_if_asked();
             self.reap();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2663,6 +2695,7 @@ impl Dev {
         let by_sign = !held && probes.is_empty();
         let mut settle_until = held.then_some(deadline);
         loop {
+            self.write_state_if_asked();
             if let Ok(Some(status)) = service.child.try_wait() {
                 // With --once, a program that finishes its work at once and
                 // succeeds is a run like any other.
@@ -2817,6 +2850,7 @@ impl Dev {
         let mut binds = 0;
         let mut buf = [0u8; 64];
         loop {
+            self.write_state_if_asked();
             if let Ok(n) = (&*ours).read(&mut buf) {
                 // 0: every copy of the other end is closed (it exited).
                 binds += buf[..n].iter().filter(|b| **b == b'\n').count();
@@ -3305,9 +3339,31 @@ impl Dev {
         }
     }
 
-    /// `.giong/dev.json`, replaced in one step (written aside, then renamed).
+    /// Reads what [`Dev::write_state`] puts back.
+    fn keep_databases(&mut self) {
+        self.kept_at = Instant::now();
+        let packages = self.project.package_dirs();
+        self.kept.read(&self.project.root, &packages);
+    }
+
+    /// A command found no `dev.json` and asks for it ([`STATE_FILE`]).
+    fn write_state_if_asked(&self) {
+        let request = state::dir(&self.project.root).join(STATE_FILE);
+        if state::take(&request) {
+            self.write_state();
+        }
+    }
+
+    /// `.giong/dev.json`, replaced in one step (written aside, then renamed),
+    /// after the log and what `giong db up` left where those are gone: `git
+    /// clean -fdx` deletes the whole `.giong` of a runner. Without a `.giong`
+    /// nothing is written ([`devctl::ask_for_state`] says why).
     fn write_state(&self) {
         let dir = state::dir(&self.project.root);
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.put_back();
+        drop(log);
+        self.kept.put_back(&self.project.root);
         let current = self.current.as_ref();
         ends_with_us(Role::Serving, current.map(|s| s.pid));
         // Whatever ends this runner, the next one waits for these.
@@ -3535,12 +3591,13 @@ impl Dev {
             use std::os::fd::AsFd;
             crate::devsock::close_port(s.as_fd());
         }
+        // The reverse of the start: see there.
+        devctl::unregister();
         let _ = fs::remove_file(self.project.root.join(".giong").join("dev.json"));
         if let Some(exe) = &self.exe {
             remove_copies(exe);
         }
-        devctl::unregister();
-        // The folder of short socket paths, when the project's was too long.
+        // The folder of the sockets that could not be in the project.
         #[cfg(unix)]
         let _ = fs::remove_dir(short_socket_dir());
         self.screen.end();
@@ -3718,15 +3775,16 @@ fn is_copy_of(stem: &str, name: &str) -> bool {
 }
 
 /// Where the giong-mcp socket of the `n`th start goes: `.giong/` in the
-/// project, unless that path is longer than a Unix socket address holds
-/// (104 bytes on macOS, 108 on Linux, counting the final NUL); then a folder
-/// of this process's own under /tmp, readable by this user only.
+/// project, unless that was deleted ([`devctl::ask_for_state`]) or the path is
+/// longer than a Unix socket address holds (104 bytes on macOS, 108 on Linux,
+/// counting the final NUL); then a folder of this process's own under /tmp,
+/// readable by this user only.
 pub(crate) fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
     let local = state_dir.join(format!("mcp-{}-{n}.sock", std::process::id()));
     #[cfg(unix)]
-    if local.as_os_str().len() > MAX_SOCKET_PATH {
+    if local.as_os_str().len() > MAX_SOCKET_PATH || !state_dir.is_dir() {
         let dir = short_socket_dir();
-        if private_dir(&dir, state_dir) {
+        if private_dir(&dir) {
             return dir.join(format!("mcp-{n}.sock"));
         }
     }
@@ -3742,19 +3800,18 @@ fn short_socket_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/giong-dev-{}", std::process::id()))
 }
 
-/// Makes `dir` with mode 0700, or accepts it if it already is a folder of the
-/// user who owns `owner_of` with that mode (another user could have made it
-/// first, to read the service's state).
+/// Makes `dir` with mode 0700, or accepts it if it already is a folder of this
+/// user with that mode (another user could have made it first, to read the
+/// service's state).
 #[cfg(unix)]
-fn private_dir(dir: &Path, owner_of: &Path) -> bool {
+fn private_dir(dir: &Path) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     if fs::DirBuilder::new().mode(0o700).create(dir).is_ok() {
         return true;
     }
-    let (Ok(d), Ok(o)) = (fs::symlink_metadata(dir), fs::metadata(owner_of)) else {
-        return false;
-    };
-    d.is_dir() && d.uid() == o.uid() && d.permissions().mode() & 0o077 == 0
+    fs::symlink_metadata(dir).is_ok_and(|d| {
+        d.is_dir() && d.uid() == crate::unixproc::user() && d.permissions().mode() & 0o077 == 0
+    })
 }
 
 fn start_failed(what: String) -> Finding {
@@ -4586,7 +4643,7 @@ fn ps_start(pid: u64) -> Option<String> {
 
 /// When this process started ([`started`]). Asked once: macOS and Windows
 /// run a program to answer, and every write of `dev.json` has it.
-fn own_start() -> Option<String> {
+pub(crate) fn own_start() -> Option<String> {
     static STARTED: OnceLock<String> = OnceLock::new();
     if let Some(s) = STARTED.get() {
         return Some(s.clone());
@@ -4704,7 +4761,7 @@ fn program(pid: u64) -> Option<PathBuf> {
 }
 
 /// The parent of `pid`.
-fn parent(pid: u64) -> Option<u64> {
+pub(crate) fn parent(pid: u64) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -4829,20 +4886,13 @@ pub(crate) fn wait_for_ports(addrs: &[SocketAddr], limit: Duration) {
 
 /// Refuses to start when another giong dev serves the project; else the
 /// services that one left behind and that still run, and where it served.
-fn refuse_if_running(
-    state_dir: &Path,
-    target: &Path,
-) -> Result<(Vec<LeftOver>, Vec<SocketAddr>), Failure> {
-    let nothing = (Vec::new(), Vec::new());
-    let Ok(text) = state::read_to_string(&state_dir.join("dev.json")) else {
-        return Ok(nothing);
-    };
-    let Ok(v) = giong_json::parse(&text) else {
-        return Ok(nothing);
+fn refuse_if_running(project: &Project) -> Result<(Vec<LeftOver>, Vec<SocketAddr>), Failure> {
+    devctl::ask_for_state(&project.root);
+    let Some(v) = devctl::read_state(&project.root) else {
+        return Ok((Vec::new(), Vec::new()));
     };
     if let Some(pid) = v["pid"].as_u64() {
-        let root = state_dir.parent().unwrap_or(state_dir);
-        let other = anothers_runner(root, &v).is_some();
+        let other = anothers_runner(&project.root, &v).is_some();
         if other || is_runner(Some(pid), &v["pid_started"]) {
             let urls: Vec<String> = v["addresses"]
                 .as_array()
@@ -4866,10 +4916,10 @@ fn refuse_if_running(
             ));
         }
     }
-    let left_over = LeftOver::all(&v, target);
+    let left_over = LeftOver::all(&v, &project.target_dir);
     let addresses = v["addresses"].as_array().into_iter().flatten();
     let addresses = addresses.filter_map(|a| a.as_str()?.parse().ok()).collect();
-    let _ = fs::remove_file(state_dir.join("dev.json"));
+    let _ = fs::remove_file(state::dir(&project.root).join("dev.json"));
     Ok((left_over, addresses))
 }
 
@@ -5420,7 +5470,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_socket_path_too_long_moves_to_a_private_folder() {
+    fn a_socket_without_room_in_the_project_moves_to_a_private_folder() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("giong-dev-sock-{}", std::process::id()));
         let short = base.join(".giong");
@@ -5438,6 +5488,10 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         // Asked again (the next start), the folder is accepted as it is.
         assert_eq!(mcp_socket(&long, 3), short_socket_dir().join("mcp-3.sock"));
+        // Deleted by `git clean -fdx` while giong dev runs, which does not make
+        // it again by itself: a service cannot bind its socket there.
+        fs::remove_dir(&short).unwrap();
+        assert_eq!(mcp_socket(&short, 4), short_socket_dir().join("mcp-4.sock"));
         let _ = fs::remove_dir(short_socket_dir());
         let _ = fs::remove_dir_all(&base);
     }

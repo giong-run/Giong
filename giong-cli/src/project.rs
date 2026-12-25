@@ -156,7 +156,7 @@ pub fn settings_folders(dir: &Path) -> Vec<PathBuf> {
 /// The workspace that the Cargo.toml of the package in `dir` names
 /// (`package.workspace`), as one does that does not lie below it. `None` when
 /// there is none: what `giong db up` makes would take the place it is to have.
-fn workspace_named(dir: &Path) -> Option<PathBuf> {
+pub fn workspace_named(dir: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     let named = manifest::strings_of(&text, "package.workspace").pop()?;
     Some(plain(&dir.join(named))).filter(|d| d.join("Cargo.toml").is_file())

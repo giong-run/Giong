@@ -3007,6 +3007,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
         ));
     }
     let (root, project) = project()?;
+    // Whatever is read and changed below is in `.giong`.
+    super::devctl::ask_here();
     let mut rep = Report::new("db");
     rep.data("action", json!(sub));
     for (engine, why) in rejected_state(&root) {

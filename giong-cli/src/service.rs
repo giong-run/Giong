@@ -169,23 +169,35 @@ fn inside_giong(root: &Path, p: PathBuf) -> Option<PathBuf> {
     folder.starts_with(giong).then_some(p)
 }
 
-/// The nearest directory at or above `start`, in the same checkout, where
-/// `giong dev` runs or ran. Not above the checkout's own top: a git worktree
-/// is often kept inside the main checkout (`.claude/worktrees/<name>`), and
-/// a command said there is not about the main one. A `.giong` that somebody
-/// else could have left there is passed by ([`ours`]).
+/// The nearest of the [`folders_above`] `start` where `giong dev` runs or ran.
+/// A `.giong` that somebody else could have left there is passed by
+/// ([`ours`]).
 pub fn served_above(start: &Path) -> Option<PathBuf> {
-    for dir in start.ancestors() {
+    folders_above(start).into_iter().find(|dir| {
         let state = dir.join(".giong");
-        if (state.join("dev.json").is_file() || state.join("dev.log").is_file()) && ours(dir, start)
-        {
-            return Some(dir.to_path_buf());
+        (state.join("dev.json").is_file() || state.join("dev.log").is_file()) && ours(dir, start)
+    })
+}
+
+/// The directories whose `giong dev` a command said in `start` can be about,
+/// the nearest first: `start` and those above it, up to the checkout's own
+/// top. A git worktree is often kept inside the main checkout
+/// (`.claude/worktrees/<name>`), and a command said there is not about the
+/// main one. Above a package that names its workspace is that workspace, which
+/// may be anywhere.
+pub fn folders_above(start: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in start.ancestors() {
+        found.push(dir.to_path_buf());
+        if let Some(workspace) = crate::project::workspace_named(dir) {
+            found.push(workspace);
+            break;
         }
         if crate::watch::checkout_top(dir) {
-            return None;
+            break;
         }
     }
-    None
+    found
 }
 
 /// Whether the project at `root` may be taken for the one of `start`: it has
@@ -425,14 +437,22 @@ impl Service {
     }
 
     fn unreachable(&self, why: impl std::fmt::Display) -> Failure {
+        let deleted = matches!(&self.endpoint, Endpoint::Unix(path) if !path.exists());
+        let fix = if deleted && self.found_in == ".giong/dev.json" {
+            "giong dev restart starts the service again, with a new socket when this one was \
+             deleted (git clean -fdx does); a service that never makes one has to keep \
+             giong_mcp::start_from_env(&handle) alive"
+        } else {
+            "check that the service is running and keeps giong_mcp::start_from_env(&handle) \
+             alive, and that the address and GIONG_MCP_TOKEN match the service's"
+        };
         Failure::new(
             Code::MCP_UNREACHABLE,
             format!(
                 "the service's giong-mcp at {} (from {}) does not answer: {why}",
                 self.endpoint, self.found_in
             ),
-            "check that the service is running and keeps giong_mcp::start_from_env(&handle) \
-             alive, and that the address and GIONG_MCP_TOKEN match the service's",
+            fix,
         )
     }
 
@@ -1008,6 +1028,49 @@ mod tests {
         }
         std::fs::write(dir.join(".giong/dev.json"), "not json").unwrap();
         assert_eq!(DevState::read(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `git clean -fdx` deletes the socket of a service that runs. Nothing is
+    /// wrong with the service, and only a start of it makes a new one.
+    #[test]
+    fn a_socket_that_was_deleted_needs_a_restart() {
+        let gone = Service {
+            endpoint: Endpoint::Unix("/nowhere/.giong/mcp-1-1.sock".into()),
+            token: None,
+            found_in: ".giong/dev.json".into(),
+        };
+        let fix = |service: &Service| service.call("overview", json!({})).unwrap_err().fix;
+        assert!(fix(&gone).contains("giong dev restart"), "{}", fix(&gone));
+        // One that giong dev did not start.
+        let given = Service {
+            found_in: "--mcp".into(),
+            ..gone
+        };
+        assert!(!fix(&given).contains("giong dev"), "{}", fix(&given));
+    }
+
+    /// A member need not lie below the root of its workspace. `giong db`,
+    /// `giong routes` and others found no giong dev from there.
+    #[test]
+    fn a_member_beside_its_workspace_finds_its_giong_dev() {
+        let dir = std::env::temp_dir().join(format!("giong-cli-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (at, manifest) in [
+            ("shop", "[workspace]\nmembers = [\"../api\"]\n"),
+            (
+                "api",
+                "[package]\nname = \"api\"\nworkspace = \"../shop\"\n",
+            ),
+        ] {
+            std::fs::create_dir_all(dir.join(at).join("src")).unwrap();
+            std::fs::write(dir.join(at).join("Cargo.toml"), manifest).unwrap();
+        }
+        let source = dir.join("api/src");
+        assert_eq!(served_above(&source), None);
+        std::fs::create_dir(dir.join("shop/.giong")).unwrap();
+        std::fs::write(dir.join("shop/.giong/dev.json"), "{}").unwrap();
+        assert_eq!(served_above(&source), Some(dir.join("shop")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
