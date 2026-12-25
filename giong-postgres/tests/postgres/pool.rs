@@ -783,7 +783,8 @@ fn tasks_waiting_for_room_keep_their_place_when_another_gives_up() {
 #[test]
 fn a_statement_past_the_pipeline_limit_is_not_sent() {
     run(|s| async move {
-        let admin = Client::connect(&s.local()).await.unwrap();
+        const TASKS: usize = 12;
+        let mut admin = Client::connect(&s.local()).await.unwrap();
         admin
             .batch_execute(
                 "DROP TABLE IF EXISTS pipeline_limit; CREATE TABLE pipeline_limit (id int)",
@@ -794,24 +795,48 @@ fn a_statement_past_the_pipeline_limit_is_not_sent() {
             let pool = Pool::new(s.local(), 2)
                 .max_pipeline(limit)
                 .wait_timeout(Duration::from_millis(100));
-            let tasks: Vec<_> = (0..12)
+            // Both connections are open before the tasks come, so that a
+            // task there is room for has it at once: opening one can take
+            // longer than the others wait.
+            drop((pool.get().await.unwrap(), pool.get().await.unwrap()));
+            assert_eq!(pool.stats().opened, 2);
+            // No statement ends before the lock does.
+            let lock = admin.transaction().await.unwrap();
+            lock.batch_execute("LOCK TABLE pipeline_limit IN SHARE MODE")
+                .await
+                .unwrap();
+            let given_up = Rc::new(Cell::new(0));
+            let tasks: Vec<_> = (0..TASKS)
                 .map(|_| {
-                    let pool = pool.clone();
+                    let (pool, given_up) = (pool.clone(), given_up.clone());
                     giong::spawn(async move {
-                        let sql = "WITH s AS MATERIALIZED (SELECT pg_sleep(0.5)) \
-                                   INSERT INTO pipeline_limit SELECT 1 FROM s";
-                        pool.execute(sql, &[]).await
+                        let sql = "INSERT INTO pipeline_limit VALUES (1)";
+                        match pool.execute(sql, &[]).await {
+                            Ok(n) => n as usize,
+                            Err(e) => {
+                                assert_eq!(e.kind(), ErrorKind::PoolTimeout, "{e}");
+                                given_up.set(given_up.get() + 1);
+                                0
+                            }
+                        }
                     })
                 })
                 .collect();
+            let sent = TASKS.min(2 * limit);
+            let others = async {
+                while given_up.get() < TASKS - sent {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            timeout(Duration::from_secs(20), others)
+                .await
+                .unwrap_or_else(|_| panic!("limit {limit}: {} gave up", given_up.get()));
+            lock.commit().await.unwrap();
             let mut done = 0;
             for t in tasks {
-                match t.await.unwrap() {
-                    Ok(n) => done += n as usize,
-                    Err(e) => assert_eq!(e.kind(), ErrorKind::PoolTimeout, "{e}"),
-                }
+                done += t.await.unwrap();
             }
-            assert_eq!(done, 12.min(2 * limit), "limit {limit}");
+            assert_eq!(done, sent, "limit {limit}");
             let rows: i64 = admin
                 .query_one("SELECT count(*) FROM pipeline_limit", &[])
                 .await
