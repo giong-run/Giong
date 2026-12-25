@@ -15,13 +15,15 @@
 //! ```
 
 use std::fmt;
-use std::future::{poll_fn, Future};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::task::{Context, Poll, Waker};
+
+use super::wait::{self, List, Waiter, WakeList};
 
 #[cfg(all(loom, test))]
 use loom::sync::{
@@ -51,7 +53,7 @@ use std::sync::{
 //   set the sender may wake it, between setting `TX_CLOSED` and `TX_GONE`;
 //   the receiver changes it again only after clearing the bit in an
 //   operation that shows `TX_CLOSED` clear.
-// * `tx_waker`: behind a mutex, because `Sender::closed` takes `&self` and
+// * `tx_waiters`: behind a mutex, because `Sender::closed` takes `&self` and
 //   a `Sender` is `Sync`. Only that rarely used path and a receiver dropped
 //   while it waits ever lock it.
 // * the block: freed by the end that sets the second of `RX_GONE` and
@@ -63,7 +65,7 @@ use std::sync::{
 const VALUE: usize = 1;
 /// `rx_waker` holds the waiting receiver's waker.
 const RX_WAKER: usize = 1 << 1;
-/// `tx_waker` may hold a waker of `Sender::closed`.
+/// `tx_waiters` may hold a waiting `Sender::closed`.
 const TX_WAKER: usize = 1 << 2;
 /// The receiver was dropped: a value can no longer be sent.
 const RX_CLOSED: usize = 1 << 3;
@@ -101,12 +103,36 @@ struct Inner<T> {
     state: AtomicUsize,
     value: Cell<MaybeUninit<T>>,
     rx_waker: Cell<MaybeUninit<Waker>>,
-    tx_waker: Mutex<Option<Waker>>,
+    tx_waiters: Mutex<List>,
 }
 
 impl<T> Inner<T> {
-    fn lock_tx_waker(&self) -> MutexGuard<'_, Option<Waker>> {
-        self.tx_waker.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_tx_waiters(&self) -> MutexGuard<'_, List> {
+        self.tx_waiters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes every task that waits in [`Sender::closed`]: called by the
+    /// receiver between setting `RX_CLOSED`, after which nobody starts to
+    /// wait, and `RX_GONE`.
+    #[cold]
+    #[inline(never)]
+    fn wake_closed(&self) {
+        let mut wakers = WakeList::new();
+        let mut list = self.lock_tx_waiters();
+        loop {
+            while wakers.has_room() {
+                let Some(node) = list.pop_front() else {
+                    drop(list);
+                    wakers.wake_all();
+                    return;
+                };
+                // SAFETY: just unlinked under our lock.
+                unsafe { wait::finish(node, wait::CLOSED, &mut wakers) };
+            }
+            drop(list);
+            wakers.wake_all();
+            list = self.lock_tx_waiters();
+        }
     }
 }
 
@@ -193,7 +219,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         state: AtomicUsize::new(0),
         value: Cell::new(MaybeUninit::uninit()),
         rx_waker: Cell::new(MaybeUninit::uninit()),
-        tx_waker: Mutex::new(None),
+        tx_waiters: Mutex::new(List::new()),
     });
     (
         Sender {
@@ -308,28 +334,15 @@ impl<T> Sender<T> {
     /// Waits until the receiver is dropped. Useful to abandon work whose
     /// result nobody will read, for example with a `select` on both.
     ///
+    /// Several tasks may wait at once: each is woken.
+    ///
     /// Cancel safe: it changes nothing.
     pub async fn closed(&self) {
-        poll_fn(|cx| {
-            let inner = self.inner();
-            if inner.state.load(Ordering::Acquire) & RX_CLOSED != 0 {
-                return Poll::Ready(());
-            }
-            {
-                let mut slot = inner.lock_tx_waker();
-                match &*slot {
-                    Some(w) if w.will_wake(cx.waker()) => {}
-                    _ => *slot = Some(cx.waker().clone()),
-                }
-            }
-            // A receiver dropped before this sees no waker and wakes nobody,
-            // and this sees it closed; one dropped after sees the bit and
-            // takes the waker stored above.
-            if inner.state.fetch_or(TX_WAKER, Ordering::AcqRel) & RX_CLOSED != 0 {
-                return Poll::Ready(());
-            }
-            Poll::Pending
-        })
+        Closed {
+            sender: self,
+            node: Waiter::new(),
+            queued: false,
+        }
         .await
     }
 }
@@ -397,6 +410,61 @@ unsafe fn leave_tx<T>(ptr: NonNull<Inner<T>>, sent: bool) -> Option<T> {
         unsafe { free(ptr) };
     }
     None
+}
+
+/// Future of [`Sender::closed`].
+struct Closed<'a, T> {
+    sender: &'a Sender<T>,
+    /// Pinned with the future; in the block's list while `queued`, unless
+    /// the receiver took it out.
+    node: Waiter,
+    queued: bool,
+}
+
+impl<T> Future for Closed<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: nothing is moved out; the node stays pinned while linked
+        // (`Drop` unlinks it).
+        let this = unsafe { self.get_unchecked_mut() };
+        let inner = this.sender.inner();
+        if inner.state.load(Ordering::Acquire) & RX_CLOSED != 0 {
+            return Poll::Ready(());
+        }
+        let old = {
+            let mut list = inner.lock_tx_waiters();
+            if !this.queued {
+                this.queued = true;
+                // SAFETY: we hold the lock; the node is pinned in this
+                // future, and `Drop` unlinks it before it goes.
+                unsafe { list.push_back(NonNull::from(&this.node)) };
+            }
+            // SAFETY: we hold the lock.
+            unsafe { this.node.set_waker(cx.waker()) }
+        };
+        // Outside the lock: the last waker of a task may take what the task
+        // owned with it.
+        drop(old);
+        // A receiver dropped before this finds no bit and wakes nobody, and
+        // this sees it closed; one dropped after sees the bit and wakes the
+        // waker stored above.
+        if inner.state.fetch_or(TX_WAKER, Ordering::AcqRel) & RX_CLOSED != 0 {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for Closed<'_, T> {
+    fn drop(&mut self) {
+        if self.queued {
+            let mut list = self.sender.inner().lock_tx_waiters();
+            // SAFETY: the node is ours, alive, and linked (if at all) in
+            // this list; we hold the lock.
+            unsafe { list.remove(NonNull::from(&self.node)) };
+        }
+    }
 }
 
 impl<T> Drop for Sender<T> {
@@ -545,10 +613,7 @@ impl<T> Drop for Receiver<T> {
                 // The sender has not left (`TX_GONE` was clear).
                 Ok(_) if !wake => break,
                 Ok(_) => {
-                    let waker = inner.lock_tx_waker().take();
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
+                    inner.wake_closed();
                     if inner.state.fetch_or(RX_GONE, Ordering::AcqRel) & TX_GONE != 0 {
                         // SAFETY: the sender left while we woke it.
                         unsafe { free(ptr) };

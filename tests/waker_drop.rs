@@ -11,7 +11,7 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
-use giong::sync::{broadcast, mpsc, Notify, Semaphore};
+use giong::sync::{broadcast, mpsc, oneshot, Notify, Semaphore};
 
 type Then = Box<dyn FnOnce() + Send>;
 
@@ -228,6 +228,32 @@ fn the_waiting_primitives_let_go_of_wakers_unlocked() {
         }
         drop(recv);
         assert_eq!(ran.load(Ordering::SeqCst), 6);
+    });
+}
+
+#[test]
+fn a_oneshot_sender_lets_go_of_wakers_unlocked() {
+    on_a_thread(|ran| {
+        let (tx, rx) = oneshot::channel::<u32>();
+        let tx = Arc::new(tx);
+        {
+            let mut closed = Box::pin(tx.closed());
+            for _ in 0..2 {
+                let other = tx.clone();
+                poll_with(
+                    closed.as_mut(),
+                    waker(ran, move || {
+                        poll_with(
+                            std::pin::pin!(other.closed()).as_mut(),
+                            Waker::noop().clone(),
+                        );
+                    }),
+                );
+            }
+        }
+        assert_ne!(ran.load(Ordering::SeqCst), 0);
+        drop(rx);
+        assert!(tx.is_closed());
     });
 }
 
