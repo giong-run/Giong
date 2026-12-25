@@ -4623,6 +4623,27 @@ mod tests {
     /// turn: on Windows a socket alone was ignored, and stayed open (#289).
     /// A burst of tasks and timers leaves neither table behind once it is
     /// over (#292): the worker gives them back before it sleeps.
+    /// Aborted tasks are done too: a server that drops its task groups has
+    /// as much to give back as one whose tasks end by themselves.
+    #[test]
+    fn a_burst_of_aborted_tasks_counts_as_done() {
+        crate::block_on(async {
+            let looking = || super::with_worker(|w| w.park_work.get() & super::PARK_QUIET != 0);
+            let tasks: Vec<_> = (0..super::QUIET_TASKS)
+                .map(|_| crate::spawn(std::future::pending::<()>()))
+                .collect();
+            assert!(!looking());
+            for task in &tasks {
+                task.abort();
+                // A second abort counts nothing.
+                task.abort();
+            }
+            let done = super::with_worker(|w| w.tasks_done.get());
+            assert_eq!(done, super::QUIET_TASKS);
+            assert!(looking());
+        });
+    }
+
     /// A burst of short tasks that is over gives its memory back within a
     /// few quiet seconds; a worker that keeps busy after it stops looking
     /// (its sleeps are its own again) until another burst is done.

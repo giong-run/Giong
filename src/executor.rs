@@ -574,8 +574,12 @@ impl<T> JoinHandle<T> {
             }
         })
         .flatten();
-        // Dropped outside of the task table borrow: destructors may spawn.
-        drop_quietly(task);
+        if task.is_some() {
+            // Dropped outside of the task table borrow: destructors may spawn.
+            drop_quietly(task);
+            // A task that is done, as one that ended by itself.
+            runtime::try_with_worker(|w| w.note_done());
+        }
     }
 
     /// `true` once the task has completed, panicked or been cancelled.
