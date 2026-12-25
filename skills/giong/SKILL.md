@@ -74,6 +74,7 @@ Take the first that fits:
 | Locks, semaphores, notifications | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `tokio::sync` |
 | HTTP client | `giong-http`, feature `client` (`client::Client`, one per worker) | reqwest |
 | TLS | `giong-tls` (`TlsAcceptor`, `TlsConnector`) | tokio-rustls |
+| Certificates from Let's Encrypt | `giong-http` feature `acme` (`acme::Acme`): got and renewed by the server | certbot, rustls-acme |
 | gRPC | `giong-grpc`, code from `giong-grpc-build` in `build.rs` (no `protoc`) | tonic |
 | Protocol Buffers | `giong-proto` (views over the buffer) | prost |
 | HTTP/3, QUIC | `giong-http` feature `http3`, `giong-quic` (Rust 1.85) | quinn, h3 |

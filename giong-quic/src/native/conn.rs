@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::net::SocketAddr;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
 use super::recovery::{self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Rtt};
-use super::space::{AckPolicy, Space, SpaceId};
+use super::space::{AckPolicy, SpaceId, Spaces};
 use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, SendQueue, StreamId};
 use super::tls::{self, Event as TlsEvent, Handshake};
 
@@ -306,6 +307,48 @@ enum Retx {
     RetireCid(u64),
 }
 
+/// What a connection goes by of the peer's transport parameters, once it
+/// has them.
+#[derive(Clone, Debug)]
+struct PeerParams {
+    max_idle_timeout: u64,
+    max_udp_payload_size: u64,
+    initial_max_data: u64,
+    initial_max_stream_data_bidi_local: u64,
+    initial_max_stream_data_bidi_remote: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64,
+    ack_delay_exponent: u64,
+    max_ack_delay: u64,
+    active_connection_id_limit: u64,
+    max_datagram_frame_size: Option<u64>,
+    disable_active_migration: bool,
+}
+
+impl From<&TransportParams> for PeerParams {
+    fn from(p: &TransportParams) -> PeerParams {
+        PeerParams {
+            max_idle_timeout: p.max_idle_timeout,
+            max_udp_payload_size: p.max_udp_payload_size,
+            initial_max_data: p.initial_max_data,
+            initial_max_stream_data_bidi_local: p.initial_max_stream_data_bidi_local,
+            initial_max_stream_data_bidi_remote: p.initial_max_stream_data_bidi_remote,
+            initial_max_stream_data_uni: p.initial_max_stream_data_uni,
+            initial_max_streams_bidi: p.initial_max_streams_bidi,
+            initial_max_streams_uni: p.initial_max_streams_uni,
+            ack_delay_exponent: p.ack_delay_exponent,
+            max_ack_delay: p.max_ack_delay,
+            active_connection_id_limit: p.active_connection_id_limit,
+            max_datagram_frame_size: p.max_datagram_frame_size,
+            disable_active_migration: p.disable_active_migration,
+        }
+    }
+}
+
+/// The `ack_delay_exponent` we announce.
+const ACK_DELAY_EXPONENT: u64 = 3;
+
 #[derive(Debug)]
 struct StreamState {
     send: Option<Send>,
@@ -369,10 +412,11 @@ struct Parsed {
 
 pub struct Connection {
     side: Initiator,
-    config: Config,
+    /// Shared by the endpoint's connections.
+    config: Rc<Config>,
     version: u32,
     hs: Handshake,
-    spaces: [Space; 3],
+    spaces: Spaces,
     keys: [Option<Keys>; 3],
     /// 1-RTT secrets the next key updates derive from.
     next_secrets: Option<Secrets>,
@@ -413,7 +457,7 @@ pub struct Connection {
     early_accepted: bool,
     /// Client: the server's limits remembered from the last connection,
     /// which early data keeps within (RFC 9000, 7.4.1).
-    remembered: Option<TransportParams>,
+    remembered: Option<Box<PeerParams>>,
     /// Datagrams received and not yet read, datagrams to send, and their
     /// bytes (RFC 9221).
     datagrams_in: VecDeque<Bytes>,
@@ -455,11 +499,11 @@ pub struct Connection {
     /// And the Source Connection ID the Retry came from.
     token: Vec<u8>,
     pub(crate) retry_scid: Option<ConnectionId>,
-    local_params: TransportParams,
-    peer_params: Option<TransportParams>,
+    peer_params: Option<PeerParams>,
     state: State,
     close: Option<(bool, TransportError)>,
-    streams: BTreeMap<StreamId, StreamState>,
+    /// Boxed: a node of the map has room for eleven.
+    streams: BTreeMap<StreamId, Box<StreamState>>,
     accept_queue: VecDeque<StreamId>,
     bidi: Limits,
     uni: Limits,
@@ -490,7 +534,7 @@ pub struct Connection {
     /// datagram that challenged (three times it may go back).
     off_path_responses: Vec<(SocketAddr, [u8; 8], usize)>,
     challenge: Option<Challenge>,
-    prev_path: Option<PrevPath>,
+    prev_path: Option<Box<PrevPath>>,
     /// Set while a path packet is built.
     path_only: Option<PathFrames>,
     /// The packet being handled is a 0-RTT one.
@@ -679,7 +723,7 @@ impl Connection {
             initial_max_streams_uni: config.max_streams_uni,
             max_udp_payload_size: 65_527,
             active_connection_id_limit: config.active_cid_limit.max(2),
-            ack_delay_exponent: 3,
+            ack_delay_exponent: ACK_DELAY_EXPONENT,
             max_ack_delay: config.ack.max_delay.as_millis() as u64,
             max_datagram_frame_size: config.datagram_frame_size,
             ..TransportParams::default()
@@ -689,9 +733,9 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     fn new(
         side: Initiator,
-        config: Config,
+        config: Rc<Config>,
         hs: Handshake,
-        local_params: TransportParams,
+        reset_token: [u8; 16],
         local_cid: ConnectionId,
         remote_cid: ConnectionId,
         original_dcid: ConnectionId,
@@ -702,19 +746,11 @@ impl Connection {
             Initiator::Server => rustls::Side::Server,
         };
         let initial = initial_keys(&original_dcid, rustls_side);
-        // A server's first token went out in its transport parameters.
-        let first_token = local_params
-            .stateless_reset_token
-            .unwrap_or_else(|| reset_token(&config, &local_cid));
         Connection {
             side,
             version: packet::V1,
             hs,
-            spaces: [
-                Space::new(SpaceId::Initial),
-                Space::new(SpaceId::Handshake),
-                Space::new(SpaceId::Data),
-            ],
+            spaces: Spaces::default(),
             keys: [Some(initial), None, None],
             next_secrets: None,
             next_keys: None,
@@ -742,7 +778,7 @@ impl Connection {
             remembered: None,
             local_cid,
             remote_cid,
-            local_cids: BTreeMap::from([(0, (local_cid, first_token))]),
+            local_cids: BTreeMap::from([(0, (local_cid, reset_token))]),
             next_local_seq: 1,
             new_cids_due: Vec::new(),
             remote_cids: BTreeMap::new(),
@@ -823,7 +859,6 @@ impl Connection {
             tx_ecn: false,
             tx_eliciting: false,
             ce_events: 0,
-            local_params,
             config,
         }
     }
@@ -833,19 +868,21 @@ impl Connection {
     /// more) the first Initial is sent to.
     pub fn connect(
         tls: Arc<rustls::ClientConfig>,
-        config: Config,
+        config: impl Into<Rc<Config>>,
         server_name: rustls::pki_types::ServerName<'static>,
         local_cid: ConnectionId,
         initial_dcid: ConnectionId,
         now: Instant,
     ) -> Result<Connection, TransportError> {
+        let config = config.into();
         let params = Self::local_params(&config, &local_cid);
         let hs = Handshake::client(tls, rq::Version::V1, server_name, &params)?;
+        let token = reset_token(&config, &local_cid);
         let mut c = Self::new(
             Initiator::Client,
             config,
             hs,
-            params,
+            token,
             local_cid,
             initial_dcid,
             initial_dcid,
@@ -858,7 +895,7 @@ impl Connection {
             c.flow.on_max_data(remembered.initial_max_data);
             c.bidi.on_max_streams(remembered.initial_max_streams_bidi);
             c.uni.on_max_streams(remembered.initial_max_streams_uni);
-            c.remembered = Some(remembered);
+            c.remembered = Some(Box::new(PeerParams::from(&remembered)));
             c.zero_rtt = Some(keys);
             c.early = true;
         }
@@ -929,21 +966,24 @@ impl Connection {
     /// then passed to [`Connection::handle`].
     pub fn accept(
         tls: Arc<rustls::ServerConfig>,
-        config: Config,
+        config: impl Into<Rc<Config>>,
         local_cid: ConnectionId,
         client_dcid: ConnectionId,
         client_scid: ConnectionId,
         now: Instant,
     ) -> Result<Connection, TransportError> {
+        let config = config.into();
         let mut params = Self::local_params(&config, &local_cid);
         params.original_dcid = Some(client_dcid);
-        params.stateless_reset_token = Some(reset_token(&config, &local_cid));
+        // The first token goes out in the transport parameters.
+        let token = reset_token(&config, &local_cid);
+        params.stateless_reset_token = Some(token);
         let hs = Handshake::server(tls, rq::Version::V1, &params)?;
         let mut c = Self::new(
             Initiator::Server,
             config,
             hs,
-            params,
+            token,
             local_cid,
             client_scid,
             client_dcid,
@@ -959,23 +999,26 @@ impl Connection {
     /// client's address counts as validated (RFC 9000, 8.1.2).
     pub fn accept_retried(
         tls: Arc<rustls::ServerConfig>,
-        config: Config,
+        config: impl Into<Rc<Config>>,
         local_cid: ConnectionId,
         client_dcid: ConnectionId,
         client_scid: ConnectionId,
         original_dcid: ConnectionId,
         now: Instant,
     ) -> Result<Connection, TransportError> {
+        let config = config.into();
         let mut params = Self::local_params(&config, &local_cid);
         params.original_dcid = Some(original_dcid);
         params.retry_scid = Some(client_dcid);
-        params.stateless_reset_token = Some(reset_token(&config, &local_cid));
+        // The first token goes out in the transport parameters.
+        let token = reset_token(&config, &local_cid);
+        params.stateless_reset_token = Some(token);
         let hs = Handshake::server(tls, rq::Version::V1, &params)?;
         let mut c = Self::new(
             Initiator::Server,
             config,
             hs,
-            params,
+            token,
             local_cid,
             client_scid,
             client_dcid,
@@ -1288,13 +1331,13 @@ impl Connection {
         if !self.path_validated() {
             return;
         }
-        self.prev_path = Some(PrevPath {
+        self.prev_path = Some(Box::new(PrevPath {
             remote: self.remote,
             rtt: self.rtt,
             cc: self.cc.clone(),
             mtu: self.mtu.clone(),
             ecn: self.ecn.clone(),
-        });
+        }));
     }
 
     #[cold]
@@ -1575,7 +1618,7 @@ impl Connection {
                 }
             }
         }
-        if self.remote_cids.len() as u64 > self.local_params.active_connection_id_limit
+        if self.remote_cids.len() as u64 > self.config.active_cid_limit.max(2)
             || self.retires_due.len() > MAX_RETIRES_DUE
         {
             return Err(TransportError::new(
@@ -1616,6 +1659,11 @@ impl Connection {
         }
         self.events.push_back(Event::CidRetired(cid));
         Ok(())
+    }
+
+    /// Whether this side closed the connection and has not let go of it yet.
+    pub fn is_closing(&self) -> bool {
+        self.state == State::Closing
     }
 
     /// How many more connection IDs the peer takes: [`Connection::add_cid`]
@@ -1918,6 +1966,9 @@ impl Connection {
         let f_len = f.len() as u64;
         match f {
             Frame::Padding(_) | Frame::Ping => {}
+            // The space went with this very packet: a frame before this one
+            // confirmed the handshake.
+            Frame::Ack(_) if self.discarded[sidx(space)] => {}
             Frame::Ack(ack) => {
                 let acked = self.spaces[sidx(space)].on_ack(now, &ack).map_err(|_| {
                     TransportError::new(code::PROTOCOL_VIOLATION, t, "ACK of an unsent packet")
@@ -2174,7 +2225,7 @@ impl Connection {
                 self.confirm();
             }
             Frame::Datagram(data) => {
-                let max = self.local_params.max_datagram_frame_size;
+                let max = self.config.datagram_frame_size;
                 // The size counts the whole frame (RFC 9221, 3).
                 if !max.is_some_and(|m| f_len <= m) {
                     return Err(TransportError::new(
@@ -2210,7 +2261,12 @@ impl Connection {
 
     fn on_acked(&mut self, r: Retx) {
         match r {
-            Retx::Crypto(space, range) => self.hs.crypto_send(space).on_acked(range),
+            Retx::Crypto(space, range) => {
+                if let Some(send) = self.hs.crypto_send(space) {
+                    send.on_acked(range);
+                    self.hs.settle();
+                }
+            }
             Retx::Stream { id, range, fin } => {
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     let before = send.buf.unacked();
@@ -2255,7 +2311,9 @@ impl Connection {
         match r {
             Retx::Crypto(space, range) => {
                 if !self.discarded[sidx(space)] {
-                    self.hs.crypto_send(space).on_lost(range);
+                    if let Some(send) = self.hs.crypto_send(space) {
+                        send.on_lost(range);
+                    }
                 }
             }
             Retx::Stream { id, range, fin } => {
@@ -2573,6 +2631,7 @@ impl Connection {
                 }
             }
         }
+        self.hs.settle();
         Ok(())
     }
 
@@ -2662,7 +2721,7 @@ impl Connection {
         self.flow.on_max_data(p.initial_max_data);
         self.bidi.on_max_streams(p.initial_max_streams_bidi);
         self.uni.on_max_streams(p.initial_max_streams_uni);
-        self.peer_params = Some(p);
+        self.peer_params = Some(PeerParams::from(&p));
         Ok(())
     }
 
@@ -2728,6 +2787,7 @@ impl Connection {
             // RFC 9001, 4.9.2: Handshake keys go once confirmed.
             self.discard(SpaceId::Initial);
             self.discard(SpaceId::Handshake);
+            self.spaces.drop_early();
         }
     }
 
@@ -2837,20 +2897,20 @@ impl Connection {
             .open_remote(id.index())
             .map_err(|e| TransportError::new(e.code, t, e.reason))?;
         let window = match id.dir() {
-            Dir::Bi => self.local_params.initial_max_stream_data_bidi_remote,
-            Dir::Uni => self.local_params.initial_max_stream_data_uni,
+            Dir::Bi => self.config.stream_window,
+            Dir::Uni => self.config.stream_window,
         };
         for index in opened {
             let sid = StreamId::new(id.initiator(), id.dir(), index);
             self.streams.insert(
                 sid,
-                StreamState {
+                Box::new(StreamState {
                     send: send_max.map(Send::new),
                     recv: Some(Recv::new(window)),
                     early: self.rx_zero_rtt,
                     readable_queued: false,
                     writable_queued: false,
-                },
+                }),
             );
             self.accept_queue.push_back(sid);
             self.events.push_back(Event::StreamOpened(sid));
@@ -2899,7 +2959,7 @@ impl Connection {
         if self.state != State::Established && !early {
             return None;
         }
-        let peer = self.peer_params.as_ref().or(self.remembered.as_ref())?;
+        let peer = self.peer_params.as_ref().or(self.remembered.as_deref())?;
         let (index, send_max) = match dir {
             Dir::Bi => (
                 self.bidi.open_local()?,
@@ -2908,17 +2968,16 @@ impl Connection {
             Dir::Uni => (self.uni.open_local()?, peer.initial_max_stream_data_uni),
         };
         let id = StreamId::new(self.side, dir, index);
-        let recv = (dir == Dir::Bi)
-            .then(|| Recv::new(self.local_params.initial_max_stream_data_bidi_local));
+        let recv = (dir == Dir::Bi).then(|| Recv::new(self.config.stream_window));
         self.streams.insert(
             id,
-            StreamState {
+            Box::new(StreamState {
                 send: Some(Send::new(send_max)),
                 recv,
                 early: false,
                 readable_queued: false,
                 writable_queued: false,
-            },
+            }),
         );
         Some(id)
     }
@@ -3733,7 +3792,7 @@ impl Connection {
                 let (ranges, delay) = self.spaces[i].ack_frame(now);
                 let ranges: Vec<_> = ranges.collect();
                 let delay = if space == SpaceId::Data {
-                    (delay.as_micros() as u64) >> self.local_params.ack_delay_exponent
+                    (delay.as_micros() as u64) >> ACK_DELAY_EXPONENT
                 } else {
                     0
                 };
@@ -3766,7 +3825,8 @@ impl Connection {
                 if self.ack_only || avail < 16 || !self.hs.has_crypto(space) {
                     break;
                 }
-                let Some((offset, data)) = self.hs.crypto_send(space).next_piece(avail - 11) else {
+                let send = self.hs.crypto_send(space);
+                let Some((offset, data)) = send.and_then(|s| s.next_piece(avail - 11)) else {
                     break;
                 };
                 let f = Frame::Crypto {

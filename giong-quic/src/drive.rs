@@ -71,6 +71,9 @@ struct Conn {
     lost: Option<(Why, String)>,
     /// Waiting for the handshake, a stream to accept or one to open.
     waiters: Vec<Waker>,
+    /// Waiting for a unidirectional stream of the peer. Apart from the
+    /// others, so that a request does not wake who reads control streams.
+    uni_waiters: Vec<Waker>,
     streams: HashMap<u64, StreamWait>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -114,6 +117,7 @@ impl Conn {
             connected: false,
             lost: None,
             waiters: Vec::new(),
+            uni_waiters: Vec::new(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -145,6 +149,7 @@ impl Conn {
             self.lost = Some((why, what));
         }
         wake_all(&mut self.waiters);
+        wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
         wake_all(&mut self.room);
         for w in self.streams.values_mut() {
@@ -413,6 +418,12 @@ impl State {
             }
             c.armed = None;
             let conn = self.ep.conn(i);
+            if c.dirty && conn.is_closing() {
+                // Closed since the last turn: the peer is told first (as in
+                // `proto`).
+                self.process_one(i, now);
+                continue;
+            }
             if conn.next_timeout().is_some_and(|t| t <= now) {
                 conn.on_timeout(now);
                 self.mark(i);
@@ -499,10 +510,15 @@ impl State {
                         c.saw_early = true;
                     }
                     match id.dir() {
-                        stream::Dir::Bi => c.incoming_bi.push_back(id.0),
-                        stream::Dir::Uni => c.incoming_uni.push_back(id.0),
+                        stream::Dir::Bi => {
+                            c.incoming_bi.push_back(id.0);
+                            wake_all(&mut c.waiters);
+                        }
+                        stream::Dir::Uni => {
+                            c.incoming_uni.push_back(id.0);
+                            wake_all(&mut c.uni_waiters);
+                        }
                     }
-                    wake_all(&mut c.waiters);
                 }
                 Event::Readable(id) => {
                     if let Some(w) = c.streams.get_mut(&id.0).and_then(|w| w.read.take()) {
@@ -1160,7 +1176,12 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
-                    add_waker(&mut c.waiters, cx.waker());
+                    let list = if !open && dir == Dir::Uni {
+                        &mut c.uni_waiters
+                    } else {
+                        &mut c.waiters
+                    };
+                    add_waker(list, cx.waker());
                     Poll::Pending
                 }
             }

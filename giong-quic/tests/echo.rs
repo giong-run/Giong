@@ -556,6 +556,39 @@ fn streams_held_past_their_connection_do_not_touch_the_next_one() {
         .unwrap();
 }
 
+/// Everything a closed connection waits for is over by the time its endpoint
+/// gets a turn: the worker was busy, or its machine stood still.
+#[test]
+fn a_close_is_sent_even_when_the_next_turn_comes_late() {
+    let (tls, ca) = server_tls();
+    let cfg = ServerConfig::new(tls).unwrap();
+    giong::block_on(async move {
+        let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = server.local_addr().unwrap();
+        let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+        let accepting = giong::spawn(async move { (server.accept().await, server) });
+        let connected = client.connect(to, "localhost", &cfg).await.unwrap();
+        let (accepted, _server) = accepting.await.unwrap();
+        let accepted = accepted.unwrap();
+        // The path's round-trip time is known, and with it how long a closed
+        // connection stays: three probe timeouts, well under a second.
+        let (mut send, _recv) = connected.open_bi().await.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        let (_send, mut recv) = accepted.accept_bi().await.unwrap();
+        assert_eq!(&recv.read().await.unwrap().unwrap()[..], b"hello");
+        accepted.close(42, b"done");
+        std::thread::sleep(Duration::from_secs(1));
+        let end = loop {
+            match send.write_all(b"more").await {
+                Ok(()) => giong::time::sleep(Duration::from_millis(1)).await,
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert!(end.contains("42"), "{end}");
+    });
+}
+
 /// quinn-proto reports no event for a close of our own, and tasks may
 /// wait on the connection when it is closed.
 #[test]

@@ -18,6 +18,9 @@ tls = ["dep:giong-tls"]
 # The HTTP/1.1 and HTTP/2 client in `giong_http::client`, with HTTPS through giong-tls
 # and gzip/deflate bodies decoded with giong-flate.
 client = ["dep:giong-tls", "dep:libc", "dep:giong-flate"]
+# Certificates from Let's Encrypt or another ACME authority that get and renew
+# themselves, `giong_http::acme`. Off by default.
+acme = ["tls", "client", "dep:giong-json"]
 # HTTP/3 (RFC 9114) over giong-quic: `Server::serve_h3`, and with `client`
 # the client's `http3` and `http3_prior_knowledge`. Stable from 1.6.0.
 http3 = ["dep:giong-quic", "giong/unstable-udp-offload"]
@@ -44,6 +47,7 @@ giong = { path = "..", version = "1.6.37" }
 giong-tls = { path = "../giong-tls", version = "1.6.37", optional = true }
 giong-quic = { path = "../giong-quic", version = "1.6.37", optional = true }
 giong-flate = { path = "../giong-flate", version = "1.6.37", optional = true }
+giong-json = { path = "../giong-json", version = "1.6.37", optional = true }
 libc = { version = "0.2.172", optional = true }
 
 # The server's accept loop peeks at sockets before closing idle connections.
@@ -88,6 +92,14 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 [[test]]
 name = "tls"
 required-features = ["tls"]
+
+[[test]]
+name = "acme"
+required-features = ["acme"]
+
+[[test]]
+name = "acme_pebble"
+required-features = ["acme"]
 
 [[test]]
 name = "client"

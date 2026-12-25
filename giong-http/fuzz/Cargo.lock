@@ -145,6 +145,7 @@ version = "1.6.37"
 dependencies = [
  "giong",
  "giong-flate",
+ "giong-json",
  "giong-quic",
  "giong-tls",
  "libc",
@@ -164,6 +165,10 @@ dependencies = [
  "rcgen",
  "rustls",
 ]
+
+[[package]]
+name = "giong-json"
+version = "1.6.37"
 
 [[package]]
 name = "giong-quic"

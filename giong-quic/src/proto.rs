@@ -78,6 +78,9 @@ struct Conn {
     lost: Option<ConnectionError>,
     /// Waiting for the handshake, a stream to accept or one to open.
     waiters: Vec<Waker>,
+    /// Waiting for a unidirectional stream of the peer. Apart from the
+    /// others, so that a request does not wake who reads control streams.
+    uni_waiters: Vec<Waker>,
     streams: HashMap<StreamId, Wakers>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -224,6 +227,7 @@ impl Conn {
         }
         self.closing.store(true, Ordering::Relaxed);
         wake_all(&mut self.waiters);
+        wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
         wake_all(&mut self.resets);
         for w in self.streams.values_mut() {
@@ -326,6 +330,7 @@ impl State {
             connected: false,
             lost: None,
             waiters: Vec::new(),
+            uni_waiters: Vec::new(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -515,7 +520,7 @@ impl State {
 
     /// The connection that makes room for a client at `from`.
     #[cold]
-    fn gives_way(&self, now: Instant, from: SocketAddr) -> Option<usize> {
+    fn gives_way(&mut self, now: Instant, from: SocketAddr) -> Option<usize> {
         self.unaccepted.gives_way(now, from.ip(), |i| {
             let c = self.conns[i].as_ref()?;
             // Asked of the connection: what this batch of datagrams did
@@ -574,6 +579,14 @@ impl State {
                 }
                 // Done, by a datagram that just came.
                 c.handshake_until = None;
+            }
+            if c.dirty && c.closing.load(Ordering::Relaxed) {
+                // Closed since the last turn: the peer is told first. The
+                // timers may be over already, after a turn that was long in
+                // coming, and with them the connection. They come up again
+                // at once.
+                self.process_one(i, now);
+                continue;
             }
             #[cfg(test)]
             tests::LOOKS.with(|n| n.set(n.get() + 1));
@@ -703,6 +716,9 @@ impl State {
                         wake_all(&mut conn.waiters);
                     }
                     Event::ConnectionLost { reason } => conn.lose(reason),
+                    Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
+                        wake_all(&mut conn.uni_waiters)
+                    }
                     Event::Stream(StreamEvent::Opened { .. } | StreamEvent::Available { .. }) => {
                         wake_all(&mut conn.waiters)
                     }
@@ -1282,7 +1298,12 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
-                    add_waker(&mut c.waiters, cx.waker());
+                    let list = if !open && dir == Dir::Uni {
+                        &mut c.uni_waiters
+                    } else {
+                        &mut c.waiters
+                    };
+                    add_waker(list, cx.waker());
                     Poll::Pending
                 }
             }
@@ -2028,6 +2049,19 @@ mod tests {
         Peer::new(sh, cc, from).send(sh);
     }
 
+    /// A client that has a ticket, of the connection `h` that the server
+    /// just took, and sends in 0-RTT.
+    async fn resumes(sh: &Shared, cc: &crate::ClientConfig, from: &str, h: usize) -> Peer {
+        let mut peer = Peer::new(sh, cc, from);
+        while !(peer.c.has_0rtt() && sh.st.borrow_mut().conn(h).connected) {
+            giong::time::sleep(Duration::from_millis(1)).await;
+            if !peer.c.has_0rtt() {
+                peer = Peer::new(sh, cc, from);
+            }
+        }
+        peer
+    }
+
     /// A client over the network gets one of the server's places, which are
     /// all taken.
     async fn gets_a_place(sh: &Rc<Shared>, cc: &crate::ClientConfig) -> crate::Connection {
@@ -2115,14 +2149,7 @@ mod tests {
                 let h = sh.accept().await.unwrap();
                 taken.push(h);
                 let from = format!("203.0.113.66:{port}");
-                let mut peer = Peer::new(&sh, &cc, &from);
-                while !(peer.c.has_0rtt() && sh.st.borrow_mut().conn(h).connected) {
-                    giong::time::sleep(Duration::from_millis(1)).await;
-                    if !peer.c.has_0rtt() {
-                        peer = Peer::new(&sh, &cc, &from);
-                    }
-                }
-                peer.send(&sh);
+                resumes(&sh, &cc, &from, h).await.send(&sh);
                 taken.push(sh.accept().await.unwrap());
                 assert_eq!(sh.st.borrow().unaccepted.len(), port);
             }
@@ -2131,6 +2158,100 @@ mod tests {
             let mut st = sh.st.borrow_mut();
             assert!(st.conn(taken[1]).lost.is_some());
             assert!(st.conn(taken[3]).lost.is_none());
+        });
+    }
+
+    /// What it costs a full server to turn a client away: ns for each
+    /// Initial of one whose address is known to be its own.
+    ///
+    /// `cargo test --release -p giong-quic --lib -- --ignored --nocapture
+    /// turning_a_client_away`
+    #[test]
+    #[ignore = "a measurement"]
+    fn turning_a_client_away() {
+        const ASKS: u32 = 2000;
+        /// It gets a Retry and answers it: what it sends then.
+        fn proven(sh: &Shared, peer: &mut Peer) -> Vec<bytes::BytesMut> {
+            sh.st.borrow_mut().sends.clear();
+            peer.send(sh);
+            let retry = sh.st.borrow_mut().sends.pop().expect("a Retry");
+            peer.receive(sh, &retry.data);
+            peer.flight()
+        }
+        let one = |_| "203.0.113.66:1".to_string();
+        let of_a_24 = |i| format!("203.0.113.{}:{}", i % 256, i + 1);
+        let of_many_16 = |i| format!("{}.{}.0.1:1", 20 + i / 256, i % 256);
+        type Client = fn(usize) -> String;
+        let cases: [(&str, Client); 3] = [
+            ("one address", one),
+            ("256 addresses of a /24", of_a_24),
+            ("1024 networks (/16)", of_many_16),
+        ];
+        giong::block_on(async {
+            for (name, client) in cases {
+                let (sh, cc) = server_with(super::MAX_UNACCEPTED);
+                let start = Instant::now();
+                for i in 0..super::MAX_UNACCEPTED {
+                    let mut peer = Peer::new(&sh, &cc, &client(i));
+                    if i < super::RETRY_ABOVE {
+                        peer.send(&sh);
+                        continue;
+                    }
+                    for d in proven(&sh, &mut peer) {
+                        let mut st = sh.st.borrow_mut();
+                        st.handle(start, peer.from, None, 0, d, None);
+                    }
+                }
+                let mut peer = Peer::new(&sh, &cc, &client(0));
+                let ask = proven(&sh, &mut peer).swap_remove(0);
+                let mut st = sh.st.borrow_mut();
+                let full = st.unaccepted.len();
+                assert_eq!(full, super::MAX_UNACCEPTED);
+                // Without looking for one that gives way, then with it.
+                for (how, closed) in [("refused at once", true), ("looked", false)] {
+                    (st.closed, st.refuses) = (closed, closed);
+                    st.places = if closed { usize::MAX } else { full };
+                    for round in 1..=5 {
+                        let begin = Instant::now();
+                        for _ in 0..ASKS {
+                            let now = start + begin.elapsed();
+                            st.handle(now, peer.from, None, 0, ask.clone(), None);
+                            assert_eq!(st.sends.len(), 1);
+                            st.sends.clear();
+                        }
+                        let ns = begin.elapsed().as_nanos() / u128::from(ASKS);
+                        println!("{name},{how},{round},{ns}");
+                    }
+                }
+                assert_eq!(st.unaccepted.len(), full);
+            }
+        });
+    }
+
+    /// All that a new client sends to a closed endpoint is passed on: its
+    /// 0-RTT packets too, which come after its Initial.
+    #[test]
+    fn a_closed_endpoint_passes_on_a_whole_first_flight() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = sh.local_addr().unwrap();
+            let _conn = client.connect(to, "localhost", &cc).await.unwrap();
+            let h = sh.accept().await.unwrap();
+            let mut peer = resumes(&sh, &cc, "203.0.113.66:1", h).await;
+            let id = peer.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            let sent = peer.c.send_stream(id).write(&[7; 4000]).unwrap();
+            assert_eq!(sent, 4000);
+            let flight = peer.flight();
+            // Datagrams that begin with a 0-RTT packet are among them.
+            assert!(flight.iter().any(|d| d[0] & 0xb0 == 0x90));
+            let mut st = sh.st.borrow_mut();
+            st.closed = true;
+            for d in &flight {
+                st.handle(Instant::now(), peer.from, None, 0, d.clone(), None);
+            }
+            let late: Vec<_> = st.late.iter().map(|d| d.data.clone()).collect();
+            assert!(late == flight, "{} of {}", late.len(), flight.len());
         });
     }
 
@@ -2157,6 +2278,64 @@ mod tests {
             let mut st = sh.st.borrow_mut();
             st.process(Instant::now() + crate::native::waiting::HANDSHAKE_TIMEOUT);
             assert_eq!(st.accepted.len(), 1);
+        });
+    }
+
+    /// A client whose address is not known to be its own costs no one their
+    /// place, even one from elsewhere: it gets a Retry.
+    #[test]
+    fn a_forged_address_takes_no_place() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(super::RETRY_ABOVE);
+            for port in 1..=super::RETRY_ABOVE {
+                first_flight(&sh, &cc, &format!("203.0.113.66:{port}"));
+            }
+            let held = |sh: &Shared| {
+                let st = sh.st.borrow();
+                let held = st.conns.iter().flatten();
+                held.map(|c| (c.ch.0, c.c.is_closed())).collect::<Vec<_>>()
+            };
+            let before = held(&sh);
+            assert_eq!(before.len(), super::RETRY_ABOVE);
+            sh.st.borrow_mut().sends.clear();
+            first_flight(&sh, &cc, "198.51.100.1:1");
+            assert_eq!(held(&sh), before);
+            {
+                let st = sh.st.borrow();
+                assert!(!st.sends.is_empty());
+                for s in &st.sends {
+                    assert_eq!(s.to, "198.51.100.1:1".parse().unwrap());
+                    assert_eq!(s.data[0] & 0xb0, 0xb0, "not a Retry");
+                }
+            }
+            // One that answers it gets a place.
+            let _conn = gets_a_place(&sh, &cc).await;
+            assert_ne!(held(&sh), before);
+        });
+    }
+
+    /// The end of a handshake needs no packet of the client's, nor another
+    /// deadline of the connection's, to be seen in time.
+    #[test]
+    fn a_silent_handshake_ends_on_time() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let start = Instant::now();
+            first_flight(&sh, &cc, "203.0.113.66:1");
+            let mut st = sh.st.borrow_mut();
+            let mut now = Instant::now();
+            // The driver's turns, each when the one before asked for it.
+            loop {
+                let next = st.process(now);
+                if st.unaccepted.len() == 0 {
+                    break;
+                }
+                now = next.expect("a deadline");
+            }
+            let took = now - start;
+            let limit = crate::native::waiting::HANDSHAKE_TIMEOUT;
+            assert!(took >= limit, "{took:?}");
+            assert!(took < limit + Duration::from_secs(1), "{took:?}");
         });
     }
 

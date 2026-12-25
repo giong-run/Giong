@@ -1840,10 +1840,9 @@ impl Server {
             |_| None,
             |conn: giong_quic::Connection, slot| {
                 let handler = handler.clone();
-                drop(giong::spawn(async move {
-                    let _slot = slot;
-                    crate::h3::server::serve(conn, cfg, handler).await;
-                }));
+                drop(giong::spawn(crate::h3::server::serve(
+                    conn, cfg, handler, slot,
+                )));
             },
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),

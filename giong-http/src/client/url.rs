@@ -438,8 +438,16 @@ fn shown(input: &str) -> String {
     let Some(at) = input.rfind('@') else {
         return format!("{input:?}");
     };
-    let scheme = input[..at].find("://").map_or("", |i| &input[..i + 3]);
-    let scheme = if scheme.contains('@') { "" } else { scheme };
+    // Not what only looks like the end of one: a password may have a `://`.
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    let scheme = match input[..at].find("://") {
+        Some(i) if is_scheme(&input[..i]) => &input[..i + 3],
+        _ => "",
+    };
     format!("{:?}", format!("{scheme}***{}", &input[at..]))
 }
 
@@ -707,6 +715,7 @@ mod tests {
             ),
             ("user:hunter2@example.com/", "\"***@example.com/\""),
             ("hunter2@http://example.com/", "\"***@http://example.com/\""),
+            ("user:hun://ter2@example.com/", "\"***@example.com/\""),
         ] {
             for lenient in [false, true] {
                 let e = parse(input, lenient).unwrap_err();
