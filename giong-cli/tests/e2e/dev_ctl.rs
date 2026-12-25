@@ -341,9 +341,77 @@ fn background_with_a_broken_build_returns_the_error() {
     );
 }
 
+/// The compiler's text is long: `giong dev --once` prints it where the build
+/// ran, and its report names the errors without it. The JSON has it.
+#[test]
+fn once_prints_the_compilers_text_once() {
+    if !has_command("dev") || !toolchain("once_prints_the_compilers_text_once") {
+        return;
+    }
+    let dir = project("devctl-once-broken");
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    let port = free_port();
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(1);
+    let both = format!("{}{}", out.stderr, out.stdout);
+    assert_eq!(both.matches("let x: u32").count(), 1, "{}", out.dump());
+    assert!(
+        out.stdout.contains("src/main.rs:1:26: error GIONG-E5009: "),
+        "{}",
+        out.dump()
+    );
+    let out = dev(&dir, &["--once"], port).run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    assert!(
+        v["findings"][0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("let x: u32")),
+        "{v:#}"
+    );
+
+    // cargo that failed with nothing from the compiler: what it said is on
+    // the terminal too, once.
+    dir.write("src/main.rs", "fn main() {}\n");
+    dir.write("build.rs", "fn main() { panic!(\"no protoc here\"); }\n");
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(1);
+    assert_eq!(
+        out.stderr.matches("no protoc here").count(),
+        1,
+        "{}",
+        out.dump()
+    );
+    assert!(!out.stdout.contains("no protoc here"), "{}", out.dump());
+    assert!(out.stdout.contains("GIONG-E5002"), "{}", out.dump());
+}
+
 /// `giong dev status --json` of the project: its data and findings.
 fn status(dir: &TempDir, port: u16) -> giong_json::Value {
     dev(dir, &["status"], port).run().report("dev")
+}
+
+/// `giong dev status` as a person reads it.
+fn status_text(dir: &TempDir, port: u16) -> String {
+    giong(["dev", "status"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env("E2E_PORT", port.to_string())
+        .run()
+        .stdout
 }
 
 /// Waits until the state is `failed` with a failure of `stage`, and says
@@ -419,6 +487,23 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
         "{v:#}"
     );
     assert!(failure["stopped_pid"].is_u64(), "{v:#}");
+    // The compiler's own text, as giong check has it, and each error's place.
+    let detail = failure["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.starts_with("error[E0308]: mismatched types") && detail.contains("let x: u32"),
+        "{v:#}"
+    );
+    assert!(!detail.contains('\u{1b}'), "{v:#}");
+    let error = &failure["errors"][0];
+    assert_eq!(error["code"], "E0308", "{v:#}");
+    assert_eq!(error["file"], "src/main.rs", "{v:#}");
+    assert_eq!(error["line"], 1, "{v:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("src/main.rs:1:") && text.contains("let x: u32") && text.contains("  Fix: "),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{v:#}");
     // The place of the first error, in the fields giong check uses.
     assert_eq!(v["findings"][0]["file"], "src/main.rs", "{v:#}");
@@ -1788,6 +1873,9 @@ fn main() {
             let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
+        if buf[..n].starts_with(b"GET /leave") {
+            std::process::exit(3);
+        }
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
     }
 }
@@ -1855,6 +1943,222 @@ fn status_names_recent_panics_and_the_builds_warnings() {
     let v = status(&dir, port);
     assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
     assert_eq!(v["data"]["warnings"]["count"], 0, "{v:#}");
+}
+
+/// SERVICE that answers `/broken/...` with a `500` and writes giong-web's log
+/// line for it 12 ms later: giong-web's log writer waits 10 ms for more lines
+/// before it writes.
+const BROKEN: &str = r##"use std::io::{Read, Write};
+fn main() {
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let path = head.split(' ').nth(1).unwrap_or("").to_string();
+        if path.starts_with("/broken/") {
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            println!(r#"{{"level":"error","event":"request","method":"GET","path":"{path}","route":"/broken/{{id}}","status":500,"error":{{"code":"GIONG-E1210","detail":"the cause is in its log","cause":"no such column: nme"}}}}"#);
+            continue;
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"##;
+
+/// A handler's error is a `500` whose cause only the service's log has:
+/// `giong dev status` right after the request holds it, with the request.
+///
+/// "Right after" is counted, not timed: a runner that a busy machine holds
+/// back can miss some of the requests, but one that writes what it reads only at
+/// its next look at the files (every 250 ms) misses six of seven.
+#[test]
+fn status_has_the_cause_of_a_500_right_after_the_request() {
+    if !has_command("dev") || !toolchain("status_has_the_cause_of_a_500_right_after_the_request") {
+        return;
+    }
+    let dir = project("devctl-broken-handler");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", BROKEN);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    assert_eq!(
+        status(&dir, port)["data"]["recent_errors"],
+        giong_json::json!([])
+    );
+    let mut at_once = 0;
+    let mut last = giong_json::Value::Null;
+    for n in 0..60 {
+        let path = format!("/broken/{n}");
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+        last = status(&dir, port);
+        let errors = last["data"]["recent_errors"].as_array().unwrap();
+        at_once += usize::from(errors.iter().any(|e| e["path"] == path.as_str()));
+        if at_once == 20 {
+            break;
+        }
+    }
+    assert_eq!(
+        at_once, 20,
+        "status missed most requests that had just failed; the last one: {last:#}"
+    );
+    let errors = last["data"]["recent_errors"].as_array().unwrap();
+    assert!(errors.len() <= 5, "{last:#}");
+    let e = errors.last().expect("counted above");
+    assert_eq!(e["kind"], "error", "{last:#}");
+    assert_eq!(e["message"], "no such column: nme", "{last:#}");
+    assert_eq!(e["method"], "GET", "{last:#}");
+    assert_eq!(e["route"], "/broken/{id}", "{last:#}");
+    assert_eq!(e["status"], 500, "{last:#}");
+    assert_eq!(e["code"], "GIONG-E1210", "{last:#}");
+    assert!(e["at"].is_u64(), "{last:#}");
+    // Each request once.
+    let mut paths: Vec<&str> = errors.iter().filter_map(|e| e["path"].as_str()).collect();
+    paths.dedup();
+    assert_eq!(paths.len(), errors.len(), "{last:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("Answered 500: GET /broken/") && text.contains("no such column: nme"),
+        "{text}"
+    );
+}
+
+/// A service that stops as it starts, on an error of giong with a code of its
+/// own, gives that code, message and fix, not "the service stopped"; and the
+/// errors with it are its own, not the panics of a build that is gone. The
+/// MCP tools say the same.
+#[test]
+fn a_failed_start_gives_giongs_code_and_only_its_own_errors() {
+    if !has_command("dev") || !toolchain("a_failed_start_gives_giongs_code_and_only_its_own_errors")
+    {
+        return;
+    }
+    let dir = project("devctl-coded");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    wait_for("the panic in status", Duration::from_secs(10), || {
+        status(&dir, port)["data"]["recent_errors"][0]["message"] == "no user 7"
+    });
+
+    // The panic was caught, so it is not why the service stops later.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /leave HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    wait_failed(&dir, port, "exited");
+    let v = status(&dir, port);
+    let failure = &v["data"]["failure"];
+    assert_eq!(
+        failure["title"], "the service stopped with status 3",
+        "{v:#}"
+    );
+    assert_eq!(failure["file"], giong_json::Value::Null, "{v:#}");
+
+    // As a service of giong new does when an applied migration was edited,
+    // in the colours some loggers print to a pipe too. What it prints on
+    // stdout comes through another pipe, so it can be read last.
+    dir.write(
+        "src/main.rs",
+        r#"fn main() {
+    eprintln!("devctl: applied migrations/0001_init.sql");
+    eprintln!("\u{1b}[31mdevctl: GIONG-E5043: migrations/0001_init.sql changed after it was applied: undo the change\u{1b}[0m");
+    println!("devctl: bye");
+    std::process::exit(1);
+}
+"#,
+    );
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(1);
+    let v = out.report("dev");
+    let failure = &v["data"]["failure"];
+    assert_eq!(failure["code"], "GIONG-E5043", "{v:#}");
+    assert_eq!(failure["stage"], "start", "{v:#}");
+    assert_eq!(
+        failure["title"],
+        "the service stopped with status 1: migrations/0001_init.sql changed after it was \
+         applied: undo the change",
+        "{v:#}"
+    );
+    assert!(
+        failure["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("giong db new <name>")),
+        "{v:#}"
+    );
+    assert!(
+        failure["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("GIONG-E5043") && !d.contains('\u{1b}')),
+        "{v:#}"
+    );
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5043", "{v:#}");
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("error GIONG-E5043: ") && !text.contains("no user 7"),
+        "{text}"
+    );
+
+    let call = |id: u64, tool: &str, arguments: giong_json::Value| {
+        giong_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                           "params": {"name": tool, "arguments": arguments}})
+        .to_string()
+    };
+    let calls = [
+        call(1, "dev", giong_json::json!({"action": "status"})),
+        call(2, "dev_status", giong_json::json!({})),
+    ];
+    let out = giong(["mcp"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .stdin((calls.join("\n") + "\n").into_bytes())
+        .run();
+    for (id, at) in [(1, ["data", "failure"]), (2, ["dev", "failure"])] {
+        let answer = out
+            .stdout
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("no answer to {id}\n{}", out.dump()));
+        let failure = &answer["result"]["structuredContent"][at[0]][at[1]];
+        assert_eq!(failure["code"], "GIONG-E5043", "{answer:#}");
+        assert_eq!(failure["fix"], v["data"]["failure"]["fix"], "{answer:#}");
+    }
+
+    // A panic at start-up is among the errors: it is that build's.
+    dir.write("src/main.rs", "fn main() { panic!(\"no config\"); }\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(1);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["failure"]["code"], "GIONG-E5017", "{v:#}");
+    let errors = v["data"]["recent_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{v:#}");
+    assert_eq!(errors[0]["message"], "no config", "{v:#}");
+    assert_eq!(errors[0]["kind"], "panic", "{v:#}");
 }
 
 /// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines

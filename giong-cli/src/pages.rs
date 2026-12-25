@@ -5009,7 +5009,7 @@ Raised by the `giong` command (giong-cli): `giong check`, `giong dev` and `giong
 
 ## What happened
 
-The compiler reported an error. `giong dev` stops the build that was running, so that no request is answered by code older than the files, and builds again on the next save; `giong dev status` shows the first errors in `failure`.
+The compiler reported an error. `giong dev` stops the build that was running, so that no request is answered by code older than the files, and builds again on the next save; `giong dev status` and `giong dev wait` hold the first errors in `failure`: the compiler's own text in `detail`, cut to 3 errors and 4 KB, and where each of them is in `errors` (`code`, `title`, `file`, `line`, `column`); `giong check` shows all of them, and `cargo build` those of the linker, which `giong check` does not run.
 
 ## How to fix it
 
@@ -5139,6 +5139,8 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 ## What happened
 
 The service `giong dev` started exited by itself (it panicked, returned an error from `main`, or was killed), at start-up or later. The finding carries its exit status and the last lines it printed. When it was a new build that stopped before it served, `giong dev` stopped the build that ran before it too: nothing older than the files answers. `giong dev status` shows the same finding in `failure` until a build serves again; `giong dev` does not restart a service that stopped on its own until the next save.
+
+When what ended the service is an error of giong with a code of its own (`GIONG-E5043` for a migration that was changed, `GIONG-E1201` for a route), the finding has that code, message and fix instead of this one, and `failure.stage` still says when it stopped (`start` or `exited`).
 
 ## How to fix it
 
