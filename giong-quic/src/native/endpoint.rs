@@ -1785,6 +1785,32 @@ mod tests {
         assert_eq!(n.silence(3 * REST_EVERY), 0);
     }
 
+    /// A client that restarted answers the server's next packets with resets
+    /// (RFC 9000, 10.3): one that comes while the connection is at rest ends
+    /// it, from the client's address and no other.
+    #[test]
+    fn a_connection_at_rest_hears_a_reset() {
+        let (mut n, cc) = net(|_| {});
+        let (c, s, id) = n.settled(&cc);
+        // An ID the client moved to came with a token, its first one did not.
+        assert!(n.client.conn(c).migrate(n.now));
+        n.client_at.set_port(60_000);
+        n.echo(c, s, id, b"moved on purpose");
+        let later = Duration::from_secs(5);
+        n.run(|n| n.server.conn(s).can_rest(n.now + later));
+        let token = n.server.conn(s).peer_reset_token().unwrap();
+        for (from, ends) in [(at("203.0.113.20:443"), false), (n.client_at, true)] {
+            n.silence((u32::from(PATIENCE) + 2) * REST_EVERY);
+            assert!(n.server.is_resting(s));
+            let (mut reset, mut out) = ([0; 40], [0; 1200]);
+            let written = packet::write_stateless_reset(&mut reset, 40, &token, &[0x5a; 64]);
+            assert_eq!(written, Some(40));
+            n.server.handle(n.now, from, &mut reset, None, &mut out);
+            assert_eq!(n.server.conn(s).has_ended(), ends);
+        }
+        assert!(events(&mut n.server, s).contains(&Event::Closed(Closed::Reset)));
+    }
+
     /// The memory of connections put away is asked back for once: when
     /// every connection is at rest, or many are. Refused, it is asked for
     /// again after the next look.

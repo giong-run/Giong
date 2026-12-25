@@ -776,6 +776,10 @@ impl Connection {
     /// unit tests of the engine do so at every datagram and timer, so that
     /// all of them also say that a rest changes nothing.
     pub(crate) fn nap(&mut self) {
+        if self.rx_from.is_some() {
+            // In the middle of a datagram, whose address does not go along.
+            return;
+        }
         // Any time does without a previous key; with one, the time matters.
         let now = Instant::now();
         if self.prev_remote.is_some() || self.reordering.may_undo() || !self.can_rest(now) {
