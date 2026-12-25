@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::frame::{Ack, Ecn};
+use super::pack::Pack;
 use super::ranges::{shed, RangeSet};
 use super::recovery::EcnCodepoint;
 
@@ -218,6 +219,74 @@ impl Space {
     pub fn skip_number(&mut self) {
         self.skipped = self.next_pn;
         self.next_pn += 1;
+    }
+
+    /// Whether nothing sent waits for its acknowledgement and nothing
+    /// received for ours.
+    pub fn is_quiet(&self) -> bool {
+        self.sent.is_empty()
+            && self.unacked_eliciting == 0
+            && self.ack_deadline.is_none()
+            && !self.ack_now
+            && self.loss_time.is_none()
+    }
+
+    /// The room for the packets sent, all of which are gone
+    /// ([`Space::is_quiet`]), for another connection's.
+    pub fn sent_room(&mut self) -> &mut VecDeque<Sent> {
+        debug_assert!(self.sent.is_empty());
+        &mut self.sent
+    }
+
+    /// The space of a connection at rest ([`Space::is_quiet`]).
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Space {
+            id: _,
+            next_pn,
+            path,
+            skipped,
+            skip_at,
+            largest_acked,
+            sent: _,
+            received,
+            floor,
+            refused,
+            largest_received_time,
+            unacked_eliciting: _,
+            ack_deadline: _,
+            ack_now: _,
+            after_loss,
+            quiet_acks,
+            ecn_received: Ecn { ect0, ect1, ce },
+            last_eliciting,
+            eliciting_in_flight: _,
+            loss_time: _,
+        } = self;
+        p.u64s([next_pn, floor, ect0, ect1, ce]);
+        p.option_u64(largest_acked);
+        p.ranges(received);
+        let mut some = refused.is_some();
+        p.flags([&mut some]);
+        if some {
+            p.ranges(refused.get_or_insert_default());
+        }
+        p.option_instant(largest_received_time);
+        p.option_instant(last_eliciting);
+        p.u32(path);
+        p.u32(quiet_acks);
+        p.u8(after_loss);
+        // The largest number stands for none: one byte that way.
+        for pn in [skipped, skip_at] {
+            let mut after = pn.wrapping_add(1);
+            p.u64(&mut after);
+            *pn = after.wrapping_sub(1);
+        }
+    }
+
+    /// The most bytes [`Space::pack`] writes for the packet numbers received.
+    pub fn received_packed(&self) -> usize {
+        let refused = self.refused.as_ref().map_or(0, |r| r.len());
+        (self.received.len() + refused) * 2 * Pack::NUMBER
     }
 
     /// The number the next packet gets.
@@ -623,6 +692,14 @@ impl Spaces {
         Box::new([Space::new(SpaceId::Initial), Space::new(SpaceId::Handshake)])
     }
 
+    /// Those of a connection whose handshake is confirmed.
+    pub const fn late() -> Spaces {
+        Spaces {
+            early: None,
+            data: Space::new(SpaceId::Data),
+        }
+    }
+
     /// Frees the Initial and Handshake spaces, both discarded. Looked at
     /// again, they are empty.
     pub fn drop_early(&mut self) {
@@ -664,6 +741,24 @@ mod tests {
         match frame::parse(buf).unwrap().0 {
             Frame::Ack(a) => a,
             f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn a_space_that_owes_or_waits_is_not_quiet() {
+        let now = Instant::now();
+        let waits: [fn(&mut Space, Instant); 5] = [
+            |s, now| _ = s.on_sent(now, 1200, true, true, 0, false),
+            |s, _| s.unacked_eliciting = 1,
+            |s, now| s.ack_deadline = Some(now),
+            |s, _| s.ack_now = true,
+            |s, now| s.loss_time = Some(now),
+        ];
+        assert!(Space::new(SpaceId::Data).is_quiet());
+        for (i, wait) in waits.into_iter().enumerate() {
+            let mut s = Space::new(SpaceId::Data);
+            wait(&mut s, now);
+            assert!(!s.is_quiet(), "{i}");
         }
     }
 

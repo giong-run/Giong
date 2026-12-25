@@ -395,7 +395,7 @@ fn each_control_frame_that_is_lost_goes_again() {
     s.uni.max_streams_due = true;
     s.handshake_done_due = true;
     s.send_new_token(vec![5; 40]);
-    s.local_cids.insert(9, (cid(99), [6; 16]));
+    s.local_cids.insert(9, cid(99), [6; 16]);
     s.new_cids_due.push(9);
     s.retires_due.push(0);
     let first = control_frames(&mut p);

@@ -919,6 +919,10 @@ impl Server {
     /// turns parking off, as does an idle timeout of 24 days or more. Unix
     /// socket connections are not parked, nor are HTTP/2 connections with
     /// `rescue_after`.
+    ///
+    /// `serve_h3` parks its connections too, on giong-quic's own engine
+    /// (`unstable-native-quic`), but not those with a QPACK table
+    /// (`qpack_table_size`).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1933,8 +1937,26 @@ impl Server {
     /// accepting; connections already accepted are served to their end.
     #[cfg(feature = "http3")]
     pub async fn serve_h3<H: Handler>(&self, endpoint: giong_quic::Endpoint, handler: H) {
+        use crate::h3::server::{serve, Away, Start};
         let handler = Rc::new(handler);
-        let cfg = self.cfg;
+        let mut cfg = self.cfg;
+        // As in `serve`; `Conn` of `h3::server` parks. A QPACK table would
+        // have to be kept.
+        let parks = cfg!(target_pointer_width = "64")
+            && endpoint.can_park()
+            && self.cfg.qpack_table_size == 0
+            && !self.park_idle_after.is_zero()
+            && self.park_idle_after < self.cfg.idle_timeout;
+        if parks {
+            cfg.park_after = self.park_idle_after;
+        }
+        let revive: Option<Revive<Away>> = parks.then(|| {
+            let handler = handler.clone();
+            Box::new(move |away: Away, slot: Slot, _peer, _was: Was| {
+                let start = Start::Again(away);
+                drop(giong::spawn(serve(start, cfg, handler.clone(), slot)));
+            }) as Revive<Away>
+        });
         let accept = || async {
             endpoint.accept().await.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "the QUIC endpoint is closed")
@@ -1947,14 +1969,12 @@ impl Server {
             // Not counted by `max_connections_per_ip`.
             |_| None,
             |conn: giong_quic::Connection, slot| {
-                let handler = handler.clone();
-                drop(giong::spawn(crate::h3::server::serve(
-                    conn, cfg, handler, slot,
-                )));
+                let start = Start::New(conn);
+                drop(giong::spawn(serve(start, cfg, handler.clone(), slot)));
             },
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),
-            None::<Revive<TcpStream>>,
+            revive,
             None,
         )
         .await;
@@ -2017,14 +2037,14 @@ impl Server {
         // Not with connections other workers answer on (`rescue_after`):
         // one of those is not this worker's alone to give away.
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-        let handoff =
-            self.handoff
-                .clone()
-                .filter(|_| !P::SHARED)
-                .map(|path| crate::handoff::Config {
-                    path,
-                    allow_exe: self.handoff_exe.clone(),
-                });
+        let handoff = self
+            .handoff
+            .clone()
+            .filter(|_| !P::SHARED && !P::COMES_BACK)
+            .map(|path| crate::handoff::Config {
+                path,
+                allow_exe: self.handoff_exe.clone(),
+            });
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
         let parking =
             revive.map(|revive| Parking::start(self.cfg.shutdown_linger, revive, handoff.clone()));
@@ -3045,7 +3065,7 @@ fn serve_h2<T: Transport, H: Handler>(
     async move {
         let (input, parked) = match was {
             Was::Http1(input) => (input, false),
-            Was::Http2(rested) => (rested.0, true),
+            Was::Http2(rested) => (rested, true),
         };
         let place = Some(&slot);
         let served = crate::h2::serve(&stream, &cfg, &peer, &*handler, input, parked, place).await;
@@ -5395,7 +5415,8 @@ mod tests {
             let served = giong::time::timeout(Duration::from_secs(20), conn).await;
             let (_, rested) = served.expect("it parks").expect("it parks");
             let after = Scripted::new(vec![Step::Sends(Scripted::get(3))]);
-            revive_conn(after, slot, None, Was::Http2(rested), &cfg, &handler);
+            let was = Was::Http2(rested.0.into_inner());
+            revive_conn(after, slot, None, was, &cfg, &handler);
             [rx.recv().await, rx.recv().await]
         });
         assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);

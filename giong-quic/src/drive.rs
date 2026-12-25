@@ -132,6 +132,10 @@ struct Conn {
     /// Client: where the tokens the server gives for later connections
     /// (NEW_TOKEN) are kept, and the server's name there.
     tokens: Option<(Arc<Tokens>, Box<str>)>,
+    /// Put away with all its handles ([`Shared::park`]): nobody waits on its
+    /// streams, and what it has news for wakes this, once.
+    away: bool,
+    away_waker: Option<Waker>,
 }
 
 impl Conn {
@@ -161,11 +165,21 @@ impl Conn {
             incoming_uni: VecDeque::new(),
             local: None,
             tokens: None,
+            away: false,
+            away_waker: None,
         }
     }
 
     fn stale(&self, s: Sid) -> bool {
         s.epoch != self.epoch
+    }
+
+    /// News for whoever put the connection away, if it is.
+    #[inline]
+    fn call_back(&mut self) {
+        if let Some(w) = self.away_waker.take() {
+            w.wake();
+        }
     }
 
     /// The connection is over: whoever waits on it or on one of its
@@ -178,6 +192,7 @@ impl Conn {
         wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
         self.wake_room();
+        self.call_back();
         for w in self.streams.values_mut() {
             if let Some(w) = w.read.take() {
                 w.wake();
@@ -451,8 +466,9 @@ impl State {
                 continue;
             }
             c.armed = None;
-            let conn = self.ep.conn(i);
-            if c.dirty && conn.is_closing() && !c.closing {
+            // Asked without waking a connection at rest.
+            let due = self.ep.next_timeout(i);
+            if c.dirty && !c.closing && self.ep.conn(i).is_closing() {
                 // Closed since the last turn: the peer is told first (as in
                 // `proto`). Once: a peer that keeps sending makes it dirty
                 // every turn, and would never be let go.
@@ -460,11 +476,13 @@ impl State {
                 self.process_one(i, now);
                 continue;
             }
-            if conn.next_timeout().is_some_and(|t| t <= now) {
-                conn.on_timeout(now);
-                self.mark(i);
-            } else {
-                self.arm(i, now);
+            match due {
+                Some(t) if t <= now => {
+                    self.ep.conn(i).on_timeout(now);
+                    self.mark(i);
+                }
+                Some(t) => self.arm(i, t, now),
+                None => {}
             }
         }
         self.wake = false;
@@ -486,7 +504,8 @@ impl State {
             self.slow &= !self.line.is_empty();
         }
         let next = self.timers.peek().map(|&Reverse((at, _))| at);
-        next.into_iter().chain(self.shed(now)).min()
+        let next = next.into_iter().chain(self.shed(now));
+        next.chain(self.ep.rest_silent(now)).min()
     }
 
     /// Frees the send buffers nobody took for [`SPARE_FOR`]. Returns when to
@@ -516,11 +535,9 @@ impl State {
         v
     }
 
-    fn arm(&mut self, i: usize, now: Instant) {
+    /// Connection `i` next wants a timeout at `at`.
+    fn arm(&mut self, i: usize, at: Instant, now: Instant) {
         let Some(Some(c)) = self.conns.get_mut(i) else {
-            return;
-        };
-        let Some(at) = self.ep.conn(i).next_timeout() else {
             return;
         };
         // All that was due was just done. A deadline still in the past
@@ -585,23 +602,26 @@ impl State {
                 Event::StreamOpened(id) => {
                     // Taken out of the connection's own queue, into the
                     // one of its direction.
-                    let conn = self.ep.conn(i);
+                    let conn = self.ep.in_turn(i);
                     let _ = conn.accept_stream();
                     if c.incoming && !c.connected && conn.opened_early(id) {
                         c.saw_early = true;
                     }
                     match id.dir() {
                         stream::Dir::Bi => {
+                            c.call_back();
                             c.incoming_bi.push_back(id.0);
                             wake_all(&mut c.waiters);
                         }
                         stream::Dir::Uni => {
+                            c.call_back();
                             c.incoming_uni.push_back(id.0);
                             wake_all(&mut c.uni_waiters);
                         }
                     }
                 }
                 Event::Readable(id) => {
+                    c.call_back();
                     if let Some(w) = c.streams.get_mut(&id).and_then(|w| w.read.take()) {
                         w.wake();
                     }
@@ -612,6 +632,7 @@ impl State {
                     }
                 }
                 Event::StreamReset(id, code) => {
+                    c.call_back();
                     // One not taken yet is asked when it is.
                     if let Some(w) = c.streams.get_mut(&id) {
                         w.reset = Some(code);
@@ -621,6 +642,7 @@ impl State {
                     }
                 }
                 Event::StreamStopped(id, code) => {
+                    c.call_back();
                     if let Some(w) = c.streams.get_mut(&id) {
                         w.stopped = Some(code);
                         if let Some(w) = w.write.take() {
@@ -662,11 +684,11 @@ impl State {
         let c = self.conns[i].as_mut().expect("checked above");
         // Server with early data: the application gets the connection
         // as soon as it has 0-RTT keys, to answer what came in them.
-        if c.incoming && c.early && !c.handed && c.lost.is_none() && self.ep.conn(i).has_0rtt() {
+        if c.incoming && c.early && !c.handed && c.lost.is_none() && self.ep.in_turn(i).has_0rtt() {
             self.hand_over(i, now);
         }
         let c = self.conns[i].as_mut().expect("checked above");
-        if !c.flushed.is_empty() && (c.lost.is_some() || self.ep.conn(i).flushed()) {
+        if !c.flushed.is_empty() && (c.lost.is_some() || self.ep.in_turn(i).flushed()) {
             wake_all(&mut c.flushed);
         }
         let src = c.local;
@@ -683,16 +705,17 @@ impl State {
             }
         }
         let c = self.conns[i].as_mut().expect("checked above");
-        let conn = self.ep.conn(i);
-        if c.refs == 0 && conn.is_closed() {
+        if c.refs == 0 && self.ep.in_turn(i).is_closed() {
             self.conns[i] = None;
             self.ep.remove(i);
             return;
         }
-        if c.refs == 0 && conn.has_ended() {
-            conn.forget_streams();
+        if c.refs == 0 && self.ep.in_turn(i).has_ended() {
+            self.ep.in_turn(i).forget_streams();
         }
-        self.arm(i, now);
+        if let Some(at) = self.ep.next_timeout(i) {
+            self.arm(i, at, now);
+        }
     }
 
     /// The socket has no room. Those in line hear it now, the others when
@@ -701,7 +724,7 @@ impl State {
         if !std::mem::replace(&mut self.slow, true) {
             for &i in &self.line {
                 if self.conns[i].is_some() {
-                    self.ep.conn(i).hold_back();
+                    self.ep.in_turn(i).hold_back();
                 }
             }
         }
@@ -713,11 +736,11 @@ impl State {
     /// connection may be gone by then.
     fn waits(&mut self, i: usize, used: usize) -> bool {
         let busy = self.full || self.made + used >= MADE_AT_ONCE;
-        if !busy || self.ep.conn(i).is_closing() {
+        if !busy || self.ep.in_turn(i).is_closing() {
             return false;
         }
         if self.slow {
-            self.ep.conn(i).hold_back();
+            self.ep.in_turn(i).hold_back();
         }
         let c = self.conn(i);
         if !c.in_line {
@@ -748,7 +771,7 @@ impl State {
             let Some(t) = self.ep.poll_transmit(i, now, &mut batch[at..at + MAX_UDP]) else {
                 break;
             };
-            let to = match t.to.or_else(|| self.ep.conn(i).remote_addr()) {
+            let to = match t.to.or_else(|| self.ep.in_turn(i).remote_addr()) {
                 Some(to) => to,
                 None => continue,
             };
@@ -1665,6 +1688,48 @@ impl Shared {
             st.ep.conn(h).close(Instant::now(), 0, "");
         }
         st.mark(h);
+    }
+
+    /// Puts connection `h` away with its handles, whose waits it forgets:
+    /// `waker` is woken once there is something to read or to accept, or the
+    /// connection is over. Each of those waits was just polled and found
+    /// nothing, in this turn.
+    pub(crate) fn park(&self, h: usize, waker: &Waker) {
+        let mut st = self.st.borrow_mut();
+        let c = st.conn(h);
+        c.away = true;
+        c.away_waker = Some(waker.clone());
+        c.streams = StreamMap::default();
+        c.waiters = Vec::new();
+        c.uni_waiters = Vec::new();
+        c.flushed = Vec::new();
+        c.room = BTreeMap::new();
+        // Empty, but for the room they have: a small block each, that would
+        // keep a page of what is freed around it.
+        c.incoming_bi.shrink_to_fit();
+        c.incoming_uni.shrink_to_fit();
+    }
+
+    /// Takes connection `h` up again, with one handle on each of `streams`.
+    /// Returns its epoch.
+    pub(crate) fn unpark(&self, h: usize, streams: impl Iterator<Item = u64>) -> u32 {
+        let mut st = self.st.borrow_mut();
+        let c = st.conn(h);
+        c.away = false;
+        c.away_waker = None;
+        // The engine has what came for them meanwhile.
+        c.streams.reserve(streams.size_hint().0);
+        for id in streams {
+            c.streams.entry(StreamId(id)).or_default().halves = 1;
+        }
+        c.epoch
+    }
+
+    /// Drops the handles connection `h` was put away with: it closes.
+    pub(crate) fn abandon(&self, h: usize) {
+        self.unpark(h, std::iter::empty());
+        self.st.borrow_mut().conn(h).refs = 1;
+        self.release(h);
     }
 
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
@@ -2871,6 +2936,113 @@ mod tests {
             let sh = bind("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
             sh.st.borrow_mut().ep.bound(strangers::PLACES);
             sh
+        });
+    }
+
+    /// Over UDP, end to end: a connection nobody uses is put away, with keys
+    /// of ours or of the application's own TLS configuration, and either
+    /// side brings it back. A configuration of ours makes the keys so that
+    /// they can be put away too, in a process that chose this engine.
+    #[test]
+    fn a_silent_connection_is_put_away_and_either_side_brings_it_back() {
+        let native = crate::engine::native().unwrap();
+        if !native {
+            let name = "a_silent_connection_is_put_away_and_either_side_brings_it_back";
+            let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture"])
+                .env("GIONG_QUIC_ENGINE", "native")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (pem, key) = (cert.cert.pem(), cert.key_pair.serialize_pem());
+        let ours = ServerConfig::from_pem(pem.as_bytes(), key.as_bytes())
+            .unwrap()
+            .alpn(&[b"t"]);
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let provider = rustls::crypto::ring::default_provider();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"t".to_vec()];
+        let theirs = ServerConfig::new(tls).unwrap();
+        let client = ClientConfig::with_root_pem(pem.as_bytes())
+            .unwrap()
+            .alpn(&[b"t"]);
+
+        giong::block_on(async {
+            for (server, away) in [(ours, native), (theirs, false)] {
+                let at_rest = |shared: Rc<Shared>, h: usize| async move {
+                    for _ in 0..2000 {
+                        if shared.st.borrow().ep.is_resting(h) {
+                            return;
+                        }
+                        giong::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    panic!("never put away");
+                };
+                let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&server)).unwrap();
+                let to = listener.local_addr().unwrap();
+                let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+                // Each with a stream the client opened.
+                let mut conns = Vec::new();
+                for _ in 0..3 {
+                    let c = ep.connect(&client, to, "localhost", false).await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    listener.handshake(s).await.unwrap();
+                    let up = ep.stream(c, true, Dir::Bi).await.unwrap();
+                    ep.write(c, up, b"hello").await.unwrap();
+                    let down = listener.stream(s, false, Dir::Bi).await.unwrap();
+                    let read = listener.read(s, down).await.unwrap();
+                    assert_eq!(read.as_deref(), Some(&b"hello"[..]));
+                    conns.push((c, up, s, down));
+                }
+                // A task waits on the second, which rests all the same.
+                let (_, _, s, down) = conns[1];
+                let reading = listener.clone();
+                let reader = giong::spawn(async move { reading.read(s, down).await });
+                for &(_, _, s, _) in &conns {
+                    at_rest(listener.clone(), s).await;
+                    assert_eq!(listener.st.borrow().ep.keys_away(s), away);
+                }
+
+                // A timer from before its last datagram is over without it.
+                {
+                    let mut st = listener.st.borrow_mut();
+                    let (_, _, s, _) = conns[0];
+                    let (now, ends) = (Instant::now(), st.ep.next_timeout(s).unwrap());
+                    st.conn(s).armed = Some(now);
+                    st.timers.push(Reverse((now, s)));
+                    st.process(now);
+                    assert!(st.ep.is_resting(s), "woken for nothing");
+                    assert_eq!(st.conn(s).armed, Some(ends));
+                }
+
+                // The application writes to a connection at rest.
+                let (c, up, s, down) = conns[0];
+                listener.write(s, down, b"news").await.unwrap();
+                let read = ep.read(c, up).await.unwrap();
+                assert_eq!(read.as_deref(), Some(&b"news"[..]));
+
+                // The peer's bytes wake one, and the task that waits.
+                let (c, up, ..) = conns[1];
+                ep.write(c, up, b"again").await.unwrap();
+                let read = reader.await.unwrap().unwrap();
+                assert_eq!(read.as_deref(), Some(&b"again"[..]));
+
+                // The application closes it, and the client hears of it.
+                let (c, up, s, _) = conns[2];
+                listener.close_conn(s, 7, b"bye");
+                let ended = giong::time::timeout(Duration::from_secs(5), ep.read(c, up));
+                let e = ended.await.expect("the close was sent").unwrap_err();
+                assert!(e.to_string().contains("bye"), "{e}");
+            }
         });
     }
 }

@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use giong::error::Code;
 use giong::net::TcpStream;
 use giong::observe::RequestTrace;
+use giong::shelf::Record;
 use giong::time::{turn_clock, Alarm, Rang};
 
 use super::frame::{self, Head, Reason, PREFACE};
@@ -429,7 +430,7 @@ struct Block {
 /// What a parked HTTP/2 connection keeps of its [`Session`] (see
 /// `crate::park`), as bytes: no stream is open, nothing waits to be sent, and
 /// the rest is as in a new session.
-pub(crate) struct Rested(pub(crate) Vec<u8>);
+pub(crate) struct Rested(pub(crate) Record<Vec<u8>>);
 
 /// A connection that parks: its place in the `Parking` of its accept loop,
 /// which its socket's receive now wakes, and what it keeps.
@@ -584,14 +585,9 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// The session of a connection that parked, as it was. `epoch`: as given
-    /// to [`rest`](Self::rest).
-    fn resumed(
-        cfg: &'a Config,
-        peer: Option<SocketAddr>,
-        epoch: Instant,
-        Rested(bytes): Rested,
-    ) -> Self {
+    /// The session of a connection that parked, as it was. `bytes`: those of
+    /// its [`Rested`]. `epoch`: as given to [`rest`](Self::rest).
+    fn resumed(cfg: &'a Config, peer: Option<SocketAddr>, epoch: Instant, bytes: Vec<u8>) -> Self {
         fn take<const N: usize>(from: &mut &[u8]) -> [u8; N] {
             let (taken, rest) = from.split_at(N);
             *from = rest;
@@ -684,7 +680,8 @@ impl<'a> Session<'a> {
         // stream closed longer ago.
         let ours = self.closed.iter().filter(|&&(_, by_us)| by_us);
         out.extend(ours.flat_map(|(id, _)| id.to_le_bytes()));
-        Some(Rested(out))
+        // Two header tables of 4 KiB at most, and so never too long.
+        Record::new(out).map(Rested)
     }
 
     /// Our SETTINGS, and the connection window we grant beyond the default.
@@ -2849,7 +2846,7 @@ enum Wake<R, W> {
 /// keeps its arguments twice (as received, and moved into its body), and
 /// this future lives as long as the connection.
 ///
-/// `parked`: `input` is what the connection parked with ([`Rested`]), and it
+/// `parked`: `input` is what the connection parked with (a [`Rested`]), and it
 /// goes on from there. Returns what it parks with if it does, which only a
 /// connection with a `slot` does: the caller then puts it there.
 #[allow(clippy::manual_async_fn)]
@@ -2864,10 +2861,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
 ) -> impl Future<Output = Option<Parks>> + 'a {
     async move {
         let mut s = match slot.and_then(Slot::parking).filter(|_| parked) {
-            Some(parking) => {
-                let rested = Rested(mem::take(&mut input));
-                Session::resumed(cfg, *peer, parking.epoch(), rested)
-            }
+            Some(parking) => Session::resumed(cfg, *peer, parking.epoch(), mem::take(&mut input)),
             None => Session::new(cfg, *peer),
         };
         if !parked {
@@ -3247,7 +3241,7 @@ fn went_idle<T: Transport, F: Future<Output = std::io::Result<T::Chunk>>>(
         Poll::Pending => Rest::Parks((reserved, rested)),
         Poll::Ready(got) => {
             parking.unreserve(reserved);
-            give_buffer(rested.0);
+            give_buffer(rested.0.into_inner());
             Rest::Received(got)
         }
     }
@@ -3302,7 +3296,7 @@ mod tests {
         };
         let whole = field(&mut before);
         let rested = before.rest(epoch).expect("at rest");
-        let mut after = Session::resumed(&cfg, None, epoch, rested);
+        let mut after = Session::resumed(&cfg, None, epoch, rested.0.into_inner());
         assert!(after.settings_seen && after.settings_acked);
         assert_eq!(after.peer_window, before.peer_window);
         assert_eq!(after.peer_frame, before.peer_frame);
@@ -3322,6 +3316,7 @@ mod tests {
         let mut short = crate::Server::new().cfg;
         short.park_after = Duration::from_nanos(1);
         std::thread::sleep(short.park_after * BACK_SOON);
+        let rested = rested.0.into_inner();
         assert!(!Session::resumed(&short, None, epoch, rested).patient);
 
         // Whatever is not kept holds it back. The limits on resets and on
@@ -3370,6 +3365,33 @@ mod tests {
         s.ask_to_leave();
         assert!(!s.can_leave());
         assert_eq!(Head::parse(&s.out).kind, frame::GOAWAY);
+    }
+
+    /// The most a client can have us keep of its connection: both header
+    /// tables full of the shortest fields or of one long one, and every
+    /// closed stream one we reset.
+    #[test]
+    fn what_a_session_parks_with_is_bounded() {
+        let cfg = crate::Server::new().cfg;
+        let epoch = Instant::now();
+        for value in [0, 1, 100, 4000] {
+            let mut s = Session::new(&cfg, None);
+            (s.settings_seen, s.settings_acked) = (true, true);
+            s.closed
+                .extend((0..CLOSED_MEMORY as u32).map(|n| (2 * n + 1, true)));
+            for n in 0..200 {
+                let (name, value) = (format!("x{n}"), vec![b'v'; value]);
+                let mut block = Vec::new();
+                s.encoder.begin(&mut block);
+                let name = name.as_bytes();
+                s.encoder.field(name, &value, Index::Yes, &mut block);
+                s.decoder.decode(&block, |_, _| {}).expect("a block");
+            }
+            let rested = s.rest(epoch).expect("at rest").0.into_inner();
+            let most = 2 * TABLE_SIZE + 4 * CLOSED_MEMORY + 100;
+            assert!(rested.len() < most, "{} bytes", rested.len());
+            const { assert!(2 * TABLE_SIZE + 4 * CLOSED_MEMORY + 100 < Record::MOST) };
+        }
     }
 
     #[test]

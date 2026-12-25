@@ -318,7 +318,101 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.sh.release(self.h);
+        if self.h != PUT_AWAY {
+            self.sh.release(self.h);
+        }
+    }
+}
+
+/// In place of the connection of a handle whose own is put away
+/// ([`Connection::park`]).
+const PUT_AWAY: usize = usize::MAX;
+
+/// A silent connection without its handles, which cost more than what is
+/// left of it: see [`Connection::park`]. Dropping it closes the connection.
+///
+/// For the crates of Gióng, outside the semver promise.
+#[doc(hidden)]
+pub struct Parked {
+    sh: Engine,
+    h: usize,
+}
+
+impl Endpoint {
+    /// Whether its connections can [`park`](Connection::park): on Gióng's
+    /// own engine.
+    #[doc(hidden)]
+    pub fn can_park(&self) -> bool {
+        self.sh.can_park()
+    }
+}
+
+impl Connection {
+    /// Puts the connection away with the only streams of it that still have
+    /// handles. `waker` is woken, once, when the peer opens a stream, sends
+    /// on one or gives one up, or the connection is over.
+    ///
+    /// Every handle has just been polled with nothing to give:
+    /// [`accept_bi`](Self::accept_bi), [`accept_uni`](Self::accept_uni) and
+    /// the reads of `recv`. What came before that wakes nobody.
+    ///
+    /// # Panics
+    ///
+    /// Unless its endpoint says that it [can](Endpoint::can_park).
+    #[doc(hidden)]
+    pub fn park(
+        mut self,
+        send: SendStream,
+        recv: impl IntoIterator<Item = RecvStream>,
+        waker: &std::task::Waker,
+    ) -> Parked {
+        let h = std::mem::replace(&mut self.h, PUT_AWAY);
+        send.put_away();
+        recv.into_iter().for_each(RecvStream::put_away);
+        self.sh.park(h, waker);
+        let sh = self.sh.clone();
+        Parked { sh, h }
+    }
+}
+
+impl Parked {
+    /// The connection with its streams, by their numbers.
+    #[doc(hidden)]
+    pub fn unpark(mut self, send: u64, recv: &[u64]) -> (Connection, SendStream, Vec<RecvStream>) {
+        let h = std::mem::replace(&mut self.h, PUT_AWAY);
+        let ids = recv.iter().copied().chain([send]);
+        let epoch = self.sh.unpark(h, ids);
+        let sid = |id| Sid {
+            id,
+            epoch,
+            early: false,
+        };
+        let conn = Connection {
+            sh: self.sh.clone(),
+            h,
+        };
+        let send = SendStream {
+            sh: self.sh.clone(),
+            h,
+            id: sid(send),
+            finished: false,
+            was_reset: false,
+        };
+        let recv = recv.iter().map(|&id| RecvStream {
+            sh: self.sh.clone(),
+            h,
+            id: sid(id),
+            done: false,
+        });
+        (conn, send, recv.collect())
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if self.h != PUT_AWAY {
+            self.sh.abandon(self.h);
+        }
     }
 }
 
@@ -471,8 +565,18 @@ impl SendStream {
     }
 }
 
+impl SendStream {
+    /// Lets the handle go without a word to the stream.
+    fn put_away(mut self) {
+        self.h = PUT_AWAY;
+    }
+}
+
 impl Drop for SendStream {
     fn drop(&mut self) {
+        if self.h == PUT_AWAY {
+            return;
+        }
         if !self.finished {
             self.sh.sent(self.h, self.id);
             self.sh.reset(self.h, self.id, 0);
@@ -544,8 +648,18 @@ impl RecvStream {
     }
 }
 
+impl RecvStream {
+    /// Lets the handle go without a word to the stream.
+    fn put_away(mut self) {
+        self.h = PUT_AWAY;
+    }
+}
+
 impl Drop for RecvStream {
     fn drop(&mut self) {
+        if self.h == PUT_AWAY {
+            return;
+        }
         if !self.done {
             self.sh.stop(self.h, self.id, 0);
         }

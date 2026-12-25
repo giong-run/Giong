@@ -6,8 +6,9 @@
 //! inside the receive buffer, and a packet to send is written into the send
 //! buffer (a GSO batch) and sealed there.
 
-use rustls::quic::{DirectionalKeys, HeaderProtectionKey, PacketKey};
+use rustls::quic::{HeaderProtectionKey, PacketKey};
 
+use super::keys::Pair;
 use super::varint;
 
 /// QUIC version 1 (RFC 9000).
@@ -500,9 +501,9 @@ pub fn seal(
     packet: &mut [u8],
     pn_offset: usize,
     pn: u64,
-    keys: &DirectionalKeys,
+    (hp, key): Pair<'_>,
 ) -> Result<(), Error> {
-    let tag_len = keys.packet.tag_len();
+    let tag_len = key.tag_len();
     let pn_len = usize::from(packet[0] & 3) + 1;
     let header_len = pn_offset + pn_len;
     let end = packet
@@ -511,25 +512,23 @@ pub fn seal(
         .filter(|&e| e >= header_len)
         .ok_or(Error::Length)?;
     let (header, rest) = packet.split_at_mut(header_len);
-    let tag = keys
-        .packet
+    let tag = key
         .encrypt_in_place(pn, header, &mut rest[..end - header_len])
         .map_err(|_| Error::Crypto)?;
     packet[end..].copy_from_slice(tag.as_ref());
     let sample_at = pn_offset + 4;
-    let sample_len = keys.header.sample_len();
+    let sample_len = hp.sample_len();
     if packet.len() < sample_at + sample_len {
         return Err(Error::NoSample);
     }
     let (head, rest) = packet.split_at_mut(sample_at);
     let (first, after_first) = head.split_at_mut(1);
-    keys.header
-        .encrypt_in_place(
-            &rest[..sample_len],
-            &mut first[0],
-            &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
-        )
-        .map_err(|_| Error::Crypto)
+    hp.encrypt_in_place(
+        &rest[..sample_len],
+        &mut first[0],
+        &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
+    )
+    .map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]
@@ -581,6 +580,7 @@ mod tests {
         assert!(!retry_is_valid(&odcid, &out[..n]));
     }
 
+    use crate::native::keys::pair;
     use rustls::quic::{Keys, Version};
     use rustls::Side;
 
@@ -654,7 +654,7 @@ mod tests {
         .unwrap();
         assert_eq!(hlen, 20);
         buf[hlen..hlen + payload.len()].copy_from_slice(&payload);
-        seal(&mut buf, pn_offset, 1, &server.local).unwrap();
+        seal(&mut buf, pn_offset, 1, pair(&server.local)).unwrap();
         assert_eq!(buf, expected);
 
         let client = initial_keys(Version::V2, Side::Client);

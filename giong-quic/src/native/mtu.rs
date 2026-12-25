@@ -15,6 +15,8 @@
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
+use super::pack::Pack;
+
 /// The search stops when the bounds are this close: a few bytes more per
 /// datagram are not worth more probes.
 const DONE_WITHIN: u16 = 20;
@@ -60,6 +62,34 @@ fn size16(size: usize) -> u16 {
 }
 
 impl MtuSearch {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let MtuSearch {
+            base,
+            current,
+            high,
+            limit,
+            in_flight,
+            fails,
+            suspicions,
+            started,
+            lost,
+            smaller_passed,
+            again,
+        } = self;
+        for size in [base, current, high, limit, lost] {
+            p.u16(size);
+        }
+        p.option(in_flight, NonZeroU16::MIN, |p, size| {
+            let mut n = size.get();
+            p.u16(&mut n);
+            *size = NonZeroU16::new(n).expect("not zero before");
+        });
+        p.u8(fails);
+        p.u8(suspicions);
+        p.flags([started, smaller_passed]);
+        p.option_instant(again);
+    }
+
     /// `base` is the size every datagram may have (1,200 for QUIC v1),
     /// `max` the largest the local side will try.
     pub fn new(base: usize, max: usize) -> MtuSearch {

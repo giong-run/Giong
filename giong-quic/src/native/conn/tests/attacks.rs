@@ -28,6 +28,40 @@ thread_local! {
     static PEAK: Cell<i64> = const { Cell::new(0) };
 }
 
+/// The secret whose copies are looked for in what is freed, and how many
+/// there were ([`copies_freed`]).
+type Watched = Option<([u8; 44], usize)>;
+
+thread_local! {
+    static WATCHED: Cell<Watched> = const { Cell::new(None) };
+}
+
+/// Looks for the secret watched in a block that is about to be freed.
+///
+/// # Safety
+///
+/// `ptr` is a live block of the allocator's, of that layout.
+unsafe fn look(ptr: *const u8, layout: Layout) {
+    let Ok(Some((secret, found))) = WATCHED.try_with(Cell::get) else {
+        return;
+    };
+    let last = (layout.size() + 1).saturating_sub(secret.len());
+    let here = (0..last).filter(|&at| {
+        // SAFETY: within the block. What was never written may be anything.
+        let byte = |i: usize| unsafe { ptr.add(at + i).read_volatile() };
+        secret.iter().enumerate().all(|(i, &b)| byte(i) == b)
+    });
+    let found = found + here.count();
+    WATCHED.set(Some((secret, found)));
+}
+
+/// How many copies of `secret` are in the blocks that `f` frees.
+pub(super) fn copies_freed(secret: [u8; 44], f: impl FnOnce()) -> usize {
+    WATCHED.set(Some((secret, 0)));
+    f();
+    WATCHED.take().map_or(0, |(_, found)| found)
+}
+
 fn note(delta: i64) {
     let _ = LIVE.try_with(|live| {
         let now = live.get() + delta;
@@ -37,7 +71,7 @@ fn note(delta: i64) {
 }
 
 // SAFETY: every method passes the call on to `System` unchanged and only
-// counts what it did.
+// counts what it did, and looks at what is freed.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
@@ -57,12 +91,18 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe {
+            look(ptr, layout);
+            System.dealloc(ptr, layout);
+        }
         note(-(layout.size() as i64));
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.realloc(ptr, layout, new) };
+        let p = unsafe {
+            look(ptr, layout);
+            System.realloc(ptr, layout, new)
+        };
         if !p.is_null() {
             note(new as i64 - layout.size() as i64);
         }
@@ -1691,7 +1731,7 @@ fn made(c: &mut Connection, kind: Kind, pn: u64, payload: &[u8]) -> Vec<u8> {
     let keys = c.keys[if kind == Kind::Short { 2 } else { 1 }]
         .as_ref()
         .expect("keys");
-    packet::seal(&mut out, pn_offset, pn, &keys.local).unwrap();
+    packet::seal(&mut out, pn_offset, pn, keys.local()).unwrap();
     out
 }
 

@@ -18,9 +18,14 @@ use crate::sessions::Sessions;
 /// the key exchange offered first, and its ML-DSA among the signatures
 /// accepted.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(crate::pq::post_quantum(
-        rustls::crypto::ring::default_provider(),
-    ))
+    #[allow(unused_mut)]
+    let mut provider = crate::pq::post_quantum(rustls::crypto::ring::default_provider());
+    // The native engine puts the keys of silent connections away.
+    #[cfg(feature = "unstable-native-quic")]
+    if crate::engine::native().unwrap_or(false) {
+        provider.cipher_suites = crate::native::keys::suites(provider.cipher_suites);
+    }
+    Arc::new(provider)
 }
 
 fn alpn_list(protocols: &[&[u8]]) -> Vec<Vec<u8>> {

@@ -12,7 +12,7 @@
 //! version negotiation and 0-RTT; DATAGRAM frames, spare connection IDs,
 //! stateless resets, path validation and migration.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rustls::quic::{self as rq, DirectionalKeys, Keys, PacketKeySet, Secrets};
 
-use super::cid::ConnectionId;
+use super::cid::{ConnectionId, Issued};
 use super::frame::{self, code, ty, Close, Frame};
+use super::keys::{self, Raw, SpaceKeys};
 use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
@@ -39,6 +40,9 @@ use super::stream::{
 };
 use super::tls::{self, Event as TlsEvent, Handshake};
 use super::waiting::HANDSHAKE_TIMEOUT;
+
+mod rest;
+pub use rest::{Cupboard, Rest};
 
 /// The smallest datagram a client may send an Initial packet in, and the
 /// size every endpoint must support (RFC 9000, 14.1).
@@ -459,6 +463,26 @@ struct PeerParams {
     grease_quic_bit: bool,
 }
 
+impl PeerParams {
+    /// To be filled in.
+    const NONE: PeerParams = PeerParams {
+        max_idle_timeout: 0,
+        max_udp_payload_size: 0,
+        initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0,
+        initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 0,
+        ack_delay_exponent: 0,
+        max_ack_delay: 0,
+        active_connection_id_limit: 0,
+        max_datagram_frame_size: None,
+        disable_active_migration: false,
+        grease_quic_bit: false,
+    };
+}
+
 impl From<&TransportParams> for PeerParams {
     fn from(p: &TransportParams) -> PeerParams {
         PeerParams {
@@ -509,7 +533,10 @@ fn noise_of_thread() -> u8 {
 /// The `ack_delay_exponent` we announce.
 const ACK_DELAY_EXPONENT: u64 = 3;
 
-#[derive(Debug)]
+/// What was in the packets in flight, by their tokens.
+type Records = HashMap<u32, Vec<Retx>, BuildHasherDefault<IdHasher>>;
+
+#[derive(Debug, Default)]
 struct StreamState {
     send: Option<Send>,
     recv: Option<Recv>,
@@ -598,12 +625,17 @@ pub struct Connection {
     version: u32,
     hs: Handshake,
     spaces: Spaces,
-    keys: [Option<Keys>; 3],
+    keys: [Option<SpaceKeys>; 3],
     /// 1-RTT secrets the next key updates derive from.
     next_secrets: Option<Secrets>,
     /// The keys of the next key phase, for the peer's update: ready from
     /// the packet [`NEXT_KEYS_AT`] on, made when first wanted before that.
+    /// With `keys` while those are [`SpaceKeys::Again`] and were put away
+    /// with them; `raw_keys` always is then.
     next_keys: Option<PacketKeySet>,
+    /// Server: what the 1-RTT keys above were made of, to put them away at
+    /// rest ([`Connection::rest`]).
+    raw_keys: Option<Box<Raw>>,
     /// The peer's previous key, for packets reordered across an update.
     prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
     key_phase: bool,
@@ -656,13 +688,13 @@ pub struct Connection {
     remote_cid: ConnectionId,
     /// Our connection IDs by sequence number (0 is `local_cid`), the next
     /// number, and those to announce (RFC 9000, 5.1).
-    local_cids: BTreeMap<u64, (ConnectionId, [u8; 16])>,
+    local_cids: Issued<[u8; 16]>,
     next_local_seq: u64,
     new_cids_due: Vec<u64>,
     /// The peer's connection IDs by sequence number, with their stateless
     /// reset tokens; the one we send to, the peer's retire_prior_to, and
     /// those to retire.
-    remote_cids: BTreeMap<u64, (ConnectionId, Option<[u8; 16]>)>,
+    remote_cids: Issued<Option<[u8; 16]>>,
     remote_seq: u64,
     /// The reset token of the ID we send to (`remote_cids[remote_seq]`),
     /// looked at for every datagram.
@@ -698,7 +730,7 @@ pub struct Connection {
     bidi: Limits,
     uni: Limits,
     flow: ConnFlow,
-    retx: HashMap<u32, Vec<Retx>, BuildHasherDefault<IdHasher>>,
+    retx: Records,
     /// Emptied record lists, for the next packets.
     retx_spare: Vec<Vec<Retx>>,
     next_token: u32,
@@ -930,7 +962,7 @@ pub(super) fn write_refusal(
         tag,
     )?;
     let keys = initial_keys(dcid, rustls::Side::Server).local;
-    packet::seal(out.get_mut(..end)?, pn_offset, 0, &keys).ok()?;
+    packet::seal(out.get_mut(..end)?, pn_offset, 0, keys::pair(&keys)).ok()?;
     Some(end)
 }
 
@@ -953,17 +985,6 @@ fn reset_token(config: &Config, cid: &[u8]) -> [u8; 16] {
 /// token compared faster when more of it matches leaks it).
 fn same_token(a: &[u8; 16], b: &[u8]) -> bool {
     b.len() == 16 && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// The keys of the next key phase, made from `secrets` if they are not yet.
-fn made<'a>(
-    keys: &'a mut Option<PacketKeySet>,
-    secrets: &mut Option<Secrets>,
-) -> Option<&'a PacketKeySet> {
-    if keys.is_none() {
-        *keys = Some(secrets.as_mut()?.next_packet_keys());
-    }
-    keys.as_ref()
 }
 
 fn initial_keys(dcid: &[u8], side: rustls::Side) -> Keys {
@@ -1016,15 +1037,36 @@ impl Connection {
             Initiator::Client => rustls::Side::Client,
             Initiator::Server => rustls::Side::Server,
         };
-        let initial = initial_keys(&original_dcid, rustls_side);
+        let mut c = Self::blank(side, config, hs, local_cid, remote_cid, original_dcid, now);
+        c.keys[0] = Some(SpaceKeys::Made(initial_keys(&original_dcid, rustls_side)));
+        c.local_cids.insert(0, local_cid, reset_token);
+        c.next_local_seq = 1;
+        c
+    }
+
+    /// A connection with every field as it starts, and no keys.
+    fn blank(
+        side: Initiator,
+        config: Rc<Config>,
+        hs: Handshake,
+        local_cid: ConnectionId,
+        remote_cid: ConnectionId,
+        original_dcid: ConnectionId,
+        now: Instant,
+    ) -> Connection {
         Connection {
             side,
             version: packet::V1,
+            spaces: if hs.settled() {
+                Spaces::late()
+            } else {
+                Spaces::default()
+            },
             hs,
-            spaces: Spaces::default(),
-            keys: [Some(initial), None, None],
+            keys: [None, None, None],
             next_secrets: None,
             next_keys: None,
+            raw_keys: None,
             prev_remote: None,
             key_phase: false,
             key_updates: 0,
@@ -1050,10 +1092,10 @@ impl Connection {
             remembered: None,
             local_cid,
             remote_cid,
-            local_cids: BTreeMap::from([(0, (local_cid, reset_token))]),
-            next_local_seq: 1,
+            local_cids: Issued::default(),
+            next_local_seq: 0,
             new_cids_due: Vec::new(),
-            remote_cids: BTreeMap::new(),
+            remote_cids: Issued::default(),
             remote_seq: 0,
             remote_token: None,
             probed: Vec::new(),
@@ -1367,7 +1409,7 @@ impl Connection {
         self.token = h.token.to_vec();
         self.retry_scid = Some(p.scid);
         self.remote_cid = p.scid;
-        self.keys[0] = Some(initial_keys(&p.scid, rustls::Side::Client));
+        self.keys[0] = Some(SpaceKeys::Made(initial_keys(&p.scid, rustls::Side::Client)));
         // What went out under the old keys goes again under the new ones,
         // and so does the early data, which the server dropped with the
         // Initial (RFC 9000, 17.2.5.3); the timers and congestion control
@@ -1536,6 +1578,8 @@ impl Connection {
     /// in its IP header (`None` for Not-ECT, or where the socket does not
     /// say). It is decrypted in place.
     pub fn handle_ecn(&mut self, now: Instant, datagram: &mut [u8], ecn: Option<EcnCodepoint>) {
+        #[cfg(test)]
+        self.nap();
         self.rx_ecn = ecn;
         self.handle_datagram(now, datagram);
         self.rx_ecn = None;
@@ -1556,6 +1600,8 @@ impl Connection {
         datagram: &mut [u8],
         ecn: Option<EcnCodepoint>,
     ) {
+        #[cfg(test)]
+        self.nap();
         match self.remote {
             None => self.remote = Some(from),
             Some(r) if r != from => {
@@ -1688,11 +1734,7 @@ impl Connection {
                 .peer_params
                 .as_ref()
                 .is_some_and(|p| !p.disable_active_migration)
-            || self
-                .remote_cids
-                .range(self.remote_seq + 1..)
-                .next()
-                .is_none()
+            || self.remote_cids.after(self.remote_seq).is_none()
         {
             return false;
         }
@@ -1965,7 +2007,7 @@ impl Connection {
     fn spare_cid(&self, to: Option<SocketAddr>) -> Option<(u64, ConnectionId)> {
         let used = |seq| self.probed.iter().find(|p| p.0 == seq).map(|p| p.1);
         let mut unused = None;
-        for (&seq, &(cid, _)) in self.remote_cids.range(self.remote_seq + 1..) {
+        for &(seq, cid, _) in self.remote_cids.iter().filter(|x| x.0 > self.remote_seq) {
             match used(seq) {
                 Some(at) if Some(at) == to => return Some((seq, cid)),
                 None if unused.is_none() => unused = Some((seq, cid)),
@@ -1981,7 +2023,7 @@ impl Connection {
         let (seq, cid) = self.spare_cid(Some(to))?;
         let held = &self.remote_cids;
         self.probed
-            .retain(|p| p.0 != seq && held.contains_key(&p.0));
+            .retain(|p| p.0 != seq && held.get(p.0).is_some());
         self.probed.push((seq, to));
         Some(cid)
     }
@@ -1992,14 +2034,13 @@ impl Connection {
     /// Returns whether there was one.
     #[cold]
     fn switch_remote_cid(&mut self, to: Option<SocketAddr>) -> bool {
-        let any = self.remote_cids.range(self.remote_seq + 1..).next();
-        let any = any.map(|(&seq, &(cid, _))| (seq, cid));
-        let Some((seq, cid)) = self.spare_cid(to).or(any) else {
+        let next = self.remote_cids.after(self.remote_seq);
+        let Some((seq, cid)) = self.spare_cid(to).or(next) else {
             return false;
         };
-        while let Some(old) = self.remote_cids.first_entry().filter(|e| *e.key() < seq) {
-            self.retires_due.push(*old.key());
-            old.remove();
+        while let Some((old, _)) = self.remote_cids.first().filter(|x| x.0 < seq) {
+            self.remote_cids.remove(old);
+            self.retires_due.push(old);
         }
         self.probed.retain(|p| p.0 > seq);
         self.remote_seq = seq;
@@ -2147,7 +2188,7 @@ impl Connection {
 
     /// Keeps [`Connection::peer_reset_token`] the one of the ID in use.
     fn sync_remote_token(&mut self) {
-        self.remote_token = self.remote_cids.get(&self.remote_seq).and_then(|x| x.1);
+        self.remote_token = self.remote_cids.get(self.remote_seq).and_then(|x| x.1);
     }
 
     /// Closes the connection if `datagram`, which nothing could be read
@@ -2193,11 +2234,11 @@ impl Connection {
             return Err(violation("bad connection ID"));
         };
         if self.remote_cids.is_empty() {
-            self.remote_cids.insert(0, (self.remote_cid, None));
+            self.remote_cids.insert(0, self.remote_cid, None);
         }
-        match self.remote_cids.get(&seq) {
+        match self.remote_cids.get(seq) {
             Some((c, tok)) => {
-                if *c != cid || tok.is_some_and(|x| x != *token) {
+                if c != cid || tok.is_some_and(|x| x != *token) {
                     return Err(violation("a connection ID sequence number reused"));
                 }
             }
@@ -2209,19 +2250,19 @@ impl Connection {
                 }
             }
             None => {
-                if self.remote_cids.values().any(|(c, _)| *c == cid) {
+                if self.remote_cids.has(&cid) {
                     return Err(violation("a connection ID issued twice"));
                 }
-                self.remote_cids.insert(seq, (cid, Some(*token)));
+                self.remote_cids.insert(seq, cid, Some(*token));
             }
         }
         if retire_prior_to > self.retire_prior_to {
             self.retire_prior_to = retire_prior_to;
-            while let Some((&s, _)) = self.remote_cids.first_key_value() {
+            while let Some((s, _)) = self.remote_cids.first() {
                 if s >= retire_prior_to {
                     break;
                 }
-                self.remote_cids.remove(&s);
+                self.remote_cids.remove(s);
                 self.retires_due.push(s);
             }
             if self.remote_seq < retire_prior_to {
@@ -2255,17 +2296,17 @@ impl Connection {
         if seq >= self.next_local_seq {
             return Err(violation("RETIRE_CONNECTION_ID for an ID never issued"));
         }
-        let Some(&(cid, _)) = self.local_cids.get(&seq) else {
+        let Some((cid, _)) = self.local_cids.get(seq) else {
             // Retired already.
             return Ok(());
         };
         if cid == self.rx_dcid {
             return Err(violation("RETIRE_CONNECTION_ID for the ID it came to"));
         }
-        self.local_cids.remove(&seq);
+        self.local_cids.remove(seq);
         self.new_cids_due.retain(|&s| s != seq);
         if cid == self.local_cid {
-            if let Some((_, &(c, _))) = self.local_cids.first_key_value() {
+            if let Some((_, c)) = self.local_cids.first() {
                 self.local_cid = c;
             }
         }
@@ -2336,16 +2377,13 @@ impl Connection {
     /// peer may address us by it too. It must be as long as the others and
     /// new; returns whether it was taken.
     pub fn add_cid(&mut self, cid: ConnectionId) -> bool {
-        if cid.len() != self.local_cid.len()
-            || cid.is_empty()
-            || self.local_cids.values().any(|(c, _)| *c == cid)
-        {
+        if cid.len() != self.local_cid.len() || cid.is_empty() || self.local_cids.has(&cid) {
             return false;
         }
         let seq = self.next_local_seq;
         self.next_local_seq += 1;
         let token = reset_token(&self.config, &cid);
-        self.local_cids.insert(seq, (cid, token));
+        self.local_cids.insert(seq, cid, token);
         self.new_cids_due.push(seq);
         true
     }
@@ -2358,7 +2396,7 @@ impl Connection {
 
     /// The connection IDs the peer may address us by.
     pub fn local_cids(&self) -> impl Iterator<Item = &ConnectionId> {
-        self.local_cids.values().map(|(c, _)| c)
+        self.local_cids.iter().map(|(_, c, _)| c)
     }
 
     fn parse(buf: &[u8], cid_len: usize) -> Option<Parsed> {
@@ -2408,7 +2446,7 @@ impl Connection {
             && !(self.side == Initiator::Server
                 && (space == SpaceId::Initial || zero)
                 && p.dcid == self.original_dcid)
-            && !(p.kind == Kind::Short && self.local_cids.values().any(|(c, _)| *c == p.dcid))
+            && !(p.kind == Kind::Short && self.local_cids.has(&p.dcid))
         {
             return Ok(());
         }
@@ -2441,7 +2479,7 @@ impl Connection {
             let Some(z) = &self.zero_rtt else {
                 return Ok(());
             };
-            (z.header.as_ref(), z.packet.as_ref())
+            keys::pair(z)
         } else {
             let Some(keys) = &self.keys[i] else {
                 // Keys not there yet (a reordered Handshake packet) or
@@ -2457,7 +2495,7 @@ impl Connection {
                 }
                 return Ok(());
             };
-            (keys.remote.header.as_ref(), keys.remote.packet.as_ref())
+            keys.remote()
         };
         let header = packet::Header {
             kind: p.kind,
@@ -2490,15 +2528,17 @@ impl Connection {
             current
         } else if let (false, Some(prev)) = (newer, &self.prev_remote) {
             prev.as_ref()
-        } else if let Some(next) = made(&mut self.next_keys, &mut self.next_secrets) {
+        } else {
             // An old number whose key is gone goes this way as well: that
             // the packet was not even tried would show in the time it
             // takes, and with it the key phase bit under the header
             // protection (RFC 9001, 9.5).
+            self.make_next_keys();
+            let Some(next) = self.next_remote() else {
+                return Ok(());
+            };
             update = true;
-            next.remote.as_ref()
-        } else {
-            return Ok(());
+            next
         };
         let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
             // Not authenticated: dropped without a word (RFC 9000, 12.2),
@@ -2551,7 +2591,7 @@ impl Connection {
                 self.phase_first_received = Some(pn);
             }
             if pn >= NEXT_KEYS_AT {
-                made(&mut self.next_keys, &mut self.next_secrets);
+                self.make_next_keys();
             }
             // The client has its 1-RTT keys: no more 0-RTT but what the
             // network held back.
@@ -3167,7 +3207,7 @@ impl Connection {
             }
             Retx::MtuProbe(size) => self.mtu.on_probe_lost(size),
             Retx::NewCid(seq) => {
-                if self.local_cids.contains_key(&seq) && !self.new_cids_due.contains(&seq) {
+                if self.local_cids.get(seq).is_some() && !self.new_cids_due.contains(&seq) {
                     self.new_cids_due.push(seq);
                 }
             }
@@ -3542,14 +3582,15 @@ impl Connection {
         }
         while let Some(e) = self.hs.poll_event() {
             match e {
-                TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(keys),
-                TlsEvent::OneRttKeys { keys, next } => {
+                TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(SpaceKeys::Made(keys)),
+                TlsEvent::OneRttKeys { keys, next, raw } => {
                     self.aead_limits = (
                         keys.local.packet.confidentiality_limit(),
                         keys.remote.packet.integrity_limit(),
                     );
-                    self.keys[2] = Some(keys);
+                    self.keys[2] = Some(SpaceKeys::Made(keys));
                     self.spaces[2].skip_numbers();
+                    self.raw_keys = raw;
                     self.next_secrets = Some(next);
                     if !server {
                         if let Some(params) = self.hs.peer_params() {
@@ -3698,11 +3739,11 @@ impl Connection {
             // The one ID there will be, and it has a token too.
             self.remote_token = token;
         } else {
-            self.remote_cids.insert(0, (self.remote_cid, token));
+            self.remote_cids.insert(0, self.remote_cid, token);
             // The ID that comes with a preferred address is the second one
             // (RFC 9000, 5.1.1), whether we ever go to that address or not.
             if let Some(a) = p.preferred_address.as_ref() {
-                self.remote_cids.insert(1, (a.cid, Some(a.reset_token)));
+                self.remote_cids.insert(1, a.cid, Some(a.reset_token));
             }
             self.sync_remote_token();
         }
@@ -3751,12 +3792,61 @@ impl Connection {
         self.zero_rtt_until = None;
     }
 
+    /// The peer's key of the next key phase, if it is made.
+    fn next_remote(&self) -> Option<&dyn rustls::quic::PacketKey> {
+        if let Some(next) = &self.next_keys {
+            return Some(&*next.remote);
+        }
+        match &self.keys[2] {
+            Some(SpaceKeys::Again(keys)) => keys.next_remote(),
+            _ => None,
+        }
+    }
+
+    /// Has the keys of the next key phase made, if they are not yet.
+    #[inline]
+    fn make_next_keys(&mut self) {
+        if self.next_remote().is_none() {
+            self.next_keys_made();
+        }
+    }
+
+    #[cold]
+    fn next_keys_made(&mut self) {
+        let Some(secrets) = &mut self.next_secrets else {
+            return;
+        };
+        let next = secrets.next_packet_keys();
+        let raw = match &mut self.keys[2] {
+            Some(SpaceKeys::Again(keys)) => Some(keys.raw_mut()),
+            _ => self.raw_keys.as_deref_mut(),
+        };
+        Raw::next_made(raw, &next);
+        self.next_keys = Some(next);
+    }
+
+    /// 1-RTT keys made again after a rest, as they were before the first:
+    /// each on its own, and those of the next key phase in `next_keys`.
+    fn keys_apart(&mut self) {
+        if let Some(SpaceKeys::Again(_)) = &self.keys[2] {
+            if let Some(SpaceKeys::Again(keys)) = self.keys[2].take() {
+                let (keys, next, raw) = keys.apart();
+                self.keys[2] = Some(SpaceKeys::Made(keys));
+                self.raw_keys = Some(raw);
+                self.next_keys = next.or(self.next_keys.take());
+            }
+        }
+    }
+
     /// Moves to the next key phase (RFC 9001, 6), ours or the peer's: both
     /// directions take the next keys, the peer's old key stays for a while
     /// (`prev_remote_until`), for packets it sent before it followed.
     fn update_keys(&mut self) {
-        made(&mut self.next_keys, &mut self.next_secrets);
-        let (Some(next), Some(keys)) = (self.next_keys.take(), self.keys[2].as_mut()) else {
+        self.make_next_keys();
+        self.keys_apart();
+        let (Some(next), Some(SpaceKeys::Made(keys))) =
+            (self.next_keys.take(), self.keys[2].as_mut())
+        else {
             return;
         };
         let old = std::mem::replace(&mut keys.remote.packet, next.remote);
@@ -3765,7 +3855,10 @@ impl Connection {
         self.prev_remote_until = None;
         self.key_phase = !self.key_phase;
         self.key_updates += 1;
-        made(&mut self.next_keys, &mut self.next_secrets);
+        if let Some(raw) = &mut self.raw_keys {
+            raw.update();
+        }
+        self.make_next_keys();
         self.phase_first_sent = None;
         self.phase_acked = false;
         self.phase_sent = 0;
@@ -4331,6 +4424,8 @@ impl Connection {
     }
 
     pub fn on_timeout(&mut self, now: Instant) {
+        #[cfg(test)]
+        self.nap();
         match self.state {
             State::Closed => {}
             State::Draining | State::Closing => {
@@ -4407,6 +4502,8 @@ impl Connection {
     /// sends with this, as PATH_RESPONSEs may go to other addresses than
     /// the path's.
     pub fn poll_transmit_to(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
+        #[cfg(test)]
+        self.nap();
         let Some(t) = self.next_transmit(now, out) else {
             self.shed();
             return None;
@@ -5248,9 +5345,9 @@ impl Connection {
         }
         let total = w + tag;
         let keys = if zero {
-            self.zero_rtt.as_ref()?
+            keys::pair(self.zero_rtt.as_ref()?)
         } else {
-            &self.keys[i].as_ref()?.local
+            self.keys[i].as_ref()?.local()
         };
         packet::seal(&mut out[..total], pn_offset, pn, keys).ok()?;
         let token = self.next_token;
@@ -5455,15 +5552,15 @@ impl Connection {
         if !(self.new_cids_due.is_empty() && self.retires_due.is_empty()) && self.keys[2].is_some()
         {
             while let Some(&seq) = self.new_cids_due.last() {
-                let Some((cid, token)) = self.local_cids.get(&seq) else {
+                let Some((cid, token)) = self.local_cids.get(seq) else {
                     self.new_cids_due.pop();
                     continue;
                 };
                 let f = Frame::NewConnectionId {
                     seq,
                     retire_prior_to: 0,
-                    cid,
-                    reset_token: token,
+                    cid: &cid,
+                    reset_token: &token,
                 };
                 if !put(&mut w, f) {
                     break;
@@ -5733,6 +5830,7 @@ pub(crate) mod tests {
     mod loss;
     mod memory;
     mod reorder;
+    mod rest;
     mod rfc;
     mod rfc9000;
     pub(crate) mod strangers;
@@ -6585,7 +6683,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         ack[end..end + 5].copy_from_slice(&[ty::ACK as u8, 0, 0, 0, 0]);
-        packet::seal(&mut ack, pn_offset, 0, &keys.local).unwrap();
+        packet::seal(&mut ack, pn_offset, 0, keys::pair(&keys.local)).unwrap();
         let opened = client.opened;
         client.handle(now, &mut ack);
         assert_eq!(client.opened, opened + 1);
@@ -7415,7 +7513,7 @@ pub(crate) mod tests {
         // The server asks for everything below sequence number 2 back (as
         // a NEW_CONNECTION_ID for 3 again, retire_prior_to raised): the
         // client moves to the server's ID 2 and retires 0 and 1.
-        let (c3, t3) = p.client.remote_cids[&3];
+        let (c3, t3) = p.client.remote_cids.get(3).unwrap();
         p.client
             .handle_frame(p.now, SpaceId::Data, new_cid_frame(3, 2, &c3, &t3.unwrap()))
             .unwrap();
@@ -7440,7 +7538,7 @@ pub(crate) mod tests {
         assert!(p.server.add_cid(cid(23)));
         assert!(p.server.add_cid(cid(24)));
         p.run(|_, _| {});
-        let seqs: Vec<u64> = p.client.remote_cids.keys().copied().collect();
+        let seqs: Vec<u64> = p.client.remote_cids.iter().map(|x| x.0).collect();
         assert_eq!(seqs, [2, 3, 4, 5]);
         // A stream still echoes over the new IDs.
         let id = p.client.open(Dir::Bi).unwrap();

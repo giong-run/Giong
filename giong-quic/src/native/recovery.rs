@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use super::frame::{Ack, Ecn};
+use super::pack::Pack;
 use super::space::SpaceId;
 
 /// RFC 9002's kInitialRtt: the RTT assumed before the first sample.
@@ -52,6 +53,23 @@ impl Default for Rtt {
 }
 
 impl Rtt {
+    /// For a connection at rest ([`super::pack`]), as every `pack` here.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Rtt {
+            latest,
+            smoothed,
+            var,
+            min,
+            first_sample,
+            min_stale,
+        } = self;
+        for d in [latest, smoothed, var, min] {
+            p.duration(d);
+        }
+        p.option_instant(first_sample);
+        p.flags([min_stale]);
+    }
+
     /// Takes a sample (RFC 9002, 5.3). `ack_delay` is the peer's, already
     /// decoded (zero for Initial and Handshake packets): clamped to the
     /// peer's `max_ack_delay` once the handshake is confirmed, taken as is
@@ -157,6 +175,25 @@ const CSS_GROWTH_DIVISOR: u64 = 4;
 const CSS_ROUNDS: u32 = 5;
 
 impl HyStart {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let HyStart {
+            round_end,
+            last_min,
+            min,
+            samples,
+            css,
+        } = self;
+        p.u64(round_end);
+        for v in [last_min, min] {
+            p.option(v, Duration::ZERO, Pack::duration);
+        }
+        p.u32(samples);
+        p.option(css, (Duration::ZERO, 0), |p, (at, rounds)| {
+            p.duration(at);
+            p.u32(rounds);
+        });
+    }
+
     fn new() -> HyStart {
         HyStart {
             round_end: 0,
@@ -227,6 +264,20 @@ pub struct NewReno {
 }
 
 impl NewReno {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let NewReno {
+            max_datagram,
+            window,
+            ssthresh,
+            hystart,
+            acked_in_ca,
+            recovery_start,
+        } = self;
+        p.u64s([max_datagram, window, ssthresh, acked_in_ca]);
+        p.option_instant(recovery_start);
+        hystart.pack(p);
+    }
+
     pub fn new(max_datagram: usize) -> NewReno {
         let max_datagram = max_datagram as u64;
         NewReno {
@@ -347,6 +398,31 @@ const CUBIC_C: f64 = 0.4;
 const CUBIC_BETA: f64 = 0.7;
 
 impl Cubic {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let Cubic {
+            max_datagram,
+            window,
+            ssthresh,
+            hystart,
+            recovery_start,
+            w_max,
+            k,
+            epoch,
+            idle_since,
+            w_est,
+            w_prior,
+        } = self;
+        p.u64s([max_datagram, window, ssthresh]);
+        hystart.pack(p);
+        for at in [recovery_start, epoch, idle_since] {
+            p.option_instant(at);
+        }
+        p.duration(k);
+        for w in [w_max, w_est, w_prior] {
+            p.f64(w);
+        }
+    }
+
     pub fn new(max_datagram: usize) -> Cubic {
         let max_datagram = max_datagram as u64;
         Cubic {
@@ -522,6 +598,14 @@ pub enum Controller {
 }
 
 impl Controller {
+    /// The kind stays the connection's configured one.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        match self {
+            Controller::Cubic(c) => c.pack(p),
+            Controller::NewReno(c) => c.pack(p),
+        }
+    }
+
     pub fn new(kind: Congestion, max_datagram: usize) -> Controller {
         match kind {
             Congestion::Cubic => Controller::Cubic(Cubic::new(max_datagram)),
@@ -643,6 +727,22 @@ struct Undo {
 }
 
 impl Reordering {
+    /// Whether the last reduction stands from `now` on.
+    pub fn is_settled(&self, now: Instant) -> bool {
+        self.undo.as_ref().is_none_or(|u| now > u.until)
+    }
+
+    #[cfg(test)]
+    pub fn may_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    /// That of a connection at rest ([`Reordering::is_settled`]).
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Reordering { patience, undo: _ } = self;
+        p.u32(patience);
+    }
+
     /// kPacketThreshold on this path: 3, 12, 48 or 192.
     pub fn packet_threshold(&self) -> u64 {
         PACKET_THRESHOLD << (2 * self.patience)
@@ -747,6 +847,12 @@ pub const PACING_MAX_BURST: u64 = 256;
 const PACING_MIN_RTT: Duration = Duration::from_micros(1);
 
 impl Pacer {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Pacer { tokens, last } = self;
+        p.u64(tokens);
+        p.option_instant(last);
+    }
+
     pub fn new() -> Pacer {
         Pacer {
             tokens: 0,
@@ -914,6 +1020,31 @@ pub struct EcnValidation {
 }
 
 impl EcnValidation {
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let EcnValidation {
+            phase,
+            tested,
+            unvalidated,
+            unvalidated_lost,
+            sent,
+            reported,
+        } = self;
+        const PHASES: [EcnPhase; 4] = [
+            EcnPhase::Testing,
+            EcnPhase::Unknown,
+            EcnPhase::Capable,
+            EcnPhase::Failed,
+        ];
+        let mut at = PHASES.iter().position(|x| x == phase).expect("one of them");
+        p.count(&mut at);
+        *phase = PHASES[at];
+        p.u32(tested);
+        p.u64s([unvalidated, unvalidated_lost]);
+        for (sent, Ecn { ect0, ect1, ce }) in sent.iter_mut().zip(reported) {
+            p.u64s([sent, ect0, ect1, ce]);
+        }
+    }
+
     pub fn new(enabled: bool) -> EcnValidation {
         EcnValidation {
             phase: if enabled {

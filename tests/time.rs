@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use giong::time::{sleep, sleep_until, timeout, Alarm, Elapsed, Rang};
@@ -273,6 +274,22 @@ fn an_alarm_goes_off_at_its_deadline() {
 /// in few of them.
 #[test]
 fn alarms_that_can_wait_go_off_together() {
+    go_off_together(Alarm::ABOUT, |alarm, deadline, cx| {
+        alarm.poll_until_about(deadline, cx)
+    });
+    // 40 ms: steps of 34, the power of two of nanoseconds below.
+    const LATE: Duration = Duration::from_millis(40);
+    go_off_together(Duration::from_nanos(1 << 25), |alarm, deadline, cx| {
+        alarm.poll_until_within(deadline, LATE, cx)
+    });
+    go_off_together(Duration::from_millis(1), |alarm, deadline, cx| {
+        alarm.poll_until_within(deadline, Duration::ZERO, cx)
+    });
+}
+
+/// 64 tasks wait for as many milliseconds with `poll`, whose alarms go off at
+/// the end of steps of `step`.
+fn go_off_together(step: Duration, poll: fn(&mut Alarm, Instant, &mut Context<'_>) -> Poll<Rang>) {
     const ALARMS: u32 = 64;
     let turns = giong::block_on(async {
         let start = Instant::now() + Duration::from_millis(20);
@@ -281,7 +298,7 @@ fn alarms_that_can_wait_go_off_together() {
             let deadline = start + Duration::from_millis(ms.into());
             tasks.push(giong::spawn(async move {
                 let mut alarm = Alarm::new();
-                let rang = poll_fn(|cx| alarm.poll_until_about(deadline, cx)).await;
+                let rang = poll_fn(|cx| poll(&mut alarm, deadline, cx)).await;
                 assert_eq!(rang, Rang::Deadline);
                 assert!(Instant::now() >= deadline);
                 // The same for all that went off in one turn of the worker.
@@ -296,7 +313,7 @@ fn alarms_that_can_wait_go_off_together() {
         turns
     });
     // 64 ms are cut in four steps of 17, or five with those at the ends.
-    let steps = 64 / Alarm::ABOUT.as_millis() + 2;
+    let steps = 64 / step.as_millis() + 2;
     assert!(turns.len() as u128 <= steps, "{} times", turns.len());
 }
 

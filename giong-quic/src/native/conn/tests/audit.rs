@@ -91,15 +91,14 @@ impl Connection {
             })?;
         }
         if !self.remote_cids.is_empty() {
-            let used = self.remote_cids.get(&self.remote_seq).map(|c| c.0);
+            let used = self.remote_cids.get(self.remote_seq).map(|c| c.0);
             check(used == Some(self.remote_cid), || {
                 format!("sends to {:?}, not one held", self.remote_cid)
             })?;
         }
-        check(
-            self.local_cids.values().any(|(c, _)| *c == self.local_cid),
-            || "its own ID is not one of its IDs".to_string(),
-        )
+        check(self.local_cids.has(&self.local_cid), || {
+            "its own ID is not one of its IDs".to_string()
+        })
     }
 
     /// Whether something was sent that an ACK or a timer has yet to settle.

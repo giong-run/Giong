@@ -9,12 +9,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
+use giong::release_free_memory;
+use giong::shelf::{Rack, Spares, Spot};
+
 use super::cid::{self, ConnectionId, Entropy};
-use super::conn::{self, Config, Connection, Event, TransportError, MIN_INITIAL};
+use super::conn::{self, Config, Connection, Cupboard, Event, Rest, TransportError, MIN_INITIAL};
 use super::frame::code;
 use super::packet::{self, Kind};
 use super::random;
@@ -113,6 +118,167 @@ struct Slot {
     tokens_for: Option<std::net::IpAddr>,
     /// Something happened to it since [`Endpoint::after`] last looked.
     touched: bool,
+    /// Its use since the last look at it is noted in [`Watch::seen`]. Here,
+    /// next to what every use of it reads.
+    noted: bool,
+}
+
+/// A slot's connection, as it is held.
+enum Held {
+    Awake(Box<Slot>),
+    /// Silent and put away ([`Endpoint::rest_silent`]).
+    Resting(Spot),
+}
+
+/// What the connections at rest keep, theirs next to each other's: a block of
+/// its own for each would keep the page it lies in from what the connection
+/// freed around it.
+#[derive(Default)]
+struct Rests {
+    slots: Rack<Resting>,
+    cupboard: Cupboard,
+    /// The blocks they left.
+    spares: Spares<Slot>,
+    /// Connections put away, whose blocks went to the allocator, since it was
+    /// last asked to give free memory back.
+    unreleased: usize,
+}
+
+impl Rests {
+    /// Asks for it, unless it is too little yet (`all`: every connection is at
+    /// rest) or it was asked just before, for whatever reason: then again
+    /// after the next look.
+    fn release(&mut self, all: bool) {
+        let due = self.unreleased >= RELEASE_AFTER || (all && self.unreleased > 0);
+        if due && release_free_memory() {
+            self.unreleased = 0;
+        }
+    }
+
+    /// After a look: keeps the blocks that connections coming back took since
+    /// the last one, for as many to come, and no more.
+    fn settle(&mut self) {
+        self.unreleased += self.spares.settle();
+        self.cupboard.settle();
+    }
+
+    /// Whether no memory is left to give back.
+    fn is_done(&self) -> bool {
+        self.unreleased == 0 && self.spares.is_empty()
+    }
+
+    fn wake(&mut self, at: Spot) -> Box<Slot> {
+        let rest = self.slots.take(at);
+        self.spares.boxed(Slot {
+            conn: rest.conn.wake(&mut self.cupboard),
+            unaccepted: false,
+            initial: rest.initial,
+            late: rest.initial.is_some(),
+            token: rest.token,
+            tokens_for: rest.tokens_for,
+            touched: true,
+            noted: true,
+        })
+    }
+}
+
+/// The connections that are not at rest, watched for silence.
+#[derive(Default)]
+struct Watch {
+    /// Their slots; one whose connection went, or cannot rest yet, leaves
+    /// when it is looked at.
+    slots: Vec<usize>,
+    /// By slot.
+    seen: Vec<Seen>,
+    /// When they are looked at next, and how many are left of this round.
+    next: Option<Instant>,
+    left: usize,
+    /// What the times in `seen` count from.
+    since: Option<Instant>,
+}
+
+/// What is known of the use of a slot's connection.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// It is in [`Watch::slots`].
+    listed: bool,
+    /// Used since it was last looked at.
+    used: bool,
+    /// It was brought back soon after it was put away ([`SOON`]).
+    patient: bool,
+    /// The looks that must still find it silent.
+    looks: u8,
+    /// When it was put away, in seconds, until the first look after its
+    /// return.
+    rested: Option<NonZeroU32>,
+}
+
+impl Watch {
+    /// The connection in `slot` is used. Not said for every use of it: see
+    /// [`Slot::noted`].
+    #[cold]
+    fn used(&mut self, slot: usize) {
+        if self.seen.len() <= slot {
+            self.seen.resize(slot + 1, Seen::default());
+        }
+        let s = &mut self.seen[slot];
+        s.used = true;
+        if !std::mem::replace(&mut s.listed, true) {
+            self.slots.push(slot);
+        }
+    }
+
+    /// A new connection in `slot`, of which nothing is known.
+    fn begins(&mut self, slot: usize) {
+        self.used(slot);
+        let s = &mut self.seen[slot];
+        (s.patient, s.rested) = (false, None);
+    }
+
+    /// Looks at the connection in `slot`: whether it was silent for long
+    /// enough. `now` in seconds. Its next use is to be noted again.
+    fn look(&mut self, slot: usize, now: NonZeroU32) -> bool {
+        let s = &mut self.seen[slot];
+        if std::mem::take(&mut s.used) {
+            if let Some(rested) = s.rested.take() {
+                s.patient = now.get().saturating_sub(rested.get()) < SOON;
+            }
+            s.looks = if s.patient { PATIENCE } else { 1 };
+            return false;
+        }
+        s.looks -= 1;
+        s.looks == 0
+    }
+}
+
+/// How often the connections are looked at for silence: one that was not
+/// used between two looks is put away, so after one to two of these. As
+/// long as giong-http waits before it parks a connection.
+pub const REST_EVERY: Duration = Duration::from_secs(1);
+
+/// A connection brought back within so many seconds of being put away is
+/// one with a request every few seconds, which would pay for a rest and a
+/// return with each: from then on it is put away only after so many silent
+/// looks, until it stays away for longer. As giong-http parks connections.
+const SOON: u32 = 8;
+const PATIENCE: u8 = 10;
+
+/// The connections put away at a time, and the pause before the next ones,
+/// so that thousands that fall silent together (each takes some
+/// microseconds) hold up no one else.
+const REST_BATCH: usize = 32;
+/// So many connections put away ask for the memory they freed to go back to
+/// the system; fewer do once every connection is at rest.
+const RELEASE_AFTER: usize = 64;
+const REST_PAUSE: Duration = Duration::from_millis(1);
+
+/// What of a [`Slot`] a connection at rest keeps: it was accepted, so
+/// `unaccepted` is not set, and `initial`, if it still is, is `late`.
+struct Resting {
+    conn: Rest,
+    initial: Option<ConnectionId>,
+    token: Option<[u8; 16]>,
+    tokens_for: Option<std::net::IpAddr>,
 }
 
 /// Slots by connection IDs of our own.
@@ -122,7 +288,9 @@ pub struct Endpoint {
     config: EndpointConfig,
     /// `config.conn`, as its connections share it.
     conn_config: Rc<Config>,
-    slots: Vec<Option<Box<Slot>>>,
+    slots: Vec<Option<Held>>,
+    rests: Rests,
+    watch: Watch,
     free: Vec<usize>,
     /// Every connection ID of ours a peer may address, to its slot. Only
     /// IDs drawn here are put in, so nobody picks them to collide, and
@@ -204,6 +372,41 @@ impl Bound {
     }
 }
 
+/// The connection in `slot`, brought back if it is at rest. That it is used
+/// is for the caller to say ([`note`]).
+#[inline]
+fn awake<'a>(
+    slots: &'a mut [Option<Held>],
+    rests: &mut Rests,
+    watch: &mut Watch,
+    slot: usize,
+) -> Option<&'a mut Slot> {
+    if matches!(slots[slot], Some(Held::Resting(_))) {
+        wake(&mut slots[slot], rests);
+        watch.used(slot);
+    }
+    match slots[slot].as_mut()? {
+        Held::Awake(s) => Some(s),
+        Held::Resting(_) => unreachable!("just woken"),
+    }
+}
+
+/// Notes that the connection of `s`, in `slot`, is used.
+#[inline]
+fn note(s: &mut Slot, watch: &mut Watch, slot: usize) {
+    if !std::mem::replace(&mut s.noted, true) {
+        watch.used(slot);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wake(slot: &mut Option<Held>, rests: &mut Rests) {
+    if let Some(Held::Resting(at)) = slot.take() {
+        *slot = Some(Held::Awake(rests.wake(at)));
+    }
+}
+
 impl Endpoint {
     pub fn new(mut config: EndpointConfig) -> Endpoint {
         config.conn.reset_key = Some(config.reset_key.clone());
@@ -211,6 +414,8 @@ impl Endpoint {
             conn_config: Rc::new(config.conn.clone()),
             config,
             slots: Vec::new(),
+            rests: Rests::default(),
+            watch: Watch::default(),
             free: Vec::new(),
             cids: OwnCids::default(),
             initials: HashMap::new(),
@@ -242,7 +447,7 @@ impl Endpoint {
         initial: Option<ConnectionId>,
     ) -> usize {
         let local = *conn.local_cid();
-        let slot = Box::new(Slot {
+        let slot = Held::Awake(Box::new(Slot {
             conn,
             unaccepted: unaccepted.is_some(),
             initial,
@@ -250,7 +455,8 @@ impl Endpoint {
             token: None,
             tokens_for: None,
             touched: true,
-        });
+            noted: true,
+        }));
         let h = match self.free.pop() {
             Some(h) => {
                 self.slots[h] = Some(slot);
@@ -261,6 +467,7 @@ impl Endpoint {
                 self.slots.len() - 1
             }
         };
+        self.watch.begins(h);
         self.cids.insert(local, h);
         if let Some(i) = initial {
             self.initials.insert(i, h);
@@ -382,7 +589,7 @@ impl Endpoint {
         datagram: &mut [u8],
         ecn: Option<EcnCodepoint>,
     ) -> Received {
-        let Some(s) = self.slots[slot].as_mut() else {
+        let Some(s) = self.slot(slot) else {
             return Received::Dropped;
         };
         s.conn.handle_from(now, from, datagram, ecn);
@@ -477,7 +684,11 @@ impl Endpoint {
         let gives_way = full
             .then(|| {
                 self.unaccepted.gives_way(now, from.ip(), |i| {
-                    let conn = &self.slots[i].as_ref()?.conn;
+                    // None that waits is at rest.
+                    let Some(Held::Awake(s)) = &self.slots[i] else {
+                        return None;
+                    };
+                    let conn = &s.conn;
                     let stage = if conn.has_ended() {
                         Stage::Over
                     } else if conn.is_established() {
@@ -532,8 +743,7 @@ impl Endpoint {
         let slot = self.insert(conn, Some(now), Some(dcid));
         self.after(slot, now);
         if let Some(old) = gives_way {
-            let old_conn = &mut self.slots[old].as_mut().expect("waiting").conn;
-            old_conn.give_up(now);
+            self.conn(old).give_up(now);
             self.accepted(old);
             self.evicted = Some(old);
         }
@@ -554,12 +764,12 @@ impl Endpoint {
     /// counts (RFC 9000, 10.3.1): the peer chose the token, and one that
     /// others' datagrams end in, such as the zeros behind a padded Initial,
     /// would keep them from being heard.
-    fn reset_for(&self, from: SocketAddr, datagram: &[u8]) -> Option<usize> {
+    fn reset_for(&mut self, from: SocketAddr, datagram: &[u8]) -> Option<usize> {
         if datagram.len() < packet::MIN_STATELESS_RESET {
             return None;
         }
         let &slot = self.tokens.get(datagram.last_chunk::<16>()?)?;
-        let conn = &self.slots[slot].as_ref()?.conn;
+        let conn = &self.slot(slot)?.conn;
         (conn.reset_addr() == Some(from)).then_some(slot)
     }
 
@@ -572,7 +782,7 @@ impl Endpoint {
         from: SocketAddr,
         datagram: &mut [u8],
     ) -> Received {
-        match self.slots[slot].as_ref() {
+        match self.slot(slot) {
             // Even if the token is one the connection used until just now:
             // what came for it counts (RFC 9000, 8.1).
             Some(s) if !s.conn.has_ended() => self.deliver(slot, now, from, datagram, None),
@@ -604,22 +814,38 @@ impl Endpoint {
         }
     }
 
+    /// The clients' first Destination Connection IDs whose time is up are no
+    /// longer routed.
+    fn forget_late(&mut self, now: Instant) {
+        while self.late_initials.front().is_some_and(|l| l.0 <= now) {
+            let Some((_, id, slot)) = self.late_initials.pop_front() else {
+                return;
+            };
+            if self.initials.get(&id) == Some(&slot) {
+                self.initials.remove(&id);
+            }
+            let initial = match &mut self.slots[slot] {
+                Some(Held::Awake(s)) => &mut s.initial,
+                Some(Held::Resting(at)) => &mut self.rests.slots.get_mut(at).initial,
+                None => continue,
+            };
+            *initial = initial.filter(|i| *i != id);
+        }
+        // After many handshakes at a time.
+        if self.late_initials.is_empty() && self.late_initials.capacity() > 64 {
+            self.late_initials = VecDeque::new();
+            self.initials.shrink_to_fit();
+        }
+    }
+
     /// After a connection was handled or driven, before it sends: spare
     /// connection IDs
     /// issued (and routed here) as it may take them, and a client whose
     /// handshake is done given its tokens for later connections.
     fn after(&mut self, slot: usize, now: Instant) {
-        while self.late_initials.front().is_some_and(|l| l.0 <= now) {
-            if let Some((_, id, slot)) = self.late_initials.pop_front() {
-                if self.initials.get(&id) == Some(&slot) {
-                    self.initials.remove(&id);
-                }
-                if let Some(s) = self.slots[slot].as_mut() {
-                    s.initial = s.initial.filter(|i| *i != id);
-                }
-            }
-        }
-        if let Some(s) = self.slots[slot].as_mut() {
+        self.forget_late(now);
+        if let Some(s) = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot) {
+            note(s, &mut self.watch, slot);
             if s.unaccepted && s.conn.has_ended() {
                 self.unaccepted.over(slot);
             }
@@ -658,13 +884,17 @@ impl Endpoint {
                     self.tokens.insert(new, slot);
                 }
             }
+            if s.conn.cids_wanted() > 0 {
+                self.issue_cids(slot);
+            }
         }
-        while self.slots[slot]
-            .as_ref()
-            .is_some_and(|s| s.conn.cids_wanted() > 0)
-        {
+    }
+
+    #[cold]
+    fn issue_cids(&mut self, slot: usize) {
+        while self.slot(slot).is_some_and(|s| s.conn.cids_wanted() > 0) {
             let id = self.new_cid();
-            let s = self.slots[slot].as_mut().expect("checked above");
+            let s = self.slot(slot).expect("checked above");
             if !s.conn.add_cid(id) {
                 break;
             }
@@ -672,17 +902,138 @@ impl Endpoint {
         }
     }
 
-    /// The connection in `slot`.
+    #[inline]
+    fn slot(&mut self, slot: usize) -> Option<&mut Slot> {
+        awake(&mut self.slots, &mut self.rests, &mut self.watch, slot)
+    }
+
+    /// Puts away the connections nobody used, here or by a datagram, since
+    /// the last look ([`REST_EVERY`]), each until its next use. Returns when
+    /// to call this again; `None` until a connection is used.
+    pub fn rest_silent(&mut self, now: Instant) -> Option<Instant> {
+        self.forget_late(now);
+        if self.watch.slots.is_empty() && self.rests.is_done() {
+            self.watch.next = None;
+            // Those of one second together.
+            return Some(self.late_initials.front()?.0 + REST_EVERY);
+        }
+        let next = *self.watch.next.get_or_insert(now + REST_EVERY);
+        if now < next {
+            return Some(next);
+        }
+        if self.watch.left == 0 {
+            self.watch.left = self.watch.slots.len();
+        }
+        let since = *self.watch.since.get_or_insert(now);
+        let second = (now - since).as_secs() as u32;
+        let second = NonZeroU32::MIN.saturating_add(second);
+        let mut rested = 0;
+        // From the last one down: what takes the place of one that leaves
+        // was looked at already, or came since.
+        while self.watch.left > 0 && rested < REST_BATCH {
+            self.watch.left -= 1;
+            let slot = self.watch.slots[self.watch.left];
+            if let Some(Held::Awake(s)) = &mut self.slots[slot] {
+                s.noted = false;
+            }
+            if !self.watch.look(slot, second) {
+                continue;
+            }
+            self.watch.slots.swap_remove(self.watch.left);
+            self.watch.seen[slot].listed = false;
+            if self.rest(slot, now) {
+                self.watch.seen[slot].rested = Some(second);
+                rested += 1;
+            }
+        }
+        let wait = if self.watch.left > 0 {
+            REST_PAUSE
+        } else {
+            self.rests.settle();
+            self.rests.release(self.watch.slots.is_empty());
+            REST_EVERY
+        };
+        let more = !self.watch.slots.is_empty() || !self.rests.is_done();
+        self.watch.next = more.then(|| now + wait);
+        let late = self.late_initials.front().map(|l| l.0 + REST_EVERY);
+        self.watch.next.or(late)
+    }
+
+    /// Puts the connection in `slot` away until its next use, if it can be
+    /// ([`Connection::rest`]).
+    fn rest(&mut self, slot: usize, now: Instant) -> bool {
+        let Some(Some(held)) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        let Held::Awake(s) = held else {
+            return false;
+        };
+        if s.unaccepted || (s.initial.is_some() && !s.late) {
+            return false;
+        }
+        let Some(conn) = s.conn.rest(now, &mut self.rests.cupboard) else {
+            return false;
+        };
+        let at = self.rests.slots.put(Resting {
+            conn,
+            initial: s.initial,
+            token: s.token,
+            tokens_for: s.tokens_for,
+        });
+        if let Held::Awake(left) = std::mem::replace(held, Held::Resting(at)) {
+            if !self.rests.spares.keep(left) {
+                self.rests.unreleased += 1;
+            }
+        }
+        true
+    }
+
+    /// Whether the connection in `slot` is put away.
+    pub fn is_resting(&self, slot: usize) -> bool {
+        matches!(self.slots.get(slot), Some(Some(Held::Resting(_))))
+    }
+
+    /// Whether the connection in `slot` is put away with nothing of its keys
+    /// but what they are made of.
+    #[cfg(test)]
+    pub fn keys_away(&self, slot: usize) -> bool {
+        match &self.slots[slot] {
+            Some(Held::Resting(at)) => self.rests.slots.get(at).conn.keys_away(),
+            _ => false,
+        }
+    }
+
+    /// When the connection in `slot` next wants
+    /// [`on_timeout`](Connection::on_timeout), which does not wake it.
+    pub fn next_timeout(&self, slot: usize) -> Option<Instant> {
+        match self.slots[slot].as_ref()? {
+            Held::Awake(s) => s.conn.next_timeout(),
+            Held::Resting(at) => self.rests.slots.get(at).conn.next_timeout(),
+        }
+    }
+
+    /// The connection in `slot`, for the application's use of it.
+    #[inline]
     pub fn conn(&mut self, slot: usize) -> &mut Connection {
-        let s = self.slots[slot].as_mut().expect("a live slot");
+        let s = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot);
+        let s = s.expect("a live slot");
+        note(s, &mut self.watch, slot);
         s.touched = true;
         &mut s.conn
     }
 
+    /// The connection in `slot`, within a turn that has it send
+    /// ([`poll_transmit`](Self::poll_transmit)), which counts as its use.
+    #[inline]
+    pub fn in_turn(&mut self, slot: usize) -> &mut Connection {
+        &mut self.slot(slot).expect("a live slot").conn
+    }
+
     /// The connection's next event; the endpoint stops routing the IDs
     /// the peer retired.
+    #[inline]
     pub fn poll_event(&mut self, slot: usize) -> Option<Event> {
-        let s = self.slots[slot].as_mut()?;
+        let s = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot)?;
         let e = s.conn.poll_event()?;
         if let Event::CidRetired(id) = &e {
             self.cids.remove(id);
@@ -699,15 +1050,15 @@ impl Endpoint {
         out: &mut [u8],
     ) -> Option<super::conn::Transmit> {
         // Once for the datagrams that came and the ones that go together.
-        if std::mem::take(&mut self.slots[slot].as_mut()?.touched) {
+        if std::mem::take(&mut self.slot(slot)?.touched) {
             self.after(slot, now);
         }
-        self.slots[slot].as_mut()?.conn.poll_transmit_to(now, out)
+        self.slot(slot)?.conn.poll_transmit_to(now, out)
     }
 
     /// The application took the server connection in `slot`.
     pub fn accepted(&mut self, slot: usize) {
-        if let Some(s) = self.slots[slot].as_mut() {
+        if let Some(s) = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot) {
             if std::mem::take(&mut s.unaccepted) {
                 self.unaccepted.remove(slot);
             }
@@ -723,8 +1074,10 @@ impl Endpoint {
     /// application let go of it): its IDs are no longer routed, and a
     /// packet that still comes for one draws a stateless reset.
     pub fn remove(&mut self, slot: usize) {
-        let Some(mut s) = self.slots[slot].take() else {
-            return;
+        let mut s = match self.slots[slot].take() {
+            Some(Held::Awake(s)) => s,
+            Some(Held::Resting(at)) => self.rests.wake(at),
+            None => return,
         };
         let forget = |cids: &mut OwnCids, id: &ConnectionId| {
             if cids.get(id) == Some(&slot) {
@@ -788,6 +1141,8 @@ impl Endpoint {
 }
 
 #[cfg(test)]
+use tests::release_free_memory;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::native::conn::Closed;
@@ -795,6 +1150,7 @@ mod tests {
     use crate::native::stream::Dir;
     use crate::native::tls::tests::configs;
     use bytes::Bytes;
+    use std::cell::Cell;
 
     const SERVER_AT: &str = "192.0.2.1:443";
 
@@ -818,12 +1174,20 @@ mod tests {
         pub(crate) fn audit(&self) -> Result<(), String> {
             let slot = |i: usize| self.slots.get(i).and_then(|s| s.as_ref());
             for (id, &i) in &self.cids {
-                if !slot(i).is_some_and(|s| s.conn.local_cids().any(|c| c == id)) {
+                let has = match slot(i) {
+                    Some(Held::Awake(s)) => s.conn.local_cids().any(|c| c == id),
+                    // Not told until it is back.
+                    Some(Held::Resting(_)) => true,
+                    None => false,
+                };
+                if !has {
                     return Err(format!("{id:?} is routed to {i}, which does not have it"));
                 }
             }
             for i in self.slots() {
-                let s = slot(i).expect("a slot in use");
+                let Some(Held::Awake(s)) = slot(i) else {
+                    continue;
+                };
                 for id in s.conn.local_cids() {
                     if self.cids.get(id) != Some(&i) {
                         return Err(format!("{id:?} of {i} is not routed to it"));
@@ -837,7 +1201,7 @@ mod tests {
             }
             let waiting = self
                 .slots()
-                .filter(|&i| slot(i).is_some_and(|s| s.unaccepted));
+                .filter(|&i| matches!(slot(i), Some(Held::Awake(s)) if s.unaccepted));
             let waiting = waiting.count();
             if waiting != self.unaccepted.len() {
                 return Err(format!("{} wait, counted {waiting}", self.unaccepted.len()));
@@ -1000,12 +1364,9 @@ mod tests {
 
         fn established(&mut self, c: usize) -> usize {
             self.run(|n| {
+                let first = n.server.slots().next();
                 n.client.conn(c).is_established()
-                    && n.server.slots().next().is_some_and(|s| {
-                        n.server.slots[s]
-                            .as_ref()
-                            .is_some_and(|x| x.conn.is_established())
-                    })
+                    && first.is_some_and(|s| n.server.conn(s).is_established())
             });
             self.server.slots().next().unwrap()
         }
@@ -1058,6 +1419,462 @@ mod tests {
             self.forget();
             self.answers > before
         }
+    }
+
+    thread_local! {
+        /// How often the memory was asked for, and whether in vain.
+        static RELEASES: Cell<usize> = const { Cell::new(0) };
+        static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn release_free_memory() -> bool {
+        RELEASES.set(RELEASES.get() + 1);
+        !REFUSED.get()
+    }
+
+    impl Net {
+        /// Time passes with nothing on the network: the server looks at its
+        /// connections whenever it asked to. Returns how often it did.
+        fn silence(&mut self, how_long: Duration) -> usize {
+            let end = self.now + how_long;
+            let mut looks = 0;
+            while let Some(next) = self.server.rest_silent(self.now).filter(|t| *t <= end) {
+                assert!(next > self.now, "asked for a look at once");
+                (self.now, looks) = (next, looks + 1);
+            }
+            self.now = end;
+            looks
+        }
+
+        /// A connection with a stream of each side's, both halves used, and
+        /// nothing on its way or waiting for the application.
+        fn settled(&mut self, cc: &Arc<rustls::ClientConfig>) -> (usize, usize, StreamId) {
+            let c = self.connect(cc.clone());
+            self.run(|n| n.client.conn(c).is_established());
+            let id = self.client.conn(c).open(Dir::Bi).unwrap();
+            let s = self.server.slots().last().unwrap();
+            self.server.accepted(s);
+            self.echo(c, s, id, b"hello");
+            let up = self.server.conn(s).open(Dir::Uni).unwrap();
+            assert!(self.server.conn(s).write(up, Bytes::from_static(b"up")));
+            self.quiet(c, s);
+            assert_eq!(&self.client.conn(c).read_chunk(up).unwrap()[..], b"up");
+            self.quiet(c, s);
+            (c, s, id)
+        }
+
+        /// `what` to the server on stream `id`, and back.
+        fn echo(&mut self, c: usize, s: usize, id: StreamId, what: &'static [u8]) {
+            assert!(self.client.conn(c).write(id, Bytes::from_static(what)));
+            let mut back = None;
+            self.run(|n| {
+                events(&mut n.server, s);
+                if let Some(b) = n.server.conn(s).read_chunk(id) {
+                    assert!(n.server.conn(s).write(id, b));
+                }
+                back = back.take().or_else(|| n.client.conn(c).read_chunk(id));
+                back.is_some()
+            });
+            assert_eq!(&back.unwrap()[..], what);
+        }
+
+        /// Runs until neither end waits for the other.
+        fn quiet(&mut self, c: usize, s: usize) {
+            self.run(|n| {
+                events(&mut n.server, s);
+                while n.server.conn(s).accept_stream().is_some() {}
+                events(&mut n.client, c);
+                let now = n.now;
+                n.server.conn(s).can_rest(now)
+            });
+        }
+    }
+
+    use crate::native::stream::StreamId;
+
+    /// A connection is put away once nobody used it between two looks, and
+    /// the next datagram brings it back with its streams, its counts and its
+    /// keys; a look asked for costs nothing while all are away.
+    #[test]
+    fn a_silent_connection_is_put_away_and_the_next_datagram_brings_it_back() {
+        let (mut n, cc) = net(|_| {});
+        let (c, s, id) = n.settled(&cc);
+        let before = n.server.conn(s).stats();
+        n.silence(REST_EVERY);
+        assert!(!n.server.is_resting(s), "used a moment ago");
+        assert!(n.silence(2 * REST_EVERY) <= 2);
+        assert!(n.server.is_resting(s));
+        assert_eq!(n.silence(Duration::from_secs(5)), 0, "nothing to look at");
+        assert!(n.server.next_timeout(s).is_some_and(|t| t > n.now));
+        assert!(n.server.is_resting(s), "asked for its timer in its sleep");
+        n.echo(c, s, id, b"and again");
+        assert!(!n.server.is_resting(s));
+        let after = n.server.conn(s).stats();
+        assert!(after.received_bytes > before.received_bytes);
+        // Back that soon, it is left alone for longer.
+        n.quiet(c, s);
+        n.silence(u32::from(PATIENCE) * REST_EVERY);
+        assert!(!n.server.is_resting(s), "one that comes back often");
+        n.silence(2 * REST_EVERY);
+        assert!(n.server.is_resting(s), "and is put away again");
+        // Until it stays away for a while.
+        n.silence((SOON + 1) * REST_EVERY);
+        n.echo(c, s, id, b"and much later");
+        n.quiet(c, s);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s), "one that is silent for long");
+    }
+
+    /// What was learned of a connection is not held against the next one in
+    /// its slot.
+    #[test]
+    fn a_new_connection_starts_without_a_past() {
+        let (mut n, cc) = net(|_| {});
+        let (c, s, id) = n.settled(&cc);
+        n.silence(3 * REST_EVERY);
+        n.echo(c, s, id, b"soon back");
+        n.quiet(c, s);
+        n.silence(3 * REST_EVERY);
+        assert!(!n.server.is_resting(s));
+        n.forget();
+        let (_, again, _) = n.settled(&cc);
+        assert_eq!(again, s);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+    }
+
+    /// What the connection still has to do keeps it awake: a datagram the
+    /// client has not acknowledged, bytes nobody read.
+    #[test]
+    fn a_connection_that_waits_for_something_is_not_put_away() {
+        let (mut n, cc) = net(|_| {});
+        let (_, s, id) = n.settled(&cc);
+        assert!(n.server.conn(s).write(id, Bytes::from_static(b"lost")));
+        let now = n.now;
+        assert!(!n.server.conn(s).can_rest(now), "bytes to send");
+        let mut buf = vec![0; 65536];
+        while n.server.poll_transmit(s, n.now, &mut buf).is_some() {}
+        assert!(!n.server.conn(s).can_rest(now), "bytes to be acknowledged");
+        n.silence(3 * REST_EVERY);
+        assert!(!n.server.is_resting(s));
+    }
+
+    /// One whose client only shows that it is there is in use as well: put
+    /// away, it would come back for each of its datagrams.
+    #[test]
+    fn a_connection_that_only_hears_from_its_client_is_not_put_away() {
+        let (mut n, cc) = net(|_| {});
+        let config = Config {
+            keep_alive: Some(REST_EVERY * 7 / 10),
+            ..Config::default()
+        };
+        n.client = Endpoint::new(EndpointConfig::new(config, None, 2));
+        let (c, s, _) = n.settled(&cc);
+        let (mut buf, mut answer) = (vec![0; 65536], vec![0; 65536]);
+        for _ in 0..8 {
+            let next = n.client.conn(c).next_timeout().unwrap();
+            assert!(next < n.now + REST_EVERY);
+            n.silence(next - n.now);
+            assert!(!n.server.is_resting(s));
+            n.client.conn(c).on_timeout(n.now);
+            while let Some(t) = n.client.poll_transmit(c, n.now, &mut buf) {
+                n.server
+                    .handle(n.now, n.client_at, &mut buf[..t.len], t.ecn, &mut answer);
+            }
+            // Its acknowledgment, which may wait a little. Not through
+            // `conn`, which would count as a use.
+            n.now = n
+                .server
+                .next_timeout(s)
+                .unwrap()
+                .min(n.now + REST_EVERY / 10);
+            n.server.in_turn(s).on_timeout(n.now);
+            while let Some(t) = n.server.poll_transmit(s, n.now, &mut buf) {
+                let from = at(SERVER_AT);
+                n.client
+                    .handle(n.now, from, &mut buf[..t.len], t.ecn, &mut answer);
+            }
+        }
+        n.silence(2 * REST_EVERY);
+        assert!(n.server.is_resting(s), "silent at last");
+    }
+
+    /// One the application has not taken yet stays for it.
+    #[test]
+    fn a_connection_nobody_accepted_is_not_put_away() {
+        let (mut n, cc) = net(|_| {});
+        let c = n.connect(cc);
+        n.run(|n| n.client.conn(c).is_established());
+        let s = n.server.slots().last().unwrap();
+        n.quiet(c, s);
+        assert_eq!(n.server.unaccepted(), 1);
+        n.silence(3 * REST_EVERY);
+        assert!(!n.server.is_resting(s));
+        // Accepted, and used once.
+        n.server.accepted(s);
+        n.server.conn(s);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+    }
+
+    /// A connection goes to rest while its client's first Initial may still
+    /// come again: it is the connection's until then, and nobody's after,
+    /// with nothing else on the network to say that the time is up.
+    #[test]
+    fn a_late_first_initial_finds_a_connection_at_rest() {
+        for comes_again in [true, false] {
+            let (mut n, cc) = net(|_| {});
+            let c = n.connect(cc);
+            let mut first = vec![0; 65536];
+            let sent = n.client.poll_transmit(c, n.now, &mut first).unwrap();
+            first.truncate(sent.len);
+            let mut out = vec![0; 65536];
+            let mut send_it = |n: &mut Net| {
+                let copy = &mut first.clone();
+                n.server.handle(n.now, n.client_at, copy, None, &mut out)
+            };
+            let Received::New(s) = send_it(&mut n) else {
+                panic!("no connection");
+            };
+            n.run(|n| n.client.conn(c).is_established());
+            n.server.accepted(s);
+            n.quiet(c, s);
+            n.silence(3 * REST_EVERY);
+            assert!(n.server.is_resting(s));
+            assert!(!n.server.initials.is_empty());
+            if comes_again {
+                assert_eq!(send_it(&mut n), Received::Conn(s));
+                let slot = n.server.slot(s).unwrap();
+                assert!(slot.late && slot.initial.is_some());
+            }
+            n.silence(LATE_INITIALS);
+            assert_eq!(n.server.is_resting(s), !comes_again);
+            assert!(n.server.initials.is_empty() && n.server.late_initials.is_empty());
+            assert!(n.server.slot(s).unwrap().initial.is_none());
+            n.server.remove(s);
+            assert!(matches!(send_it(&mut n), Received::New(_)));
+        }
+    }
+
+    /// The timers of a connection at rest: it is closed when its idle
+    /// timeout ends, not before and not later.
+    #[test]
+    fn a_connection_at_rest_still_times_out() {
+        let (mut n, cc) = net(|_| {});
+        let (_, s, _) = n.settled(&cc);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+        let at = n.server.next_timeout(s).unwrap();
+        assert!(at <= n.now + Config::default().idle_timeout);
+        n.server.conn(s).on_timeout(at - Duration::from_millis(1));
+        assert!(!n.server.conn(s).is_closed());
+        n.server.conn(s).on_timeout(at);
+        assert!(n.server.conn(s).is_closed());
+        assert_eq!(events(&mut n.server, s), [Event::Closed(Closed::Idle)]);
+    }
+
+    /// Without an idle timeout nothing is due at rest, for however long.
+    #[test]
+    fn a_connection_without_an_idle_timeout_rests_without_a_timer() {
+        let forever = |c: &mut EndpointConfig| c.conn.idle_timeout = Duration::ZERO;
+        let (mut n, cc) = net(forever);
+        let mut config = EndpointConfig::new(Config::default(), None, 2);
+        forever(&mut config);
+        n.client = Endpoint::new(config);
+        let (c, s, id) = n.settled(&cc);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+        assert_eq!(n.server.next_timeout(s), None);
+        n.now += Duration::from_secs(3600);
+        n.echo(c, s, id, b"an hour later");
+    }
+
+    /// The keep-alive of a connection at rest is sent when it is due, and
+    /// keeps the connection.
+    #[test]
+    fn a_connection_at_rest_is_kept_alive() {
+        let every = Duration::from_secs(20);
+        let (mut n, cc) = net(|c| c.conn.keep_alive = Some(every));
+        let (c, s, _) = n.settled(&cc);
+        // Updated by this side, which counts apart.
+        assert!(n.server.conn(s).initiate_key_update());
+        let up = n.server.conn(s).open(Dir::Uni).unwrap();
+        assert!(n.server.conn(s).write(up, Bytes::from_static(b"up")));
+        n.run(|n| n.server.conn(s).can_rest(n.now + every));
+        for _ in 0..3 {
+            let sent = n.server.conn(s).stats().sent_datagrams;
+            n.silence((u32::from(PATIENCE) + 2) * REST_EVERY);
+            assert!(n.server.is_resting(s));
+            let at = n.server.next_timeout(s).unwrap();
+            assert!(at > n.now && at <= n.now + every);
+            assert_eq!(n.server.conn(s).own_key_updates, 1);
+            n.now = at;
+            n.server.conn(s).on_timeout(at);
+            n.quiet(c, s);
+            assert!(n.server.conn(s).stats().sent_datagrams > sent);
+        }
+        assert!(n.client.conn(c).is_established());
+    }
+
+    /// A client that moves while its connection is at rest is followed, and
+    /// keys it updates meanwhile are taken up.
+    #[test]
+    fn a_connection_at_rest_wakes_for_a_new_address_and_new_keys() {
+        let (mut n, cc) = net(|_| {});
+        let (c, s, id) = n.settled(&cc);
+        for round in 1..4 {
+            n.silence((u32::from(PATIENCE) + 2) * REST_EVERY);
+            assert!(n.server.is_resting(s));
+            n.client_at.set_port(50_000 + round);
+            assert!(n.client.conn(c).initiate_key_update());
+            n.echo(c, s, id, b"from elsewhere");
+            assert_eq!(n.server.conn(s).remote_addr(), Some(n.client_at));
+            assert_eq!(n.server.conn(s).key_updates, u32::from(round));
+            n.run(|n| {
+                let later = n.now + Duration::from_secs(5);
+                n.server.conn(s).can_rest(later)
+            });
+            // The key before stays a while, and goes without another packet.
+            let now = n.now;
+            assert!(!n.server.conn(s).can_rest(now));
+        }
+        // The reset token of the ID the client moved to and the address its
+        // tokens are for, which the endpoint keeps, come along too.
+        assert!(n.client.conn(c).migrate(n.now));
+        n.client_at.set_port(60_000);
+        n.echo(c, s, id, b"moved on purpose");
+        n.run(|n| {
+            let later = n.now + Duration::from_secs(5);
+            n.server.conn(s).can_rest(later)
+        });
+        let kept = |n: &mut Net| {
+            let slot = n.server.slot(s).unwrap();
+            (slot.token, slot.tokens_for)
+        };
+        let before = kept(&mut n);
+        assert!(before.0.is_some() && before.1.is_some());
+        n.silence((u32::from(PATIENCE) + 2) * REST_EVERY);
+        assert!(n.server.is_resting(s));
+        assert_eq!(kept(&mut n), before);
+    }
+
+    /// Closing, removing and reusing the slot of a connection at rest: its
+    /// IDs are no longer routed, and the slot's next connection is watched
+    /// as any other.
+    #[test]
+    fn a_connection_at_rest_can_be_closed_and_its_slot_used_again() {
+        let (mut n, cc) = net(|_| {});
+        let (c, s, _) = n.settled(&cc);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+        n.server.conn(s).close(n.now, 7, "bye");
+        n.run(|n| {
+            events(&mut n.client, c).iter().any(|e| {
+                matches!(e, Event::Closed(Closed::Peer { code: 7, app: true, reason }) if reason == b"bye")
+            })
+        });
+        n.forget();
+        assert!(n.server.cids.is_empty() && n.server.tokens.is_empty());
+        let (_, again, _) = n.settled(&cc);
+        assert_eq!(again, s);
+        n.silence(3 * REST_EVERY);
+        assert!(n.server.is_resting(s));
+        // Removed at rest, for example by an application that let go of it.
+        n.forget();
+        assert!(n.server.cids.is_empty() && n.server.tokens.is_empty());
+        assert_eq!(n.silence(3 * REST_EVERY), 0);
+    }
+
+    /// The memory of connections put away is asked back for once: when
+    /// every connection is at rest, or many are. Refused, it is asked for
+    /// again after the next look.
+    #[test]
+    fn what_connections_at_rest_free_is_given_back_once() {
+        let (mut n, cc) = net(|_| {});
+        let ids: Vec<_> = (0..2).map(|_| n.settled(&cc)).collect();
+        REFUSED.set(true);
+        n.silence(3 * REST_EVERY);
+        assert!(ids.iter().all(|&(_, s, _)| n.server.is_resting(s)));
+        assert!(RELEASES.get() >= 2, "again");
+        REFUSED.set(false);
+        RELEASES.set(0);
+        n.silence(REST_EVERY);
+        assert_eq!(RELEASES.get(), 1);
+        // Only their clients' first connection IDs run out.
+        assert_eq!(n.silence(20 * REST_EVERY), 1);
+        assert_eq!(RELEASES.get(), 1);
+
+        // One comes back and stays busy, others come and go: what they free
+        // is little, until they are many.
+        let (_, busy, _) = ids[0];
+        n.server.rests.unreleased = RELEASE_AFTER - 2;
+        for released in [1, 2] {
+            n.server.conn(ids[1].1);
+            while !n.server.is_resting(ids[1].1) {
+                n.server.conn(busy);
+                n.silence(REST_EVERY / 2);
+            }
+            assert!(!n.server.is_resting(busy));
+            assert_eq!(RELEASES.get(), released);
+        }
+    }
+
+    /// Connections with a request now and then come back in the blocks the
+    /// ones before them left, so nothing is given back meanwhile; once none
+    /// comes, those blocks go too, and nobody looks any more.
+    #[test]
+    fn blocks_go_from_one_connection_to_the_next_until_none_comes_back() {
+        let (mut n, cc) = net(|_| {});
+        let ids: Vec<_> = (0..12).map(|_| n.settled(&cc)).collect();
+        n.silence(20 * REST_EVERY);
+        assert!(ids.iter().all(|&(_, s, _)| n.server.is_resting(s)));
+        assert!(n.server.rests.is_done(), "no one came back yet");
+        for turn in 0..3 {
+            for &(_, s, _) in &ids {
+                assert!(n.server.is_resting(s));
+                let spare = n.server.rests.spares.len();
+                n.server.conn(s);
+                assert_eq!(n.server.rests.spares.len(), spare.saturating_sub(1));
+                n.silence(REST_EVERY);
+                if turn > 0 {
+                    assert_eq!((spare, n.server.rests.unreleased), (1, 0));
+                }
+            }
+            RELEASES.set(0);
+        }
+        n.silence(3 * REST_EVERY);
+        assert!(ids.iter().all(|&(_, s, _)| n.server.is_resting(s)));
+        assert!(n.server.rests.is_done());
+        assert_eq!(RELEASES.get(), 1);
+        assert_eq!(n.silence(20 * REST_EVERY), 0);
+        for (c, s, id) in ids {
+            n.echo(c, s, id, b"and nothing was mixed up");
+        }
+    }
+
+    /// Many that fall silent together are put away a few at a time, each
+    /// once, and none is forgotten.
+    #[test]
+    fn a_crowd_is_put_away_a_few_at_a_time() {
+        let (mut n, cc) = net(|_| {});
+        let crowd: Vec<usize> = (0..2 * REST_BATCH + 5)
+            .map(|_| {
+                let (c, s, _) = n.settled(&cc);
+                // Its acknowledgements are done: the client is not needed.
+                n.client.remove(c);
+                s
+            })
+            .collect();
+        let away = |n: &Net| crowd.iter().filter(|s| n.server.is_resting(**s)).count();
+        let mut at_once = 0;
+        while let Some(next) = n.server.rest_silent(n.now) {
+            n.now = n.now.max(next);
+            let before = away(&n);
+            n.server.rest_silent(n.now);
+            at_once = at_once.max(away(&n) - before);
+        }
+        assert_eq!(away(&n), crowd.len());
+        assert_eq!(at_once, REST_BATCH);
     }
 
     /// A server under load sends clients it does not know a Retry first.
@@ -1809,8 +2626,8 @@ mod tests {
         n.new_tokens(c, 2);
         n.run(|n| n.server.conn(s).tokens_outstanding() == 0);
         let (old, new) = (n.client_at, at("203.0.113.9:4433"));
-        let given = |n: &Net| n.server.slots[s].as_ref().unwrap().tokens_for;
-        assert_eq!(given(&n), Some(old.ip()));
+        let given = |n: &mut Net| n.server.slot(s).unwrap().tokens_for;
+        assert_eq!(given(&mut n), Some(old.ip()));
         n.client_at = new;
         let id = n.client.conn(c).open(Dir::Uni).unwrap();
         n.client.conn(c).write(id, Bytes::from_static(b"x"));
@@ -1821,14 +2638,14 @@ mod tests {
             proven && to == Some(new)
         });
         assert_eq!(n.new_tokens(c, 2).len(), 2);
-        assert_eq!(given(&n), Some(new.ip()));
+        assert_eq!(given(&mut n), Some(new.ip()));
         // One that acknowledges none gets no more.
         for _ in 0..TOKENS_OUTSTANDING {
             n.server.conn(s).send_new_token(vec![7; 60]);
         }
-        n.server.slots[s].as_mut().unwrap().tokens_for = None;
+        n.server.slot(s).unwrap().tokens_for = None;
         n.server.after(s, n.now);
-        assert_eq!(given(&n), None);
+        assert_eq!(given(&mut n), None);
     }
 
     /// QUIC v2 is not spoken: a client that starts with it is told so (RFC

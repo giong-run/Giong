@@ -76,7 +76,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 # A TCP socket that is bound but does not listen. Already a dependency of giong.
 socket2 = "0.6"
 # Tests build their QUIC configurations from rustls ones.
-giong-quic = { path = "../giong-quic", version = "1.6.38", features = ["unstable-rustls"] }
+giong-quic = { path = "../giong-quic", version = "1.6.38", features = ["unstable-native-quic", "unstable-rustls"] }
 # An HTTP/3 client that is not giong's own, on Tokio in a thread of its own,
 # against `Server::serve_h3`.
 bytes = "1.9"

@@ -72,16 +72,9 @@ pub(super) fn frames_for(to: &Connection, datagram: &[u8]) -> Vec<(u64, Vec<u8>)
     let mut d = datagram.to_vec();
     let h = packet::parse(datagram, to.local_cid.len()).unwrap();
     assert_eq!(h.kind, Kind::Short);
-    let keys = &to.keys[2].as_ref().unwrap().remote;
+    let keys = to.keys[2].as_ref().unwrap().remote();
     let largest = to.spaces[2].largest_received();
-    let (_, range) = packet::open(
-        &mut d,
-        &h,
-        keys.header.as_ref(),
-        keys.packet.as_ref(),
-        largest,
-    )
-    .unwrap();
+    let (_, range) = packet::open(&mut d, &h, keys.0, keys.1, largest).unwrap();
     let mut rest = &d[range];
     let mut out = Vec::new();
     while !rest.is_empty() {
@@ -465,10 +458,10 @@ fn a_probe_to_the_id_in_use_is_answered_to_the_id_in_use() {
 /// A probe of the client's from `from`, to an ID the server has not seen in
 /// use. Returns the ID the server answers to, there.
 fn probed_from(p: &mut Pair, from: &str) -> ConnectionId {
-    let spare = p.client.remote_cids.range(p.client.remote_seq + 1..).next();
+    let spare = p.client.remote_cids.after(p.client.remote_seq);
     let frames = PathFrames {
         challenge: Some([9; 8]),
-        dcid: spare.map(|(_, (c, _))| *c),
+        dcid: spare.map(|(_, c)| c),
         ..PathFrames::default()
     };
     let mut buf = vec![0; 65536];
@@ -827,7 +820,7 @@ fn a_server_without_connection_ids_can_reset() {
     p.run(|_, _| {});
     assert!(p.client.is_established() && p.client.remote_cid.is_empty());
     events(&mut p.client);
-    let token = p.server.local_cids[&0].1;
+    let token = p.server.local_cids.get(0).unwrap().1;
     let mut out = [0; 64];
     let n = packet::write_stateless_reset(&mut out, 40, &token, &[0x5a; 64]).unwrap();
     p.client.handle(p.now, &mut out[..n]);
@@ -1065,7 +1058,7 @@ fn the_packets_of_one_datagram_share_its_amplification_limit() {
         let form = (Kind::ZeroRtt, packet::V1, false);
         d.extend(super::rfc::sealed_with(
             &p.client,
-            &keys,
+            keys::pair(&keys),
             form,
             900 + u64::from(i),
             &ask,

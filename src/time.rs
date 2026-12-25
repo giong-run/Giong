@@ -798,6 +798,19 @@ impl Alarm {
         self.poll(deadline, true, Self::ABOUT.as_nanos() as u64 - 1, cx)
     }
 
+    /// As [`poll_until_about`](Self::poll_until_about), up to `late` late
+    /// (or the next power of two of nanoseconds below it).
+    pub fn poll_until_within(
+        &mut self,
+        deadline: Instant,
+        late: Duration,
+        cx: &mut Context<'_>,
+    ) -> Poll<Rang> {
+        let late = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
+        let step = late.checked_ilog2().map_or(0, |bits| (1 << bits) - 1);
+        self.poll(deadline, true, step, cx)
+    }
+
     /// How late [`poll_until_about`](Self::poll_until_about) may go off: 17
     /// ms.
     pub const ABOUT: Duration = Duration::from_nanos(1 << 24);

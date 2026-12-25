@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::pack::Pack;
 use bytes::Bytes;
 
 /// The disjoint ranges held above the read offset whatever is in them, as
@@ -131,6 +132,17 @@ fn one(mut parts: Vec<Part<'_>>) -> VecDeque<u8> {
 impl Assembler {
     pub fn new() -> Assembler {
         Assembler::default()
+    }
+
+    /// The assembler of a connection at rest, with nothing buffered.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Assembler {
+            read,
+            last: _,
+            below: _,
+            buffered: _,
+        } = self;
+        p.u64(read);
     }
 
     /// Offset of the next byte the reader gets.
