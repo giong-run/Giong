@@ -414,6 +414,28 @@ jobs:
           "$h2spec" --strict --port 8080 --timeout 5 \
             generic hpack http2/3.5/1 http2/4 http2/5 http2/6 http2/7 http2/8
 
+  # giong-http's `acme` client against Pebble, Let's Encrypt's test authority: a first
+  # certificate, its renewal on the authority's advice, and an external account. Pebble is
+  # built from source at a pinned version (the Go checksum database checks the download).
+  acme-pebble:
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: "net: fetch and build Pebble"
+        run: scripts/ci-net.sh retry -n 4 -t 600 -- scripts/acme-pebble.sh fetch
+      - name: Run it
+        run: scripts/acme-pebble.sh
+
   # HTTP/3 and QUIC conformance: h3spec against giong-http's h3 example
   # (`Server::serve_h3` on giong-quic, behind `http3`). h3spec sends
   # what a client must not send, on the QUIC and on the HTTP/3 level, and
@@ -1488,7 +1510,7 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

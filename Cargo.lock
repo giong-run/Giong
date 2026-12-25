@@ -565,6 +565,7 @@ dependencies = [
  "futures-util",
  "giong",
  "giong-flate",
+ "giong-json",
  "giong-quic",
  "giong-tls",
  "h3",
@@ -636,6 +637,7 @@ version = "1.6.37"
 dependencies = [
  "bytes",
  "giong",
+ "libc",
  "quinn",
  "quinn-proto",
  "rcgen",

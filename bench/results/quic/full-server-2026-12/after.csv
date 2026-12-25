@@ -1,0 +1,31 @@
+clients,how,round,ns
+one address,refused at once,1,6843
+one address,refused at once,2,6996
+one address,refused at once,3,7203
+one address,refused at once,4,6855
+one address,refused at once,5,6828
+one address,looked,1,7556
+one address,looked,2,6919
+one address,looked,3,7056
+one address,looked,4,6861
+one address,looked,5,7005
+256 addresses of a /24,refused at once,1,5398
+256 addresses of a /24,refused at once,2,5377
+256 addresses of a /24,refused at once,3,5220
+256 addresses of a /24,refused at once,4,5888
+256 addresses of a /24,refused at once,5,5237
+256 addresses of a /24,looked,1,5269
+256 addresses of a /24,looked,2,6004
+256 addresses of a /24,looked,3,6364
+256 addresses of a /24,looked,4,5944
+256 addresses of a /24,looked,5,5370
+1024 networks (/16),refused at once,1,5691
+1024 networks (/16),refused at once,2,6669
+1024 networks (/16),refused at once,3,5225
+1024 networks (/16),refused at once,4,5267
+1024 networks (/16),refused at once,5,5111
+1024 networks (/16),looked,1,5530
+1024 networks (/16),looked,2,5307
+1024 networks (/16),looked,3,5300
+1024 networks (/16),looked,4,5243
+1024 networks (/16),looked,5,5310

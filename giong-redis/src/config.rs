@@ -328,6 +328,13 @@ impl Config {
     /// [`ErrorKind::Config`](crate::ErrorKind) when a sentinel's address
     /// cannot be read.
     ///
+    /// **The sentinels are believed**, and they believe what is published on
+    /// the primary's `__sentinel__:hello` channel: whoever may publish there
+    /// can name another server as the primary, to every client, which then
+    /// logs in to it with the password. Before code that is not trusted gets
+    /// a connection or a pool, leave that channel out of the user's ACL (a
+    /// user made with `resetchannels` has none but those given to it).
+    ///
     /// ```
     /// use giong_redis::Config;
     ///

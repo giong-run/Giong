@@ -145,6 +145,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Handlers, limits, timeouts and graceful shutdown are the same as for plain HTTP. Each handshake runs in its connection's own task, so a slow client does not hold up accepting new connections; a client that does not speak TLS (a port scan, plain HTTP sent to the wrong port) is closed when the handshake timeout expires. When it closes a connection the server sends `close_notify`, so the client can tell a complete response from a connection that was cut.
 
+### Certificates that renew themselves
+
+With the `acme` feature (off by default) the server gets its certificates from Let's Encrypt, or any authority that speaks ACME (RFC 8555), and renews them without a restart. There is no certbot, no cron job and no port 80.
+
+```toml
+giong-http = { version = "1.6.37", features = ["acme"] }
+giong-tls = "1.6.37"
+```
+
+```rust,no_run
+use giong::net::TcpListener;
+use giong_http::acme::{Acme, LETS_ENCRYPT};
+use giong_http::{Request, Response, Server};
+
+fn main() -> std::io::Result<()> {
+    let runtime = giong::Builder::new().shutdown_on_signals(true).build()?;
+    let renewer = Acme::new(LETS_ENCRYPT, "/var/lib/my-service/acme")
+        .certificate(&["example.com", "www.example.com"])
+        .agree_to_terms()
+        .start(&runtime.handle())?;
+    let acceptor = giong_tls::TlsAcceptor::with_certificates(renewer.certificates())?;
+    runtime.run(move |_worker| {
+        let acceptor = acceptor.clone();
+        async move {
+            let listener = TcpListener::bind("0.0.0.0:443").expect("bind");
+            let hello = |_: Request| async { Response::text("hello") };
+            Server::new().serve_tls(listener, acceptor, hello).await;
+        }
+    })
+}
+```
+
+- **Checks**: the authority connects to each name on port 443 (TLS-ALPN-01, RFC 8737), and the acceptor answers beside ordinary clients. So port 443 must reach the server as raw TCP: a CDN or load balancer that ends TLS in front of it answers in its place, and the check fails.
+- **When it renews**: when the authority says, through ACME Renewal Information (RFC 9773), asked at least twice a day. An authority that has to revoke a certificate can have it replaced early this way. Without advice, with a third of the life left. No setting changes as certificates get shorter.
+- **When it fails**: the certificate in use stays in use, and the next attempt comes after 1, 10 and 100 minutes, then daily, or when the authority says. Each failure is one line on stderr with a [code](../docs/errors/README.md) (`GIONG-E2040` to `E2046`), and `Renewer::status` has it with the expiry date and the time of the next attempt.
+- **State directory**: the account's key and the certificates with their private keys, in files only their owner can read. Keep it on storage that outlives a container: Let's Encrypt issues five certificates for the same names in a week. Processes that share it order once, and each can answer the check for the others.
+- **Before the first certificate** TLS clients are refused (`GIONG-E2044`). `Renewer::ready` waits for it.
+- **Keys**: a new ECDSA P-384 key for each certificate, which is what Let's Encrypt asks clients to use.
+
+Try a new configuration with `LETS_ENCRYPT_STAGING` first: its limits are far higher, and no client trusts its certificates. Not supported: wildcard names (they need changes to DNS records), and HTTP/3, whose server takes its certificate once.
+
+`tests/acme.rs` runs it against an authority made for the tests: renewal while clients connect, two processes with one directory, a process killed at each of the first 16 requests of an order (the next start finishes it, and no certificate is issued twice), and an authority that is down, refuses, or answers nonsense. `scripts/acme-pebble.sh` runs it against [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test authority.
+
+### Kernel TLS and other transports
+
 To have the kernel encrypt and decrypt the records once rustls has done the handshake (kernel TLS, Linux with the `tls` module), build the acceptor with `.ktls(giong_tls::Ktls::Auto)?`; nothing else changes. When it pays off and when it does not is in [giong-tls's README](../giong-tls/README.md#kernel-tls).
 
 To serve over another kind of connection (a different TLS layer, a fake connection in a test), implement the `Transport` trait and call `Server::serve_connection`.

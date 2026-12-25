@@ -10,6 +10,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
+use crate::acme::Answer;
 use crate::{bad_certificate_data, bad_key, mismatched_key, pem_certs, provider};
 
 /// The certificates a [`TlsAcceptor`](crate::TlsAcceptor) presents: one
@@ -41,9 +42,15 @@ use crate::{bad_certificate_data, bad_key, mismatched_key, pem_certs, provider};
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The set of an ACME client (`giong_http::acme::Renewer::certificates`) is
+/// the one that can be empty: until the first certificate is issued, clients
+/// are refused with `GIONG-E2044`.
 #[derive(Clone)]
 pub struct Certificates {
     set: Arc<RwLock<Arc<[Arc<CertifiedKey>]>>>,
+    /// Answers the authority's checks of a set an ACME client keeps.
+    answer: Option<Answer>,
 }
 
 impl Certificates {
@@ -53,6 +60,7 @@ impl Certificates {
         let key = certified(cert_chain, private_key)?;
         Ok(Self {
             set: Arc::new(RwLock::new(Arc::from(vec![key]))),
+            answer: None,
         })
     }
 
@@ -122,6 +130,7 @@ impl Certificates {
         let key = certified_isolated(cert_chain, key_file.as_ref())?;
         Ok(Self {
             set: Arc::new(RwLock::new(Arc::from(vec![key]))),
+            answer: None,
         })
     }
 
@@ -165,9 +174,29 @@ impl Certificates {
         self.current().len()
     }
 
-    /// `false`: a set always holds at least one chain.
+    /// `true` only for the set of an ACME client that has no certificate
+    /// yet: every other set holds at least one chain.
     pub fn is_empty(&self) -> bool {
         self.current().is_empty()
+    }
+
+    /// An empty set whose handshakes ask `answer` about the authority's
+    /// checks (see [`crate::acme`]).
+    pub(crate) fn answering(answer: Answer) -> Self {
+        Self {
+            set: Arc::new(RwLock::new(Arc::from(Vec::new()))),
+            answer: Some(answer),
+        }
+    }
+
+    /// `true` for the set of an ACME client.
+    pub(crate) fn answers(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    /// The hash that answers a check of `name`.
+    pub(crate) fn answer(&self, name: &str) -> Option<[u8; 32]> {
+        self.answer.as_ref().and_then(|answer| answer(name))
     }
 
     fn current(&self) -> Arc<[Arc<CertifiedKey>]> {

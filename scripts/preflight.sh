@@ -366,7 +366,7 @@ if [ "$MODE" = gate ]; then
             target="$(rustc -vV | sed -n 's/^host: //p')"
             for d in "${!FUZZ[@]}"; do
                 for t in $(cd "$d" && cargo +nightly fuzz list 2>/dev/null); do
-                    step "fuzz ${d/#./giong}/$t" bash -c "cd '$d' && cargo +nightly fuzz run --target '$target' '$t' -- -max_total_time=$FUZZ_SECS"
+                    step "fuzz ${d/#./giong}/$t" bash -c "cd '$d' && mkdir -p 'fuzz/corpus/$t' && cargo +nightly fuzz run --target '$target' '$t' 'fuzz/corpus/$t' 'fuzz/seeds/$t' -- -max_total_time=$FUZZ_SECS"
                 done
             done
         fi

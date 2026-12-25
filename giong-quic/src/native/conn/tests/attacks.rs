@@ -72,19 +72,37 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// The CPU time this thread has used: the clock on the wall also counts the
+/// time a busy machine gave to others, or stood still.
+#[cfg(unix)]
+fn ran() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock's ID is a constant of the platform, and `t` is this
+    // function's to write.
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(r, 0, "a thread knows its CPU time");
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[cfg(not(unix))]
+fn ran() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 /// Where a measurement starts: the heap this thread holds now.
 struct Mark {
     live: i64,
-    start: std::time::Instant,
+    start: Duration,
 }
 
 fn mark() -> Mark {
     let live = LIVE.with(Cell::get);
     PEAK.with(|p| p.set(live));
-    Mark {
-        live,
-        start: std::time::Instant::now(),
-    }
+    Mark { live, start: ran() }
 }
 
 impl Mark {
@@ -93,7 +111,7 @@ impl Mark {
     /// three times again off Linux).
     fn within(&self, bytes: i64, optimised: Duration, what: &str) {
         let peak = PEAK.with(Cell::get) - self.live;
-        let took = self.start.elapsed();
+        let took = ran() - self.start;
         eprintln!("attack cost: {what}: heap {peak} B, time {took:?}");
         assert!(peak <= bytes, "{what}: held {peak} bytes, bound {bytes}");
         if cfg!(any(giong_tsan, giong_asan)) {
@@ -879,12 +897,14 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
             pieces += 1;
         }
         eprintln!("one-byte CRYPTO pieces, {name}: closed after {pieces}");
-        assert_eq!(
-            p.server_closed_with(),
-            Some(code::CRYPTO_BUFFER_EXCEEDED),
-            "{name}"
-        );
-        assert_eq!(pieces, cap + 1, "{name}");
+        // After the handshake a client has nothing to say in TLS: the first
+        // piece is one too many.
+        let (closed_with, at) = match space {
+            SpaceId::Data => (code::CRYPTO_ERROR + 10, 1),
+            _ => (code::CRYPTO_BUFFER_EXCEEDED, cap + 1),
+        };
+        assert_eq!(p.server_closed_with(), Some(closed_with), "{name}");
+        assert_eq!(pieces, at, "{name}");
         // s2n-quic's test asks for the close within an eighth of the
         // buffer: the cap on pieces ends it, not the cap on bytes.
         assert!(
@@ -924,6 +944,28 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
     assert_eq!(p.server_closed_with(), None);
     // 200 x 1,023 pieces, each a map entry and a buffer of its own.
     m.within(32 * MIB, 1_000 * MS, "one-byte pieces, 200 streams");
+}
+
+/// The client's last Handshake packet may hold its Finished first and an ACK
+/// after it: the first confirms the handshake and frees what the second is
+/// about, in the middle of the packet.
+#[test]
+fn an_ack_right_after_the_frame_that_confirms_the_handshake() {
+    let mut p = Pair::established(Config::default());
+    for (space, kind) in [
+        (SpaceId::Initial, Kind::Initial),
+        (SpaceId::Handshake, Kind::Handshake),
+    ] {
+        let mut payload = Vec::new();
+        fr(&mut payload, 0x02, &[0, 0, 0, 0], b"");
+        p.inject_in(space, kind, PN, &payload);
+        assert_eq!(p.server_closed_with(), None);
+    }
+    // Nothing is excused where the numbers are still known.
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x02, &[PN, 0, 0, 0], b"");
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), Some(code::PROTOCOL_VIOLATION));
 }
 
 /// The other place RUSTSEC-2026-0676's shape fits: the ranges of packet
@@ -1129,7 +1171,7 @@ fn ack_frames_that_acknowledge_nothing_new() {
     for pn in (PN..).take(2_000) {
         p.inject(pn, &payload);
     }
-    let took = m.start.elapsed();
+    let took = ran() - m.start;
     assert_eq!(p.server_closed_with(), None);
     assert_eq!(p.server.spaces[2].sent().count(), in_flight);
     eprintln!("ACKs of nothing new: {took:?}, {alone:?} with nothing in flight");
