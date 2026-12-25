@@ -673,6 +673,14 @@ impl Pool {
         Listener::open(self.inner.config.clone(), channel).await
     }
 
+    /// A connection with the pool's settings, outside the pool and its size:
+    /// giong-durable renews its lease on one when every connection of the
+    /// pool is taken.
+    #[doc(hidden)]
+    pub async fn connect_outside(&self) -> Result<Client, Error> {
+        Client::connect(&self.inner.config).await
+    }
+
     /// Takes a connection for this task alone, for a transaction, session
     /// settings or a slow statement:
     ///

@@ -1,0 +1,18 @@
+64 tasks, pool of 4 unless the name has a size, 4 rounds of 5 s; median, min and max of the rounds
+workload mode    client     ops/s median      min      max  p50 us  p99 us  cpu%  srv%
+point    pool    giong:3          390633   385154   396910     158     252   100   287
+point    pool    tokio:16          86374    81061    88400     730    1070   100   170
+point    pool    tokio:32          99112    97563   100375     640     840   100   206
+point    pool    tokio:64         125109   124493   126148     483     856   100   252
+
+
+
+
+list     pool    giong:3           73496    71652    88413     762    1503    96   286
+list     pool    tokio:16          32334    31415    32612    1985    2421   100   160
+list     pool    tokio:32          35166    28589    35471    1818    2400   100   170
+list     pool    tokio:64          37236    36641    37513    1722    2127   100   192
+
+
+
+

@@ -207,25 +207,30 @@ Values over 16 MiB are split into packets and joined again, both ways. The serve
 
 ## Performance
 
-Measured with `bench/mysql.sh` against mysql_async 0.36.2 and SQLx 0.8.6, each with its own pool (Tokio 1.54, current-thread runtime). Each client runs on one core; the same MySQL 8.0.46 server runs on the other three cores of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), reached over TCP on 127.0.0.1. 64 tasks issue statements back to back: `point` reads one row by primary key, `list` reads 100 rows, and every column of every row is decoded (`i64`, two strings, a date and time). The figures are medians of 5 rounds of 5 s (3 rounds for the other pool sizes), with the range in brackets.
+Measured on 2026-12-25 with `bench/mysql.sh` against mysql_async 0.36.2 and SQLx 0.8.6, each with its own pool (Tokio 1.54, current-thread runtime). Each client runs on one core; the same MySQL 8.0.46 server runs on the other three cores of a 4-vCPU virtual machine (Xeon 2.1 GHz, Linux 6.18), reached over TCP on 127.0.0.1. 64 tasks issue statements back to back: `point` reads one row by primary key, `list` reads 100 rows, and every column of every row is decoded (`i64`, two strings, a date and time). The figures are medians of 5 rounds of 5 s in which all clients take turns, with the range in brackets.
 
 A pool, on one client core:
 
 | Client | Connections | `point` statements/s | p99 | `list` statements/s | p99 |
 |---|---|---|---|---|---|
-| **giong-mysql** | 3 | **150.7k** (142–158k) | **0.81 ms** | **38.9k** (36–40k) | **3.4 ms** |
-| giong-mysql | 4 | 152.1k (134–157k) | 4.4 ms | 38.3k (37–41k) | 6.5 ms |
-| SQLx | 4 | 17.7k (17–18k) | 4.8 ms | 7.6k (7.0–8.4k) | 13.2 ms |
-| SQLx | 64, its best | 29.3k (26–30k) | 3.9 ms | 10.4k (9.0–11.7k) | 9.1 ms |
-| mysql_async | 4, its best | 17.1k (16–18k) | 6.4 ms | 9.5k (8.7–10.4k) | 11.2 ms |
-| mysql_async, default pool settings | 4 | 11.5k (9.9–12.7k) | 8.7 ms | 6.4k (5.9–7.2k) | 14.2 ms |
+| **giong-mysql** | 3 | **185.8k** (169–205k) | **0.57 ms** | **42.4k** (30–46k) | **2.6 ms** |
+| mysql_async | 64, its best | 117.0k (85–123k) | 1.1 ms | 23.4k (19–24k) | 4.5 ms |
+| mysql_async | 16 | 81.8k (74–87k) | 1.2 ms | 23.0k (22–23k) | 4.1 ms |
+| mysql_async | 4 | 59.6k (54–62k) | 1.5 ms | 18.9k (15–20k) | 5.0 ms |
+| mysql_async, resetting connections (its default) | 4 | 22.9k (22–26k) | 3.8 ms | 11.2k (11–12k) | 7.2 ms |
+| SQLx, no ping before a statement | 64, its best | 46.7k (42–48k) | 2.2 ms | 15.4k (15–16k) | 6.3 ms |
+| SQLx, no ping before a statement | 32 | 39.5k (29–41k) | 2.6 ms | 15.2k (12–15k) | 5.3 ms |
+| SQLx, no ping before a statement | 16 | 36.9k (35–39k) | 2.5 ms | 14.2k (13.9–14.4k) | 5.6 ms |
+| SQLx, as it comes | 64 | 29.6k (29–30k) | 2.8 ms | 13.6k (13.5–13.7k) | 7.2 ms |
 
-- **Against the best of the others (SQLx with 64 connections): 5.1× the point lookups and 3.7× the 100-row reads, at a fifth to a third of the p99.** SQLx's client core is the limit (99–100% busy). giong-mysql sends the statements of all 64 tasks in a few writes and reads their answers in a few reads; here the server is its limit (its three cores 94% busy), not the client core (74–89%).
-- **mysql_async** is not limited by its core (66–90% busy) and does best with 4 connections: with 16 it does 16.8k point lookups, with 64 13.7k at a p99 of 28 ms. By default its pool resets every connection it takes back (`COM_RESET_CONNECTION`, which also drops the connection's prepared statements); that costs it a third of its throughput (the last row). The other mysql_async rows turn it off.
-- **Size the pool to the database's cores.** With more connections than the server has cores (4 on 3 here), one server thread at a time waits for a core, and the statements pipelined on its connection wait with it: the same throughput, but a p99 of 4.4 ms instead of 0.81. 8 connections give 161.6k at a p99 of 8.2 ms; 2 connections leave a server core idle, 87.9k. With several workers, the connections of all their pools add up. Statements that wait on disk or on locks need more connections than this.
-- **One connection shared by every task:** 26.6k point lookups and 10.8k 100-row reads, about what SQLx does with 64 connections, using 29–35% of the client core. The single server thread is the limit. Neither of the others can share a connection between tasks.
+- **Against the best of the others (mysql_async with 64 connections): 1.6× the point lookups and 1.8× the 100-row reads, at 54% and 58% of the p99.** Against SQLx at its best: 4.0× and 2.8×. At their best the client core of both is full (100% busy). giong-mysql sends the statements of all 64 tasks in a few writes and reads their answers in a few reads; here the server is the limit on 100-row reads (its three cores 96% busy, the client core 70%), and on point lookups both are nearly full (95% and 97%).
+- **What the others do per statement.** Each statement has a connection to itself while it runs. By default mysql_async resets every connection it takes back (`COM_RESET_CONNECTION`, which also drops the connection's prepared statements); the other rows turn that off. Its pool also closes connections above its minimum as they become idle, so the minimum here is the pool's size. SQLx pings a connection before it hands it out, which `test_before_acquire(false)` turns off, and again when it comes back, which has no setting.
+- **Size the pool to the database's cores.** With more connections than the server has cores, one server thread at a time waits for a core, and the statements pipelined on its connection wait with it: in earlier runs, one for each size, 3 connections gave 150.7k point lookups at a p99 of 0.81 ms, 4 gave 152.1k at 4.4 ms and 8 gave 161.6k at 8.2 ms; 2 connections left a server core idle, 87.9k. With several workers, the connections of all their pools add up. Statements that wait on disk or on locks need more connections than this.
+- **One connection shared by every task:** 32.5k point lookups and 12.8k 100-row reads, less than SQLx does with 64 connections and no ping, using 25–28% of the client core. The single server thread is the limit. Neither of the others can share a connection between tasks.
 
-Not measured: a server on another machine (network latency, where pipelining should matter more), writes, more than one client core, MySQL versions other than 8.0.46. Results are in `bench/results/mysql/`; pool sizes other than 4 in `pool-size/`.
+Until 2026-12-25 this page said 5.1× and 3.7× SQLx, and put mysql_async at 17.1k and 9.5k. The benchmark had left SQLx's ping on without saying so, and gave mysql_async a pool with a minimum of one connection, which kept closing connections and opening them again.
+
+Not measured: a server on another machine (network latency, where pipelining should matter more), writes, more than one client core, MySQL versions other than 8.0.46. Results are in [`bench/results/mysql/`](../bench/results/mysql/README.md).
 
 ## Streaming rows
 

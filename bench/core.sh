@@ -29,7 +29,8 @@ echo "runtime,workload,ops,wall_ns,cpu_ns" >"$OUT/raw.csv"
 for round in $(seq "$ROUNDS"); do
     for w in $WORKLOADS; do
         for r in $RUNTIMES; do
-            # monoio, glommio and compio have no resolver of their own.
+            # monoio and glommio have no resolver; compio's (getaddrinfo on a blocking
+            # thread) is not measured.
             if [ "$w" = lookup ]; then
                 case "$r" in monoio | glommio | compio) continue ;; esac
             fi
