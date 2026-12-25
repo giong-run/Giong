@@ -84,6 +84,7 @@ pub struct Offer {
     pub test: bool,
     pub doctor: bool,
     pub db: bool,
+    pub add: bool,
     pub upgrade: bool,
 }
 
@@ -101,6 +102,7 @@ impl Offer {
             test: has("test"),
             doctor: has("doctor"),
             db: has("db"),
+            add: has("add"),
             upgrade: has("upgrade"),
         }
     }
@@ -116,6 +118,7 @@ impl Offer {
             test: true,
             doctor: true,
             db: true,
+            add: true,
             upgrade: true,
         }
     }
@@ -166,6 +169,11 @@ fn command_rows(offer: &Offer) -> String {
         offer.db,
         "Start the database, apply migrations",
         "`giong db up`, `giong db migrate`",
+    );
+    row(
+        offer.add,
+        "Add PostgreSQL, MySQL or Redis",
+        "`giong add postgres` (`mysql`, `redis`), then put the lines it prints into the code",
     );
     row(
         offer.upgrade,
@@ -774,7 +782,7 @@ fn apply(root: &Path, version: &str, dry_run: bool, offer: &Offer) -> Outcome {
 
 /// The `major.minor` of a version requirement such as `"1.5.0"`, `"^1.5"` or
 /// `"=1.5.2"`; `None` for `*` and the like.
-fn major_minor(req: &str) -> Option<(u64, u64)> {
+pub(super) fn major_minor(req: &str) -> Option<(u64, u64)> {
     let first = req.split(',').next()?.trim();
     let v = first.trim_start_matches(['^', '=', '~', '>', '<', ' ']);
     let mut parts = v.split('.');
@@ -1079,6 +1087,7 @@ mod tests {
             test: false,
             doctor: false,
             db: false,
+            add: false,
             upgrade: false,
         };
         let dir = scratch("offer");
@@ -1093,6 +1102,7 @@ mod tests {
             "giong test",
             "giong doctor",
             "giong db",
+            "giong add",
             "giong upgrade",
             "MCP",
         ] {

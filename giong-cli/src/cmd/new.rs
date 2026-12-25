@@ -200,7 +200,7 @@ fn check_target(dir: &Path) -> Result<(), Failure> {
 
 /// Writes every file, or nothing: on an error, what was written is removed.
 /// Creates `path` and the parents it lacks, recording each directory it made.
-fn make_dirs(path: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
+pub(super) fn make_dirs(path: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut missing = Vec::new();
     let mut at = Some(path);
     while let Some(p) = at {

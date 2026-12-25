@@ -9,6 +9,7 @@ use crate::args::{closest, edits, Args, Flag};
 use crate::code::Code;
 use crate::report::{Failure, Report};
 
+pub mod add;
 pub mod ai;
 pub mod bench;
 pub mod cache;
@@ -65,6 +66,7 @@ pub const COMMANDS: &[&Command] = &[
     &db::COMMAND,
     &env::COMMAND,
     &new::COMMAND,
+    &add::COMMAND,
     &ai::COMMAND,
     &fix::COMMAND,
     &test::COMMAND,
@@ -193,8 +195,13 @@ const HABITS: &[(&[&str], &str)] = &[
          one",
     ),
     (
-        &["install", "add", "i", "ci", "restore"],
-        "cargo add <crate> adds a dependency, and every build fetches what Cargo.lock names",
+        &["install", "i"],
+        "giong add postgres, mysql or redis puts a store into the project, and cargo add <crate> \
+         any other dependency",
+    ),
+    (
+        &["ci", "restore"],
+        "every build fetches what Cargo.lock names, and cargo add <crate> adds a dependency",
     ),
     (
         &["uninstall", "remove", "rm"],
@@ -304,6 +311,7 @@ mod tests {
             ("makemigrations", "giong db new"),
             ("migrate:rollback", "giong db reset"),
             ("route:list", "giong routes"),
+            ("i", "giong add postgres"),
             // A misspelled one as well.
             ("stauts", "giong dev status"),
             ("biuld", "cargo build"),

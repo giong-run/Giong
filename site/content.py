@@ -958,6 +958,7 @@ Local development is one runner per project, like `npm run dev`:
 - Run `giong check --json` before calling a change done."""
 CLI_TASKS = [
     ("Start a project", "giong new api --template web", "new"),
+    ("Put PostgreSQL, MySQL or Redis into it", "giong add postgres", "add"),
     ("Teach the project to coding agents", "giong ai init", "ai"),
     ("Run it while you work", "giong dev --background", "dev"),
     ("What is wrong with my code?", "giong check --json", "check"),
@@ -978,11 +979,12 @@ CLI_TASKS = [
     ("Give an agent these tools", "giong mcp", "mcp"),
 ]
 
-CLI_ORDER = ["new", "ai", "dev", "check", "fix", "test", "doctor", "db", "env", "routes",
+CLI_ORDER = ["new", "add", "ai", "dev", "check", "fix", "test", "doctor", "db", "env", "routes",
              "record", "dashboard", "top", "bench", "image", "serve", "upgrade", "clean", "cache", "sandbox",
              "mcp", "explain"]
 CLI_COMMANDS = {
     "new": "Start a project from a template (web, gRPC or worker) that builds, lints and passes its tests at once.",
+    "add": "Put PostgreSQL, MySQL or Redis into the project you have: the crate, the variable, the files, and the lines for your code.",
     "ai": "Teach the project to coding agents: `AGENTS.md`, `CLAUDE.md`, Cursor rules, the skill and `.mcp.json`.",
     "dev": "Build, run and restart on every save; a new build takes over without refusing a request. One runner per project, also in the background.",
     "check": "Compiler errors, clippy and giong's own checks (blocking calls, host names, borrows across `.await`) in one report.",

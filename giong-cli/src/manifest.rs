@@ -226,7 +226,7 @@ fn dep_table(header: &str) -> Option<(String, Option<String>)> {
 }
 
 /// `target.'cfg(a.b)'.dependencies` split at the dots outside quotes.
-fn split_dotted(s: &str) -> Vec<String> {
+pub(crate) fn split_dotted(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote = None;
@@ -248,7 +248,7 @@ fn split_dotted(s: &str) -> Vec<String> {
     out
 }
 
-fn unquote(s: &str) -> &str {
+pub(crate) fn unquote(s: &str) -> &str {
     let s = s.trim();
     s.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
@@ -257,7 +257,7 @@ fn unquote(s: &str) -> &str {
 }
 
 /// The end of the line's content: before a `#` outside a string.
-fn content_end(line: &str) -> usize {
+pub(crate) fn content_end(line: &str) -> usize {
     let mut quote = None;
     for (i, c) in line.char_indices() {
         match (quote, c) {
@@ -272,7 +272,7 @@ fn content_end(line: &str) -> usize {
 
 /// `key = value` at top level of `s` (the first `=` outside quotes), with
 /// the value's byte range in `s`.
-fn key_value(s: &str) -> Option<(String, Range<usize>)> {
+pub(crate) fn key_value(s: &str) -> Option<(String, Range<usize>)> {
     let mut quote = None;
     for (i, c) in s.char_indices() {
         match (quote, c) {
@@ -313,7 +313,7 @@ fn string_content(value: &str) -> Option<Range<usize>> {
 
 /// The `key = value` pairs of a one-line inline table `{ ... }`, with each
 /// value's range in `value`.
-fn inline_pairs(value: &str) -> Option<Vec<(String, Range<usize>)>> {
+pub(crate) fn inline_pairs(value: &str) -> Option<Vec<(String, Range<usize>)>> {
     let inner_start = value.find('{')? + 1;
     let inner_end = value.rfind('}')?;
     if inner_end < inner_start {

@@ -465,6 +465,12 @@ pub struct File {
 pub fn render(o: &Options) -> Result<Vec<File>, Failure> {
     check_name(&o.name)?;
     check_choices(o)?;
+    files_of(o)
+}
+
+/// The files of [`render`] without its checks, for `giong add`: a package
+/// that is there already can have a name `giong new` would refuse.
+pub fn files_of(o: &Options) -> Result<Vec<File>, Failure> {
     let cx = context(o);
     let template_dir = format!("{}/", o.template.name());
     let mut out: Vec<File> = Vec::new();

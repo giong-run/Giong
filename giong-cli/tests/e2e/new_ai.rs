@@ -12,14 +12,14 @@ use crate::harness::{
     giong, grep_files, has_command, has_rustfmt, new_package, toolchain, TempDir,
 };
 
-fn workspace() -> PathBuf {
+pub fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .to_path_buf()
 }
 
-fn cargo() -> Command {
+pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()));
     c.env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTFLAGS")
@@ -48,7 +48,7 @@ fn cargo_reads(dir: &Path) -> Result<(), String> {
 }
 
 /// Every file under `dir` with its bytes, for before/after comparisons.
-fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -80,7 +80,7 @@ fn codes(v: &Value) -> Vec<String> {
         .collect()
 }
 
-fn new_local(dir: &Path, path: &str, extra: &[&str]) -> crate::harness::Out {
+pub fn new_local(dir: &Path, path: &str, extra: &[&str]) -> crate::harness::Out {
     let mut run = giong(["new", path, "--no-git", "--json", "--giong-path"])
         .arg(workspace())
         .dir(dir)
