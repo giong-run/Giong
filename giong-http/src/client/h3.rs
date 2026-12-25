@@ -57,7 +57,7 @@ const BUSY: u64 = 4 * 1024;
 
 /// How many times [`PATIENCE`] a server that has answered may take nothing
 /// of a body in all, while the connection is busy.
-const MAX_WAITS: u32 = 12;
+const MAX_WAITS: u32 = if cfg!(test) { 4 } else { 12 };
 
 /// Informational (1xx) responses accepted before the final one, as over
 /// HTTP/1.1 and HTTP/2.
@@ -272,7 +272,7 @@ impl Connection {
         let (mut stream, mut cancel) = self.open(req, true).await?;
         write_head(&mut stream, &mut cancel, req).await?;
         let abandon = Abandon::of(&mut stream);
-        let mut pump = Box::pin(pump(cancel, body.clone()));
+        let mut pump = Box::pin(pump(abandon.clone(), cancel, body.clone()));
         if stream.response_during(|cx| pump.as_mut().poll(cx)).await? {
             drop(self.go_on(abandon, async move {
                 let _ = pump.await;
@@ -426,7 +426,7 @@ async fn write_piece(
     cancel.over(ended).map(|()| None)
 }
 
-/// Waits for `write`, a write of a body held in memory. A server that has
+/// Waits for `write`, a write of a request's body. A server that has
 /// answered whole should still get the rest if it reads it (RFC 9114,
 /// section 4.1), but one that never does would take the connection's window
 /// from all other requests with it. So the write ends then when it has waited
@@ -513,7 +513,7 @@ enum Fate {
     /// It was read to its end, and dropped if the body is streamed: the body
     /// goes on for as long as the server takes it.
     Answered,
-    /// It was dropped before its end: the body ends.
+    /// It was dropped before its end, timed out or failed: the body ends.
     GivenUp,
 }
 
@@ -573,7 +573,11 @@ impl From<io::Error> for Unsent {
 /// Sends a streamed request body: each piece as a DATA frame, then the
 /// trailer fields in a HEADERS frame if the producer gave any, then the
 /// end of the stream.
-async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Result<(), Unsent> {
+async fn pump(
+    abandon: Rc<Abandon>,
+    mut cancel: Cancel,
+    body: Rc<BodySource>,
+) -> Result<(), Unsent> {
     let mut frame = Vec::with_capacity(16);
     let ended = loop {
         let send = cancel.0.as_mut().expect("held until the body ends");
@@ -600,10 +604,11 @@ async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Result<(), Unsent> {
                 }
                 frame.clear();
                 Header::write(&mut frame, kind::DATA, piece.len() as u64);
-                match send.write_all(&frame).await {
-                    Ok(()) => send.write_all(&piece).await.map_err(Unsent::from),
-                    Err(e) => Err(e.into()),
-                }
+                let write = async {
+                    send.write_all(&frame).await?;
+                    send.write_all(&piece).await
+                };
+                taken(&abandon, write).await
             }
             Ok(Next::End(trailers)) => {
                 body.pulled.set(true);
@@ -611,7 +616,7 @@ async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Result<(), Unsent> {
                 if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
                     frame.clear();
                     write_trailers(&mut frame, &trailers);
-                    written = send.write_all(&frame).await.map_err(Unsent::from);
+                    written = taken(&abandon, send.write_all(&frame)).await;
                 }
                 break written.and_then(|()| Ok(send.finish()?));
             }
@@ -895,7 +900,7 @@ pub(crate) struct Stream {
 impl Stream {
     /// What a failure under the stream means for the request.
     fn failed(&mut self, e: io::Error) -> StreamError {
-        self.done = true;
+        self.give_up();
         let state = &self.conn.shared.state;
         if giong::error::code(&e) == Some(giong::error::Code::QuicEarlyDataRejected) {
             return StreamError::Refused(
@@ -931,7 +936,7 @@ impl Stream {
     /// The server broke the protocol on this stream in a way that ends
     /// the connection.
     fn broke(&mut self, error: frame::Error) -> StreamError {
-        self.done = true;
+        self.give_up();
         let shared = &self.conn.shared;
         shared.state.fail(&shared.quic, error);
         StreamError::Protocol(error.what.to_owned())
@@ -999,7 +1004,7 @@ impl Stream {
             let header = match self.r.header(On::Response).await {
                 Ok(Some(header)) => header,
                 Ok(None) => {
-                    self.done = true;
+                    self.give_up();
                     return Err(StreamError::Closed {
                         message: "the server ended the stream without a response".into(),
                         received: self.received_any,
@@ -1261,12 +1266,22 @@ impl Stream {
         self.cancel_as(Code::RequestCancelled);
     }
 
+    /// The response ends before its end was read, and what is left of the
+    /// request's body goes with it, even while the program keeps it.
+    fn give_up(&mut self) {
+        self.done = true;
+        if let Some(abandon) = &self.abandon {
+            abandon.tell(Fate::GivenUp);
+        }
+    }
+
     /// Stops reading with `code`, unless the stream is over. A field
     /// section of the server's may be on its way, or read and not decoded:
     /// with a dynamic table, its encoder is told not to wait for an
     /// acknowledgment (RFC 9204, section 4.4.2).
     fn cancel_as(&mut self, code: Code) {
-        if !std::mem::replace(&mut self.done, true) {
+        if !self.done {
+            self.give_up();
             self.r.recv.stop(code as u32);
             match &self.conn.shared.state.qpack {
                 Some(decoder) if !self.qpack_waiting => decoder.cancel(self.id),
@@ -1278,14 +1293,10 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if let Some(abandon) = &self.abandon {
-            abandon.tell(if self.complete {
-                Fate::Answered
-            } else {
-                Fate::GivenUp
-            });
-        }
         self.cancel();
+        if let (Some(abandon), true) = (&self.abandon, self.complete) {
+            abandon.tell(Fate::Answered);
+        }
     }
 }
 

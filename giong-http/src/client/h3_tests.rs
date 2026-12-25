@@ -660,6 +660,36 @@ fn bodies_in_memory_that_an_answered_server_never_reads_are_let_go() {
     });
 }
 
+/// The same for streamed bodies, whose producers are told. While the
+/// program holds the responses, the bodies go on.
+#[test]
+fn streamed_bodies_that_an_answered_server_never_reads_are_let_go() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        let mut kept = Vec::new();
+        for _ in 0..4 {
+            let (request, body) = client.post(&url).streamed_body();
+            let mut res = request.send_streaming().await.unwrap();
+            assert!(res.chunk().await.unwrap().is_none());
+            // The server has room for the first piece, not for the second.
+            body.send(vec![7; 1000]).await.unwrap();
+            body.send(vec![7; 1 << 20]).await.unwrap();
+            kept.push((res, body));
+        }
+        giong::time::sleep(Duration::from_millis(1500)).await;
+        assert!(kept.iter().all(|(_, body)| !body.is_closed()));
+        let producers: Vec<_> = kept.into_iter().map(|(_, body)| body).collect();
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        for body in producers {
+            let told = async { while body.send(vec![7; 1000]).await.is_ok() {} };
+            let told = giong::time::timeout(Duration::from_secs(10), told).await;
+            told.expect("the producer was not told");
+        }
+        bodies_reset(&requests, 4, 0x100).await;
+    });
+}
+
 /// `send` holds the program back until a body in memory is out, as slow as
 /// the server may read it: bodies sent one after the other do not pile up.
 /// What ends one is how long the server takes nothing, not how long it takes
@@ -779,15 +809,16 @@ fn slow_link(server: SocketAddr, rate: u32, slow: Duration) -> SocketAddr {
     addr
 }
 
-/// The windows open in steps, an eighth of 256 KiB here. A link that takes two
-/// seconds for one, twice as long as the server may take nothing, does not cost
-/// the body: it is on its way all the time.
+/// The windows open in steps, an eighth of 256 KiB here. A link that takes
+/// two and a half seconds for one, longer than the server may take nothing,
+/// does not cost the body: it is on its way all the time. Nor do two of them,
+/// longer together than a busy connection may take for one.
 #[test]
 fn a_body_goes_out_whole_over_a_slow_link() {
     run(|| async {
         let (url, client, requests) = answers_with(true, 256 << 10, 256 << 10);
         let server = url["https://".len()..url.len() - 1].parse().unwrap();
-        let link = slow_link(server, 16 << 10, Duration::from_secs(3));
+        let link = slow_link(server, 13 << 10, Duration::from_secs(8));
         let request = client.post(&format!("https://{link}/"));
         let sent = giong::spawn(request.body(vec![7; 400 << 10]).send());
         let (_answer, mut body) = taken(&requests).await;
@@ -798,7 +829,7 @@ fn a_body_goes_out_whole_over_a_slow_link() {
 }
 
 /// What goes out may be all for other requests: a body that is never read is
-/// let go beside them too, after twelve times as long.
+/// let go beside them too, after four times as long (twelve outside of tests).
 #[test]
 fn a_body_never_read_is_let_go_on_a_busy_connection() {
     run(|| async {
@@ -814,12 +845,72 @@ fn a_body_never_read_is_let_go_on_a_busy_connection() {
             giong::time::sleep(Duration::from_millis(50)).await;
         }
         let took = started.elapsed();
-        assert!(took > Duration::from_secs(11), "{took:?}");
+        assert!(took > Duration::from_secs(3), "{took:?}");
         // Not after its timeout, 20 seconds.
         assert_eq!(sent.await.unwrap().unwrap().status(), 200);
         requests.borrow_mut().push(unread);
         bodies_reset(&requests, 1, 0x100).await;
     });
+}
+
+/// The time in which the producer has nothing to send does not count.
+#[test]
+fn a_streamed_body_may_pause_after_its_response_is_read_and_dropped() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        let (request, body) = client.post(&url).streamed_body();
+        let mut res = request.send_streaming().await.unwrap();
+        assert!(res.chunk().await.unwrap().is_none());
+        drop(res);
+        for piece in ["one", "two"] {
+            body.send(piece).await.unwrap();
+            giong::time::sleep(Duration::from_millis(1500)).await;
+        }
+        body.send("three").await.unwrap();
+        drop(body);
+        let (_answer, mut recv) = requests.take().remove(0);
+        let sent = recv.read_to_end(1000).await.unwrap();
+        let expected = [data(b"one"), data(b"two"), data(b"three")].concat();
+        assert!(sent.ends_with(&expected), "{sent:?}");
+    });
+}
+
+/// A response that failed, or whose next piece did not come in time, takes
+/// the request's body with it at once, also while the program keeps it.
+#[test]
+fn a_response_that_fails_ends_the_body_of_its_request() {
+    for streamed in [false, true] {
+        run(|| async move {
+            let (url, client, requests) = answers_at_once(false);
+            let mut kept = Vec::new();
+            for expected in [ErrorKind::Timeout, ErrorKind::Closed, ErrorKind::Protocol] {
+                let request = client.post(&url).timeout(Duration::from_secs(1));
+                let (request, body) = if streamed {
+                    let (request, body) = request.streamed_body();
+                    (request, Some(body))
+                } else {
+                    (request.body(vec![7; 1 << 20]), None)
+                };
+                let mut res = request.send_streaming().await.unwrap();
+                let (mut answer, recv) = requests.borrow_mut().pop().unwrap();
+                match expected {
+                    ErrorKind::Closed => answer.reset(0x102),
+                    // Trailers with a status.
+                    ErrorKind::Protocol => {
+                        let trailers = headers(Some(200), &[]);
+                        answer.write_all(&trailers).await.unwrap();
+                    }
+                    _ => {}
+                }
+                let err = res.chunk().await.unwrap_err();
+                assert_eq!(err.kind(), expected, "{err}");
+                requests.borrow_mut().push((answer, recv));
+                bodies_reset(&requests, 1, 0x10c).await;
+                assert!(body.as_ref().map_or(true, |body| body.is_closed()));
+                kept.push((res, body));
+            }
+        });
+    }
 }
 
 /// A server that stops the body of its first request with `code` (and does

@@ -10,9 +10,14 @@
   `send_streaming` returns with the head of the response now, and the last `chunk` waits for the
   body: a response dropped before its end, also one without a body, cancels what is left of it.
 - **giong-http**: a server that answers an HTTP/3 request whole, and neither reads the rest of its
-  body nor says so, no longer holds that body until the request's timeout. Each is let go once the
-  server has taken nothing of it for five seconds, or up to a minute while the connection is busy,
-  and `send` returns the answer then.
+  body nor says so, no longer holds that body for good. Each is let go once the server has taken
+  nothing of it for five seconds, or up to a minute while the connection is busy. `send` returns
+  the answer then, not a timeout, and also if the connection is lost before the rest of the body
+  is out. For a streamed body whose response was dropped,
+  `RequestBody::send` fails: it waited for as long as the connection lasted, and a few such bodies
+  took the window from all other requests.
+- **giong-http**: a streamed HTTP/3 request body ends as soon as its response fails or times out,
+  not only when the program drops the `StreamingResponse`.
 - **giong-http**: an HTTP/3 server that stops a streamed request body (`STOP_SENDING`) and says
   nothing more no longer costs the whole timeout: a request it rejected unprocessed is sent again
   at once if nothing of the body was taken, and after another error code the client waits five
