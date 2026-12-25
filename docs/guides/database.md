@@ -56,7 +56,7 @@ The [giong-postgres](../../giong-postgres/README.md), [giong-mysql](../../giong-
 
 ## SQLite
 
-`giong new api` keeps its users in SQLite: the file `data/api.db`, made at the first start, with SQLite compiled in by rusqlite (feature `bundled`). Nothing to install, nothing to start, and `giong db migrate`, `status` and `reset --yes` work on the file (through the `sqlite3` shell).
+`giong new api` keeps its users in SQLite: the file `data/api.db`, made at the first start, with SQLite compiled in by rusqlite (feature `bundled`). Nothing to install, nothing to start, and `giong db migrate` and `status` work on the file (through the `sqlite3` shell). `giong db reset --yes` moves what is in the file aside, under a name with the time in it, and needs no shell: a running `giong dev` stops the service for it, then starts it on the empty database.
 
 SQLite is a C library that does its reads and writes in the calling thread, so a query on a worker holds up every connection of that worker. The project's `src/db.rs` runs every query on giong's blocking lane instead:
 

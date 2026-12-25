@@ -324,7 +324,7 @@ impl Ignore {
 
 /// Matches `text` against a gitignore glob: `*` and `?` stop at `/`, `**`
 /// as a whole component crosses any number of them.
-fn glob(p: &[u8], t: &[u8]) -> bool {
+pub(crate) fn glob(p: &[u8], t: &[u8]) -> bool {
     match p.first() {
         None => t.is_empty(),
         Some(b'*') if p.get(1) == Some(&b'*') => {

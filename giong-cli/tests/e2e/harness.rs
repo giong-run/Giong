@@ -514,6 +514,18 @@ pub fn toolchain(test: &str) -> bool {
     has
 }
 
+/// Whether rustfmt is here; a note when it is not.
+pub fn has_rustfmt(test: &str) -> bool {
+    let has = Command::new("cargo")
+        .args(["fmt", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has {
+        eprintln!("SKIP: {test} needs rustfmt");
+    }
+    has
+}
+
 /// A process that exits while another one still holds its stdout (here a
 /// background `sleep` it started) is read in full, without waiting for the
 /// pipe to close: what a parallel test's child does to giong's pipes on

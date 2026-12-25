@@ -231,6 +231,16 @@ const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
+/// The file in `.giong/` by which `giong db` asks the runner to start the
+/// service again on the database it changed ([`devctl::ask_restart`]).
+pub(crate) const RESTART_FILE: &str = "restart";
+/// The file in `.giong/` by which `giong db reset` has the runner stop the
+/// service, which holds the SQLite file, for as long as the file is there
+/// ([`devctl::ask_let_go`]). It names the process that asks.
+pub(crate) const LET_GO_FILE: &str = "let-go";
+/// How long the service stays stopped for a `giong db reset` that does not end:
+/// one that Ctrl-Z stopped, say.
+const LET_GO_AT_MOST: Duration = Duration::from_secs(120);
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -244,13 +254,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         Some("wait") => return devctl::wait(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
-        Some(word) => {
-            return Err(Failure::new(
-                Code::USAGE,
-                format!("giong dev has no word {word:?}"),
-                "the words are status, wait, logs and stop; arguments for the service go after --",
-            ))
-        }
+        Some(word) => return Err(devctl::unknown_word(word)),
         None => {}
     }
     if args.has("all")
@@ -423,6 +427,9 @@ struct Dev {
     /// began (Unix ms), written once what it found was built and served or
     /// failed: a waiter that asked before then has its answer.
     synced_at: Option<u64>,
+    /// When a request of `giong db` to start the service again was last
+    /// taken ([`Dev::restart_asked`]).
+    restart_taken_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
     /// `.giong/runner.log`, and it has a process group of its own).
@@ -700,6 +707,7 @@ impl Dev {
             failure: None,
             starting: false,
             synced_at: None,
+            restart_taken_at: None,
             recent_errors: Arc::new(Mutex::new(RecentErrors::default())),
             newest: None,
             warnings: Vec::new(),
@@ -716,9 +724,11 @@ impl Dev {
             containers_read: Instant::now(),
             project,
         };
-        // A stop asked of a runner that had already gone, and a warm build
-        // asked to make way.
+        // A stop or a restart asked of a runner that had already gone, and a
+        // warm build asked to make way.
         let _ = fs::remove_file(state_dir.join("stop"));
+        let _ = fs::remove_file(state_dir.join(RESTART_FILE));
+        let _ = fs::remove_file(state_dir.join(LET_GO_FILE));
         let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
         for note in notes {
             dev.say("note", note, json!({}));
@@ -865,13 +875,18 @@ impl Dev {
             ),
             json!({"watch": watcher.mode()}),
         );
-        let mut asked = None;
+        let (mut asked, mut again) = (None, false);
         loop {
+            // `giong db reset` asked for the database: a start follows.
+            again |= self.let_go_asked();
             // `giong dev wait` asked: the files are looked at now, and once
             // what changed is built and served (or failed), the time of the
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
             asked = self.wait_asked().or(asked);
+            // `giong db` asked for a start on the database it changed. What
+            // it wrote (.env) is looked at now too, so one start does both.
+            again |= self.restart_asked();
             // The build starts right after a save, and is given up when
             // another one follows; the files settle before the next.
             watcher.hurry(self.deps_built && self.given_up == 0);
@@ -880,15 +895,20 @@ impl Dev {
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = if asked.is_some() || !self.unbuilt.is_empty() {
+            let changes = if asked.is_some() || again || !self.unbuilt.is_empty() {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
                 // waits for a look at the files rather than for this wait,
-                // or `giong check` or `giong test` asks the warm build to
-                // make way.
-                let request = state::dir(&self.project.root).join(WAIT_FILE);
-                let make_way = state::dir(&self.project.root).join(warm::YIELD_FILE);
+                // `giong db` asks for a start or for the database, or `giong
+                // check` or `giong test` asks the warm build to make way. What
+                // has the name of a request already was not taken as one
+                // ([`state::take`]): it would end every wait.
+                let root = self.project.root.clone();
+                let dir = state::dir(&root);
+                let mut requests = vec![dir.join(WAIT_FILE), dir.join(RESTART_FILE)];
+                requests.extend(self_warms.then(|| dir.join(warm::YIELD_FILE)));
+                requests.retain(|r| !state::exists(r));
                 // Both closures need the runner, and never run at once.
                 let runner = RefCell::new(&mut *self);
                 let mut asked = || {
@@ -896,7 +916,8 @@ impl Dev {
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
-                    state::exists(&request) || (self_warms && state::exists(&make_way))
+                    requests.iter().any(|r| state::exists(r))
+                        || devctl::let_go_asked(&root).is_some()
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
                 watcher.next_until(POLL, &mut seen, &mut asked)
@@ -917,10 +938,19 @@ impl Dev {
             self.make_way_if_asked();
             self.tick_warm();
             self.write_state_on_errors();
+            let (starts, looked) = (self.starts, changes.is_some());
             if let Some(changes) = self.with_unbuilt(changes) {
                 self.changed(changes, before, &mut watcher);
             }
             if self.unbuilt.is_empty() {
+                // Not when the changes started it already.
+                if std::mem::take(&mut again) && self.starts == starts {
+                    if self.exe.is_some() {
+                        self.restart(Instant::now());
+                    } else if !looked {
+                        self.rebuild(Instant::now(), &[], None);
+                    }
+                }
                 if let Some(at) = asked.take() {
                     self.synced_at = Some(at);
                     self.write_state();
@@ -996,11 +1026,72 @@ impl Dev {
     /// asked is on disk by then, so the look that follows sees it.
     fn wait_asked(&self) -> Option<u64> {
         let request = state::dir(&self.project.root).join(WAIT_FILE);
-        if !state::exists(&request) {
-            return None;
+        state::take(&request).then(unix_ms)
+    }
+
+    /// `giong db` asked for the service to start again (`.giong/restart`).
+    fn restart_asked(&mut self) -> bool {
+        let request = state::dir(&self.project.root).join(RESTART_FILE);
+        if !state::take(&request) {
+            return false;
         }
-        let _ = fs::remove_file(&request);
-        Some(unix_ms())
+        self.restart_taken_at = Some(unix_ms());
+        self.say(
+            "note",
+            "giong db changed the database: the service starts again on it".into(),
+            json!({}),
+        );
+        true
+    }
+
+    /// `giong db reset` asked for the SQLite file (`.giong/let-go`), which
+    /// SQLite gives to nobody while a service has it open: stops the service,
+    /// waits until the request is gone, and says that a start is due. Whoever
+    /// asked may be killed or hang: it is not waited for then. Connections wait
+    /// in the queue of the shared sockets meanwhile.
+    fn let_go_asked(&mut self) -> bool {
+        let root = self.project.root.clone();
+        let request = state::dir(&root).join(LET_GO_FILE);
+        match devctl::let_go_asked(&root) {
+            None => return false,
+            Some(pid) if started(pid).is_none() => {
+                let _ = fs::remove_file(&request);
+                return false;
+            }
+            Some(_) => {}
+        }
+        self.say(
+            "note",
+            "giong db reset needs the database: the service stops until it is done".into(),
+            json!({}),
+        );
+        self.starting = true;
+        if let Some(old) = self.current.take() {
+            self.retire(old);
+            if let Some(r) = self.retiring.last_mut() {
+                r.stopped = true;
+            }
+        }
+        let stop = state::dir(&root).join("stop");
+        let until = Instant::now() + LET_GO_AT_MOST;
+        let (mut told, mut looked) = (None, Instant::now());
+        while let Some(pid) = devctl::let_go_asked(&root).filter(|_| !state::exists(&stop)) {
+            self.reap();
+            // Whoever asked reads there which services still run.
+            if told != Some(self.retiring.len()) {
+                told = Some(self.retiring.len());
+                self.write_state();
+            }
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                if looked >= until || started(pid).is_none() {
+                    let _ = fs::remove_file(&request);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.starting = false;
+        true
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -1103,10 +1194,9 @@ impl Dev {
     fn make_way_if_asked(&mut self) {
         let Some(w) = self.warm.as_mut() else { return };
         let request = state::dir(&self.project.root).join(warm::YIELD_FILE);
-        if !state::exists(&request) {
+        if !state::take(&request) {
             return;
         }
-        let _ = fs::remove_file(&request);
         if w.interrupt() {
             self.write_state();
         }
@@ -1128,10 +1218,9 @@ impl Dev {
     /// `giong dev stop` asked this runner to stop (`.giong/stop`).
     fn stop_asked(&self) -> bool {
         let request = state::dir(&self.project.root).join("stop");
-        if !state::exists(&request) {
+        if !state::take(&request) {
             return false;
         }
-        let _ = fs::remove_file(&request);
         self.say("stopping", "giong dev stop asked to stop".into(), json!({}));
         true
     }
@@ -2380,7 +2469,7 @@ impl Dev {
                 json!({"pid": pid, "started": started, "program": program.display().to_string()})
             })
             .collect();
-        let doc = json!({
+        let mut doc = json!({
             "pid": std::process::id(),
             "pid_started": own_start(),
             "service_pid": current.map(|s| s.pid),
@@ -2407,6 +2496,11 @@ impl Dev {
             // `--warm` (null without): state, step, took_ms.
             "warm": self.warm.as_ref().map(warm::Warm::to_json),
         });
+        // That it is there tells `giong db` that its requests are taken. With
+        // `--once` none is: the service runs one time.
+        if !self.once {
+            doc["restart_taken_at"] = json!(self.restart_taken_at);
+        }
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
     }
 
@@ -2712,7 +2806,7 @@ fn is_copy_of(stem: &str, name: &str) -> bool {
 /// project, unless that path is longer than a Unix socket address holds
 /// (104 bytes on macOS, 108 on Linux, counting the final NUL); then a folder
 /// of this process's own under /tmp, readable by this user only.
-fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
+pub(crate) fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
     let local = state_dir.join(format!("mcp-{}-{n}.sock", std::process::id()));
     #[cfg(unix)]
     if local.as_os_str().len() > MAX_SOCKET_PATH {

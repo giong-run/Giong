@@ -16,6 +16,7 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
@@ -116,6 +117,128 @@ pub fn registered() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = found.into_iter().map(|(_, r)| r).collect();
     roots.dedup();
     roots
+}
+
+/// A word `giong dev` does not have: the command that does what the word
+/// says in npm, docker compose and Rails, else the closest of its own.
+pub fn unknown_word(word: &str) -> Failure {
+    let words = "the words are status, wait, logs and stop; arguments for the service go after --";
+    let fix = match word {
+        "start" | "run" | "up" | "server" | "watch" => {
+            "giong dev alone runs the service (giong dev --background returns once it serves)"
+                .to_string()
+        }
+        "restart" | "reload" => {
+            "giong dev restarts the service on every save; to start it over, giong dev stop, then \
+             giong dev --background"
+                .to_string()
+        }
+        "ps" | "ls" | "list" => {
+            "giong dev status says what runs here (--all: in every project of this machine)"
+                .to_string()
+        }
+        "tail" => {
+            "giong dev logs --follow prints what the service writes, as it writes it".to_string()
+        }
+        "down" | "kill" | "quit" => {
+            "giong dev stop stops the service and what giong started for it".to_string()
+        }
+        _ => crate::args::guess("dev", word, &["status", "wait", "logs", "stop"], words),
+    };
+    Failure::new(Code::USAGE, format!("giong dev has no word {word:?}"), fix)
+}
+
+/// The project whose running `giong dev` serves `addr` on this machine, and
+/// the binary it runs.
+pub fn served_at(addr: SocketAddr) -> Option<(PathBuf, PathBuf)> {
+    let here = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    here.into_iter().chain(registered()).find_map(|root| {
+        let state = read_state(&root)?;
+        let same = state["addresses"]
+            .as_array()
+            .into_iter()
+            .chain(state["listen"].as_array())
+            .flatten()
+            .filter_map(|a| a.as_str()?.parse::<SocketAddr>().ok())
+            .any(|a| {
+                a.port() == addr.port()
+                    && (a.ip() == addr.ip()
+                        || (addr.ip().is_loopback()
+                            && (a.ip().is_loopback() || a.ip().is_unspecified())))
+            });
+        let exe = state["exe"].as_str().map(PathBuf::from)?;
+        (same && is_runner(state["pid"].as_u64(), &state["pid_started"])).then_some((root, exe))
+    })
+}
+
+/// Asks the `giong dev` that runs for `root` to start the service again on
+/// the database `giong db` changed, and says whether one was asked. With
+/// `only_failed`, only one whose service may have missed the database
+/// ([`may_miss_a_database`]).
+pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
+    let Some(root) = served_above(root) else {
+        return false;
+    };
+    let state = read_state(&root).unwrap_or(Value::Null);
+    // A runner of an older giong does not know the request, nor the field, and
+    // one with `--once` leaves it out.
+    is_runner(state["pid"].as_u64(), &state["pid_started"])
+        && state.get("restart_taken_at").is_some()
+        && (!only_failed || may_miss_a_database(&state))
+        && state::create(&state::dir(&root).join(super::dev::RESTART_FILE)).is_ok()
+}
+
+/// Asks the `giong dev` that runs for `root` to stop its service, which may
+/// have the project's SQLite file open, until the answer is dropped. None when
+/// no runner is there that takes the request.
+pub fn ask_let_go(root: &Path) -> Option<LetGo> {
+    let root = served_above(root)?;
+    let state = read_state(&root)?;
+    // As for [`ask_restart`]: a runner that knows the one request knows both.
+    let takes = is_runner(state["pid"].as_u64(), &state["pid_started"])
+        && state.get("restart_taken_at").is_some();
+    let request = state::dir(&root).join(super::dev::LET_GO_FILE);
+    let asked =
+        takes && state::replace(&request, std::process::id().to_string().as_bytes()).is_ok();
+    asked.then_some(LetGo(root))
+}
+
+/// The service of the runner in this project stays stopped while this lives.
+pub struct LetGo(PathBuf);
+
+impl LetGo {
+    /// Whether the runner has no service left that could have a file open.
+    pub fn done(&self) -> bool {
+        let state = read_state(&self.0).unwrap_or(Value::Null);
+        state["services"].as_array().is_some_and(|s| s.is_empty())
+    }
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        // Not the request of another command, which came after this one.
+        if let_go_asked(&self.0) == Some(std::process::id().into()) {
+            let _ = fs::remove_file(state::dir(&self.0).join(super::dev::LET_GO_FILE));
+        }
+    }
+}
+
+/// The process that asks the runner of `root` to let go of the database.
+pub fn let_go_asked(root: &Path) -> Option<u64> {
+    let request = state::dir(root).join(super::dev::LET_GO_FILE);
+    state::read_to_string(&request).ok()?.parse().ok()
+}
+
+/// Whether the service of the runner that wrote `state` did not start, or has
+/// exited, perhaps for want of a database that is there now: the runner waits
+/// for a save. Also while it builds or starts one and nothing serves yet,
+/// since that start may have looked for the database before it was there.
+/// (After a failed build it is the code that is missing.)
+fn may_miss_a_database(state: &Value) -> bool {
+    match state["failure"]["stage"].as_str() {
+        Some(stage) => stage != "build",
+        None => state["service_pid"].is_null(),
+    }
 }
 
 /// `.giong/dev.json` of `root`.
@@ -887,9 +1010,12 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let runs = |pid: u64| is_runner(Some(pid), started);
     if let Some(pid) = pid.filter(|p| runs(*p)) {
         let request = state_dir.join("stop");
-        let _ = state::create(&request);
-        // A runner in a build looks for the request only once cargo ends.
-        let wait = if state["build"]["state"] == "building" {
+        // One that cannot be asked, for a folder of that name, is not waited
+        // for. One in a build looks for the request only once cargo ends.
+        let asked = state::create(&request);
+        let wait = if asked.is_err() {
+            Duration::ZERO
+        } else if state["build"]["state"] == "building" {
             Duration::from_secs(5)
         } else {
             STOP_WAIT
@@ -908,13 +1034,24 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
         }
         report.line(format!(
             "Stopped giong dev (pid {pid}){} in {}",
-            if forced {
-                " with a signal: it did not stop by itself"
-            } else {
-                ""
+            match (forced, &asked) {
+                (false, _) => "",
+                (true, Ok(_)) => " with a signal: it did not stop by itself",
+                (true, Err(_)) => " with a signal",
             },
             root.display()
         ));
+        if let (true, Err(e)) = (forced, &asked) {
+            report.push(
+                Finding::new(
+                    Code::USAGE,
+                    Severity::Warning,
+                    format!("{} cannot be written: {e}", request.display()),
+                )
+                .detail("giong dev is asked to stop by that file, and got a signal instead")
+                .fix(format!("remove {}", request.display())),
+            );
+        }
         stopped.push(json!({"kind": "dev", "pid": pid, "root": root.display().to_string()}));
     } else if state.is_object() {
         // A runner that was killed: its service, if it still runs, holds
@@ -1474,6 +1611,22 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// `giong db up` writes `.gitignore`, for which the runner builds: a start
+    /// that failed for want of the database was then no failure any more, and
+    /// the one under way could miss the database too.
+    #[test]
+    fn a_service_that_does_not_serve_yet_may_miss_the_database() {
+        for (state, may) in [
+            (json!({"failure": {"stage": "start"}}), true),
+            (json!({"failure": {"stage": "exited"}}), true),
+            (json!({"failure": {"stage": "build"}}), false),
+            (json!({"failure": null, "service_pid": null}), true),
+            (json!({"failure": null, "service_pid": 7}), false),
+        ] {
+            assert_eq!(may_miss_a_database(&state), may, "{state}");
+        }
+    }
+
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
     }
@@ -1522,6 +1675,25 @@ mod tests {
             runner_argv(&v("dev --json --background -- --background x")),
             v("dev --json -- --background x")
         );
+    }
+
+    /// `giong dev log` got no hint at all, and neither did the words of
+    /// docker compose.
+    #[test]
+    fn a_word_giong_dev_does_not_have_names_the_command_for_it() {
+        for (word, names) in [
+            ("log", "did you mean giong dev logs?"),
+            ("stauts", "did you mean giong dev status?"),
+            ("restart", "giong dev stop, then giong dev --background"),
+            ("start", "giong dev --background"),
+            ("ps", "giong dev status"),
+            ("down", "giong dev stop"),
+        ] {
+            let f = unknown_word(word);
+            assert_eq!(f.code, Code::USAGE);
+            assert!(f.fix.contains(names), "{word}: {}", f.fix);
+        }
+        assert!(unknown_word("banana").fix.starts_with("the words are "));
     }
 
     #[test]

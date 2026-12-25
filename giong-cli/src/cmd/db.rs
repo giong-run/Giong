@@ -7,8 +7,13 @@
 //! `.env`. What it started is kept in `.giong/db.json`, so `down`, `status`
 //! and `reset` act on that and nothing else. SQLite (a project on rusqlite)
 //! has no server: `up` only makes sure `.env` names its file
-//! (`sqlite:data/<crate>.db`), and `reset` empties that file when it is in
-//! the project.
+//! (`sqlite:data/<crate>.db`), and `reset` moves what is in that file aside when
+//! it is in the project, which needs no `sqlite3`.
+//!
+//! A `giong dev` that runs the project is asked to stop the service while
+//! `reset` needs the SQLite file ([`super::devctl::ask_let_go`]), and to start
+//! it again on the emptied one, or when its last start failed, perhaps for want
+//! of the database ([`super::devctl::ask_restart`]).
 //!
 //! Migrations: `migrations/NNNN_name.sql` (at least four digits, unique,
 //! applied in order), plain SQL, forward only. Each file runs once, in one
@@ -21,7 +26,8 @@
 //! locally for any other `DATABASE_URL`; `sqlite3` for SQLite, where a file
 //! runs in one transaction too.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
@@ -29,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Map, Value};
 
+use super::devctl::LetGo;
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
@@ -53,14 +60,18 @@ pub const COMMAND: Command = Command {
             queries, and writes DATABASE_URL or REDIS_URL into .env (other keys untouched). Run \
             again, it reuses what it started. SQLite (a rusqlite dependency) starts nothing: up \
             writes DATABASE_URL=sqlite:data/<crate>.db into .env unless it names a file \
-            already, and migrate, status and reset use the sqlite3 shell. down: stops and removes it; --volumes also \
+            already, and migrate and status use the sqlite3 shell. down: stops and removes it; --volumes also \
             deletes its data. status: what runs, where, and which migrations are applied or \
             pending. new: writes migrations/NNNN_<name>.sql with the next number. migrate: \
             applies the pending migrations in order, each once, each in a transaction on \
             PostgreSQL; an applied file that was changed is refused. reset: drops and \
             recreates the database giong started, then migrates (only that one, never \
-            another DATABASE_URL; for SQLite, only a file inside the project; --yes is \
-            required).",
+            another DATABASE_URL; --yes is required). For SQLite it moves what is in the \
+            file aside, under a name with the time in it, and deletes nothing; only a file \
+            inside the project, and not while another program reads or writes it, or has it open \
+            in WAL mode or on Windows. sqlite3 is not needed when the service applies its \
+            migrations at start. A giong dev that runs here (not with --once) stops the service \
+            for it and starts it again.",
     flags: &[
         Flag {
             name: "engine",
@@ -2375,7 +2386,7 @@ fn reset(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     if !args.has("yes") {
         return Err(Failure::new(
             Code::USAGE,
-            "giong db reset deletes every row of the development database",
+            "giong db reset starts the development database over, without its rows",
             "run giong db reset --yes to confirm",
         ));
     }
@@ -2389,9 +2400,17 @@ fn reset(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
             "start one with giong db up; giong never drops a database given by DATABASE_URL",
         ));
     }
-    if let Some(r) = &file {
-        reset_sqlite(r, root, rep)?;
-    }
+    // Looked at before anything is dropped or moved: a migration with a wrong
+    // name, or a file that is not the project's, would end the reset halfway.
+    read_migrations(&root.join("migrations"))?;
+    let mut let_go = None;
+    let held = match &file {
+        Some(r) => match resettable(r, root)? {
+            Some(path) => Some((hold_sqlite(&path, root, &mut let_go)?, path)),
+            None => None,
+        },
+        None => None,
+    };
     for s in &state {
         let r = Runner::Container(s.clone());
         let (sql, db, admin) = match s.engine {
@@ -2421,12 +2440,76 @@ fn reset(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
         }
         rep.line(format!("{}: emptied {}", s.engine.name(), s.container));
     }
+    // After the containers, whose failure ends the reset: the file is then
+    // still where it was.
+    let moved = match &file {
+        Some(r) => reset_sqlite(r, held, root, rep)?,
+        None => false,
+    };
     if let Some(sql) = state.iter().find(|s| s.engine.sql()) {
         migrate(&Runner::Container(sql.clone()), root, rep)?;
     } else if let Some(r) = &file {
-        migrate(r, root, rep)?;
+        match migrate(r, root, rep) {
+            Err(f) if f.code == Code::DB_CLIENT_MISSING => without_sqlite3(f, root, rep)?,
+            // A finding, so that the report still says where the file went.
+            Err(f) if moved => rep.push(Finding::new(f.code, Severity::Error, f.what).fix(f.fix)),
+            other => other?,
+        }
+    }
+    // The service made its tables when it started: it needs another start, asked
+    // for before a runner that let go of the file goes on, so that there is one.
+    if !ask_for_a_start(root, !moved, rep) && moved {
+        rep.line(
+            "A service that was started by hand goes on with the emptied database: start it \
+             again if it makes its tables when it starts."
+                .to_string(),
+        );
+    }
+    drop(let_go);
+    Ok(())
+}
+
+/// The migrations of a new SQLite file without the `sqlite3` shell: nothing
+/// to do when the service applies them itself at its start (every project
+/// from `giong new` does) or there are none.
+fn without_sqlite3(f: Failure, root: &Path, rep: &mut Report) -> Result<(), Failure> {
+    let files = read_migrations(&root.join("migrations"))?;
+    rep.data("applied", json!([]));
+    if service_migrates(root) {
+        rep.line(format!(
+            "The service applies migrations/ ({} {}) itself when it starts.",
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" }
+        ));
+    } else if !files.is_empty() {
+        rep.push(
+            Finding::new(
+                f.code,
+                Severity::Error,
+                format!("the files of migrations/ were not applied: {}", f.what),
+            )
+            .fix(
+                "install the sqlite3 shell (apt install sqlite3, brew install sqlite; macOS has \
+                 it), then giong db migrate; nothing to do if the service applies them at start",
+            ),
+        );
     }
     Ok(())
+}
+
+/// Asks a `giong dev` that runs here to start the service again, and says
+/// so ([`super::devctl::ask_restart`]). Whether one was asked.
+fn ask_for_a_start(root: &Path, only_failed: bool, rep: &mut Report) -> bool {
+    let asked = super::devctl::ask_restart(root, only_failed);
+    if asked {
+        rep.line(
+            "Asked the giong dev that runs here to start the service again (giong dev wait \
+             returns when it serves)."
+                .to_string(),
+        );
+    }
+    rep.data("restart_asked", json!(asked));
+    asked
 }
 
 /// The file a SQLite runner works on (absolute: the runner joined it to the
@@ -2449,66 +2532,392 @@ fn sqlite_dir(r: &Runner) -> Result<(), Failure> {
     }
 }
 
-/// Drops every table, view and trigger of a SQLite file inside the project.
-/// The file stays, so a service that has it open keeps working on the
-/// emptied file (deleting it would leave the service on the deleted one).
-fn reset_sqlite(r: &Runner, root: &Path, rep: &mut Report) -> Result<(), Failure> {
-    let path = sqlite_file(r);
-    let Ok(file) = std::fs::canonicalize(&path) else {
-        rep.line(format!("sqlite: {} is not made yet", path.display()));
-        return sqlite_dir(r);
+/// The SQLite file that a reset may move aside: one inside the project, and a
+/// database. `None` when it is not made yet.
+fn resettable(r: &Runner, root: &Path) -> Result<Option<PathBuf>, Failure> {
+    let Ok(file) = std::fs::canonicalize(sqlite_file(r)) else {
+        return Ok(None);
     };
-    let inside = std::fs::canonicalize(root).is_ok_and(|root| file.starts_with(root));
-    if !inside {
+    let Ok(shown) = file.strip_prefix(real(root)) else {
         return Err(Failure::new(
             Code::DB_NOT_MANAGED,
             format!(
-                "giong db reset empties only a SQLite file inside the project, and \
+                "giong db reset moves aside only a SQLite file inside the project, and \
                  DATABASE_URL names {}",
                 file.display()
             ),
-            "point DATABASE_URL at a file in the project for development; giong never empties \
+            "point DATABASE_URL at a file in the project for development; giong never touches \
              a database file kept elsewhere",
         ));
-    }
-    // Views and triggers first, then virtual tables (which drop their own
-    // shadow tables), then the rest.
-    let list = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' \
-                ESCAPE '\\' AND type IN ('table', 'view', 'trigger') ORDER BY CASE \
-                WHEN type = 'view' THEN 0 WHEN type = 'trigger' THEN 1 \
-                WHEN sql LIKE 'CREATE VIRTUAL%' THEN 2 ELSE 3 END;\n";
-    let out = r.run(list, None, false)?;
-    if !out.ok {
-        return Err(sql_failure(r, "listing the tables", &out));
-    }
-    let mut script = String::from("PRAGMA foreign_keys = OFF;\nBEGIN;\n");
-    let mut count = 0;
-    for (kind, name) in out.stdout.lines().filter_map(|l| l.split_once('\t')) {
-        let kind = match kind {
-            "view" => "VIEW",
-            "trigger" => "TRIGGER",
-            _ => "TABLE",
-        };
-        script.push_str(&format!(
-            "DROP {kind} IF EXISTS \"{}\";\n",
-            name.replace('"', "\"\"")
+    };
+    if !is_sqlite_file(&file) {
+        return Err(Failure::new(
+            Code::DB_URL,
+            format!(
+                "DATABASE_URL names {}, which is not a SQLite database: it was left alone",
+                shown.display()
+            ),
+            "set DATABASE_URL to the database's file, such as sqlite:data/app.db",
         ));
-        count += 1;
     }
-    script.push_str("COMMIT;\nVACUUM;\n");
-    let out = r.run(&script, None, false)?;
-    if !out.ok {
-        return Err(sql_failure(r, "resetting", &out));
+    Ok(Some(file))
+}
+
+/// `path` without symbolic links, as [`resettable`] gives the file.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// How long a reset waits for the programs that use the SQLite file: as long as
+/// the `sqlite3` that runs the migrations does.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long it waits for a `giong dev` to stop its service: a build that runs
+/// comes first, and the service has `--grace` (30 seconds) for the requests it
+/// took.
+const LET_GO_WAIT: Duration = Duration::from_secs(45);
+
+/// Opens the SQLite file `path` for this command alone, and has a `giong dev`
+/// that runs here stop its service for it (`let_go`) when it is in use. The
+/// lock is what counts, not what the runner says: another program may have the
+/// file open too.
+fn hold_sqlite(path: &Path, root: &Path, let_go: &mut Option<LetGo>) -> Result<File, Failure> {
+    let began = Instant::now();
+    let (mut since, mut asked) = (began, false);
+    loop {
+        if let Some(db) = lock_sqlite(path).map_err(|e| not_moved(path, root, e))? {
+            return Ok(db);
+        }
+        if !std::mem::replace(&mut asked, true) {
+            *let_go = super::devctl::ask_let_go(root);
+        }
+        let stopping = let_go.as_ref().is_some_and(|l| !l.done());
+        if stopping && began.elapsed() < LET_GO_WAIT {
+            since = Instant::now();
+        }
+        if since.elapsed() >= BUSY_WAIT {
+            let mut f = not_moved(path, root, "a program has it open");
+            f.fix = "stop what has it open (giong dev stop, a service started by hand, a \
+                     database viewer), run giong db reset --yes again, then giong dev"
+                .into();
+            return Err(f);
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Opens a SQLite file under the lock that SQLite itself takes to change a
+/// database, or gives `None` while a program uses the file.
+fn lock_sqlite(path: &Path) -> std::io::Result<Option<File>> {
+    let mut options = File::options();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Refused while anything has the file open, and nothing can open it
+        // from then on.
+        options.share_mode(0);
+    }
+    let db = match options.open(path) {
+        // ERROR_SHARING_VIOLATION
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => return Ok(None),
+        db => db?,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        // The name may be another file's by the time this one is locked.
+        if !crate::unixproc::lock_sqlite(&db)? || id(db.metadata()?) != id(std::fs::metadata(path)?)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(db))
+}
+
+/// The database could not be moved aside.
+fn not_moved(file: &Path, root: &Path, why: impl std::fmt::Display) -> Failure {
+    Failure::new(
+        Code::WRITE_FAILED,
+        format!(
+            "{} cannot be moved aside: {why}. It is as it was",
+            file.strip_prefix(real(root)).unwrap_or(file).display()
+        ),
+        "check that you may write to its folder and that the disk has room for a copy of it, then \
+         run giong db reset --yes again",
+    )
+}
+
+/// Moves what is in a SQLite file inside the project aside, with the files
+/// SQLite keeps next to it, under a name with the time in it: nothing is
+/// deleted, and `sqlite3` is not needed. Whether there was anything in it.
+fn reset_sqlite(
+    r: &Runner,
+    held: Option<(File, PathBuf)>,
+    root: &Path,
+    rep: &mut Report,
+) -> Result<bool, Failure> {
+    let Some((db, file)) = held else {
+        rep.line(format!(
+            "sqlite: {} is not made yet",
+            sqlite_file(r).display()
+        ));
+        return sqlite_dir(r).map(|()| false);
+    };
+    let base = real(root);
+    let shown = file.strip_prefix(&base).unwrap_or(&file);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if is_empty(&db, &file) {
+        rep.line(format!("sqlite: {} is empty already", shown.display()));
+        return Ok(false);
+    }
+    let (to, with) = loop {
+        let to = aside(&file, now);
+        match move_aside(&db, &file, &to) {
+            Ok(with) => break (to, with),
+            // Taken since `aside` looked.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(not_moved(&file, root, e)),
+        }
+    };
+    let name = to.strip_prefix(&base).unwrap_or(&to);
     rep.line(format!(
-        "sqlite: emptied {} ({count} tables, views and triggers dropped)",
-        path.display()
+        "sqlite: moved what was in {} to {}{}; nothing was deleted (remove it when you do not \
+         need it)",
+        shown.display(),
+        name.display(),
+        if with.is_empty() {
+            String::new()
+        } else {
+            format!(", with its {}", with.join(" and "))
+        }
     ));
+    rep.data(
+        "moved",
+        json!({
+            "from": crate::report::portable(shown.display().to_string()),
+            "to": crate::report::portable(name.display().to_string()),
+        }),
+    );
+    Ok(true)
+}
+
+/// Whether the file is a SQLite database, or an empty one, which SQLite
+/// takes for a new database: `DATABASE_URL` could name any file.
+fn is_sqlite_file(path: &Path) -> bool {
+    let mut head = Vec::new();
+    path.is_file()
+        && std::fs::File::open(path)
+            .and_then(|f| f.take(16).read_to_end(&mut head))
+            .is_ok()
+        && (head.is_empty() || head == b"SQLite format 3\0")
+}
+
+/// What SQLite keeps next to a database, by what it adds to the name.
+const SQLITE_SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A free name next to `file` for the database of before the reset:
+/// `app.db-before-reset-20260131T235959Z.db`. It begins as SQLite's own files
+/// next to `app.db` do, so that a .gitignore with `/app.db-*` covers it too, and
+/// the extension stays last, for one with `*.db`, and so that `giong dev` still
+/// takes the file for a database and does not build for it.
+fn aside(file: &Path, seconds: u64) -> PathBuf {
+    let time = super::image::rfc3339(seconds).replace(['-', ':'], "");
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let ext = file
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut n = 1;
+    loop {
+        let again = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let to = file.with_file_name(format!("{name}-before-reset-{time}{again}{ext}"));
+        let taken = SQLITE_SIDE_FILES
+            .iter()
+            .map(|s| beside(&to, s))
+            .chain([to.clone()])
+            .any(|p| std::fs::symlink_metadata(p).is_ok());
+        if !taken {
+            return to;
+        }
+        n += 1;
+    }
+}
+
+/// Copies the database `db`, open under its lock, and the files next to it to
+/// `to`, then empties it where it is. After an error the database is as it was,
+/// and no copy is left. Gives the side files that were there.
+///
+/// Not a rename, which leaves a connection that is idle, or was opened a moment
+/// ago, on the renamed file. It holds no lock, and SQLite finds a journal and a
+/// `-wal` by the database's name: such a connection takes those of the new
+/// database for its own, and rolls them back into the old one. A database emptied
+/// where it is, is to every connection one that another connection changed.
+fn move_aside(mut db: &File, file: &Path, to: &Path) -> std::io::Result<Vec<&'static str>> {
+    copy_new(db, to)?;
+    let mut with = Vec::new();
+    let emptied = copy_beside(file, to, &mut with).and_then(|()| {
+        // The copy has its name on the disk before the database goes.
+        #[cfg(unix)]
+        if let Some(dir) = to.parent() {
+            let _ = File::open(dir).and_then(|d| d.sync_all());
+        }
+        let head = header(db)?;
+        db.set_len(0).map(|()| emptied(&head))
+    });
+    let page = match emptied {
+        Ok(page) => page,
+        Err(e) => {
+            for suffix in with {
+                let _ = std::fs::remove_file(beside(to, suffix));
+            }
+            let _ = std::fs::remove_file(to);
+            return Err(e);
+        }
+    };
+    // SQLite deletes what is left next to an empty file, and would play it back
+    // into one that is not.
+    for suffix in &with {
+        let _ = std::fs::remove_file(beside(file, suffix));
+    }
+    let left = with.iter().any(|suffix| beside(file, suffix).exists());
+    if let Some(page) = page.filter(|_| !left) {
+        if db.rewind().and_then(|()| db.write_all(&page)).is_err() {
+            let _ = db.set_len(0);
+        }
+    }
+    Ok(with)
+}
+
+/// Copies the files that SQLite keeps next to `file` to where they belong next
+/// to `to`, and adds each one to `with`.
+fn copy_beside(file: &Path, to: &Path, with: &mut Vec<&'static str>) -> std::io::Result<()> {
+    for suffix in SQLITE_SIDE_FILES {
+        let side = beside(file, suffix);
+        match std::fs::symlink_metadata(&side) {
+            Ok(m) if m.is_file() => copy_new(&File::open(&side)?, &beside(to, suffix))?,
+            Ok(_) => {
+                let what = format!("{} is not a file", side.display());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, what));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        with.push(suffix);
+    }
     Ok(())
 }
 
+/// Copies the open file `from` to `to`, which must not be there yet, and to
+/// the disk. Whoever may not read the one may not read the other.
+fn copy_new(mut from: &File, to: &Path) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.mode(from.metadata()?.mode() & 0o777);
+    }
+    let mut copy = options.open(to)?;
+    let copied = from
+        .rewind()
+        .and_then(|()| std::io::copy(&mut from, &mut copy))
+        .and_then(|_| copy.sync_all());
+    drop(copy);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    copied
+}
+
+/// The first bytes of a database: its header, and the start of the table that
+/// lists the others.
+fn header(mut db: &File) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    db.rewind()?;
+    db.take(105).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// Whether a database has no table yet, so that there is nothing to keep.
+fn is_empty(db: &File, file: &Path) -> bool {
+    header(db).is_ok_and(|head| head.is_empty() || head.get(100..) == Some(&[13, 0, 0, 0, 0]))
+        && !SQLITE_SIDE_FILES.iter().any(|s| beside(file, s).exists())
+}
+
+/// The one page of the database with the header `head` once it has no tables
+/// (<https://sqlite.org/fileformat2.html>). The counters of its changes and of
+/// its schema's go on: by them a connection that slept meanwhile knows that the
+/// pages it remembers are not the database's any more. In an empty file, which
+/// is a database too, they would start over, and could come to stand where that
+/// connection saw them last. `None` for a header that says nothing.
+fn emptied(head: &[u8]) -> Option<Vec<u8>> {
+    let at = |i: usize| Some(u32::from_be_bytes(head.get(i..i + 4)?.try_into().ok()?));
+    let size = match at(16)? >> 16 {
+        1 => 65536,
+        size => size as usize,
+    };
+    if size < 512 || !size.is_power_of_two() {
+        return None;
+    }
+    let changes = at(24)?.wrapping_add(1);
+    let mut page = vec![0; size];
+    // The rest stays as it was: the size of a page, the text encoding, and how
+    // the file is written.
+    page[..100].copy_from_slice(head.get(..100)?);
+    for (i, value) in [
+        (24, changes),
+        // The pages of the file, and the free ones.
+        (28, 1),
+        (32, 0),
+        (36, 0),
+        (40, at(40)?.wrapping_add(1)),
+        // auto_vacuum: the largest page that a table begins on.
+        (52, at(52)?.min(1)),
+        // user_version and application_id.
+        (60, 0),
+        (68, 0),
+        // The change that the number of pages is of.
+        (92, changes),
+    ] {
+        page[i..i + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    // The list of tables: a leaf without cells, whose content would start at
+    // the end of what is used of the page.
+    page[100] = 13;
+    let end = (size - usize::from(head[20])) as u16;
+    page[105..107].copy_from_slice(&end.to_be_bytes());
+    Some(page)
+}
+
+/// The actions of `giong db`.
+const ACTIONS: &[&str] = &["up", "down", "status", "new", "migrate", "reset"];
+
 fn run(args: &Args) -> Result<Report, Failure> {
     let sub = args.words.first().map(String::as_str).unwrap_or("");
+    // Before anything is done: reset would have moved the database by the
+    // time it was refused.
+    if ACTIONS.contains(&sub) && sub != "new" && args.words.len() > 1 {
+        return Err(Failure::new(
+            Code::USAGE,
+            format!("giong db {sub} takes no name"),
+            "only giong db new takes a name",
+        ));
+    }
     let (root, project) = project()?;
     let mut rep = Report::new("db");
     rep.data("action", json!(sub));
@@ -2535,7 +2944,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
         );
     }
     match sub {
-        "up" => up(args, &root, &project, &mut rep)?,
+        "up" => {
+            up(args, &root, &project, &mut rep)?;
+            ask_for_a_start(&root, true, &mut rep);
+        }
         "down" => down(args, &root, &mut rep)?,
         "status" => status(&root, &mut rep)?,
         "new" => new_migration(args, &root, &mut rep)?,
@@ -2547,6 +2959,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
             sqlite_dir(&r)?;
             migrate(&r, &root, &mut rep)
                 .map_err(|f| client_missing_for_service(&root, r.engine(), f))?;
+            if rep.ok() {
+                ask_for_a_start(&root, true, &mut rep);
+            }
         }
         "reset" => reset(args, &root, &mut rep)?,
         "" => {
@@ -2563,18 +2978,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 crate::args::guess(
                     "db",
                     other,
-                    &["up", "down", "status", "new", "migrate", "reset"],
+                    ACTIONS,
                     "write giong db up, down, status, new <name>, migrate or reset",
                 ),
             ))
         }
-    }
-    if sub != "new" && args.words.len() > 1 {
-        return Err(Failure::new(
-            Code::USAGE,
-            format!("giong db {sub} takes no name"),
-            "only giong db new takes a name",
-        ));
     }
     Ok(rep)
 }
@@ -2830,6 +3238,72 @@ mod tests {
             error_line("Runtime error near line 3: UNIQUE constraint failed: users.email (19)"),
             Some(3)
         );
+    }
+
+    #[test]
+    fn a_database_is_moved_aside_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("giongdbaside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        // 2026-12-25T01:40:06Z.
+        let first = aside(&db, 1_798_162_806);
+        assert_eq!(name(&first), "app.db-before-reset-20261225T014006Z.db");
+        assert_eq!(
+            name(&aside(&dir.join("app"), 1_798_162_806)),
+            "app-before-reset-20261225T014006Z"
+        );
+        // Twice in one second, or a side file left there: another name.
+        std::fs::write(beside(&first, "-wal"), "").unwrap();
+        let second = aside(&db, 1_798_162_806);
+        assert_eq!(name(&second), "app.db-before-reset-20261225T014006Z-2.db");
+        // What keeps the database and SQLite's files next to it out of git
+        // keeps this one out too.
+        for lines in ["/app.db\n/app.db-*\n", "*.db\n*.db-*\n"] {
+            let ignore = crate::watch::Ignore::parse(lines);
+            for file in [second.clone(), beside(&second, "-wal")] {
+                assert!(ignore.ignores(Path::new(&name(&file)), false), "{lines}");
+            }
+        }
+
+        std::fs::write(&db, "db").unwrap();
+        std::fs::write(beside(&db, "-wal"), "wal").unwrap();
+        std::fs::write(beside(&db, "-journal"), "journal").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&db, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let text = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        let open = lock_sqlite(&db).unwrap().unwrap();
+        // Another reset took a name, the database's or a side file's, since
+        // `aside` looked: neither its file nor this database changes.
+        for taken in [second.clone(), beside(&second, "-journal")] {
+            std::fs::write(&taken, "another").unwrap();
+            let e = move_aside(&open, &db, &second).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(text(taken.clone()), "another");
+            std::fs::remove_file(&taken).unwrap();
+            assert!(!second.exists() && !beside(&second, "-wal").exists());
+            assert_eq!(header(&open).unwrap(), b"db");
+            assert_eq!(text(beside(&db, "-wal")), "wal");
+        }
+
+        assert_eq!(
+            move_aside(&open, &db, &second).unwrap(),
+            ["-wal", "-journal"]
+        );
+        assert_eq!(text(second.clone()), "db");
+        assert_eq!(text(beside(&second, "-journal")), "journal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&second).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(is_empty(&open, &db));
+        drop(open);
+        assert_eq!(text(db.clone()), "");
+        assert!(!beside(&db, "-wal").exists() && !beside(&db, "-journal").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A project on rusqlite alone has a database before `.env` exists:

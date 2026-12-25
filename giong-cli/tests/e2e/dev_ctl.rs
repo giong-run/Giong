@@ -2412,3 +2412,347 @@ fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
     assert_eq!(doc["command"], "dev", "{doc:#}");
     reader.join().unwrap();
 }
+
+/// The numbers of a debug build are not those of the service: `giong bench
+/// <url>` of a service that `giong dev` runs says so, and of its release
+/// build it does not.
+#[test]
+fn a_benchmark_of_the_debug_build_says_so() {
+    if !toolchain("a_benchmark_of_the_debug_build_says_so") {
+        return;
+    }
+    let dir = project("devctl-bench");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let bench_at = |from: &std::path::Path, port: u16| {
+        let out = giong(["bench", "--rate", "20", "--conns", "1", "--warmup", "0"])
+            .arg("--duration")
+            .arg("0.2")
+            .arg(format!("http://localhost:{port}/"))
+            .arg("--json")
+            .dir(from)
+            .env("GIONG_HOME", dir.join("home"))
+            .run();
+        let v = out.report("bench");
+        out.expect_code(0);
+        let findings = v["findings"].as_array().unwrap().clone();
+        findings.into_iter().find(|f| f["code"] == "GIONG-E5077")
+    };
+    let bench = |from: &std::path::Path| bench_at(from, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let found = bench(dir.path()).expect("a warning about the debug build");
+    assert_eq!(found["severity"], "warning");
+    assert!(found["fix"].as_str().unwrap().contains("giong bench"));
+    // The same from another folder: the runner is found by its address.
+    let elsewhere = TempDir::new("devctl-bench-elsewhere");
+    assert!(bench(elsewhere.path()).is_some());
+
+    // What a runner that was killed left behind says nothing of the program
+    // that has its port now.
+    let mut left = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = other.local_addr().unwrap();
+    left["pid_started"] = giong_json::json!("1");
+    left["addresses"] = giong_json::json!([address.to_string()]);
+    dir.write(".giong/dev.json", &left.to_string());
+    std::thread::spawn(move || {
+        for mut s in other.incoming().flatten() {
+            std::thread::spawn(move || {
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                while s.read(&mut [0u8; 1024]).is_ok_and(|n| n > 0) {
+                    let _ = s.write_all(answer);
+                }
+            });
+        }
+    });
+    assert_eq!(bench_at(dir.path(), address.port()), None);
+
+    dev(&dir, &["--background", "--release"], port)
+        .run()
+        .expect_code(0);
+    assert_eq!(bench(dir.path()), None);
+}
+
+/// A service that starts only on a database that `giong db` prepared: it
+/// needs the folder of the file, and refuses a file that says `old`.
+const NEEDS_DATABASE: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let text = std::fs::read_to_string("data/devctl.db").unwrap_or_default();
+    if !std::path::Path::new("data").is_dir() || text.ends_with("old") {
+        eprintln!("the database is not ready");
+        std::process::exit(1);
+    }
+    std::fs::write("data/devctl.db", "SQLite format 3\0new").unwrap();
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// `giong db <words>` in the project, which ends with `code`.
+fn db_in(dir: &TempDir, words: &[&str], code: i32) -> giong_json::Value {
+    let mut run = giong(["db"]);
+    for w in words {
+        run = run.arg(*w);
+    }
+    let out = run
+        .arg("--json")
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("DATABASE_URL")
+        .run();
+    let v = out.report("db");
+    out.expect_code(code);
+    v
+}
+
+/// What serves once the runner has taken every request made so far.
+fn served_by(dir: &TempDir, port: u16) -> u64 {
+    let out = dev(dir, &["wait"], port).run();
+    out.report("dev");
+    out.expect_code(0);
+    assert!(answers(port), "{}", out.dump());
+    status(dir, port)["data"]["service_pid"].as_u64().unwrap()
+}
+
+/// The service failed to start for want of its database: `giong db up` or
+/// `giong db reset` prepared it, and giong dev still waited for a save of a
+/// source file that had nothing wrong. It starts again now, and a service
+/// that serves is started again on another file only when it has to be.
+#[test]
+fn giong_db_starts_the_service_that_failed_without_its_database() {
+    if !toolchain("giong_db_starts_the_service_that_failed_without_its_database") {
+        return;
+    }
+    let dir = project("devctl-db");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write("src/main.rs", NEEDS_DATABASE);
+    dir.write(
+        ".env",
+        &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/devctl.db\n"),
+    );
+    let db = |words: &[&str]| db_in(&dir, words, 0);
+    let served = || served_by(&dir, port);
+
+    dev(&dir, &["--background"], port).run().expect_code(1);
+    wait_failed(&dir, port, "start");
+    let v = db(&["up", "--engine", "sqlite"]);
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}\n{log}");
+    let first = served();
+    // Nothing waits for the database any more: up leaves the service alone.
+    let v = db(&["up", "--engine", "sqlite"]);
+    assert_eq!(v["data"]["restart_asked"], false, "{v:#}");
+    assert_eq!(served(), first);
+
+    // A reset gives it another file, so the service that serves goes over
+    // to it.
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    assert!(v["data"]["moved"]["to"].is_string(), "{v:#}");
+    let second = served();
+    assert_ne!(second, first);
+    assert_eq!(dir.read("data/devctl.db"), "SQLite format 3\0new");
+
+    // The case of a changed migration: the service refuses its file, and
+    // the reset alone brings it back.
+    dir.write("data/devctl.db", "SQLite format 3\0old");
+    dir.write(".env", &(dir.read(".env") + "TOUCHED=1\n"));
+    wait_failed(&dir, port, "start");
+    let builds = events(&dir, "build");
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    served();
+    assert_eq!(events(&dir, "build"), builds, "it was built again");
+}
+
+/// A service that has its SQLite file open in WAL mode, as far as another
+/// program can tell: SQLite holds a shared lock on it then, idle or not.
+const HOLDS_DATABASE: &str = r#"use std::io::{Read, Write};
+#[cfg(unix)]
+fn share(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // F_SETLK with F_RDLCK for 510 bytes, as `struct flock` is laid out.
+    let (set, lock) = if cfg!(target_os = "linux") {
+        (6, [0i64, 0x4000_0002, 510, 0])
+    } else {
+        (8, [0x4000_0002i64, 510, 1 << 32, 0])
+    };
+    assert_ne!(unsafe { fcntl(file.as_raw_fd(), set, lock.as_ptr()) }, -1);
+}
+// An open file is enough.
+#[cfg(not(unix))]
+fn share(_: &std::fs::File) {}
+
+fn main() {
+    std::fs::create_dir_all("data").unwrap();
+    let mut db = std::fs::File::options().read(true).append(true).create(true).open("data/devctl.db").unwrap();
+    share(&db);
+    if db.metadata().unwrap().len() == 0 {
+        write!(db, "SQLite format 3\0{}", std::process::id()).unwrap();
+    }
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// SQLite gives a database to nobody while a service has it open: giong dev
+/// stops its service for a reset, and starts it once on the emptied database.
+/// It does so too when the reset is refused, since another program has the file
+/// open.
+#[test]
+fn a_service_lets_go_of_its_database_for_a_reset() {
+    if !toolchain("a_service_lets_go_of_its_database_for_a_reset") {
+        return;
+    }
+    let dir = project("devctl-letgo");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write("src/main.rs", HOLDS_DATABASE);
+    dir.write(
+        ".env",
+        &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/devctl.db\n"),
+    );
+    let request = dir.join(".giong/let-go");
+    // Left by a reset that was killed: no process has this number.
+    let nobody = u32::MAX.to_string();
+    dir.write(".giong/let-go", &nobody);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let first = served_by(&dir, port);
+    dir.write(".giong/let-go", &nobody);
+    wait_for("the request to go", Duration::from_secs(60), || {
+        !request.exists()
+    });
+    assert_eq!(served_by(&dir, port), first);
+
+    let v = db_in(&dir, &["reset", "--yes"], 0);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    let kept = std::fs::read(dir.join(v["data"]["moved"]["to"].as_str().unwrap())).unwrap();
+    assert_eq!(kept, format!("SQLite format 3\0{first}").as_bytes());
+    let second = served_by(&dir, port);
+    assert_ne!(second, first);
+    // What the new service wrote, or the tables of the `sqlite3` shell where
+    // there is one.
+    let database = || std::fs::read(dir.join("data/devctl.db")).unwrap();
+    let new = database();
+    assert_ne!(new, kept);
+    assert!(!request.exists());
+    assert_eq!(status(&dir, port)["data"]["restarts"], 1);
+
+    struct ByHand(std::process::Child);
+    impl Drop for ByHand {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let exe = format!("target/debug/devctl{}", std::env::consts::EXE_SUFFIX);
+    let other = free_port();
+    let _by_hand = ByHand(
+        std::process::Command::new(dir.join(exe))
+            .current_dir(dir.path())
+            .env("LISTEN", format!("127.0.0.1:{other}"))
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the other service", Duration::from_secs(60), || {
+        answers(other)
+    });
+    let v = db_in(&dir, &["reset", "--yes"], 2);
+    assert_eq!(v["error"]["code"], "GIONG-E5033", "{v:#}");
+    assert_ne!(served_by(&dir, port), second);
+    assert_eq!(database(), new);
+    assert!(!request.exists());
+}
+
+/// `giong dev --once` runs its service one time: a reset neither waits for it to
+/// let go of the database nor says that it starts again.
+#[test]
+fn a_reset_asks_nothing_of_a_runner_with_once() {
+    if !toolchain("a_reset_asks_nothing_of_a_runner_with_once") {
+        return;
+    }
+    let dir = project("devctl-once-db");
+    let port = free_port();
+    dir.write("src/main.rs", HOLDS_DATABASE);
+    let database = |name: &str| {
+        dir.write(
+            ".env",
+            &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/{name}.db\n"),
+        );
+    };
+    database("devctl");
+    std::thread::scope(|s| {
+        s.spawn(|| dev(&dir, &["--once"], port).run());
+        // Dropped before the scope waits for the thread, whatever fails here.
+        let _stop = StopOnDrop(&dir);
+        wait_for("the service", Duration::from_secs(300), || answers(port));
+
+        // Nobody takes this request: a reset that asks puts its own in its place.
+        let nobody = u32::MAX.to_string();
+        dir.write(".giong/let-go", &nobody);
+        let v = db_in(&dir, &["reset", "--yes"], 2);
+        assert_eq!(v["error"]["code"], "GIONG-E5033", "{v:#}");
+        assert!(dir.join(".giong/let-go").exists(), "it asked");
+
+        // A database that nothing has open is emptied, and nothing is started.
+        dir.write("data/other.db", "SQLite format 3\0rows");
+        database("other");
+        let v = db_in(&dir, &["reset", "--yes"], 0);
+        assert!(v["data"]["moved"]["to"].is_string(), "{v:#}");
+        assert_eq!(v["data"]["restart_asked"], false, "{v:#}");
+    });
+}
+
+/// A repository can hold a folder, or a link, with the name of a request to
+/// the runner: that is none, and it is there at every look. The service was
+/// started again for ever, or never served.
+#[test]
+fn a_folder_named_as_a_request_asks_nothing() {
+    if !has_command("dev") || !toolchain("a_folder_named_as_a_request_asks_nothing") {
+        return;
+    }
+    let dir = project("devctl-requests");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    for name in ["stop", "restart", "wait"] {
+        dir.write(&format!(".giong/{name}/kept"), "");
+    }
+    // Where the project does not watch: a runner adds itself there.
+    dev(&dir, &["--background"], port)
+        .env("GIONG_HOME", dir.join("target/home"))
+        .run()
+        .expect_code(0);
+    // The runner has looked for requests again and again by the time it has
+    // seen this save.
+    dir.write("src/main.rs", &service_saying("dev-ctl-v2"));
+    let v = wait_built(&dir, port, 2);
+    assert_eq!(body_of(port).as_deref(), Some("dev-ctl-v2"));
+    let log = dir.read(".giong/runner.log");
+    assert_eq!(v["data"]["restarts"], 1, "{v:#}\n{log}");
+    assert!(!log.contains("giong db changed"), "{log}");
+    let state = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
+    assert!(state["synced_at"].is_null(), "{state:#}");
+    // It cannot be asked, so it is told at once.
+    let out = dev(&dir, &["stop"], port).run();
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(30), "{:?}", out.elapsed);
+    assert_eq!(status(&dir, port)["data"]["running"], false);
+    // It says what is in the way, for the next one to be asked.
+    let v = out.report("dev");
+    let folder = dir.join(".giong").join("stop");
+    let fix = format!("remove {}", folder.display());
+    assert_eq!(v["findings"][0]["fix"], fix, "{v:#}");
+}

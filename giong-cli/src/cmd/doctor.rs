@@ -394,10 +394,20 @@ fn rust_too_old(v: Version, need: Version, who: &str) -> Finding {
     .fix("rustup update stable")
 }
 
-fn project_checks(p: &Project, r: &mut Report) {
-    r.data("project", json!(p.root.display().to_string()));
-    // (name, features, manifest relative to the root)
-    let mut deps: Vec<(String, String, Vec<String>, String)> = Vec::new();
+/// A dependency a package of the project runs with (not a dev- or
+/// build-dependency).
+struct Dependency {
+    name: String,
+    /// What its line in Cargo.toml begins with: `rt` for
+    /// `rt = { package = "tokio" }`.
+    key: String,
+    features: Vec<String>,
+    /// The Cargo.toml it is in, relative to the project.
+    manifest: String,
+}
+
+fn normal_dependencies(p: &Project) -> Vec<Dependency> {
+    let mut deps = Vec::new();
     for pkg in p.packages() {
         let manifest = pkg["manifest_path"]
             .as_str()
@@ -411,27 +421,40 @@ fn project_checks(p: &Project, r: &mut Report) {
         for d in pkg["dependencies"].as_array().into_iter().flatten() {
             if d["kind"].is_null() || d["kind"] == "normal" {
                 let name = d["name"].as_str().unwrap_or("").to_string();
-                // `rt = { package = "tokio" }` is written under its new name.
-                let key = d["rename"].as_str().unwrap_or(&name).to_string();
-                let features = d["features"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|f| f.as_str().map(String::from))
-                    .collect();
-                deps.push((name, key, features, manifest.clone()));
+                deps.push(Dependency {
+                    key: d["rename"].as_str().unwrap_or(&name).to_string(),
+                    name,
+                    features: d["features"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f.as_str().map(String::from))
+                        .collect(),
+                    manifest: manifest.clone(),
+                });
             }
         }
     }
+    deps
+}
+
+/// The dependencies that need the Tokio runtime ([`TOKIO_CRATES`]), each
+/// with its place in Cargo.toml: for `giong doctor` and `giong check`.
+pub fn tokio_findings(p: &Project) -> Vec<Finding> {
+    let deps = normal_dependencies(p);
+    let mut found = Vec::new();
     for (name, replacement) in TOKIO_CRATES {
         let mut seen = std::collections::HashSet::new();
-        for (d, key, features, manifest) in &deps {
-            if d != name || !needs_tokio_runtime(d, features) || !seen.insert(manifest) {
+        for d in &deps {
+            if d.name != *name
+                || !needs_tokio_runtime(&d.name, &d.features)
+                || !seen.insert(&d.manifest)
+            {
                 continue;
             }
-            let text = std::fs::read_to_string(p.root.join(manifest)).unwrap_or_default();
-            let (line, col) = find_line(&text, key);
-            r.push(
+            let text = std::fs::read_to_string(p.root.join(&d.manifest)).unwrap_or_default();
+            let (line, col) = find_line(&text, &d.key);
+            found.push(
                 Finding::new(
                     Code::TOKIO_CRATE,
                     Severity::Warning,
@@ -442,13 +465,25 @@ fn project_checks(p: &Project, r: &mut Report) {
                      crate for the job is {replacement}"
                 ))
                 .fix(format!("replace {name} with {replacement}"))
-                .at(manifest.clone(), line, col),
+                .at(d.manifest.clone(), line, col),
             );
         }
     }
-    let quic = deps.iter().any(|(d, _, f, _)| {
-        d == "giong-quic"
-            || (d == "giong-http" && f.iter().any(|f| f == "http3" || f == "unstable-http3"))
+    found
+}
+
+fn project_checks(p: &Project, r: &mut Report) {
+    r.data("project", json!(p.root.display().to_string()));
+    for f in tokio_findings(p) {
+        r.push(f);
+    }
+    let deps = normal_dependencies(p);
+    let quic = deps.iter().any(|d| {
+        d.name == "giong-quic"
+            || (d.name == "giong-http"
+                && d.features
+                    .iter()
+                    .any(|f| f == "http3" || f == "unstable-http3"))
     });
     if quic {
         if let Some(v) = host::rustc_version().filter(|v| *v < MSRV_QUIC) {
@@ -828,6 +863,8 @@ fn env_checks(root: &Path, r: &mut Report) {
     for v in &local {
         values.insert(v.key.clone(), v.value.clone());
     }
+    // A project fresh from giong new has no .env at all: one command writes it.
+    let no_env = !crate::state::exists(&root.join(".env"));
     for v in &example {
         let set = values.contains_key(&v.key) || std::env::var_os(&v.key).is_some();
         if !set {
@@ -838,10 +875,18 @@ fn env_checks(root: &Path, r: &mut Report) {
                     format!("{} is in .env.example but not set", v.key),
                 )
                 .detail("neither .env nor the environment sets it")
-                .fix(format!(
-                    "copy the line for {} from .env.example into .env and fill it in",
-                    v.key
-                ))
+                .fix(if no_env {
+                    format!(
+                        "giong env init writes .env from .env.example; then check the value of \
+                         {} in it",
+                        v.key
+                    )
+                } else {
+                    format!(
+                        "copy the line for {} from .env.example into .env and fill it in",
+                        v.key
+                    )
+                })
                 .at(".env.example", v.line, 1),
             );
         }
@@ -979,6 +1024,26 @@ mod tests {
             s.replace_range(e.start..e.end, &e.replacement);
         }
         s
+    }
+
+    /// A project without any `.env` gets the one command that writes it, and
+    /// one with a `.env` the line to add.
+    #[test]
+    fn a_missing_env_file_is_one_command_to_write() {
+        let dir = std::env::temp_dir().join(format!("giong-doctor-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env.example"), "GIONG_TEST_UNSET_A=1\n").unwrap();
+        let fix = || {
+            let mut r = Report::new("doctor");
+            env_checks(&dir, &mut r);
+            assert_eq!(r.findings().len(), 1, "{:?}", r.findings());
+            r.findings()[0].fix.clone()
+        };
+        assert!(fix().starts_with("giong env init "), "{}", fix());
+        std::fs::write(dir.join(".env"), "OTHER=1\n").unwrap();
+        assert!(fix().starts_with("copy the line "), "{}", fix());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The text says what was checked, so "nothing wrong" reads differently

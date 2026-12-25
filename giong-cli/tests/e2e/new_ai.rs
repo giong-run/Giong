@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use giong_json::Value;
+use giong_json::{json, Value};
 
-use crate::harness::{giong, grep_files, has_command, new_package, toolchain, TempDir};
+use crate::harness::{
+    giong, grep_files, has_command, has_rustfmt, new_package, toolchain, TempDir,
+};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -485,6 +487,224 @@ fn fix_applies_what_the_compiler_suggests_and_dry_run_writes_nothing() {
         fixed,
         "a second giong fix changed the file again"
     );
+}
+
+/// The last thing `giong fix` does is what `cargo fmt` would, which
+/// `giong check` warns about (GIONG-E5078): in every file, also those no
+/// other fix touched, and with --dry-run only on the screen.
+#[test]
+fn fix_formats_the_code_and_dry_run_only_says_so() {
+    let test = "fix_formats_the_code_and_dry_run_only_says_so";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-fmt");
+    new_package(&dir, "fixme", "");
+    let main = "mod other;\n\nfn main() {\n    other::hi()\n}\n";
+    let other = "pub fn hi() { println!( \"hi\" ) }\n";
+    dir.write("src/main.rs", main);
+    dir.write("src/other.rs", other);
+    let fix = |extra: &[&str]| {
+        let mut run = giong(["fix", "--json"]).dir(dir.path());
+        for a in extra {
+            run = run.arg(*a);
+        }
+        let out = run.timeout(Duration::from_secs(300)).run();
+        let v = out.report("fix");
+        out.expect_code(0);
+        v
+    };
+    let v = fix(&["--dry-run"]);
+    assert_eq!(v["data"]["formatted"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(dir.read("src/other.rs"), other, "--dry-run wrote the file");
+    let v = fix(&[]);
+    assert_eq!(v["data"]["formatted"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(v["data"]["files"], json!(["src/other.rs"]), "{v:#}");
+    assert_eq!(
+        dir.read("src/other.rs"),
+        "pub fn hi() {\n    println!(\"hi\")\n}\n"
+    );
+    assert_eq!(dir.read("src/main.rs"), main);
+    let v = fix(&[]);
+    assert_eq!(v["data"]["formatted"], json!([]), "{v:#}");
+}
+
+/// `cargo fmt` follows `#[path]` out of the project, where `giong fix` writes
+/// nothing: it formatted that file too, without a word. `giong check` said "No
+/// problems found" when it was the only one that differs.
+#[test]
+fn a_file_outside_the_project_is_named_and_not_formatted() {
+    let test = "a_file_outside_the_project_is_named_and_not_formatted";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-outside");
+    let main = "#[path = \"../../shared.rs\"]\nmod shared;\n\nfn main() {\n    shared::hi()\n}\n";
+    let shared = "pub fn hi() { println!( \"hi\" ) }\n";
+    dir.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    dir.write("app/src/main.rs", main);
+    dir.write("shared.rs", shared);
+    let run = |command: &str| {
+        let out = giong([command, "--json"])
+            .dir(dir.join("app"))
+            .timeout(Duration::from_secs(300))
+            .run();
+        let v = out.report(command);
+        out.expect_code(0);
+        v
+    };
+    let v = run("check");
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5078", "{v:#}");
+    let named = v["data"]["unformatted"][0].as_str().unwrap();
+    assert!(named.ends_with("/shared.rs"), "{named}");
+    assert!(Path::new(named).is_absolute(), "{named}");
+
+    dir.write("app/src/main.rs", &main.replace("()\n}", "( )\n}"));
+    let v = run("fix");
+    assert_eq!(dir.read("shared.rs"), shared, "written outside the project");
+    assert_eq!(v["data"]["formatted"], json!([]), "{v:#}");
+    let found = &v["findings"][0];
+    assert_eq!(found["code"], "GIONG-E5081", "{v:#}");
+    assert!(found["detail"].as_str().unwrap().contains("shared.rs"));
+}
+
+/// The arguments for cargo choose what is formatted too: `--exclude` and
+/// `--manifest-path` left a package out of the fixes, and its files were
+/// formatted all the same.
+#[test]
+fn fix_formats_only_the_packages_that_its_arguments_choose() {
+    let test = "fix_formats_only_the_packages_that_its_arguments_choose";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-chosen");
+    dir.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"api\", \"legacy\"]\nresolver = \"2\"\n",
+    );
+    for name in ["api", "legacy"] {
+        dir.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+    }
+    let source = "pub fn hi() {  }\n";
+    for chosen in [
+        &["--workspace", "--exclude", "legacy"][..],
+        &["--workspace", "--exclude=leg*"],
+        &["--manifest-path", "api/Cargo.toml"],
+    ] {
+        for name in ["api", "legacy"] {
+            dir.write(&format!("{name}/src/lib.rs"), source);
+        }
+        let mut run = giong(["fix", "--json", "--"]).dir(dir.path());
+        for a in chosen {
+            run = run.arg(*a);
+        }
+        let out = run.timeout(Duration::from_secs(300)).run();
+        let v = out.report("fix");
+        out.expect_code(0);
+        let formatted = &v["data"]["formatted"];
+        assert_eq!(formatted, &json!(["api/src/lib.rs"]), "{chosen:?}: {v:#}");
+        assert_eq!(dir.read("legacy/src/lib.rs"), source, "{chosen:?}");
+        assert_eq!(dir.read("api/src/lib.rs"), "pub fn hi() {}\n");
+    }
+}
+
+/// A project in which most files differ from what `cargo fmt` writes stays as
+/// it is, whichever of its packages are chosen and whatever its CI runs: that
+/// check may use another toolchain or other options than the `cargo fmt` here,
+/// and refuse every file that it wrote.
+#[test]
+fn fix_leaves_a_project_in_a_style_of_its_own_as_it_is() {
+    let test = "fix_leaves_a_project_in_a_style_of_its_own_as_it_is";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-own-style");
+    dir.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"api\", \"db\"]\nresolver = \"2\"\n",
+    );
+    // Eight files each: few enough to format, were they the whole project.
+    let own = "pub fn hi()\n{\n  println!( \"hi\" )\n}\n";
+    let modules: String = (0..7).map(|i| format!("pub  mod m{i};\n")).collect();
+    for name in ["api", "db"] {
+        dir.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        dir.write(&format!("{name}/src/lib.rs"), &modules);
+        for i in 0..7 {
+            dir.write(&format!("{name}/src/m{i}.rs"), own);
+        }
+    }
+    let run = |args: &[&str]| {
+        let mut run = giong([args[0], "--json"]).dir(dir.path());
+        for a in &args[1..] {
+            run = run.arg(*a);
+        }
+        let out = run.timeout(Duration::from_secs(300)).run();
+        let v = out.report(args[0]);
+        out.expect_code(0);
+        assert_eq!(v["findings"][0]["code"], "GIONG-E5078", "{args:?}: {v:#}");
+        let title = v["findings"][0]["title"].as_str().unwrap();
+        assert!(title.contains("16 of its 16 files"), "{args:?}: {title}");
+        v
+    };
+    let severity = |v: &Value| v["findings"][0]["severity"].as_str().unwrap().to_string();
+    assert_eq!(severity(&run(&["check"])), "info");
+    dir.write(
+        ".github/workflows/ci.yml",
+        "      - uses: dtolnay/rust-toolchain@nightly\n      - run: cargo fmt --all -- --check\n",
+    );
+    let v = run(&["check"]);
+    assert_eq!(severity(&v), "warning");
+    let fix = v["findings"][0]["fix"].as_str().unwrap();
+    assert!(fix.contains("cargo fmt formats"), "{fix}");
+    assert!(fix.contains("giong fix does not"), "{fix}");
+
+    for chosen in [
+        &[][..],
+        &["--dry-run"],
+        &["--", "-p", "api"],
+        &["--", "--manifest-path", "api/Cargo.toml"],
+        &["--", "--workspace", "--exclude", "db"],
+    ] {
+        let v = run(&[&["fix"], chosen].concat());
+        assert_eq!(severity(&v), "info");
+        assert_eq!(v["data"]["formatted"], json!([]), "{chosen:?}: {v:#}");
+        let fix = v["findings"][0]["fix"].as_str().unwrap();
+        assert!(fix.contains("cargo fmt formats"), "{fix}");
+        assert_eq!(dir.read("api/src/m0.rs"), own, "{chosen:?}");
+        assert_eq!(dir.read("db/src/m0.rs"), own, "{chosen:?}");
+    }
+}
+
+/// Code that does not compile is somebody's work in the middle: nothing in it
+/// is written, its formatting included.
+#[test]
+fn fix_does_not_format_code_that_does_not_compile() {
+    let test = "fix_does_not_format_code_that_does_not_compile";
+    if !toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("fix-broken-fmt");
+    new_package(&dir, "fixme", "");
+    let main = "fn main() { let _x: u32 = \"no\" ; }\n";
+    dir.write("src/main.rs", main);
+    let out = giong(["fix", "--json"])
+        .dir(dir.path())
+        .timeout(Duration::from_secs(300))
+        .run();
+    let v = out.report("fix");
+    out.expect_code(1);
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5081", "{v:#}");
+    assert_eq!(v["data"]["formatted"], json!([]), "{v:#}");
+    assert_eq!(dir.read("src/main.rs"), main);
 }
 
 /// `giong test`: a failing test is a finding with its name and exit 1, a
