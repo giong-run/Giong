@@ -66,7 +66,7 @@ In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)`
 | `profile` | Times every task poll for `duration_ms` (100 to 10,000, default 1,000), then lists the spawn locations the workers spent their time in: polls, total, share of the window, mean and longest poll. |
 | `slow_requests` | Why requests are slow. Traces every request for `duration_ms` (100 to 30,000, default 5,000), then answers per route (`route` narrows it, `limit` caps it): requests, p50, p90, p99 and max, where the time of the requests past `quantile` (default 0.99) went compared with the faster half, a verdict with its evidence, confidence and suggested fix, and the slowest requests in full. |
 
-The answer that matters most is the one other tools cannot give: **which task blocks a worker.** giong runs many tasks on one thread, so a task that calls a blocking function or computes for a long time without `.await` stalls every other task on its worker. The server samples each worker ten times a second; a worker that is awake but has not moved on is reported with the spawn location of the task it is in:
+The answer that matters most: **which task blocks a worker.** giong runs many tasks on one thread, so a task that calls a blocking function or computes for a long time without `.await` stalls every other task on its worker. The server samples each worker ten times a second; a worker that is awake but has not moved on is reported with the spawn location of the task it is in:
 
 ```json
 "warnings": [

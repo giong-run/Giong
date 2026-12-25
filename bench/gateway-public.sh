@@ -4,12 +4,12 @@
 #
 #   bench/gateway-public.sh MODEL.gguf
 #
-# What it answers, and the three faults it avoids that most published
-# gateway numbers have: a mock upstream (here llama.cpp's llama-server
-# computes every token), answers that are not streamed (here every answer
-# is streamed, and every gap between tokens is measured), and medians alone
-# (here p50, p90, p99, p99.9 and the maximum, of the time to the first
-# token, of every gap between tokens, and of the whole answer).
+# What it avoids, because each hides much of what a gateway's users see: a
+# mock upstream (here llama.cpp's llama-server computes every token),
+# answers that are not streamed (here every answer is streamed, and every
+# gap between tokens is measured), and medians alone (here p50, p90, p99,
+# p99.9 and the maximum, of the time to the first token, of every gap
+# between tokens, and of the whole answer).
 #
 # Targets (each left out when its command is not given):
 #   direct     the engine itself, no gateway: the floor

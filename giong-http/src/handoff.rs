@@ -3,13 +3,14 @@
 //!
 //! # What moves
 //!
-//! Servers that reload today (nginx, HAProxy, Envoy's hot restart,
+//! Most servers that reload (nginx, HAProxy, Envoy's hot restart,
 //! Cloudflare's ecdysis) pass their *listening* sockets to the new process;
 //! established connections stay with the old one until it exits, and their
 //! clients then connect again: a TCP handshake, a TLS handshake (more costly
 //! with post-quantum key exchange), and a cold start on the new process,
-//! all at once for every keep-alive client. Here the old process also hands
-//! over its idle HTTP/1.1 connections, plain and TLS: the socket's
+//! all at once for every keep-alive client. (MOSN, a proxy, has passed
+//! established connections as well since 2020.) Here the old process
+//! also hands over its idle HTTP/1.1 connections, plain and TLS: the socket's
 //! descriptor (`SCM_RIGHTS`) and, for TLS, the record state giong-tls keeps
 //! after the handshake (`giong_tls::TlsStream::detach`, about 100 bytes).
 //! The new process goes on with each connection where the old one stopped;
