@@ -1204,6 +1204,12 @@ async fn handshake(control: UnixStream, max_capacity: usize) -> io::Result<(Send
         let _ = answer(&control, REFUSED_INVALID).await;
         return Err(handshake_failed(why));
     }
+    for fd in &efds {
+        // A write to a full eventfd would stop this worker (`wake`) if the
+        // client had made it a blocking one. The access mode stays.
+        // SAFETY: plain system call on a descriptor we own.
+        last_os_error(unsafe { libc::fcntl(fd.0, libc::F_SETFL, libc::O_NONBLOCK) })?;
+    }
     let base = map(mem.0, len)?;
     drop(mem);
     let shared = Shared {

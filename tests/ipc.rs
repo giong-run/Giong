@@ -476,6 +476,15 @@ fn a_killed_process_is_reported_with_its_code() {
 /// Does the client side of the handshake by hand and returns the socket and
 /// the mapping, so that a test can break the rules.
 fn raw_client(path: &SockPath, capacity: usize) -> (StdUnixStream, *mut u8, [RawFd; 4]) {
+    raw_client_with(path, capacity, libc::EFD_NONBLOCK)
+}
+
+/// [`raw_client`] with eventfds made with `flags`.
+fn raw_client_with(
+    path: &SockPath,
+    capacity: usize,
+    flags: i32,
+) -> (StdUnixStream, *mut u8, [RawFd; 4]) {
     let sock = StdUnixStream::connect(&path.0).unwrap();
     let len = 4096 + 2 * capacity;
     // SAFETY: plain system calls with valid arguments.
@@ -506,7 +515,7 @@ fn raw_client(path: &SockPath, capacity: usize) -> (StdUnixStream, *mut u8, [Raw
         data[8..12].copy_from_slice(&1u32.to_le_bytes());
         data[12..16].copy_from_slice(&(capacity as u32).to_le_bytes());
         std::ptr::copy_nonoverlapping(data.as_ptr(), base, 16);
-        let efds = [0; 4].map(|_| libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK));
+        let efds = [0; 4].map(|_| libc::eventfd(0, libc::EFD_CLOEXEC | flags));
         let fds = [mem, efds[0], efds[1], efds[2], efds[3]];
         let mut iov = libc::iovec {
             iov_base: data.as_mut_ptr().cast(),
@@ -556,6 +565,45 @@ fn a_peer_that_breaks_the_ring_is_reported_not_followed() {
         assert_eq!(code(&err), Some(Code::IpcCorrupted), "{err}");
         client.join().unwrap();
     });
+}
+
+/// A write to a full eventfd waits unless the eventfd is non-blocking: a
+/// client that hands over blocking ones, full, must not stop the worker
+/// that wakes it.
+#[test]
+fn a_peer_with_full_blocking_eventfds_does_not_stop_the_worker() {
+    let path = SockPath::new();
+    let (done, ended) = std::sync::mpsc::channel();
+    let p = SockPath(path.0.clone());
+    std::thread::spawn(move || {
+        giong::block_on(async {
+            let listener = IpcListener::bind(&p.0, 4096).unwrap();
+            let client = SockPath(p.0.clone());
+            let client = std::thread::spawn(move || {
+                let (sock, _base, efds) = raw_client_with(&client, 4096, 0);
+                std::mem::forget(client);
+                for fd in efds {
+                    let full = u64::MAX - 1;
+                    // SAFETY: writes 8 bytes from a live u64.
+                    let n = unsafe { libc::write(fd, (&full as *const u64).cast(), 8) };
+                    assert_eq!(n, 8);
+                }
+                let mut b = [0u8; 1];
+                std::io::Read::read_exact(&mut &sock, &mut b).unwrap();
+                (sock, efds)
+            });
+            let (tx, rx) = listener.accept().await.unwrap();
+            let held = client.join().unwrap();
+            // Each half wakes the other side when it goes.
+            drop(tx);
+            drop(rx);
+            drop(held);
+        });
+        let _ = done.send(());
+    });
+    ended
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the worker waits in a write to the peer's eventfd");
 }
 
 #[test]
