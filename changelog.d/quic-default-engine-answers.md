@@ -27,3 +27,7 @@
   which anybody who sees the client's first packet can make, leaves no room for the handshake.
   On the default engine it hung for good, unless the application had put a time limit on it. A
   server's token for later connections is not kept if it is that long (more than 512 bytes).
+- **giong-quic**: tasks that wait again and again under a time limit, in turns with one another,
+  leave nothing behind on the default engine. In `Connection::accept_bi`, `accept_uni`,
+  `open_bi`, `flushed` and the like each new try added an entry until the event came or the
+  connection ended.

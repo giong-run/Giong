@@ -448,11 +448,21 @@ fn hand_over(
 
 /// Adds `w`, unless the last one added wakes the same task: a future polled
 /// again and again before anything happens would otherwise add itself
-/// each time.
+/// each time. So would two tasks that ask in turns, each under a time limit:
+/// before the list grows, those that wake the same task become one. (They
+/// do not leave with the future that put them there: a caller may poll one
+/// once, drop it and count on being woken.)
 fn add_waker(list: &mut Vec<Waker>, w: &Waker) {
-    if !list.last().is_some_and(|last| last.will_wake(w)) {
-        list.push(w.clone());
+    if list.last().is_some_and(|last| last.will_wake(w)) {
+        return;
     }
+    if list.len() == list.capacity() {
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|w| seen.insert((w.data(), std::ptr::from_ref(w.vtable()))));
+        // Room for as many again, so that this is not done for each one.
+        list.reserve_exact(list.len().max(4));
+    }
+    list.push(w.clone());
 }
 
 fn wake_all(w: &mut Vec<Waker>) {
@@ -2217,6 +2227,17 @@ mod tests {
         add_waker(&mut list, &b);
         add_waker(&mut list, &b);
         assert_eq!(list.len(), 2);
+        // Many of them, in turns: the list stays within twice their number,
+        // and has all of them, the first first.
+        let tasks: Vec<_> = (0..20).map(|_| Waker::from(Arc::new(Task))).collect();
+        let mut list = Vec::new();
+        for w in tasks.iter().cycle().take(2000) {
+            add_waker(&mut list, w);
+        }
+        assert!(list.len() <= 2 * tasks.len(), "{}", list.len());
+        for (kept, w) in list.iter().zip(&tasks) {
+            assert!(kept.will_wake(w));
+        }
     }
 
     /// A server on this worker with `places`, and a client's configuration
