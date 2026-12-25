@@ -711,6 +711,114 @@ fn an_accept_given_up_leaves_the_channel_to_the_others() {
     });
 }
 
+/// Waits until the listener at `path` has taken `n` connections out of its
+/// backlog (the kernel shows those as connected, 03, and one that still
+/// waits as connecting, 02).
+async fn accepted(path: &SockPath, n: usize) {
+    let path = path.0.to_str().unwrap();
+    let taken = async {
+        loop {
+            let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+            let connected = |l: &&str| l.ends_with(path) && l.split(' ').any(|f| f == "03");
+            if sockets.lines().filter(connected).count() == n {
+                return;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(4), taken)
+        .await
+        .expect("the connection was not accepted");
+}
+
+/// An accept takes connections while handshakes of others are under way. The
+/// one that a new connection wakes is the one that looks for it, whoever
+/// took the ones before, and whoever has given up since.
+#[test]
+fn an_accept_given_up_leaves_the_next_connection_to_the_others() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let first = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        giong::yield_now().await;
+        let other = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        giong::yield_now().await;
+        // Two clients that say nothing: accepted, their handshakes wait.
+        let _silent = StdUnixStream::connect(&path.0).unwrap();
+        accepted(&path, 1).await;
+        let _silent_too = StdUnixStream::connect(&path.0).unwrap();
+        accepted(&path, 2).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        // The next one's handshake ends at once (it sends nonsense).
+        let next = StdUnixStream::connect(&path.0).unwrap();
+        std::io::Write::write_all(&mut &next, b"nonsense").unwrap();
+        // Well before the 5 seconds the silent ones are given.
+        let err = timeout(Duration::from_secs(4), other)
+            .await
+            .expect("a client connected and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
+/// While 64 handshakes are under way no accept looks for a connection. Each
+/// that was woken for one meanwhile looks again when there is room, not only
+/// the first: it may be the one that is left.
+#[test]
+fn accepts_that_found_no_room_for_a_handshake_look_again() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let mut accepts = std::collections::VecDeque::new();
+        for _ in 0..4 {
+            let listener = listener.clone();
+            accepts.push_back(giong::spawn(
+                async move { listener.accept().await.map(drop) },
+            ));
+            giong::yield_now().await;
+        }
+        // Clients that say nothing, as many as there are handshakes at once,
+        // and one more: that one waits in the backlog.
+        let mut silent = Vec::new();
+        for n in 1..=64 {
+            silent.push(StdUnixStream::connect(&path.0).unwrap());
+            accepted(&path, n).await;
+        }
+        silent.push(StdUnixStream::connect(&path.0).unwrap());
+        sleep(Duration::from_millis(5)).await;
+        // One goes, which ends an accept; the one in the backlog takes its
+        // place. Then another goes: now there is room.
+        for left in [64, 63] {
+            drop(silent.remove(0));
+            let ended = timeout(Duration::from_secs(4), accepts.pop_front().unwrap()).await;
+            assert!(ended.unwrap().unwrap().is_err());
+            accepted(&path, left).await;
+        }
+        for _ in 0..4 {
+            giong::yield_now().await;
+        }
+        let given_up = accepts.pop_front().unwrap();
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        let next = StdUnixStream::connect(&path.0).unwrap();
+        std::io::Write::write_all(&mut &next, b"nonsense").unwrap();
+        let err = timeout(Duration::from_secs(4), accepts.pop_front().unwrap())
+            .await
+            .expect("a client connected and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
 /// The same with two handshakes that end together: each ends one accept.
 #[test]
 fn handshakes_that_end_together_end_an_accept_each() {

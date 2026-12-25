@@ -69,7 +69,7 @@ use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::driver::Io;
@@ -1028,10 +1028,16 @@ pub struct IpcListener {
     /// own, so that a process that connects and sends nothing holds up no
     /// other.
     handshakes: RefCell<Vec<Handshake>>,
-    /// The `accept` futures that wait. Handshakes are not one future's:
-    /// whichever polls takes one that is done, so they wake the one that
-    /// has waited longest, and it passes on what it leaves.
+    /// The `accept` futures that wait for a handshake to end. Handshakes
+    /// are not one future's: whichever polls takes one that is done, so
+    /// they wake the one that has waited longest, and it passes on what it
+    /// leaves.
     acceptors: Seats,
+    /// The tasks of the `accept` futures that looked while
+    /// [`MAX_HANDSHAKES`] were under way, and so not for a connection. The
+    /// socket may have woken them for one, and counts on none of them until
+    /// they do: all of them look again once there is room.
+    no_room: RefCell<Vec<Waker>>,
 }
 
 /// One `accept` future's place among those that wait.
@@ -1063,6 +1069,7 @@ impl IpcListener {
             max_capacity,
             handshakes: RefCell::new(Vec::new()),
             acceptors: Seats::listed(),
+            no_room: RefCell::new(Vec::new()),
         })
     }
 
@@ -1099,17 +1106,30 @@ impl IpcListener {
     pub async fn accept(&self) -> io::Result<(Sender, Receiver)> {
         let mut incoming = Box::pin(self.inner.accept());
         // A handshake that is done, or a wait for one and for the next
-        // connection.
+        // connection. The handshakes wake whichever `accept` has waited
+        // longest. The socket wakes this one's task itself: it keeps a line
+        // of its own for those that wait for a connection, in another order
+        // (who takes one goes to its back), and it counts on the one it
+        // calls to look.
         let mut next = |cx: &mut Context<'_>| loop {
             {
+                let one = &mut Context::from_waker(self.acceptors.waker());
                 let mut handshakes = self.handshakes.borrow_mut();
                 for i in 0..handshakes.len() {
-                    if let Poll::Ready(out) = Pin::new(&mut handshakes[i]).poll(cx) {
+                    if let Poll::Ready(out) = Pin::new(&mut handshakes[i]).poll(one) {
                         handshakes.remove(i);
+                        drop(handshakes);
+                        for waker in self.no_room.take() {
+                            waker.wake();
+                        }
                         return Poll::Ready(out.unwrap_or_else(|e| Err(lost_handshake(e))));
                     }
                 }
                 if handshakes.len() >= MAX_HANDSHAKES {
+                    let mut no_room = self.no_room.borrow_mut();
+                    if !no_room.iter().any(|w| w.will_wake(cx.waker())) {
+                        no_room.push(cx.waker().clone());
+                    }
                     return Poll::Pending;
                 }
             }
@@ -1134,7 +1154,7 @@ impl IpcListener {
         };
         poll_fn(|cx| {
             self.acceptors.look();
-            let poll = next(&mut Context::from_waker(self.acceptors.waker()));
+            let poll = next(cx);
             if poll.is_ready() {
                 self.acceptors.served(&mut place.seat);
             } else {
