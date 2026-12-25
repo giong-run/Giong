@@ -204,6 +204,9 @@ const DELETED_AFTER: Duration = Duration::from_secs(3);
 /// itself before the next one tells it to: past the 250 ms in which giong
 /// counts a second signal as the first.
 const LEFT_OVER_LEAVES: Duration = Duration::from_secs(1);
+/// How many ports after the project's own a linked git worktree looks at for
+/// a free one: more worktrees than that are hardly served at once.
+const OTHER_PORTS: u16 = 50;
 /// How long a new build must stay up after it binds before it counts as
 /// started and the running one is retired: a build that binds and then
 /// fails in its start-up is a failed start (#431). The running one stops
@@ -389,6 +392,13 @@ struct Dev {
     /// The addresses the service is told to listen on (`LISTEN`), after
     /// [`loopback_unless_lan`]; empty: the service's own choice.
     addresses: Vec<SocketAddr>,
+    /// The addresses last told: the project's files name them, or a note did
+    /// ([`Dev::say_other_ports`]).
+    told: Vec<SocketAddr>,
+    /// How many ports after one in use may be taken instead of it:
+    /// [`OTHER_PORTS`] in a linked git worktree whose address comes from the
+    /// files, which name the same one in every worktree; else none.
+    other_ports: u16,
     #[cfg(unix)]
     listeners: Vec<std::os::fd::OwnedFd>,
     /// The listening sockets while nothing serves, where the port cannot be
@@ -664,6 +674,9 @@ impl Dev {
             }
         }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
+        let shared_address = args.value("listen").is_none()
+            && !listen.is_empty()
+            && may_take_another_port(&project.root);
         let log_path = state_dir.join("dev.log");
         let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
@@ -690,6 +703,8 @@ impl Dev {
             },
             listen: Vec::new(),
             addresses: listen.clone(),
+            told: listen,
+            other_ports: if shared_address { OTHER_PORTS } else { 0 },
             #[cfg(unix)]
             listeners: Vec::new(),
             #[cfg(unix)]
@@ -742,10 +757,84 @@ impl Dev {
             dev.report.push(finding);
         }
         if !left_over.is_empty() {
-            dev.finish_left_over(&left_over, &listen);
+            dev.finish_left_over(&left_over);
         }
-        dev.bind(listen)?;
+        dev.bind()?;
         Ok(dev)
+    }
+
+    /// Where the service binds by itself: serves `wanted`, each on the next
+    /// free port when its own is in use, as the `refused` ones are whatever a
+    /// look finds. False when there is none it may take. The ports are only
+    /// looked at, so another program may still be first
+    /// ([`Dev::start_where_free`]).
+    fn look_for_ports(&mut self, wanted: &[SocketAddr], refused: &[SocketAddr]) -> bool {
+        if self.other_ports == 0 {
+            return false;
+        }
+        let free = on_free_ports(wanted, self.other_ports, |a| {
+            if refused.contains(&a) {
+                return Err(std::io::ErrorKind::AddrInUse.into());
+            }
+            look_at(a)
+        });
+        if let Ok(free) = &free {
+            self.addresses = free.iter().map(|(a, ())| *a).collect();
+        }
+        free.is_ok()
+    }
+
+    /// Starts a service that binds by itself, and again on the next free port
+    /// when its own bind is refused, if it may have another. The refusal
+    /// counts, not a look afterwards: the program that had the port may have
+    /// ended since. But a service refused twice in a row where nobody is
+    /// found wants a port that is not among its addresses: they stay, and the
+    /// next start is on them.
+    fn start_where_free(&mut self, exe: &Path) -> Result<Service, Finding> {
+        let wanted = self.addresses.clone();
+        let mut refused = Vec::new();
+        let mut nobody_there = false;
+        loop {
+            let started = self.start(exe, false);
+            if !matches!(&started, Err(f) if f.code == Code::PORT_IN_USE) {
+                return started;
+            }
+            let mut used = self.addresses.clone();
+            used.retain(|a| look_at(*a).is_err());
+            let nobody_twice = nobody_there && used.is_empty();
+            nobody_there = used.is_empty();
+            if nobody_there {
+                used.clone_from(&self.addresses);
+            }
+            refused.extend(used);
+            if nobody_twice || !self.look_for_ports(&wanted, &refused) {
+                self.addresses = wanted;
+                return started;
+            }
+        }
+    }
+
+    /// Says which other ports are served than those told so far, once they
+    /// are held: by this runner's sockets, or by the service that binds them.
+    fn say_other_ports(&mut self) {
+        let told = std::mem::replace(&mut self.told, self.addresses.clone());
+        for (addr, other) in told
+            .iter()
+            .zip(&self.addresses)
+            .filter(|(told, now)| told != now)
+        {
+            let holder = devctl::port_project(addr.port())
+                .map(|root| format!(" (giong dev of {})", root.display()))
+                .unwrap_or_default();
+            self.say(
+                "note",
+                format!(
+                    "{addr} is in use{holder}: this git worktree is served on {other} \
+                     (--listen or LISTEN names another)"
+                ),
+                json!({"wanted": addr.to_string(), "listen": other.to_string()}),
+            );
+        }
     }
 
     /// Waits for the services of the runner before this one: the build that
@@ -753,7 +842,7 @@ impl Dev {
     /// runner ends at once at Ctrl-C, a service after the requests it has:
     /// started again right away, giong dev found the port in use, by the very
     /// service it had just stopped.
-    fn finish_left_over(&mut self, services: &[LeftOver], listen: &[SocketAddr]) {
+    fn finish_left_over(&mut self, services: &[LeftOver]) {
         for service in services {
             self.say(
                 "note",
@@ -782,17 +871,19 @@ impl Dev {
             }
         }
         // A process that ends is gone, as macOS tells it, a moment before the
-        // port it held is free.
+        // port it held is free. Only that one is waited for: in a git worktree
+        // the port that the files name may be another giong dev's for good.
         let until = Instant::now() + LEFT_OVER_LEAVES;
-        while listen.iter().any(|a| in_use(*a)) && Instant::now() < until {
+        let held = || services.iter().flat_map(|s| &s.addresses);
+        while held().any(|a| in_use(*a)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     /// Binds the listening sockets the service will share (Unix, and a giong
     /// that takes them).
-    fn bind(&mut self, listen: Vec<SocketAddr>) -> Result<(), Failure> {
-        if listen.is_empty() {
+    fn bind(&mut self) -> Result<(), Failure> {
+        if self.addresses.is_empty() {
             if self.once {
                 return Ok(());
             }
@@ -815,23 +906,33 @@ impl Dev {
                         .into(),
                     json!({}),
                 );
+                self.look_for_ports(&self.addresses.clone(), &[]);
                 return Ok(());
             }
-            for addr in &listen {
-                let sock = listen_on(*addr)?;
-                self.listeners.push(sock);
-            }
-            self.listen = listen;
+            self.bind_sockets()
         }
         #[cfg(not(unix))]
         {
-            let _ = listen;
             self.say(
                 "note",
                 "on Windows each restart stops the old build first".into(),
                 json!({}),
             );
+            self.look_for_ports(&self.addresses.clone(), &[]);
+            Ok(())
         }
+    }
+
+    /// Binds the sockets that every build shares. The one that finds a port
+    /// free is the one that serves: a port let go again could be another
+    /// giong dev's a moment later.
+    #[cfg(unix)]
+    fn bind_sockets(&mut self) -> Result<(), Failure> {
+        let bound = on_free_ports(&self.addresses, self.other_ports, crate::devsock::listen_on)
+            .map_err(|(addr, e)| cannot_bind(addr, &e))?;
+        (self.listen, self.listeners) = bound.into_iter().unzip();
+        self.addresses.clone_from(&self.listen);
+        self.say_other_ports();
         Ok(())
     }
 
@@ -1597,22 +1698,22 @@ impl Dev {
         }
         #[cfg(unix)]
         if shared && self.listeners.is_empty() {
-            let bound: Result<Vec<_>, Failure> =
-                self.listen.iter().map(|a| listen_on(*a)).collect();
-            match bound {
-                Ok(listeners) => self.listeners = listeners,
-                Err(f) => {
-                    let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
-                    self.report.push(finding.clone());
-                    let fields = json!({"finding": finding.to_json()});
-                    self.fail("start_failed", "start", finding, fields, None);
-                    return;
-                }
+            if let Err(f) = self.bind_sockets() {
+                let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
+                self.report.push(finding.clone());
+                let fields = json!({"finding": finding.to_json()});
+                self.fail("start_failed", "start", finding, fields, None);
+                return;
             }
         }
+        let again = self.starts > 0;
         self.starting = true;
         self.write_state();
-        let started = self.start(&exe, shared);
+        let started = if shared {
+            self.start(&exe, shared)
+        } else {
+            self.start_where_free(&exe)
+        };
         self.starting = false;
         match started {
             Ok(service) => {
@@ -1620,13 +1721,14 @@ impl Dev {
                 if let Some(old) = self.current.replace(service) {
                     self.retire(old);
                 }
-                if self.served || self.starts > 1 {
+                if again {
                     self.restarts += 1;
                 }
                 self.served = true;
                 self.failure = None;
                 self.write_state();
                 ends_with_us(Role::Starting, None);
+                self.say_other_ports();
                 self.say_ready(changed_at, pid, false);
                 // After "ready", so clients do not wait for it; before any
                 // next build, which runs on this thread.
@@ -1939,7 +2041,15 @@ impl Dev {
                     service.main_panicked.store(false, Ordering::Relaxed);
                     // A build that binds and then fails in its start-up
                     // must not count as started either.
-                    settle_until = Some(floor.max(Instant::now() + SETTLE_AFTER_READY));
+                    let settled = floor.max(Instant::now() + SETTLE_AFTER_READY);
+                    // Until the service binds the port is free to the one of
+                    // another giong dev, which may be what answered: this one
+                    // is to find the port in use then, as with `held`.
+                    settle_until = Some(if another_giong_devs(&probes, service.pid) {
+                        deadline
+                    } else {
+                        settled
+                    });
                     continue;
                 }
                 if now > deadline {
@@ -2912,6 +3022,11 @@ fn says_port_in_use(tail: &str) -> bool {
         || t.contains("addrinuse")
         || t.contains("os error 10048")
         || t.contains("only one usage of each socket address")
+        // WSAEACCES, for a port that another program has on every address
+        // or that Windows keeps, as an error is shown and as unwrap prints it.
+        // A firewall that refuses a connection gives it too.
+        || ((t.contains("os error 10013") || t.contains("code: 10013,"))
+            && !t.contains("cannot connect to"))
 }
 
 fn watch_limit() -> Finding {
@@ -3435,6 +3550,36 @@ fn accepts(addrs: &[SocketAddr]) -> bool {
         .any(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(100)).is_ok())
 }
 
+/// Looks whether `addr` is free for a service that binds it by itself. A bind
+/// alone does not tell on every system: Windows lets one of every address
+/// succeed beside a service on loopback, and the other way round. So the look
+/// is at loopback, where the clients go, and a service that answers counts.
+fn look_at(addr: SocketAddr) -> std::io::Result<()> {
+    let addr = probe_address(addr);
+    if accepts(&[addr]) {
+        return Err(std::io::ErrorKind::AddrInUse.into());
+    }
+    std::net::TcpListener::bind(addr).map(drop)
+}
+
+/// Whether what listens on one of `addrs` is not `service` but the service of
+/// another giong dev, or a giong dev that hands its socket down. Another one
+/// may have the same port of the other IP version: the service listens then.
+fn another_giong_devs(addrs: &[SocketAddr], service: u32) -> bool {
+    let me = u64::from(std::process::id());
+    addrs
+        .iter()
+        .map(|a| devctl::listeners(a.port()))
+        .filter(|pids| !pids.contains(&service))
+        .flatten()
+        .flat_map(|pid| [Some(pid.into()), parent(pid.into())])
+        .flatten()
+        .any(|pid| {
+            let name = program_name(pid);
+            pid != me && name.is_some() && name == program_name(me)
+        })
+}
+
 /// Whether something listens on `addr`, or held it a moment ago.
 fn in_use(addr: SocketAddr) -> bool {
     std::net::TcpListener::bind(addr).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
@@ -3682,6 +3827,8 @@ struct LeftOver {
     when: Value,
     /// Its program, a build of this project, for the same reason.
     exe: PathBuf,
+    /// Where its runner served.
+    addresses: Vec<SocketAddr>,
 }
 
 impl LeftOver {
@@ -3691,6 +3838,12 @@ impl LeftOver {
         let Ok(target) = fs::canonicalize(target) else {
             return Vec::new();
         };
+        let addresses: Vec<SocketAddr> = state["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str()?.parse().ok())
+            .collect();
         let one = |pid: &Value, when: &Value, exe: &Value| {
             // The file may be gone; its folder tells whether a link is on the
             // way.
@@ -3699,6 +3852,7 @@ impl LeftOver {
                 pid: pid.as_u64().filter(|p| *p > 1)?,
                 when: when.clone(),
                 exe: fs::canonicalize(exe.parent()?).ok()?.join(exe.file_name()?),
+                addresses: addresses.clone(),
             };
             (service.exe.starts_with(&target) && service.runs()).then_some(service)
         };
@@ -3963,24 +4117,74 @@ fn loopback_unless_lan(listen: Vec<SocketAddr>, lan: bool) -> (Vec<SocketAddr>, 
     (listen, findings)
 }
 
-/// A listening socket for `addr`, as the runtime makes one.
+/// Whether `giong dev` may serve `root` on another port than the one that its
+/// files name: they are the same in every worktree of the repository. An
+/// address of the environment is meant for this one.
+pub(super) fn may_take_another_port(root: &Path) -> bool {
+    std::env::var_os("LISTEN").map_or(true, |v| v.is_empty()) && watch::in_linked_worktree(root)
+}
+
+/// What `bind` gives for each of `wanted`; when its port is in use, for the
+/// first of the `other_ports` after it that is free and that `wanted` does not
+/// name too. Fails with the address wanted and why it is not to be had: for
+/// one refused for another reason (a port below 1024 without the right to it,
+/// an address of another machine) the next port is no answer.
+fn on_free_ports<T>(
+    wanted: &[SocketAddr],
+    other_ports: u16,
+    mut bind: impl FnMut(SocketAddr) -> std::io::Result<T>,
+) -> Result<Vec<(SocketAddr, T)>, (SocketAddr, std::io::Error)> {
+    let mut bound = Vec::new();
+    for addr in wanted {
+        let why = match bind(*addr) {
+            Ok(it) => {
+                bound.push((*addr, it));
+                continue;
+            }
+            Err(e) => e,
+        };
+        let others = match why.kind() {
+            std::io::ErrorKind::AddrInUse => other_ports,
+            // Windows has no ports that take a right, and says this of one
+            // that another program has on every address, or that it keeps.
+            std::io::ErrorKind::PermissionDenied if cfg!(windows) => other_ports,
+            _ => 0,
+        };
+        let other = (addr.port()..=addr.port().saturating_add(others))
+            .map(|port| {
+                let mut other = *addr;
+                other.set_port(port);
+                other
+            })
+            .filter(|other| !wanted.contains(other))
+            .find_map(|other| Some((other, bind(other).ok()?)));
+        bound.push(other.ok_or((*addr, why))?);
+    }
+    Ok(bound)
+}
+
+/// Why `addr` could not be bound, and what to do about it.
 #[cfg(unix)]
-fn listen_on(addr: SocketAddr) -> Result<std::os::fd::OwnedFd, Failure> {
-    crate::devsock::listen_on(addr).map_err(|e: std::io::Error| {
-        Failure::new(
-            Code::PORT_IN_USE,
-            format!("{addr} cannot be bound: {e}"),
-            if e.kind() == std::io::ErrorKind::AddrInUse {
+fn cannot_bind(addr: SocketAddr, e: &std::io::Error) -> Failure {
+    Failure::new(
+        Code::PORT_IN_USE,
+        format!("{addr} cannot be bound: {e}"),
+        match e.kind() {
+            std::io::ErrorKind::AddrInUse => {
                 devctl::port_owner_fix(addr.port()).unwrap_or_else(|| {
                     "another program listens there (a service started by hand?): stop it, or \
                      set another LISTEN in .env"
                         .to_string()
                 })
-            } else {
-                "check the address: it must be one of this machine's".to_string()
-            },
-        )
-    })
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "this user may not listen on that port (those below 1024 are the system's): set \
+                 another LISTEN in .env, such as 127.0.0.1:8080"
+                    .to_string()
+            }
+            _ => "check the address: it must be one of this machine's".to_string(),
+        },
+    )
 }
 
 /// The `dev` features to turn on for `package`'s build: `giong/dev` when it
@@ -4277,6 +4481,85 @@ mod tests {
         assert!(example_listen(&[var("127.0.0.1:0")]).is_err());
     }
 
+    /// The next port is taken only for one that is in use, and never one that
+    /// the files name for another address.
+    #[test]
+    fn a_port_in_use_gives_the_next_free_one() {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        let addrs = |ports: &[u16]| -> Vec<SocketAddr> {
+            let at = |port| SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port);
+            ports.iter().map(|port| at(*port)).collect()
+        };
+        let ports = |wanted: &[u16], others: u16, used: &[u16]| {
+            let bind = |a: SocketAddr| match a.port() {
+                ..=1023 => Err(PermissionDenied.into()),
+                port if used.contains(&port) => Err(AddrInUse.into()),
+                port => Ok(port),
+            };
+            on_free_ports(&addrs(wanted), others, bind)
+                .map(|bound| {
+                    assert!(bound.iter().all(|(a, port)| a.port() == *port));
+                    bound.into_iter().map(|(_, port)| port).collect::<Vec<_>>()
+                })
+                .map_err(|(a, e)| (a.port(), e.kind()))
+        };
+        assert_eq!(ports(&[8080], 50, &[]), Ok(vec![8080]));
+        assert_eq!(ports(&[8080], 50, &[8080, 8081]), Ok(vec![8082]));
+        assert_eq!(ports(&[8080, 8081], 50, &[8080]), Ok(vec![8082, 8081]));
+        // Not a worktree, or none free: the error is about the port wanted.
+        assert_eq!(ports(&[8080], 0, &[8080]), Err((8080, AddrInUse)));
+        assert_eq!(ports(&[8080], 1, &[8080, 8081]), Err((8080, AddrInUse)));
+        assert_eq!(ports(&[65535], 50, &[65535]), Err((65535, AddrInUse)));
+        // Refused for want of a right, though 1024 is free. Windows asks for
+        // none: the port is another's.
+        let denied = if cfg!(windows) {
+            Ok(vec![1024])
+        } else {
+            Err((1000, PermissionDenied))
+        };
+        assert_eq!(ports(&[1000], 50, &[]), denied);
+    }
+
+    /// A service on loopback has the port for one that wants every address,
+    /// and the other way round: a bind alone does not tell on every system.
+    #[test]
+    fn a_look_at_a_port_finds_who_answers_on_loopback() {
+        for (has, wants) in [("127.0.0.1", "0.0.0.0"), ("0.0.0.0", "127.0.0.1")] {
+            let held = std::net::TcpListener::bind((has, 0)).unwrap();
+            let port = held.local_addr().unwrap().port();
+            let look = || look_at(SocketAddr::new(wants.parse().unwrap(), port));
+            assert_eq!(
+                look().unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse,
+                "{has}"
+            );
+        }
+    }
+
+    /// Several that look for a port at once hold what they found.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_found_free_is_held() {
+        // One with a thousand after it.
+        let first = std::iter::repeat_with(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .find(|l| l.local_addr().unwrap().port() < 60_000)
+            .unwrap();
+        let wanted = [first.local_addr().unwrap()];
+        let bind = || on_free_ports(&wanted, 1000, crate::devsock::listen_on).unwrap();
+        let found: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(bind)).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let mut ports: Vec<u16> = found.iter().map(|(a, _)| a.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 8, "{found:?}");
+        assert!(!ports.contains(&wanted[0].port()));
+        for (addr, _) in &found {
+            assert!(accepts(&[*addr]), "{addr} is not the socket's");
+        }
+    }
+
     #[test]
     fn only_copies_of_the_same_binary_are_removed() {
         assert!(is_copy_of("app", "app-1234-1.exe"));
@@ -4532,12 +4815,18 @@ mod tests {
             "called `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }",
             "Error: Address already in use (os error 48)",
             "bind: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)",
+            "An attempt was made to access a socket in a way forbidden by its access permissions. (os error 10013)",
+            "called `Result::unwrap()` on an `Err` value: Os { code: 10013, kind: PermissionDenied, message: \"verboten\" }",
         ] {
             assert!(says_port_in_use(tail), "{tail}");
         }
-        assert!(!says_port_in_use(
-            "thread 'main' panicked at src/main.rs:3:5:\nboom"
-        ));
+        for tail in [
+            "thread 'main' panicked at src/main.rs:3:5:\nboom",
+            // A firewall between the service and its database.
+            "GIONG-E3002: cannot connect to db.lan:5432: verboten (os error 10013)",
+        ] {
+            assert!(!says_port_in_use(tail), "{tail}");
+        }
     }
 
     #[test]

@@ -257,8 +257,9 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      5. `giong dev stop` when you are done. `giong dev status --all` lists every project on this\n   \
      machine.\n\n\
      Do not run the service with `cargo run`, `cargo build --release`, Docker or a second\n\
-     terminal. One `giong dev` per checkout: in a git worktree, start its own on a free port\n\
-     (`giong dev --background --listen 127.0.0.1:PORT`) and leave the runners you did not start.\n")
+     terminal. One `giong dev` per checkout: in a git worktree, start its own and leave the\n\
+     runners you did not start. It takes the next free port when the project's is in use, and\n\
+     prints it.\n")
 }
 
 fn agents_block(version: &str, offer: &Offer, serves: Serves) -> String {

@@ -5098,7 +5098,10 @@ Another process listens on the port the service is configured to use, so the ser
 
 - Stop the other process, or use another port. `giong dev` names the process that listens there when the system says (Linux, macOS, Windows); otherwise `ss -ltnp` on Linux, `lsof -i :PORT` on macOS or `netstat -ano` on Windows shows which one.
 - When the process is `giong dev` itself, it holds the port for the service and hands the socket down: the service must bind exactly `LISTEN` with `giong::net::TcpListener` (giong 1.5 or later, which giong-web's `serve` uses), not `std::net::TcpListener` or another runtime's listener.
-- When it is a `giong dev` of another project, or of another git worktree of this one, the message names its directory. Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
+- When it is a `giong dev` of another project, the message names its directory. (In a git worktree made with `git worktree add`, `giong dev` takes the next free port by itself when `LISTEN` comes from `.env` or `.env.example`, and `giong doctor` says nothing of the one in use.) Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
+- When the port in `LISTEN` is free, it is another one that the service binds, such as one for its metrics. `giong dev` gives a git worktree another `LISTEN` only: give each worktree a value of its own for the other port too.
+- When the message says "Permission denied", no process has the port: this user may not listen on it, as on one below 1024 without root. Set a `LISTEN` with a higher port in `.env`.
+- On Windows, "forbidden by its access permissions" (`os error 10013`) means that another process has the port on every address, or that Windows keeps it for itself: `netsh interface ipv4 show excludedportrange protocol=tcp` lists those.
 
 [All error codes](README.md)
 "#),

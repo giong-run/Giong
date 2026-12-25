@@ -433,6 +433,12 @@ pub fn slow_enabled(test: &str) -> bool {
 /// same number (issue #949). Each port here was free when checked; a port
 /// some other program holds is skipped.
 pub fn free_port() -> u16 {
+    free_ports(1)
+}
+
+/// The first of `count` ports in a row, each as [`free_port`] gives one: for
+/// a test in which a program looks for the next free one by itself.
+pub fn free_ports(count: u16) -> u16 {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -447,11 +453,12 @@ pub fn free_port() -> u16 {
     // Test binaries running at the same time start at different places.
     let start = std::process::id().wrapping_mul(7919) % span;
     loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let n = NEXT.fetch_add(count.into(), Ordering::Relaxed);
         assert!(n < span, "every port in {low}..{high} was tried");
-        let port = low + ((start + n) % span) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        let first = low + ((start + n) % span) as u16;
+        let mut all = first..first.saturating_add(count);
+        if all.end <= high && all.all(|port| TcpListener::bind(("127.0.0.1", port)).is_ok()) {
+            return first;
         }
     }
 }

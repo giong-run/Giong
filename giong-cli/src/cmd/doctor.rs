@@ -891,11 +891,23 @@ fn env_checks(root: &Path, r: &mut Report) {
             );
         }
     }
-    let listen = ["LISTEN", "ADDR", "BIND"]
-        .iter()
-        .find_map(|k| values.get(*k).cloned())
+    // The environment goes before `.env`, as for giong dev.
+    let given = std::env::var("LISTEN").ok().filter(|v| !v.is_empty());
+    let named_in = if given.is_some() {
+        "LISTEN in the environment"
+    } else {
+        ".env"
+    };
+    let listen = given
+        .or_else(|| {
+            let mut keys = ["LISTEN", "ADDR", "BIND"].iter();
+            keys.find_map(|k| values.get(*k).cloned())
+        })
         .or_else(|| values.get("PORT").map(|p| format!("0.0.0.0:{p}")));
-    if let Some(addr) = listen {
+    // Where giong dev takes the next free port for that of LISTEN, one in use
+    // is nothing to put right.
+    let goes_on = values.contains_key("LISTEN") && super::dev::may_take_another_port(root);
+    if let Some(addr) = listen.filter(|_| !goes_on) {
         if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
             if let Err(e) = TcpListener::bind(sock) {
                 if e.kind() == std::io::ErrorKind::AddrInUse && !own_dev_serves(root, sock.port()) {
@@ -915,7 +927,10 @@ fn env_checks(root: &Path, r: &mut Report) {
                             Severity::Warning,
                             format!("{addr} is already in use"),
                         )
-                        .detail("the service is configured to listen there (.env), and another process does")
+                        .detail(format!(
+                            "the service is configured to listen there ({named_in}), and another \
+                             process does"
+                        ))
                         .fix(fix),
                     );
                 }
@@ -1128,6 +1143,17 @@ mod tests {
         ));
         assert!(!dev_listens_on(&json!({"listen": ["127.0.0.1:1"]}), port));
         assert!(!dev_listens_on(&json!({}), port));
+        // In a git worktree the main checkout has it as a rule, and giong dev
+        // takes the next one.
+        std::fs::write(dir.join(".git"), "gitdir: /w/.git/worktrees/a\n").unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(&dir, &mut r);
+        assert_eq!(in_use(&r), None);
+        // Not for a port that only the service reads.
+        std::fs::write(dir.join(".env"), format!("BIND=127.0.0.1:{port}\n")).unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(&dir, &mut r);
+        assert!(in_use(&r).is_some(), "{:?}", r.findings());
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
