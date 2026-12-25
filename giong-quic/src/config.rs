@@ -432,7 +432,26 @@ pub struct ClientConfig {
     /// Address validation tokens servers gave (NEW_TOKEN), kept across the
     /// connections made with this configuration and its clones, so that a
     /// returning client skips a Retry round trip.
-    pub(crate) tokens: Arc<quinn_proto::TokenMemoryCache>,
+    pub(crate) tokens: Arc<Tokens>,
+}
+
+/// quinn-proto's store of address validation tokens, but for the long ones.
+#[derive(Default)]
+pub(crate) struct Tokens(quinn_proto::TokenMemoryCache);
+
+impl quinn_proto::TokenStore for Tokens {
+    /// A token of more than 512 bytes is not kept. Every Initial packet of
+    /// the next connection carries it, in 1,200 bytes with the ClientHello,
+    /// and one that leaves no room ends that connection before it starts.
+    fn insert(&self, server_name: &str, token: bytes::Bytes) {
+        if token.len() <= 512 {
+            self.0.insert(server_name, token);
+        }
+    }
+
+    fn take(&self, server_name: &str) -> Option<bytes::Bytes> {
+        self.0.take(server_name)
+    }
 }
 
 impl ClientConfig {

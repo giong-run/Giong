@@ -108,7 +108,7 @@ struct Conn {
     local: Option<IpAddr>,
     /// Client: where the tokens the server gives for later connections
     /// (NEW_TOKEN) are kept, and the server's name there.
-    tokens: Option<(Arc<quinn_proto::TokenMemoryCache>, Box<str>)>,
+    tokens: Option<(Arc<crate::config::Tokens>, Box<str>)>,
 }
 
 impl Conn {

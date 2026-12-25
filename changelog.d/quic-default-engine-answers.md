@@ -23,3 +23,7 @@
 - **giong-quic**: writing to or finishing a `SendStream` that is over says that the stream is
   closed, not that the connection was lost, on the default engine. The code is still
   `GIONG-E3603`.
+- **giong-quic**: a connect ends with an error at once where the address token of a Retry packet,
+  which anybody who sees the client's first packet can make, leaves no room for the handshake.
+  On the default engine it hung for good, unless the application had put a time limit on it. A
+  server's token for later connections is not kept if it is that long (more than 512 bytes).

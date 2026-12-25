@@ -972,6 +972,7 @@ impl State {
                     _ => {}
                 }
             }
+            let drained = conn.c.is_drained();
             loop {
                 self.scratch.clear();
                 let before = conn.moving();
@@ -1003,7 +1004,10 @@ impl State {
                     None => break,
                 }
             }
-            if !again {
+            // quinn-proto may end the connection while it builds a packet (a
+            // token that leaves no room for the handshake): its events say
+            // so, and no timer or datagram would ask for them.
+            if !again && conn.c.is_drained() == drained {
                 break;
             }
         }
@@ -3025,6 +3029,41 @@ mod tests {
         assert!(st.conns.iter().flatten().count() <= st.places);
         assert!(st.ep.open_connections() <= st.places);
         conn
+    }
+
+    /// A token goes in every Initial packet of the client, beside its
+    /// handshake. In a Retry, which anyone who sees the client's first
+    /// packet can make, one that leaves no room ends the attempt at once.
+    /// One that a server gave for the next connection is not used then.
+    #[test]
+    fn a_token_too_long_to_send_does_not_hang_a_connect() {
+        use crate::native::packet;
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let long = Duration::from_secs(10);
+            for len in [1143, 1200] {
+                let wire = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let to = wire.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0; 2048];
+                    let (n, from) = wire.recv_from(&mut buf).unwrap();
+                    let h = packet::parse(&buf[..n], 8).unwrap();
+                    let (mut retry, token) = ([0; 2048], vec![7; len]);
+                    let n = packet::write_retry(&mut retry, h.scid, &[9; 8], h.dcid, &token);
+                    wire.send_to(&retry[..n.unwrap()], from).unwrap();
+                });
+                let r = giong::time::timeout(long, client.connect(to, "localhost", &cc)).await;
+                let e = r.expect("still waits").err().expect("no connection");
+                assert!(e.to_string().contains("packet space"), "{len}: {e}");
+            }
+            for len in [512, 513, 1200] {
+                quinn_proto::TokenStore::insert(&*cc.tokens, "localhost", vec![7; len].into());
+                let to = sh.local_addr().unwrap();
+                let r = giong::time::timeout(long, client.connect(to, "localhost", &cc)).await;
+                r.expect("still waits").expect("a connection");
+            }
+        });
     }
 
     /// Clients that never finish their handshakes hold every place. One
