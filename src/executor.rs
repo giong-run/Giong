@@ -710,6 +710,9 @@ impl<T: Send + 'static> RemoteJoinHandle<T> {
             }
             #[cfg(feature = "unstable-grants")]
             let _grant = grant.as_ref().map(crate::grant::enter);
+            if crate::observe::waits::on() {
+                crate::observe::waits::no_task();
+            }
             match panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(fut) => drop(runtime::with_worker(|w| {
                     w.spawn_local(RemoteTask::new(fut, guard), location)

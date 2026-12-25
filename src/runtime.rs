@@ -1237,8 +1237,8 @@ impl Worker {
             }
             *slot = Some(self.clone());
         });
-        CURRENT_UID.with(|c| c.set(self.shared.uid));
         observe::waits::set_worker(self.shared.uid);
+        CURRENT_UID.with(|c| c.set(self.shared.uid));
         #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
@@ -2105,9 +2105,6 @@ impl Worker {
         if let Some(job) = self.rt.take_job() {
             #[cfg(feature = "unstable-record")]
             crate::record::foreign(crate::record::FOREIGN_JOB);
-            if observe::waits::on() {
-                observe::waits::no_task();
-            }
             // Like an injected job: a panic building the future must not
             // take the worker down.
             drop(panic::catch_unwind(panic::AssertUnwindSafe(job)));
@@ -2134,9 +2131,6 @@ impl Worker {
                     #[cfg(feature = "unstable-record")]
                     crate::record::foreign(crate::record::FOREIGN_RUN);
                     self.rt.received(self.index);
-                    if observe::waits::on() {
-                        observe::waits::no_task();
-                    }
                     drop(panic::catch_unwind(panic::AssertUnwindSafe(f)));
                 }
                 Inject::Shutdown => self.wake_shutdown_waiters(),
