@@ -2369,7 +2369,7 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
 
 /// Saves at the moments that matter, made by a cargo that stands in for the
 /// real one: `during` is run before the build and `after` once the program
-/// is linked, each once, and `log` has a line for the start of each build and
+/// is linked and before cargo says so, each once, and `log` has a line for the start of each build and
 /// one for the end of each that was not given up.
 #[cfg(unix)]
 #[test]
@@ -2392,10 +2392,11 @@ fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
 step() { [ -e "$STEPS/$1" ] && mv "$STEPS/$1" "$STEPS/ran" && . "$STEPS/ran"; }
 echo start >> "$STEPS/log"
 step during
-"$REAL_CARGO" "$@"
+out=$("$REAL_CARGO" "$@")
 code=$?
 step after
 echo end >> "$STEPS/log"
+printf '%s\n' "$out"
 exit $code"#,
         "",
     );
@@ -2448,6 +2449,71 @@ exit $code"#,
     assert_eq!(body_of(port).as_deref(), Some("dev-saved4"));
     let log = builds();
     assert!(log.starts_with("start slept end"), "given up: {log}");
+}
+
+/// Cargo exits a moment after it said that the build is done. The service
+/// starts, and an error is told, without that moment: the stand-in for cargo
+/// here stays until the test lets it go.
+#[cfg(unix)]
+#[test]
+fn a_build_serves_or_fails_before_cargo_exits() {
+    if !has_command("dev") || !toolchain("a_build_serves_or_fails_before_cargo_exits") {
+        return;
+    }
+    let dir = project("devctl-cargo-exit");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let tools = TempDir::new("devctl-cargo-exit-bin");
+    // The stand-ins also go when the test ends early: their directory does.
+    let held = TempDir::new("devctl-cargo-exit-held");
+    let fake = fake_tool(
+        tools.path(),
+        "cargo",
+        r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
+"$REAL_CARGO" "$@"
+code=$?
+echo $$ >> "$HELD/pids"
+while [ -d "$HELD" ] && [ ! -e "$HELD/go" ]; do sleep 0.05; done
+exit $code"#,
+        "",
+    );
+    let run = |words: &[&str]| {
+        dev(&dir, words, port)
+            .env("CARGO", &fake)
+            .env("REAL_CARGO", &real)
+            .env("HELD", held.path())
+            .timeout(Duration::from_secs(120))
+            .run()
+    };
+    let staying = || -> Vec<u32> {
+        let pids = std::fs::read_to_string(held.join("pids")).unwrap_or_default();
+        let pids = pids.lines().filter_map(|p| p.parse().ok());
+        pids.filter(|p| alive(*p)).collect()
+    };
+    run(&["--background"]).expect_code(0);
+    assert!(answers(port));
+
+    dir.write("src/main.rs", &service_saying("dev-newer-"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-newer-"));
+
+    dir.write("src/main.rs", "fn main() { 1 + }");
+    run(&["wait"]).expect_code(1);
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["failure"]["stage"], "build", "{v:#}");
+    // Each of the three cargos is past its build and has not exited, and no
+    // later build ended one.
+    let mut pids = Vec::new();
+    wait_for("the third cargo to stay", Duration::from_secs(60), || {
+        pids = staying();
+        pids.len() == 3
+    });
+    held.write("go", "");
+    wait_for("the cargos to exit", Duration::from_secs(60), || {
+        staying().is_empty()
+    });
 }
 
 /// A build script that writes into the project looks like a save during every

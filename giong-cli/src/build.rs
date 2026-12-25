@@ -36,6 +36,14 @@ pub struct Outcome {
     /// too. Cargo names every package of the build, also one that was
     /// fresh. After an error, only the packages it came to before.
     pub local: BTreeSet<PathBuf>,
+    /// Cargo's last message, `build-finished`: whether the build succeeded.
+    /// Everything it builds is written by then, and none of its compilers
+    /// runs any more.
+    pub finished: Option<bool>,
+    /// The wait for cargo to exit, when the outcome was given before that
+    /// ([`run_unless`], [`run_for_service`]). Cargo holds its lock on the
+    /// build directory for a part of it.
+    pub leaving: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Whether cargo compiles without its incremental cache only because the
@@ -94,15 +102,29 @@ const ASK_EVERY: Duration = Duration::from_millis(25);
 
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
-    run_with(dir, subcommand, args, &[])
+    run_until(dir, subcommand, args, &[], |_| false)
 }
 
-/// [`run`] with variables added to cargo's environment.
-pub fn run_with(
+/// [`run`] with variables added to cargo's environment, for a build whose
+/// binary is started next: the outcome is given as soon as cargo says that
+/// the build is done ([`leave`]).
+pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
+) -> Result<Outcome, Failure> {
+    run_until(dir, subcommand, args, env, told)
+}
+
+/// `cargo <subcommand>` up to its exit, or up to the first message after
+/// which `enough` holds.
+fn run_until(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    enough: fn(&Outcome) -> bool,
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
@@ -113,14 +135,18 @@ pub fn run_with(
     let stdout = child.stdout.take().expect("piped");
     for line in lossy_lines(stdout) {
         message(&line, dir, &mut out);
+        if enough(&out) {
+            leave(&mut out, child, start);
+            return Ok(out);
+        }
     }
     let status = child.wait().map_err(cargo_missing)?;
     finish(&mut out, status, err_thread, start);
     Ok(out)
 }
 
-/// [`run`], but given up, with every process cargo started, as soon as
-/// `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
+/// [`run_for_service`], but given up, with every process cargo started, as
+/// soon as `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
 pub fn run_unless(
     dir: &Path,
     subcommand: &str,
@@ -135,7 +161,7 @@ pub fn run_unless(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run_with(dir, subcommand, args, env).map(Some),
+        Err(_) => return run_for_service(dir, subcommand, args, env).map(Some),
     };
     let err_thread = read_stderr(&mut child);
     let stdout = child.stdout.take().expect("piped");
@@ -155,6 +181,10 @@ pub fn run_unless(
             Err(RecvTimeoutError::Timeout) => {}
             // Cargo's messages end when cargo does.
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if told(&out) {
+            leave(&mut out, child, start);
+            return Ok(Some(out));
         }
         if asked.elapsed() >= ASK_EVERY {
             if give_up() {
@@ -212,6 +242,32 @@ fn message(line: &str, dir: &Path, out: &mut Outcome) {
     if let Ok(v) = giong_json::parse(line) {
         absorb(&v, dir, out);
     }
+}
+
+/// Whether cargo's messages have said all there is to say about the build.
+/// The reason of a failure that no compiler error names (a build script that
+/// ends with an error) is on cargo's standard error, which ends when cargo
+/// does.
+fn told(out: &Outcome) -> bool {
+    match out.finished {
+        Some(true) => true,
+        Some(false) => out.findings.iter().any(|f| f.severity == Severity::Error),
+        None => false,
+    }
+}
+
+/// Gives the outcome of a build that is [`told`] without waiting for cargo to
+/// exit. What it still does takes some 10 ms, in which the service can start:
+/// it writes the list of the binary's sources, lets go of its lock and frees
+/// its memory. What it wrote to standard error is left out of the outcome.
+fn leave(out: &mut Outcome, mut child: Child, start: Instant) {
+    out.ok = out.finished == Some(true);
+    out.took = start.elapsed();
+    out.leaving = Some(std::thread::spawn(move || {
+        // First off its leash: `wait` closes the standard input it hangs on.
+        let_go(&mut child);
+        let _ = child.wait();
+    }));
 }
 
 fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant) {
@@ -357,6 +413,7 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
         }
     }
     match v["reason"].as_str() {
+        Some("build-finished") => out.finished = v["success"].as_bool(),
         Some("compiler-message") => {
             if let Some((finding, rendered)) = diagnostic(&v["message"], dir) {
                 // Errors first, in the order they came; `rendered` stays

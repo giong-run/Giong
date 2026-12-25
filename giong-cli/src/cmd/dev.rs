@@ -479,6 +479,8 @@ struct Dev {
     /// The build store's pass over the last build (src/store.rs), running
     /// beside the service; stopped before the next build.
     store_pass: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
+    /// The cargo of the last build, while it exits ([`build::Outcome`]).
+    cargo_leaving: Option<std::thread::JoinHandle<()>>,
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
@@ -742,6 +744,7 @@ impl Dev {
             report: Report::new("dev"),
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
+            cargo_leaving: None,
             filled_for: None,
             warm: (args.has("warm") && !args.has("once"))
                 .then(|| warm::Warm::new(&project.root, project.settings_here())),
@@ -1627,15 +1630,15 @@ impl Dev {
     /// when `.env.example` now names another address.
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
-        let serving = current.fingerprint?;
+        let serving = current.fingerprint.as_ref()?;
         if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
             return None;
         }
         if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
             return None;
         }
-        let built = fingerprint(self.exe.as_deref()?)?;
-        (built == serving).then_some(current.pid)
+        let mut built = File::open(self.exe.as_deref()?).ok()?;
+        serving.is_of(&mut built).then_some(current.pid)
     }
 
     /// `--once`: the service runs until it exits.
@@ -1731,7 +1734,7 @@ impl Dev {
         };
         let root = &self.project.root;
         let ran = match watcher {
-            None => build::run_with(root, "build", &cargo_args, env).map(Some),
+            None => build::run_for_service(root, "build", &cargo_args, env).map(Some),
             Some(w) => {
                 let mut saved = || w.saved_since(false);
                 match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
@@ -1743,6 +1746,7 @@ impl Dev {
         let outcome = match ran {
             Ok(Some(mut o)) => {
                 self.note_packages(&mut o);
+                self.cargo_leaving = o.leaving.take();
                 o
             }
             Ok(None) => return Built::GivenUp,
@@ -2933,7 +2937,15 @@ impl Dev {
         let json = self.json;
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
+        let leaving = self.cargo_leaving.take();
         let handle = std::thread::spawn(move || {
+            // The pass gives up when it finds cargo's lock taken.
+            while leaving.as_ref().is_some_and(|cargo| !cargo.is_finished()) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             store_pass(&profile, &build_dir, &root, json, &stop);
         });
         self.store_pass = Some((handle, cancel));
@@ -3022,51 +3034,80 @@ fn running_binary(service: &Service) -> PathBuf {
     }
 }
 
-/// What a file holds, in brief: its length and two 64-bit hashes of its
-/// bytes. Not for an adversary, only to tell whether cargo wrote the same
-/// binary again (a debug build is tens of MB: this reads it at memory
-/// speed, where SHA-256 would take a tenth of a second).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a file holds, in brief: its length and two 64-bit hashes of each
+/// [`PART`] of its bytes. Not for an adversary, only to tell whether cargo
+/// wrote the same binary again (a debug build is tens of MB: this reads it at
+/// memory speed, where SHA-256 would take a tenth of a second).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprint {
     len: u64,
-    a: u64,
-    b: u64,
+    parts: Vec<(u64, u64)>,
+}
+
+/// How much of a file one entry of a [`Fingerprint`] stands for.
+const PART: usize = 64 << 10;
+
+impl Fingerprint {
+    /// Whether `file` holds the same bytes. It is read up to the first part
+    /// that differs, since a save waits for the answer: the linker writes an
+    /// ID made of the whole program near the start of the file, so another
+    /// program is told by its first part, and only the same one is read to
+    /// its end.
+    fn is_of(&self, file: &mut impl Read) -> bool {
+        let mut buf = vec![0u8; PART];
+        let mut len = 0;
+        for part in &self.parts {
+            match next_part(file, &mut buf) {
+                Ok((n, hashes)) if hashes == *part => len += n as u64,
+                _ => return false,
+            }
+        }
+        len == self.len
+    }
 }
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 1 << 20];
-    let (mut a, mut b, mut len) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64, 0u64);
+    let mut buf = vec![0u8; PART];
+    let (mut len, mut parts) = (0, Vec::new());
     loop {
-        // Fill the buffer, so that words never straddle two reads.
-        let mut filled = 0;
-        while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        let data = &buf[..filled];
-        let mut words = data.chunks_exact(8);
-        for w in &mut words {
-            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
-            b = (b ^ w.rotate_left(32))
-                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-                .rotate_left(31);
-        }
-        for (i, byte) in words.remainder().iter().enumerate() {
-            a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        }
-        len += filled as u64;
-        if filled < buf.len() {
-            break;
+        let (n, hashes) = next_part(&mut f, &mut buf).ok()?;
+        len += n as u64;
+        parts.push(hashes);
+        // The last part is the first that is not full, if only by being empty.
+        if n < buf.len() {
+            return Some(Fingerprint { len, parts });
         }
     }
-    Some(Fingerprint { len, a, b })
+}
+
+/// The length and the hashes of the next part of `file`, as long as `buf`
+/// unless the file ends in it.
+fn next_part(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<(usize, (u64, u64))> {
+    // Fill the buffer, so that words never straddle two reads.
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut a, mut b) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64);
+    let mut words = buf[..filled].chunks_exact(8);
+    for w in &mut words {
+        let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        b = (b ^ w.rotate_left(32))
+            .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            .rotate_left(31);
+    }
+    for (i, byte) in words.remainder().iter().enumerate() {
+        a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    }
+    Ok((filled, (a, b)))
 }
 
 /// Removes the copies [`runnable`] made of `exe` (Windows): one whose
@@ -4887,25 +4928,61 @@ mod tests {
         fs::write(&two, &bytes).unwrap();
         let fp = fingerprint(&one).unwrap();
         assert_eq!(fp.len, bytes.len() as u64);
-        assert_eq!(Some(fp), fingerprint(&two));
-        for at in [0, 9, 1 << 20, bytes.len() - 1] {
+        let same = |path: &Path| fp.is_of(&mut File::open(path).unwrap());
+        assert!(same(&two));
+        for at in [0, 9, PART, 1 << 20, bytes.len() - 1] {
             let mut changed = bytes.clone();
             changed[at] ^= 1;
             fs::write(&two, &changed).unwrap();
-            assert_ne!(Some(fp), fingerprint(&two), "byte {at}");
+            assert!(!same(&two), "byte {at}");
         }
         // Two words swapped, and one byte more.
         let mut swapped = bytes.clone();
         swapped.swap(0, 8);
         swapped.swap(1, 9);
         fs::write(&two, &swapped).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
         let mut longer = bytes.clone();
         longer.push(0);
         fs::write(&two, &longer).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
+        fs::write(&two, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!same(&two));
+        // A whole number of parts, and the same with more after it.
+        fs::write(&two, &bytes[..2 * PART]).unwrap();
+        let whole = fingerprint(&two).unwrap();
+        assert!(whole.is_of(&mut &bytes[..2 * PART]));
+        assert!(!whole.is_of(&mut &bytes[..2 * PART + 1]));
+        assert!(!whole.is_of(&mut &bytes[..PART]));
         assert_eq!(fingerprint(&dir.join("missing")), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every save waits for this before the new build starts.
+    #[test]
+    fn a_changed_binary_is_told_by_its_first_part_that_differs() {
+        struct Counted<'a>(&'a [u8], usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let bytes = vec![7u8; 10 * PART + 5];
+        let path = std::env::temp_dir().join(format!("giong-dev-part-{}", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let serving = fingerprint(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        // The linker's ID of the program, near the start of the file.
+        let mut changed = bytes.clone();
+        changed[700] ^= 1;
+        let mut file = Counted(&changed, 0);
+        assert!(!serving.is_of(&mut file));
+        assert_eq!(file.1, PART, "of {} bytes", bytes.len());
+        let mut file = Counted(&bytes, 0);
+        assert!(serving.is_of(&mut file));
+        assert_eq!(file.1, bytes.len());
     }
 
     fn lines(text: &str) -> Vec<String> {
