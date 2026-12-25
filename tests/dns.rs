@@ -74,7 +74,7 @@ impl FakeDns {
                 if i % 3 == 2 {
                     let addr = SocketAddr::from(([127, 0, 0, 1], random_port(i)));
                     let pair = StdUdpSocket::bind(addr)
-                        .and_then(|udp| StdTcpListener::bind(addr).map(|tcp| (udp, tcp, addr)));
+                        .and_then(|udp| tcp_twin(addr).map(|tcp| (udp, tcp, addr)));
                     return pair.map_err(|err| refusal = Some(err)).ok();
                 }
                 if i % 3 == 0 {
@@ -95,7 +95,7 @@ impl FakeDns {
                         .map_err(|err| refusal = Some(err))
                         .ok()?;
                     let addr = udp.local_addr().unwrap();
-                    match StdTcpListener::bind(addr) {
+                    match tcp_twin(addr) {
                         Ok(tcp) => Some((udp, tcp, addr)),
                         Err(err) => {
                             refusal = Some(err);
@@ -216,6 +216,17 @@ impl FakeDns {
             .timeout(Duration::from_secs(5));
         Resolver::new(cfg)
     }
+}
+
+/// A TCP listener at `addr`, or why not. Linux 6.0.16 to 6.0.19 report success
+/// for a TCP bind to a busy port and leave the socket unbound, so it listens on
+/// another one (docs/DEPLOYMENT.md): refused here as elsewhere (#1165).
+fn tcp_twin(addr: SocketAddr) -> std::io::Result<StdTcpListener> {
+    let tcp = StdTcpListener::bind(addr)?;
+    if tcp.local_addr()? != addr {
+        return Err(ErrorKind::AddrInUse.into());
+    }
+    Ok(tcp)
 }
 
 /// A port from 20000 to 47999, below Windows' ephemeral range (49152 on),

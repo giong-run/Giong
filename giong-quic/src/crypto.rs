@@ -157,6 +157,138 @@ impl Session for Checked {
     }
 }
 
+/// A client that writes the frames of a packet itself, which quinn-proto's
+/// own client never would.
+#[cfg(test)]
+pub(crate) mod forger {
+    use std::sync::Mutex;
+
+    use bytes::BytesMut;
+    use quinn_proto::crypto::CryptoError;
+    use quinn_proto::ConnectError;
+
+    use super::*;
+
+    /// The frames that take the place of the next packet's.
+    pub(crate) type Frames = Arc<Mutex<Option<Vec<u8>>>>;
+
+    pub(crate) struct Forger<C>(pub(crate) Arc<C>, pub(crate) Frames);
+
+    impl<C: crypto::ClientConfig + 'static> crypto::ClientConfig for Forger<C> {
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            server_name: &str,
+            params: &TransportParameters,
+        ) -> Result<Box<dyn Session>, ConnectError> {
+            let inner = self.0.clone().start_session(version, server_name, params)?;
+            Ok(Box::new(Client(inner, self.1.clone())))
+        }
+    }
+
+    struct Client(Box<dyn Session>, Frames);
+
+    impl Client {
+        fn key(&self, key: Box<dyn PacketKey>) -> Box<dyn PacketKey> {
+            Box::new(Key(key, self.1.clone()))
+        }
+    }
+
+    impl Session for Client {
+        fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+            self.0.initial_keys(dst_cid, side)
+        }
+
+        fn handshake_data(&self) -> Option<Box<dyn Any>> {
+            self.0.handshake_data()
+        }
+
+        fn peer_identity(&self) -> Option<Box<dyn Any>> {
+            self.0.peer_identity()
+        }
+
+        fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+            self.0.early_crypto()
+        }
+
+        fn early_data_accepted(&self) -> Option<bool> {
+            self.0.early_data_accepted()
+        }
+
+        fn is_handshaking(&self) -> bool {
+            self.0.is_handshaking()
+        }
+
+        fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+            self.0.read_handshake(buf)
+        }
+
+        fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+            self.0.transport_parameters()
+        }
+
+        fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+            let mut keys = self.0.write_handshake(buf)?;
+            keys.packet.local = self.key(keys.packet.local);
+            Some(keys)
+        }
+
+        fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+            let mut keys = self.0.next_1rtt_keys()?;
+            keys.local = self.key(keys.local);
+            Some(keys)
+        }
+
+        fn is_valid_retry(&self, cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+            self.0.is_valid_retry(cid, header, payload)
+        }
+
+        fn export_keying_material(
+            &self,
+            output: &mut [u8],
+            label: &[u8],
+            context: &[u8],
+        ) -> Result<(), ExportKeyingMaterialError> {
+            self.0.export_keying_material(output, label, context)
+        }
+    }
+
+    struct Key(Box<dyn PacketKey>, Frames);
+
+    impl PacketKey for Key {
+        fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+            if let Some(frames) = self.1.lock().unwrap().take() {
+                let end = buf.len() - self.0.tag_len();
+                let payload = &mut buf[header_len..end];
+                payload.fill(0); // PADDING
+                payload[..frames.len()].copy_from_slice(&frames);
+            }
+            self.0.encrypt(packet, buf, header_len);
+        }
+
+        fn decrypt(
+            &self,
+            packet: u64,
+            header: &[u8],
+            payload: &mut BytesMut,
+        ) -> Result<(), CryptoError> {
+            self.0.decrypt(packet, header, payload)
+        }
+
+        fn tag_len(&self) -> usize {
+            self.0.tag_len()
+        }
+
+        fn confidentiality_limit(&self) -> u64 {
+            self.0.confidentiality_limit()
+        }
+
+        fn integrity_limit(&self) -> u64 {
+            self.0.integrity_limit()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

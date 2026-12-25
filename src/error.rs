@@ -452,15 +452,27 @@ codes! {
     DurableDivergence = 701, InvalidData, "the workflow took another path than its journal";
     /// A recorded step value does not decode.
     DurableDecode = 702, InvalidData, "a recorded step value does not decode";
-    /// A transactional step failed and was rolled back.
-    DurableStep = 703, Other, "a transactional step failed and was rolled back";
+    /// Every attempt at a step failed, and that is recorded.
+    DurableStep = 703, Other, "a step failed after its last attempt";
     /// The workflow was already started.
     DurableAlreadyStarted = 705, AlreadyExists, "the workflow was already started";
     /// Another execution of the workflow recorded this step.
     DurableConflict = 706, AlreadyExists, "another execution of the workflow recorded this step";
-    /// A request step (`Run::http`) failed before it had a response;
-    /// nothing was recorded.
-    DurableRequest = 707, Other, "a request step failed before it had a response";
+    /// No attempt at a request step (`Run::http`) got a response.
+    DurableRequest = 707, Other, "a request step got no response";
+    /// The workflow finished with a failure, which is recorded.
+    DurableWorkflowFailed = 708, Other, "the workflow failed";
+    /// A message was sent to a workflow that never started or has finished.
+    DurableNotRunning = 709, NotFound, "no running workflow has that id";
+    /// The engine was asked for a workflow nobody registered with it.
+    DurableUnknownWorkflow = 710, InvalidInput, "no workflow is registered under that name";
+    /// A workflow's name or id or a message's topic cannot be used, or a
+    /// name is registered twice.
+    DurableConfig = 711, InvalidInput, "a workflow's name or id, or a topic, is not valid";
+    /// The durable engine was shut down before the call.
+    DurableClosed = 712, Other, "the durable engine was shut down";
+    /// A workflow's code panicked; the step it was in recorded nothing.
+    DurablePanicked = 713, Other, "a workflow panicked";
 
     // ------------------------------------------------- giong-http client
     /// The URL, a header, the method or the client's settings are not

@@ -130,7 +130,9 @@ pub(crate) trait Poller: Sized {
     const COUNTS_BYTES: bool = false;
     /// As [`COUNTS_BYTES`](Self::COUNTS_BYTES), for the connections that
     /// wait on a listener: the `accept` that takes the last of them is known
-    /// to be the last.
+    /// to be the last. The count may be too high (macOS counts some that
+    /// `accept` does not give yet): then one `accept` finds nothing, and the
+    /// event of the connection that was missing is still to come.
     #[cfg(any(target_os = "macos", giong_libkqueue))]
     const COUNTS_CONNECTIONS: bool = false;
     /// How much there is to take, as event `i` of the last wait says.
@@ -3219,7 +3221,9 @@ mod tests {
                 // Two connections come: the first accept after the event
                 // takes one, the next takes the other, the third finds
                 // nothing, and after that none is made. macOS says how many
-                // there are, and saves the third.
+                // there are, and saves the third, unless it counted the
+                // second before `accept` can take it: then one comes too
+                // early (see `Poller::COUNTS_CONNECTIONS`).
                 let clients = [
                     std::net::TcpStream::connect(addr).unwrap(),
                     std::net::TcpStream::connect(addr).unwrap(),
@@ -3231,10 +3235,12 @@ mod tests {
                         .expect("a connection that came later is accepted")
                         .unwrap();
                 }
-                assert_eq!(calls() - start, 3);
-                poll_and_drop(100);
                 let told = u32::from(cfg!(target_os = "macos"));
-                assert_eq!(calls() - start, 4 - told);
+                let made = calls() - start;
+                assert!((3..=3 + told).contains(&made), "{made}");
+                poll_and_drop(100);
+                let made = made + 1 - told;
+                assert_eq!(calls() - start, made);
                 // A connection that comes while nothing polls the listener
                 // is found by the next accept.
                 let late = std::net::TcpStream::connect(addr).unwrap();
@@ -3242,7 +3248,7 @@ mod tests {
                 let accepted =
                     crate::time::timeout(Duration::from_secs(10), listener.accept()).await;
                 accepted.expect("found after the wait").unwrap();
-                assert_eq!(calls() - start, 5 - told);
+                assert_eq!(calls() - start, made + 1);
                 drop((clients, late));
             })
             .unwrap();

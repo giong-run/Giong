@@ -1,11 +1,15 @@
-//! File I/O: giong against Tokio (`tokio::fs` and `spawn_blocking`, which
-//! run on a pool of blocking threads), the io_uring runtimes monoio and
-//! compio, and plain blocking `std`.
+//! File I/O: giong against Tokio (whose file operations run on a pool of
+//! blocking threads), the io_uring runtimes monoio and compio, and plain
+//! blocking `std`.
 //!
-//!   bench-fs <giong|tokio|monoio|compio|std> <small-files|random-read> <tasks> <operations> <dir>
+//!   bench-fs <giong|tokio|tokio-file|monoio|compio|std> <small-files|random-read> <tasks> <operations> <dir>
 //!
-//! * `small-files`: read a whole 4 KiB file (open, stat, read, close).
+//! * `small-files`: read a whole 4 KiB file (open, stat, read, close). Tokio:
+//!   `tokio::fs::read`.
 //! * `random-read`: read 4 KiB at a random offset of one open 256 MiB file.
+//!   Tokio has no positional read, so there are two of it: `tokio` calls std's
+//!   `read_at` in `spawn_blocking`, one hand-off to the pool, and `tokio-file`
+//!   seeks and reads a `tokio::fs::File`, two hand-offs.
 //!
 //! Everything is in the page cache, so this measures the runtime's overhead
 //! per operation, not the disk. Prints operations per second.
@@ -126,7 +130,7 @@ fn run_tokio(mode: &'static str, tasks: usize, ops: usize, dir: PathBuf) {
                             let path = small(&dir, t * 7919 + i);
                             assert_eq!(tokio::fs::read(path).await.unwrap().len(), BLOCK);
                         } else {
-                            // The idiomatic positional read on Tokio.
+                            // One hand-off to the pool: the fastest positional read on Tokio.
                             let (file, offset) = (big.clone(), rng.offset());
                             buf = tokio::task::spawn_blocking(move || {
                                 assert_eq!(file.read_at(&mut buf, offset).unwrap(), BLOCK);
@@ -135,6 +139,33 @@ fn run_tokio(mode: &'static str, tasks: usize, ops: usize, dir: PathBuf) {
                             .await
                             .unwrap();
                         }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    });
+}
+
+/// `random-read` through `tokio::fs::File`: a file per task, as it has a cursor.
+fn run_tokio_file(tasks: usize, ops: usize, dir: PathBuf) {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async move {
+        let dir = Rc::new(dir);
+        let handles: Vec<_> = (0..tasks)
+            .map(|t| {
+                let dir = dir.clone();
+                tokio::task::spawn_local(async move {
+                    let mut rng = Rng(42 + t as u64);
+                    let mut buf = vec![0u8; BLOCK];
+                    let mut file = tokio::fs::File::open(dir.join("big")).await.unwrap();
+                    for _ in 0..ops / tasks {
+                        file.seek(std::io::SeekFrom::Start(rng.offset())).await.unwrap();
+                        file.read_exact(&mut buf).await.unwrap();
                     }
                 })
             })
@@ -212,7 +243,7 @@ fn run_compio(mode: &'static str, tasks: usize, ops: usize, dir: PathBuf) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 6 {
-        eprintln!("usage: bench-fs <giong|tokio|monoio|compio|std> <small-files|random-read> <tasks> <operations> <dir>");
+        eprintln!("usage: bench-fs <giong|tokio|tokio-file|monoio|compio|std> <small-files|random-read> <tasks> <operations> <dir>");
         std::process::exit(2);
     }
     let mode: &'static str = match args[2].as_str() {
@@ -228,6 +259,7 @@ fn main() {
     match args[1].as_str() {
         "giong" => run_giong(mode, tasks, ops, dir),
         "tokio" => run_tokio(mode, tasks, ops, dir),
+        "tokio-file" if mode == "random-read" => run_tokio_file(tasks, ops, dir),
         "monoio" => run_monoio(mode, tasks, ops, dir),
         "compio" => run_compio(mode, tasks, ops, dir),
         "std" => run_std(mode, ops, &dir),

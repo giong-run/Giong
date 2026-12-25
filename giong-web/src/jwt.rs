@@ -26,8 +26,12 @@
 //! # Ok(()) }
 //! ```
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
 use giong::error::Code;
@@ -42,6 +46,10 @@ pub(crate) const MAX_TOKEN: usize = 8 * 1024;
 const MIN_SECRET: usize = 32;
 /// The smallest RSA modulus taken, in bits.
 const MIN_RSA_BITS: usize = 2048;
+/// How many tokens one generation of [`Passed`] holds: seven eighths of
+/// 4,096, what a hash table of 4,096 places takes. Two generations are at
+/// most 270 KiB.
+const GENERATION: usize = 3_584;
 
 /// The hash of an HMAC key: `HS256`, `HS384` or `HS512`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +191,10 @@ impl Kind {
             Kind::Rsa { .. } => "RSA",
             Kind::Hmac(h, _) => h.name(),
         }
+    }
+
+    fn is_hmac(&self) -> bool {
+        matches!(self, Kind::Hmac(..))
     }
 
     /// Whether a token whose header says `alg` may be checked with this
@@ -352,9 +364,22 @@ impl JwtKeys {
         });
     }
 
+    /// Whether a key costs enough to check that [`Passed`] pays: all but
+    /// HMAC, which costs what looking a token up does.
+    pub(crate) fn has_public_key(&self) -> bool {
+        self.keys.iter().any(|k| !k.kind.is_hmac())
+    }
+
     /// Checks `token`'s signature and claims at `now` (seconds since the
-    /// Unix epoch).
-    pub(crate) fn verify(&self, token: &str, now: f64, rules: &Rules) -> Result<Verified, Refused> {
+    /// Unix epoch). `passed` remembers signatures that these keys, and no
+    /// others, verified.
+    pub(crate) fn verify(
+        &self,
+        token: &str,
+        now: f64,
+        rules: &Rules,
+        passed: Option<&Passed>,
+    ) -> Result<Verified, Refused> {
         if token.len() > MAX_TOKEN {
             return Err(Refused("the token is over 8 KiB".into()));
         }
@@ -405,7 +430,15 @@ impl JwtKeys {
                 _ => format!("no key is for the algorithm {:?}", crate::log::clip(alg)),
             }));
         }
-        if !fitting.any(|k| k.kind.verify(alg, message, &sig)) {
+        // Whether the signature matches depends on the token and the keys
+        // alone. Everything else is done for every request.
+        let passed = passed.filter(|_| fitting.peek().is_some_and(|k| !k.kind.is_hmac()));
+        let digest = passed.map(|p| p.digest(token));
+        let known = match (passed, &digest) {
+            (Some(passed), Some(digest)) => passed.has(digest),
+            _ => false,
+        };
+        if !known && !fitting.any(|k| k.kind.verify(alg, message, &sig)) {
             return Err(Refused("the signature does not match".into()));
         }
         let body = decode(body64).ok_or_else(|| Refused("the claims are not base64url".into()))?;
@@ -414,10 +447,120 @@ impl JwtKeys {
             .filter(Value::is_object)
             .ok_or_else(|| Refused("the claims are not a JSON object".into()))?;
         let sub = check_claims(&claims, now, rules)?;
+        // Not before here, so that only a token that is let in takes a place.
+        if let (Some(passed), Some(digest)) = (passed, digest) {
+            passed.keep(digest);
+        }
         Ok(Verified {
             claims: body.into(),
             sub,
         })
+    }
+}
+
+/// The tokens whose signature a set of keys verified lately, so that a
+/// client's next request does not cost the signature check again. One per
+/// [`Jwt`](crate::middleware::Jwt), beside the keys, which never change.
+///
+/// Only that is remembered: a token's dates, issuer and audience are checked
+/// on every request, whatever is in here. A token goes in, or has its place
+/// renewed, when it was let in, so nobody can fill the table with tokens that
+/// are forged, expired or for somebody else.
+///
+/// What is kept of a token is the SHA-256 of a random secret and the token:
+/// nothing in here can be sent as a token, and nobody can choose tokens that
+/// meet in one place of the table, or learn from the time of a lookup how
+/// much of a guess was right.
+///
+/// Two generations bound it: when the young one is full it becomes the old
+/// one, whose tokens are forgotten unless they were used since.
+pub(crate) struct Passed {
+    secret: [u8; 32],
+    // A panic between two of its steps loses digests and adds none, so `Jwt`
+    // stays `UnwindSafe`, as it was without a table.
+    sets: AssertUnwindSafe<RefCell<Generations>>,
+}
+
+#[derive(Default)]
+struct Generations {
+    young: Digests,
+    old: Digests,
+}
+
+type Digest = [u8; 32];
+type Digests = HashSet<Digest, BuildHasherDefault<FirstBytes>>;
+
+/// The hash of a [`Digest`]: its first eight bytes, which are as good as
+/// random already.
+#[derive(Default)]
+struct FirstBytes(u64);
+
+impl Hasher for FirstBytes {
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(first) = bytes.first_chunk() {
+            self.0 = u64::from_ne_bytes(*first);
+        }
+    }
+
+    // The array's length, which its `Hash` writes first.
+    fn write_usize(&mut self, _: usize) {}
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Debug for Passed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Passed").finish_non_exhaustive()
+    }
+}
+
+impl Passed {
+    /// An empty table; `None` if the system has no random bytes to give.
+    pub(crate) fn new() -> Option<Self> {
+        let mut secret = [0; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut secret).ok()?;
+        Some(Self {
+            secret,
+            sets: AssertUnwindSafe(RefCell::default()),
+        })
+    }
+
+    fn digest(&self, token: &str) -> Digest {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&self.secret);
+        hash.update(token.as_bytes());
+        let mut digest = [0; 32];
+        digest.copy_from_slice(hash.finish().as_ref());
+        digest
+    }
+
+    fn has(&self, digest: &Digest) -> bool {
+        let sets = self.sets.borrow();
+        sets.young.contains(digest) || sets.old.contains(digest)
+    }
+
+    /// Puts `digest` in the young generation, if it is not there.
+    fn keep(&self, digest: Digest) {
+        let sets = &mut *self.sets.borrow_mut();
+        if sets.young.contains(&digest) {
+            return;
+        }
+        sets.old.remove(&digest);
+        if sets.young.len() == GENERATION {
+            // Keeps the old one's memory for the new young one.
+            std::mem::swap(&mut sets.young, &mut sets.old);
+            sets.young.clear();
+        }
+        sets.young.insert(digest);
+    }
+
+    /// How many tokens each generation holds.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        let sets = self.sets.borrow();
+        (sets.young.len(), sets.old.len())
     }
 }
 
@@ -923,7 +1066,7 @@ fn wrong_kind(method: &str, want: &str, got: &str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -942,20 +1085,6 @@ mod tests {
 
     #[test]
     fn every_byte_string_round_trips_one_way() {
-        let encode = |b: &[u8]| -> String {
-            const T: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            for c in b.chunks(3) {
-                let n = (u32::from(c[0]) << 16)
-                    | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-                    | u32::from(*c.get(2).unwrap_or(&0));
-                for i in 0..=c.len() {
-                    out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
-                }
-            }
-            out
-        };
         let mut seed = 7u32;
         for len in 0..64 {
             let data: Vec<u8> = (0..len)
@@ -964,7 +1093,7 @@ mod tests {
                     (seed >> 16) as u8
                 })
                 .collect();
-            assert_eq!(decode(&encode(&data)).unwrap(), data);
+            assert_eq!(decode(&b64(&data)).unwrap(), data);
         }
     }
 
@@ -1093,5 +1222,204 @@ mod tests {
         let private = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
         let err = JwtKeys::new().ed25519_pem(None, private).unwrap_err();
         assert!(err.to_string().contains("public key"), "{err}");
+    }
+
+    const EXPIRES: f64 = 1_000.0;
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..=c.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+        }
+        out
+    }
+
+    /// Ed25519 keys of one key, and a token of `sub` signed with it that is
+    /// valid from 500 to `EXPIRES`.
+    fn signed(seed: u8, sub: &str) -> (JwtKeys, String) {
+        signed_until(seed, sub, EXPIRES)
+    }
+
+    /// [`signed`], valid until `exp`.
+    pub(crate) fn signed_until(seed: u8, sub: &str, exp: f64) -> (JwtKeys, String) {
+        use ring::signature::KeyPair;
+        let pair = signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let mut keys = JwtKeys::new();
+        keys.push(
+            None,
+            Kind::Ed25519(pair.public_key().as_ref().try_into().unwrap()),
+        );
+        let claims = format!(
+            r#"{{"iss":"https://issuer","aud":"api","nbf":500,"exp":{exp},"sub":"{sub}"}}"#
+        );
+        let message = format!("{}.{}", b64(br#"{"alg":"EdDSA"}"#), b64(claims.as_bytes()));
+        let sig = b64(pair.sign(message.as_bytes()).as_ref());
+        (keys, format!("{message}.{sig}"))
+    }
+
+    #[test]
+    fn a_remembered_token_skips_its_signature_and_nothing_else() {
+        let (keys, token) = signed(1, "ada");
+        let passed = Passed::new().unwrap();
+        let check = |now: f64, rules: &Rules| {
+            let with = keys.verify(&token, now, rules, Some(&passed));
+            let without = keys.verify(&token, now, rules, None);
+            assert_eq!(with.is_ok(), without.is_ok());
+            with.map(|v| v.sub).map_err(|e| {
+                assert_eq!(e, without.unwrap_err());
+                e.0
+            })
+        };
+        // Only a token that is let in is remembered.
+        assert!(check(400.0, &rules())
+            .unwrap_err()
+            .contains("another 100 s"));
+        assert_eq!(passed.held(), (0, 0));
+        assert_eq!(check(900.0, &rules()).unwrap().as_deref(), Some("ada"));
+        assert_eq!(passed.held(), (1, 0));
+        // 60 s of leeway, at both ends.
+        assert!(check(1_059.0, &rules()).is_ok());
+        assert!(check(1_061.0, &rules()).unwrap_err().contains("expired"));
+        assert!(check(441.0, &rules()).is_ok());
+        assert!(check(439.0, &rules()).unwrap_err().contains("another 61 s"));
+        // A clock set back, and one set back too far.
+        assert!(check(900.0, &rules()).is_ok());
+        assert!(check(400.0, &rules()).is_err());
+        // Other rules on the same keys: a clone of the middleware.
+        for (issuer, audience, why) in [
+            (Some("https://other"), Some("api"), "another issuer"),
+            (None, Some("admin"), "another audience"),
+            (None, None, "none set"),
+        ] {
+            let other = Rules {
+                issuer: issuer.map(Into::into),
+                audience: audience.map(Into::into),
+                leeway: 0.0,
+            };
+            assert!(check(900.0, &other).unwrap_err().contains(why));
+        }
+        assert_eq!(passed.held(), (1, 0));
+    }
+
+    /// The table is what lets a remembered token by: with the digest of a
+    /// token that was never signed in it, that token passes. So the tests
+    /// around this one would see a digest that must not get in.
+    #[test]
+    fn the_table_is_asked() {
+        let (keys, token) = signed(1, "ada");
+        let forged = format!("{}.{}", token.rsplit_once('.').unwrap().0, b64(&[0; 64]));
+        let passed = Passed::new().unwrap();
+        let verify = |t: &str| keys.verify(t, 900.0, &rules(), Some(&passed)).is_ok();
+        assert!(!verify(&forged));
+        assert_eq!(passed.held(), (0, 0));
+        passed.keep(passed.digest(&forged));
+        assert!(verify(&forged));
+    }
+
+    #[test]
+    fn a_remembered_token_vouches_for_no_other() {
+        let (keys, token) = signed(1, "ada");
+        let (_, stranger) = signed(2, "ada");
+        let passed = Passed::new().unwrap();
+        let verify = |t: &str| keys.verify(t, 900.0, &rules(), Some(&passed)).is_ok();
+        assert!(verify(&token));
+        assert!(!verify(&stranger));
+        for at in 0..token.len() {
+            let mut changed = token.clone().into_bytes();
+            changed[at] = if changed[at] == b'A' { b'B' } else { b'A' };
+            assert!(!verify(std::str::from_utf8(&changed).unwrap()), "{at}");
+        }
+        for longer in [
+            format!("{token}A"),
+            format!("{token}."),
+            format!("{token}="),
+        ] {
+            assert!(!verify(&longer));
+        }
+        assert!(!verify(&token[..token.len() - 1]));
+        // None of them was remembered, and the token still is.
+        assert_eq!(passed.held(), (1, 0));
+        assert!(verify(&token));
+    }
+
+    /// A table belongs to one set of keys, whichever of them signed.
+    #[test]
+    fn a_table_holds_the_tokens_of_all_its_keys() {
+        let ((mut keys, first), (other, second)) = (signed(1, "ada"), signed(2, "bob"));
+        let (_, stranger) = signed(3, "eve");
+        keys.keys.extend(other.keys);
+        let passed = Passed::new().unwrap();
+        for round in 0..2 {
+            for (token, sub) in [(&first, "ada"), (&second, "bob")] {
+                let verified = keys.verify(token, 900.0, &rules(), Some(&passed));
+                assert_eq!(verified.unwrap().sub.as_deref(), Some(sub), "{round}");
+            }
+            let refused = keys.verify(&stranger, 900.0, &rules(), Some(&passed));
+            assert!(refused.unwrap_err().0.contains("does not match"));
+            assert_eq!(passed.held(), (2, 0));
+        }
+    }
+
+    #[test]
+    fn hmac_tokens_are_not_remembered() {
+        let secret = [7; 32];
+        let keys = signed(1, "ada").0.hmac(None, Hmac::Hs256, &secret);
+        assert!(keys.has_public_key());
+        assert!(!JwtKeys::new()
+            .hmac(None, Hmac::Hs256, &secret)
+            .has_public_key());
+        let message = format!(
+            "{}.{}",
+            b64(br#"{"alg":"HS256"}"#),
+            b64(br#"{"iss":"https://issuer","aud":"api","exp":1000}"#)
+        );
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret);
+        let sig = b64(ring::hmac::sign(&key, message.as_bytes()).as_ref());
+        let passed = Passed::new().unwrap();
+        let token = format!("{message}.{sig}");
+        assert!(keys.verify(&token, 900.0, &rules(), Some(&passed)).is_ok());
+        assert_eq!(passed.held(), (0, 0));
+    }
+
+    #[test]
+    fn the_table_is_bounded_and_keeps_what_is_used() {
+        let passed = Passed::new().unwrap();
+        let regular = passed.digest("regular");
+        passed.keep(regular);
+        let mut most = 0;
+        for i in 0..5 * GENERATION {
+            passed.keep(passed.digest(&i.to_string()));
+            // Used once in each generation, which is what keeps it.
+            if i % (GENERATION / 2) == 0 {
+                assert!(passed.has(&regular), "{i}");
+                passed.keep(regular);
+            }
+            let (young, old) = passed.held();
+            assert!(young <= GENERATION && old <= GENERATION);
+            most = most.max(young + old);
+        }
+        assert!(most > GENERATION);
+        let last = 5 * GENERATION - 1;
+        assert!(passed.has(&passed.digest(&last.to_string())));
+        assert!(!passed.has(&passed.digest("0")));
+        // 4,096 places, as the size in the documentation counts on.
+        let sets = passed.sets.borrow();
+        assert_eq!(sets.young.capacity(), GENERATION);
+        assert_eq!(sets.old.capacity(), GENERATION);
+        drop(sets);
+        // All of a digest counts, not only the bytes the table sorts by.
+        for at in 0..32 {
+            let mut near = regular;
+            near[at] ^= 1;
+            assert!(passed.has(&regular) && !passed.has(&near), "{at}");
+        }
+        // Another table has another secret.
+        assert_ne!(Passed::new().unwrap().digest("regular"), regular);
     }
 }
