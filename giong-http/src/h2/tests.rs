@@ -2174,6 +2174,40 @@ fn a_parked_connection_answers_pings_and_ends_at_its_idle_timeout() {
     panic!("the idle timeout counts from the last PING, or the machine was too slow for every try");
 }
 
+/// A connection that parks again after a PING ends at its own idle timeout,
+/// not with the one that parked meanwhile: its deadline is before the one
+/// the parked connections' alarm was set for.
+#[test]
+fn a_parked_connection_that_pings_ends_before_one_that_came_later() {
+    let idle = Duration::from_secs(1);
+    let server = TestServer::start(parking_server().idle_timeout(idle));
+    let base = server.tasks();
+    let mut ping = Vec::new();
+    frame::write_ping(&mut ping, false, b"12345678");
+    // Until the machine is quick enough for a try to show it.
+    for _ in 0..20 {
+        let mut first = server.client();
+        assert_eq!(first.request("GET", "/", &[], b"").status, 200);
+        std::thread::sleep(idle / 2);
+        let mut later = server.client();
+        let start = Instant::now();
+        assert_eq!(later.request("GET", "/", &[], b"").status, 200);
+        server.all_parked(base);
+        // (Not in time: the connection may have closed under the PING.)
+        let ponged =
+            first.try_write(&ping) && first.frame().is_some_and(|f| f.head.kind == frame::PING);
+        first.goaway();
+        let ended = start.elapsed();
+        later.goaway();
+        assert!(start.elapsed() >= idle);
+        server.all_parked(base);
+        if ponged && ended < idle {
+            return;
+        }
+    }
+    panic!("it waited for the later one's idle timeout, or the machine was too slow for every try");
+}
+
 #[test]
 fn shutdown_tells_the_clients_of_parked_connections() {
     let mut server = TestServer::start(parking_server());

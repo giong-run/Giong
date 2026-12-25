@@ -21,7 +21,7 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
+use crate::executor::{drop_quietly, Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -187,7 +187,10 @@ impl WorkerShared {
             self.closed.store(true, Ordering::Release);
             mem::take(&mut *queue)
         };
-        drop(dropped);
+        // One by one, and quietly, as the tasks themselves are: a panic in
+        // what a job captured would cut short the teardown this is part of,
+        // and a second one end the process.
+        dropped.into_iter().for_each(drop_quietly);
     }
 }
 
@@ -607,8 +610,8 @@ impl RuntimeShared {
             self.jobs_len.taken();
         }
         // Outside the lock: dropping a job cancels its handle, which wakes
-        // whoever awaits it.
-        drop(stranded);
+        // whoever awaits it. Quietly, as in `WorkerShared::close`.
+        stranded.into_iter().for_each(drop_quietly);
         self.lanes.stop();
     }
 
@@ -4271,13 +4274,16 @@ impl Future for ShutdownSignal {
             if w.shutting_down() {
                 return None;
             }
+            // Declared first, so dropped once the list is not borrowed: the
+            // last waker of a task may take a signal of its own with it.
+            let _old;
             let uid = w.shared.uid;
             let mut waiters = w.shutdown_waiters.borrow_mut();
             if let Some((key, owner)) = registered {
                 if owner == uid {
                     if let Some(waker) = waiters.get_mut(key) {
                         if !waker.will_wake(cx.waker()) {
-                            *waker = cx.waker().clone();
+                            _old = mem::replace(waker, cx.waker().clone());
                         }
                         return Some((key, uid));
                     }
@@ -4614,6 +4620,71 @@ mod tests {
             .unwrap_or("");
         assert!(message.contains("failed to start"), "{message:?}");
         assert_eq!(ran.load(Ordering::SeqCst), 0, "workers ran user code");
+    }
+
+    /// Aborted tasks are done too: a server that drops its task groups has
+    /// as much to give back as one whose tasks end by themselves.
+    #[test]
+    fn a_burst_of_aborted_tasks_counts_as_done() {
+        crate::block_on(async {
+            let looking = || super::with_worker(|w| w.park_work.get() & super::PARK_QUIET != 0);
+            let tasks: Vec<_> = (0..super::QUIET_TASKS)
+                .map(|_| crate::spawn(std::future::pending::<()>()))
+                .collect();
+            assert!(!looking());
+            for task in &tasks {
+                task.abort();
+                // A second abort counts nothing.
+                task.abort();
+            }
+            let done = super::with_worker(|w| w.tasks_done.get());
+            assert_eq!(done, super::QUIET_TASKS);
+            assert!(looking());
+        });
+    }
+
+    /// The buffer of a burst of work from other threads is given back once
+    /// the burst is over, neither buffer of the pair kept.
+    #[test]
+    fn a_burst_of_injected_work_leaves_no_large_buffer() {
+        crate::block_on(async {
+            for _ in 0..4 * super::INJECTED_KEPT {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+            }
+            // Each turn swaps the two buffers.
+            for _ in 0..3 {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+                crate::yield_now().await;
+            }
+            super::with_worker(|w| {
+                let drained = w.injected.take();
+                let room = drained
+                    .capacity()
+                    .max(super::lock(&w.shared.injector).capacity());
+                assert!(room <= super::INJECTED_KEPT, "room for {room} items kept");
+            });
+        });
+    }
+
+    /// A server makes a shutdown signal for every wait: one that is dropped
+    /// takes its place in the worker's list with it.
+    #[test]
+    fn a_dropped_shutdown_signal_leaves_the_list() {
+        use std::future::Future;
+        crate::block_on(async {
+            let listed = || super::with_worker(|w| w.shutdown_waiters.borrow().len());
+            let before = listed();
+            for _ in 0..3 {
+                let mut signal = std::pin::pin!(super::shutdown_signal());
+                std::future::poll_fn(|cx| {
+                    assert!(signal.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(listed(), before + 1);
+            }
+            assert_eq!(listed(), before);
+        });
     }
 
     /// Every kind of deferred work keeps `close_deferred` from skipping the

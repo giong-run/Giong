@@ -244,6 +244,22 @@ impl Completions {
         }
     }
 
+    /// Blocks the thread until a job reports, `ms` milliseconds at most.
+    /// May end early: at a signal, or once at a ring whose result was taken.
+    pub(super) fn wait(&self, ms: i32) {
+        self.quiet();
+        let mut bell = libc::pollfd {
+            fd: self.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if !self.any() {
+            // SAFETY: one initialized `pollfd`, of a descriptor that `self`
+            // keeps open.
+            unsafe { libc::poll(&mut bell, 1, ms) };
+        }
+    }
+
     /// Rings the bell as a job does, with no result.
     #[cfg(test)]
     pub(super) fn ring(&self) {

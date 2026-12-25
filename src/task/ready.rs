@@ -25,10 +25,14 @@ impl Ready {
     /// Records the waker of the task that polls the members.
     pub(crate) fn set_parent(&self, waker: &Waker) {
         let mut inner = lock(&self.inner);
-        match &inner.parent {
-            Some(w) if w.will_wake(waker) => {}
-            _ => inner.parent = Some(waker.clone()),
-        }
+        let old = match &inner.parent {
+            Some(w) if w.will_wake(waker) => return,
+            _ => inner.parent.replace(waker.clone()),
+        };
+        // Outside the lock: the last waker of a task may take what the task
+        // owned with it, and that may wake a member.
+        drop(inner);
+        drop(old);
     }
 
     /// Marks member `id` as woken, and wakes the parent.
@@ -97,8 +101,15 @@ impl MemberWaker {
     }
 
     /// Called right before the member is polled.
+    ///
+    /// A swap, not a store: a waker on another thread that still sees `true`
+    /// leaves without queueing the member and relies on this poll to see
+    /// what it published, which only reading its `true` guarantees. With a
+    /// store, about 100 in a million such wake-ups of a scope's body were
+    /// lost on x86 (`tests/wake.rs`). The same rule as for a task's own flag:
+    /// see `RunFlag::begin_poll` in `src/notify.rs`, and its loom model.
     pub(crate) fn clear(&self) {
-        self.queued.store(false, Ordering::Release);
+        self.queued.swap(false, Ordering::AcqRel);
     }
 }
 

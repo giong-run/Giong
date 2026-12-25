@@ -2249,10 +2249,10 @@ impl Uring {
         let waiting = self.starved_recvs.live;
         let mut free = self.pool.lend_whole(waiting);
         if free == 0 {
-            self.evacuate();
+            let unread = self.evacuate();
             free = self.pool.lend_whole(waiting);
             if free == 0 {
-                return self.pooled_queued != 0;
+                return unread;
             }
         }
         // Submitted by this park, which counts one turn more.
@@ -2760,13 +2760,17 @@ impl Uring {
     /// a whole buffer (uploads read with `recv_into`), thousands in a turn,
     /// and a scan for each took two thirds of the worker's time
     /// (`bench/results/conns-8k`).
-    pub(crate) fn evacuate(&mut self) {
+    ///
+    /// Returns `true` if data is left in the pool: this turn's. Whoever
+    /// still finds no buffer then has to ask again in the next turn: if
+    /// nobody reads that data, nothing else brings a buffer back.
+    pub(crate) fn evacuate(&mut self) -> bool {
         #[cfg(test)]
         {
             self.evacuations[0] += 1;
         }
         if self.pooled_queued == 0 || self.evacuated == self.turn {
-            return;
+            return self.pooled_queued != 0;
         }
         self.evacuated = self.turn;
         #[cfg(test)]
@@ -2801,6 +2805,7 @@ impl Uring {
             }
         }
         self.pooled_queued = kept;
+        kept != 0
     }
 
     /// Bounds what readers that stopped reading can make the heap hold.
@@ -6778,6 +6783,142 @@ mod tests {
             }
             other => drop(other.unwrap()),
         }
+    }
+
+    /// Polls `wait` once, which has to begin to wait, and drops it.
+    async fn waits<F: std::future::Future>(wait: F) {
+        let mut wait = std::pin::pin!(wait);
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending(), "did not wait");
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// `wait` with a limit no working machine reaches: one that takes longer
+    /// was never woken.
+    async fn woken<F: std::future::Future>(wait: F) -> F::Output {
+        let wait = crate::time::timeout(Duration::from_secs(5), wait);
+        wait.await.expect("nothing woke the task")
+    }
+
+    /// A connected pair of streams, the first of which has received a byte
+    /// with `recv_into`: its receives take a whole buffer each.
+    async fn bulk_stream() -> (crate::net::TcpStream, std::net::TcpStream) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = crate::net::TcpStream::from_std(listener.accept().unwrap().0);
+        peer.write_all(b"!").unwrap();
+        let (got, _) = stream.recv_into(Vec::with_capacity(1)).await;
+        assert_eq!(got.unwrap(), 1);
+        (stream, peer)
+    }
+
+    /// How many stream receives wait in the driver for a whole buffer.
+    fn waiting_for_a_whole_buffer() -> usize {
+        crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+            crate::driver::Driver::Uring(u) => u.starved_recvs.live,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        })
+    }
+
+    /// `recv_into` stops a receive that waits for a whole buffer, which the
+    /// kernel has never seen: no completion says so, the driver does. It
+    /// then needs no buffer of the pool, and neither does it get one.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn recv_into_takes_over_from_a_receive_that_waits_for_a_buffer() {
+        use std::io::Write as _;
+        at_rest_with(4, |_stream, _peer| async move {
+            let (hog, mut hog_peer) = bulk_stream().await;
+            let (stream, mut peer) = bulk_stream().await;
+            let mut held = Vec::new();
+            while crate::runtime::with_worker(|w| {
+                w.driver.borrow().ensure_recv_buffer(RecvKind::Datagram)
+            }) {
+                hog_peer.write_all(b"kept").unwrap();
+                held.push(woken(hog.recv()).await.unwrap());
+            }
+            waits(stream.recv()).await;
+            assert_eq!(waiting_for_a_whole_buffer(), 1);
+            peer.write_all(b"hello").unwrap();
+            let (got, data) = woken(stream.recv_into(Vec::with_capacity(8))).await;
+            assert_eq!((got.unwrap(), &data[..]), (5, &b"hello"[..]));
+            assert_eq!(waiting_for_a_whole_buffer(), 0);
+            drop(held);
+        });
+    }
+
+    /// Lets the worker run until no receive of `kind` finds a buffer: from
+    /// the turn on in which data nobody reads filled the last one.
+    async fn pool_filled(kind: RecvKind) {
+        let start = std::time::Instant::now();
+        while crate::runtime::with_worker(|w| w.driver.borrow().ensure_recv_buffer(kind)) {
+            assert!(start.elapsed() < Duration::from_secs(10), "not filled");
+            crate::yield_now().await;
+        }
+    }
+
+    /// Of a worker's two receive buffers a reader keeps one, and the data of
+    /// a stream that nobody reads fills the other in the very turn in which
+    /// a second stream asks for one. That data leaves the pool a turn later
+    /// at the earliest, and only the task that waits asks for it: nothing
+    /// else brings the worker back.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_stream_waits_a_turn_at_most_for_buffers_nobody_reads() {
+        use std::io::Write as _;
+        at_rest_with(2, |stalled, mut peer| async move {
+            // Whatever `GIONG_RECV_MODE` says: receives of one buffer wait
+            // in the driver.
+            crate::runtime::with_worker(|w| match &mut *w.driver.borrow_mut() {
+                crate::driver::Driver::Uring(u) => {
+                    u.recv_mode = RecvMode::Multishot;
+                    u.once_now = false;
+                }
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            });
+            peer.write_all(&[1; 1024]).unwrap();
+            let held = stalled.recv().await.unwrap();
+            peer.write_all(&[2; 8 * 1024]).unwrap();
+            pool_filled(RecvKind::Stream).await;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let stream = crate::net::TcpStream::from_std(listener.accept().unwrap().0);
+            peer.write_all(b"hello").unwrap();
+            assert_eq!(&woken(stream.recv()).await.unwrap()[..], b"hello");
+            drop(held);
+        });
+    }
+
+    /// The same for datagrams, which take their buffers from the other ring.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_datagram_waits_a_turn_at_most_for_buffers_nobody_reads() {
+        use crate::net::UdpSocket;
+        at_rest_with(2, |_stream, _peer| async move {
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let stalled = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = stalled.local_addr().unwrap();
+            peer.send_to(b"kept", to).unwrap();
+            let held = stalled.recv_from().await.unwrap();
+            // The receive that found the ring empty after this one has
+            // ended: one more goes in, with the last buffer.
+            waits(stalled.recv_from()).await;
+            peer.send_to(b"unread", to).unwrap();
+            pool_filled(RecvKind::Datagram).await;
+
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.send_to(b"hello", socket.local_addr().unwrap())
+                .unwrap();
+            let (data, _) = woken(socket.recv_from()).await.unwrap();
+            assert_eq!(&data[..], b"hello");
+            drop(held);
+        });
     }
 
     /// Streams that take a whole buffer for each receive (those that read

@@ -1663,12 +1663,19 @@ impl Driver {
     }
 
     /// Moves received-but-unread data out of the buffer pool (io_uring; the
-    /// epoll driver never queues pool buffers).
-    pub(crate) fn evacuate(&mut self) {
+    /// epoll driver never queues pool buffers). `true` if some is left,
+    /// which only a call in a later turn moves (see `Uring::evacuate`).
+    pub(crate) fn evacuate(&mut self) -> bool {
         #[cfg(target_os = "linux")]
-        if let Driver::Uring(d) = self {
-            d.evacuate();
-        }
+        let left = match self {
+            Driver::Uring(d) => d.evacuate(),
+            _ => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let left = false;
+        #[cfg(feature = "unstable-record")]
+        let left = crate::record::flag(crate::record::FLAG_UNREAD, left);
+        left
     }
 
     /// Keeps `fd` off epoll: its reads and writes go to a blocking thread,
