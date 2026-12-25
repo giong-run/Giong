@@ -951,8 +951,8 @@ Local development is one runner per project, like `npm run dev`:
 - Edit the code: the runner rebuilds and swaps the service by itself. Then `giong dev wait
   --json`: it returns once the build of the files as they are now serves (exit 0) or failed
   (exit 1, with the error). Test with `curl` on that address.
-- `giong dev status --json` gives `state`, `urls`, the last build's first error
-  (`build.error`) and the last panics (`recent_errors`, with route and file:line);
+- `giong dev status --json` gives `state`, `urls`, why nothing serves (`failure`, with the
+  compiler's text) and the last panics and `5xx` (`recent_errors`, with route and cause);
   `giong dev logs` the service's output (`--follow` to keep reading); `giong dev stop` at the end.
 - Never `cargo run`, `cargo build --release`, Docker or a second terminal for the service.
 - Run `giong check --json` before calling a change done."""
