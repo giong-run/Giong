@@ -326,6 +326,57 @@ fn without_rustfmt_nothing_is_said_about_the_formatting() {
     assert!(v["data"]["unformatted"].is_null(), "{}", out.dump());
 }
 
+/// Whether clippy is installed is asked only when `cargo clippy` failed
+/// before the compiler said anything: with clippy a check starts cargo for
+/// nothing but the check itself, and without it `cargo check` runs instead.
+#[test]
+fn clippy_is_asked_for_only_when_it_did_not_run() {
+    if !crate::harness::toolchain("clippy_is_asked_for_only_when_it_did_not_run") {
+        return;
+    }
+    let dir = project("check-clippy", "fn main() {}\n");
+    let tools = TempDir::new("check-clippy-tools");
+    // `cargo clippy` stands for an installed clippy by running `cargo check`,
+    // so the test needs none. `MISSING` has it answer as rustup's cargo does
+    // without the component.
+    let cargo = fake_tool(
+        tools.path(),
+        "cargo",
+        "echo \"$*\" >> \"$CALLS\"\n\
+         [ \"$1\" = clippy ] || exec cargo \"$@\"\n\
+         if [ -n \"$MISSING\" ]; then echo \"error: 'cargo-clippy' is not installed\" >&2; exit 1; fi\n\
+         shift; exec cargo check \"$@\"",
+        "echo %* >> \"%CALLS%\"\r\n\
+         if not \"%1\"==\"clippy\" goto real\r\n\
+         if not \"%MISSING%\"==\"\" (echo error: 'cargo-clippy' is not installed 1>&2 & exit /b 1)\r\n\
+         cargo.exe check --message-format=json --workspace --all-targets\r\n\
+         exit /b %ERRORLEVEL%\r\n\
+         :real\r\n\
+         cargo.exe %*",
+    );
+    let run = |missing: &str| {
+        let calls = tools.join(format!("calls{missing}"));
+        let out = giong(["check", "--json"])
+            .dir(dir.path())
+            .env("CARGO", &cargo)
+            .env("CALLS", &calls)
+            .env("MISSING", missing)
+            .timeout(std::time::Duration::from_secs(300))
+            .run();
+        out.expect_code(0);
+        let v = out.report("check");
+        assert!(findings(&v).is_empty(), "{}", out.dump());
+        let calls = std::fs::read_to_string(calls).unwrap();
+        (v["data"]["tool"].as_str().unwrap_or("").to_string(), calls)
+    };
+    let (tool, calls) = run("");
+    assert_eq!(tool, "cargo clippy", "{calls}");
+    assert!(!calls.contains("--version"), "{calls}");
+    let (tool, calls) = run("yes");
+    assert_eq!(tool, "cargo check", "{calls}");
+    assert!(calls.lines().any(|c| c.starts_with("check ")), "{calls}");
+}
+
 /// The guide and the page of GIONG-E5004 say that `giong check` reports the
 /// crates that need Tokio, and only `giong doctor` did: a service with
 /// reqwest passed the check and panicked at its first request.

@@ -43,20 +43,16 @@ pub const COMMAND: Command = Command {
 
 fn run(args: &Args) -> Result<Report, Failure> {
     let project = Project::here()?;
-    let clippy = !args.has("no-clippy") && clippy_installed(&project.root);
+    let wanted = !args.has("no-clippy");
     // `giong dev --warm` runs the same command ahead (src/cmd/warm.rs); a
     // warm build that runs now makes way rather than hold cargo's lock.
     super::warm::make_way(&project.root);
     let mut r = Report::new("check");
     // The formatting is looked at while cargo builds: it takes a fraction of
     // a second, and the report comes no later for it.
-    let (built, unformatted) = std::thread::scope(|s| {
+    let ((clippy, built), unformatted) = std::thread::scope(|s| {
         let fmt = s.spawn(|| format::check(&project, &args.rest));
-        let built = cargo_findings(
-            &project,
-            if clippy { "clippy" } else { "check" },
-            &args.rest,
-        );
+        let built = compile(&project, wanted, &args.rest);
         (built, fmt.join().ok().flatten())
     });
     let (cargo_findings, took) = built?;
@@ -123,11 +119,36 @@ fn run(args: &Args) -> Result<Report, Failure> {
     Ok(r)
 }
 
+/// What `cargo clippy` finds, or `cargo check` when clippy is not `wanted` or
+/// not installed, and whether it was clippy. Asking whether it is installed
+/// starts four programs one after the other where rustup installed cargo, and
+/// every check would wait for them: so it is asked only after a run that
+/// ended before the compiler said anything, as one without clippy does.
+fn compile(
+    project: &Project,
+    wanted: bool,
+    cargo_args: &[String],
+) -> (bool, Result<Checked, Failure>) {
+    if wanted {
+        let built = cargo_findings(project, "clippy", cargo_args);
+        let refused = built
+            .as_ref()
+            .is_ok_and(|(findings, _)| findings.iter().any(|f| f.code == Code::CARGO_FAILED));
+        if !refused || clippy_installed(&project.root) {
+            return (true, built);
+        }
+    }
+    (false, cargo_findings(project, "check", cargo_args))
+}
+
+/// The findings of a cargo run, and how long it took.
+type Checked = (Vec<Finding>, std::time::Duration);
+
 fn cargo_findings(
     project: &Project,
     subcommand: &str,
     cargo_args: &[String],
-) -> Result<(Vec<Finding>, std::time::Duration), Failure> {
+) -> Result<Checked, Failure> {
     let outcome = build::run(&project.root, subcommand, &cargo_args_with(cargo_args))?;
     // The same warning comes once per target that compiles the file (lib and
     // test builds): keep one.
@@ -207,7 +228,10 @@ pub fn source_findings(project: &Project) -> Vec<Finding> {
 }
 
 pub(crate) fn clippy_installed(dir: &Path) -> bool {
-    host::output_in(dir, "cargo", &["clippy", "--version"]).is_some()
+    // The cargo that runs the check, which `CARGO` may name.
+    let cargo = crate::project::cargo();
+    let cargo = cargo.get_program().to_string_lossy();
+    host::output_in(dir, &cargo, &["clippy", "--version"]).is_some()
 }
 
 /// The last build of a `giong dev` that runs in this project.
