@@ -460,3 +460,35 @@ fn streams_that_were_reset_do_not_widen_the_connection_window() {
         assert!(came() < 8, "{} times 16 KiB came, not 4", came());
     });
 }
+
+/// With a limit of eight or more quinn-proto keeps up to an eighth of the
+/// places for itself: a peer that holds all the others waits for good.
+#[test]
+fn a_place_comes_back_though_the_others_are_held() {
+    giong::block_on(async {
+        for max in [7, 8, 100] {
+            let few = TransportConfig::default().max_streams(max, max);
+            let e = ends(few, TransportConfig::default());
+            let (c, s) = e.pair().await;
+            let mut held = Vec::new();
+            for _ in 1..max {
+                let mut send = c.open_uni().await.unwrap();
+                send.write_all(b"held").await.unwrap();
+                held.push((send, s.accept_uni().await.unwrap()));
+            }
+            for n in 0..20 {
+                let what = format!("limit {max}: no place for one more ({n})");
+                let mut send = within(3, &what, c.open_uni()).await.unwrap();
+                send.write_all(b"some").await.unwrap();
+                let mut recv = s.accept_uni().await.unwrap();
+                if n % 2 == 0 {
+                    send.finish().unwrap();
+                    recv.read_to_end(9).await.unwrap();
+                } else {
+                    send.reset(1);
+                    send.acknowledged().await.unwrap();
+                }
+            }
+        }
+    });
+}

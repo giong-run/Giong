@@ -318,6 +318,23 @@ impl Conn {
         std::ptr::from_ref(self.c.congestion_state()).cast()
     }
 
+    /// Has the peer told of the places its streams left. quinn-proto waits
+    /// until they are more than an eighth of all, which a peer with most of
+    /// its streams open for long may never see: at its limit it would wait
+    /// for good for the few that are free.
+    fn tell_places(&mut self) {
+        for dir in [Dir::Bi, Dir::Uni] {
+            let max = self.c.max_concurrent_streams(dir);
+            if max >= 8 && self.c.streams().remote_open_streams(dir) + max / 8 >= max {
+                let max = quinn_proto::VarInt::from_u64(max).expect("a limit of ours");
+                // With a limit of one any place is worth telling. It takes
+                // back none, and the limit is what it was before one closes.
+                self.c.set_max_concurrent_streams(dir, 1u32.into());
+                self.c.set_max_concurrent_streams(dir, max);
+            }
+        }
+    }
+
     /// Every stream this side finished or reset is acknowledged (or the
     /// connection is over).
     fn is_flushed(&mut self) -> bool {
@@ -1008,6 +1025,7 @@ impl State {
                 }
             }
             let drained = conn.c.is_drained();
+            conn.tell_places();
             loop {
                 self.scratch.clear();
                 let before = conn.moving();

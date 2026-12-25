@@ -41,3 +41,7 @@
   `Connection::flushed` never ended.
 - **giong-quic**: `SendStream::acknowledged` returns `Ok` for a stream that was acknowledged
   before the connection ended, on the default engine. It returned the end of the connection.
+- **giong-quic**: a peer at its limit of open streams hears of each place that comes free, on the
+  default engine. With a limit of eight or more (the default is 100) it was told only once more
+  than an eighth of the places were free, so that one with 88 long-lived streams open could wait
+  for good while 12 places were free.
