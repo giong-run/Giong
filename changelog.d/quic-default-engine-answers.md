@@ -31,6 +31,10 @@
   leave nothing behind on the default engine. In `Connection::accept_bi`, `accept_uni`,
   `open_bi`, `flushed` and the like each new try added an entry until the event came or the
   connection ended.
+- **giong-quic**: tasks that gave up waiting (a time limit around `Connection::open_bi`,
+  `accept_bi`, `Endpoint::accept` and the like) and ended are let go. Each was kept, its memory
+  with it, until what it had waited for came: with a peer that lets no stream be opened, 2,000
+  small tasks held 760 KB more each time.
 - **giong-http**: an HTTP/3 client's connection survives requests whose body the server does not
   take. An answer that came while the body was still being sent, such as 413, cost a stream of
   the connection for good: after 100 of them every request to that server ran into its timeout,

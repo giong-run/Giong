@@ -108,10 +108,10 @@ struct Conn {
     connected: bool,
     lost: Option<ConnectionError>,
     /// Waiting for the handshake, a stream to accept or one to open.
-    waiters: Vec<Waker>,
+    waiters: Waiters,
     /// Waiting for a unidirectional stream of the peer. Apart from the
     /// others, so that a request does not wake who reads control streams.
-    uni_waiters: Vec<Waker>,
+    uni_waiters: Waiters,
     streams: HashMap<StreamId, Wakers>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
@@ -154,11 +154,11 @@ struct Conn {
     /// finished and reset ones not yet acknowledged.
     sending: usize,
     /// Waiting for every finished or reset stream to be acknowledged.
-    flushed: Vec<Waker>,
+    flushed: Waiters,
     /// Waiting for the acknowledgement of a stream this side reset, which
     /// quinn-proto gives no event for: woken each time the connection is
     /// driven, to look again.
-    resets: Vec<Waker>,
+    resets: Waiters,
 }
 
 /// Send buffers kept for reuse once their send is done; more are freed.
@@ -389,7 +389,7 @@ struct State {
     dirty: Vec<usize>,
     accepted: VecDeque<usize>,
     /// Every task that waits in `accept`.
-    accept_wakers: Vec<Waker>,
+    accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
@@ -457,7 +457,7 @@ fn hand_over(
     i: usize,
     closed: bool,
     accepted: &mut VecDeque<usize>,
-    accept_wakers: &mut Vec<Waker>,
+    accept_wakers: &mut Waiters,
     now: Instant,
 ) {
     if closed {
@@ -472,28 +472,67 @@ fn hand_over(
     wake_all(accept_wakers);
 }
 
+/// Tasks that wait for something, to be woken when it is there.
+#[derive(Default)]
+struct Waiters {
+    list: Vec<Waker>,
+    /// When they were woken last to see which of them still wait.
+    asked: Option<Instant>,
+}
+
+/// So many may be over and still in a list of [`Waiters`].
+const MAY_BE_OVER: usize = 32;
+/// Who waits is woken no more often than this only to say so.
+const ASK_AFTER: Duration = Duration::from_secs(1);
+
 /// Adds `w`, unless the last one added wakes the same task: a future polled
 /// again and again before anything happens would otherwise add itself
 /// each time. So would two tasks that ask in turns, each under a time limit:
 /// before the list grows, those that wake the same task become one. (They
 /// do not leave with the future that put them there: a caller may poll one
 /// once, drop it and count on being woken.)
-fn add_waker(list: &mut Vec<Waker>, w: &Waker) {
+///
+/// Nor does a waker say whether its task still lives, and it keeps the
+/// task's memory. A program that gives each request a task and a time limit
+/// would have all of them kept while the peer lets no stream be opened. So
+/// before the list grows, but not twice in [`ASK_AFTER`], everyone in it is
+/// woken: who still waits comes back.
+fn add_waker(waiting: &mut Waiters, w: &Waker) {
+    let list = &mut waiting.list;
     if list.last().is_some_and(|last| last.will_wake(w)) {
         return;
     }
     if list.len() == list.capacity() {
         let mut seen = std::collections::HashSet::new();
         list.retain(|w| seen.insert((w.data(), std::ptr::from_ref(w.vtable()))));
+        if list.len() > MAY_BE_OVER {
+            let now = Instant::now();
+            if waiting.asked.is_none_or(|at| now >= at + ASK_AFTER) {
+                waiting.asked = Some(now);
+                list.drain(..).for_each(Waker::wake);
+                list.shrink_to(MAY_BE_OVER);
+            }
+        }
         // Room for as many again, so that this is not done for each one.
         list.reserve_exact(list.len().max(4));
     }
     list.push(w.clone());
 }
 
-fn wake_all(w: &mut Vec<Waker>) {
-    for w in w.drain(..) {
+fn wake_all(waiting: &mut Waiters) {
+    for w in waiting.list.drain(..) {
         w.wake();
+    }
+}
+
+impl Waiters {
+    fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.list.len()
     }
 }
 
@@ -576,8 +615,8 @@ impl State {
             ch,
             connected: false,
             lost: None,
-            waiters: Vec::new(),
-            uni_waiters: Vec::new(),
+            waiters: Waiters::default(),
+            uni_waiters: Waiters::default(),
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
@@ -593,8 +632,8 @@ impl State {
             given_up: false,
             armed: None,
             sending: 0,
-            flushed: Vec::new(),
-            resets: Vec::new(),
+            flushed: Waiters::default(),
+            resets: Waiters::default(),
         });
         if let Some(c) = &mut self.conns[slot] {
             // The first datagram may hold 0-RTT packets after the Initial.
@@ -1352,7 +1391,7 @@ pub(crate) fn bind(
             free: Vec::new(),
             dirty: Vec::new(),
             accepted: VecDeque::new(),
-            accept_wakers: Vec::new(),
+            accept_wakers: Waiters::default(),
             driver_waker: None,
             wake: false,
             closed: false,
@@ -2159,7 +2198,7 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waker};
+    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waiters, Waker, ASK_AFTER};
     use crate::crypto::forger::{Forger, Frames};
     use quinn_proto::crypto::rustls::QuicClientConfig;
     use std::cell::Cell;
@@ -2313,7 +2352,7 @@ mod tests {
         }
         let a = Waker::from(Arc::new(Task));
         let b = Waker::from(Arc::new(Task));
-        let mut list = Vec::new();
+        let mut list = Waiters::default();
         for _ in 0..100 {
             add_waker(&mut list, &a);
         }
@@ -2324,14 +2363,61 @@ mod tests {
         // Many of them, in turns: the list stays within twice their number,
         // and has all of them, the first first.
         let tasks: Vec<_> = (0..20).map(|_| Waker::from(Arc::new(Task))).collect();
-        let mut list = Vec::new();
+        let mut list = Waiters::default();
         for w in tasks.iter().cycle().take(2000) {
             add_waker(&mut list, w);
         }
         assert!(list.len() <= 2 * tasks.len(), "{}", list.len());
-        for (kept, w) in list.iter().zip(&tasks) {
+        for (kept, w) in list.list.iter().zip(&tasks) {
             assert!(kept.will_wake(w));
         }
+    }
+
+    /// What a list of [`Waiters`] keeps of tasks that are over, each of which
+    /// waited once, is bounded; those that still wait are woken for it, but
+    /// not again and again.
+    #[test]
+    fn tasks_that_are_over_do_not_pile_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Task(AtomicUsize);
+        impl std::task::Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut list = Waiters::default();
+        // They wait for good, and ask again when they are woken.
+        let waiting: Vec<Arc<Task>> = (0..100).map(|_| Arc::default()).collect();
+        let mut woken = vec![0; waiting.len()];
+        let mut over = Vec::new();
+        for round in 0..10_000 {
+            for (task, was) in waiting.iter().zip(&mut woken) {
+                let is = task.0.load(Ordering::Relaxed);
+                if is > *was || round == 0 {
+                    *was = is;
+                    add_waker(&mut list, &task.clone().into());
+                }
+            }
+            let task = Arc::<Task>::default();
+            over.push(Arc::downgrade(&task));
+            add_waker(&mut list, &task.into());
+            // A hundred of them a second.
+            if round % 100 == 99 {
+                list.asked = list.asked.and_then(|at| at.checked_sub(ASK_AFTER));
+            }
+        }
+        let kept = over.iter().filter(|t| t.strong_count() > 0).count();
+        assert!(kept <= 400, "{kept} of {} tasks kept", over.len());
+        for (n, task) in waiting.iter().enumerate() {
+            let w = Waker::from(task.clone());
+            assert!(
+                list.list.iter().any(|k| k.will_wake(&w)),
+                "the {n}th is not there"
+            );
+        }
+        assert!(woken.iter().all(|&n| n <= 100), "{woken:?}");
     }
 
     /// A server on this worker with `places`, and a client's configuration
