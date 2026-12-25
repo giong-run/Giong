@@ -681,6 +681,69 @@ fn a_first_statement_given_up_stops_the_commit() {
     });
 }
 
+/// Whether a statement is sent at once depends on what the connection has
+/// prepared and on how soon `BEGIN` is answered. That it was given up counts
+/// all the same.
+#[cfg(all(feature = "copy", feature = "stream"))]
+#[test]
+fn a_statement_given_up_before_it_is_sent_stops_the_commit() {
+    run(|s| async move {
+        let (mut client, wire, other) = setup(s, "tx_unsent").await;
+        let insert = "INSERT INTO tx_unsent VALUES (1)";
+        client.execute(insert, &[]).await.unwrap();
+        let mut committed = Vec::new();
+        for begun in [false, true] {
+            for how in 0..6 {
+                // Of a transaction that began, only what is prepared waits.
+                if begun && how > 1 {
+                    continue;
+                }
+                wire.hold.set(!begun);
+                let mut tx = client.transaction().await.unwrap();
+                if begun {
+                    tx.execute(insert, &[]).await.unwrap();
+                    wire.hold.set(true);
+                }
+                let new = format!("INSERT INTO tx_unsent SELECT {how} WHERE {begun}");
+                match how {
+                    0 => start(&mut Box::pin(tx.execute(&new, &[]))).await,
+                    1 => start(&mut Box::pin(tx.query_stream(&new, &[]))).await,
+                    2 => start(&mut Box::pin(tx.batch_execute(insert))).await,
+                    3 => start(&mut Box::pin(tx.copy_in("COPY tx_unsent FROM STDIN"))).await,
+                    4 => start(&mut Box::pin(tx.copy_out("COPY tx_unsent TO STDOUT"))).await,
+                    // Behind one that is not given up.
+                    _ => {
+                        let mut first = Box::pin(tx.execute(insert, &[]));
+                        start(&mut first).await;
+                        start(&mut Box::pin(tx.execute(&new, &[]))).await;
+                        wire.hold.set(false);
+                        assert_eq!(first.await.unwrap(), 1);
+                    }
+                }
+                wire.hold.set(false);
+                match tx.commit().await {
+                    Ok(()) => committed.push((begun, how)),
+                    Err(e) => assert!(e.to_string().contains("given up"), "{e}"),
+                }
+            }
+        }
+        assert_eq!(committed, [], "(begun, how)");
+        client.batch_execute("SELECT 1").await.unwrap();
+        assert_eq!(count(&other, "tx_unsent").await, 1);
+
+        // Given up outside a transaction, it is not one of the next's; and
+        // one that fails before it is sent is not given up.
+        start(&mut Box::pin(client.execute("SELECT 'new'", &[]))).await;
+        let tx = client.transaction().await.unwrap();
+        let e = tx.execute("SELECT $1::int", &[]).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Type, "{e}");
+        tx.execute(insert, &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(count(&other, "tx_unsent").await, 2);
+        assert_usable(&mut client, &other, "tx_unsent").await;
+    });
+}
+
 #[test]
 fn a_stale_statement_behind_begin_is_not_run_again() {
     run(|s| async move {

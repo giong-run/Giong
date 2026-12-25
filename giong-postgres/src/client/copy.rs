@@ -16,7 +16,7 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use super::{abandon_tx, Client, Conn, Kind, Response, Slot, SlotInner, Transaction, Wait};
+use super::{abandon_tx, Client, Conn, Kind, Response, Slot, SlotInner, Transaction, Unsent, Wait};
 use crate::error::{Error, ErrorKind};
 use crate::protocol::{self, Backend};
 
@@ -171,10 +171,12 @@ impl Client {
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, Error> {
         check(sql, Direction::In)?;
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let unsent = Unsent(&self.conn);
         self.conn.begun().await;
         // A statement in flight could still make the reader write (a
         // statement cache eviction's Close), which would end the copy.
         poll_fn(|cx| self.conn.poll_idle(cx)).await;
+        unsent.over();
         let state = CopyState::new(Direction::In);
         let slot = self
             .conn
@@ -233,7 +235,9 @@ impl Client {
     pub async fn copy_out(&self, sql: &str) -> Result<CopyOut, Error> {
         check(sql, Direction::Out)?;
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let unsent = Unsent(&self.conn);
         self.conn.begun().await;
+        unsent.over();
         let state = CopyState::new(Direction::Out);
         let slot = self
             .conn

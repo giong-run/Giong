@@ -495,9 +495,27 @@ impl Drop for Wait {
 #[inline(never)]
 fn abandon_tx(slot: &Slot) {
     if let Some(conn) = slot.in_tx.as_ref().and_then(Weak::upgrade) {
-        if matches!(conn.tx.get(), Tx::Open | Tx::Opening) {
-            conn.tx.set(Tx::Abandoned);
-        }
+        conn.abandon_tx();
+    }
+}
+
+/// A statement on its way to be sent, which may wait for the answer to
+/// `BEGIN` or for its own prepare first. Dropped there, it is given up, and
+/// counts in a transaction as one that was sent does: the application cannot
+/// tell the two apart, since it depends on what the connection has prepared
+/// and on how soon `BEGIN` was answered.
+struct Unsent<'a>(&'a Conn);
+
+impl Unsent<'_> {
+    /// It is sent now, or failed.
+    fn over(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_tx();
     }
 }
 
@@ -771,7 +789,9 @@ impl Client {
     /// on the server, and what they change stays.
     pub async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let unsent = Unsent(&self.conn);
         self.conn.begun().await;
+        unsent.over();
         let slot = self
             .conn
             .enqueue(Kind::Simple, |out| protocol::query(out, sql))?;
@@ -976,7 +996,10 @@ impl Client {
         // A statement a batch skipped, or that writes, is sent again alone.
         let mut alone = !batch;
         loop {
-            let slot = self.send(sql, params, !alone).await?;
+            let unsent = Unsent(&self.conn);
+            let slot = self.send(sql, params, !alone).await;
+            unsent.over();
+            let slot = slot?;
             #[cfg(feature = "allocator-api")]
             if store.is_arena() {
                 // Before the reader can see it: it runs only once this task
@@ -1006,6 +1029,7 @@ impl Client {
     }
 
     /// Prepares the statement if needed and sends a Bind and Execute for it.
+    /// Until it is done the statement is [`Unsent`].
     async fn send(&self, sql: &str, params: &[&dyn ToSql], batch: bool) -> Result<Rc<Slot>, Error> {
         let stmt = self.conn.statement(sql).await?;
         if stmt.params.len() != params.len() {
@@ -1090,6 +1114,15 @@ impl std::fmt::Debug for Client {
 }
 
 impl Conn {
+    /// Marks the open transaction, if there is one, as abandoned.
+    #[cold]
+    #[inline(never)]
+    fn abandon_tx(&self) {
+        if matches!(self.tx.get(), Tx::Open | Tx::Opening) {
+            self.tx.set(Tx::Abandoned);
+        }
+    }
+
     /// Appends a request's messages and queues its slot, or fails without
     /// sending anything.
     fn enqueue(
@@ -2337,8 +2370,9 @@ async fn write_loop(conn: Rc<Conn>) {
 /// sent through it, [`commit`](Self::commit) included, fails with an
 /// [`ErrorKind::Db`] error that says so, and nothing more is sent. Drop the
 /// transaction or [`rollback`](Self::rollback) it, and run it again from the
-/// start. A statement whose answer had arrived before its future was
-/// dropped does not count: its outcome is known.
+/// start. That holds for one that still waited to be sent too (for the answer
+/// to `BEGIN`, or to be prepared). A statement whose answer had arrived before
+/// its future was dropped does not count: its outcome is known.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,
