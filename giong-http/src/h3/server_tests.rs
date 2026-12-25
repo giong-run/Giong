@@ -1681,6 +1681,44 @@ fn a_section_answered_431_undecoded_is_cancelled_for_the_encoder() {
     });
 }
 
+/// An encoder keeps an entry for as long as a section that refers to it may
+/// still be read: a request given up without all of its sections read says
+/// so (RFC 9204, section 2.2.2.2).
+#[test]
+fn a_request_not_read_to_its_end_is_cancelled_for_the_encoder() {
+    run(|| async {
+        // Reset by the client with a part of its section on the way.
+        let client = connect_to(Server::new().qpack_table_size(220)).await;
+        let (mut send, _recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(&dynamic_get()[..5]).await.unwrap();
+        giong::time::sleep(std::time::Duration::from_millis(50)).await;
+        send.reset(0x10c);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of a reset request").1, [0x40]);
+
+        // Answered with 413, its trailers not read.
+        let server = Server::new().qpack_table_size(220).max_body_size(10);
+        let client = connect_to(server).await;
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        let mut request = post("/echo", &[]);
+        request.extend_from_slice(&data(&[7; 20]));
+        send.write_all(&request).await.unwrap();
+        let reply = recv.read_to_end(1 << 20).await.unwrap();
+        assert_eq!(parse(&reply).status(), 413);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of unread trailers").1, [0x40]);
+
+        // One read to its end is not: the acknowledgment says it all.
+        let _encoder = encoder_stream(&client, INSERTS).await;
+        assert_eq!(
+            roundtrip(&client, dynamic_get()).await.unwrap().status(),
+            200
+        );
+    });
+}
+
 #[test]
 fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
     run(|| async {
@@ -1701,6 +1739,33 @@ fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
         }
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x107") || seen.contains("263"), "{seen}");
+    });
+}
+
+/// Every request not read adds a Stream Cancellation to the decoder stream,
+/// those refused under load too.
+#[test]
+fn refused_requests_cannot_grow_the_decoder_stream_either() {
+    run(|| async {
+        let transport = TransportConfig::default().windows(32, 1 << 20);
+        let client = connect_with(Server::new().qpack_table_size(220), transport).await;
+        // Served, so that it is requests that are refused from here on, not the
+        // connection.
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        crate::memlimit::FORCED.with(|f| f.set(Some(giong::observe::MemoryStage::Refuse)));
+        let mut end = String::new();
+        for _ in 0..200 {
+            end = match roundtrip(&client, get("/")).await {
+                Ok(reply) => panic!("answered {}", reply.status()),
+                Err(e) => text(&e),
+            };
+            // H3_REQUEST_REJECTED, until too much is unsaid:
+            // H3_EXCESSIVE_LOAD.
+            if !end.contains("267") {
+                break;
+            }
+        }
+        assert!(end.contains("0x107") || end.contains("263"), "{end}");
     });
 }
 

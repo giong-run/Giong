@@ -26,3 +26,7 @@
   acknowledges the server's QPACK insertions also after the server refused that data. A request
   given up in it had ended the stream the client says this on, for as long as the connection
   lasted, or was reported as a later request, which has its stream's number now.
+- **giong-http**: an HTTP/3 server with `Server::qpack_table_size` tells the client's encoder of
+  every request it does not read to its end (reset, answered early, refused), not only of those
+  whose headers are too large or wait too long. The encoder kept what such a request may refer to
+  in the table for as long as the connection lasted.

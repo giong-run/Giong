@@ -59,7 +59,7 @@ impl Decoder {
     }
 
     /// What our decoder stream holds is over [`MAX_UNSENT`].
-    fn unread(&self) -> Result<(), Error> {
+    pub(crate) fn unread(&self) -> Result<(), Error> {
         if self.out.borrow().len() > MAX_UNSENT {
             return Err(Error::new(
                 Code::ExcessiveLoad,
