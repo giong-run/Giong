@@ -1191,6 +1191,8 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
                 sqe
             }
         }
+        #[cfg(giong_libkqueue)]
+        Io::Blocking { .. } => unreachable!("only the kqueue driver runs jobs"),
         // `sys::OpenHow` is the kernel's `open_how`: three `u64`s.
         Io::OpenBeneath { dir, path, how } => Sqe::openat2(dir, path, how.cast()),
         #[cfg(test)]

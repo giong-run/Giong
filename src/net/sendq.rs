@@ -13,6 +13,9 @@
 //! no extra turn. A queued datagram waits at most until the end of the next
 //! turn (see [`SendQueue::due`]), the same bound as an io_uring submission.
 //!
+//! macOS has no call that takes several datagrams, so nothing is queued there
+//! (see [`wanted`]).
+//!
 //! Datagrams of one socket leave in the order they were sent: once one is
 //! queued, later ones on that socket queue behind it.
 
@@ -257,8 +260,14 @@ impl Drop for Guard {
 /// `true` if a send now may go to the worker's queue (see [`send`]): other
 /// tasks are runnable, or datagrams already wait. Cheap, for the callers'
 /// fast path.
+///
+/// Never on macOS, which has no `sendmmsg`: the queue would make a `sendmsg`
+/// per datagram, a dearer call than `sendto`, and poll each sender twice.
 #[inline]
 pub(crate) fn wanted(w: &runtime::Worker) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
     // A recording sees each send's result when its task does: the queue's
     // results come from the event loop, which replay does not follow.
     #[cfg(feature = "unstable-record")]
