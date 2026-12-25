@@ -402,6 +402,31 @@ fn once_prints_the_compilers_text_once() {
     assert!(out.stdout.contains("GIONG-E5002"), "{}", out.dump());
 }
 
+/// A program that writes a lot and ends: giong dev ended with it, and with
+/// what its output threads had not read yet.
+#[test]
+fn once_shows_the_last_line_of_a_program_that_ends() {
+    if !has_command("dev") || !toolchain("once_shows_the_last_line_of_a_program_that_ends") {
+        return;
+    }
+    let dir = project("devctl-once-last");
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let lines = (1..=9_000).map(|n| format!(\"{n}\\n\")).collect::<String>();\n    \
+         print!(\"{lines}the last line\\n\");\n}\n",
+    );
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(0);
+    let both = format!("{}{}", out.stderr, out.stdout);
+    assert!(both.contains("the last line"), "{} bytes", both.len());
+}
+
 /// `giong dev status --json` of the project: its data and findings.
 fn status(dir: &TempDir, port: u16) -> giong_json::Value {
     dev(dir, &["status"], port).run().report("dev")

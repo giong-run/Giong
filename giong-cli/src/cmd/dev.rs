@@ -3166,6 +3166,8 @@ impl Dev {
     fn service_ended(&mut self, service: &Service, status: Option<ExitStatus>) {
         let _ = fs::remove_file(&service.mcp);
         if self.once {
+            // giong dev ends next, and its output threads with it.
+            read_to_the_end(service);
             if status.is_some_and(|s| s.success()) {
                 self.say(
                     "exited",
@@ -3973,15 +3975,21 @@ fn said_last(service: &Service) -> Vec<String> {
         .collect()
 }
 
-/// The lines kept of a service that ended, each with whether it came on
-/// stderr, once its output threads have read everything (half a second at
-/// most: a program it started may hold its output open). Without the colours
-/// a logger may print: they go into findings and JSON.
-fn tail_streams(service: &Service) -> Vec<(String, bool)> {
+/// Waits until the output threads of a service that ended have read, shown
+/// and logged everything: half a second at most, since a program it started
+/// may hold its output open.
+fn read_to_the_end(service: &Service) {
     let until = Instant::now() + Duration::from_millis(500);
     while service.readers.iter().any(|r| !r.is_finished()) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The lines kept of a service that ended, each with whether it came on
+/// stderr, once all of them were read ([`read_to_the_end`]). Without the
+/// colours a logger may print: they go into findings and JSON.
+fn tail_streams(service: &Service) -> Vec<(String, bool)> {
+    read_to_the_end(service);
     service
         .tail
         .lock()
