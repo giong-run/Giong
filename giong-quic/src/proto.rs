@@ -69,7 +69,8 @@ struct Wakers {
     /// again: quinn-proto tells it once, and then the end of the stream.
     reset: Option<u64>,
     /// The code the peer stopped the stream with, once `finish` was refused
-    /// for it: the reset that answers it ends the stream for quinn-proto.
+    /// for it or this side reset it: the acknowledgement of the reset ends
+    /// the stream for quinn-proto.
     stopped: Option<u64>,
 }
 
@@ -1759,9 +1760,15 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            match (c.stopped(s), &c.lost) {
-                // The peer's stop does not end the wait for a reset.
-                (Ok(Some(code)), _) if !reset => Poll::Ready(Err(error::reset(code))),
+            // The peer's stop does not end the wait for a reset, and its code
+            // is kept after the stream is over.
+            let owed = if reset {
+                c.c.send_stream(qid(s)).stopped().map(|_| None)
+            } else {
+                c.stopped(s)
+            };
+            match (owed, &c.lost) {
+                (Ok(Some(code)), _) => Poll::Ready(Err(error::reset(code))),
                 // A finished stream is let go once all of it is acknowledged,
                 // which the end of the connection does not take back.
                 (Err(_), _) => Poll::Ready(Ok(())),
@@ -1859,7 +1866,11 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
+            let stopped = c.stopped(s).ok().flatten();
             let _ = c.c.send_stream(qid(s)).reset(code.into());
+            if let Some(w) = c.streams.get_mut(&qid(s)) {
+                w.stopped = stopped;
+            }
         }
         st.mark(h);
     }

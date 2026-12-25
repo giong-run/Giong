@@ -53,6 +53,9 @@
 - **giong-quic**: a stream the peer has finished and this side drops unread gives its place back
   at once, on the default engine. The peer heard of it with its next packet, and one that waited
   for the place with nothing else to send waited for good.
+- **giong-quic**: `SendStream::stopped` and `finish` give the peer's code for a stream that this
+  side reset after the peer had stopped it, on the default engine. Once the reset was
+  acknowledged they said that the stream was closed.
 - **giong-quic**: a server with early data refuses that of a client whose ticket is from before
   one of its limits (`TransportConfig::windows`, `max_streams`) went down. It took the early
   data, and the client ended the connection (RFC 9000, section 7.4.1). This happened where two

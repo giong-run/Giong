@@ -364,6 +364,39 @@ fn a_reader_that_stopped_does_not_see_the_reset_that_answers() {
     });
 }
 
+/// The program resets a stream the peer has stopped, after `finish` was
+/// refused for that or without: `acknowledged` waits for the reset, as ever,
+/// and the peer's code is what became of the stream, also once it is over.
+#[test]
+fn a_reset_of_a_stopped_stream_keeps_the_peers_code() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, s) = e.pair().await;
+        let code = |r: std::io::Result<()>| r.as_ref().err().and_then(giong_quic::reset_code);
+        for how in ["stopped", "refused"] {
+            // Asked before the acknowledgement is here, and after.
+            for later in [0, 100] {
+                let mut send = c.open_uni().await.unwrap();
+                send.write_all(b"some").await.unwrap();
+                let mut recv = s.accept_uni().await.unwrap();
+                recv.stop(7);
+                assert_eq!(send.stopped().await.unwrap(), 7);
+                if how == "refused" {
+                    assert_eq!(code(send.finish()), Some(7));
+                }
+                send.reset(2);
+                giong::time::sleep(Duration::from_millis(later)).await;
+                let r = within(3, "never acknowledged", send.acknowledged()).await;
+                assert!(r.is_ok(), "{how}, {later} ms: {}", r.unwrap_err());
+                let stopped = send.stopped().await.map_err(|e| e.to_string());
+                assert_eq!(stopped, Ok(7), "{how}, {later} ms");
+                assert_eq!(code(send.write_all(b"x").await), Some(7), "{how}");
+                assert_eq!(code(send.finish()), Some(7), "{how}");
+            }
+        }
+    });
+}
+
 /// A sending half that is over leaves the connection as it was, and the
 /// error says which of the two is closed.
 #[test]
