@@ -10,7 +10,7 @@ What giong does not do, what costs something, and where another runtime is the b
 ## Platforms
 
 - **Linux is where giong is fast.** On epoll, where io_uring is blocked or the kernel is older than 6.0, it is as fast as other epoll runtimes, not faster.
-- **macOS is for development.** Every crate, correct and tested on every change, not tuned: files run on a pool of blocking threads, CPU pinning is skipped, kernel TLS and UDP segmentation offloads are Linux only, and the listen backlog is macOS's 128.
+- **macOS is for development.** Every crate, correct and tested on every change, tuned less than Linux ([numbers](BENCHMARKS.md#macos)): files run on a pool of blocking threads, CPU pinning is skipped, kernel TLS and UDP segmentation offloads are Linux only, and the listen backlog is macOS's 128.
 - **Windows is correct, not tuned.** Every crate builds and passes its tests, but no speed is claimed. Kernel TLS is Linux's; processor groups beyond 64 CPUs are not used; Unix sockets need Windows 10 version 1803 or later; the UDP offloads for QUIC are used where the running Windows has them. MySQL and MariaDB offer named pipes rather than Unix sockets there, which giong-mysql does not speak: it connects over TCP.
 
 ## The Tokio ecosystem

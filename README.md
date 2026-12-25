@@ -254,8 +254,10 @@ claude mcp add --transport http giong http://127.0.0.1:7777/mcp \
 | Tested on | six kernels from 5.15 to 6.18, x86-64 and arm64 | macOS 15 and 26, Apple Silicon | Windows Server 2022 and 2025 |
 | Use it for | production | developing on a Mac | services that have to run there |
 
-Every crate runs on all three. Linux is where giong is tuned and measured; macOS and Windows are
-correct, not tuned ([the differences](docs/design/portability.md)).
+Every crate runs on all three. Linux is where giong is tuned and measured most. On an M4 Mac it is
+level with Tokio or ahead with one worker, and about 5% behind with four on a full machine
+([numbers](docs/BENCHMARKS.md#macos)); Windows is correct, not tuned
+([the differences](docs/design/portability.md)).
 
 **Docker** blocks io_uring with its default profile, so giong runs on epoll there by itself and
 says so once on stderr. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) shows how to allow io_uring in

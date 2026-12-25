@@ -28,6 +28,8 @@
 #   * the tests in tests/dns.rs that ask the fake DNS server, which answers
 #     from its own thread (they time out under valgrind); the unit tests in
 #     src/net/dns.rs cover the parsing and the query ids
+#   * fs::a_read_into_a_buffer_of_more_than_two_gibibytes_reads_what_is_there:
+#     memcheck keeps a shadow of the 3 GiB, and runs out of memory
 #
 # Run on the epoll driver (GIONG_DRIVER=epoll), for the same reason: a std
 # socket on its own thread is the other side, and on io_uring it never runs
@@ -44,6 +46,9 @@
 #     std threads write to the readers
 #   * udp::a_shared_port_keeps_each_sender_on_one_socket and its _with_read_from
 #     twin, which run four workers with a std client on the main thread
+#   * fs::a_named_pipe_is_read_and_written_whole and
+#     fs::a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end: a std
+#     thread holds the other end of the pipe
 #
 # Run with --fair-sched=yes: valgrind runs one thread at a time, and by default
 # a thread that gives up its lock often takes it straight back, so a task that
@@ -70,6 +75,7 @@ SKIP+=" a_child_woken_from_another_thread_runs"
 SKIP+=" workers_of_a_shared_port_answer_senders_at_once"
 SKIP+=" readers_that_stop_reading_hold_a_bounded_amount_of_memory"
 SKIP+=" max_send_delay_sends_during_a_turn_of_cpu_heavy_tasks"
+SKIP+=" a_read_into_a_buffer_of_more_than_two_gibibytes_reads_what_is_there"
 EPOLL="a_reply_to_a_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" a_reply_to_a_batched_send_after_a_cancelled_read_from_is_not_lost"
 EPOLL+=" connections_reset_before_they_are_accepted_do_not_end_the_accept_loop"
@@ -80,6 +86,8 @@ EPOLL+=" readers_that_stopped_get_their_data_once_they_read_again_from_a_small_p
 EPOLL+=" the_end_of_the_stream_is_seen_after_data_that_was_waiting"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket_with_read_from"
+EPOLL+=" a_named_pipe_is_read_and_written_whole"
+EPOLL+=" a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end"
 # A thread outside the runtime wakes the task while the worker waits in the
 # kernel: io_uring_enter stalls there (see above), epoll_wait does not.
 EPOLL+=" wakers_dropped_on_other_threads_free_their_tasks"

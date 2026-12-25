@@ -18,6 +18,14 @@ const SUITE: &[&str] = &[
 /// Tests that cannot run on the simulation, and why.
 const SKIP: &[(&str, &str)] = &[
     (
+        "fs::a_named_pipe_is_read_and_written_whole",
+        "a FIFO blocks in the real kernel",
+    ),
+    (
+        "fs::a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end",
+        "a FIFO blocks in the real kernel",
+    ),
+    (
         "blocked::a_runtime_that_requires_io_uring_says_why_it_cannot_start",
         "io_uring only",
     ),
