@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong_quic::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 
@@ -63,9 +63,12 @@ async fn a_while() {
 }
 
 async fn within<T>(secs: u64, what: &str, f: impl Future<Output = T>) -> T {
-    giong::time::timeout(Duration::from_secs(secs), f)
-        .await
-        .unwrap_or_else(|_| panic!("{what}"))
+    let (start, most) = (Instant::now(), Duration::from_secs(secs));
+    let r = giong::time::timeout(most, f).await;
+    // `timeout` asks once more when the time is up: what is ready only then
+    // was never woken.
+    let r = r.ok().filter(|_| start.elapsed() < most);
+    r.unwrap_or_else(|| panic!("{what}"))
 }
 
 /// `idle_timeout(0)` is no idle timeout (RFC 9000, 18.2): the other
@@ -397,6 +400,32 @@ fn a_reset_of_a_stopped_stream_keeps_the_peers_code() {
     });
 }
 
+/// Who waits for the peer to stop a stream hears that it is over, too: once
+/// all of it, or its reset, is acknowledged, no stop can come any more. No
+/// other packet comes that would have the waiter look again.
+#[test]
+fn a_wait_for_a_stop_ends_with_the_stream() {
+    giong::block_on(async {
+        let e = ends(TransportConfig::default(), TransportConfig::default());
+        let (c, s) = e.pair().await;
+        for reset in [false, true] {
+            let mut send = c.open_uni().await.unwrap();
+            send.write_all(b"some").await.unwrap();
+            let mut recv = s.accept_uni().await.unwrap();
+            assert_eq!(recv.read().await.unwrap().as_deref(), Some(&b"some"[..]));
+            if reset {
+                send.reset(1);
+            } else {
+                send.finish().unwrap();
+            }
+            let what = format!("the stream is over and stopped() waits, reset: {reset}");
+            let r = within(3, &what, send.stopped()).await;
+            let e = r.expect_err("nobody stopped it").to_string();
+            assert!(e.contains("the stream is closed"), "{e}");
+        }
+    });
+}
+
 /// A writer that waits for room in the connection's window, which data of
 /// another stream takes up, hears that the peer has stopped its stream: no
 /// room may come for long. So does one that writes after the connection
@@ -452,6 +481,30 @@ fn a_stream_that_is_over_is_not_called_a_closed_connection() {
             }
         }
         c.open_uni().await.unwrap();
+    });
+}
+
+/// Nor does a write to it wait for room in the connection's window, which
+/// another stream has used up: there is nothing it could ever send.
+#[test]
+fn a_stream_that_is_over_does_not_wait_for_room() {
+    giong::block_on(async {
+        const WINDOW: u32 = 1 << 16;
+        let small = TransportConfig::default().windows(WINDOW, WINDOW);
+        let e = ends(small, TransportConfig::default());
+        let (c, _s) = e.pair().await;
+        let mut reset = c.open_uni().await.unwrap();
+        reset.reset(1);
+        let mut finished = c.open_uni().await.unwrap();
+        finished.finish().unwrap();
+        let mut full = c.open_uni().await.unwrap();
+        full.write_all(&[0; WINDOW as usize]).await.unwrap();
+        // Before the peer has acknowledged either end.
+        for mut send in [reset, finished] {
+            let r = within(3, "waits for room", send.write_all(b"x")).await;
+            let e = r.expect_err("taken by a stream that is over").to_string();
+            assert!(e.contains("the stream is closed"), "{e}");
+        }
     });
 }
 

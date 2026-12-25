@@ -72,6 +72,8 @@ struct Wakers {
     /// for it or this side reset it: the acknowledgement of the reset ends
     /// the stream for quinn-proto.
     stopped: Option<u64>,
+    /// The sending half was finished or reset by this side.
+    sent: bool,
 }
 
 struct Conn {
@@ -1703,10 +1705,15 @@ impl Shared {
                 match src.write_to(&mut c.c.send_stream(id)) {
                     Ok(()) => wrote = true,
                     // quinn-proto looks at the connection's limit, and at
-                    // its end, before it looks at a stop of the peer's.
+                    // its end, before it looks at a stop of the peer's or
+                    // at an end this side gave the stream. No room will wake
+                    // the writer of one that has ended.
                     Err(WriteError::Blocked) => match (c.stopped(s), &c.lost) {
                         (Ok(Some(code)), _) => break Poll::Ready(Err(error::reset(code))),
                         (_, Some(e)) => break Poll::Ready(Err(error::lost(e))),
+                        (_, None) if c.streams.get(&id).is_some_and(|w| w.sent) => {
+                            break Poll::Ready(Err(error::stream_closed()));
+                        }
                         (_, None) => {
                             c.streams.entry(id).or_default().write = Some(cx.waker().clone());
                             break Poll::Pending;
@@ -1726,7 +1733,9 @@ impl Shared {
         .await
     }
 
-    pub(crate) async fn stopped(self: &Rc<Self>, h: usize, s: Sid) -> io::Result<u64> {
+    /// `reset`: this side reset the stream, whose acknowledgement ends the
+    /// wait, too.
+    pub(crate) async fn stopped(self: &Rc<Self>, h: usize, s: Sid, reset: bool) -> io::Result<u64> {
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let c = st.conn(h);
@@ -1738,8 +1747,12 @@ impl Shared {
                 Ok(None) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
-                        // `StreamEvent::Stopped` wakes the writer.
+                        // `StreamEvent::Stopped` wakes the writer, but says
+                        // nothing of a stream that was reset.
                         c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
+                        if reset {
+                            add_waker(&mut c.resets, cx.waker());
+                        }
                         Poll::Pending
                     }
                 },
@@ -1848,6 +1861,9 @@ impl Shared {
         let c = st.conn(h);
         if !c.stale(s) {
             c.sending -= 1;
+            if let Some(w) = c.streams.get_mut(&qid(s)) {
+                w.sent = true;
+            }
         }
     }
 

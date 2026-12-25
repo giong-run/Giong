@@ -59,6 +59,9 @@
 - **giong-quic**: a `write` that waits for room in the connection's window hears that the peer
   has stopped its stream, on the default engine. With the window full of other streams' data it
   waited until some of that was read.
+- **giong-quic**: `SendStream::stopped` on a stream this side has reset ends once the reset is
+  acknowledged, and a write to such a stream fails at once though the connection's window is
+  full, on the default engine. Both waited until the connection ended.
 - **giong-quic**: a server with early data refuses that of a client whose ticket is from before
   one of its limits (`TransportConfig::windows`, `max_streams`) went down. It took the early
   data, and the client ended the connection (RFC 9000, section 7.4.1). This happened where two

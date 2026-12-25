@@ -176,8 +176,12 @@ impl Engine {
         each!(self, sh => sh.write_chunk(h, s, data).await)
     }
 
-    pub(crate) async fn stopped(&self, h: usize, s: Sid) -> io::Result<u64> {
-        each!(self, sh => sh.stopped(h, s).await)
+    pub(crate) async fn stopped(&self, h: usize, s: Sid, reset: bool) -> io::Result<u64> {
+        match self {
+            Engine::Quinn(sh) => sh.stopped(h, s, reset).await,
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.stopped(h, s).await,
+        }
     }
 
     pub(crate) async fn acknowledged(&self, h: usize, s: Sid, reset: bool) -> io::Result<()> {
