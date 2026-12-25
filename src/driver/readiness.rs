@@ -2579,8 +2579,8 @@ impl<P: Poller> Readiness<P> {
     /// caller leaks the driver's memory rather than free what the thread may
     /// write to.
     ///
-    /// Waits for their bell alone. The poller also reports the worker's own
-    /// bell, rung by any thread, for as long as nobody resets it: with a
+    /// Waits for their results alone. The poller also reports the worker's
+    /// own bell, rung by any thread, for as long as nobody resets it: with a
     /// wake-up pending every wait was over at once, and the second lasted
     /// microseconds.
     pub(crate) fn shutdown(&mut self) -> bool {
@@ -2602,7 +2602,7 @@ impl<P: Poller> Readiness<P> {
             } else if quiet == 100 {
                 return false;
             }
-            self.completions.wait(10);
+            self.completions.wait(Duration::from_millis(10));
             quiet += 1;
         }
     }
@@ -2794,34 +2794,43 @@ mod tests {
         );
     }
 
-    /// The wait for the blocking threads takes such a ring back first, or
-    /// it would not wait.
+    /// The wait at the end of a runtime ends with a result, and not with a
+    /// ring that came without one, whichever bell the results ring.
     #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot poll the bell")]
-    fn a_wait_takes_back_a_ring_whose_result_is_gone() {
-        let done = Completions::new().unwrap();
-        let rung = || {
-            let mut bell = libc::pollfd {
-                fd: done.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one initialized `pollfd`, of a descriptor `done` keeps
-            // open.
-            unsafe { libc::poll(&mut bell, 1, 0) == 1 }
-        };
-        done.ring();
-        assert!(rung());
-        done.wait(1);
-        assert!(!rung());
-        // One with a result stays, and ends the wait.
-        done.push(7, 1);
-        done.wait(60_000);
-        assert!(rung());
-        let mut taken = Vec::new();
-        done.take(&mut taken);
-        assert_eq!(taken, [(7, 1)]);
-        assert!(!rung());
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait or kevent")]
+    fn only_a_result_ends_the_wait_for_the_blocking_threads() {
+        let driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        for done in [
+            Completions::new().unwrap(),
+            Completions::ringing(driver.waker()),
+        ] {
+            done.ring();
+            let limit = Duration::from_millis(20);
+            // A wait may end early, but not every time.
+            let lasted = (0..5).any(|_| {
+                let start = std::time::Instant::now();
+                done.wait(limit);
+                start.elapsed() >= limit
+            });
+            assert!(lasted, "a ring without a result ends the wait");
+
+            let start = std::time::Instant::now();
+            let jobs = done.clone();
+            let job = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                jobs.push(7, 1);
+            });
+            while !done.any() {
+                done.wait(Duration::from_secs(60));
+            }
+            // One that is there already ends it, too.
+            done.wait(Duration::from_secs(60));
+            assert!(start.elapsed() < Duration::from_secs(50));
+            job.join().unwrap();
+            let mut taken = Vec::new();
+            done.take(&mut taken);
+            assert_eq!(taken, [(7, 1)]);
+        }
     }
 
     /// The end of a runtime waits for the blocking threads, which report one
