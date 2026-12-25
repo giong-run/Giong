@@ -230,6 +230,36 @@ pub fn run_unless(
     Ok(Some(out))
 }
 
+/// The files and directories in `list`, which cargo writes beside a program
+/// (`app.d`), for make (`target/debug/app: a.rs b.sql`): what its build read
+/// from disk but for the packages of a registry, with what `include_str!`
+/// names and what a build script asked to be run again for.
+pub fn files_read(list: &str, root: &Path) -> BTreeSet<PathBuf> {
+    let mut read = BTreeSet::new();
+    for line in list.lines() {
+        // The program's own path may have a colon in it (`C:\...`).
+        let Some((_, files)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut path = String::new();
+        // A space in a path has a backslash before it.
+        for part in files.split_inclusive(' ') {
+            match part.strip_suffix("\\ ") {
+                Some(start) => {
+                    path.push_str(start);
+                    path.push(' ');
+                }
+                None => {
+                    path.push_str(part.trim_end_matches(' '));
+                    // Relative when `build.dep-info-basedir` is set.
+                    read.insert(root.join(std::mem::take(&mut path)));
+                }
+            }
+        }
+    }
+    read
+}
+
 fn set_up(
     cmd: &mut Command,
     dir: &Path,
@@ -787,6 +817,23 @@ mod tests {
         }
         let want = ["/p/app", "/p/old", "/p/shared"].map(PathBuf::from);
         assert_eq!(out.local, BTreeSet::from(want));
+    }
+
+    /// As cargo writes them: the program, a colon, and the paths with each
+    /// space escaped.
+    #[test]
+    fn the_files_a_program_was_built_from_are_read_from_cargos_list() {
+        let root = Path::new("/p/my app");
+        let list = "/p/my\\ app/target/debug/app: /p/my\\ app/src/../../a\\ \\ b.sql \
+                    /p/my\\ app/src/main.rs build.rs\n\n";
+        let want = [
+            "/p/my app/build.rs",
+            "/p/my app/src/../../a  b.sql",
+            "/p/my app/src/main.rs",
+        ];
+        let got = files_read(list, root);
+        assert_eq!(got, BTreeSet::from(want.map(PathBuf::from)));
+        assert_eq!(files_read("", root), BTreeSet::new());
     }
 
     #[test]

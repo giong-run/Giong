@@ -11,21 +11,21 @@
 //! everything is also looked at every [`RESCAN`], in case one was missed.
 //!
 //! Build output, version control and dependency folders are skipped, as is
-//! anything under a directory cargo marked as its own, what the project's
-//! `.gitignore` ignores (but `.env`), editors' swap files, and SQLite
-//! databases, which a running service writes.
+//! anything under a directory cargo marked as its own, what git ignores (but
+//! `.env`), editors' swap files, and SQLite databases, which a running
+//! service writes. A file that the last build read is watched all the same,
+//! wherever it is ([`Alone`]).
 
 #[cfg(any(target_os = "macos", test))]
 use std::any::Any;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 #[cfg(any(target_os = "macos", test))]
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(any(target_os = "macos", test))]
@@ -83,6 +83,9 @@ pub const MAX_SETTLE: Duration = Duration::from_secs(2);
 pub const SLICE: Duration = Duration::from_millis(25);
 /// With events, how often everything is looked at anyway.
 pub const RESCAN: Duration = Duration::from_secs(2);
+/// How long after git's last step through a list of commits (a rebase) the
+/// next one is waited for.
+const GIT_STEP: Duration = Duration::from_millis(300);
 /// How often the files are looked at again because directories were made
 /// meanwhile. Enough for a few made one in the other; while a large tree is
 /// copied the change is told first, and the look once it settled finds the
@@ -100,12 +103,23 @@ pub struct Stamp {
     len: u64,
 }
 
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Stamp {
+        Stamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
 /// Every watched file and its stamp.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub files: BTreeMap<PathBuf, Stamp>,
     /// The directories looked into (the ones to watch for events).
     pub dirs: BTreeSet<PathBuf>,
+    /// Those of them below a root that have a `.gitignore` of their own.
+    with_rules: BTreeSet<PathBuf>,
     /// More files than [`MAX_FILES`] were found.
     pub truncated: bool,
 }
@@ -121,13 +135,27 @@ pub enum Change {
 
 /// Whether a directory is never looked into: by name, marked by cargo
 /// (`CACHEDIR.TAG`), ignored by git, or another checkout of the repository
-/// kept inside this one ([`linked_worktree`]). `rel` is its path from the
-/// root (`None` for the root itself).
-fn skips_dir(path: &Path, rel: Option<&Path>, ignore: &Ignore) -> bool {
+/// kept inside this one ([`linked_worktree`]). The last two not for a root
+/// itself (`is_root`).
+fn skips_dir(path: &Path, is_root: bool, rules: &Rules) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     SKIP.contains(&name)
         || path.join("CACHEDIR.TAG").exists()
-        || rel.is_some_and(|r| ignore.ignores(r, true) || linked_worktree(path))
+        || (!is_root && (rules.ignores(path, true) || linked_worktree(path)))
+}
+
+/// The most bytes of the files of one change whose content is remembered
+/// ([`Watcher::same_again`]). A script of a front end or a web page is often
+/// longer than all the code beside it, and these take some milliseconds.
+const MAX_HELD: u64 = 16 << 20;
+
+/// A fingerprint of what the file at `path` holds.
+fn content(path: &Path) -> Option<u64> {
+    use std::hash::Hasher;
+    let bytes = fs::read(path).ok()?;
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write(&bytes);
+    Some(hash.finish())
 }
 
 /// Whether `dir` is the top of a checkout made with `git worktree add`: its
@@ -168,14 +196,22 @@ pub fn in_linked_worktree(dir: &Path) -> bool {
 }
 
 /// Whether a file is not watched: an editor's swap or backup file, a SQLite
-/// database, or a path git ignores (but `.env`).
-fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {
-    // Editors' swap and backup files.
-    if name.ends_with('~')
-        || name.ends_with(".swp")
-        || name.ends_with(".swx")
+/// database, or a path git ignores (but `.env`, and but a root).
+fn skips_file(path: &Path, is_root: bool, rules: &Rules) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = &*name;
+    // Editors' swap, backup and auto-save files: Vim's (`.main.rs.swp`, then
+    // `.swo` and so on while that is taken), Emacs' (`#main.rs#`, written
+    // while one types) and Kate's; and what macOS' Finder leaves in a folder.
+    let vims = name.starts_with('.')
+        && matches!(name.rsplit_once(".sw"), Some((_, end)) if end.len() == 1);
+    if vims
+        || name.ends_with('~')
+        || name.ends_with(".kate-swp")
         || name.starts_with(".#")
+        || (name.starts_with('#') && name.ends_with('#'))
         || name == "4913"
+        || name == ".DS_Store"
     {
         return true;
     }
@@ -185,19 +221,20 @@ fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {
         return true;
     }
     // `.env` is ignored by git but restarts the service on purpose.
-    name != ".env" && rel.is_some_and(|r| ignore.ignores(r, false))
+    name != ".env" && !is_root && rules.ignores(path, false)
 }
 
 impl Snapshot {
     /// Looks at every file under `roots` (files or directories). Under a
-    /// directory root, what its `.gitignore` ignores is not looked at: the
-    /// file is read again each time, so an edit to it counts at once. Where
-    /// one root is inside another, its files are looked at once, by the
-    /// rules of the root that comes first. That one is the project, looked
-    /// at whole; the others are packages it is built from, and a package
-    /// inside such a one is another package: the build may not read it, and
-    /// it is a root itself when it does ([`roots`]). A dependency at the top
-    /// of a large workspace would otherwise bring all of it.
+    /// directory root, what git ignores is not looked at ([`Rules`]): the
+    /// `.gitignore` files are read again each time, so an edit to one counts
+    /// at once. Where one root is inside another, its files are looked at
+    /// once, by the rules of the root that comes first. That one is the
+    /// project, looked at whole; the others are packages it is built from,
+    /// and a package inside such a one is another package: the build may not
+    /// read it, and it is a root itself when it does ([`watched`]). A
+    /// dependency at the top of a large workspace would otherwise bring all
+    /// of it.
     pub fn take(roots: &[PathBuf]) -> Snapshot {
         let mut snap = Snapshot::default();
         for (i, root) in roots.iter().enumerate() {
@@ -206,10 +243,30 @@ impl Snapshot {
         snap
     }
 
-    /// Looks again at the files of the roots in `touched`, and keeps the
-    /// others as they were seen.
+    /// Looks again at what is in `touched`, roots and single files, and keeps
+    /// the others as they were seen. All of a root is looked at for a file
+    /// that is new in it: where a file system takes no notice of case, a file
+    /// renamed from `Api.rs` to `api.rs` is still found by its old name too.
     fn look_again(&mut self, roots: &[PathBuf], touched: &BTreeSet<PathBuf>) {
-        for root in touched {
+        let mut whole: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in touched {
+            if roots.contains(path) {
+                whole.insert(path.clone());
+                continue;
+            }
+            // Not in a directory that is watched for a file of [`Alone`].
+            let looked_into = path.parent().is_some_and(|d| self.dirs.contains(d));
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() && looked_into => match self.files.get_mut(path) {
+                    Some(stamp) => *stamp = Stamp::of(&meta),
+                    None => whole.extend(deepest(roots, path).cloned()),
+                },
+                _ => {
+                    self.files.remove(path);
+                }
+            }
+        }
+        for root in &whole {
             // In this order what is under a root comes right after it.
             let its = |p: &&PathBuf| deepest(roots, p) == Some(root);
             let from = || (Bound::Included(root.as_path()), Bound::Unbounded);
@@ -222,10 +279,11 @@ impl Snapshot {
             let dirs = dirs.take_while(|p| p.starts_with(root)).filter(its);
             for path in dirs.cloned().collect::<Vec<_>>() {
                 self.dirs.remove(&path);
+                self.with_rules.remove(&path);
             }
         }
         for (i, root) in roots.iter().enumerate() {
-            if touched.contains(root) {
+            if whole.contains(root) {
                 self.add(root, i == 0);
             }
         }
@@ -233,54 +291,67 @@ impl Snapshot {
 
     fn add(&mut self, root: &Path, whole: bool) {
         if !self.truncated {
-            self.walk(root, root, whole, &Ignore::read(root));
+            self.walk(root, whole, true, &mut Rules::of(root));
         }
     }
 
-    fn walk(&mut self, root: &Path, path: &Path, whole: bool, ignore: &Ignore) {
+    /// Looks again at the files known one by one ([`Alone`]).
+    fn add_alone(&mut self, alone: &Alone) {
+        for path in alone.files.keys() {
+            // Through a link, as cargo reads it.
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => {
+                    self.files.insert(path.clone(), Stamp::of(&meta));
+                }
+                _ => {
+                    self.files.remove(path);
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self, path: &Path, whole: bool, is_root: bool, rules: &mut Rules) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
-        let rel = path
-            .strip_prefix(root)
-            .ok()
-            .filter(|r| !r.as_os_str().is_empty());
         if meta.is_dir() {
             // Another root's already.
-            if self.dirs.contains(path) || skips_dir(path, rel, ignore) {
+            if self.dirs.contains(path) || skips_dir(path, is_root, rules) {
                 return;
             }
             let Ok(entries) = fs::read_dir(path) else {
                 return;
             };
             let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            if !whole && rel.is_some() && children.iter().any(|c| c.ends_with("Cargo.toml")) {
+            if !whole && !is_root && children.iter().any(|c| c.ends_with("Cargo.toml")) {
                 return;
             }
             self.dirs.insert(path.to_path_buf());
             children.sort();
+            // The root's own is in `rules` already.
+            let own = !is_root && children.binary_search(&path.join(".gitignore")).is_ok();
+            if own {
+                self.with_rules.insert(path.to_path_buf());
+                rules.enter(path);
+            }
             for c in children {
                 if self.truncated {
-                    return;
+                    break;
                 }
-                self.walk(root, &c, whole, ignore);
+                self.walk(&c, whole, false, rules);
+            }
+            if own {
+                rules.leave();
             }
         } else if meta.is_file() {
             if self.files.len() >= MAX_FILES {
                 self.truncated = true;
                 return;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if skips_file(name, rel, ignore) {
+            if skips_file(path, is_root, rules) {
                 return;
             }
-            self.files.insert(
-                path.to_path_buf(),
-                Stamp {
-                    modified: meta.modified().ok(),
-                    len: meta.len(),
-                },
-            );
+            self.files.insert(path.to_path_buf(), Stamp::of(&meta));
         }
     }
 
@@ -315,13 +386,12 @@ fn is_sqlite(name: &str) -> bool {
         .any(|ext| base.len() > ext.len() && base.ends_with(ext))
 }
 
-/// The patterns of a project's top-level `.gitignore`, in the parts of git's
-/// syntax projects use: `#` comments, `!` to take a path back, a trailing `/`
-/// for directories only, a leading or inner `/` to anchor a pattern at the
-/// root (else it matches a name at any depth), and `*`, `?`, `**` and `[...]`.
+/// The patterns of one `.gitignore`, in the parts of git's syntax projects
+/// use: `#` comments, `!` to take a path back, a trailing `/` for directories
+/// only, a leading or inner `/` to anchor a pattern at the file's directory
+/// (else it matches a name at any depth), and `*`, `?`, `**` and `[...]`.
 /// The last pattern that matches decides, and nothing under an ignored
-/// directory is looked at, as in git. `.gitignore` files further down are not
-/// read.
+/// directory is looked at, as in git.
 #[derive(Debug, Default)]
 pub struct Ignore {
     rules: Vec<Rule>,
@@ -374,11 +444,10 @@ impl Ignore {
         Ignore { rules }
     }
 
-    /// Whether `rel`, a path relative to the root, is ignored.
-    pub fn ignores(&self, rel: &Path, is_dir: bool) -> bool {
-        let Some(rel) = rel.to_str() else {
-            return false;
-        };
+    /// Whether `rel`, a path relative to the directory of the file, is
+    /// ignored; `None` when no pattern is about it.
+    pub fn says(&self, rel: &Path, is_dir: bool) -> Option<bool> {
+        let rel = rel.to_str()?;
         // Windows separates components with `\`; elsewhere it is part of a name.
         let rel = if cfg!(windows) {
             rel.replace('\\', "/")
@@ -386,7 +455,7 @@ impl Ignore {
             rel.to_string()
         };
         let name = rel.rsplit('/').next().unwrap_or(&rel);
-        let mut ignored = false;
+        let mut said = None;
         for rule in &self.rules {
             if rule.dir_only && !is_dir {
                 continue;
@@ -397,10 +466,98 @@ impl Ignore {
                 glob(rule.glob.as_bytes(), name.as_bytes())
             };
             if hit {
-                ignored = !rule.negated;
+                said = Some(!rule.negated);
             }
         }
-        ignored
+        said
+    }
+}
+
+/// The `.gitignore` files that hold in a root, each with its directory, the
+/// outermost first: that of the root, those above it up to the top of its
+/// repository, and those of the directories below it. The one nearest to a
+/// path that has a pattern about it decides, as in git. A front end inside
+/// the project brings its own (`web/.gitignore` names `dist`), and so do
+/// caches, with a `*` for all they hold.
+#[derive(Debug, Default)]
+struct Rules(Vec<(PathBuf, Ignore)>);
+
+impl Rules {
+    /// Those of `root` and above it.
+    fn of(root: &Path) -> Rules {
+        let mut rules = Rules::default();
+        let top = root.ancestors().position(|d| d.join(".git").exists());
+        let above: Vec<&Path> = root.ancestors().take(top.unwrap_or(0) + 1).collect();
+        for dir in above.into_iter().rev() {
+            // A root that git ignores as a whole is watched all the same,
+            // and what ignores it says nothing of what is in it (a home
+            // directory kept in git, with `*` in its .gitignore).
+            if rules.ignores(dir, true) {
+                rules.0.clear();
+            }
+            rules.enter(dir);
+        }
+        rules
+    }
+
+    /// Adds the file of `dir`, a directory inside the last one.
+    fn enter(&mut self, dir: &Path) {
+        self.0.push((dir.to_path_buf(), Ignore::read(dir)));
+    }
+
+    /// Takes the last one away.
+    fn leave(&mut self) {
+        self.0.pop();
+    }
+
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
+        let nearest_first = self.0.iter().rev();
+        nearest_first
+            .filter_map(|(dir, ignore)| ignore.says(path.strip_prefix(dir).ok()?, is_dir))
+            .next()
+            .unwrap_or(false)
+    }
+}
+
+/// Files that a build read and that a look at the roots does not come to: one
+/// outside every root (`include_str!("../../shared/a.sql")`), behind a link,
+/// or ignored by git (a front end's `dist`, embedded in the binary). They are
+/// known one by one, from cargo's own list ([`crate::build::files_read`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Alone {
+    /// The path a file is known by, and its real one, which events name.
+    files: BTreeMap<PathBuf, PathBuf>,
+    /// The real paths, and the directories they are in, up to the topmost.
+    ways: HashSet<PathBuf>,
+}
+
+impl Alone {
+    /// Whether one of `files` is a link that leads elsewhere now.
+    pub fn moved(&self, files: &[PathBuf]) -> bool {
+        let leads = |f: &PathBuf| self.files.get(f).is_some_and(|real| resolved(f) != *real);
+        files.iter().any(leads)
+    }
+
+    fn new(files: BTreeMap<PathBuf, PathBuf>) -> Alone {
+        let ways = files.values().flat_map(|real| real.ancestors());
+        let ways = ways.map(Path::to_path_buf).collect();
+        Alone { files, ways }
+    }
+
+    /// The directories whose events tell of the files: the one each is in,
+    /// or the nearest that is there while that one is not (a front end's
+    /// build that empties `dist` first).
+    fn holders(&self) -> BTreeSet<PathBuf> {
+        let dirs: BTreeSet<&Path> = self.files.values().filter_map(|f| f.parent()).collect();
+        let there = |d: &Path| d.ancestors().find(|d| d.is_dir()).map(Path::to_path_buf);
+        dirs.into_iter().filter_map(there).collect()
+    }
+
+    /// Whether an event about `path` is about one of the files, or about a
+    /// directory on the way to one, which may have come or gone.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    fn counts(&self, path: &Path) -> bool {
+        self.ways.contains(path)
     }
 }
 
@@ -458,7 +615,15 @@ fn glob(p: &[u8], t: &[u8]) -> bool {
 /// looked into, because the project's `.gitignore` names it or a symbolic
 /// link leads to it, is a root of its own. Cargo also reads the `Cargo.toml`
 /// of the workspace that such a package is in ([`manifests_above`]).
-pub fn roots<'a>(project: &Path, packages: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+///
+/// `read` is what the build read besides. A directory (a build script's
+/// `rerun-if-changed=../proto`) is a root too when no other one has it, and
+/// the files that no root has are given beside the roots.
+pub fn watched<'a>(
+    project: &Path,
+    packages: impl IntoIterator<Item = &'a PathBuf>,
+    read: &BTreeSet<PathBuf>,
+) -> (Vec<PathBuf>, Alone) {
     let mut roots = vec![project.to_path_buf()];
     let mut snap = Snapshot::take(&roots);
     // In this order a directory comes before the ones inside it.
@@ -480,17 +645,59 @@ pub fn roots<'a>(project: &Path, packages: impl IntoIterator<Item = &'a PathBuf>
         roots.push(dir);
         roots.extend(above);
     }
-    roots
+    let mut files = BTreeMap::new();
+    for path in read {
+        let has = |snap: &Snapshot, p: &Path| snap.files.contains_key(p) || snap.dirs.contains(p);
+        if has(&snap, path) {
+            continue;
+        }
+        let real = resolved(path);
+        // A database that the build has a copy of is still one that a
+        // running service may write.
+        let name = real.file_name().unwrap_or_default().to_string_lossy();
+        if has(&snap, &real) || is_sqlite(&name) {
+            continue;
+        }
+        if !real.is_dir() {
+            // `src/../../shared/a.sql` is known as `shared/a.sql`, and one
+            // behind a link by the path the code has for it.
+            let dots = path.components().any(|c| c == Component::ParentDir);
+            files.insert(if dots { real.clone() } else { path.clone() }, real);
+        } else if !project.starts_with(&real) {
+            // (One around the project may be all of a large repository.)
+            snap.add(&real, false);
+            if snap.dirs.contains(&real) {
+                roots.push(real);
+            }
+        }
+    }
+    (roots, Alone::new(files))
 }
 
-/// A path with its symbolic links followed, which the walk does not do. Left
-/// as it is on Windows, where the result is a `\\?\` path that no other
+/// A path with its symbolic links followed, which the walk does not do. Only
+/// made [`plain`] on Windows, where the result is a `\\?\` path that no other
 /// path here starts with.
 pub fn resolved(path: &Path) -> PathBuf {
     if cfg!(windows) {
-        return path.to_path_buf();
+        return plain(path);
     }
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    fs::canonicalize(path).unwrap_or_else(|_| plain(path))
+}
+
+/// A path without its `.` and `..` parts, as cargo writes it: `/p/app/../shared`
+/// is `/p/shared`.
+pub fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// The `Cargo.toml` files above the package in `dir`, up to that of its
@@ -541,16 +748,52 @@ pub fn relative(dir: &Path, path: &Path) -> String {
     let named = path
         .components()
         .take(common)
-        .any(|c| matches!(c, std::path::Component::Normal(_)));
+        .any(|c| matches!(c, Component::Normal(_)));
     if !named {
         return path.display().to_string();
     }
     let up = dir.components().count() - common;
-    let out: PathBuf = std::iter::repeat(std::path::Component::ParentDir)
+    let out: PathBuf = std::iter::repeat(Component::ParentDir)
         .take(up)
         .chain(path.components().skip(common))
         .collect();
     out.display().to_string()
+}
+
+/// Where git keeps what it is doing in the checkout around `dir`: its
+/// `.git`, or the folder that a linked worktree's names.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let git = dir
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|g| g.exists())?;
+    if git.is_dir() {
+        return Some(git);
+    }
+    let text = fs::read_to_string(&git).ok()?;
+    Some(git.parent()?.join(text.strip_prefix("gitdir:")?.trim()))
+}
+
+/// Whether git is changing the files right now: it holds the lock of its
+/// index while it writes them (a checkout, a stash, a merge), and lets go of
+/// it for a moment between the commits of a rebase, whose folder each of them
+/// writes to. A build in the middle would be one of files nobody asked for.
+/// Neither counts once it is old: a git that was killed leaves its lock, one
+/// that asks for a commit message holds it, and a rebase that stopped at a
+/// conflict waits for the person, who wants to see what builds.
+fn git_works(git: &Path) -> bool {
+    let within = |name: &str, limit: Duration| {
+        let written = fs::metadata(git.join(name)).and_then(|m| m.modified());
+        // A file system's clock may be a little ahead.
+        written.is_ok_and(|at| match SystemTime::now().duration_since(at) {
+            Ok(age) => age < limit,
+            Err(ahead) => ahead.duration() < limit,
+        })
+    };
+    within("index.lock", MAX_SETTLE)
+        || ["rebase-merge", "rebase-apply", "sequencer"]
+            .iter()
+            .any(|name| within(name, GIT_STEP))
 }
 
 /// What changed, once the files settled.
@@ -580,10 +823,34 @@ fn polling_rate() -> String {
     )
 }
 
+/// What a look goes over ([`Watcher::scan`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    All,
+    /// What had an event since the last look.
+    Told,
+    /// That, and each file the last build read: where events come some time
+    /// after a save, whether there was one is asked of the files. All of them
+    /// took 50 ms after each build of a project with a path dependency on a
+    /// repository of some thousand files (macOS, M4).
+    Read,
+}
+
 /// Watches the files under some roots and says what changed.
 pub struct Watcher {
     roots: Vec<PathBuf>,
+    alone: Arc<Alone>,
+    /// See [`git_dir`], of the project.
+    git: Option<PathBuf>,
     seen: Snapshot,
+    /// What the files of the last changes held ([`Watcher::same_again`]).
+    held: BTreeMap<PathBuf, u64>,
+    /// A change was seen and not told: the next wait looks at once.
+    untold: bool,
+    /// The files that the last build read, as far as it is known, and those
+    /// that the service writes itself ([`Watcher::know`]).
+    read: BTreeSet<PathBuf>,
+    own: BTreeSet<PathBuf>,
     /// `None` when polling.
     events: Option<Events>,
     notes: Vec<String>,
@@ -611,8 +878,14 @@ impl Watcher {
     /// Polling only, whatever the system has.
     fn polling(roots: Vec<PathBuf>) -> Watcher {
         let mut w = Watcher {
+            git: roots.first().and_then(|project| git_dir(project)),
             roots,
+            alone: Arc::default(),
             seen: Snapshot::default(),
+            held: BTreeMap::new(),
+            untold: false,
+            read: BTreeSet::new(),
+            own: BTreeSet::new(),
             events: None,
             notes: Vec::new(),
             hurry: false,
@@ -639,9 +912,18 @@ impl Watcher {
         self.hurry && classify(changed) != Some(Change::Env)
     }
 
+    /// Takes note of the files that a build read, and of those that the
+    /// service writes itself each time it starts: a write of one of these is
+    /// no save that a build or a start is given up for.
+    pub fn know(&mut self, read: &BTreeSet<PathBuf>, own: &BTreeSet<PathBuf>) {
+        self.read.clone_from(read);
+        self.own.clone_from(own);
+    }
+
     /// Whether a file was saved since the last change told, without telling
     /// which: the next [`Watcher::look_now`] does. For a caller that builds.
-    /// `Cargo.lock` does not count, which cargo itself writes during a build.
+    /// `Cargo.lock` does not count, which cargo itself writes during a build,
+    /// nor does what else the build may make ([`Watcher::made`]).
     /// Polling looks at the files no more often than it does otherwise
     /// ([`pause_after`]), unless `now`; so do events that come some time after
     /// the save.
@@ -652,20 +934,65 @@ impl Watcher {
             if !told && !(now && late) {
                 return false;
             }
-            let files = self.scan(!told);
+            let files = self.scan(if told { Look::Told } else { Look::Read });
+            self.same_again(&files);
+            // The events are read: nothing else would ask for the next look.
+            self.untold = files.files != self.seen.files;
             return self.differs(&files);
         }
         if !now && self.looked_at.elapsed() < pause_after(self.look_took) {
             return false;
         }
         let files = self.look();
+        self.same_again(&files);
         self.differs(&files)
     }
 
+    /// Takes as seen the files that were written since the last change was
+    /// told and hold what they held then. The build of that change writes
+    /// them: a build script that generates code into `src/` runs again at
+    /// each build, since its own output is newer than its last run, and each
+    /// build would be followed by another one without end. (A save without a
+    /// change made between two builds does start one: whoever follows the
+    /// events after a save gets `ready`.)
+    fn same_again(&mut self, now: &Snapshot) {
+        if self.held.is_empty() {
+            return;
+        }
+        for path in now.changed_since(&self.seen) {
+            let Some(held) = self.held.get(&path).copied() else {
+                continue;
+            };
+            match now.files.get(&path) {
+                Some(stamp) if content(&path) == Some(held) => {
+                    self.seen.files.insert(path, *stamp);
+                }
+                // The build may have read this, so a save that takes it back
+                // is a change too.
+                _ => {
+                    self.held.remove(&path);
+                }
+            }
+        }
+    }
+
     fn differs(&self, now: &Snapshot) -> bool {
-        now.changed_since(&self.seen)
+        let changed = now.changed_since(&self.seen);
+        let own = |p: &PathBuf| self.own.contains(p);
+        changed
             .iter()
-            .any(|p| !p.file_name().is_some_and(|n| n == "Cargo.lock"))
+            .any(|p| !is_lock(p) && !self.made(p) && !own(p))
+    }
+
+    /// Whether the build may make the file at `path` itself: it reads it, and
+    /// git ignores it (a front end's `dist`). A build given up because its
+    /// script writes there would start the front end's build from the
+    /// beginning.
+    pub fn made(&self, path: &Path) -> bool {
+        let real = self.alone.files.get(path);
+        let root = deepest(&self.roots, path).map(|root| resolved(root));
+        real.zip(root)
+            .is_some_and(|(real, root)| real.starts_with(root))
     }
 
     /// The files as they were last seen.
@@ -673,17 +1000,15 @@ impl Watcher {
         &self.seen
     }
 
-    /// Takes `Cargo.lock` as it is in `now` as seen, and nothing else.
-    pub fn set_lock_seen(&mut self, now: &Snapshot) {
-        let lock = |p: &PathBuf| p.file_name().is_some_and(|n| n == "Cargo.lock");
-        let seen = &mut self.seen.files;
-        seen.retain(|p, _| !lock(p));
-        seen.extend(
-            now.files
-                .iter()
-                .filter(|f| lock(f.0))
-                .map(|f| (f.0.clone(), *f.1)),
-        );
+    /// Takes `Cargo.lock` as it is now as seen, and nothing else: the first
+    /// build may have written it, and a save made meanwhile is still told.
+    pub fn lock_seen(&mut self) {
+        let now = Snapshot::take(&self.roots);
+        for path in now.changed_since(&self.seen) {
+            if let (true, Some(stamp)) = (is_lock(&path), now.files.get(&path)) {
+                self.seen.files.insert(path, *stamp);
+            }
+        }
     }
 
     /// What is watched, the project first.
@@ -691,35 +1016,60 @@ impl Watcher {
         &self.roots
     }
 
-    /// Watches `roots` from now on. What was seen under the roots that stay
-    /// is kept, so a change there that was not told yet still is. What is
-    /// under a new root counts as seen, but for the files written at `since`
-    /// or later: when the build that read them began, by the clock of the
-    /// file system. Such a file may be newer than what the build read, so
-    /// the next look tells it as a change. True when there is one.
-    pub fn set_roots(&mut self, roots: Vec<PathBuf>, since: SystemTime) -> bool {
+    /// The files watched one by one, besides the roots.
+    pub fn alone(&self) -> &Alone {
+        &self.alone
+    }
+
+    /// The roots, then the files watched one by one.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        let files = self.alone.files.keys();
+        self.roots.iter().chain(files).cloned().collect()
+    }
+
+    /// Watches `roots`, and the files in `alone`, from now on ([`watched`]).
+    /// What was seen of what stays is kept, so a change there that was not
+    /// told yet still is. What is new, a file or all under a root, counts as
+    /// seen, but for the files written at `since` or later: when the build
+    /// that read them began, by the clock of the file system. Such a file may
+    /// be newer than what the build read, so the next look tells it as a
+    /// change. True when there is one.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>, alone: Alone, since: SystemTime) -> bool {
         let before = std::mem::replace(&mut self.roots, roots);
+        let had = std::mem::replace(&mut self.alone, Arc::new(alone));
         if self.events.is_some() {
             let added = self.roots.iter().filter(|r| !before.contains(r));
             if let Some(why) = added.filter_map(|r| on_a_network(r)).next() {
                 self.fall_back(why);
             }
         }
-        let now = self.scan(true);
-        let roots = &self.roots;
+        let now = self.scan(Look::All);
+        let (roots, alone) = (&self.roots, &self.alone.files);
         let mut files = std::mem::take(&mut self.seen.files);
-        files.retain(|p, _| deepest(&before, p).is_some_and(|r| roots.contains(r)));
+        // One that is not there now is gone, unless it is only not watched
+        // any more.
+        files.retain(|p, _| {
+            let stays = if had.files.contains_key(p) {
+                alone.contains_key(p)
+            } else {
+                deepest(&before, p).is_some_and(|r| roots.contains(r))
+            };
+            stays || now.files.contains_key(p)
+        });
         for (path, stamp) in &now.files {
-            let new_root = deepest(roots, path).is_some_and(|r| !before.contains(r));
+            let new = if alone.contains_key(path) {
+                !had.files.contains_key(path)
+            } else {
+                deepest(roots, path).is_some_and(|r| !before.contains(r))
+            };
             let read = stamp.modified.map_or(true, |at| at < since);
-            if new_root && read && !files.contains_key(path) {
+            if new && read && !files.contains_key(path) {
                 files.insert(path.clone(), *stamp);
             }
         }
         self.seen = Snapshot {
             files,
-            dirs: now.dirs.clone(),
-            truncated: now.truncated,
+            ..now.clone()
         };
         !now.changed_since(&self.seen).is_empty()
     }
@@ -741,7 +1091,8 @@ impl Watcher {
     /// Looks at the files.
     fn look(&mut self) -> Snapshot {
         let start = Instant::now();
-        let snap = Snapshot::take(&self.roots);
+        let mut snap = Snapshot::take(&self.roots);
+        snap.add_alone(&self.alone);
         self.looked_at = Instant::now();
         self.look_took = self.looked_at - start;
         #[cfg(test)]
@@ -751,7 +1102,7 @@ impl Watcher {
         snap
     }
 
-    /// Looks at the roots in `touched` and takes the others as they are in
+    /// Looks at what is in `touched` and takes the rest as it is in
     /// `known`; at every file without the two.
     fn look_from(
         &mut self,
@@ -762,6 +1113,7 @@ impl Watcher {
             return self.look();
         };
         snap.look_again(&self.roots, touched);
+        snap.add_alone(&self.alone);
         #[cfg(test)]
         {
             self.looks += 1;
@@ -793,6 +1145,11 @@ impl Watcher {
         seen: &mut dyn FnMut(),
         interrupt: &mut dyn FnMut() -> bool,
     ) -> Option<Changes> {
+        if std::mem::take(&mut self.untold) {
+            if let Some(changes) = self.look_now(seen) {
+                return Some(changes);
+            }
+        }
         if self.events.is_some() {
             return self.next_event_forced(wait, seen, false, interrupt);
         }
@@ -852,7 +1209,7 @@ impl Watcher {
             // .env must still build.
             changed.extend(more);
             settled = again;
-            if quiet || Instant::now() > deadline {
+            if (quiet && !self.git_works()) || Instant::now() > deadline {
                 break;
             }
         }
@@ -864,6 +1221,15 @@ impl Watcher {
         files.sort();
         files.dedup();
         self.seen = settled;
+        self.held.clear();
+        let mut left = MAX_HELD;
+        for path in &files {
+            let len = self.seen.files.get(path).map(|stamp| stamp.len);
+            if let Some(rest) = len.and_then(|len| left.checked_sub(len)) {
+                left = rest;
+                self.held.extend(Some(path.clone()).zip(content(path)));
+            }
+        }
         Changes { files, seen_at }
     }
 
@@ -889,47 +1255,64 @@ impl Watcher {
         }
         // Watches every directory, then looks again: a file written before
         // its directory was watched raised no event.
-        let snap = self.scan(true);
+        let snap = self.scan(Look::All);
         if self.events.is_some() {
             self.seen = snap;
         }
     }
 
-    /// Looks at the files, and watches the directories found. Unless
-    /// `everything`, only at the roots that had an event since the last look.
+    /// Looks at the files `what` names, and watches the directories found.
     /// What was made in a new directory before it was watched raised no
     /// event: the files are looked at again, until a look finds no directory
     /// the one before it did not ([`MAX_AGAIN`] times at most).
-    fn scan(&mut self, everything: bool) -> Snapshot {
+    fn scan(&mut self, what: Look) -> Snapshot {
         let Some(ev) = self.events.as_mut() else {
             return self.look();
         };
-        let known = ev.known.take().filter(|k| !everything && !k.truncated);
-        let touched = ev.source.touched().filter(|_| known.is_some());
+        let known = ev.known.take();
+        let mut known = known.filter(|k| what != Look::All && !k.truncated);
+        let mut touched = ev.source.touched().filter(|_| known.is_some());
+        if let (Look::Read, Some(k), Some(t)) = (what, &known, &mut touched) {
+            let before = t.len();
+            let read = self.read.iter().filter(|p| k.files.contains_key(*p));
+            t.extend(read.cloned());
+            // Not known, or by other names than those here.
+            if t.len() == before {
+                (known, touched) = (None, None);
+            }
+        }
         let partly = touched.is_some();
         let mut snap = self.look_from(known, touched.as_ref());
         for _ in 0..MAX_AGAIN {
             let Some(ev) = self.events.as_mut() else {
                 return snap;
             };
-            let ignores = self
+            let mut ignores: Vec<(PathBuf, Rules)> = self
                 .roots
                 .iter()
-                .map(|r| (r.clone(), Ignore::read(r)))
+                .map(|r| (r.clone(), Rules::of(r)))
                 .collect();
+            // In this order a directory comes before the ones inside it.
+            for dir in &snap.with_rules {
+                let root = deepest(&self.roots, dir);
+                if let Some((_, rules)) = ignores.iter_mut().find(|(r, _)| Some(r) == root) {
+                    rules.enter(dir);
+                }
+            }
             // A root that is a file, or is not there yet, has its events in
             // the directory that holds it.
-            let beside: Vec<PathBuf> = self
+            let mut beside: Vec<PathBuf> = self
                 .roots
                 .iter()
                 .filter(|r| !snap.dirs.contains(*r))
                 .filter_map(|r| holder(r).map(Path::to_path_buf))
                 .collect();
+            beside.extend(self.alone.holders());
             let mut dirs = std::borrow::Cow::Borrowed(&snap.dirs);
             if !beside.is_empty() {
                 dirs.to_mut().extend(beside);
             }
-            match ev.source.sync(&dirs, ignores) {
+            match ev.source.sync(&dirs, ignores, &self.alone) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(why) => {
@@ -937,6 +1320,11 @@ impl Watcher {
                     return snap;
                 }
             }
+            // All of a root that has a new directory.
+            touched = touched.map(|t| {
+                let root = |p: &PathBuf| deepest(&self.roots, p).unwrap_or(p).clone();
+                t.iter().map(root).collect()
+            });
             let again = self.look_from(Some(snap.clone()), touched.as_ref());
             let all_watched = again.dirs.is_subset(&snap.dirs);
             snap = again;
@@ -1009,7 +1397,7 @@ impl Watcher {
             return None;
         }
         let seen_at = Instant::now();
-        let mut last = self.scan(rescan);
+        let mut last = self.scan(if rescan { Look::All } else { Look::Told });
         let mut changed = last.changed_since(&self.seen);
         self.still_written(&changed);
         if changed.is_empty() {
@@ -1021,7 +1409,7 @@ impl Watcher {
         loop {
             let hurry = self.may_hurry(&changed);
             heard |= self.wait_for_quiet(deadline, hurry);
-            let look = self.scan(false);
+            let look = self.scan(Look::Told);
             let more = look.changed_since(&last);
             last = look;
             let again = self.still_written(&more);
@@ -1053,16 +1441,24 @@ impl Watcher {
                 q if hurry && q < SETTLE => SETTLE_HURRY,
                 q => q,
             };
-            let until = (last + quiet).min(deadline);
+            let mut until = (last + quiet).min(deadline);
             let now = Instant::now();
             if now >= until {
-                return heard;
+                if now >= deadline || !self.git_works() {
+                    return heard;
+                }
+                until = now + SETTLE_HURRY;
             }
             if self.read_events(until - now) {
                 heard = true;
                 last = Instant::now();
             }
         }
+    }
+
+    /// See [`git_works`].
+    fn git_works(&self) -> bool {
+        self.git.as_deref().is_some_and(git_works)
     }
 
     /// Whether some of `changed`, which differ between two looks, are still
@@ -1098,7 +1494,7 @@ impl Watcher {
 struct Events {
     source: Box<dyn Source>,
     last_scan: Instant,
-    /// What the last look saw: the next one is only at the roots that had an
+    /// What the last look saw: the next one is only at what had an
     /// event since ([`Source::touched`]), not at every package of a large
     /// dependency. `None`: everything is looked at next.
     known: Option<Snapshot>,
@@ -1113,19 +1509,23 @@ trait Source: Send {
     /// a change (not a skipped file).
     fn read(&mut self, wait: Duration) -> io::Result<bool>;
 
-    /// The roots that the events read since the last call are about. `None`
-    /// when they do not say, or some were lost: anything may have changed.
+    /// What the events read since the last call are about: single files, and
+    /// roots where a directory came or went, or another file that decides
+    /// what is looked at ([`decides`]). In a project of 20,000 files the look
+    /// after a save is then at one of them. `None` when the events do not
+    /// say, or some were lost: anything may have changed.
     fn touched(&mut self) -> Option<BTreeSet<PathBuf>>;
 
     /// Watches exactly `dirs`, the directories the last look found, for the
-    /// roots in `ignores` (the project's first) with what each ignores:
-    /// whether a directory was added (its files may have been written before
-    /// it was watched). Fails, with the note to show, when events cannot be
-    /// had any more.
+    /// roots in `ignores` (the project's first) with what each ignores, and
+    /// for the files in `alone`: whether a directory was added (its files may
+    /// have been written before it was watched). Fails, with the note to
+    /// show, when events cannot be had any more.
     fn sync(
         &mut self,
         dirs: &BTreeSet<PathBuf>,
-        ignores: Vec<(PathBuf, Ignore)>,
+        ignores: Vec<(PathBuf, Rules)>,
+        alone: &Arc<Alone>,
     ) -> Result<bool, String>;
 
     /// Whether an event may come after the return of the call that changed
@@ -1187,15 +1587,28 @@ fn holder(root: &Path) -> Option<&Path> {
 }
 
 /// Whether an event about `path`, an entry of a watched directory, may be a
-/// change: not when the look at the files would skip it. `rel` is its path
-/// from the root.
+/// change: not when the look at the files would skip it.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn entry_counts(path: &Path, rel: Option<&Path>, is_dir: bool, ignore: &Ignore) -> bool {
+fn entry_counts(path: &Path, is_dir: bool, rules: &Rules) -> bool {
     if is_dir {
-        return !skips_dir(path, rel, ignore);
+        !skips_dir(path, false, rules)
+    } else {
+        !skips_file(path, false, rules)
     }
-    let name = path.file_name().unwrap_or_default();
-    !skips_file(&name.to_string_lossy(), rel, ignore)
+}
+
+fn is_lock(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "Cargo.lock")
+}
+
+/// Whether the file at `path` decides what else is looked at: which files are
+/// ignored, or that a directory is cargo's, another package or a checkout of
+/// its own.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn decides(path: &Path) -> bool {
+    let names = [".gitignore", "CACHEDIR.TAG", "Cargo.toml", ".git"];
+    path.file_name()
+        .is_some_and(|n| names.iter().any(|name| n == *name))
 }
 
 /// The most files kept as being written, or as complete, between two looks:
@@ -1208,7 +1621,8 @@ const MAX_TOLD: usize = 1024;
 #[cfg(target_os = "linux")]
 struct InotifyEvents {
     ino: crate::inotify::Inotify,
-    ignores: Vec<(PathBuf, Ignore)>,
+    ignores: Vec<(PathBuf, Rules)>,
+    alone: Arc<Alone>,
     writing: HashSet<PathBuf>,
     /// See [`Source::touched`].
     touched: Option<BTreeSet<PathBuf>>,
@@ -1228,6 +1642,7 @@ fn system_events(roots: &[PathBuf]) -> StartedSource {
     Ok(Some(Box::new(InotifyEvents {
         ino,
         ignores: Vec::new(),
+        alone: Arc::default(),
         writing: HashSet::new(),
         touched: None,
     })))
@@ -1240,12 +1655,12 @@ impl InotifyEvents {
     fn root_of(&self, e: &crate::inotify::Event, path: &Path) -> Option<PathBuf> {
         // By the rules of the root that looks at it ([`Snapshot::take`]).
         // None: beside a root that is a file ([`holder`]).
-        let (root, ignore) = self
+        let (root, rules) = self
             .ignores
             .iter()
             .filter(|(r, _)| path.starts_with(r))
             .max_by_key(|(r, _)| r.components().count())?;
-        entry_counts(path, path.strip_prefix(root).ok(), e.is_dir(), ignore).then(|| root.clone())
+        (path == root || entry_counts(path, e.is_dir(), rules)).then(|| root.clone())
     }
 }
 
@@ -1268,12 +1683,14 @@ impl Source for InotifyEvents {
                 continue;
             }
             let path = e.path();
-            let Some(root) = self.root_of(&e, &path) else {
+            let root = self.root_of(&e, &path);
+            if root.is_none() && !self.alone.counts(&path) {
                 continue;
-            };
+            }
             relevant = true;
-            if let Some(touched) = &mut self.touched {
-                touched.insert(root);
+            if let (Some(touched), Some(root)) = (&mut self.touched, root) {
+                let all = e.is_dir() || decides(&path);
+                touched.insert(if all { root } else { path.clone() });
             }
             if e.finished() {
                 self.writing.remove(&path);
@@ -1291,9 +1708,11 @@ impl Source for InotifyEvents {
     fn sync(
         &mut self,
         dirs: &BTreeSet<PathBuf>,
-        ignores: Vec<(PathBuf, Ignore)>,
+        ignores: Vec<(PathBuf, Rules)>,
+        alone: &Arc<Alone>,
     ) -> Result<bool, String> {
         self.ignores = ignores;
+        self.alone = alone.clone();
         let gone: Vec<PathBuf> = self
             .ino
             .watched()
@@ -1392,7 +1811,9 @@ struct Inbox {
 #[derive(Default)]
 struct Heard {
     roots: Vec<Root>,
-    /// The real paths of the directories the stream is over ([`holder`]).
+    alone: Arc<Alone>,
+    /// The real paths of the directories the stream is over ([`holder`],
+    /// [`Alone::holders`]).
     over: Vec<PathBuf>,
     /// The directories watched, by their real paths.
     dirs: HashSet<PathBuf>,
@@ -1412,7 +1833,7 @@ struct Heard {
 struct Root {
     path: PathBuf,
     real: PathBuf,
-    ignore: Ignore,
+    rules: Rules,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1443,6 +1864,13 @@ impl Heard {
             self.relevant = true;
             return;
         }
+        if self.alone.counts(e.path) {
+            self.relevant = true;
+            let known = self.alone.files.iter().filter(|(_, real)| *real == e.path);
+            if e.finished() && !e.is_dir() && self.finished.len() < MAX_TOLD {
+                self.finished.extend(known.map(|(path, _)| path.clone()));
+            }
+        }
         // By the rules of the root that looks at it ([`Snapshot::take`]).
         let root = self
             .roots
@@ -1460,7 +1888,7 @@ impl Heard {
             return;
         };
         let rel = e.path.strip_prefix(&root.real).unwrap_or(e.path);
-        if !self.counts(e, rel, &root.ignore) {
+        if !self.counts(e, &root.rules) {
             return;
         }
         self.relevant = true;
@@ -1468,9 +1896,12 @@ impl Heard {
             self.finished.insert(under(&root.path, rel));
         }
         if let Some(touched) = &mut self.touched {
-            if !touched.contains(&root.path) {
-                touched.insert(root.path.clone());
-            }
+            let all = e.is_dir() || decides(e.path);
+            touched.insert(if all {
+                root.path.clone()
+            } else {
+                under(&root.path, rel)
+            });
         }
     }
 
@@ -1480,12 +1911,15 @@ impl Heard {
     /// under a skipped directory does, however deep. A directory made since
     /// then raised an event in the one that holds it, and the look for that
     /// event finds what is in it.
-    fn counts(&self, e: &Event<'_>, rel: &Path, ignore: &Ignore) -> bool {
+    fn counts(&self, e: &Event<'_>, rules: &Rules) -> bool {
         if e.is_dir() && self.dirs.contains(e.path) {
             return true;
         }
+        if self.roots.iter().any(|r| r.real == e.path) {
+            return true;
+        }
         e.path.parent().is_some_and(|d| self.dirs.contains(d))
-            && entry_counts(e.path, Some(rel), e.is_dir(), ignore)
+            && entry_counts(e.path, e.is_dir(), rules)
     }
 }
 
@@ -1518,7 +1952,7 @@ fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(any(target_os = "macos", test))]
 impl FsEvents {
     fn open(roots: &[PathBuf], start: StartStream) -> io::Result<FsEvents> {
-        let (inbox, stream) = FsEvents::connect(roots, &start)?;
+        let (inbox, stream) = FsEvents::connect(roots, &Arc::default(), &start)?;
         Ok(FsEvents {
             start,
             inbox,
@@ -1528,18 +1962,25 @@ impl FsEvents {
         })
     }
 
-    /// The directories a stream has to be over for `roots` as they are now.
-    fn wants(roots: &[PathBuf]) -> Vec<PathBuf> {
+    /// The directories a stream has to be over for `roots` and `alone` as
+    /// they are now.
+    fn wants(roots: &[PathBuf], alone: &Alone) -> Vec<PathBuf> {
         let real = |r: &PathBuf| fs::canonicalize(holder(r)?).ok();
-        outermost(roots.iter().filter_map(real).collect())
+        let roots = roots.iter().filter_map(real);
+        outermost(roots.chain(alone.holders()).collect())
     }
 
-    /// A new stream over `roots` and the inbox it delivers to.
+    /// A new stream over `roots` and `alone`, and the inbox it delivers to.
     fn connect(
         roots: &[PathBuf],
+        alone: &Arc<Alone>,
         start: &StartStream,
     ) -> io::Result<(Arc<Inbox>, Box<dyn Any + Send>)> {
-        let mut heard = Heard::default();
+        let mut heard = Heard {
+            alone: alone.clone(),
+            over: alone.holders().into_iter().collect(),
+            ..Heard::default()
+        };
         for (i, root) in roots.iter().enumerate() {
             let found = holder(root).map(|d| Ok((d, fs::canonicalize(d)?)));
             let (dir, real) = match found {
@@ -1554,7 +1995,7 @@ impl FsEvents {
             heard.roots.push(Root {
                 path: root.clone(),
                 real: under(&real, rel),
-                ignore: Ignore::default(),
+                rules: Rules::default(),
             });
             heard.over.push(real);
         }
@@ -1597,7 +2038,8 @@ impl Source for FsEvents {
     fn sync(
         &mut self,
         dirs: &BTreeSet<PathBuf>,
-        ignores: Vec<(PathBuf, Ignore)>,
+        ignores: Vec<(PathBuf, Rules)>,
+        alone: &Arc<Alone>,
     ) -> Result<bool, String> {
         let stopped = |e: io::Error| format!("file events stopped ({e}): {}", polling_rate());
         let (over, lost) = {
@@ -1606,16 +2048,25 @@ impl Source for FsEvents {
         };
         let roots: Vec<PathBuf> = ignores.iter().map(|(root, _)| root.clone()).collect();
         let there = roots.first().is_some_and(|project| project.is_dir());
-        if there && (lost || over != FsEvents::wants(&roots)) {
+        if there && (lost || over != FsEvents::wants(&roots, alone)) {
             // Other roots, or another directory at the path of one, of which
             // the old stream says nothing. (Its lock is let go of above:
             // dropping the old stream waits for a callback that wants it.)
-            (self.inbox, self.stream) = FsEvents::connect(&roots, &self.start).map_err(&stopped)?;
+            (self.inbox, self.stream) =
+                FsEvents::connect(&roots, alone, &self.start).map_err(&stopped)?;
         }
         let mut heard = self.inbox.heard.lock().map_err(|e| stopped(panicked(e)))?;
-        for (path, ignore) in ignores {
+        heard.alone = alone.clone();
+        for (path, mut rules) in ignores {
             if let Some(root) = heard.roots.iter_mut().find(|r| r.path == path) {
-                root.ignore = ignore;
+                // The events name real paths.
+                for (dir, _) in &mut rules.0 {
+                    *dir = match dir.strip_prefix(&path) {
+                        Ok(rel) => under(&root.real, rel),
+                        Err(_) => resolved(dir),
+                    };
+                }
+                root.rules = rules;
             }
         }
         let real: HashSet<PathBuf> = dirs
@@ -1755,6 +2206,11 @@ mod tests {
     use super::*;
     use crate::fsevents::flag;
 
+    /// The roots for `packages`, when the build reads nothing else.
+    fn roots<'a>(project: &Path, packages: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+        watched(project, packages, &BTreeSet::new()).0
+    }
+
     #[test]
     fn changes_are_seen_and_noise_is_not() {
         let d = std::env::temp_dir().join(format!("giong-cli-watch-{}", std::process::id()));
@@ -1771,6 +2227,14 @@ mod tests {
         fs::write(d.join("target/debug/app"), "bin").unwrap();
         fs::write(d.join("src/.main.rs.swp"), "swap").unwrap();
         fs::write(d.join("src/main.rs~"), "backup").unwrap();
+        for noise in [
+            ".main.rs.swo",
+            ".main.rs.kate-swp",
+            "#main.rs#",
+            ".DS_Store",
+        ] {
+            fs::write(d.join("src").join(noise), "x").unwrap();
+        }
         assert!(Snapshot::take(std::slice::from_ref(&d))
             .changed_since(&a)
             .is_empty());
@@ -1903,13 +2367,12 @@ mod tests {
                 "{mode}"
             );
             assert!(!w.saved_since(true), "{mode}");
-
-            // Told apart from a save beside it once a build wrote it.
-            fs::write(d.join("Cargo.lock"), format!("# {mode} again")).unwrap();
-            fs::write(d.join("src/lib.rs"), format!("// {mode} again")).unwrap();
-            w.set_lock_seen(&Snapshot::take(&w.roots));
-            let c = w.look_now(&mut || {}).expect("the save");
-            assert_eq!(c.files, [d.join("src/lib.rs")]);
+            // The first build writes `Cargo.lock`, and a save lands meanwhile.
+            fs::write(d.join("Cargo.lock"), format!("# first, {mode}")).unwrap();
+            fs::write(d.join("src/lib.rs"), format!("// again, {mode}")).unwrap();
+            w.lock_seen();
+            let told = w.look_now(&mut || {}).expect("a change");
+            assert_eq!(told.files, [d.join("src/lib.rs")], "{mode}");
         }
         let _ = fs::remove_dir_all(&d);
     }
@@ -1926,6 +2389,257 @@ mod tests {
                 "no change seen ({})",
                 w.mode()
             );
+        }
+    }
+
+    /// The `.gitignore` of a directory below the root holds there and wins
+    /// over the ones above it, and so do those of the repository around the
+    /// root, unless they ignore the root itself.
+    #[test]
+    fn every_gitignore_of_the_repository_holds() {
+        let d = tree(
+            "gitignores",
+            &[
+                "repo/.git/HEAD",
+                "repo/api/src/main.rs",
+                "repo/api/out.log",
+                "repo/api/keep.log",
+                "repo/api/web/app.js",
+                "repo/api/web/dist/app.js",
+                "repo/api/web/sub/dist/app.js",
+                "repo/api/web/app.log",
+                "repo/api/dist/index.html",
+                "repo/api/.cache/x",
+                "repo/hidden/src/lib.rs",
+                "repo/hidden/out.log",
+            ],
+        );
+        fs::write(d.join("repo/.gitignore"), "*.log\n/hidden\n/api/keep\n").unwrap();
+        fs::write(d.join("repo/api/.gitignore"), "!keep.log\n").unwrap();
+        fs::write(d.join("repo/api/web/.gitignore"), "dist\n!app.log\n").unwrap();
+        fs::write(d.join("repo/api/.cache/.gitignore"), "*\n").unwrap();
+        let api = d.join("repo/api");
+        let files = |root: &Path| -> Vec<String> {
+            let snap = Snapshot::take(&[root.to_path_buf()]);
+            let rel = |p: &PathBuf| relative(root, p).replace('\\', "/");
+            snap.files.keys().map(rel).collect()
+        };
+        let want = [
+            ".gitignore",
+            "dist/index.html",
+            "keep.log",
+            "src/main.rs",
+            "web/.gitignore",
+            "web/app.js",
+            "web/app.log",
+        ];
+        assert_eq!(files(&api), want);
+        // An event about a file is judged as the look judges it.
+        let mut w = Watcher::new(vec![api.clone()]);
+        while w.read_events(Duration::ZERO) {}
+        if w.mode() == "events" {
+            fs::write(api.join("other.log"), "x").unwrap();
+            fs::write(api.join("web/other.js"), "x").unwrap();
+            assert_eq!(next_change(&mut w).files, [api.join("web/other.js")]);
+        }
+        // All of it is ignored: that says nothing of what is in it.
+        assert_eq!(files(&d.join("repo/hidden")), ["out.log", "src/lib.rs"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// While git writes the files, or goes through the commits of a rebase, a
+    /// change waits for the end of it. A lock that a killed git left, and a
+    /// rebase that stopped at a conflict, hold nothing up.
+    #[test]
+    fn a_change_waits_for_git_to_be_done() {
+        let d = tree("git-works", &["app/src/a.rs", "app/.git/HEAD", "main/x"]);
+        let app = d.join("app");
+        let git = git_dir(&app.join("src")).unwrap();
+        assert_eq!(git, app.join(".git"));
+        assert!(!git_works(&git));
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        fs::create_dir_all(git.join("rebase-merge")).unwrap();
+        assert!(git_works(&git));
+        // Old, as after a stop at a conflict. (Windows opens no directory.)
+        #[cfg(unix)]
+        {
+            let folder = fs::File::open(git.join("rebase-merge")).unwrap();
+            folder.set_modified(long_ago).unwrap();
+            assert!(!git_works(&git));
+        }
+        fs::remove_dir_all(git.join("rebase-merge")).unwrap();
+        fs::write(git.join("index.lock"), "").unwrap();
+        assert!(git_works(&git));
+
+        for new in [Watcher::new, Watcher::polling] {
+            let mut w = new(vec![app.clone()]);
+            fs::write(git.join("index.lock"), "").unwrap();
+            fs::write(app.join("src/a.rs"), w.mode()).unwrap();
+            let start = Instant::now();
+            let lock = git.join("index.lock");
+            let git = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                fs::remove_file(&lock).unwrap();
+            });
+            assert_eq!(next_change(&mut w).files, [app.join("src/a.rs")]);
+            // It is waited for no longer than for any other change.
+            assert!(git.is_finished() || start.elapsed() >= MAX_SETTLE);
+            git.join().unwrap();
+        }
+        let lock = fs::File::create(git.join("index.lock")).unwrap();
+        lock.set_modified(long_ago).unwrap();
+        drop(lock);
+        assert!(!git_works(&git));
+
+        // In a linked worktree git keeps them in the repository's own folder.
+        fs::write(d.join("main/.git"), "gitdir: ../app/.git/worktrees/main\n").unwrap();
+        assert_eq!(
+            git_dir(&d.join("main")),
+            Some(d.join("main/../app/.git/worktrees/main"))
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What a build writes again with the same content is no change while it
+    /// builds. With another content it is one, and so is a save without a
+    /// change between two builds, which is answered with `ready`.
+    #[test]
+    fn a_file_a_build_writes_again_is_no_change() {
+        let d = tree("same-again", &["src/main.rs", "src/made.rs"]);
+        let made = d.join("src/made.rs");
+        // Another time than the write before had, whatever the file system's
+        // clock says.
+        let mut hour = 0;
+        let mut write = |text: &str| {
+            fs::write(&made, text).unwrap();
+            hour += 1;
+            let at = SystemTime::now() - Duration::from_secs(3600 * hour);
+            let file = fs::File::options().write(true).open(&made).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        for new in [Watcher::new, Watcher::polling] {
+            let mut w = new(vec![d.clone()]);
+            let mode = w.mode();
+            write("// one");
+            assert_eq!(next_change(&mut w).files, [d.join("src/made.rs")]);
+            write("// one");
+            assert!(!w.saved_since(true), "{mode}");
+            assert!(w.look_now(&mut || {}).is_none(), "{mode}");
+            write("// two");
+            assert!(w.saved_since(true), "{mode}");
+            assert!(w.look_now(&mut || {}).is_some(), "{mode}");
+            // A save that is taken back while the build runs: the build may
+            // have read it.
+            write("// three");
+            assert!(w.saved_since(true), "{mode}");
+            write("// two");
+            assert!(w.saved_since(true), "{mode}");
+            assert_eq!(next_change(&mut w).files, [d.join("src/made.rs")]);
+            write("// three");
+            assert_eq!(next_change(&mut w).files, [d.join("src/made.rs")]);
+            // As long as what a front end's build makes of its scripts.
+            let long = "// four\n".repeat(100_000);
+            write(&long);
+            assert_eq!(next_change(&mut w).files, [d.join("src/made.rs")]);
+            write(&long);
+            assert!(!w.saved_since(true), "{mode}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Files known one by one, because the build read them where no look
+    /// comes to: outside, behind a link, ignored by git. Each is seen when it
+    /// changes, also when its directory goes and comes back, and nothing
+    /// beside it is.
+    #[cfg(unix)]
+    #[test]
+    fn files_the_build_read_are_watched_where_they_are() {
+        for events in [true, false] {
+            let d = tree(
+                &format!("alone-{events}"),
+                &[
+                    "app/src/main.rs",
+                    "app/dist/index.html",
+                    "app/dist/other.js",
+                    "common/c.rs",
+                    "shared/a.sql",
+                    "shared/b.sql",
+                    "proto/x.proto",
+                    "target/out.rs",
+                ],
+            );
+            let app = d.join("app");
+            fs::write(app.join(".gitignore"), "dist\n").unwrap();
+            std::os::unix::fs::symlink("../../common", app.join("src/common")).unwrap();
+            let read = [
+                "src/main.rs",
+                "src/../../shared/a.sql",
+                "src/../../shared/gone.sql",
+                "src/common/c.rs",
+                "dist/index.html",
+                "dist/seed.db",
+                "../proto",
+                "..",
+            ];
+            let read = read.iter().map(|p| app.join(p)).collect();
+            let (roots, alone) = watched(&app, [&app], &read);
+            assert_eq!(roots, [app.clone(), d.join("proto")]);
+            let files: Vec<_> = alone.files.keys().cloned().collect();
+            let want = [
+                app.join("dist/index.html"),
+                app.join("src/common/c.rs"),
+                d.join("shared/a.sql"),
+                d.join("shared/gone.sql"),
+            ];
+            assert_eq!(files, want);
+
+            let mut w = if events {
+                Watcher::new(vec![app.clone()])
+            } else {
+                Watcher::polling(vec![app.clone()])
+            };
+            let mode = w.mode();
+            let later = SystemTime::now() + Duration::from_secs(3600);
+            assert!(!w.set_roots(roots.clone(), alone, later));
+            for (save, told) in [
+                ("shared/a.sql", "shared/a.sql"),
+                ("shared/gone.sql", "shared/gone.sql"),
+                ("common/c.rs", "app/src/common/c.rs"),
+                ("app/dist/index.html", "app/dist/index.html"),
+                ("proto/x.proto", "proto/x.proto"),
+                ("app/src/main.rs", "app/src/main.rs"),
+            ] {
+                fs::write(d.join(save), "saved").unwrap();
+                assert_eq!(next_change(&mut w).files, [d.join(told)], "{mode}");
+            }
+            fs::write(d.join("shared/b.sql"), "saved").unwrap();
+            fs::write(d.join("app/dist/other.js"), "saved").unwrap();
+            assert!(w.look_now(&mut || {}).is_none(), "{mode}");
+            // Three times: changes without an event would end the events.
+            for i in 0..3 {
+                fs::remove_dir_all(app.join("dist")).unwrap();
+                assert_eq!(next_change(&mut w).files, [app.join("dist/index.html")]);
+                fs::create_dir_all(app.join("dist")).unwrap();
+                fs::write(app.join("dist/index.html"), format!("again {i}")).unwrap();
+                assert_eq!(next_change(&mut w).files, [app.join("dist/index.html")]);
+            }
+            assert_eq!(w.mode(), mode, "{:?}", w.take_notes());
+            // A link that leads elsewhere is to be followed again.
+            let linked = [app.join("src/common/c.rs"), d.join("shared/a.sql")];
+            assert!(!w.alone().moved(&linked));
+            fs::remove_file(app.join("src/common")).unwrap();
+            std::os::unix::fs::symlink("../../proto", app.join("src/common")).unwrap();
+            assert!(w.alone().moved(&linked));
+
+            // The next build reads less: what it leaves out is not told as
+            // gone, and what is kept is as it was seen.
+            fs::write(d.join("shared/a.sql"), "not told yet").unwrap();
+            let read = BTreeSet::from([d.join("shared/a.sql")]);
+            let (roots, alone) = watched(&app, [&app], &read);
+            assert!(w.set_roots(roots, alone, later));
+            let c = w.look_now(&mut || {}).expect("the save before");
+            assert_eq!(c.files, [d.join("shared/a.sql")], "{mode}");
+            fs::remove_dir_all(&d).unwrap();
         }
     }
 
@@ -2176,12 +2890,12 @@ mod tests {
             fs::write(d.join("shared/new.rs"), "").unwrap();
             // Changed in the project and not told yet: still a change.
             fs::write(d.join("app/a.rs"), "// a").unwrap();
-            assert!(w.set_roots(roots.to_vec(), began));
+            assert!(w.set_roots(roots.to_vec(), Alone::default(), began));
             assert_eq!(w.mode(), mode, "{:?}", w.take_notes());
             assert_eq!(w.roots(), roots);
             let c = w.look_now(&mut || {}).expect("the two changes");
             assert_eq!(c.files, [d.join("app/a.rs"), d.join("shared/new.rs")]);
-            assert!(!w.set_roots(roots.to_vec(), began));
+            assert!(!w.set_roots(roots.to_vec(), Alone::default(), began));
 
             for file in ["shared/old.rs", "ws/Cargo.toml", "app/a.rs"] {
                 fs::write(d.join(file), "// saved").unwrap();
@@ -2195,7 +2909,7 @@ mod tests {
             assert_eq!(next_change(&mut w).files, [d.join("later/lib.rs")]);
 
             // Without a root its files are not there, and nothing changed.
-            assert!(!w.set_roots(app, began));
+            assert!(!w.set_roots(app, Alone::default(), began));
             assert!(w.look_now(&mut || {}).is_none());
             fs::remove_dir_all(&d).unwrap();
         }
@@ -2617,6 +3331,18 @@ mod tests {
         fed.tell("src/api/mod.rs", SAVED);
         assert!(fed.asks());
 
+        // The look is at the one file an event names, however many there
+        // are, and at all of them after one about a directory.
+        fed.source().touched();
+        fs::write(d.join("src/main.rs"), "fn main() {  }").unwrap();
+        fs::write(d.join("src/api/mod.rs"), "// saved").unwrap();
+        fed.tell("src/main.rs", SAVED);
+        let c = fed.w.next(POLL).expect("the save that was told");
+        assert_eq!(c.files, [d.join("src/main.rs")]);
+        fed.tell("src/api", DIR);
+        let c = fed.w.next(POLL).expect("the other one");
+        assert_eq!(c.files, [d.join("src/api/mod.rs")]);
+
         fs::write(d.join(".gitignore"), "/src/api\n").unwrap();
         fed.tell(".gitignore", CREATED | SAVED);
         assert!(fed.w.next(POLL).is_some());
@@ -2643,6 +3369,45 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Only the files that the build read are asked then, once they are
+    /// known: another one saved meanwhile is told by its event, and so is one
+    /// that the service writes itself, which no build is given up for.
+    #[test]
+    fn a_late_look_is_at_what_the_build_read() {
+        let d = project(
+            "fsevents-read",
+            &[
+                ("src/main.rs", "fn main() {}"),
+                ("notes.md", ""),
+                ("app.log", ""),
+            ],
+        );
+        let mut fed = Fed::new(&d);
+        let read: BTreeSet<PathBuf> = [d.join("src/main.rs"), d.join("gone.sql")].into();
+        fed.w.know(&read, &[d.join("app.log")].into());
+        fs::write(d.join("notes.md"), "saved").unwrap();
+        assert!(!fed.w.saved_since(true));
+        fs::write(d.join("src/main.rs"), "fn main() { }").unwrap();
+        assert!(fed.w.saved_since(true));
+        fed.tell("src/main.rs", SAVED);
+        fed.tell("notes.md", SAVED);
+        let c = fed.w.look_now(&mut || {}).expect("the saves");
+        assert_eq!(c.files, [d.join("notes.md"), d.join("src/main.rs")]);
+
+        fs::write(d.join("app.log"), "started").unwrap();
+        fed.tell("app.log", SAVED);
+        assert!(!fed.w.saved_since(true));
+        // Whether that is a change is for the caller to say.
+        let c = fed.w.next(Duration::ZERO).expect("the log");
+        assert_eq!(c.files, [d.join("app.log")]);
+
+        // Of files that are not among the watched ones nothing is known.
+        fed.w.know(&[d.join("gone.sql")].into(), &BTreeSet::new());
+        fs::write(d.join("notes.md"), "again").unwrap();
+        assert!(fed.w.saved_since(true));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// FSEvents names files by their real paths, and the change is told by
     /// the path the project was given with.
     #[cfg(unix)]
@@ -2658,6 +3423,63 @@ mod tests {
         fed.tell("src/main.rs", SAVED);
         let c = fed.w.next(POLL).expect("the save");
         assert_eq!(c.files, [d.join("link/src/main.rs")]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file known one by one is told by the path it is known by when the
+    /// event names its real one, and an event about a directory on the way to
+    /// it asks for a look.
+    #[cfg(unix)]
+    #[test]
+    fn fsevents_tell_of_files_known_one_by_one() {
+        let d = project(
+            "fsevents-alone",
+            &[
+                ("app/.gitignore", "dist\n"),
+                ("app/src/main.rs", ""),
+                ("app/dist/index.html", ""),
+                ("common/c.rs", ""),
+            ],
+        );
+        let app = d.join("app");
+        std::os::unix::fs::symlink("../../common", app.join("src/common")).unwrap();
+        let mut fed = Fed::within(&d, &app);
+        fed.asks();
+        fed.tell("app/dist/index.html", SAVED);
+        assert!(!fed.asks(), "nobody reads it yet");
+        let read = ["src/common/c.rs", "dist/index.html"].map(|p| app.join(p));
+        let (roots, alone) = watched(&app, [&app], &BTreeSet::from(read));
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert!(!fed.w.set_roots(roots, alone, later));
+        assert_eq!(
+            *fed.over.lock().unwrap(),
+            ["app", "common"].map(|p| fed.real.join(p))
+        );
+        fed.asks();
+        for (event, flags) in [
+            ("app/dist/other.js", SAVED),
+            ("common/other.rs", SAVED),
+            ("common/deep/c.rs", SAVED),
+        ] {
+            fed.tell(event, flags);
+            // One beside it may ask for a look, which finds nothing.
+            assert!(fed.w.next(Duration::ZERO).is_none(), "{event}");
+        }
+        for (event, flags) in [
+            ("app/dist", CREATED | DIR),
+            ("app/dist", flag::MUST_SCAN_SUBDIRS),
+            ("common", flag::ITEM_RENAMED | DIR),
+        ] {
+            fed.tell(event, flags);
+            assert!(fed.asks(), "{event}");
+        }
+        fs::write(d.join("common/c.rs"), "// saved").unwrap();
+        fed.tell("common/c.rs", SAVED);
+        let c = fed.w.next(POLL).expect("the save");
+        assert_eq!(c.files, [app.join("src/common/c.rs")]);
+        // Known to be complete by the path the look knows.
+        fed.tell("common/c.rs", SAVED);
+        assert!(!fed.source().still_written(&c.files));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2704,7 +3526,8 @@ mod tests {
             fn sync(
                 &mut self,
                 _: &BTreeSet<PathBuf>,
-                _: Vec<(PathBuf, Ignore)>,
+                _: Vec<(PathBuf, Rules)>,
+                _: &Arc<Alone>,
             ) -> Result<bool, String> {
                 Ok(false)
             }
@@ -2763,7 +3586,8 @@ mod tests {
             fn sync(
                 &mut self,
                 dirs: &BTreeSet<PathBuf>,
-                _: Vec<(PathBuf, Ignore)>,
+                _: Vec<(PathBuf, Rules)>,
+                _: &Arc<Alone>,
             ) -> Result<bool, String> {
                 // Another program makes the next one before these are watched.
                 if let Some(dir) = self.next.pop() {
@@ -2914,7 +3738,9 @@ mod tests {
         );
         let roots = ["app", "app/vendor/lib", "shared", "ws/Cargo.toml"].map(|p| d.join(p));
         let mut fed = Fed::within(&d, &roots[0]);
-        assert!(!fed.w.set_roots(roots.to_vec(), SystemTime::now()));
+        assert!(!fed
+            .w
+            .set_roots(roots.to_vec(), Alone::default(), SystemTime::now()));
         let over = ["app", "shared", "ws"].map(|p| fed.real.join(p));
         assert_eq!(*fed.over.lock().unwrap(), over);
         fed.source().touched();
@@ -2932,7 +3758,8 @@ mod tests {
             assert_eq!(fed.asks(), root.is_some(), "{path}");
             let touched = fed.source().touched().expect("only some of the roots");
             let expected: BTreeSet<PathBuf> = root.iter().map(|r| d.join(r)).collect();
-            assert_eq!(touched, expected, "{path}");
+            let of: BTreeSet<_> = touched.iter().filter_map(|p| deepest(&roots, p)).collect();
+            assert_eq!(of, expected.iter().collect(), "{path}");
         }
         for file in ["shared/src/lib.rs", "ws/Cargo.toml"] {
             fs::write(d.join(file), "// saved").unwrap();
@@ -2954,7 +3781,9 @@ mod tests {
         let mut fed = Fed::within(&d, &d.join("app"));
         assert_eq!(*fed.over.lock().unwrap(), [fed.real.join("app")]);
         let roots = ["app", "shared", "gen/api"].map(|p| d.join(p));
-        assert!(!fed.w.set_roots(roots.to_vec(), SystemTime::now()));
+        assert!(!fed
+            .w
+            .set_roots(roots.to_vec(), Alone::default(), SystemTime::now()));
         let over = ["app", "shared"].map(|p| fed.real.join(p));
         assert_eq!(*fed.over.lock().unwrap(), over);
         assert_eq!(fed.streams.lock().unwrap().len(), 2);
@@ -3038,7 +3867,7 @@ mod tests {
         let ig = Ignore::parse(
             "# comment\n\n/target\n*.log\nbuild/\ndocs/out\n**/cache\nvendor/**\n!keep.log\n\\#hash\ntmp[0-9]\n",
         );
-        let yes = |p: &str, dir: bool| ig.ignores(Path::new(p), dir);
+        let yes = |p: &str, dir: bool| ig.says(Path::new(p), dir) == Some(true);
         assert!(yes("target", true));
         assert!(!yes("src/target", true), "anchored at the root");
         assert!(yes("a.log", false) && yes("src/deep/b.log", false));

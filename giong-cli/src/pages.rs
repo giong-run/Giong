@@ -5188,12 +5188,11 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 
 ## What happened
 
-The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and ignores the rest.
+The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and every file that the last build read, and ignores the rest: a save of a template or a static file may not be seen.
 
 ## How to fix it
 
 - Keep build output out of the source tree, or list the directories to skip in `.gitignore`: `giong dev` skips what git ignores.
-- Watch only some directories: `giong dev --watch src --watch migrations`.
 
 [All error codes](README.md)
 "#),

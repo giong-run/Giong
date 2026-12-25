@@ -31,7 +31,9 @@
 //! The files it watches are the project's and those of every package the
 //! service is built from that is read from disk (a path dependency outside
 //! the project, a `[patch]` with a path): cargo names them in each build
-//! ([`Dev::watch_packages`]).
+//! ([`Dev::watch_packages`]). So it does with the files a build read, which
+//! are watched also where no package is, behind a link or though git ignores
+//! them ([`Dev::note_files`]).
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -72,7 +74,7 @@ use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
 use crate::term::{Progress, Screen};
-use crate::watch::{self, Change, Snapshot, Watcher, POLL};
+use crate::watch::{self, Change, Watcher, POLL};
 
 pub const COMMAND: Command = Command {
     name: "dev",
@@ -100,8 +102,9 @@ pub const COMMAND: Command = Command {
             than the files: a build that fails, or a new build that stops before it serves, stops \
             the running one too and closes the port, and giong dev status and the dashboard say \
             why; the next save builds and starts again. A change to .env alone restarts without \
-            building, on the new address when LISTEN changed. It watches the project and the \
-            path dependencies outside it. The service gets the variables of .env (in a \
+            building, on the new address when LISTEN changed. It watches the project, the \
+            path dependencies outside it and every other file that the build read. The \
+            service gets the variables of .env (in a \
             workspace the root's, then its own package's), WORKERS=2 (unless set, or \
             --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. In a terminal a request is \
             one row and keys work: h and Enter lists them. --once builds, runs the service until \
@@ -214,6 +217,16 @@ pub const COMMAND: Command = Command {
 /// the service, or by the project's own build script) does not keep the
 /// service from serving. A start gets more time instead ([`START_MAY_TAKE`]).
 const GIVE_UP_AT_MOST: u32 = 2;
+/// How often in a row the same files, and no others, have to be written while
+/// the service starts before they are taken for its own
+/// ([`Dev::but_its_own`]). A person who saves a page again and again while a
+/// slow service starts must not get there: the page would not be served.
+const OWN_AFTER: u32 = 5;
+/// The longest that is waited for cargo to end after its last word about a
+/// build, which takes some 10 ms ([`Dev::note_files`]).
+const CARGO_LEAVES: Duration = Duration::from_secs(1);
+/// The most watched directories and files one message names.
+const MOST_SHOWN: usize = 8;
 /// How long the project's directory must be missing before the runner takes it
 /// as deleted ([`Dev::project_deleted`]).
 const DELETED_AFTER: Duration = Duration::from_secs(3);
@@ -425,10 +438,22 @@ struct Dev {
     /// The packages the service is built from that are read from disk, by
     /// directory, as the last build named them ([`Dev::note_packages`]).
     local: BTreeSet<PathBuf>,
-    /// They, or a Cargo.toml, changed, and the watcher was not told yet.
+    /// The files that the last build which came to its end read from disk
+    /// ([`Dev::note_files`]), and cargo's list of them.
+    read: BTreeSet<PathBuf>,
+    read_list: String,
+    /// The list of the last build was not looked at yet.
+    read_due: bool,
+    /// One of the two, or a Cargo.toml, changed, and the watcher was not
+    /// told yet.
     local_changed: bool,
-    /// When the last build began, by the clock of the file system.
+    /// When the last build began, by the clock of the file system, and when
+    /// it ended.
     build_began: SystemTime,
+    build_ended: SystemTime,
+    /// What changed last is only what the build before made, and was there
+    /// when the service started ([`Dev::by_build`]).
+    found: bool,
     release: bool,
     service_args: Vec<String>,
     workers: Option<String>,
@@ -519,6 +544,13 @@ struct Dev {
     missing_since: Option<Instant>,
     /// What changed and has no build yet: a newer save gave its build up.
     unbuilt: Vec<PathBuf>,
+    /// From when to when the last start took, by the system's clock.
+    start_took: (SystemTime, SystemTime),
+    /// The files last written while the service started, and how often in a
+    /// row it was these ([`Dev::but_its_own`]).
+    at_start: (Vec<PathBuf>, u32),
+    /// Those the service writes itself each time it starts.
+    own: BTreeSet<PathBuf>,
     /// How many builds and starts in a row were given up for a newer save
     /// ([`GIVE_UP_AT_MOST`]).
     given_up: u32,
@@ -748,8 +780,16 @@ impl Dev {
             package_dir,
             settings,
             local: BTreeSet::new(),
+            read: BTreeSet::new(),
+            read_list: String::new(),
+            read_due: false,
+            start_took: (SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH),
+            at_start: (Vec::new(), 0),
+            own: BTreeSet::new(),
             local_changed: false,
             build_began: SystemTime::now(),
+            build_ended: SystemTime::now(),
+            found: false,
             release: args.has("release"),
             service_args: args.rest.clone(),
             given_workers: workers.clone(),
@@ -1038,10 +1078,9 @@ impl Dev {
             );
         }
         // The first build may have written Cargo.lock: not a change to build
-        // again for, nor one of dependencies when it comes with a save made
-        // during that build.
-        let now = Snapshot::take(watcher.roots());
-        watcher.set_lock_seen(&now);
+        // again for. (A save during the build still is, and one that names
+        // Cargo.lock too would not be given up for the save after it.)
+        watcher.lock_seen();
         // Something under a directory not watched before is newer than the
         // build that read it: looked at without waiting for an event.
         let mut look = self.watch_packages(&mut watcher);
@@ -1049,7 +1088,7 @@ impl Dev {
             "watching",
             format!(
                 "watching {} for changes (Ctrl-C stops)",
-                self.shown_roots(watcher.roots()).join(", ")
+                self.shown_roots(&watcher.watched())
             ),
             json!({"watch": watcher.mode(),
                    "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
@@ -1135,9 +1174,9 @@ impl Dev {
                 }
             }
             if self.local_changed {
-                let had = watcher.roots().to_vec();
+                let had = watcher.watched();
                 look = self.watch_packages(&mut watcher);
-                self.say_new_roots(&had, watcher.roots());
+                self.say_new_roots(&had, &watcher);
             }
             // Not while a change waits for its build, or for a look.
             if self.unbuilt.is_empty() && !self.restart_wanted && !look {
@@ -1178,7 +1217,7 @@ impl Dev {
                 "warning",
                 format!(
                     "more than {} files under the project and its path dependencies: only the \
-                     first are watched",
+                     first are watched, and what the build reads",
                     watch::MAX_FILES
                 ),
                 json!({}),
@@ -1195,27 +1234,34 @@ impl Dev {
         if !std::mem::take(&mut self.local_changed) {
             return false;
         }
-        let mut roots = watch::roots(&self.project.root, &self.local);
+        // The settings may be a link to a file that several checkouts share.
+        let mut read = self.read.clone();
+        let settings = self.settings.iter().map(|dir| dir.join(".env"));
+        read.extend(settings.filter(|env| env.is_symlink()));
+        let (mut roots, alone) = watch::watched(&self.project.root, &self.local, &read);
         if self.build.state == "failed" {
             // What was read before may be what broke the build, by being gone.
             let had = watcher.roots().iter().filter(|r| !roots.contains(r));
             let had: Vec<PathBuf> = had.cloned().collect();
             roots.extend(had);
         }
-        if roots == watcher.roots() {
+        watcher.know(&self.read, &self.own);
+        if roots == watcher.roots() && alone == *watcher.alone() {
             return false;
         }
         let said = watcher.seen().truncated;
-        let newer = watcher.set_roots(roots, self.build_began);
+        let newer = watcher.set_roots(roots, alone, self.build_began);
         self.say_of_watcher(watcher, said);
         newer
     }
 
-    /// The directories watched, as people read them: the project's whole
-    /// path, then the others as seen from it.
-    fn shown_roots(&self, roots: &[PathBuf]) -> Vec<String> {
-        roots
+    /// What is watched, as people read it: the project's whole path, then
+    /// the others as seen from it, not every file of many.
+    fn shown_roots(&self, roots: &[PathBuf]) -> String {
+        let more = roots.len().saturating_sub(MOST_SHOWN);
+        let shown: Vec<String> = roots
             .iter()
+            .take(MOST_SHOWN)
             .map(|r| {
                 if *r == self.project.root {
                     r.display().to_string()
@@ -1223,12 +1269,19 @@ impl Dev {
                     watch::relative(&self.project.root, r)
                 }
             })
-            .collect()
+            .collect();
+        let shown = shown.join(", ");
+        if more == 0 {
+            shown
+        } else {
+            format!("{shown} and {more} more")
+        }
     }
 
-    /// Says which directories are watched since the last build, and which
-    /// no longer are.
-    fn say_new_roots(&self, had: &[PathBuf], has: &[PathBuf]) {
+    /// Says which directories, and which files outside of them, are watched
+    /// since the last build, and which no longer are.
+    fn say_new_roots(&self, had: &[PathBuf], watcher: &Watcher) {
+        let has = &watcher.watched();
         let only = |a: &[PathBuf], b: &[PathBuf]| -> Vec<PathBuf> {
             a.iter().filter(|r| !b.contains(r)).cloned().collect()
         };
@@ -1239,8 +1292,8 @@ impl Dev {
             if !roots.is_empty() {
                 self.say(
                     "note",
-                    format!("{word} {}", self.shown_roots(&roots).join(", ")),
-                    json!({"roots": has.iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
+                    format!("{word} {}", self.shown_roots(&roots)),
+                    json!({"roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
                 );
             }
         }
@@ -1268,6 +1321,43 @@ impl Dev {
         }
     }
 
+    /// Keeps the files that cargo says the last build read
+    /// ([`build::files_read`]), but for what is made for the build (`target`)
+    /// and what git keeps for itself: a build script that puts the commit
+    /// into the program asks to run again for `.git/HEAD`, and a commit is no
+    /// save. Cargo writes them down after its last word about the build, so
+    /// this comes once the service has started, and waits for cargo to end.
+    fn note_files(&mut self) {
+        let due = std::mem::take(&mut self.read_due);
+        let Some(exe) = self.exe.as_ref().filter(|_| due) else {
+            return;
+        };
+        let since = Instant::now();
+        let leaving = self.cargo_leaving.as_ref();
+        while leaving.is_some_and(|cargo| !cargo.is_finished()) && since.elapsed() < CARGO_LEAVES {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let list = fs::read_to_string(exe.with_extension("d")).unwrap_or_default();
+        if list == self.read_list {
+            return;
+        }
+        let made = [&self.project.target_dir, &self.project.build_dir];
+        let mut read = build::files_read(&list, &self.project.root);
+        self.read_list = list;
+        read.retain(|p| {
+            !made.iter().any(|dir| p.starts_with(dir))
+                && !p.components().any(|c| c.as_os_str() == ".git")
+                && !self.own.contains(p)
+                // (The list has a line for each program, so a path with a
+                // line break in it is read as something that is not there.)
+                && p.exists()
+        });
+        if read != self.read {
+            self.read = read;
+            self.local_changed = true;
+        }
+    }
+
     /// Whether a changed file can matter to the service only through its
     /// build ([`watch::build_only`]), by its place in its own package: a
     /// path dependency's tests and documentation are like the project's.
@@ -1281,10 +1371,79 @@ impl Dev {
         package.is_some_and(|dir| watch::build_only(dir, path))
     }
 
+    /// `files` without those the service writes itself each time it starts: a
+    /// log or a pid file kept in the project would have it started again
+    /// without end. They are found by what they do: written while the
+    /// service started, [`OWN_AFTER`] times in a row, with nothing else
+    /// changed. Only what is written then is left out: a save of such a
+    /// file at any other time is a change, and so is always one of a file
+    /// that the build reads. But what each build makes anew with something
+    /// else in it (a front end's `dist` with the time in it) is not watched
+    /// any more once it happened as often.
+    fn but_its_own(&mut self, mut files: Vec<PathBuf>, watcher: &mut Watcher) -> Vec<PathBuf> {
+        let (from, to) = self.start_took;
+        let at_start = |p: &Path| written_at(p).is_some_and(|at| from <= at && at <= to);
+        files.retain(|p| !self.own.contains(p) || !at_start(p));
+        let may_be = |p: &PathBuf| {
+            self.by_build(p, watcher)
+                || (at_start(p)
+                    && !self.read.contains(p)
+                    && !self.build_only(p)
+                    && !p.ends_with(".env"))
+        };
+        if files.is_empty() || !files.iter().all(may_be) {
+            self.at_start.1 = 0;
+            return files;
+        }
+        if self.at_start.0 != files {
+            self.at_start = (files.clone(), 0);
+        }
+        self.at_start.1 += 1;
+        if self.at_start.1 < OWN_AFTER {
+            return files;
+        }
+        let shown = self.shown_roots(&files);
+        let text = if files.iter().any(|p| self.read.contains(p)) {
+            self.read.retain(|p| !files.contains(p));
+            self.local_changed = true;
+            format!("each build writes {shown} anew: that is no change to build again for")
+        } else {
+            format!(
+                "the service writes {shown} each time it starts: that is no change to start it \
+                 again for (list it in .gitignore, and it is not looked at)"
+            )
+        };
+        self.say(
+            "note",
+            text,
+            json!({"files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+        );
+        self.at_start.1 = 0;
+        self.own.extend(files);
+        watcher.know(&self.read, &self.own);
+        Vec::new()
+    }
+
+    /// Whether the last build may have made the file at `path` itself, by
+    /// what it is ([`Watcher::made`]) and when it was written.
+    fn by_build(&self, path: &Path, watcher: &Watcher) -> bool {
+        let during = |at| self.build_began <= at && at <= self.build_ended;
+        watcher.made(path) && written_at(path).is_some_and(during)
+    }
+
     /// Builds or restarts for what changed, as the change asks.
     fn changed(&mut self, changes: watch::Changes, before: &'static str, watcher: &mut Watcher) {
         let changed_at = changes.seen_at;
-        let changed = changes.files;
+        let changed = match before {
+            // A build was given up: whatever it was for has none yet.
+            "building" => changes.files,
+            _ => self.but_its_own(changes.files, watcher),
+        };
+        if changed.is_empty() {
+            self.build.state = before;
+            self.write_state();
+            return;
+        }
         let shown: Vec<String> = changed
             .iter()
             .take(3)
@@ -1306,6 +1465,11 @@ impl Dev {
         );
         // It may name another workspace to read settings from.
         self.local_changed |= changed.iter().any(|p| p.ends_with("Cargo.toml"));
+        self.local_changed |= watcher.alone().moved(&changed);
+        let found = |p: &PathBuf| {
+            self.by_build(p, watcher) && written_at(p).is_some_and(|at| at <= self.start_took.0)
+        };
+        self.found = changed.iter().all(found);
         match watch::classify(&changed) {
             // Without a binary of the code as it is (the last build
             // failed), a change to .env builds: the binary before the
@@ -1580,7 +1744,9 @@ impl Dev {
             self.deps_built = false;
         }
         let may = self.deps_built && self.given_up < GIVE_UP_AT_MOST;
-        match self.build_once(changed_at, watcher.as_deref_mut().filter(|_| may)) {
+        let built = self.build_once(changed_at, watcher.as_deref_mut(), may);
+        self.build_ended = SystemTime::now();
+        match built {
             Built::Yes => {}
             Built::Failed => {
                 self.given_up = 0;
@@ -1611,9 +1777,10 @@ impl Dev {
             // The files as they are now serve: whoever follows the events
             // after a save gets `ready`, whether or not it restarted.
             self.say_ready(changed_at, pid, true);
-            return;
+        } else {
+            self.restart(changed_at, watcher);
         }
-        self.restart(changed_at, watcher);
+        self.note_files();
     }
 
     /// The `ready` event: the build of the files as they are now serves,
@@ -1650,7 +1817,8 @@ impl Dev {
     }
 
     /// The pid of the build that serves, when `changed` holds only files a
-    /// service cannot read while it runs ([`watch::build_only`]) and the
+    /// service cannot read while it runs ([`watch::build_only`]), or that
+    /// were as they are when it started ([`Dev::found`]), and the
     /// binary cargo just made has the same bytes as the one it runs: a
     /// restart would start the same program with the same environment. In
     /// any doubt (no fingerprint, a file it cannot read) it restarts, and
@@ -1658,7 +1826,7 @@ impl Dev {
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
         let serving = current.fingerprint.as_ref()?;
-        if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
+        if changed.is_empty() || !(self.found || changed.iter().all(|p| self.build_only(p))) {
             return None;
         }
         if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
@@ -1696,10 +1864,15 @@ impl Dev {
     }
 
     /// Builds; on failure the diagnostics are shown and the build that
-    /// served is stopped ([`Dev::fail`]). With a `watcher`, a save while it
-    /// builds ends it, and what a build older than the files says is not
-    /// shown.
-    fn build_once(&mut self, changed_at: Instant, watcher: Option<&mut Watcher>) -> Built {
+    /// served is stopped ([`Dev::fail`]). If it `may`, a save that the
+    /// `watcher` sees while it builds ends it, and what a build older than the
+    /// files says is not shown.
+    fn build_once(
+        &mut self,
+        changed_at: Instant,
+        watcher: Option<&mut Watcher>,
+        may: bool,
+    ) -> Built {
         // A failure before this change no longer says why nothing serves:
         // this build will (or it serves). Said before the store's pass
         // stops, which can take a moment.
@@ -1766,7 +1939,18 @@ impl Dev {
         let said = progress.as_ref().map(Progress::listener);
         let keys = self.keys.as_ref();
         let ran = match watcher {
-            None => {
+            Some(w) if may => {
+                // `giong dev stop` and the key `q` end it as a save does.
+                let stop = state::dir(root).join(STOP_FILE);
+                let mut give_up =
+                    || keys.is_some_and(Keys::quit) || state::exists(&stop) || w.saved_since(false);
+                let ran = build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
+                match ran {
+                    Ok(Some(_)) if w.saved_since(true) => Ok(None),
+                    ran => ran,
+                }
+            }
+            mut watcher => {
                 // This cargo has the terminal, and may ask for a password
                 // there to fetch a dependency.
                 keys.inspect(|k| k.pause(true));
@@ -1775,6 +1959,11 @@ impl Dev {
                 // The progress line says as much already.
                 let quiet = said.is_some();
                 let mut tell = |compiled: usize| {
+                    // A save that is taken back before the build ends is one
+                    // that the build may have read.
+                    if let Some(w) = watcher.as_deref_mut() {
+                        w.saved_since(false);
+                    }
                     if quiet {
                         return;
                     }
@@ -1785,17 +1974,6 @@ impl Dev {
                 let ran = build::run_for_service(root, "build", &cargo_args, env, said, &mut tell);
                 keys.inspect(|k| k.pause(false));
                 ran.map(Some)
-            }
-            Some(w) => {
-                // `giong dev stop` and the key `q` end it as a save does.
-                let stop = state::dir(root).join(STOP_FILE);
-                let mut give_up =
-                    || keys.is_some_and(Keys::quit) || state::exists(&stop) || w.saved_since(false);
-                let ran = build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
-                match ran {
-                    Ok(Some(_)) if w.saved_since(true) => Ok(None),
-                    ran => ran,
-                }
             }
         };
         drop(progress);
@@ -1902,6 +2080,7 @@ impl Dev {
             return Built::Failed;
         };
         self.exe = Some(exe);
+        self.read_due = true;
         // Written by the caller: until the new build serves (or the one
         // that serves is kept), status still says `building`.
         self.build.state = "ok";
@@ -1953,7 +2132,10 @@ impl Dev {
         if let Err(f) = self.bind() {
             return self.cannot_start(f, stopped_first);
         }
+        // The clock of a file system runs a few milliseconds behind.
+        let began = SystemTime::now() - Duration::from_millis(20);
         let started = self.start(&exe, shared, watcher);
+        self.start_took = (began, SystemTime::now());
         // A start that was given up is due, and status goes on saying
         // `starting` until the next turn, which follows at once.
         let again = matches!(started, Err(NotStarted::GivenUp));
@@ -1979,6 +2161,7 @@ impl Dev {
                 if let Some(s) = self.current.as_mut() {
                     s.fingerprint = fingerprint(&running_binary(s));
                 }
+                self.note_files();
                 self.start_store_pass();
             }
             Err(NotStarted::Failed(finding)) => {
@@ -3443,13 +3626,18 @@ fn says_port_in_use(tail: &str) -> bool {
         || t.contains("only one usage of each socket address")
 }
 
+/// When the file at `path` was written last.
+fn written_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn watch_limit() -> Finding {
     Finding::new(
         Code::WATCH_LIMIT,
         Severity::Warning,
         format!("more than {} files to watch", watch::MAX_FILES),
     )
-    .fix("move large data out of the project, or into a directory named target or node_modules")
+    .fix("move large data out of the project, or into a directory that .gitignore lists")
 }
 
 /// The last lines of a service that ended: once its output threads have
