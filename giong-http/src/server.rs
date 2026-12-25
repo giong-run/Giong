@@ -26,7 +26,7 @@ use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
 use crate::heap::HeapFuture;
 use crate::large;
-use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive};
+use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive, Was};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, Response};
@@ -206,7 +206,10 @@ pub(crate) fn give_buffer(mut buf: Vec<u8>) {
     if capacity > POOL_MAX_BUFFER {
         return large::give(buf);
     }
-    if capacity == 0 {
+    // Not a smaller one than a new one is (the first bytes of an HTTP/2
+    // connection): thousands of those, each a small block on the heap, kept
+    // the memory around them.
+    if capacity < BUFFER_SIZE {
         return;
     }
     BUFFERS.with(|pool| {
@@ -881,9 +884,9 @@ impl Server {
         self
     }
 
-    /// How long an HTTP/1.1 keep-alive connection of [`serve`](Self::serve)
-    /// or [`serve_tls`](Self::serve_tls) waits for its next request before
-    /// it is parked (default: 1 s).
+    /// How long a keep-alive connection of [`serve`](Self::serve) or
+    /// [`serve_tls`](Self::serve_tls) waits for its next request before it
+    /// is parked (default: 1 s).
     ///
     /// A parked connection gives up its task: only its socket (with its TLS
     /// session), still watched for the next request, and its place under
@@ -891,16 +894,22 @@ impl Server {
     /// of resident memory per idle plain connection instead of 1.2 KiB, and
     /// 1.2 KiB per idle HTTPS one instead of 3.0 KiB (a TLS
     /// connection also gives back its record keys, built again for its next
-    /// request). When the client sends its next request (or closes), a new
-    /// task serves the connection as the old one would have. The idle
+    /// request). An HTTP/2 connection parks once none of its streams is
+    /// open, and keeps its header compression tables and flow-control
+    /// windows too: 350 bytes instead of 2.4 KiB, and 1.8 KiB instead of
+    /// 3.7 KiB over TLS. When the client sends its next request (or closes),
+    /// a new task serves the connection as the old one would have. An
+    /// HTTP/2 connection whose client came back within 8 times
+    /// `park_idle_after` of its last park waits 10 times as long before the
+    /// next: one with a request every few seconds is not parked and woken
+    /// for each. The idle
     /// timeout is unchanged. A connection that receives a request at least
     /// once per `park_idle_after` never parks, so busy connections pay
     /// nothing for it; a parked one pays for a task spawn when it wakes up.
     /// Zero, or a value of at least [`idle_timeout`](Self::idle_timeout),
-    /// turns parking off, as does an idle timeout of 24 days or more. HTTP/2
-    /// and Unix socket connections are not parked; an HTTP/2 connection of
-    /// `serve_tls` with no stream open gives back its TLS record keys
-    /// instead (about 1.1 KiB).
+    /// turns parking off, as does an idle timeout of 24 days or more. Unix
+    /// socket connections are not parked, nor are HTTP/2 connections with
+    /// `rescue_after`.
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self
@@ -1482,15 +1491,9 @@ impl Server {
         let accept = || listener.accept();
         let revive: Option<Revive<TcpStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(
-                move |stream: TcpStream, slot: Slot, peer, received: Vec<u8>| {
-                    drop(giong::spawn(
-                        Conn::with_peer(stream, cfg.clone(), Some(slot), peer)
-                            .revived(received)
-                            .serve(handler.clone()),
-                    ));
-                },
-            ) as Revive<TcpStream>
+            Box::new(move |stream: TcpStream, slot: Slot, peer, was: Was| {
+                revive_conn(stream, slot, peer, was, &cfg, &handler)
+            }) as Revive<TcpStream>
         });
         self.accept_loop(
             accept,
@@ -1563,15 +1566,18 @@ impl Server {
         let first = self.first_request_timeout;
         let revive: Option<Revive<Parked>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
-            Box::new(
-                move |parked: Parked, slot: Slot, _peer, received: Vec<u8>| {
-                    drop(giong::spawn(
-                        Conn::new(parked.revive(), cfg.clone(), Some(slot))
-                            .revived(received)
-                            .serve(handler.clone()),
-                    ));
-                },
-            ) as Revive<Parked>
+            Box::new(move |parked: Parked, slot: Slot, _peer, was: Was| {
+                // HTTP/2 connections are plain TCP ones here, and stay in
+                // their tasks (`AnyParking::holds`).
+                let Was::Http1(received) = was else {
+                    return;
+                };
+                drop(giong::spawn(
+                    Conn::new(parked.revive(), cfg.clone(), Some(slot))
+                        .revived(received)
+                        .serve(handler.clone()),
+                ));
+            }) as Revive<Parked>
         });
         self.accept_loop(
             || listener.accept(),
@@ -1690,12 +1696,8 @@ impl Server {
         let revive: Option<Revive<giong_tls::TlsStream>> = parks.then(|| {
             let (cfg, handler) = (cfg.clone(), handler.clone());
             Box::new(
-                move |stream: giong_tls::TlsStream, slot: Slot, peer, received: Vec<u8>| {
-                    drop(giong::spawn(
-                        Conn::with_peer(stream, cfg.clone(), Some(slot), peer)
-                            .revived(received)
-                            .serve(handler.clone()),
-                    ));
+                move |stream: giong_tls::TlsStream, slot: Slot, peer, was: Was| {
+                    revive_conn(stream, slot, peer, was, &cfg, &handler)
                 },
             ) as Revive<giong_tls::TlsStream>
         });
@@ -1740,7 +1742,7 @@ impl Server {
                             peer,
                             handler,
                             slot,
-                            Vec::new,
+                            Was::Http1(Vec::new()),
                         )));
                     } else {
                         Conn::new(tls, cfg, Some(slot))
@@ -2833,8 +2835,8 @@ fn open_files_limits() -> Option<&'static (String, String)> {
 }
 
 /// An HTTP/2 connection of an accept loop, chosen through ALPN or by its
-/// preface: its own task body. `input` gives what has been received
-/// already: `Vec::new` after ALPN, which takes no room in the task.
+/// preface: its own task body. `was`: what has been received already
+/// (`Was::Http1`), or what the connection parked with.
 ///
 /// Not an `async fn`: one keeps its arguments twice (as received, and moved
 /// into its body), and the stream, a TLS session, is over a kilobyte.
@@ -2845,14 +2847,107 @@ fn serve_h2<T: Transport, H: Handler>(
     peer: Option<SocketAddr>,
     handler: Rc<H>,
     slot: Slot,
-    input: impl FnOnce() -> Vec<u8>,
+    was: Was,
 ) -> impl Future<Output = ()> {
     slot.stays();
     async move {
-        crate::h2::serve(&stream, &cfg, &peer, &*handler, input(), Some(&slot)).await;
-        // Closed before the slot gives the connection's place back.
-        drop(stream);
+        let (input, parked) = match was {
+            Was::Http1(input) => (input, false),
+            Was::Http2(rested) => (rested.0, true),
+        };
+        let place = Some(&slot);
+        let served = crate::h2::serve(&stream, &cfg, &peer, &*handler, input, parked, place).await;
+        match served {
+            Some((reserved, rested)) => park_in(reserved, stream, slot, peer, Some(rested)),
+            // Closed before the slot gives the connection's place back.
+            None => drop(stream),
+        }
     }
+}
+
+/// Serves a connection that parked again, in a new task.
+fn revive_conn<T: Transport, H: Handler>(
+    stream: T,
+    slot: Slot,
+    peer: Option<SocketAddr>,
+    was: Was,
+    cfg: &Rc<Config>,
+    handler: &Rc<H>,
+) {
+    let (cfg, handler) = (cfg.clone(), handler.clone());
+    match was {
+        Was::Http1(received) => drop(giong::spawn(
+            Conn::with_peer(stream, cfg, Some(slot), peer)
+                .revived(received)
+                .serve(handler),
+        )),
+        Was::Http2(rested) => {
+            let peer = peer.or_else(|| stream.peer_addr());
+            drop(giong::spawn(serve_h2(
+                stream,
+                cfg,
+                peer,
+                handler,
+                slot,
+                Was::Http2(rested),
+            )));
+        }
+    }
+}
+
+/// Puts a connection in the entry `reserved` for it in its slot's `Parking`.
+#[cold]
+fn park_in<T: Transport>(
+    reserved: Reserved,
+    stream: T,
+    slot: Slot,
+    peer: Option<SocketAddr>,
+    http2: Option<crate::h2::Rested>,
+) {
+    let parking = slot.parking().expect("parks only with a Parking").clone();
+    // The `Parking` of `serve` holds TCP streams, that of `serve_tls` TLS
+    // ones: the connection's stream is one of them.
+    let any = parking.clone().into_any();
+    let mut stream = Some(stream);
+    let held: &mut dyn std::any::Any = &mut stream;
+    if let (Some(p), Some(tcp)) = (
+        any.downcast_ref::<Parking<TcpStream>>(),
+        held.downcast_mut::<Option<TcpStream>>(),
+    ) {
+        if let Some(tcp) = tcp.take() {
+            p.park(reserved, tcp, slot, peer, http2);
+            return;
+        }
+    }
+    #[cfg(feature = "tls")]
+    if let (Some(p), Some(tls)) = (
+        any.downcast_ref::<Parking<giong_tls::TlsStream>>(),
+        held.downcast_mut::<Option<giong_tls::TlsStream>>(),
+    ) {
+        if let Some(tls) = tls.take() {
+            p.park(reserved, tls, slot, peer, http2);
+            return;
+        }
+    }
+    #[cfg(all(feature = "rescue", target_os = "linux"))]
+    if let (Some(p), Some(shared)) = (
+        any.downcast_ref::<Parking<crate::rescue::Parked>>(),
+        held.downcast_mut::<Option<crate::rescue::Shared>>(),
+    ) {
+        if let Some(shared) = shared.take() {
+            // (The connection's link has the address.)
+            p.park(
+                reserved,
+                crate::rescue::Parked::new(shared),
+                slot,
+                None,
+                None,
+            );
+            return;
+        }
+    }
+    // Not reached: a `Parking` holds the streams of its accept loop.
+    parking.unreserve(reserved);
 }
 
 /// What is left to receive of a request's body.
@@ -3454,45 +3549,8 @@ impl<T: Transport> Conn<T> {
         else {
             unreachable!("only a connection with a slot parks");
         };
-        let parking = slot.parking().expect("parks only with a Parking").clone();
         slot.stay_idle();
-        // The `Parking` of `serve` holds TCP streams, that of `serve_tls` TLS
-        // ones: the connection's stream is one of them.
-        let any = parking.clone().into_any();
-        let mut stream = Some(stream);
-        let held: &mut dyn std::any::Any = &mut stream;
-        if let (Some(p), Some(tcp)) = (
-            any.downcast_ref::<Parking<TcpStream>>(),
-            held.downcast_mut::<Option<TcpStream>>(),
-        ) {
-            if let Some(tcp) = tcp.take() {
-                p.park(reserved, tcp, slot, peer);
-                return;
-            }
-        }
-        #[cfg(feature = "tls")]
-        if let (Some(p), Some(tls)) = (
-            any.downcast_ref::<Parking<giong_tls::TlsStream>>(),
-            held.downcast_mut::<Option<giong_tls::TlsStream>>(),
-        ) {
-            if let Some(tls) = tls.take() {
-                p.park(reserved, tls, slot, peer);
-                return;
-            }
-        }
-        #[cfg(all(feature = "rescue", target_os = "linux"))]
-        if let (Some(p), Some(shared)) = (
-            any.downcast_ref::<Parking<crate::rescue::Parked>>(),
-            held.downcast_mut::<Option<crate::rescue::Shared>>(),
-        ) {
-            if let Some(shared) = shared.take() {
-                // (The connection's link has the address.)
-                p.park(reserved, crate::rescue::Parked::new(shared), slot, None);
-                return;
-            }
-        }
-        // Not reached: a `Parking` holds the streams of its accept loop.
-        parking.unreserve(reserved);
+        park_in(reserved, stream, slot, peer, None);
     }
 
     /// Goes on with a WebSocket in a task of its own, sized for it rather
@@ -3568,7 +3626,7 @@ impl<T: Transport> Conn<T> {
                     peer,
                     handler,
                     slot,
-                    move || input,
+                    Was::Http1(input),
                 )));
                 return;
             }
@@ -3580,7 +3638,7 @@ impl<T: Transport> Conn<T> {
             peer,
             handler,
             slot,
-            move || input,
+            Was::Http1(input),
         )));
     }
 
@@ -3803,7 +3861,15 @@ impl<T: Transport> Conn<T> {
                     return Ran::Http2(input);
                 }
                 HeapFuture::with(|| {
-                    crate::h2::serve(&self.stream, &self.cfg, &self.peer, handler, input, None)
+                    crate::h2::serve(
+                        &self.stream,
+                        &self.cfg,
+                        &self.peer,
+                        handler,
+                        input,
+                        false,
+                        None,
+                    )
                 })
                 .await;
             }
@@ -4919,6 +4985,182 @@ impl<T: Transport> Conn<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The few bytes an HTTP/2 connection starts with came in a buffer of
+    /// their size: kept, thousands of them held the pages of the heap they
+    /// lay in, and the next connection got one to read into.
+    #[test]
+    fn buffers_smaller_than_a_new_one_are_not_kept() {
+        while BUFFERS.with(|pool| !pool.borrow().buffers.is_empty()) {
+            take_buffer();
+        }
+        give_buffer(Vec::with_capacity(57));
+        assert!(BUFFERS.with(|pool| pool.borrow().buffers.is_empty()));
+        assert!(take_buffer().capacity() >= BUFFER_SIZE);
+        give_buffer(Vec::with_capacity(BUFFER_SIZE));
+        assert_eq!(BUFFERS.with(|pool| pool.borrow().buffers.len()), 1);
+    }
+
+    /// What the client of a [`Scripted`] transport does next.
+    enum Step {
+        Sends(Vec<u8>),
+        /// It sends that in the very poll with which its connection would
+        /// park: the one with another waker than its task's.
+        SendsAsItParks(Vec<u8>),
+        Waits,
+    }
+
+    /// An HTTP/2 client that takes its steps, and then closes. The loop it is
+    /// served by holds connections like it, but none may get there.
+    struct Scripted {
+        steps: RefCell<std::vec::IntoIter<Step>>,
+        written: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl Scripted {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: RefCell::new(steps.into_iter()),
+                written: Rc::default(),
+            }
+        }
+
+        /// The preface, SETTINGS, that it took the server's, and request 1.
+        fn start() -> Vec<u8> {
+            let mut start = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            for flags in [0, 1] {
+                start.extend_from_slice(&[0, 0, 0, 4, flags, 0, 0, 0, 0]);
+            }
+            start.extend_from_slice(&Self::get(1));
+            start
+        }
+
+        /// GET / of `http://t`, as request `id`.
+        fn get(id: u8) -> Vec<u8> {
+            vec![0, 0, 6, 1, 5, 0, 0, 0, id, 0x82, 0x86, 0x84, 0x01, 1, b't']
+        }
+    }
+
+    impl Transport for Scripted {
+        type Chunk = Vec<u8>;
+
+        async fn recv(&self) -> io::Result<Vec<u8>> {
+            let step = self.steps.borrow_mut().next();
+            let late = match step {
+                None => return Ok(Vec::new()),
+                Some(Step::Sends(bytes)) => return Ok(bytes),
+                Some(Step::SendsAsItParks(bytes)) => Some(bytes),
+                Some(Step::Waits) => None,
+            };
+            let mut task: Option<Waker> = None;
+            poll_fn(|cx| {
+                let task = task.get_or_insert_with(|| cx.waker().clone());
+                match &late {
+                    Some(bytes) if !cx.waker().will_wake(task) => Poll::Ready(Ok(bytes.clone())),
+                    _ => Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+            self.written.borrow_mut().extend_from_slice(&buf);
+            (Ok(()), buf)
+        }
+
+        async fn close_write(&self) {}
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            Some("[2001:db8::1]:4433".parse().unwrap())
+        }
+    }
+
+    impl Parkable for Scripted {
+        fn parked(&mut self, _: &Waker) {
+            panic!("in the loop's list");
+        }
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        const KIND: u8 = 0;
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        async fn detach(self) -> Result<crate::handoff::Outgoing, Self> {
+            Err(self)
+        }
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        fn attach(
+            _: std::os::fd::OwnedFd,
+            _: crate::handoff::Secret,
+        ) -> io::Result<(Self, Vec<u8>)> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// The place of a connection in a loop that parks those idle for 5 ms.
+    async fn parking_place() -> (Slot, Rc<Config>) {
+        let mut slots = Slots::new(1, 0);
+        let revive: Revive<Scripted> = Box::new(|_, _, _, _| panic!("never parked"));
+        slots.parking = Some(Parking::start(
+            Duration::ZERO,
+            revive,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            None,
+        ));
+        let mut cfg = Server::new().cfg;
+        cfg.park_after = Duration::from_millis(5);
+        (Rc::new(slots).take(false).await, Rc::new(cfg))
+    }
+
+    #[test]
+    fn a_request_that_comes_as_its_http2_connection_parks_is_answered() {
+        let served = giong::block_on(async {
+            let (slot, cfg) = parking_place().await;
+            let stream = Scripted::new(vec![
+                Step::Sends(Scripted::start()),
+                Step::SendsAsItParks(Scripted::get(3)),
+            ]);
+            let written = stream.written.clone();
+            let handler = Rc::new(|_: Request| async { Response::new(204) });
+            let conn = serve_h2(stream, cfg, None, handler, slot, Was::Http1(Vec::new()));
+            let served = giong::time::timeout(Duration::from_secs(20), conn).await;
+            served.expect("the request was lost");
+            written.take()
+        });
+        // The streams of the HEADERS frames.
+        let (mut at, mut answered) = (0, Vec::new());
+        while let Some(&[a, b, c, kind, _, _, _, _, id]) = served.get(at..at + 9) {
+            if kind == 1 {
+                answered.push(id);
+            }
+            at += 9 + u32::from_be_bytes([0, a, b, c]) as usize;
+        }
+        assert_eq!(answered, [1, 3]);
+    }
+
+    /// The place it parks in has room for an IPv4 address only: another one
+    /// is asked for again.
+    #[test]
+    fn an_http2_connection_that_parked_knows_its_ipv6_client() {
+        let peers = giong::block_on(async {
+            let (slot, cfg) = parking_place().await;
+            let (tx, mut rx) = giong::sync::mpsc::unbounded();
+            let handler = Rc::new(move |req: Request| {
+                tx.send(req.peer_addr()).unwrap();
+                async { Response::new(204) }
+            });
+            let before = Scripted::new(vec![Step::Sends(Scripted::start()), Step::Waits]);
+            let peer = before.peer_addr();
+            let (place, input) = (Some(&slot), Vec::new());
+            let conn = crate::h2::serve(&before, &cfg, &peer, &*handler, input, false, place);
+            let served = giong::time::timeout(Duration::from_secs(20), conn).await;
+            let (_, rested) = served.expect("it parks").expect("it parks");
+            let after = Scripted::new(vec![Step::Sends(Scripted::get(3))]);
+            revive_conn(after, slot, None, Was::Http2(rested), &cfg, &handler);
+            [rx.recv().await, rx.recv().await]
+        });
+        assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);
+    }
 
     /// A shared handler answers through the handler it shares, and keeps its
     /// choice of streaming: a closure around it would lose that.

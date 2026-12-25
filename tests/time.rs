@@ -268,6 +268,38 @@ fn an_alarm_goes_off_at_its_deadline() {
     });
 }
 
+/// Alarms that may go off a little late go off after their deadlines, and
+/// together: tasks that each wait for one of their own millisecond wake up
+/// in few of them.
+#[test]
+fn alarms_that_can_wait_go_off_together() {
+    const ALARMS: u32 = 64;
+    let turns = giong::block_on(async {
+        let start = Instant::now() + Duration::from_millis(20);
+        let mut tasks = Vec::new();
+        for ms in 0..ALARMS {
+            let deadline = start + Duration::from_millis(ms.into());
+            tasks.push(giong::spawn(async move {
+                let mut alarm = Alarm::new();
+                let rang = poll_fn(|cx| alarm.poll_until_about(deadline, cx)).await;
+                assert_eq!(rang, Rang::Deadline);
+                assert!(Instant::now() >= deadline);
+                // The same for all that went off in one turn of the worker.
+                giong::time::turn_clock()
+            }));
+        }
+        let mut turns = Vec::new();
+        for task in tasks {
+            turns.push(task.await.unwrap());
+        }
+        turns.dedup();
+        turns
+    });
+    // 64 ms are cut in four steps of 17, or five with those at the ends.
+    let steps = 64 / Alarm::ABOUT.as_millis() + 2;
+    assert!(turns.len() as u128 <= steps, "{} times", turns.len());
+}
+
 /// Moved to a later deadline, an alarm stays where it is in the timer wheel
 /// and does not wake its task at the earlier one.
 #[test]

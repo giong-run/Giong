@@ -458,3 +458,57 @@ fn integers_encode_as_rfc_7541_shows() {
         assert_eq!(pos, out.len());
     }
 }
+
+#[test]
+fn tables_saved_and_loaded_go_on_the_same() {
+    let fields: Vec<(String, String)> = (0..200)
+        .map(|i| (format!("x-name-{}", i % 70), "v".repeat(i * 7 % 90)))
+        .collect();
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new(TABLE_SIZE);
+    for (round, fields) in fields.chunks(10).enumerate() {
+        // The peer's table size moves, once with a block between the changes
+        // and once without.
+        match round {
+            5 => encoder.set_limit(0),
+            6 | 12 => encoder.set_limit(TABLE_SIZE),
+            11 => {
+                encoder.set_limit(100);
+                encoder.set_limit(2000);
+            }
+            _ => {}
+        }
+        let mut saved = Vec::new();
+        encoder.save(&mut saved);
+        decoder.save(&mut saved);
+        saved.push(7);
+        let from = &mut &saved[..];
+        let mut loaded = Encoder::load(from);
+        let mut decoder_loaded = Decoder::load(from, TABLE_SIZE);
+        assert_eq!(*from, [7], "what follows is left");
+        decoder_loaded.table.check();
+
+        let encode = |encoder: &mut Encoder| {
+            let mut block = Vec::new();
+            encoder.begin(&mut block);
+            for (name, value) in fields {
+                encoder.field(name.as_bytes(), value.as_bytes(), Index::Yes, &mut block);
+            }
+            block
+        };
+        let block = encode(&mut encoder);
+        assert_eq!(encode(&mut loaded), block, "round {round}");
+        let decode = |decoder: &mut Decoder| {
+            let mut got = Vec::new();
+            decoder
+                .decode(&block, |n, v| got.push((n.to_vec(), v.to_vec())))
+                .unwrap();
+            got
+        };
+        let got = decode(&mut decoder);
+        assert_eq!(got.len(), fields.len());
+        assert_eq!(decode(&mut decoder_loaded), got);
+        // On with the loaded ones.
+        (encoder, decoder) = (loaded, decoder_loaded);
+    }
+}
