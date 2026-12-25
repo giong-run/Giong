@@ -1100,6 +1100,12 @@ built on a 4-vCPU cloud VM with Rust 1.100. Mean of three rounds; times ±10% on
 exact. Raw data and the full table:
 [`bench/results/build/cloud-4vcpu-1.6.37/`](../bench/results/build/cloud-4vcpu-1.6.37/summary.md).
 
+Until December 2026 this section compared giong-web 1.3.0 with an axum service that also built
+brotli, zstd and all of Tokio (`compression-full`, `full`), which giong-web has no part for: 7.4
+against 18.8 s for the debug build, 11.4 against 33.9 s for the release build, 1.45 against
+3.60 MB. That was not the same work
+([its raw data](../bench/results/build/cloud-4vcpu/summary.md)).
+
 | | giong-web | axum + tokio + tower-http |
 |---|---|---|
 | Crates in the build | **14** | 72 |
@@ -1112,12 +1118,6 @@ exact. Raw data and the full table:
 giong builds a fifth of the crates and its clean debug build is a quarter shorter. An edit and a
 release build take about as long on both, and giong's binary is 5% larger. A larger service has
 not been measured.
-
-Until December 2026 this section compared giong-web 1.3.0 with an axum service that also built
-brotli, zstd and all of Tokio (`compression-full`, `full`), which giong-web has no part for: 7.4
-against 18.8 s for the debug build, 11.4 against 33.9 s for the release build, 1.45 against
-3.60 MB. That was not the same work
-([its raw data](../bench/results/build/cloud-4vcpu/summary.md)).
 
 ## What has not been measured
 
