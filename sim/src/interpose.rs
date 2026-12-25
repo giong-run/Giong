@@ -1574,50 +1574,6 @@ pub unsafe extern "C" fn epoll_pwait(
     epoll_wait_sim(g, me, ep, out, max, timeout)
 }
 
-/// One descriptor of the simulation at a time, which is all that giong
-/// asks for. The `POLL*` bits are the `EPOLL*` ones on Linux.
-#[no_mangle]
-pub unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, ms: c_int) -> c_int {
-    let real = move || libc_ret(syscall3(libc::SYS_poll, fds as i64, n as i64, ms as i64)) as c_int;
-    if n == 0 {
-        return real();
-    }
-    let Some((mut g, me)) = sim_fd((*fds).fd) else {
-        return real();
-    };
-    if n > 1 {
-        let simulated = (0..n as usize).any(|i| obj_of(w(&mut g), (*fds.add(i)).fd).is_some());
-        drop(g);
-        if simulated {
-            raw::eprint("giong-sim: poll of several descriptors is not simulated\n");
-            std::process::abort();
-        }
-        return real();
-    }
-    let pfd = &mut *fds;
-    let Some(obj) = obj_of(w(&mut g), pfd.fd) else {
-        drop(g);
-        return real();
-    };
-    let mask = pfd.events as u16 as u32 | (libc::POLLERR | libc::POLLHUP) as u32;
-    let wr = w(&mut g);
-    let p = wr.faults.eintr;
-    if ms != 0 && wr.fault(p, "eintr") {
-        wr.trace(me, format_args!("poll o{obj} -> EINTR (injected)"));
-        return fail(libc::EINTR) as c_int;
-    }
-    if wr.net.readiness(obj) & mask == 0 && ms != 0 {
-        let deadline = (ms > 0).then(|| wr.call_start() + ms as u64 * 1_000_000);
-        g = world::block(g, me, Why::Fd { obj, mask }, deadline).0;
-        check(&g);
-    }
-    let wr = w(&mut g);
-    let ready = wr.net.readiness(obj) & mask;
-    wr.trace(me, format_args!("poll o{obj} -> {ready:x}"));
-    pfd.revents = ready as u16 as i16;
-    c_int::from(ready != 0)
-}
-
 // -------------------------------------------------------------------- time
 
 fn virtual_clock(w: &World, clk: c_int) -> u64 {

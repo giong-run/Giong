@@ -185,6 +185,11 @@ fn main() {
     // with its own listener; the benchmark scripts choose the CPUs with taskset.
     // GIONG_SPIN_US=<microseconds> turns on busy-polling before sleeping.
     let mut builder = giong::Builder::new();
+    // GIONG_WORKERS=N: N workers instead of one per CPU, where the CPUs cannot
+    // be chosen from outside (bench/macos.py).
+    if let Some(n) = std::env::var("GIONG_WORKERS").ok().and_then(|v| v.parse().ok()) {
+        builder = builder.workers(n);
+    }
     if let Some(us) = std::env::var("GIONG_SPIN_US").ok().and_then(|v| v.parse().ok()) {
         builder = builder.spin_before_park(std::time::Duration::from_micros(us));
     }

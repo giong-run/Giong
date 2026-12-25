@@ -555,7 +555,7 @@ pub(crate) fn close_socket(sock: &mut ManuallyDrop<Socket>, slot: &MultiSlot) {
 pub(crate) struct Accepted {
     pub(crate) sock: Socket,
     /// The accept made it non-blocking (`accept4` with `SOCK_NONBLOCK`, the
-    /// epoll driver's), so the worker that takes it need not (see
+    /// epoll driver's, or `sys::accept` on macOS), so the worker that takes it need not (see
     /// `Driver::nonblocking_known`). It travels with the socket: a balanced
     /// listener may hand the socket to another worker.
     pub(crate) nonblocking: bool,
@@ -574,24 +574,24 @@ impl Accepted {
 
 /// Whether the sockets giong makes for the current worker are made
 /// non-blocking where they are made (see `Driver::nonblocking_sockets`).
-/// Never outside Linux, where the old paths stay.
+/// Never on Windows, where the old paths stay.
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     return runtime::nonblocking_sockets();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     false
 }
 
 /// A new socket, non-blocking from the start if `nonblocking` (see
-/// [`nonblocking_sockets`]; Linux only, ignored elsewhere).
+/// [`nonblocking_sockets`]; ignored on Windows).
 pub(crate) fn new_socket(
     domain: Domain,
     ty: Type,
     protocol: Option<Protocol>,
     nonblocking: bool,
 ) -> io::Result<Socket> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if nonblocking {
         return Socket::new_nonblocking(domain, ty, protocol);
     }
@@ -602,7 +602,7 @@ pub(crate) fn new_socket(
 /// Tells the current worker's driver that `sock`, which a stream or
 /// datagram socket of this worker now owns, is non-blocking already (see
 /// `Driver::nonblocking_known`).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn nonblocking_known(sock: &Socket) {
     let fd = sock.as_raw_fd();
     runtime::try_with_worker(|w| {
@@ -699,9 +699,9 @@ impl ListenSocket {
                         return Poll::Ready(Ok(Accepted {
                             // SAFETY: a fresh descriptor returned by accept.
                             sock: unsafe { Socket::from_raw_fd(res as crate::sys::RawSock) },
-                            #[cfg(target_os = "linux")]
+                            #[cfg(unix)]
                             nonblocking: driver.nonblocking_sockets(),
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(windows)]
                             nonblocking: false,
                         }));
                     }
@@ -859,6 +859,11 @@ impl Drop for SendInFlight<'_> {
 
 impl StreamSocket {
     pub(crate) fn new(sock: Socket) -> Self {
+        Self::with_mode(sock, false)
+    }
+
+    /// A stream for `sock`, which is non-blocking already if `known`.
+    fn with_mode(sock: Socket, known: bool) -> Self {
         // macOS waits in a send to a full socket even with `MSG_DONTWAIT`
         // (the flag only keeps a receive from waiting there), so a stream is
         // non-blocking from the start: a send made outside the driver, as
@@ -869,9 +874,9 @@ impl StreamSocket {
         // non-blocking, and an accepted socket meets the driver only at its
         // first operation, which may come after such a send.
         #[cfg(any(target_os = "macos", windows))]
-        let nonblocking = sock.set_nonblocking(true).is_ok();
+        let nonblocking = known || sock.set_nonblocking(true).is_ok();
         #[cfg(target_os = "linux")]
-        let nonblocking = false;
+        let nonblocking = known;
         Self {
             sock: ManuallyDrop::new(sock),
             recv: MultiSlot::new(MultiKind::Recv),
@@ -900,11 +905,9 @@ impl StreamSocket {
     /// A stream for `sock`, which was made non-blocking where it was made
     /// (see [`nonblocking_sockets`]): the driver is told, and sets no mode.
     fn nonblocking(sock: Socket) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         nonblocking_known(&sock);
-        let stream = Self::new(sock);
-        stream.nonblocking.set(true);
-        stream
+        Self::with_mode(sock, true)
     }
 
     /// A Unix socket: the kernel cannot send from it without a copy, and its
@@ -1050,8 +1053,7 @@ impl StreamSocket {
         // driver. The epoll driver registered the descriptor for the
         // attempt; closed behind its back, the number would stay marked as
         // registered, and the next socket to get it would never be woken.
-        let stream = Self::new(sock);
-        stream.nonblocking.set(nonblocking);
+        let stream = Self::with_mode(sock, nonblocking);
         // SAFETY: the operation's only pointer is to the address in its
         // `KernelBox`.
         let (res, _, _addr) = unsafe { Op::new(io, addr) }.await;
