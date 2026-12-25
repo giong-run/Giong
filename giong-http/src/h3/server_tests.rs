@@ -210,6 +210,21 @@ async fn connect_with(server: Server, transport: TransportConfig) -> Client {
     }
 }
 
+/// One more client of a server already running at `addr`.
+async fn dial(addr: SocketAddr, cfg: &ClientConfig) -> Client {
+    let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint.connect(addr, "localhost", cfg).await.unwrap();
+    let mut control = conn.open_uni().await.unwrap();
+    let mut out = vec![0x00];
+    Settings::write_frame(&mut out, 1 << 20, 0);
+    control.write_all(&out).await.unwrap();
+    Client {
+        conn: Rc::new(conn),
+        control,
+        _endpoint: endpoint,
+    }
+}
+
 async fn connect() -> Client {
     connect_to(Server::new()).await
 }
@@ -1128,10 +1143,44 @@ fn what_a_client_may_do_on_its_other_streams_is_accepted() {
         // A stream of a type nobody knows: not an error.
         let mut unknown = client.conn.open_uni().await.unwrap();
         unknown.write_all(&[0x21, 1, 2, 3]).await.unwrap();
+        // It is not read on: more on it is not taken for another type.
+        assert_eq!(
+            unknown.stopped().await.unwrap(),
+            super::frame::Code::StreamCreationError as u64
+        );
         for _ in 0..5 {
             giong::time::sleep(std::time::Duration::from_millis(10)).await;
             assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
         }
+    });
+}
+
+/// A connection counts against `max_connections` until it ends, not only
+/// until it is served.
+#[test]
+fn a_connection_keeps_its_place_for_as_long_as_it_is_open() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let endpoint = Endpoint::server(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerConfig::new(server_tls).unwrap(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server = Server::new().max_connections(1);
+        drop(giong::spawn(
+            async move { server.serve_h3(endpoint, App).await },
+        ));
+        let cfg = ClientConfig::new(client_tls).unwrap();
+        let first = dial(addr, &cfg).await;
+        assert_eq!(roundtrip(&first, get("/")).await.unwrap().status(), 200);
+        let second = dial(addr, &cfg).await;
+        let mut waiting = std::pin::pin!(roundtrip(&second, get("/")));
+        let early = giong::time::timeout(Duration::from_millis(100), waiting.as_mut()).await;
+        assert!(early.is_err(), "the only place was taken");
+        assert_eq!(roundtrip(&first, get("/")).await.unwrap().status(), 200);
+        first.conn.close(0x100, b"");
+        assert_eq!(waiting.await.unwrap().status(), 200);
     });
 }
 
