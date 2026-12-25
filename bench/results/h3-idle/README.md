@@ -140,3 +140,25 @@ Memory at rest is as before (`N=4000 WAVES=8`, 3 rounds, median): 6.91 KB before
 with `rest`, 3.87 and 3.85 with `park`. Instructions for a request on a busy connection
 (callgrind, epoll, 20 connections, 300 requests each less the same with none, 4 runs): 36.4
 thousand before and 36.6 after, with runs 0.4 thousand apart.
+
+## With the engine as it goes in, 2026-12-25
+
+The sections above were measured on an earlier state of Gióng's engine, which has since had its
+packet loss, path and key handling reworked. Again with that engine, without (`base`) and with
+(`park`) both changes, 4,000 connections, 3 rounds (`final-memory.csv`), median per connection:
+
+| | `base` | `park` | |
+|---|---:|---:|---:|
+| opened in 8 waves, each silent before the next comes (`WAVES=8`) | 13.79 KB | **3.47 KB** | -75% |
+| opened all at once (`WAVES=1`) | 13.76 KB | **4.64 KB** | -66% |
+
+CPU per request on 1,000 connections, a server of each kind at the same time on a core of its
+own, the cores changing sides with every round (`final-cpu.csv`), median:
+
+| | `base` | `park` | over `base` in the same round |
+|---|---:|---:|---:|
+| every 3 s (`PAUSE=3000 R=4`), 8 rounds | 77.1 µs | 84.2 µs | +6.8 µs (+4.0 to +8.9), +9% |
+| every 12 s (`PAUSE=12000 R=1`), 9 rounds | 121.9 µs | 166.8 µs | +40.8 µs (+34.2 to +51.3), +33% |
+
+Instructions for a request on a busy connection (callgrind, epoll, 5 runs, median): 30.3 thousand
+and 30.6, +0.8%.

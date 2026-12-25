@@ -161,8 +161,9 @@ of the process on io_uring and 242 on epoll
   ([`bench/results/tls-schedule/`](../bench/results/tls-schedule/README.md)).
 - **An idle HTTP/3 connection takes more**: 33.2 KB of resident memory on the default QUIC
   engine, most of it quinn-proto's own state, and 16.1 KB on Gióng's own engine, which is not
-  the default (`h3` on quinn and Tokio: 48.4 KB). Gióng's own engine puts a connection away that
-  has been silent for one to two seconds and giong-http ends its tasks, which leaves 3.5 KB (`bench/h3-idle.sh`,
+  the default (`h3` on quinn and Tokio: 48.4 KB). Gióng's own engine puts a connection away
+  that has been silent for one to two seconds, and giong-http ends its tasks, which leaves
+  3.5 KB (`bench/h3-idle.sh`,
   [`bench/results/h3-idle/`](../bench/results/h3-idle/README.md)).
 - **A connection's future keeps across an `.await` only what waiting for the next request
   needs** (1.5.2). rustc gives every local that lives across more than one `.await` its own

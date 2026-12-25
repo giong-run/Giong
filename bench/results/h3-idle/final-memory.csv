@@ -1,0 +1,13 @@
+waves,round,build,engine,bytes_per_connection
+8,1,base,native,13792
+8,1,park,native,3467
+8,2,park,native,3638
+8,2,base,native,13699
+8,3,base,native,13973
+8,3,park,native,3366
+1,1,base,native,13843
+1,1,park,native,4618
+1,2,park,native,4789
+1,2,base,native,13750
+1,3,base,native,13761
+1,3,park,native,4635
