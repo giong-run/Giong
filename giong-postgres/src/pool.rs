@@ -193,15 +193,20 @@ struct State {
     taken: usize,
     connecting: usize,
     waiting: usize,
-    /// Tasks of the statement methods waiting for room, woken one at a time:
-    /// a statement that finishes frees room for one more.
-    shared_waiters: VecDeque<Waker>,
+    /// Tasks of the statement methods waiting for room, oldest first. A task
+    /// is taken out and woken when there is room for it; if another was
+    /// faster, it goes back to its place.
+    shared_waiters: VecDeque<Queued>,
+    /// Tasks taken out of `shared_waiters` that have not looked yet: that
+    /// much of the free room is theirs.
+    called: usize,
     /// Tasks waiting in `get`, all woken when a connection may have become
     /// free (there are few of them).
     get_waiters: Vec<Waker>,
     /// The tickets of the `get` calls waiting, oldest first: only the oldest
     /// may take a connection.
     queue: VecDeque<u64>,
+    /// Also numbers `shared_waiters`.
     next_ticket: u64,
     /// Wakers to wake once the state is no longer borrowed.
     to_wake: Vec<Waker>,
@@ -227,6 +232,13 @@ struct State {
     recycled: u64,
 }
 
+/// A task in [`State::shared_waiters`].
+struct Queued {
+    /// Counts up, so that the queue is sorted by it.
+    id: u64,
+    waker: Waker,
+}
+
 /// A connection among the shared ones.
 struct Member {
     client: Rc<Client>,
@@ -247,6 +259,26 @@ impl Member {
     /// To be closed once free: too old, or its server is a standby.
     fn is_retiring(&self, now: Instant) -> bool {
         now >= self.expires || self.client.should_retire()
+    }
+
+    /// How many more statements of the statement methods it takes.
+    ///
+    /// The tasks holding the connection count, not only the requests sent:
+    /// tasks waiting for a statement to be prepared have sent nothing yet.
+    /// Abandoned requests count too, though nobody holds them.
+    fn free_room(&self, now: Instant) -> usize {
+        if self.draining || self.is_retiring(now) {
+            return 0;
+        }
+        let users = Rc::strong_count(&self.client) - 1;
+        MAX_PIPELINE.saturating_sub(users.max(self.client.in_flight()))
+    }
+
+    /// Busy only with requests whose tasks stopped waiting (a timeout
+    /// dropped them): their answers free it, which only
+    /// `Client::wake_when_idle` announces.
+    fn is_owed_nobody(&self) -> bool {
+        self.is_free() && self.client.in_flight() > 0
     }
 }
 
@@ -277,8 +309,9 @@ impl State {
 
     /// Wakes every waiting task (later, see `to_wake`), to look again.
     fn wake_all(&mut self) {
-        let shared = std::mem::take(&mut self.shared_waiters);
-        self.to_wake.extend(shared);
+        self.called += self.shared_waiters.len();
+        self.to_wake
+            .extend(self.shared_waiters.drain(..).map(|w| w.waker));
         self.to_wake.append(&mut self.get_waiters);
     }
 
@@ -288,10 +321,59 @@ impl State {
         self.to_wake.extend(gets);
     }
 
-    /// Wakes one task of the statement methods.
-    fn wake_one_shared(&mut self) {
-        if let Some(w) = self.shared_waiters.pop_front() {
-            self.to_wake.push(w);
+    /// How many more statements the statement methods may send now, or
+    /// connections they may open for one.
+    fn free_room(&self, now: Instant, max: usize) -> usize {
+        let open = self.shared.iter().map(|m| m.free_room(now)).sum::<usize>();
+        open + usize::from(self.room(max))
+    }
+
+    /// Wakes the tasks of the statement methods that have waited longest, as
+    /// many as there is room for.
+    fn call_shared(&mut self, now: Instant, max: usize) {
+        if self.shared_waiters.is_empty() {
+            return;
+        }
+        let mut free = self.free_room(now, max);
+        if free == 0 && self.called == 0 && self.shared.iter().any(Member::is_owed_nobody) {
+            // The oldest is told when such a connection has its answers
+            // (see `acquire`): it may be another task than before.
+            free = 1;
+        }
+        while self.called < free {
+            let Some(w) = self.shared_waiters.pop_front() else {
+                break;
+            };
+            self.called += 1;
+            self.to_wake.push(w.waker);
+        }
+    }
+
+    /// Whether a task of the statement methods that has not waited yet may
+    /// take room: no other waits for it.
+    fn may_go_first(&self, now: Instant, max: usize) -> bool {
+        self.shared_waiters.is_empty()
+            && (self.called == 0 || self.called < self.free_room(now, max))
+    }
+
+    /// Puts a waiting task in its place.
+    fn queue_shared(&mut self, id: u64, waker: Waker) {
+        let i = self.shared_waiters.partition_point(|w| w.id < id);
+        self.shared_waiters.insert(i, Queued { id, waker });
+    }
+
+    /// Takes a task out of the queue, when it looks for room or gives up.
+    /// Returns whether it was called, or is next: whether it may take room.
+    fn unqueue_shared(&mut self, id: u64, now: Instant, max: usize) -> bool {
+        match self.shared_waiters.binary_search_by_key(&id, |w| w.id) {
+            Ok(i) => {
+                self.shared_waiters.remove(i);
+                i == 0 && self.called < self.free_room(now, max)
+            }
+            Err(_) => {
+                self.called -= 1;
+                true
+            }
         }
     }
 
@@ -425,20 +507,27 @@ impl Drop for Connecting<'_> {
 }
 
 /// Counts a task as waiting from its first wait until it gets a connection
-/// or gives up. A task of the statement methods that gives up passes its
-/// turn on: it may have been woken for room it will not use.
+/// or gives up. A task of the statement methods that leaves passes its turn
+/// on: it may have been woken for room it will not use.
 struct Waiting<'a> {
     pool: &'a Pool,
-    kind: Waiter,
-    served: bool,
+    /// Its place among the tasks of the statement methods; `None` in `get`.
+    id: Option<u64>,
+    /// It is in [`State::shared_waiters`], or was called and has not looked
+    /// yet.
+    queued: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut st = self.pool.inner.state.borrow_mut();
         st.waiting -= 1;
-        if !self.served && self.kind == Waiter::Shared {
-            st.wake_one_shared();
+        if let Some(id) = self.id {
+            let (now, max) = (Instant::now(), self.pool.inner.max_size);
+            if self.queued {
+                st.unqueue_shared(id, now, max);
+            }
+            st.call_shared(now, max);
         }
         drop(st);
         self.pool.flush_wakes();
@@ -811,22 +900,12 @@ impl Pool {
         let client = self
             .acquire(Waiter::Shared, |st, now| {
                 let room = st.room(max);
-                // The tasks holding the connection count, not only the
-                // requests sent: tasks waiting for a statement to be
-                // prepared have sent nothing yet. Abandoned requests count
-                // too, though nobody holds them.
-                let usable = |m: &Member| {
-                    let users = Rc::strong_count(&m.client) - 1;
-                    !m.draining
-                        && !m.is_retiring(now)
-                        && users.max(m.client.in_flight()) < MAX_PIPELINE
-                };
                 // Busy means used by other tasks right now.
                 let best = st
                     .shared
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| usable(m) && m.client.waiting_for(now) <= STALLED)
+                    .filter(|(_, m)| m.free_room(now) > 0 && m.client.waiting_for(now) <= STALLED)
                     .min_by_key(|(_, m)| Rc::strong_count(&m.client))
                     .map(|(i, m)| (i, m.is_free()));
                 let pick = match best {
@@ -842,7 +921,7 @@ impl Pool {
                         .shared
                         .iter()
                         .enumerate()
-                        .filter(|(_, m)| usable(m))
+                        .filter(|(_, m)| m.free_room(now) > 0)
                         .min_by_key(|(_, m)| m.client.waiting_for(now))
                         .map(|(i, _)| i),
                 };
@@ -889,6 +968,13 @@ impl Pool {
         for w in wakers {
             w.wake();
         }
+    }
+
+    /// A number for a waiting task: a larger one than those before it.
+    fn next_id(&self) -> u64 {
+        let mut st = self.inner.state.borrow_mut();
+        st.next_ticket += 1;
+        st.next_ticket
     }
 
     /// Starts the task that closes idle and old connections, once.
@@ -939,7 +1025,18 @@ impl Pool {
                 }
                 let now = Instant::now();
                 st.sweep(now, self.inner.idle_timeout);
-                let d = decide(&mut st, now);
+                let max = self.inner.max_size;
+                let mut turn =
+                    kind == Waiter::Get || waiting.is_some() || st.may_go_first(now, max);
+                if let Some(w) = waiting.as_mut().filter(|w| w.queued) {
+                    w.queued = false;
+                    turn = w.id.map_or(true, |id| st.unqueue_shared(id, now, max));
+                }
+                let d = if turn {
+                    decide(&mut st, now)
+                } else {
+                    Decision::Wait
+                };
                 if matches!(d, Decision::Wait) && waiting.is_none() {
                     st.waiting += 1;
                 }
@@ -947,16 +1044,8 @@ impl Pool {
             };
             self.flush_wakes();
             match decision {
-                Decision::Ready(c) => {
-                    if let Some(w) = &mut waiting {
-                        w.served = true;
-                    }
-                    return Ok(Ok(c));
-                }
+                Decision::Ready(c) => return Ok(Ok(c)),
                 Decision::Connect => {
-                    if let Some(w) = &mut waiting {
-                        w.served = true;
-                    }
                     drop(waiting);
                     let _connecting = Connecting(self);
                     let result = Client::connect(&self.inner.config).await;
@@ -981,13 +1070,11 @@ impl Pool {
                     };
                 }
                 Decision::Wait => {
-                    if waiting.is_none() {
-                        waiting = Some(Waiting {
-                            pool: self,
-                            kind,
-                            served: false,
-                        });
-                    }
+                    let w = waiting.get_or_insert_with(|| Waiting {
+                        pool: self,
+                        id: (kind == Waiter::Shared).then(|| self.next_id()),
+                        queued: false,
+                    });
                     let mut registered = false;
                     let woken = poll_fn(|cx| {
                         if registered {
@@ -995,16 +1082,22 @@ impl Pool {
                         }
                         registered = true;
                         let mut st = self.inner.state.borrow_mut();
-                        match kind {
-                            Waiter::Shared => st.shared_waiters.push_back(cx.waker().clone()),
-                            Waiter::Get => st.get_waiters.push(cx.waker().clone()),
+                        match w.id {
+                            Some(id) => {
+                                st.queue_shared(id, cx.waker().clone());
+                                w.queued = true;
+                                if st.shared_waiters.front().map(|w| w.id) != w.id {
+                                    return Poll::Pending;
+                                }
+                            }
+                            None => st.get_waiters.push(cx.waker().clone()),
                         }
                         // A connection kept busy only by requests whose tasks
                         // stopped waiting (a timeout dropped them) frees up
                         // once they are answered, which nothing else would
                         // announce.
                         for m in &st.shared {
-                            if m.is_free() && m.client.in_flight() > 0 {
+                            if m.is_owed_nobody() {
                                 m.client.wake_when_idle(cx.waker());
                             }
                         }
@@ -1099,7 +1192,9 @@ impl Drop for Lent<'_> {
         let free = Rc::strong_count(&client) == 2;
         drop(client);
         let mut st = self.pool.inner.state.borrow_mut();
-        st.wake_one_shared();
+        if !st.shared_waiters.is_empty() {
+            st.call_shared(Instant::now(), self.pool.inner.max_size);
+        }
         if free {
             if st
                 .shared

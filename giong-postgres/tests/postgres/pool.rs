@@ -1,6 +1,6 @@
 //! The per-worker pool.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -724,6 +724,55 @@ fn a_connection_carries_at_most_1024_statements_at_a_time() {
             t.await.unwrap().unwrap();
         }
         assert_eq!(pool.stats().timeouts, 0);
+    });
+}
+
+/// Tasks waiting for room on a full connection are served in the order they
+/// came, also when one between them gives up: it takes no other task's place.
+#[test]
+fn tasks_waiting_for_room_keep_their_place_when_another_gives_up() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).wait_timeout(Duration::from_secs(20));
+        // Prepared before, so that they are sent in the order they come.
+        let sleep_for = "SELECT pg_sleep($1)";
+        pool.query_one(sleep_for, &[&0.0]).await.unwrap();
+        pool.query_one("SELECT 1", &[]).await.unwrap();
+        // The connection is full until the first of these is done.
+        let mut full = Vec::new();
+        for i in 0..1024 {
+            let pool = pool.clone();
+            full.push(giong::spawn(async move {
+                if i == 0 {
+                    pool.query_one(sleep_for, &[&1.0]).await.map(drop)
+                } else {
+                    pool.query_one("SELECT 1", &[]).await.map(drop)
+                }
+            }));
+        }
+        while pool.stats().in_flight < 1024 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let wait = |n: u32, limit: u64| {
+            let (pool, served) = (pool.clone(), served.clone());
+            giong::spawn(async move {
+                let query = pool.query_one("SELECT 1", &[]);
+                if timeout(Duration::from_millis(limit), query).await.is_ok() {
+                    served.borrow_mut().push(n);
+                }
+            })
+        };
+        let waiting: Vec<_> = (0..12)
+            .map(|n| wait(n, if n % 2 == 1 { 50 } else { 20_000 }))
+            .collect();
+        for t in waiting {
+            t.await.unwrap();
+        }
+        assert_eq!(*served.borrow(), [0, 2, 4, 6, 8, 10]);
+        assert_eq!(pool.stats().waiting, 0);
+        for t in full {
+            t.await.unwrap().unwrap();
+        }
     });
 }
 

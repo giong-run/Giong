@@ -2330,7 +2330,7 @@ Raised by giong-web's `Timeout` middleware: answered with `503 Service Unavailab
 
 ## What happened
 
-The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, which cancels whatever it was waiting for (a query, a call to another service). The detail gives the limit.
+The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, so nothing in the service waits any longer, but work it had sent elsewhere may still run to its end: a statement sent to PostgreSQL or MySQL, a command sent to Redis, a request another service has already received. The detail gives the limit.
 
 ## How to fix it
 
