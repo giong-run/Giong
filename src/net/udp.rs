@@ -2047,6 +2047,52 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// Sockets that wait for a receive buffer and are closed before one
+    /// comes back leave nothing behind, however long the readers keep the
+    /// buffers and however many sockets come and go.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "Miri cannot run the drivers")]
+    fn sockets_closed_while_they_wait_for_a_buffer_leave_the_list() {
+        use std::time::Duration;
+
+        use super::UdpSocket;
+        use crate::time::timeout;
+
+        let run = crate::runtime::Builder::new().recv_buffers(2, 1024);
+        run.block_on(async {
+            let waiting = || crate::runtime::with_worker(|w| w.driver.borrow().pool().waiting());
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let kept = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut held = Vec::new();
+            while waiting() == 0 {
+                peer.send_to(b"kept", kept.local_addr().unwrap()).unwrap();
+                if let Ok(data) = timeout(Duration::from_millis(5), kept.recv_from()).await {
+                    held.push(data.unwrap());
+                }
+            }
+            // Three at a time, the oldest closed as the next one comes.
+            let mut tasks = std::collections::VecDeque::new();
+            for _ in 0..500 {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                tasks.push_back(crate::spawn(
+                    async move { socket.recv_from().await.is_ok() },
+                ));
+                crate::yield_now().await;
+                if tasks.len() > 3 {
+                    tasks.pop_front().unwrap().abort();
+                }
+                crate::yield_now().await;
+            }
+            assert!(waiting() <= 8, "{} places for 4 sockets", waiting());
+            for task in tasks {
+                task.abort();
+            }
+            drop(held);
+        })
+        .unwrap();
+    }
+
     use std::net::SocketAddr;
     use std::{mem, ptr};
 

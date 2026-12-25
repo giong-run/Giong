@@ -362,7 +362,10 @@ impl MultiSlot {
         if let Some((key, uid)) = self.key.take() {
             if uid == w.shared.uid {
                 match w.driver.try_borrow_mut() {
-                    Ok(mut driver) => driver.drop_multi(key),
+                    Ok(mut driver) => {
+                        driver.drop_multi(key);
+                        driver.pool().stop_waiting(key, self.waits_at.get());
+                    }
                     Err(_) => w.defer_drop_multi(key),
                 }
             }
