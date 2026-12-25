@@ -270,6 +270,8 @@ impl<T> Sender<T> {
             id: None,
         };
         let waker = poll_fn(|cx| {
+            // Declared first, so dropped after the lock.
+            let _old;
             let mut state = self.shared.lock();
             if !state.rx_alive {
                 let value = value.take().expect("polled after completion");
@@ -309,7 +311,9 @@ impl<T> Sender<T> {
             });
             match state.places.get_mut(&id) {
                 Some(Place::Waiting(w)) if w.will_wake(cx.waker()) => {}
-                Some(place) => *place = Place::Waiting(cx.waker().clone()),
+                Some(place) => {
+                    _old = std::mem::replace(place, Place::Waiting(cx.waker().clone()));
+                }
                 None => {
                     state.waiting += 1;
                     state.places.insert(id, Place::Waiting(cx.waker().clone()));
@@ -403,6 +407,8 @@ impl<T> Receiver<T> {
             if self.shared.armed.still(&self.stored, cx.waker()) {
                 return Poll::Pending;
             }
+            // Declared first, so dropped after the lock.
+            let _old;
             let mut state = self.shared.lock();
             if !state.queue.is_empty() {
                 // A value that is ready at once counts against the task's
@@ -415,7 +421,7 @@ impl<T> Receiver<T> {
                 // The last value: store the waker already, so that the next
                 // receive can wait without the lock.
                 if state.queue.is_empty() && state.senders > 0 {
-                    arm(
+                    _old = arm(
                         &mut state.rx_waker,
                         &self.shared.armed,
                         &mut self.stored,
@@ -427,7 +433,7 @@ impl<T> Receiver<T> {
             if state.senders == 0 {
                 return Poll::Ready(None);
             }
-            arm(
+            _old = arm(
                 &mut state.rx_waker,
                 &self.shared.armed,
                 &mut self.stored,
@@ -474,10 +480,10 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let (leftover, wake) = {
+        let (rx_waker, leftover, wake) = {
             let mut state = self.shared.lock();
             state.rx_alive = false;
-            state.rx_waker = None;
+            let rx_waker = state.rx_waker.take();
             state.order.clear();
             state.waiting = 0;
             state.granted = 0;
@@ -489,10 +495,11 @@ impl<T> Drop for Receiver<T> {
                     Place::Granted => None,
                 })
                 .collect();
-            (std::mem::take(&mut state.queue), wake)
+            (rx_waker, std::mem::take(&mut state.queue), wake)
         };
         // Outside the lock: destructors may send on this channel, and the
         // waiting senders find the channel closed and get their values back.
+        drop(rx_waker);
         drop(leftover);
         wake_all(wake);
     }

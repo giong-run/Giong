@@ -55,11 +55,12 @@ fn wake(waker: Option<Waker>) {
 }
 
 /// Registers `cx`'s waker in `slot`, cloning it only when it changed.
+/// Returns the one it replaces, to be dropped after the borrow.
 #[inline]
-fn register(slot: &mut Option<Waker>, waker: &Waker) {
+fn register(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
     match slot {
-        Some(w) if w.will_wake(waker) => {}
-        _ => *slot = Some(waker.clone()),
+        Some(w) if w.will_wake(waker) => None,
+        _ => slot.replace(waker.clone()),
     }
 }
 
@@ -171,12 +172,14 @@ impl<T> UnboundedReceiver<T> {
     /// call returns it.
     pub async fn recv(&mut self) -> Option<T> {
         poll_fn(|cx| {
+            // Declared first, so dropped after the borrow.
+            let _old;
             let mut state = self.shared.state();
             if state.queue.is_empty() {
                 if self.shared.senders.get() == 0 {
                     return Poll::Ready(None);
                 }
-                register(&mut state.rx_waker, cx.waker());
+                _old = register(&mut state.rx_waker, cx.waker());
                 return Poll::Pending;
             }
             if !crate::driver::spend_or_yield(cx) {
@@ -215,10 +218,10 @@ impl<T> Drop for UnboundedReceiver<T> {
         let leftover = {
             let mut state = self.shared.state();
             state.rx_alive = false;
-            state.rx_waker = None;
-            std::mem::take(&mut state.queue)
+            (state.rx_waker.take(), std::mem::take(&mut state.queue))
         };
-        // Dropped after the borrow: destructors may use this channel.
+        // Dropped after the borrow: destructors may use this channel, and so
+        // may what goes with the last waker of a task.
         drop(leftover);
     }
 }
@@ -467,6 +470,8 @@ impl<T> Sender<T> {
             place: None,
         };
         let waker = poll_fn(|cx| {
+            // Declared first, so dropped after the borrow.
+            let _old;
             let mut state = self.shared.state();
             if !state.rx_alive {
                 drop(state);
@@ -500,7 +505,7 @@ impl<T> Sender<T> {
                     }
                     Place::Waiting(w) => {
                         if !w.will_wake(cx.waker()) {
-                            *w = cx.waker().clone();
+                            _old = std::mem::replace(w, cx.waker().clone());
                         }
                         Poll::Pending
                     }
@@ -577,6 +582,8 @@ impl<T> Receiver<T> {
     pub async fn recv(&mut self) -> Option<T> {
         let mut granted = None;
         let value = poll_fn(|cx| {
+            // Declared first, so dropped after the borrow.
+            let _old;
             let mut state = self.shared.state();
             if !state.queue.is_empty() {
                 if !crate::driver::spend_or_yield(cx) {
@@ -589,7 +596,7 @@ impl<T> Receiver<T> {
             if self.shared.senders.get() == 0 {
                 return Poll::Ready(None);
             }
-            register(&mut state.rx_waker, cx.waker());
+            _old = register(&mut state.rx_waker, cx.waker());
             Poll::Pending
         })
         .await;
@@ -627,10 +634,10 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let (leftover, places) = {
+        let (rx_waker, leftover, places) = {
             let mut state = self.shared.state();
             state.rx_alive = false;
-            state.rx_waker = None;
+            let rx_waker = state.rx_waker.take();
             state.line.clear();
             state.free.clear();
             state.waiting = 0;
@@ -638,12 +645,14 @@ impl<T> Drop for Receiver<T> {
             // Every place goes: a send still in line finds its generation
             // gone and the channel closed.
             (
+                rx_waker,
                 std::mem::take(&mut state.queue),
                 std::mem::take(&mut state.places),
             )
         };
         // After the borrow: destructors may use this channel, and the waiting
         // senders find it closed and get their values back.
+        drop(rx_waker);
         drop(leftover);
         for (_, place) in places {
             if let Place::Waiting(waker) = place {

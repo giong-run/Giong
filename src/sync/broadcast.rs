@@ -466,8 +466,9 @@ impl<T: Clone> Future for Recv<'_, T> {
                 let tail = lock(&this.rx.shared.tail);
                 if this.node.state.load(Ordering::Acquire) == wait::WAITING {
                     // SAFETY: still linked, and we hold the tail's lock.
-                    unsafe { this.node.set_waker(cx.waker()) };
+                    let old = unsafe { this.node.set_waker(cx.waker()) };
                     drop(tail);
+                    drop(old);
                     return Poll::Pending;
                 }
             }

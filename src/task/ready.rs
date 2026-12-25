@@ -25,10 +25,14 @@ impl Ready {
     /// Records the waker of the task that polls the members.
     pub(crate) fn set_parent(&self, waker: &Waker) {
         let mut inner = lock(&self.inner);
-        match &inner.parent {
-            Some(w) if w.will_wake(waker) => {}
-            _ => inner.parent = Some(waker.clone()),
-        }
+        let old = match &inner.parent {
+            Some(w) if w.will_wake(waker) => return,
+            _ => inner.parent.replace(waker.clone()),
+        };
+        // Outside the lock: the last waker of a task may take what the task
+        // owned with it, and that may wake a member.
+        drop(inner);
+        drop(old);
     }
 
     /// Marks member `id` as woken, and wakes the parent.

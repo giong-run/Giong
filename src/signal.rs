@@ -358,7 +358,10 @@ impl Signals {
         }
         // Store the waker, then look again: a delivery between the two is
         // either seen here or wakes the stored waker.
-        *lock(&self.shared.waker) = Some(cx.waker().clone());
+        let old = lock(&self.shared.waker).replace(cx.waker().clone());
+        // Outside the lock, which the dispatcher takes with the listeners'
+        // held: the last waker of a task may drop a listener of its own.
+        drop(old);
         let now = count.load(Ordering::SeqCst);
         if now != self.seen {
             self.seen = now;
@@ -407,6 +410,35 @@ mod tests {
         // SAFETY: `FIONREAD` writes one int.
         assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) }, 0);
         n
+    }
+
+    /// Checks, when its last waker goes, that a listener's lock is free.
+    struct Unlocked(Arc<Shared>, Arc<Count>);
+
+    impl std::task::Wake for Unlocked {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for Unlocked {
+        fn drop(&mut self) {
+            if self.0.waker.try_lock().is_ok() {
+                self.1 .0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn a_listener_lets_go_of_a_waker_unlocked() {
+        // Nobody sends this one: the dispatcher leaves the lock alone.
+        let mut signals = listen(SignalKind::from_raw(crate::sys::signal_range().0)).unwrap();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        for _ in 0..3 {
+            let waker = Waker::from(Arc::new(Unlocked(signals.shared.clone(), count.clone())));
+            assert!(signals
+                .poll_recv(&mut Context::from_waker(&waker))
+                .is_pending());
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
     }
 
     /// A storm of one signal fills the pipe while the dispatcher is busy:

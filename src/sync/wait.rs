@@ -86,17 +86,20 @@ impl Waiter {
         self.links.with_mut(|l| unsafe { &mut *l })
     }
 
-    /// Stores `waker` in the node, cloning it only when it changed.
+    /// Stores `waker` in the node, cloning it only when it changed. Returns
+    /// the one it replaces, to be dropped after the lock is released:
+    /// dropping the last waker of a task may run arbitrary code.
     ///
     /// # Safety
     ///
     /// As for [`links`](Self::links).
-    pub(crate) unsafe fn set_waker(&self, waker: &Waker) {
+    #[must_use]
+    pub(crate) unsafe fn set_waker(&self, waker: &Waker) -> Option<Waker> {
         // SAFETY: the caller's promise.
         let links = unsafe { self.links() };
         match &links.waker {
-            Some(w) if w.will_wake(waker) => {}
-            _ => links.waker = Some(waker.clone()),
+            Some(w) if w.will_wake(waker) => None,
+            _ => links.waker.replace(waker.clone()),
         }
     }
 }

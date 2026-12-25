@@ -4274,13 +4274,16 @@ impl Future for ShutdownSignal {
             if w.shutting_down() {
                 return None;
             }
+            // Declared first, so dropped once the list is not borrowed: the
+            // last waker of a task may take a signal of its own with it.
+            let _old;
             let uid = w.shared.uid;
             let mut waiters = w.shutdown_waiters.borrow_mut();
             if let Some((key, owner)) = registered {
                 if owner == uid {
                     if let Some(waker) = waiters.get_mut(key) {
                         if !waker.will_wake(cx.waker()) {
-                            *waker = cx.waker().clone();
+                            _old = mem::replace(waker, cx.waker().clone());
                         }
                         return Some((key, uid));
                     }
