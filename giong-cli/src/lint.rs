@@ -120,8 +120,8 @@ pub fn check_file(text: &str, shown: &str) -> Vec<Finding> {
                 .detail("every other task on this worker waits until it returns")
                 .fix(
                     "use giong's version (giong::fs, giong::net, giong::time::sleep), or run it \
-                     on a thread of its own; this check reads the source, so ignore it if this \
-                     code never runs on a worker",
+                     with giong::spawn_blocking(|| ...).await; this check reads the source, so \
+                     ignore it if this code never runs on a worker",
                 )
                 .at(shown, line, col),
             );

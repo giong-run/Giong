@@ -1537,7 +1537,7 @@ fn other_paths(
     env.0
         .push(("GIONG_MCP".into(), format!("unix:{}", socket.display())));
     let routes = match start(build, &env, log, "reading the routes") {
-        Ok(_running) => routes(&socket),
+        Ok(_running) => routes(&socket, ROUTES_WAIT),
         Err(_) => Vec::new(),
     };
     let _ = std::fs::remove_file(&socket);
@@ -1556,13 +1556,13 @@ fn other_paths(
 
 /// The routes the service's giong-mcp lists, once it listens; none when the
 /// service has no giong-mcp or serves no giong-web app.
-fn routes(socket: &Path) -> Vec<super::routes::Route> {
+fn routes(socket: &Path, wait: Duration) -> Vec<super::routes::Route> {
     let service = Service {
         endpoint: Endpoint::Unix(socket.to_path_buf()),
         token: None,
         found_in: "giong bench".into(),
     };
-    let deadline = Instant::now() + ROUTES_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         match service
             .call("routes", json!({}))
@@ -1571,8 +1571,11 @@ fn routes(socket: &Path) -> Vec<super::routes::Route> {
             Ok(apps) if apps.iter().any(|(_, routes)| !routes.is_empty()) => {
                 return apps.into_iter().flat_map(|(_, routes)| routes).collect();
             }
-            // It answers, without a routes tool.
-            Err(f) if f.code != Code::MCP_UNREACHABLE => return Vec::new(),
+            // It answers, without a routes tool; not a service whose workers
+            // are still busy with their start.
+            Err(f) if !matches!(f.code, Code::MCP_UNREACHABLE | Code::WORKER_BLOCKED) => {
+                return Vec::new()
+            }
             _ if Instant::now() > deadline => return Vec::new(),
             _ => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -1981,6 +1984,34 @@ mod tests {
             None
         );
         assert_eq!(median(vec![3.0, 1.0, 2.0, 10.0]), 2.5);
+    }
+
+    /// Its giong-mcp answers before the workers do, which open their database
+    /// first: that is no service without a routes tool.
+    #[cfg(unix)]
+    #[test]
+    fn the_routes_are_asked_for_again_until_a_worker_answers() {
+        // /tmp, not $TMPDIR: a socket path holds at most 104 bytes on macOS.
+        let socket = PathBuf::from(format!("/tmp/gc-routes-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let silent = json!([{"worker": 0, "error": "no answer within 500 ms"}]);
+        let app = json!({"workers": [0], "routes": [
+            {"method": "GET", "pattern": "/items", "params": [], "added_at": "src/lib.rs:5:10"}
+        ]});
+        let service = crate::service::fake(
+            listener,
+            [
+                json!({"apps": [], "unanswered": silent}),
+                json!({"apps": [app], "unanswered": []}),
+            ],
+        );
+        // With a limit that only a hang reaches.
+        let found = routes(&socket, Duration::from_secs(60));
+        assert_eq!(found.len(), 1, "no second question");
+        assert_eq!(found[0].pattern, "/items");
+        assert_eq!(service.join().unwrap(), ["routes"; 2]);
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]

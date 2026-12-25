@@ -2378,6 +2378,24 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What a new migration starts with: how it is applied, and what holds for
+/// PostgreSQL unless the project uses only other engines.
+fn migration_header(name: &str, engines: &[Engine]) -> String {
+    let mut text = format!(
+        "-- {name}\n-- Plain SQL, applied once and in order: by the service when it starts, if \
+         giong new wrote it,\n-- or by giong db migrate. Never edit it once applied: write a new \
+         migration.\n"
+    );
+    if engines.contains(&Engine::Postgres) || !engines.iter().any(|e| e.sql()) {
+        text.push_str(
+            "-- PostgreSQL runs the whole file in one transaction; make the first line\n\
+             -- `-- giong:no-transaction` for statements that cannot (CREATE INDEX CONCURRENTLY).\n",
+        );
+    }
+    text.push('\n');
+    text
+}
+
 fn new_migration(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     let Some(raw) = args.words.get(1) else {
         return Err(Failure::new(
@@ -2407,12 +2425,8 @@ fn new_migration(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failu
     state::check_dir(&dir).map_err(|e| io_failure(&dir, e))?;
     std::fs::create_dir_all(&dir).map_err(|e| io_failure(&dir, e))?;
     let path = dir.join(&file);
-    let text = format!(
-        "-- {name}\n-- Plain SQL, applied once by giong db migrate, in order. On PostgreSQL the \
-         whole file runs in one\n-- transaction; make the first line `-- giong:no-transaction` \
-         for statements that cannot\n-- (CREATE INDEX CONCURRENTLY). Never edit it once \
-         applied: write a new migration.\n\n"
-    );
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let text = migration_header(&name, &engines_in(&manifest));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3234,6 +3248,25 @@ mod tests {
         assert_eq!(slug(&"x".repeat(80)).len(), 48);
         assert_eq!(slug("ünï"), "n");
         assert_eq!(slug("ü"), "app");
+    }
+
+    /// The comment spoke of PostgreSQL in a project with SQLite, and of
+    /// `giong db migrate` where the service applies the file as it starts.
+    #[test]
+    fn a_new_migration_says_how_this_project_applies_it() {
+        for (engines, postgres) in [
+            (&[Engine::Sqlite][..], false),
+            (&[Engine::Mysql, Engine::Redis], false),
+            (&[Engine::Postgres], true),
+            (&[], true),
+        ] {
+            let text = migration_header("add_age", engines);
+            assert!(text.starts_with("-- add_age\n"), "{text}");
+            assert!(text.contains("by the service when it starts"), "{text}");
+            assert_eq!(text.contains("PostgreSQL"), postgres, "{text}");
+            let comments = text.trim_end().lines().all(|l| l.starts_with("-- "));
+            assert!(comments && text.ends_with("\n\n"), "{text}");
+        }
     }
 
     #[test]

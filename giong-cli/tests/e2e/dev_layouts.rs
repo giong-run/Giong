@@ -555,6 +555,33 @@ fn a_member_beside_its_workspaces_root_has_the_same_sqlite_file() {
     }
 }
 
+/// The place of a failed migration counts from the root of the workspace, as
+/// that of a compiler error does. The service knows its own package only.
+#[test]
+fn a_failed_migration_of_a_member_has_a_file_that_is_there() {
+    if !toolchain("a_failed_migration_of_a_member_has_a_file_that_is_there") {
+        return;
+    }
+    let dir = workspace("layout-migration");
+    dir.write("ws/crates/api/migrations/0002_age.sql", "\n\nALTR\n");
+    // As the src/migrations.rs of giong new says it.
+    dir.write(
+        "ws/crates/api/src/main.rs",
+        "fn main() {\n    eprintln!(\"api: GIONG-E5044: migrations/0002_age.sql:3 failed: near \
+         ALTR\");\n    std::process::exit(1);\n}\n",
+    );
+    let at = "ws/crates/api";
+    let dev = Dev { dir: &dir, at };
+    let out = dev.giong(at, &["dev", "--once"]).run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    let f = &v["findings"][0];
+    assert_eq!(f["code"], "GIONG-E5044", "{v:#}");
+    assert_eq!(f["file"], "crates/api/migrations/0002_age.sql", "{v:#}");
+    assert_eq!(f["line"], 3, "{v:#}");
+}
+
 /// One `giong dev` serves one binary of a workspace: a second start that asks
 /// for another one says so, and what to run. One that asks for the same is
 /// met by what runs.
