@@ -67,6 +67,10 @@ pub(crate) trait Poller: Sized {
     /// involuntary context switch (about 20 µs on the CI runners), while an
     /// `epoll_wait` that finds nothing is cheap, so epoll keeps looking.
     const SKIP_EMPTY_POLL: bool;
+    /// The worker's wake-up ([`waker`](Self::waker)) needs no descriptor and
+    /// no draining, so the blocking threads ring it too, and not a bell of
+    /// their own.
+    const WAKES_WITHOUT_DRAIN: bool = false;
     /// Creates the event queue.
     fn new() -> io::Result<Self>;
     /// Times short waits exactly, without the kernel's timer slack (see
@@ -83,7 +87,8 @@ pub(crate) trait Poller: Sized {
     /// registration.
     fn register(&self, fd: RawFd, token: u64) -> Result<(), i32>;
     /// Adds back a descriptor that [`unregister`](Self::unregister) took
-    /// out, as [`register`](Self::register) registers one; readiness that
+    /// out, as [`register`](Self::register) registers one (but only for
+    /// reading with [`WATCHES_LATER`](Self::WATCHES_LATER)); readiness that
     /// is already there is reported. 0, or `-errno`.
     fn rearm(&self, fd: RawFd, token: u64) -> i32;
     /// Takes a registered descriptor out of the set; `false` if the kernel
@@ -107,6 +112,9 @@ pub(crate) trait Poller: Sized {
     /// until the poller reports the listener readable (see
     /// [`Readiness::accept_edge`]).
     const SKIPS_EMPTY_ACCEPT: bool = false;
+    /// The same for the receive of a datagram socket's
+    /// [`poll_multi`](Readiness::poll_multi).
+    const SKIPS_EMPTY_DATAGRAM: bool = false;
     /// Whether event `i` of the last wait reports what a receive that came
     /// back short may leave behind without a later event: urgent data
     /// (`EPOLLPRI`; a TCP receive stops at its mark, with data queued behind
@@ -116,7 +124,49 @@ pub(crate) trait Poller: Sized {
     fn stops_short(&self, _i: usize) -> bool {
         true
     }
+    /// A "readable" event says how much there is to take
+    /// ([`readable`](Self::readable)), so a short receive that took less
+    /// than that is known to have left something behind (urgent data).
+    const COUNTS_BYTES: bool = false;
+    /// As [`COUNTS_BYTES`](Self::COUNTS_BYTES), for the connections that
+    /// wait on a listener: the `accept` that takes the last of them is known
+    /// to be the last. The count may be too high (macOS counts some that
+    /// `accept` does not give yet): then one `accept` finds nothing, and the
+    /// event of the connection that was missing is still to come.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    const COUNTS_CONNECTIONS: bool = false;
+    /// How much there is to take, as event `i` of the last wait says.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    fn readable(&self, _i: usize) -> u32 {
+        0
+    }
+    /// A socket is registered by the next wait, in the same system call
+    /// ([`watch_next`](Self::watch_next)), and for writing only while an
+    /// operation waits to write.
+    ///
+    /// On kqueue reading and writing are two registrations, and the one for
+    /// writing reports each time the peer acknowledges data, whether or not
+    /// anyone waits for room. (On Linux a socket says "writable" again only
+    /// after a send found it full.)
+    const WATCHES_LATER: bool = false;
+    /// The next wait registers `fd` before it waits: for reading, until the
+    /// descriptor is closed, or for writing, until the one event that says
+    /// so. Readiness that is already there is reported.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    fn watch_next(&mut self, _fd: RawFd, _write: bool, _token: u64) {}
+    /// Event `i` of the last wait says that a registration it was to make
+    /// failed.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    fn refused(&self, _i: usize) -> bool {
+        false
+    }
 }
+
+/// The most registrations left to one wait: each may come back as an event
+/// that says it failed, so there is room for all of them (and for what the
+/// poller changes for itself: the kqueue one has a timer).
+#[cfg(any(target_os = "macos", giong_libkqueue))]
+const WATCH_NEXT_MAX: usize = MAX_EVENTS - 8;
 
 /// Token of the worker's wake-up bell (cross-thread wake-ups).
 pub(crate) const WAKE: u64 = u64::MAX;
@@ -234,12 +284,22 @@ fn wake_all(list: &mut Vec<Waiter>) {
 #[cold]
 #[inline(never)]
 fn rearm<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd, waker: &Waker) -> bool {
+    #[cfg(test)]
+    if refuse_rearm() {
+        waker.wake_by_ref();
+        return false;
+    }
     if poller.rearm(fd, (u64::from(reg.gen) << 32) | u64::from(fd as u32)) < 0 {
         waker.wake_by_ref();
         return false;
     }
     reg.armed = true;
     reg.datagrams = 0;
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    if P::WATCHES_LATER {
+        // Only reading came back (see `Poller::rearm`).
+        reg.writing = Writing::Off;
+    }
     true
 }
 
@@ -252,6 +312,7 @@ fn leave_set<P: Poller>(poller: &P, reg: &mut Registration, fd: RawFd) -> bool {
     }
     if poller.unregister(fd) {
         reg.armed = false;
+        reg.dry = false;
     }
     true
 }
@@ -281,8 +342,25 @@ enum Slot {
     /// it made it (see `Driver::nonblocking_known`): its registration sets
     /// no mode. Gone when the descriptor is closed or released, like a
     /// registration.
-    #[cfg(target_os = "linux")]
     NonBlocking,
+    /// A socket the poller refused to register when a wait was to do it
+    /// (see [`Poller::WATCHES_LATER`]). The next operation on it registers
+    /// it at once, and reports the error if that fails too.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    Refused,
+}
+
+/// Whether the poller watches a descriptor for writing.
+#[cfg(any(target_os = "macos", giong_libkqueue))]
+#[derive(Clone, Copy, PartialEq)]
+enum Writing {
+    /// All the time.
+    Always,
+    /// Not now: an operation that has to wait asks for it
+    /// ([`Poller::WATCHES_LATER`]).
+    Off,
+    /// Until the next event that says "writable".
+    Once,
 }
 
 /// One registered descriptor and the tasks waiting for it.
@@ -313,9 +391,46 @@ struct Registration {
     /// An event said a short receive may leave something behind (see
     /// [`Poller::stops_short`] and `dry`). Never cleared.
     stops_short: bool,
+    /// Whether the poller watches it for writing.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    writing: Writing,
+    /// What the last "readable" event said there is to take
+    /// ([`Poller::readable`]), less what was taken since. What arrives after
+    /// that event raises another, so once this is zero, whatever is there
+    /// is still to be reported.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    left: u32,
+    /// A named pipe, about which macOS does not tell everything: what waits
+    /// for it is also tried again on the timer (see
+    /// [`nobufs::is_named_pipe`]).
+    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+    named_pipe: bool,
 }
 
 impl Registration {
+    /// A receive on this TCP stream took `n` bytes (0 if it found nothing),
+    /// and came back short if `short`: whether the socket is empty now (see
+    /// `dry`). Before anything else of the driver runs: an event in between
+    /// would be for data this would then hide.
+    #[inline(always)]
+    fn took(&mut self, n: usize, short: bool) {
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        {
+            self.left = match n {
+                0 => 0,
+                n => self.left.saturating_sub(n as u32),
+            };
+            if self.left > 0 {
+                // It stopped before the end of what is there.
+                return;
+            }
+        }
+        let _ = n;
+        if short {
+            self.dry = !self.stops_short;
+        }
+    }
+
     /// `waker` waits to read, for operation `op`, which is in the list
     /// once, with the waker of its latest poll. `at`: the operation's
     /// place so far ([`EOp::Ready::at`]). The index of its entry from now
@@ -645,6 +760,8 @@ unsafe fn run_blocking(io: Io) -> i32 {
             retry(|| libc::openat(libc::AT_FDCWD, path, flags, mode) as isize)
         }
         Io::OpenBeneath { dir, path, how } => retry(|| sys::open_beneath(dir, path, &*how)),
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        Io::Blocking { job } => (*job).run(),
         // Only a ring is probed (sandbox::seal).
         #[cfg(target_os = "linux")]
         Io::Probe { .. } => -libc::ENOSYS,
@@ -702,6 +819,11 @@ pub(crate) struct Readiness<P: Poller> {
     /// receive met after them, if any (see `sys::take_recv_error`). Apart
     /// from the operations, which every stream has, so that they stay small.
     ahead: HashMap<usize, VecDeque<Ahead>>,
+    /// Registrations the next wait makes ([`Poller::WATCHES_LATER`]): the
+    /// token, and whether it is for writing. One whose descriptor was closed
+    /// meanwhile is passed over.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    unwatched: Vec<(u64, bool)>,
     /// Busy datagram sockets (descriptor, generation) to take out of the
     /// poller's set once no task waits on them (see [`QUIET_AFTER`]).
     quieting: Vec<(RawFd, u32)>,
@@ -734,7 +856,10 @@ impl<P: Poller> Readiness<P> {
     pub(crate) fn new(pool: Rc<BufPool>) -> io::Result<Self> {
         let poller = P::new()?;
         let wake = poller.waker()?;
-        let completions = Completions::new()?;
+        let completions = match P::WAKES_WITHOUT_DRAIN {
+            true => Completions::ringing(wake.clone()),
+            false => Completions::new()?,
+        };
         let driver = Self {
             poller,
             pool,
@@ -749,12 +874,16 @@ impl<P: Poller> Readiness<P> {
             blocking: 0,
             busy: HashMap::new(),
             ahead: HashMap::new(),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            unwatched: Vec::new(),
             quieting: Vec::new(),
             graveyard: Vec::new(),
             #[cfg(any(target_os = "macos", giong_inject_enobufs))]
             retries: nobufs::Retries::default(),
         };
-        driver.poller.watch(driver.completions.fd(), DONE)?;
+        if let Some(fd) = driver.completions.fd() {
+            driver.poller.watch(fd, DONE)?;
+        }
         Ok(driver)
     }
 
@@ -797,14 +926,12 @@ impl<P: Poller> Readiness<P> {
     #[cold]
     #[inline(never)]
     fn register_new_for(&mut self, fd: RawFd, io: &Io) -> Result<(), i32> {
-        #[cfg(target_os = "linux")]
         if let Io::Connect {
             nonblocking: true, ..
         } = *io
         {
             return self.register_unconnected(fd);
         }
-        let _ = io;
         self.register_new(fd)
     }
 
@@ -818,17 +945,27 @@ impl<P: Poller> Readiness<P> {
         match self.fds.get(i) {
             Some(Some(Slot::Pollable(_))) => return Ok(()),
             // Made non-blocking where it was made.
-            #[cfg(target_os = "linux")]
             Some(Some(Slot::NonBlocking)) => {}
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Some(Some(Slot::Refused)) => return self.add::<false>(i, fd, false),
             _ => set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?,
         }
-        self.add(i, fd, false)
+        self.add::<true>(i, fd, false)
+    }
+
+    /// [`register`](Self::register) for a pipe or a socket used as a file:
+    /// in the poller's set, for both directions, when this returns.
+    fn register_now(&mut self, i: usize, fd: RawFd) -> Result<(), i32> {
+        if !P::WATCHES_LATER {
+            return self.register(fd);
+        }
+        set_nonblocking(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
+        self.add::<false>(i, fd, false)
     }
 
     /// [`register`](Self::register) for a socket made non-blocking where it
     /// was made, which has not begun to connect (see `Io::Connect`): no
     /// mode to set, and nothing can have been received on it.
-    #[cfg(target_os = "linux")]
     #[inline]
     fn register_unconnected(&mut self, fd: RawFd) -> Result<(), i32> {
         let Ok(i) = usize::try_from(fd) else {
@@ -841,17 +978,31 @@ impl<P: Poller> Readiness<P> {
         // which clears `dry`: the first receive (a client's answer, mostly
         // not there yet) waits for that instead of a `recv` that finds
         // nothing.
-        self.add(i, fd, true)
+        self.add::<true>(i, fd, true)
     }
 
     /// Adds `fd` (number `i`), not registered yet and non-blocking, to the
-    /// poller's set.
+    /// poller's set: now, or with `LATER` by the next wait if the poller can
+    /// ([`Poller::WATCHES_LATER`]).
     #[inline(always)]
-    fn add(&mut self, i: usize, fd: RawFd, dry: bool) -> Result<(), i32> {
+    fn add<const LATER: bool>(&mut self, i: usize, fd: RawFd, dry: bool) -> Result<(), i32> {
         let gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
-        self.poller
-            .register(fd, (u64::from(gen) << 32) | u64::from(fd as u32))?;
+        let token = (u64::from(gen) << 32) | u64::from(fd as u32);
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        let later = LATER && P::WATCHES_LATER;
+        #[cfg(not(any(target_os = "macos", giong_libkqueue)))]
+        let later = false;
+        if !later {
+            self.poller.register(fd, token)?;
+        }
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        let writing = if later {
+            self.unwatched.push((token, false));
+            Writing::Off
+        } else {
+            Writing::Always
+        };
         let slot = Slot::Pollable(Registration {
             gen,
             readers: Readers::default(),
@@ -861,10 +1012,15 @@ impl<P: Poller> Readiness<P> {
             datagrams: 0,
             dry,
             stops_short: false,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            writing,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            left: 0,
+            #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+            named_pipe: false,
         });
         match self.fds.get_mut(i) {
             // The mark holds nothing to drop: no call to drop it.
-            #[cfg(target_os = "linux")]
             Some(old @ Some(Slot::NonBlocking)) => {
                 mem::forget(old.replace(slot));
                 self.pollable += 1;
@@ -907,7 +1063,11 @@ impl<P: Poller> Readiness<P> {
             Some(sys::mode::S_IFIFO) => fd > 2,
             _ => false,
         };
-        if streams && self.register(fd).is_ok() {
+        if streams && self.register_now(i, fd).is_ok() {
+            #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(i) {
+                reg.named_pipe = nobufs::is_named_pipe(fd);
+            }
             return true;
         }
         self.set_slot(i, Slot::Blocking);
@@ -917,7 +1077,6 @@ impl<P: Poller> Readiness<P> {
     /// Notes that socket `fd`, not registered yet, is non-blocking already
     /// (see `Driver::nonblocking_known`). A number this driver already
     /// knows otherwise is left as it is.
-    #[cfg(target_os = "linux")]
     pub(crate) fn nonblocking_known(&mut self, fd: RawFd) {
         let Ok(i) = usize::try_from(fd) else {
             return;
@@ -977,6 +1136,13 @@ impl<P: Poller> Readiness<P> {
         };
         if !reg.armed && !rearm(poller, reg, fd, waker) {
             return at;
+        }
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        if dir == Dir::Write && reg.writing == Writing::Off {
+            // Room that comes before the next wait is reported by it.
+            reg.writing = Writing::Once;
+            let token = (u64::from(reg.gen) << 32) | u64::from(fd as u32);
+            self.unwatched.push((token, true));
         }
         match dir {
             Dir::Read => reg.add_reader(op, waker, at) | LISTED,
@@ -1155,9 +1321,9 @@ impl<P: Poller> Readiness<P> {
                     // Before anything else of the driver runs: an event in
                     // between would be for data this would then hide.
                     let short = (res > 0 && (res as u32) < len) || is_would_block(res);
-                    if short && short_is_empty {
+                    if (short || P::COUNTS_BYTES) && short_is_empty {
                         if let Some(reg) = reg.as_mut() {
-                            reg.dry = !reg.stops_short;
+                            reg.took(res.max(0) as usize, short);
                         }
                     }
                     (res, Dir::Read)
@@ -1325,6 +1491,8 @@ impl<P: Poller> Readiness<P> {
                     connecting,
                     at,
                 });
+                #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+                self.retry_named_pipe(key, io, waker);
                 Start::Submitted(key)
             }
         }
@@ -1342,6 +1510,8 @@ impl<P: Poller> Readiness<P> {
             }
             #[cfg(target_os = "linux")]
             Io::Probe { .. } => true,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Io::Blocking { .. } => true,
             Io::OpenAt { .. }
             | Io::OpenBeneath { .. }
             | Io::Statx { .. }
@@ -1448,7 +1618,9 @@ impl<P: Poller> Readiness<P> {
                     was = *at;
                 }
                 #[cfg(any(target_os = "macos", giong_inject_enobufs))]
-                self.retries.forget(key);
+                if !self.retry_named_pipe(key, &io, waker) {
+                    self.retries.forget(key);
+                }
                 let at = self.wait(fd, dir, waker, key as u32, was);
                 // Nearly always where it was (the first, or in its place).
                 if at != was {
@@ -1479,6 +1651,24 @@ impl<P: Poller> Readiness<P> {
         }
         self.retries.forget(key);
         false
+    }
+
+    /// Operation `key` is about to wait for readiness: on a named pipe
+    /// (`true`) it is tried again on the timer as well, whichever comes
+    /// first (see [`nobufs::is_named_pipe`]).
+    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+    #[inline(always)]
+    fn retry_named_pipe(&mut self, key: usize, io: &Io, waker: &Waker) -> bool {
+        let (Io::Read { fd, .. } | Io::Write { fd, .. }) = *io else {
+            return false;
+        };
+        match self.fds.get(fd as usize) {
+            Some(Some(Slot::Pollable(reg))) if reg.named_pipe => {
+                self.retries.schedule_beside_events(key, waker);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn cancel_op(
@@ -1557,7 +1747,7 @@ impl<P: Poller> Readiness<P> {
     /// Stream receive `key` can come back short with more data queued
     /// (kernel TLS stops at the end of each record): it is never taken for
     /// empty after a short receive (see [`recv_tcp`](Self::recv_tcp)).
-    /// Only epoll skips receives, so only Linux calls it.
+    /// Only kernel TLS calls it, so only Linux has it.
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_stops_short(&mut self, key: usize) {
         if let Some(EOp::Multi {
@@ -1579,7 +1769,7 @@ impl<P: Poller> Readiness<P> {
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_came_short(&mut self, fd: RawFd) {
         if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
-            reg.dry = !reg.stops_short;
+            reg.took(0, true);
         }
     }
 
@@ -1643,12 +1833,24 @@ impl<P: Poller> Readiness<P> {
             ACCEPT_CALLS.with(|calls| calls.set(calls.get() + 1));
             let res = retry(|| sys::accept(fd));
             if !is_would_block(res) {
+                #[cfg(any(target_os = "macos", giong_libkqueue))]
+                if P::COUNTS_CONNECTIONS && res >= 0 {
+                    // The last of those the listener's event counted: one
+                    // that came later raised an event of its own, which is
+                    // still to be reported.
+                    reg.dry = reg.left == 1;
+                    reg.left = reg.left.saturating_sub(1);
+                }
                 let outcome = Some(if res >= 0 { Ok((res, 0)) } else { Err(res) });
                 return self.received(key, fd, outcome, waker, false);
             }
             // Before anything else of the driver runs: an event in between
             // would be for a connection this would then hide.
             reg.dry = true;
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            {
+                reg.left = 0;
+            }
         }
         if !reg.armed && !rearm(poller, reg, fd, waker) {
             return MultiPoll::Pending;
@@ -1660,8 +1862,7 @@ impl<P: Poller> Readiness<P> {
     /// A TCP stream's receive: none when its last one showed the socket
     /// empty and no data has been reported since (see
     /// [`Registration::dry`]), which saves the `recv` that would find
-    /// nothing after every message. The epoll driver only (see
-    /// [`Poller::TELLS_STOPS_SHORT`]).
+    /// nothing after every message. See [`Poller::TELLS_STOPS_SHORT`].
     #[inline(always)]
     fn recv_tcp(&mut self, key: usize, fd: RawFd, waker: &Waker) -> MultiPoll {
         if let Some(Some(Slot::Pollable(reg))) = self.fds.get(fd as usize) {
@@ -1671,7 +1872,7 @@ impl<P: Poller> Readiness<P> {
             }
         }
         let (outcome, short) = match self.pool.next_free() {
-            None => (None, false),
+            None => return self.received(key, fd, None, waker, true),
             Some((bid, ptr, len)) => {
                 // SAFETY: `ptr` is a free pool buffer of `len` bytes.
                 let res = retry(|| unsafe { libc::recv(fd, ptr.cast(), len, libc::MSG_DONTWAIT) });
@@ -1685,9 +1886,13 @@ impl<P: Poller> Readiness<P> {
                 }
             }
         };
-        if short {
+        if short || P::COUNTS_BYTES {
             if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
-                reg.dry = !reg.stops_short;
+                let n = match outcome {
+                    Some(Ok((n, _))) => n as usize,
+                    _ => 0,
+                };
+                reg.took(n, short);
             }
         }
         self.received(key, fd, outcome, waker, true)
@@ -1725,7 +1930,26 @@ impl<P: Poller> Readiness<P> {
             self.disarm(key);
             return MultiPoll::Item(e);
         }
+        // Each task that serves a datagram asks for the next: the first that
+        // finds none has asked for all of them (`Registration::dry`, as for a
+        // listener).
+        if P::SKIPS_EMPTY_DATAGRAM {
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get(fd as usize) {
+                if reg.dry {
+                    self.wait_multi(fd, waker);
+                    return MultiPoll::Pending;
+                }
+            }
+        }
+        #[cfg(test)]
+        DATAGRAM_CALLS.with(|calls| calls.set(calls.get() + 1));
         let outcome = self.recvmsg_into_pool(key, fd, hdr);
+        if P::SKIPS_EMPTY_DATAGRAM && matches!(outcome, Some(Err(e)) if is_would_block(e)) {
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+                // Out of the poller's set, nothing would say more came.
+                reg.dry = reg.armed;
+            }
+        }
         // Not as the descriptor's one reader: single receives may wait on
         // a datagram socket beside this one.
         self.received(key, fd, outcome, waker, false)
@@ -2179,7 +2403,47 @@ impl<P: Poller> Readiness<P> {
 
     /// Waits for events; `None` waits without a time limit.
     fn wait_events(&mut self, timeout: Option<Duration>) -> usize {
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        if !self.unwatched.is_empty() {
+            let all = self.watch_unwatched();
+            // The next wait makes the others: soon.
+            let timeout = if all { timeout } else { Some(Duration::ZERO) };
+            return self.poller.wait(timeout);
+        }
         self.poller.wait(timeout)
+    }
+
+    /// Hands the registrations due to the poller, for the wait that
+    /// follows. `false` if some are left for the wait after that.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    #[inline(never)]
+    fn watch_unwatched(&mut self) -> bool {
+        let n = self.unwatched.len().min(WATCH_NEXT_MAX);
+        for (token, write) in self.unwatched.drain(..n) {
+            let fd = token as u32 as RawFd;
+            // Closed since, or taken out of the set, or another socket's
+            // number now: nothing to watch.
+            if let Some(Some(Slot::Pollable(reg))) = self.fds.get(fd as usize) {
+                if u64::from(reg.gen) == token >> 32 && (write || reg.armed) {
+                    self.poller.watch_next(fd, write, token);
+                }
+            }
+        }
+        self.unwatched.is_empty()
+    }
+
+    /// The poller could not register descriptor number `i` in a wait: the
+    /// tasks that wait for it try again, and the first to do so registers
+    /// it itself and gets the error, if there still is one.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    #[cold]
+    #[inline(never)]
+    fn watch_refused(&mut self, i: usize) {
+        if let Some(Slot::Pollable(mut reg)) = self.fds[i].replace(Slot::Refused) {
+            self.pollable -= 1;
+            reg.readers.wake();
+            wake_all(&mut reg.writers);
+        }
     }
 
     /// Wakes the tasks waiting for the descriptors in the first `n` events.
@@ -2204,8 +2468,17 @@ impl<P: Poller> Readiness<P> {
                     if reg.gen != gen {
                         continue;
                     }
+                    #[cfg(any(target_os = "macos", giong_libkqueue))]
+                    if self.poller.refused(i) {
+                        self.watch_refused(fd);
+                        continue;
+                    }
                     if readable {
                         reg.dry = false;
+                        #[cfg(any(target_os = "macos", giong_libkqueue))]
+                        {
+                            reg.left = self.poller.readable(i);
+                        }
                         if P::TELLS_STOPS_SHORT && !reg.stops_short && self.poller.stops_short(i) {
                             reg.stops_short = true;
                         }
@@ -2214,6 +2487,10 @@ impl<P: Poller> Readiness<P> {
                     // Nearly every event of a stream says "writable" (an
                     // edge reports all the readiness there is), and nearly
                     // always no task waits to write.
+                    #[cfg(any(target_os = "macos", giong_libkqueue))]
+                    if writable && reg.writing == Writing::Once {
+                        reg.writing = Writing::Off;
+                    }
                     if writable && !reg.writers.is_empty() {
                         wake_all(&mut reg.writers);
                     }
@@ -2302,8 +2579,8 @@ impl<P: Poller> Readiness<P> {
     /// caller leaks the driver's memory rather than free what the thread may
     /// write to.
     ///
-    /// Waits for their bell alone. The poller also reports the worker's own
-    /// bell, rung by any thread, for as long as nobody resets it: with a
+    /// Waits for their results alone. The poller also reports the worker's
+    /// own bell, rung by any thread, for as long as nobody resets it: with a
     /// wake-up pending every wait was over at once, and the second lasted
     /// microseconds.
     pub(crate) fn shutdown(&mut self) -> bool {
@@ -2325,7 +2602,7 @@ impl<P: Poller> Readiness<P> {
             } else if quiet == 100 {
                 return false;
             }
-            self.completions.wait(10);
+            self.completions.wait(Duration::from_millis(10));
             quiet += 1;
         }
     }
@@ -2459,8 +2736,22 @@ pub(super) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 thread_local! {
     /// The `accept` calls this thread's driver made, for the tests.
     static ACCEPT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The receives of [`Readiness::poll_datagram`] on this thread.
+    static DATAGRAM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The receives into a caller's buffer (`Io::Recv`) it made.
     static RECV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many more times [`rearm`] fails on this thread, as when the
+    /// system has no memory for it.
+    static REARMS_REFUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn refuse_rearm() -> bool {
+    REARMS_REFUSED.with(|left| {
+        let refuse = left.get() > 0;
+        left.set(left.get().saturating_sub(1));
+        refuse
+    })
 }
 
 #[cfg(test)]
@@ -2471,6 +2762,13 @@ mod tests {
     type Platform = super::super::epoll::Epoll;
     #[cfg(all(not(target_os = "linux"), any(target_os = "macos", giong_libkqueue)))]
     type Platform = super::super::kqueue::Kqueue;
+
+    /// The platform's readiness driver, through the runtime.
+    const READINESS: crate::DriverKind = if cfg!(target_os = "macos") {
+        crate::DriverKind::Kqueue
+    } else {
+        crate::DriverKind::Epoll
+    };
 
     /// A blocking job that finishes while its worker takes the results
     /// rings the bell after the results are gone. The next wait sees the
@@ -2496,34 +2794,43 @@ mod tests {
         );
     }
 
-    /// The wait for the blocking threads takes such a ring back first, or
-    /// it would not wait.
+    /// The wait at the end of a runtime ends with a result, and not with a
+    /// ring that came without one, whichever bell the results ring.
     #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot poll the bell")]
-    fn a_wait_takes_back_a_ring_whose_result_is_gone() {
-        let done = Completions::new().unwrap();
-        let rung = || {
-            let mut bell = libc::pollfd {
-                fd: done.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one initialized `pollfd`, of a descriptor `done` keeps
-            // open.
-            unsafe { libc::poll(&mut bell, 1, 0) == 1 }
-        };
-        done.ring();
-        assert!(rung());
-        done.wait(1);
-        assert!(!rung());
-        // One with a result stays, and ends the wait.
-        done.push(7, 1);
-        done.wait(60_000);
-        assert!(rung());
-        let mut taken = Vec::new();
-        done.take(&mut taken);
-        assert_eq!(taken, [(7, 1)]);
-        assert!(!rung());
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait or kevent")]
+    fn only_a_result_ends_the_wait_for_the_blocking_threads() {
+        let driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        for done in [
+            Completions::new().unwrap(),
+            Completions::ringing(driver.waker()),
+        ] {
+            done.ring();
+            let limit = Duration::from_millis(20);
+            // A wait may end early, but not every time.
+            let lasted = (0..5).any(|_| {
+                let start = std::time::Instant::now();
+                done.wait(limit);
+                start.elapsed() >= limit
+            });
+            assert!(lasted, "a ring without a result ends the wait");
+
+            let start = std::time::Instant::now();
+            let jobs = done.clone();
+            let job = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                jobs.push(7, 1);
+            });
+            while !done.any() {
+                done.wait(Duration::from_secs(60));
+            }
+            // One that is there already ends it, too.
+            done.wait(Duration::from_secs(60));
+            assert!(start.elapsed() < Duration::from_secs(50));
+            job.join().unwrap();
+            let mut taken = Vec::new();
+            done.take(&mut taken);
+            assert_eq!(taken, [(7, 1)]);
+        }
     }
 
     /// The end of a runtime waits for the blocking threads, which report one
@@ -2551,7 +2858,6 @@ mod tests {
 
     /// A connected loopback pair: the driver's side, non-blocking, and its
     /// blocking peer.
-    #[cfg(target_os = "linux")]
     fn stream_pair() -> (std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2645,9 +2951,13 @@ mod tests {
     /// What the lists' tags cost: nothing, for a descriptor or an operation
     /// (an idle connection has one of each).
     #[test]
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     fn a_waiters_operation_is_kept_without_more_memory() {
-        assert_eq!(mem::size_of::<Registration>(), 80);
+        // kqueue's count of what is there to take is in it, and saves the
+        // kernel a filter a socket.
+        let counts = cfg!(any(target_os = "macos", giong_libkqueue));
+        let size = if counts { 88 } else { 80 };
+        assert_eq!(mem::size_of::<Registration>(), size);
         assert_eq!(mem::size_of::<EOp>(), 40);
     }
 
@@ -2664,6 +2974,12 @@ mod tests {
         fn new() -> Self {
             Lists {
                 reg: Registration {
+                    #[cfg(any(target_os = "macos", giong_libkqueue))]
+                    writing: Writing::Always,
+                    #[cfg(any(target_os = "macos", giong_libkqueue))]
+                    left: 0,
+                    #[cfg(any(target_os = "macos", giong_inject_enobufs))]
+                    named_pipe: false,
                     gen: 0,
                     readers: Readers::default(),
                     first_reader: NO_OP,
@@ -2902,7 +3218,6 @@ mod tests {
     /// time; otherwise the operation has one entry in the descriptor's
     /// list (see [`Waiter`]).
     #[test]
-    #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
     fn a_wait_to_read_keeps_its_latest_waker_only() {
         use std::io::Write as _;
@@ -2954,7 +3269,6 @@ mod tests {
     /// A listener's `accept` asks the kernel once and then waits for the
     /// poller's word (`Readiness::accept_edge`): polled again with nothing
     /// there, it makes no system call.
-    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no listening sockets")]
     fn an_accept_that_found_no_connection_is_not_made_again_until_one_comes() {
@@ -2962,7 +3276,7 @@ mod tests {
         use std::task::Context;
 
         crate::runtime::Builder::new()
-            .driver(crate::DriverKind::Epoll)
+            .driver(READINESS)
             .block_on(async {
                 let listener = crate::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = listener.local_addr().unwrap();
@@ -2981,7 +3295,10 @@ mod tests {
                 assert_eq!(calls() - start, 1, "one call found the listener empty");
                 // Two connections come: the first accept after the event
                 // takes one, the next takes the other, the third finds
-                // nothing, and after that none is made.
+                // nothing, and after that none is made. macOS says how many
+                // there are, and saves the third, unless it counted the
+                // second before `accept` can take it: then one comes too
+                // early (see `Poller::COUNTS_CONNECTIONS`).
                 let clients = [
                     std::net::TcpStream::connect(addr).unwrap(),
                     std::net::TcpStream::connect(addr).unwrap(),
@@ -2993,9 +3310,12 @@ mod tests {
                         .expect("a connection that came later is accepted")
                         .unwrap();
                 }
-                assert_eq!(calls() - start, 3);
+                let told = u32::from(cfg!(target_os = "macos"));
+                let made = calls() - start;
+                assert!((3..=3 + told).contains(&made), "{made}");
                 poll_and_drop(100);
-                assert_eq!(calls() - start, 4);
+                let made = made + 1 - told;
+                assert_eq!(calls() - start, made);
                 // A connection that comes while nothing polls the listener
                 // is found by the next accept.
                 let late = std::net::TcpStream::connect(addr).unwrap();
@@ -3003,8 +3323,106 @@ mod tests {
                 let accepted =
                     crate::time::timeout(Duration::from_secs(10), listener.accept()).await;
                 accepted.expect("found after the wait").unwrap();
-                assert_eq!(calls() - start, 5);
+                assert_eq!(calls() - start, made + 1);
                 drop((clients, late));
+            })
+            .unwrap();
+    }
+
+    /// The same for the tasks that receive from one datagram socket: once
+    /// one of them has found nothing, none asks again until something
+    /// comes, an empty datagram too.
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    #[test]
+    fn a_datagram_receive_that_found_nothing_is_not_made_again_until_one_comes() {
+        use std::future::Future;
+        use std::task::Context;
+
+        crate::runtime::Builder::new()
+            .driver(crate::DriverKind::Kqueue)
+            .block_on(async {
+                let socket = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let calls = || DATAGRAM_CALLS.with(std::cell::Cell::get);
+                let poll_and_drop = |times: usize| {
+                    for _ in 0..times {
+                        let mut receive = std::pin::pin!(socket.recv_from());
+                        let mut cx = Context::from_waker(std::task::Waker::noop());
+                        assert!(receive.as_mut().poll(&mut cx).is_pending());
+                    }
+                };
+                // More than `QUIET_AFTER` rounds: it also leaves the
+                // poller's set and comes back.
+                for round in 0..200u32 {
+                    let start = calls();
+                    poll_and_drop(20);
+                    // Two when it has just left the set: only what was found
+                    // while in it counts.
+                    let made = calls() - start;
+                    assert!(made <= 2, "round {round}: {made}");
+                    let sent = match round % 3 {
+                        0 => &b"a datagram"[..],
+                        1 => &b""[..],
+                        _ => &[7; 1000][..],
+                    };
+                    from.send_to(sent, addr).unwrap();
+                    let got = crate::time::timeout(Duration::from_secs(10), socket.recv_from());
+                    let (got, _) = got.await.expect("what came is received").unwrap();
+                    assert_eq!(&got[..], sent, "round {round}");
+                }
+            })
+            .unwrap();
+    }
+
+    /// A busy datagram socket that has left the poller's set, and that the
+    /// system will not take back: no event says what comes, so a receive
+    /// that found nothing asks again each time, and gets it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no datagram sockets")]
+    fn a_datagram_comes_through_while_the_poller_refuses_its_socket() {
+        use std::future::Future;
+        use std::task::Context;
+
+        // The kqueue driver alone skips the receive (see
+        // `Poller::SKIPS_EMPTY_DATAGRAM`), also where it is built on Linux.
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        const DRIVER: crate::DriverKind = crate::DriverKind::Kqueue;
+        #[cfg(not(any(target_os = "macos", giong_libkqueue)))]
+        const DRIVER: crate::DriverKind = READINESS;
+        crate::runtime::Builder::new()
+            .driver(DRIVER)
+            .block_on(async {
+                let socket = crate::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                // Refusals from now on, and whether a receive met one: the
+                // socket was out of the set.
+                let refuse = |times| REARMS_REFUSED.with(|left| left.set(times));
+                let out_of_the_set = || {
+                    refuse(u32::MAX);
+                    let mut receive = std::pin::pin!(socket.recv_from());
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(receive.as_mut().poll(&mut cx).is_pending());
+                    REARMS_REFUSED.with(std::cell::Cell::get) < u32::MAX
+                };
+                // One datagram a turn: it leaves at the end of the turn that
+                // made it a busy one. (A receive that waits takes it back,
+                // so a fixed number would do only where none has to wait.)
+                let mut turns = 0;
+                while !out_of_the_set() {
+                    refuse(0);
+                    from.send_to(b"busy", addr).unwrap();
+                    socket.recv_from().await.unwrap();
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                    turns += 1;
+                    assert!(turns <= QUIET_AFTER, "the socket never left the set");
+                }
+                from.send_to(b"late", addr).unwrap();
+                let got = crate::time::timeout(Duration::from_secs(10), socket.recv_from()).await;
+                refuse(0);
+                let (got, _) = got.expect("what came is received").unwrap();
+                assert_eq!(&got[..], b"late");
             })
             .unwrap();
     }
@@ -3013,7 +3431,6 @@ mod tests {
     /// the socket may hold something: after a read that came back short,
     /// the next one waits for the poller's word, so a stream that reads a
     /// message, answers and reads again makes one receive a message.
-    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no listening sockets")]
     fn a_read_on_a_stream_found_empty_is_not_made_again_until_data_comes() {
@@ -3022,7 +3439,7 @@ mod tests {
         use std::task::Context;
 
         crate::runtime::Builder::new()
-            .driver(crate::DriverKind::Epoll)
+            .driver(READINESS)
             .block_on(async {
                 let listener = crate::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())?;
@@ -3059,5 +3476,89 @@ mod tests {
             })
             .unwrap()
             .unwrap();
+    }
+
+    /// A socket is not watched for writing unless an operation waits to
+    /// write: what the peer acknowledges wakes nobody. One that waits is
+    /// told when there is room, each time.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_socket_is_watched_for_writing_only_while_an_operation_waits_for_room() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let (mut sock, mut peer) = stream_pair();
+        let fd = sock.as_raw_fd();
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.register(fd).unwrap();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..10 {
+            sock.write_all(b"answer").unwrap();
+            peer.read_exact(&mut buf[..6]).unwrap();
+            // The acknowledgement comes at once on loopback.
+            assert_eq!(driver.wait_events(Some(Duration::from_millis(5))), 0);
+        }
+        for _ in 0..3 {
+            let mut sent = 0;
+            loop {
+                match sock.write(&buf) {
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let waker = std::task::Waker::noop();
+            let Start::Submitted(key) = driver.start(&Io::Writable { fd }, waker) else {
+                panic!("writable with no room");
+            };
+            // The kernel may still move what it took to the peer's side,
+            // which makes room too; reading it all makes sure of it.
+            while sent > 0 {
+                sent -= peer.read(&mut buf).unwrap();
+            }
+            while driver.poll_op(key, waker).is_pending() {
+                driver.park(Park::Wait(Some(Duration::from_secs(10))));
+            }
+        }
+        driver.forget(fd);
+    }
+
+    /// A registration the wait could not make wakes the tasks that count on
+    /// it, and the next operation meets the error itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_registration_that_fails_in_the_wait_wakes_who_waits() {
+        use std::os::fd::IntoRawFd as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (sock, _peer) = stream_pair();
+        // A number far from what the other tests of this process open.
+        // SAFETY: `sock` is open, and the copy is this test's own.
+        let fd = unsafe { libc::fcntl(sock.into_raw_fd(), libc::F_DUPFD, 900) };
+        assert!(fd >= 900, "{}", io::Error::last_os_error());
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.register(fd).unwrap();
+        let task = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(task.clone());
+        let io = Io::Readable { fd, alone: false };
+        let Start::Submitted(key) = driver.start(&io, &waker) else {
+            panic!("readable with nothing sent");
+        };
+        // Closed behind the driver's back.
+        // SAFETY: closes the copy, once.
+        unsafe { libc::close(fd) };
+        driver.park(Park::Wait(Some(Duration::from_secs(10))));
+        assert_eq!(task.0.load(Ordering::SeqCst), 1);
+        assert!(driver.poll_op(key, &waker).is_ready());
+        assert_eq!(driver.register(fd), Err(-libc::EBADF));
+        driver.forget(fd);
     }
 }

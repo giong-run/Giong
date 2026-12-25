@@ -25,11 +25,11 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::runtime::lock;
 
@@ -50,12 +50,36 @@ const STALL: Duration = Duration::from_millis(100);
 /// How long a thread waits for work before it ends.
 const IDLE: Duration = Duration::from_secs(10);
 
+/// How many threads that ran out of work look for more for [`LOOK`] before
+/// they sleep. A file operation whose data is cached takes less than one
+/// microsecond, and waking a thread for the next takes macOS five, of which
+/// the worker that asks pays two. epoll reads what is cached without a
+/// thread (`driver::read_cached`), so there a job is worth a wake-up.
+const LOOKERS: usize = if cfg!(target_os = "macos") { 2 } else { 0 };
+
+/// How long such a thread looks. It does only when the pool last ran dry for
+/// less than this, so that reads that come now and then cost no looking.
+const LOOK: Duration = Duration::from_micros(15);
+
+/// A thread looks only after a job shorter than this. A read of 4 KiB from
+/// the cache takes an M4 0.6 µs, one of 64 KiB takes 3, and a small file
+/// opened, read and closed 7: after the longer two the sleep is cheaper, and
+/// a look made them 16% and up to 35% slower, one task at a time.
+const SHORT: Duration = Duration::from_micros(2);
+
 type Job = Box<dyn FnOnce() + Send>;
 
 struct State {
     jobs: VecDeque<Job>,
     threads: usize,
+    /// Asleep, or told to wake up.
     idle: usize,
+    /// Awake with nothing to do, and looking for a job (see [`LOOKERS`]).
+    looking: usize,
+    /// When a thread last found no job, until one comes, and whether the
+    /// one before that came within [`LOOK`]. Kept where threads look only.
+    dry_since: Option<Instant>,
+    soon: bool,
     /// Jobs finished so far, so that the watcher can tell stuck threads
     /// from busy ones.
     done: u64,
@@ -66,32 +90,57 @@ struct State {
 struct Pool {
     state: Mutex<State>,
     work: Condvar,
+    /// Counts the jobs left to the threads that look, which watch it.
+    news: AtomicU32,
+    /// [`LOOKERS`] and [`SHORT`], but for tests.
+    lookers: usize,
+    short: Duration,
+}
+
+impl Pool {
+    const fn new(lookers: usize, short: Duration) -> Self {
+        Pool {
+            state: Mutex::new(State {
+                jobs: VecDeque::new(),
+                threads: 0,
+                idle: 0,
+                looking: 0,
+                dry_since: None,
+                soon: false,
+                done: 0,
+                watching: false,
+            }),
+            work: Condvar::new(),
+            news: AtomicU32::new(0),
+            lookers,
+            short,
+        }
+    }
 }
 
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        state: Mutex::new(State {
-            jobs: VecDeque::new(),
-            threads: 0,
-            idle: 0,
-            done: 0,
-            watching: false,
-        }),
-        work: Condvar::new(),
-    })
+    POOL.get_or_init(|| Pool::new(LOOKERS, SHORT))
 }
 
 /// Runs `job` on a blocking thread, or on the calling thread if no thread
 /// can be started and none exists.
 pub(super) fn spawn(job: Job) {
-    let pool = pool();
+    spawn_on(pool(), job);
+}
+
+fn spawn_on(pool: &'static Pool, job: Job) {
     let mut state = lock(&pool.state);
     state.jobs.push_back(job);
     // Each queued job needs a thread of its own. An idle thread is counted
     // as idle until it runs again, so jobs queued before it wakes up must not
-    // all count on it: one that blocks would hold up the rest.
-    if state.jobs.len() <= state.idle {
+    // all count on it: one that blocks would hold up the rest. The same goes
+    // for a thread that looks: it takes one job before it sleeps or blocks.
+    if state.jobs.len() <= state.looking {
+        pool.news.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if state.jobs.len() <= state.idle + state.looking {
         drop(state);
         pool.work.notify_one();
         return;
@@ -104,7 +153,7 @@ pub(super) fn spawn(job: Job) {
             drop(state);
             let started = crate::runtime::spawn_helper(
                 thread::Builder::new().name("giong-blocking-watch".into()),
-                || watch(self::pool()),
+                move || watch(pool),
             );
             if started.is_err() {
                 lock(&pool.state).watching = false;
@@ -139,15 +188,45 @@ fn start(pool: &'static Pool) -> bool {
 }
 
 fn work(pool: &'static Pool) {
+    let clock = || (pool.lookers > 0).then(Instant::now);
     let mut state = lock(&pool.state);
+    // When this thread last came for a job; none where threads do not look.
+    let mut now = clock();
+    // The last thing this thread did was a short job: it may look for more.
+    let mut look = false;
     loop {
         if let Some(job) = state.jobs.pop_front() {
+            if let (Some(now), Some(dry)) = (now, state.dry_since.take()) {
+                state.soon = now.saturating_duration_since(dry) < LOOK;
+            }
             drop(state);
             job();
+            let end = clock();
+            look = now
+                .zip(end)
+                .is_some_and(|(now, end)| end - now < pool.short);
+            now = end;
             state = lock(&pool.state);
             state.done += 1;
             continue;
         }
+        if state.dry_since.is_none() {
+            state.dry_since = now;
+        }
+        if look && state.soon && state.looking < pool.lookers {
+            look = false;
+            state.looking += 1;
+            // Read under the lock: a job that comes from here on changes it.
+            let seen = pool.news.load(Ordering::Relaxed);
+            drop(state);
+            look_for_news(pool, seen);
+            now = clock();
+            state = lock(&pool.state);
+            state.looking -= 1;
+            // Whatever ended the look, a job left to it is still there.
+            continue;
+        }
+        look = false;
         state.idle += 1;
         let (next, timeout) = pool
             .work
@@ -155,8 +234,25 @@ fn work(pool: &'static Pool) {
             .unwrap_or_else(|e| e.into_inner());
         state = next;
         state.idle -= 1;
+        now = clock();
         if timeout.timed_out() && state.jobs.is_empty() {
             state.threads -= 1;
+            return;
+        }
+    }
+}
+
+/// Returns once [`Pool::news`] is no longer `seen`, or after [`LOOK`].
+fn look_for_news(pool: &Pool, seen: u32) {
+    let start = Instant::now();
+    loop {
+        for _ in 0..32 {
+            if pool.news.load(Ordering::Relaxed) != seen {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() >= LOOK {
             return;
         }
     }
@@ -180,7 +276,7 @@ fn watch(pool: &'static Pool) {
             // a few jobs behind stuck ones wait one stall, not one each; at
             // most as many as run already, so that a long queue on a slow
             // but working disk grows the pool by doubling, not in one step.
-            let more = (state.jobs.len().saturating_sub(state.idle))
+            let more = (state.jobs.len().saturating_sub(state.idle + state.looking))
                 .min(state.threads.max(1))
                 .min(LIMIT.saturating_sub(state.threads));
             state.threads += more;
@@ -200,31 +296,84 @@ pub(super) struct Completions {
     /// Set while `done` is not empty, so the worker can check without the
     /// lock.
     any: AtomicBool,
-    /// Rung after a push; the worker watches it for readability.
-    bell: crate::sys::Bell,
+    /// Rung after a push that found `done` empty.
+    bell: Ring,
+    /// Set while the worker is in [`wait`](Self::wait); changed and read
+    /// under the lock of `done`.
+    waits: AtomicBool,
+    /// Notified after a push while `waits` is set.
+    reported: Condvar,
+}
+
+/// What wakes the worker for its results.
+#[cfg(unix)]
+enum Ring {
+    /// A bell of their own, which the worker watches for readability.
+    Bell(crate::sys::Bell),
+    /// The worker's own wake-up (see `Poller::WAKES_WITHOUT_DRAIN`).
+    Worker(super::WakeHandle),
 }
 
 #[cfg(unix)]
 impl Completions {
     pub(super) fn new() -> io::Result<Arc<Self>> {
-        let bell = crate::sys::Bell::new()?;
-        Ok(Arc::new(Self {
+        Ok(Self::with(Ring::Bell(crate::sys::Bell::new()?)))
+    }
+
+    /// Results that ring the worker's own wake-up.
+    pub(super) fn ringing(worker: super::WakeHandle) -> Arc<Self> {
+        Self::with(Ring::Worker(worker))
+    }
+
+    fn with(bell: Ring) -> Arc<Self> {
+        Arc::new(Self {
             done: Mutex::new(Vec::new()),
             any: AtomicBool::new(false),
             bell,
-        }))
+            waits: AtomicBool::new(false),
+            reported: Condvar::new(),
+        })
     }
 
-    pub(super) fn fd(&self) -> i32 {
-        self.bell.read_fd()
+    /// The descriptor for the worker to watch, if there is one.
+    pub(super) fn fd(&self) -> Option<i32> {
+        match &self.bell {
+            Ring::Bell(bell) => Some(bell.read_fd()),
+            Ring::Worker(_) => None,
+        }
+    }
+
+    fn ring_bell(&self) {
+        match &self.bell {
+            Ring::Bell(bell) => bell.ring(),
+            Ring::Worker(wake) => wake.ring(),
+        }
+    }
+
+    fn drain_bell(&self) {
+        if let Ring::Bell(bell) = &self.bell {
+            bell.drain();
+        }
     }
 
     /// Called on a blocking thread when the job for `key` is done.
     pub(super) fn push(&self, key: usize, res: i32) {
-        lock(&self.done).push((key, res));
-        self.any.store(true, Ordering::Release);
-        // The `Arc` keeps the bell open while any job can still call this.
-        self.bell.ring();
+        let mut done = lock(&self.done);
+        done.push((key, res));
+        // Set and cleared under the lock. Set already: the worker has not
+        // taken the results since, and whoever set it rings, so this one
+        // goes with them.
+        let rung = self.any.swap(true, Ordering::Release);
+        let waits = self.waits.load(Ordering::Relaxed);
+        drop(done);
+        if !rung {
+            // The `Arc` keeps the bell open while any job can still call
+            // this.
+            self.ring_bell();
+        }
+        if waits {
+            self.reported.notify_one();
+        }
     }
 
     /// `true` if results are waiting; no lock, no system call.
@@ -240,35 +389,33 @@ impl Completions {
     /// result: `any` already says it.
     pub(super) fn quiet(&self) {
         if !self.any() {
-            self.bell.drain();
+            self.drain_bell();
         }
     }
 
-    /// Blocks the thread until a job reports, `ms` milliseconds at most.
-    /// May end early: at a signal, or once at a ring whose result was taken.
-    pub(super) fn wait(&self, ms: i32) {
-        self.quiet();
-        let mut bell = libc::pollfd {
-            fd: self.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if !self.any() {
-            // SAFETY: one initialized `pollfd`, of a descriptor that `self`
-            // keeps open.
-            unsafe { libc::poll(&mut bell, 1, ms) };
+    /// Blocks the worker's thread until a result is there, `limit` at most;
+    /// it may end early. The end of a runtime waits here and not for the
+    /// bell: that one may be the worker's own, which any thread rings, and
+    /// one that was rung stays so until the worker takes it.
+    pub(super) fn wait(&self, limit: Duration) {
+        let done = lock(&self.done);
+        if done.is_empty() {
+            self.waits.store(true, Ordering::Relaxed);
+            let woken = self.reported.wait_timeout(done, limit);
+            let (_done, _) = woken.unwrap_or_else(|e| e.into_inner());
+            self.waits.store(false, Ordering::Relaxed);
         }
     }
 
     /// Rings the bell as a job does, with no result.
     #[cfg(test)]
     pub(super) fn ring(&self) {
-        self.bell.ring();
+        self.ring_bell();
     }
 
     /// Takes the waiting results, and resets the bell.
     pub(super) fn take(&self, into: &mut Vec<(usize, i32)>) {
-        self.bell.drain();
+        self.drain_bell();
         let mut done = lock(&self.done);
         self.any.store(false, Ordering::Relaxed);
         into.append(&mut done);
@@ -289,5 +436,51 @@ impl Cancel {
 
     pub(super) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// With threads that look for work before they sleep, every job runs,
+    /// whenever it comes, and none waits behind one that blocks.
+    #[test]
+    fn a_thread_that_looks_for_work_takes_every_job_left_to_it() {
+        static POOL: Pool = Pool::new(2, Duration::MAX);
+        let pool = &POOL;
+        let (tell, told) = mpsc::channel();
+        let rounds = if cfg!(miri) { 20 } else { 5_000 };
+        let mut seed = 0x2545_f491_u32;
+        for round in 0..rounds {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let jobs = 1 + seed as usize % 4;
+            // All of them hold their thread until all of them have started.
+            let started = Arc::new(std::sync::Barrier::new(jobs));
+            for _ in 0..jobs {
+                let (tell, started) = (tell.clone(), started.clone());
+                spawn_on(
+                    pool,
+                    Box::new(move || {
+                        started.wait();
+                        tell.send(()).unwrap();
+                    }),
+                );
+            }
+            for _ in 0..jobs {
+                told.recv_timeout(Duration::from_secs(20))
+                    .unwrap_or_else(|_| panic!("round {round}: a job was left behind"));
+            }
+            // Up to twice the time a thread looks.
+            let pause = Duration::from_nanos(u64::from(seed >> 8) % 30_000);
+            let start = Instant::now();
+            while start.elapsed() < pause {
+                std::hint::spin_loop();
+            }
+        }
+        assert!(lock(&pool.state).jobs.is_empty());
     }
 }
