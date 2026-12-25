@@ -1920,18 +1920,26 @@ impl Drop for StreamSocket {
 /// one buffer never waits here: the driver arms it without a buffer and
 /// submits it when one is free (`Uring::defer_recv`).
 pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, kind: RecvKind) -> bool {
-    if !driver.ensure_recv_buffer(kind) {
-        // The pool is exhausted. Reclaim buffers that hold unread data of
-        // other sockets ...
-        driver.evacuate();
+    if driver.ensure_recv_buffer(kind) {
+        return true;
     }
-    if !driver.ensure_recv_buffer(kind) {
-        // ... and if user code holds all the rest, wait for one to come back
-        // instead of spinning on ENOBUFS.
-        driver.pool().wait(cx.waker());
-        return false;
+    // The pool is exhausted. Reclaim buffers that hold unread data of
+    // other sockets ...
+    let unread = driver.evacuate();
+    if driver.ensure_recv_buffer(kind) {
+        return true;
     }
-    true
+    // ... and if user code holds all the rest, wait for one to come back
+    // instead of spinning on ENOBUFS.
+    driver.pool().wait(cx.waker());
+    if unread {
+        // Data that came in this turn is left alone until the next one, and
+        // if its readers never take it, no buffer comes back and no
+        // completion need come either: ask again then. A turn that brings
+        // no new data leaves none behind, so this ends.
+        cx.waker().wake_by_ref();
+    }
+    false
 }
 
 // -------------------------------------------------------------------- listener
