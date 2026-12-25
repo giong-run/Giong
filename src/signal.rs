@@ -439,6 +439,10 @@ mod tests {
                 .is_pending());
         }
         assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        // The last one names the listener that holds it: it goes too.
+        let none = &mut Context::from_waker(Waker::noop());
+        assert!(signals.poll_recv(none).is_pending());
+        assert_eq!(count.0.load(Ordering::SeqCst), 3);
     }
 
     /// A storm of one signal fills the pipe while the dispatcher is busy:
