@@ -11,6 +11,8 @@
 
 #![cfg(target_os = "linux")]
 
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::process::Command;
 
 use giong::error::{self, Code};
@@ -53,6 +55,7 @@ fn child() {
     };
     match case.as_str() {
         "none" => case_none(),
+        "no_network" => case_no_network(),
         "read_only_no_network" => case_read_only_no_network(),
         "read_write" => case_read_write(),
         "audit" => case_audit(),
@@ -188,6 +191,8 @@ async fn round_trip(a: &giong::net::TcpStream, b: &giong::net::TcpStream) {
 }
 
 fn case_none() {
+    // Empty where no cgroup file system is mounted.
+    let cgroup = std::fs::read("/proc/self/cgroup").unwrap();
     giong::Builder::new()
         .sandbox(Sandbox::best_effort())
         .block_on(async {
@@ -211,6 +216,22 @@ fn case_none() {
             assert!(refused(&e), "{e}");
             let e = std::fs::remove_file("/giong-seal-test-missing").unwrap_err();
             assert!(refused(&e), "{e}");
+            // What giong-http's memory guard reads opens its way, for each
+            // who asks whole from its start (its own tests ask for the
+            // cgroups' files), and nothing else does.
+            for _ in 0..2 {
+                let read = |path| {
+                    let mut text = vec![0; 4096];
+                    let file = giong::observe::memory_file(Path::new(path)).unwrap();
+                    let n = file.read_at(&mut text, 0).unwrap();
+                    text.truncate(n);
+                    text
+                };
+                assert_eq!(read("/proc/self/cgroup"), cgroup);
+                assert!(read("/proc/meminfo").starts_with(b"MemTotal:"));
+            }
+            let e = giong::observe::memory_file(Path::new("/proc/version")).unwrap_err();
+            assert!(refused(&e), "{e}");
             if landlock {
                 // The runtime's own figures stay readable.
                 assert!(std::fs::read_to_string("/proc/self/status").is_ok());
@@ -231,6 +252,17 @@ fn case_none() {
             // Sealing again proves again.
             let again = giong::sandbox::seal().await.unwrap();
             assert_eq!(state(&again, Layer::SelfProof), LayerState::Applied);
+        })
+        .unwrap();
+}
+
+fn case_no_network() {
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort().network(Network::None))
+        .block_on(async {
+            check_sealed(&giong::sandbox::seal().await.unwrap());
+            std::fs::File::open("/proc/meminfo").unwrap_err();
+            giong::observe::memory_file(Path::new("/proc/meminfo")).unwrap();
         })
         .unwrap();
 }
@@ -337,6 +369,11 @@ fn case_require() {
 #[test]
 fn sealing_refuses_exec_files_and_raw_sockets_and_proves_it() {
     run_case("none", &[]);
+}
+
+#[test]
+fn sealing_with_no_network_and_no_files_keeps_the_memory_figures() {
+    run_case("no_network", &[]);
 }
 
 #[test]

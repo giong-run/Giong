@@ -23,7 +23,9 @@
 //! at most every 50 ms in the whole process ([`Limits`]), and the default
 //! reserve and the default budget for requests (`budget::auto_limit`) go by
 //! what it is then. The files are opened once, when the first server starts,
-//! and kept: a sandbox sealed after that does not hide them.
+//! and kept, so a sandbox sealed after that does not hide them; one sealed
+//! before keeps them open for a server that starts later
+//! ([`giong::observe::memory_file`]).
 //!
 //! macOS has no cgroups: what is left there is what the machine has, its
 //! free and inactive pages (the kernel's `host_statistics64`), the figure
@@ -35,7 +37,7 @@
 //! caps memory), that limit minus what the process or the job has committed.
 
 use std::cell::RefCell;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -45,6 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use giong::observe::memory_file;
 
 /// The smallest default reserve.
 const MIN_RESERVE: u64 = 16 << 20;
@@ -124,7 +128,7 @@ impl Limits {
     fn get() -> &'static Self {
         static LIMITS: OnceLock<Limits> = OnceLock::new();
         LIMITS.get_or_init(|| {
-            let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let own = read_text("/proc/self/cgroup").unwrap_or_default();
             Self::open(Path::new("/sys/fs/cgroup"), &own)
         })
     }
@@ -155,7 +159,7 @@ impl Limits {
             loop {
                 let limits: Vec<LimitFile> = files
                     .iter()
-                    .filter_map(|name| File::open(dir.join(name)).ok())
+                    .filter_map(|name| memory_file(&dir.join(name)).ok())
                     .map(|file| LimitFile {
                         file,
                         last: AtomicU64::new(NONE),
@@ -228,7 +232,8 @@ impl Limits {
 
 /// Opens what [`low`] with this `reserve` and [`limit`] read, unless that was
 /// done: a server calls it as it starts, since a sandbox sealed later
-/// ([`giong::sandbox::seal`]) can refuse to open files.
+/// ([`giong::sandbox::seal`]) can refuse to open files, and has only one
+/// descriptor of each for all workers to share.
 pub(crate) fn open(reserve: u64) {
     let limits = Limits::get();
     if reserve != 0 {
@@ -269,7 +274,7 @@ fn auto_reserve(limit: Option<u64>) -> u64 {
 fn machine_total() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let text = fs::read_to_string("/proc/meminfo").ok()?;
+        let text = read_text("/proc/meminfo")?;
         field(&text, "MemTotal:").map(|kib| kib * 1024)
     }
     #[cfg(target_os = "macos")]
@@ -303,7 +308,8 @@ struct Watch {
 }
 
 /// The files that say what a cgroup uses. Kept open, by each worker for
-/// itself: the kernel reads a file for one thread at a time.
+/// itself: the kernel reads a file for one thread at a time. (A server
+/// started in a sealed sandbox shares them between its workers.)
 struct Usage {
     /// The cgroup's place in [`Limits::levels`].
     at: usize,
@@ -321,8 +327,8 @@ impl Usage {
         };
         Some(Self {
             at,
-            usage: File::open(level.dir.join(usage)).ok()?,
-            stat: File::open(level.dir.join("memory.stat")).ok(),
+            usage: memory_file(&level.dir.join(usage)).ok()?,
+            stat: memory_file(&level.dir.join("memory.stat")).ok(),
         })
     }
 }
@@ -392,7 +398,7 @@ impl Watch {
             limits,
             usage: Usage::open(limits, at),
             #[cfg(target_os = "linux")]
-            meminfo: File::open("/proc/meminfo").ok(),
+            meminfo: memory_file(Path::new("/proc/meminfo")).ok(),
             buf: Vec::with_capacity(8 * 1024),
         }
     }
@@ -420,7 +426,8 @@ impl Watch {
         }
         let files = self.usage.as_ref()?;
         let usage = read_all(&files.usage, &mut self.buf).ok()?;
-        let usage: u64 = std::str::from_utf8(usage).ok()?.trim().parse().ok()?;
+        let usage = std::str::from_utf8(usage).ok()?.lines().next()?;
+        let usage: u64 = usage.trim().parse().ok()?;
         // Far from the limit even counting the page cache: no need to read
         // what of it the kernel could reclaim.
         if limit.saturating_sub(usage) / 2 >= reserve {
@@ -627,8 +634,17 @@ mod win {
     }
 }
 
+/// The whole of a small `/proc` file.
+fn read_text(path: &str) -> Option<String> {
+    let mut text = Vec::new();
+    read_all(&memory_file(Path::new(path)).ok()?, &mut text).ok()?;
+    String::from_utf8(text).ok()
+}
+
 /// The whole of a small file kept open (a cgroup or `/proc` file, which
-/// is generated on each read from offset 0).
+/// is generated on each read from offset 0). If workers share it (see
+/// [`memory_file`]), the last read, which finds the end, can get the end of a
+/// longer text made for another worker since: go by the first lines.
 fn read_all<'a>(file: &File, buf: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
     buf.clear();
     loop {
@@ -681,6 +697,8 @@ fn field(meminfo: &str, name: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use std::sync::Mutex;
 
@@ -931,6 +949,61 @@ mod tests {
         root.write("pod", "memory.max", &mib(210));
         limits.read();
         assert_eq!(watch.cgroup_free(16 << 20), Some(10 << 20));
+    }
+
+    /// `giong::sandbox::seal` keeps every file open that a server opens, for
+    /// one that starts after it. A sealed process stays sealed, so the test
+    /// runs itself again in a child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seal_keeps_the_files_a_server_opens() {
+        use std::os::unix::fs::MetadataExt;
+
+        use giong::sandbox::{self, Sandbox};
+        const CHILD: &str = "GIONG_HTTP_TEST_SEALED_FILES_CHILD";
+        const NAME: &str = "memory::tests::a_seal_keeps_the_files_a_server_opens";
+        if std::env::var_os(CHILD).is_none() {
+            // LeakSanitizer attaches with ptrace, which a seal refuses.
+            let asan = std::env::var("ASAN_OPTIONS").unwrap_or_default();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("ASAN_OPTIONS", format!("{asan} detect_leaks=0"))
+                .env_remove("GIONG_SANDBOX")
+                .output()
+                .unwrap();
+            let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && ran, "{err}");
+            return;
+        }
+        // The files of each cgroup that open, by inode.
+        let open = |limits: &'static Limits| {
+            let ino = |file: &File| file.metadata().unwrap().ino();
+            let levels = limits.levels.iter().enumerate().map(|(at, level)| {
+                let usage = Usage::open(limits, at);
+                let usage = usage.map(|files| (ino(&files.usage), files.stat.as_ref().map(ino)));
+                let limits: Vec<_> = level.limits.iter().map(|limit| ino(&limit.file)).collect();
+                (level.dir.clone(), limits, usage)
+            });
+            let machine = Watch::open(limits).machine_free().is_some();
+            (levels.collect::<Vec<_>>(), machine, machine_total())
+        };
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let limits = Limits::open(Path::new("/sys/fs/cgroup"), &own);
+        let before = open(Box::leak(Box::new(limits)));
+        giong::Builder::new()
+            .sandbox(Sandbox::best_effort())
+            .block_on(async {
+                sandbox::seal().await.unwrap();
+                File::open("/proc/meminfo").unwrap_err();
+                // Twice, for two workers.
+                for _ in 0..2 {
+                    assert_eq!(open(Limits::get()), before);
+                }
+            })
+            .unwrap();
+        assert!(before.1 && before.2.is_some(), "{before:?}");
     }
 
     /// A server opens what its accepts read as it starts, unless it has no
