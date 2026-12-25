@@ -51,6 +51,10 @@ wait for the event, count instead of timing, or hold the port. A test that asser
 something only a machine with time to spare can give uses the witness in
 giong-http/tests/support/pauses.rs.
 
+Not the test's fault: AddrInUse for port 0 in weathers other than `ports`. The runs of tests
+that connect can end more connections in a minute than there are ports, and each keeps its
+port that long (TIME_WAIT). CI limits how many do: sysctl net.ipv4.tcp_max_tw_buckets=4096.
+
 What it does not find: a failure that needs another kernel, another system or
 ThreadSanitizer, and an old test that a change to the code makes flaky. The merge queue
 still runs everything.
