@@ -2929,11 +2929,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Wakes the writers that a raised MAX_DATA lets go on. One held back by
+    /// its stream's own limit waits for that: woken, it could only wait
+    /// again, and would take the peer to read a stream that it does not.
     fn wake_writers(&mut self) {
+        let writes = |s: &Send| !s.fin && s.reset.is_none() && s.credit() > 0;
         let ids: Vec<_> = self
             .streams
             .iter()
-            .filter(|(_, s)| s.send.as_ref().is_some_and(|s| !s.fin && s.reset.is_none()))
+            .filter(|(_, s)| s.send.as_ref().is_some_and(writes))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -6380,6 +6384,33 @@ mod tests {
         assert!(p.client.send_done(b));
         assert!(p.client.flushed());
         assert!(events(&mut p.client).contains(&Event::Writable(b)));
+    }
+
+    /// A connection's window grows for all its streams; a writer that its
+    /// stream's own limit holds back would be woken to wait again.
+    #[test]
+    fn a_raised_connection_window_wakes_no_writer_its_stream_holds_back() {
+        let mut p = pair(Config {
+            stream_window: 1000,
+            conn_window: 2000,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let full = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(full, Bytes::from(vec![1; 1000])));
+        let read = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(read, Bytes::from(vec![1; 600])));
+        p.run(|_, _| {});
+        assert_eq!(p.client.stream_credit(full), Some(0));
+        events(&mut p.client);
+        let before = p.client.flow.credit();
+        while p.server.accept_stream().is_some() {}
+        assert_eq!(p.server.read_chunk(read).unwrap().len(), 600);
+        p.run(|_, _| {});
+        assert!(p.client.flow.credit() > before);
+        let events = events(&mut p.client);
+        assert!(events.contains(&Event::Writable(read)), "{events:?}");
+        assert!(!events.contains(&Event::Writable(full)), "{events:?}");
     }
 
     #[test]
