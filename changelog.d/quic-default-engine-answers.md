@@ -48,3 +48,5 @@
 - **giong-quic**: `Connection::accept_bi` and `accept_uni` hand over the streams that came before
   the peer closed the connection or went silent, and only then report its end. A peer that
   waited until its stream was acknowledged and then closed could have the whole stream lost.
+- **giong-quic**: an endpoint keeps at most 64 send buffers for reuse, on the default engine. It
+  kept as many as its busiest moment had needed (4.6 MB after 1 MiB each to 200 connections).

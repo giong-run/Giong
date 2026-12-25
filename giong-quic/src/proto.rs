@@ -158,6 +158,9 @@ struct Conn {
     resets: Vec<Waker>,
 }
 
+/// Send buffers kept for reuse once their send is done; more are freed.
+const SPARE_MAX: usize = 64;
+
 /// Moves a peer may make without an answer from where it went.
 const MOVES_UNPROVEN: u32 = 8;
 /// How long each counts.
@@ -1283,7 +1286,10 @@ async fn send(sh: Rc<Shared>, s: Send) {
     }
     // Other send errors are losses, which QUIC recovers from.
     v.clear();
-    sh.st.borrow_mut().spare.push(v);
+    let spare = &mut sh.st.borrow_mut().spare;
+    if spare.len() < SPARE_MAX {
+        spare.push(v);
+    }
 }
 
 pub(crate) fn bind(
