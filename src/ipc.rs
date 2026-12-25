@@ -936,8 +936,9 @@ pub async fn connect<P: AsRef<Path>>(path: P, capacity: usize) -> io::Result<(Se
             libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
         ))?;
     }
-    let base = map(mem.0, len)?;
     let efds = [eventfd()?, eventfd()?, eventfd()?, eventfd()?];
+    // After everything that can fail: `Shared` unmaps it.
+    let base = map(mem.0, len)?;
     let shared = Shared {
         base,
         len,

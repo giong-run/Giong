@@ -802,3 +802,70 @@ fn a_wait_cut_by_a_scope_deadline_leaves_the_channel_usable() {
         assert_eq!(&*msg, b"later");
     });
 }
+
+/// How many mappings of an IPC channel this process has.
+fn channel_mappings() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    maps.lines().filter(|l| l.contains("giong-ipc")).count()
+}
+
+/// The child half of the next test, alone in its process: the limit on open
+/// files is the whole process's.
+#[test]
+#[ignore = "run by a_connect_out_of_descriptors_unmaps_its_memory in a child process"]
+fn child_connects_out_of_descriptors() {
+    if std::env::var_os("GIONG_IPC_NO_DESCRIPTORS").is_none() {
+        return;
+    }
+    let path = SockPath::new();
+    giong::block_on(async {
+        let _listener = IpcListener::bind(&path.0, 4096).unwrap();
+        // Room for the socket and the memory, and for some of the eventfds.
+        for spare in 0..8u64 {
+            // SAFETY: opens a descriptor, whose number is the lowest free
+            // one, and closes it.
+            let next = unsafe {
+                let fd = libc::dup(0);
+                libc::close(fd);
+                fd as u64
+            };
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: valid pointers to a `rlimit`.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+                let low = libc::rlimit {
+                    rlim_cur: next + spare,
+                    ..lim
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &low), 0);
+            }
+            let res = timeout(Duration::from_millis(100), ipc::connect(&path.0, 4096)).await;
+            // SAFETY: as above.
+            unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0) };
+            println!("{spare} spare descriptors: {res:?}");
+            drop(res);
+            assert_eq!(channel_mappings(), 0, "with {spare} spare descriptors");
+        }
+    });
+}
+
+#[test]
+fn a_connect_out_of_descriptors_unmaps_its_memory() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_connects_out_of_descriptors",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("GIONG_IPC_NO_DESCRIPTORS", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    // The case it is about came up: the eventfds, not the socket, failed.
+    assert!(text.contains("code: 24"), "{text}");
+}
