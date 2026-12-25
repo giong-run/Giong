@@ -12,7 +12,7 @@
 //! `main`, keeps them in this process. Children given `Stdio::inherit()` are
 //! unaffected: std duplicates the handle into an inheritable one for them.
 //!
-//! With `winproc`, `devsock` and `inotify`, one of the four modules of
+//! With `winproc`, `devsock`, `inotify` and `unixproc`, one of the five modules of
 //! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
 #![allow(unsafe_code)]
 

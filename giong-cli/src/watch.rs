@@ -46,6 +46,12 @@ pub const SETTLE: Duration = Duration::from_millis(120);
 /// a formatter's next write to come.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // events are Linux only
 pub const SETTLE_CLOSED: Duration = Duration::from_millis(30);
+/// The same when the caller gives a build up for a newer save
+/// ([`Watcher::hurry`], [`Watcher::saved_since`]): a build may then start
+/// before the last file of a "save all" is there. Not zero: a file written
+/// again within one tick of the file system's clock, to the same length,
+/// would look the same as before.
+pub const SETTLE_HURRY: Duration = Duration::from_millis(10);
 /// The longest a change waits for the files to settle.
 pub const MAX_SETTLE: Duration = Duration::from_secs(2);
 /// How often a wait for a change asks whether to give up
@@ -97,14 +103,27 @@ fn skips_dir(path: &Path, rel: Option<&Path>, ignore: &Ignore) -> bool {
 /// a path dependency, so it is part of the project around it.) Coding agents
 /// keep such checkouts inside the main one (`.claude/worktrees/<name>`).
 pub fn linked_worktree(dir: &Path) -> bool {
+    let folder = git_folder(dir);
+    let parent = folder.as_deref().and_then(Path::parent);
+    parent.is_some_and(|p| p.ends_with("worktrees"))
+}
+
+/// Whether `dir` is the top of a checkout that stands for itself: it has a
+/// `.git`, and not the one of a submodule, which belongs to the checkout
+/// around it.
+pub fn checkout_top(dir: &Path) -> bool {
+    let submodule = || {
+        let folder = git_folder(dir).filter(|_| !linked_worktree(dir));
+        folder.is_some_and(|f| f.components().any(|c| c.as_os_str() == "modules"))
+    };
+    dir.join(".git").exists() && !submodule()
+}
+
+/// The folder that the `.git` in `dir` names, when that is a file.
+fn git_folder(dir: &Path) -> Option<PathBuf> {
     let git = dir.join(".git");
-    git.is_file()
-        && fs::read_to_string(git).is_ok_and(|text| {
-            let folder = text.strip_prefix("gitdir:").map(|p| Path::new(p.trim()));
-            folder
-                .and_then(Path::parent)
-                .is_some_and(|p| p.ends_with("worktrees"))
-        })
+    let text = git.is_file().then(|| fs::read_to_string(git).ok())??;
+    Some(text.strip_prefix("gitdir:")?.trim().into())
 }
 
 /// Whether a file is not watched: an editor's swap or backup file, a SQLite
@@ -366,6 +385,10 @@ pub struct Watcher {
     #[cfg(target_os = "linux")]
     events: Option<Events>,
     notes: Vec<String>,
+    /// See [`Watcher::hurry`].
+    hurry: bool,
+    /// When [`Watcher::saved_since`] last looked at the files, polling.
+    looked: Instant,
 }
 
 impl Watcher {
@@ -380,6 +403,8 @@ impl Watcher {
             #[cfg(target_os = "linux")]
             events: None,
             notes: Vec::new(),
+            hurry: false,
+            looked: Instant::now(),
         };
         let poll = std::env::var("GIONG_DEV_WATCH").is_ok_and(|v| v == "poll");
         #[cfg(target_os = "linux")]
@@ -401,7 +426,43 @@ impl Watcher {
             #[cfg(target_os = "linux")]
             events: None,
             notes: Vec::new(),
+            hurry: false,
+            looked: Instant::now(),
         }
+    }
+
+    /// Whether the next change is told after a short quiet time
+    /// ([`SETTLE_HURRY`]) instead of once the files have settled: for a
+    /// caller that asks [`Watcher::saved_since`] while it builds.
+    pub fn hurry(&mut self, on: bool) {
+        self.hurry = on;
+    }
+
+    /// Whether a file was saved since the last change told, without telling
+    /// which: the next [`Watcher::look_now`] does. For a caller that builds.
+    /// `Cargo.lock` does not count, which cargo itself writes during a build.
+    /// Polling looks at the files once in [`POLL`], unless `now`.
+    pub fn saved_since(&mut self, now: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.events.is_some() {
+            if !self.read_events(Duration::ZERO) {
+                return false;
+            }
+            let files = self.scan();
+            return self.differs(&files);
+        }
+        if !now && self.looked.elapsed() < POLL {
+            return false;
+        }
+        let files = Snapshot::take(&self.roots);
+        self.looked = Instant::now();
+        self.differs(&files)
+    }
+
+    fn differs(&self, now: &Snapshot) -> bool {
+        now.changed_since(&self.seen)
+            .iter()
+            .any(|p| !p.file_name().is_some_and(|n| n == "Cargo.lock"))
     }
 
     /// The files as they were last seen.
@@ -409,9 +470,17 @@ impl Watcher {
         &self.seen
     }
 
-    /// Takes `snapshot` as seen: what differs from it is not a change.
-    pub fn set_seen(&mut self, snapshot: Snapshot) {
-        self.seen = snapshot;
+    /// Takes `Cargo.lock` as it is in `now` as seen, and nothing else.
+    pub fn set_lock_seen(&mut self, now: &Snapshot) {
+        let lock = |p: &PathBuf| p.file_name().is_some_and(|n| n == "Cargo.lock");
+        let seen = &mut self.seen.files;
+        seen.retain(|p, _| !lock(p));
+        seen.extend(
+            now.files
+                .iter()
+                .filter(|f| lock(f.0))
+                .map(|f| (f.0.clone(), *f.1)),
+        );
     }
 
     /// `events` or `polling`.
@@ -493,8 +562,9 @@ impl Watcher {
         let seen_at = Instant::now();
         let deadline = seen_at + MAX_SETTLE;
         let mut settled = now;
+        let quiet_time = if self.hurry { SETTLE_HURRY } else { SETTLE };
         loop {
-            std::thread::sleep(SETTLE);
+            std::thread::sleep(quiet_time);
             let again = Snapshot::take(&self.roots);
             let more = again.changed_since(&settled);
             let quiet = more.is_empty();
@@ -740,10 +810,10 @@ impl Watcher {
                 std::thread::sleep(SETTLE);
                 break;
             };
-            let quiet = if ev.writing.is_empty() {
-                SETTLE_CLOSED
-            } else {
-                SETTLE
+            let quiet = match (ev.writing.is_empty(), self.hurry) {
+                (true, true) => SETTLE_HURRY,
+                (true, false) => SETTLE_CLOSED,
+                (false, _) => SETTLE,
             };
             let until = (last + quiet).min(deadline);
             let now = Instant::now();
@@ -775,6 +845,17 @@ pub fn classify(changed: &[PathBuf]) -> Option<Change> {
         .iter()
         .all(|p| p.file_name().is_some_and(|n| n == ".env"));
     Some(if env_only { Change::Env } else { Change::Code })
+}
+
+/// Whether a change of the file at `path` can make cargo build dependencies,
+/// not only the project's own code.
+pub fn builds_dependencies(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        matches!(
+            n,
+            "Cargo.toml" | "Cargo.lock" | "config.toml" | "rust-toolchain" | "rust-toolchain.toml"
+        )
+    })
 }
 
 /// Whether a changed file at `path`, under `root`, can matter to a running
@@ -930,7 +1011,6 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Waits for the watcher's next change (10 s at most).
     /// A git worktree kept inside the project is another checkout: a save in
     /// it builds nothing here. A submodule is part of the project, wherever
     /// the project itself is kept.
@@ -960,6 +1040,43 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// While it builds, `giong dev` asks whether a file was saved: that does
+    /// not take the change away from the next look, cargo's own `Cargo.lock`
+    /// does not count, and nothing saved is no.
+    #[test]
+    fn a_save_during_a_build_is_noticed_and_still_told() {
+        let d = std::env::temp_dir().join(format!("giong-cli-saved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("src/lib.rs"), "").unwrap();
+        for new in [Watcher::new, Watcher::polling] {
+            let mut w = new(vec![d.clone()]);
+            let mode = w.mode();
+            w.hurry(true);
+            assert!(!w.saved_since(true), "{mode}");
+            fs::write(d.join("Cargo.lock"), format!("# {mode}")).unwrap();
+            assert!(!w.saved_since(true), "{mode}");
+            fs::write(d.join("src/lib.rs"), format!("// saved, {mode}")).unwrap();
+            assert!(w.saved_since(true), "{mode}");
+            let told = w.look_now(&mut || {}).expect("a change");
+            assert_eq!(
+                told.files,
+                [d.join("Cargo.lock"), d.join("src/lib.rs")],
+                "{mode}"
+            );
+            assert!(!w.saved_since(true), "{mode}");
+
+            // Told apart from a save beside it once a build wrote it.
+            fs::write(d.join("Cargo.lock"), format!("# {mode} again")).unwrap();
+            fs::write(d.join("src/lib.rs"), format!("// {mode} again")).unwrap();
+            w.set_lock_seen(&Snapshot::take(&w.roots));
+            let c = w.look_now(&mut || {}).expect("the save");
+            assert_eq!(c.files, [d.join("src/lib.rs")]);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Waits for the watcher's next change (10 s at most).
     fn next_change(w: &mut Watcher) -> Changes {
         let start = Instant::now();
         loop {

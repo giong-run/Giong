@@ -1438,6 +1438,288 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
 }
 
+/// A service that takes giong dev's sockets as giong does (the protocol is in
+/// the runtime's `src/net/inherit.rs`) and then goes on for two minutes after
+/// it was asked to end: a request or a stream that a client keeps open.
+#[cfg(unix)]
+const HOLDS_A_REQUEST: &str = r#"use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+extern "C" {
+    fn signal(signal: i32, handler: usize) -> usize;
+}
+static STOPPING: AtomicBool = AtomicBool::new(false);
+fn main() {
+    let ignore = 1;
+    unsafe { signal(15, ignore) };
+    let fd = |key: &str| -> i32 {
+        let v = std::env::var(key).unwrap();
+        v.split('=').next().unwrap().parse().unwrap()
+    };
+    let l = unsafe { std::net::TcpListener::from_raw_fd(fd("GIONG_DEV_LISTEN")) };
+    let mut ready = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd("GIONG_DEV_READY")) };
+    l.set_nonblocking(true).unwrap();
+    ready.write_all(b"\n").unwrap();
+    std::thread::spawn(move || {
+        let mut byte = [0u8];
+        if ready.read(&mut byte).unwrap_or(0) == 1 {
+            STOPPING.store(true, Ordering::SeqCst);
+            let _ = ready.write_all(b"d");
+            std::thread::sleep(Duration::from_secs(120));
+        }
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(5));
+        if STOPPING.load(Ordering::SeqCst) {
+            continue;
+        }
+        let Ok((mut s, _)) = l.accept() else { continue };
+        let _ = s.set_nonblocking(false);
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// A save that does not compile is told at once, though the build that served
+/// still finishes a request: `giong dev wait` used to stall for as long as
+/// that request, up to `--grace`, and `giong dev status` said `building`.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
+    if !has_command("dev")
+        || !toolchain("a_failed_build_is_told_while_the_old_one_still_finishes_a_request")
+    {
+        return;
+    }
+    let dir = TempDir::new("devctl-open-request");
+    new_package(
+        &dir,
+        "devctl",
+        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
+    );
+    dir.write(
+        "fakegiong/Cargo.toml",
+        "[package]\nname = \"giong\"\nversion = \"1.6.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("fakegiong/src/lib.rs", "");
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background", "--grace", "600"], port)
+        .run()
+        .expect_code(0);
+    assert!(answers(port));
+    let old = status(&dir, port)["data"]["service_pid"].as_u64().unwrap() as u32;
+
+    dir.write(
+        "src/main.rs",
+        &format!("{HOLDS_A_REQUEST}\nconst BROKEN: u32 = \"no\";\n"),
+    );
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    assert!(alive(old), "the old build had ended: {}", out.dump());
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+
+    // Only Linux closes a port that another process still holds: there a
+    // client is refused at once.
+    if cfg!(target_os = "linux") {
+        let client = TcpStream::connect(("127.0.0.1", port));
+        assert_eq!(
+            client.map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::ConnectionRefused)
+        );
+    }
+    // A second save that does not compile lets the old build finish too.
+    dir.write(
+        "src/main.rs",
+        &format!("{HOLDS_A_REQUEST}\nconst BROKEN: u32 = \"not yet\";\n"),
+    );
+    dev(&dir, &["wait"], port).run().expect_code(1);
+    assert!(alive(old), "the old build was ended by the second save");
+    // The next good one serves, without waiting for the old one.
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(alive(old), "the old build had ended");
+    assert!(answers(port));
+    // Neither ends before its requests do, and `giong dev stop` would wait.
+    let new = status(&dir, port)["data"]["service_pid"].clone();
+    let _ = Command::new("kill")
+        .args(["-KILL", &old.to_string(), &new.to_string()])
+        .status();
+}
+
+/// `SIGTERM` to the runner alone, as an editor or a script that started it
+/// sends: the service ends with it. Nobody told it, unless it was one built
+/// with giong on Linux, and it kept the port.
+#[cfg(unix)]
+#[test]
+fn a_runner_told_to_end_takes_its_service_along() {
+    if !has_command("dev") || !toolchain("a_runner_told_to_end_takes_its_service_along") {
+        return;
+    }
+    let dir = project("devctl-sigterm");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let v = status(&dir, port);
+    let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+    let (runner, service) = (pid("pid"), pid("service_pid"));
+    let told = Command::new("kill").arg(runner.to_string()).status();
+    assert!(told.unwrap().success());
+    wait_for("both to end", Duration::from_secs(30), || {
+        !alive(runner) && !alive(service)
+    });
+    assert!(!answers(port));
+}
+
+/// A runner ends at once at Ctrl-C or a signal of its own, its service a
+/// moment later, or never when nobody told it. Started again right away,
+/// `giong dev` was refused its port by the service it had just stopped.
+#[cfg(unix)]
+#[test]
+fn a_new_runner_waits_for_the_service_of_the_one_before() {
+    if !has_command("dev") || !toolchain("a_new_runner_waits_for_the_service_of_the_one_before") {
+        return;
+    }
+    let dir = project("devctl-left-over");
+    // It would end at a line that no runner reads any more.
+    let served = "println!(\"dev-ctl served a request\");";
+    assert!(SERVICE.contains(served));
+    dir.write("src/main.rs", &SERVICE.replace(served, ""));
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let start = || {
+        dev(&dir, &["--background"], port).run().expect_code(0);
+    };
+    let pids = || {
+        let v = status(&dir, port);
+        let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+        (pid("pid"), pid("service_pid"))
+    };
+    start();
+    let (runner, service) = pids();
+    let killed = Command::new("kill")
+        .args(["-KILL", &runner.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    wait_for("the runner to end", Duration::from_secs(10), || {
+        !alive(runner)
+    });
+    // No giong service: nothing told it that its runner died.
+    assert!(alive(service));
+    start();
+    assert!(
+        !alive(service),
+        "the service of the first runner still runs"
+    );
+    assert!(answers(port));
+
+    // A pid that is another program's by now is let be.
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let mut other = Command::new("sleep").arg("300").spawn().unwrap();
+    let sleep = std::fs::canonicalize("/bin/sleep").unwrap_or_else(|_| "/bin/sleep".into());
+    for exe in [sleep, dir.join("target/debug/devctl")] {
+        dir.write(
+            ".giong/dev.json",
+            &giong_json::json!({
+                "pid": runner, "pid_started": "1", "exe": exe.display().to_string(),
+                "service_pid": other.id(), "service_started": started(other.id()),
+            })
+            .to_string(),
+        );
+        start();
+        dev(&dir, &["stop"], port).run().expect_code(0);
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "giong dev ended a program that is not its service ({})",
+            exe.display()
+        );
+    }
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// A build script that takes a minute when `target/slow` is there, and says
+/// which process it is.
+const SLOW_BUILD: &str = r#"fn main() {
+    println!("cargo::rerun-if-changed=src/main.rs");
+    if std::fs::remove_file("target/slow").is_ok() {
+        std::fs::write("target/pid", std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+"#;
+
+/// A save while the build of the save before it still runs: that build is
+/// stopped, with all it started, and the newest files are built at once.
+#[test]
+fn a_newer_save_ends_the_build_of_the_older_one() {
+    if !has_command("dev") || !toolchain("a_newer_save_ends_the_build_of_the_older_one") {
+        return;
+    }
+    let dir = project("devctl-newer-save");
+    dir.write("build.rs", SLOW_BUILD);
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    assert_eq!(events(&dir, "built"), 1);
+
+    dir.write("target/slow", "");
+    dir.write("src/main.rs", &service_saying("dev-older-"));
+    let marker = dir.join("target/pid");
+    let mut script = None;
+    wait_for("the slow build", Duration::from_secs(240), || {
+        script = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|p| p.parse::<u32>().ok());
+        script.is_some()
+    });
+    dir.write("src/main.rs", &service_saying("dev-newer-"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-newer-"));
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert_eq!(events(&dir, "built"), 2, "the older save was built: {log}");
+    #[cfg(unix)]
+    assert!(!alive(script.unwrap()), "its build script still runs");
+}
+
+/// A build script that writes into the project looks like a save during every
+/// build: the builds given up for it are counted, and the service serves.
+#[test]
+fn a_build_that_writes_into_the_project_still_serves() {
+    if !has_command("dev") || !toolchain("a_build_that_writes_into_the_project_still_serves") {
+        return;
+    }
+    let dir = project("devctl-generated");
+    dir.write(
+        "build.rs",
+        r#"fn main() {
+    println!("cargo::rerun-if-changed=src/main.rs");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    std::fs::write("generated.txt", now.as_nanos().to_string()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+"#,
+    );
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    dir.write("src/main.rs", &service_saying("dev-gen-ok"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-gen-ok"));
+}
+
 /// A build that takes longer than `--timeout` ends the wait with a coded
 /// error that says what giong dev is doing; the runner goes on.
 #[test]

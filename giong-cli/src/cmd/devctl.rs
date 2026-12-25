@@ -152,7 +152,7 @@ fn served_above(start: &Path) -> Option<PathBuf> {
         if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
             return Some(dir.to_path_buf());
         }
-        if dir.join(".git").exists() {
+        if crate::watch::checkout_top(dir) {
             return None;
         }
     }
@@ -1430,6 +1430,40 @@ mod tests {
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    /// A command in a submodule is about the project around it, which serves
+    /// its files too; one in another checkout kept there is not.
+    #[test]
+    fn the_runner_above_is_found_from_a_submodule_and_not_from_another_checkout() {
+        let d = std::env::temp_dir().join(format!("giong-cli-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".giong")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join(".giong/dev.json"), "{}").unwrap();
+        for (dir, gitdir, found) in [
+            ("libs/a", Some("../../.git/modules/libs/a"), true),
+            (
+                "libs/w",
+                Some("/w/.git/worktrees/w/modules/libs/w\r\n"),
+                true,
+            ),
+            ("wt/b", Some("/w/.git/worktrees/b"), false),
+            ("wt/c", Some("/w/.git/modules/c/worktrees/c"), false),
+            ("elsewhere", Some("/srv/git/elsewhere.git"), false),
+            ("clone", None, false),
+        ] {
+            let inside = d.join(dir).join("src");
+            std::fs::create_dir_all(&inside).unwrap();
+            let git = d.join(dir).join(".git");
+            match gitdir {
+                Some(folder) => std::fs::write(git, format!("gitdir: {folder}\n")).unwrap(),
+                None => std::fs::create_dir(git).unwrap(),
+            }
+            let expected = found.then(|| d.clone());
+            assert_eq!(served_above(&inside), expected, "{dir}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

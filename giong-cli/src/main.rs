@@ -16,6 +16,7 @@ mod hist;
 mod host;
 #[cfg(target_os = "linux")]
 mod inotify;
+mod leash;
 mod lint;
 mod lockfile;
 mod manifest;
@@ -39,6 +40,8 @@ mod state;
 mod store;
 mod template;
 mod tmp;
+#[cfg(unix)]
+mod unixproc;
 mod versions;
 mod watch;
 mod web_client;
