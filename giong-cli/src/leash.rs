@@ -114,3 +114,36 @@ pub(crate) fn kill_tree(child: &mut Child) {
         let _ = child.wait();
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// What a command that ended by itself left running, a compiler cache's
+    /// server started by the first rustc, goes on for the next build.
+    #[test]
+    fn what_a_command_leaves_running_outlives_it() {
+        let mut child = leashed(OsStr::new("sh"), Priority::Normal)
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = child.id();
+        let mut pid = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut pid)
+            .unwrap();
+        let pid: u64 = pid.trim().parse().unwrap();
+        let_go(&mut child);
+        assert!(child.wait().unwrap().success());
+        // Time for a kill that must not come.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let runs = crate::cmd::dev::started(pid).is_some();
+        let _ = crate::unixproc::kill_group(group);
+        assert!(runs, "it was killed with the command's group");
+    }
+}

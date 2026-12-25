@@ -1568,18 +1568,10 @@ fn main() {
 }
 "#;
 
-/// A save that does not compile is told at once, though the build that served
-/// still finishes a request: `giong dev wait` used to stall for as long as
-/// that request, up to `--grace`, and `giong dev status` said `building`.
+/// A project of [`HOLDS_A_REQUEST`], with a giong that takes sockets.
 #[cfg(unix)]
-#[test]
-fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
-    if !has_command("dev")
-        || !toolchain("a_failed_build_is_told_while_the_old_one_still_finishes_a_request")
-    {
-        return;
-    }
-    let dir = TempDir::new("devctl-open-request");
+fn project_holding_a_request(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
     new_package(
         &dir,
         "devctl",
@@ -1592,6 +1584,21 @@ fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
     dir.write("fakegiong/src/lib.rs", "");
     dir.write("src/main.rs", HOLDS_A_REQUEST);
     std::fs::create_dir_all(dir.join("home")).unwrap();
+    dir
+}
+
+/// A save that does not compile is told at once, though the build that served
+/// still finishes a request: `giong dev wait` used to stall for as long as
+/// that request, up to `--grace`, and `giong dev status` said `building`.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
+    if !has_command("dev")
+        || !toolchain("a_failed_build_is_told_while_the_old_one_still_finishes_a_request")
+    {
+        return;
+    }
+    let dir = project_holding_a_request("devctl-open-request");
     let _stop = StopOnDrop(&dir);
     let port = free_port();
     known_address(&dir, port);
@@ -1732,6 +1739,47 @@ fn a_new_runner_waits_for_the_service_of_the_one_before() {
     let _ = other.wait();
 }
 
+/// The same for a build that was stopped before its runner ended, because the
+/// next one failed, and is still at a request: off Linux it holds the port.
+#[cfg(unix)]
+#[test]
+fn a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended() {
+    if !has_command("dev")
+        || !toolchain("a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended")
+    {
+        return;
+    }
+    let dir = project_holding_a_request("devctl-left-stopped");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let start = || {
+        dev(&dir, &["--background", "--grace", "1"], port)
+            .run()
+            .expect_code(0);
+    };
+    dev(&dir, &["--background", "--grace", "600"], port)
+        .run()
+        .expect_code(0);
+    let v = status(&dir, port);
+    let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+    let (runner, old) = (pid("pid"), pid("service_pid"));
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    dev(&dir, &["wait"], port).run().expect_code(1);
+    let killed = Command::new("kill")
+        .args(["-KILL", &runner.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    wait_for("the runner to end", Duration::from_secs(10), || {
+        !alive(runner)
+    });
+    assert!(alive(old), "it ignores SIGTERM");
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    start();
+    assert!(!alive(old), "the stopped build still runs");
+    assert!(answers(port));
+}
+
 /// A build script that takes a minute when `target/slow` is there, and says
 /// which process it is.
 const SLOW_BUILD: &str = r#"fn main() {
@@ -1776,6 +1824,89 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
     assert_eq!(events(&dir, "built"), 2, "the older save was built: {log}");
     #[cfg(unix)]
     assert!(!alive(script.unwrap()), "its build script still runs");
+}
+
+/// Saves at the moments that matter, made by a cargo that stands in for the
+/// real one: `during` is run before the build and `after` once the program
+/// is linked, each once, and `log` has a line for the start of each build and
+/// one for the end of each that was not given up.
+#[cfg(unix)]
+#[test]
+fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
+    if !has_command("dev")
+        || !toolchain("what_is_saved_while_a_build_runs_is_in_the_one_that_serves")
+    {
+        return;
+    }
+    let dir = project("devctl-saved-during");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let steps = TempDir::new("devctl-saved-during-steps");
+    let fake = fake_tool(
+        &steps.join("bin"),
+        "cargo",
+        r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
+step() { [ -e "$STEPS/$1" ] && mv "$STEPS/$1" "$STEPS/ran" && . "$STEPS/ran"; }
+echo start >> "$STEPS/log"
+step during
+"$REAL_CARGO" "$@"
+code=$?
+step after
+echo end >> "$STEPS/log"
+exit $code"#,
+        "",
+    );
+    let run = |words: &[&str]| {
+        dev(&dir, words, port)
+            .env("CARGO", &fake)
+            .env("REAL_CARGO", &real)
+            .env("STEPS", steps.path())
+            .timeout(Duration::from_secs(120))
+            .run()
+    };
+    let builds = || {
+        let log = std::fs::read_to_string(steps.join("log")).unwrap_or_default();
+        let _ = std::fs::remove_file(steps.join("log"));
+        log.lines().collect::<Vec<_>>().join(" ")
+    };
+    run(&["--background"]).expect_code(0);
+    assert_eq!(builds(), "start end");
+    let built = events(&dir, "built");
+
+    // The program is linked when the save comes, and never started.
+    steps.write("next.rs", &service_saying("dev-saved2"));
+    steps.write("after", "cp \"$STEPS/next.rs\" src/main.rs");
+    dir.write("src/main.rs", &service_saying("dev-saved1"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved2"));
+    assert_eq!(builds(), "start end start end");
+    assert_eq!(events(&dir, "built"), built + 1, "the older save served");
+
+    // `.env` alone needs no build, but this one was given up for it.
+    steps.write("during", "echo SAID=1 > .env; sleep 60");
+    dir.write("src/main.rs", &service_saying("dev-saved3"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved3"));
+    assert_eq!(builds(), "start start end");
+
+    // A build that may be one of the dependencies' is left to end: given up,
+    // it would start over.
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    steps.write("next.rs", &service_saying("dev-saved4"));
+    steps.write(
+        "during",
+        "cp \"$STEPS/next.rs\" src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"",
+    );
+    dir.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[package.metadata.test]\nn = 1\n"),
+    );
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved4"));
+    let log = builds();
+    assert!(log.starts_with("start slept end"), "given up: {log}");
 }
 
 /// A build script that writes into the project looks like a save during every

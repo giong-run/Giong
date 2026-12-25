@@ -438,6 +438,13 @@ impl Watcher {
         self.hurry = on;
     }
 
+    /// Whether `changed` is told in a hurry. Not `.env` alone: it starts the
+    /// service again without a build that a save right after it gives up, so
+    /// the two would be two starts.
+    fn may_hurry(&self, changed: &[PathBuf]) -> bool {
+        self.hurry && classify(changed) != Some(Change::Env)
+    }
+
     /// Whether a file was saved since the last change told, without telling
     /// which: the next [`Watcher::look_now`] does. For a caller that builds.
     /// `Cargo.lock` does not count, which cargo itself writes during a build.
@@ -562,9 +569,12 @@ impl Watcher {
         let seen_at = Instant::now();
         let deadline = seen_at + MAX_SETTLE;
         let mut settled = now;
-        let quiet_time = if self.hurry { SETTLE_HURRY } else { SETTLE };
         loop {
-            std::thread::sleep(quiet_time);
+            std::thread::sleep(if self.may_hurry(&changed) {
+                SETTLE_HURRY
+            } else {
+                SETTLE
+            });
             let again = Snapshot::take(&self.roots);
             let more = again.changed_since(&settled);
             let quiet = more.is_empty();
@@ -810,7 +820,7 @@ impl Watcher {
                 std::thread::sleep(SETTLE);
                 break;
             };
-            let quiet = match (ev.writing.is_empty(), self.hurry) {
+            let quiet = match (ev.writing.is_empty(), self.may_hurry(&changed)) {
                 (true, true) => SETTLE_HURRY,
                 (true, false) => SETTLE_CLOSED,
                 (false, _) => SETTLE,
@@ -1302,6 +1312,56 @@ mod tests {
                 returned.duration_since(told),
                 w.mode()
             );
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// In a hurry a change is told after a short quiet time, which is there
+    /// all the same: an editor saves more than one file. `.env` alone, which
+    /// no build that a later save gives up follows, waits as it always did.
+    #[test]
+    fn a_hurry_is_short_and_not_for_env_alone() {
+        for events in [true, false] {
+            let d = std::env::temp_dir()
+                .join(format!("giong-cli-hurry-{}-{events}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            let mut w = if events {
+                Watcher::new(vec![d.clone()])
+            } else {
+                Watcher::polling(vec![d.clone()])
+            };
+            w.hurry(true);
+            let usual = if w.mode() == "polling" {
+                SETTLE
+            } else {
+                SETTLE_CLOSED
+            };
+            let mut n = 0;
+            let mut waited = |w: &mut Watcher, name: &str| {
+                n += 1;
+                fs::write(d.join(name), format!("{n:0n$}")).unwrap();
+                let start = Instant::now();
+                let mut told = None;
+                while w
+                    .next_with(POLL, &mut || {
+                        told.get_or_insert_with(Instant::now);
+                    })
+                    .is_none()
+                {
+                    assert!(start.elapsed() < Duration::from_secs(10), "no change seen");
+                }
+                told.expect("the change was not told").elapsed()
+            };
+            assert!(waited(&mut w, ".env") >= usual, "{}", w.mode());
+            // The machine's load only makes a wait longer: one of many shows
+            // the time asked for.
+            let hurried = (0..50).any(|_| {
+                let t = waited(&mut w, "main.rs");
+                assert!(t >= Duration::from_millis(10), "{t:?} ({})", w.mode());
+                t < usual
+            });
+            assert!(hurried, "never in a hurry ({})", w.mode());
             let _ = fs::remove_dir_all(&d);
         }
     }
