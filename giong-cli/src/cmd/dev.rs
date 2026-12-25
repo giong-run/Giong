@@ -204,6 +204,9 @@ const DELETED_AFTER: Duration = Duration::from_secs(3);
 /// itself before the next one tells it to: past the 250 ms in which giong
 /// counts a second signal as the first.
 const LEFT_OVER_LEAVES: Duration = Duration::from_secs(1);
+/// How many ports after the project's own a linked git worktree looks at for
+/// a free one: more worktrees than that are hardly served at once.
+const OTHER_PORTS: u16 = 50;
 /// How long a new build must stay up after it binds before it counts as
 /// started and the running one is retired: a build that binds and then
 /// fails in its start-up is a failed start (#431). The running one stops
@@ -657,6 +660,12 @@ impl Dev {
             }
         }
         let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
+        // The files that name the address are the same in every worktree of
+        // the repository; an address of the command line or the environment
+        // is meant for this one.
+        let shared_address = args.value("listen").is_none()
+            && std::env::var_os("LISTEN").map_or(true, |v| v.is_empty())
+            && watch::in_linked_worktree(&project.root);
         let log_path = state_dir.join("dev.log");
         let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
@@ -736,8 +745,48 @@ impl Dev {
         if !left_over.is_empty() {
             dev.finish_left_over(&left_over, &listen);
         }
+        let listen = if shared_address {
+            dev.free_addresses(listen)
+        } else {
+            listen
+        };
         dev.bind(listen)?;
         Ok(dev)
+    }
+
+    /// The addresses to serve on in a linked git worktree: those of `wanted`,
+    /// each on the next free port when its own is taken, by the main checkout
+    /// or another worktree as a rule. The first ones when none is free, for
+    /// the error to name them.
+    fn free_addresses(&mut self, wanted: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let mut free: Vec<SocketAddr> = Vec::new();
+        for addr in &wanted {
+            let next = (addr.port()..=addr.port().saturating_add(OTHER_PORTS))
+                .map(|port| SocketAddr::new(addr.ip(), port))
+                .find(|a| {
+                    let named = a != addr && wanted.contains(a);
+                    !named && !free.contains(a) && std::net::TcpListener::bind(a).is_ok()
+                });
+            let Some(next) = next else {
+                return wanted;
+            };
+            free.push(next);
+        }
+        for (addr, other) in wanted.iter().zip(&free).filter(|(a, b)| a != b) {
+            let holder = devctl::port_project(addr.port())
+                .map(|root| format!(" (giong dev of {})", root.display()))
+                .unwrap_or_default();
+            self.say(
+                "note",
+                format!(
+                    "{addr} is in use{holder}: this git worktree is served on {other} \
+                     (--listen or LISTEN names another)"
+                ),
+                json!({"wanted": addr.to_string(), "listen": other.to_string()}),
+            );
+        }
+        self.addresses = free.clone();
+        free
     }
 
     /// Waits for the services of the runner before this one: the build that

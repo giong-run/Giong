@@ -978,6 +978,69 @@ fn a_worktree_inside_the_project_is_a_project_of_its_own() {
     assert!(answers(port), "the main checkout stopped serving");
 }
 
+/// Two worktrees of one repository name the same port in the files they
+/// share: the second is served on the next free one, and its service told so.
+/// An address of its own is kept, and refused when it is in use.
+#[test]
+fn a_worktree_is_served_on_a_free_port() {
+    if !has_command("dev") || !toolchain("a_worktree_is_served_on_a_free_port") {
+        return;
+    }
+    let main = project("devctl-port-main");
+    let _stop = StopOnDrop(&main);
+    // The ones after it are looked for by giong dev, not by another test.
+    let port = free_ports(8);
+    known_address(&main, port);
+    let home = main.join("target/home");
+    let at = |dir: &TempDir, words: &[&str], port: u16| {
+        dev(dir, words, port).env("GIONG_HOME", &home).run()
+    };
+    at(&main, &["--background"], port).expect_code(0);
+    assert!(answers(port));
+
+    let tree = project("devctl-port-tree");
+    let _stop_tree = StopOnDrop(&tree);
+    let by_listen = SERVICE
+        .replace("\"E2E_PORT\").expect(\"E2E_PORT\")", "\"LISTEN\").unwrap()")
+        .replace("(\"127.0.0.1\", port.parse::<u16>().unwrap())", "&*port");
+    assert!(by_listen.contains("bind(&*port)") && by_listen.contains("\"LISTEN\""));
+    tree.write("src/main.rs", &by_listen);
+    known_address(&tree, port);
+    // An address of the command line is meant for this one; so is the
+    // example's while this is no worktree.
+    for words in [&["--background", "--listen"][..], &["--background"]] {
+        let address = format!("127.0.0.1:{port}");
+        let mut words = words.to_vec();
+        if words.len() == 2 {
+            words.push(&address);
+            let git = main.join(".git/worktrees/tree");
+            tree.write(".git", &format!("gitdir: {}\n", git.display()));
+        } else {
+            tree.write(".git", "gitdir: ../.git/modules/tree\n");
+        }
+        let out = at(&tree, &words, port);
+        assert_ne!(out.code(), 0, "{}", out.dump());
+        assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
+        at(&tree, &["stop"], port);
+    }
+
+    let git = main.join(".git/worktrees/tree");
+    tree.write(".git", &format!("gitdir: {}\n", git.display()));
+    let out = at(&tree, &["--background"], port);
+    out.expect_code(0);
+    let v = status(&tree, port);
+    let served = v["data"]["addresses"][0].as_str().unwrap_or("").to_string();
+    let other: u16 = served.rsplit(':').next().unwrap().parse().unwrap();
+    assert!((port + 1..=port + 50).contains(&other), "{v:#}");
+    assert!(answers(other) && answers(port));
+    // It says why, and who has the port the files name.
+    let holder = format!("giong dev of {}", main.path().display());
+    let said = |text: &str| text.contains(&served) && text.contains(&holder);
+    let log = std::fs::read_to_string(tree.join(".giong/runner.log")).unwrap();
+    // Lines of JSON, where a path on Windows has two backslashes for one.
+    assert!(said(&log.replace(r"\\", r"\")), "{log}");
+}
+
 /// A project deleted while `giong dev` runs, as an agent's worktree is once
 /// its work is merged: the runner stops the service, gives the port back and
 /// leaves, since no `giong dev stop` can name it any more. Unix only: Windows

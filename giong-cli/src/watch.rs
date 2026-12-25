@@ -126,6 +126,14 @@ fn git_folder(dir: &Path) -> Option<PathBuf> {
     Some(text.strip_prefix("gitdir:")?.trim().into())
 }
 
+/// Whether `dir` is in a checkout made with `git worktree add`, at its top or
+/// below.
+pub fn in_linked_worktree(dir: &Path) -> bool {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .is_some_and(linked_worktree)
+}
+
 /// Whether a file is not watched: an editor's swap or backup file, a SQLite
 /// database, or a path git ignores (but `.env`).
 fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {

@@ -186,8 +186,9 @@ One project folder, one runner, on this machine, like `npm run dev`:
    machine.
 
 Do not run the service with `cargo run`, `cargo build --release`, Docker or a second
-terminal. One `giong dev` per checkout: in a git worktree, start its own on a free port
-(`giong dev --background --listen 127.0.0.1:PORT`) and leave the runners you did not start.
+terminal. One `giong dev` per checkout: in a git worktree, start its own and leave the
+runners you did not start. It takes the next free port when the project's is in use, and
+prints it.
 
 ## Testing
 

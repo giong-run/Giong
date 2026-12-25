@@ -1273,6 +1273,10 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                         .fix(v["fix"].as_str().unwrap_or("")),
                     );
                 }
+                // Another port than the project's files name.
+                Some("note") if v["wanted"].is_string() => {
+                    report.line(v["message"].as_str().unwrap_or("").to_string());
+                }
                 Some(_) => {}
                 None if v.get("command").is_some() => last_doc = v,
                 None => {}
@@ -1519,6 +1523,19 @@ fn linux_port_owner(port: u16) -> Option<(u32, String)> {
     None
 }
 
+/// The project whose `giong dev`, or its service, is process `pid`.
+fn project_of(pid: u32) -> Option<PathBuf> {
+    registered().into_iter().find(|root| {
+        let state = read_state(root).unwrap_or(Value::Null);
+        [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)))
+    })
+}
+
+/// The project whose `giong dev` serves on `port`.
+pub fn port_project(port: u16) -> Option<PathBuf> {
+    project_of(port_owner(port)?.0)
+}
+
 /// What to say about the process that holds `port`: who it is and how to
 /// stop it, naming the project when a `giong dev` started it.
 pub fn port_owner_fix(port: u16) -> Option<String> {
@@ -1528,18 +1545,13 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
     } else {
         format!("pid {pid}, {command}")
     };
-    for root in registered() {
-        let state = read_state(&root).unwrap_or(Value::Null);
-        let ours =
-            [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)));
-        if ours {
-            return Some(format!(
-                "giong dev of {} listens there ({shown}): serve this one on another port, with \
-                 --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
-                 done with it, run giong dev stop in that project",
-                root.display()
-            ));
-        }
+    if let Some(root) = project_of(pid) {
+        return Some(format!(
+            "giong dev of {} listens there ({shown}): serve this one on another port, with \
+             --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
+             done with it, run giong dev stop in that project",
+            root.display()
+        ));
     }
     let kill = if cfg!(windows) {
         format!("taskkill /PID {pid} /F")
