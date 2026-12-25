@@ -37,7 +37,9 @@
 //!   the account's key and the certificates with their private keys, in
 //!   files only their owner can read. Without it every start would order
 //!   new certificates, and authorities limit those: Let's Encrypt issues
-//!   five for the same names in a week.
+//!   five for the same names in a week. A service that calls
+//!   `giong::sandbox::seal` needs `FileAccess::ReadWrite` there: sealed
+//!   without it, no certificate can be ordered or renewed.
 //!
 //! Processes that serve the same names on one machine share the directory:
 //! one of them renews, the others pick the certificate up within a minute,

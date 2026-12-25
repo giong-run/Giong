@@ -1634,6 +1634,7 @@ Opening the connection failed: the host name did not resolve, the TCP connection
 - Check the host and the port, and that the server is reachable from here (`curl -v` from the same machine or container shows the same thing).
 - For certificate errors, see the TLS code in the message (`GIONG-E2004`): the certificate must name the host in the URL. A private authority is trusted with `ClientBuilder::tls(TlsConnector::with_root_pem(..))`.
 - On a machine without certificate authorities installed (a `FROM scratch` image), install `ca-certificates` or pass `TlsConnector::with_webpki_roots()` (giong-tls's `webpki-roots` feature).
+- In a process sealed with `giong::sandbox::seal`, make the first client before the seal, which then reads the machine's certificate authorities for all of them (`GIONG-E2001`).
 - If the server is far away or slow to accept, raise `ClientBuilder::connect_timeout`.
 - Through a proxy, the message names the proxy when it is the proxy that cannot be reached: check its address, or leave the host out with `Proxy::no_proxy`.
 - It is transient (`Error::is_transient`): retrying after a pause can work.
@@ -2760,11 +2761,14 @@ Raised by giong-tls, `TlsConnector`. In code: `giong::error::Code::NoTrustedRoot
 
 There is no certificate authority to check servers against: `TlsConnector::with_system_roots` found none on this machine (minimal container images often have none), or the deprecated `with_roots` was given an empty store.
 
+Or `giong::sandbox::seal` has taken away the right to open files, and nothing that may need the authorities was made before it, so they were not read. The message then names the seal.
+
 ## How to fix it
 
 - Install the system's CA certificates (`ca-certificates` on Debian, Ubuntu and Alpine).
 - Or point `SSL_CERT_FILE` at a PEM bundle, or `SSL_CERT_DIR` at a directory of them.
 - Or use `TlsConnector::with_webpki_roots` (feature `webpki-roots`), which compiles Mozilla's list into the program.
+- In a sealed process, make the first `giong_http::client::Client`, database pool or `TlsConnector::with_system_roots` before `giong::sandbox::seal`, which then reads the authorities for all that come later, or pass a connector made before the seal.
 
 [All error codes](README.md)
 "#),

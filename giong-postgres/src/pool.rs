@@ -629,6 +629,8 @@ impl Pool {
             max_size > 0,
             "a pool needs room for at least one connection"
         );
+        #[cfg(feature = "tls")]
+        config.keep_system_roots();
         let state = Rc::new(RefCell::new(State {
             max_pipeline: MAX_PIPELINE,
             ..State::default()

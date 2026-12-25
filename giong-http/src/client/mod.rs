@@ -415,7 +415,8 @@ impl ClientBuilder {
     /// The TLS settings for `https` URLs: other certificate authorities, a
     /// client certificate. By default, the machine's certificate
     /// authorities ([`TlsConnector::with_system_roots`]), loaded when the
-    /// first `https` request is made.
+    /// first `https` request is made, or by `giong::sandbox::seal` if a
+    /// client was made before it.
     pub fn tls(mut self, connector: TlsConnector) -> Self {
         self.tls = Some(connector);
         self
@@ -563,6 +564,10 @@ impl ClientBuilder {
 
     /// The client.
     pub fn build(self) -> Client {
+        if self.tls.is_none() {
+            // Loaded when they are needed, which can be after the seal.
+            giong_tls::keep_system_roots();
+        }
         Client {
             shared: Rc::new(Shared {
                 tls: OnceCell::new(),
@@ -1069,9 +1074,8 @@ impl Client {
                     .map_err(|e| {
                         Error::io(
                             ErrorKind::Connect,
-                            "no certificate authorities to check HTTPS servers against; install \
-                             the ca-certificates package, or pass ClientBuilder::tls a connector \
-                             (TlsConnector::with_webpki_roots, from giong-tls's webpki-roots feature)",
+                            "no certificate authorities to check HTTPS servers against \
+                             (ClientBuilder::tls can give the client its own)",
                             e,
                         )
                     }),

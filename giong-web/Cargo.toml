@@ -85,6 +85,10 @@ name = "otlp"
 required-features = ["otlp"]
 
 [[test]]
+name = "otlp_sealed"
+required-features = ["otlp"]
+
+[[test]]
 name = "serde"
 required-features = ["serde"]
 
