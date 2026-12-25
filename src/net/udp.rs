@@ -831,7 +831,7 @@ impl UdpSocket {
                         }
                     }
                     MultiPoll::NeedArm => {
-                        if !wait_for_pool(&mut driver, cx, RecvKind::Datagram) {
+                        if !wait_for_pool(&mut driver, cx, RecvKind::Datagram, key, &self.recv) {
                             return Poll::Pending;
                         }
                         #[cfg(not(feature = "unstable-udp-offload"))]
@@ -2061,6 +2061,83 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::net::Ipv4Addr;
     use std::net::{IpAddr, Ipv6Addr};
+
+    /// The epoll driver takes several datagrams in one system call. Those a
+    /// closed socket did not hand out give their buffers back.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot run the drivers")]
+    fn a_closed_socket_gives_back_the_buffers_of_datagrams_received_ahead() {
+        use super::UdpSocket;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::Epoll)
+            .recv_buffers(64, 2048);
+        run.block_on(async {
+            let free = || crate::runtime::with_worker(|w| w.driver.borrow().pool().free());
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..40 {
+                peer.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+            }
+            // The number asked for at once doubles from one receive to the
+            // next: some are ahead after the third.
+            let mut read = 0;
+            while free() == 64 {
+                assert!(read < 40, "nothing received ahead");
+                drop(socket.recv_from().await.unwrap());
+                read += 1;
+            }
+            drop(socket);
+            assert_eq!(free(), 64);
+        })
+        .unwrap();
+    }
+
+    /// Sockets that wait for a receive buffer and are closed before one
+    /// comes back leave nothing behind, however long the readers keep the
+    /// buffers and however many sockets come and go.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run the drivers")]
+    fn sockets_closed_while_they_wait_for_a_buffer_leave_the_list() {
+        use std::time::Duration;
+
+        use super::UdpSocket;
+        use crate::time::timeout;
+
+        let run = crate::runtime::Builder::new().recv_buffers(2, 1024);
+        run.block_on(async {
+            let waiting = || crate::runtime::with_worker(|w| w.driver.borrow().pool().waiting());
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let kept = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut held = Vec::new();
+            while waiting() == 0 {
+                peer.send_to(b"kept", kept.local_addr().unwrap()).unwrap();
+                if let Ok(data) = timeout(Duration::from_millis(5), kept.recv_from()).await {
+                    held.push(data.unwrap());
+                }
+            }
+            // Three at a time, the oldest closed as the next one comes.
+            let mut tasks = std::collections::VecDeque::new();
+            for _ in 0..500 {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                tasks.push_back(crate::spawn(
+                    async move { socket.recv_from().await.is_ok() },
+                ));
+                crate::yield_now().await;
+                if tasks.len() > 3 {
+                    tasks.pop_front().unwrap().abort();
+                }
+                crate::yield_now().await;
+            }
+            assert!(waiting() <= 8, "{} places for 4 sockets", waiting());
+            for task in tasks {
+                task.abort();
+            }
+            drop(held);
+        })
+        .unwrap();
+    }
 
     /// A control message as the kernel lays it out, padded to its space.
     fn cmsg(level: i32, kind: i32, data: &[u8]) -> Vec<u8> {

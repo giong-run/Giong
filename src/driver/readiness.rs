@@ -2297,24 +2297,37 @@ impl<P: Poller> Readiness<P> {
 
     // ---------------------------------------------------------------- teardown
 
-    /// Cancels what is left and waits up to a second for the blocking
-    /// threads. `false` if one is still running: the caller leaks the
-    /// driver's memory rather than free what the thread may write to.
+    /// Cancels what is left and waits for the blocking threads, up to a
+    /// second in which none reports. `false` if one is still running: the
+    /// caller leaks the driver's memory rather than free what the thread may
+    /// write to.
+    ///
+    /// Waits for their bell alone. The poller also reports the worker's own
+    /// bell, rung by any thread, for as long as nobody resets it: with a
+    /// wake-up pending every wait was over at once, and the second lasted
+    /// microseconds.
     pub(crate) fn shutdown(&mut self) -> bool {
         for op in self.ops.iter_mut() {
             if let EOp::Blocking { cancel, .. } = op {
                 cancel.cancel();
             }
         }
-        for _ in 0..100 {
+        // Rounds in a row in which no job reported.
+        let mut quiet = 0;
+        loop {
+            let before = self.blocking;
             self.collect_blocking();
             if self.blocking == 0 {
                 return true;
             }
-            self.wait_events(Some(Duration::from_millis(10)));
+            if self.blocking < before {
+                quiet = 0;
+            } else if quiet == 100 {
+                return false;
+            }
+            self.completions.wait(10);
+            quiet += 1;
         }
-        self.collect_blocking();
-        self.blocking == 0
     }
 
     pub(crate) fn take_graveyard(&mut self) -> Vec<Box<dyn Any>> {
@@ -2481,6 +2494,29 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// The end of a runtime waits for the blocking threads, which report one
+    /// at a time and late, though the worker's own bell was rung before and
+    /// nobody saw it: without the wait the worker's memory is leaked.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait or kevent")]
+    fn shutdown_waits_for_the_blocking_threads_with_a_wake_up_pending() {
+        const JOBS: usize = 150;
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.waker().ring();
+        driver.blocking = JOBS;
+        let completions = driver.completions.clone();
+        let threads = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            for _ in 0..JOBS {
+                completions.push(usize::MAX, 0);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let quiesced = driver.shutdown();
+        threads.join().unwrap();
+        assert!(quiesced, "{} jobs had not reported", driver.blocking);
     }
 
     /// A connected loopback pair: the driver's side, non-blocking, and its

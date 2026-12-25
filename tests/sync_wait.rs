@@ -916,3 +916,61 @@ fn interval_of_a_period_too_long_for_an_instant_ticks_once_and_waits() {
 fn interval_of_zero_panics() {
     let _ = interval(Duration::ZERO);
 }
+
+/// Receivers that take a value and wait for the next one while the send is
+/// still waking the others are not woken by that send again: with more of
+/// them than one batch of wake-ups, it would go on for as long as they keep
+/// coming back.
+#[test]
+fn a_broadcast_send_wakes_each_waiting_receiver_once() {
+    type Recv = Pin<Box<dyn Future<Output = ()> + Send>>;
+    struct Inline {
+        recv: std::sync::Mutex<Option<Recv>>,
+        wakes: Arc<AtomicUsize>,
+    }
+    impl std::task::Wake for Inline {
+        // Polls its receiver where it is woken, as one on another thread
+        // may at that very moment.
+        fn wake(self: Arc<Self>) {
+            // Ends the send that would not end.
+            assert!(self.wakes.fetch_add(1, Ordering::SeqCst) < 10_000);
+            let waker = self.clone().into();
+            let mut recv = self.recv.lock().unwrap();
+            let done = recv
+                .as_mut()
+                .is_some_and(|r| r.as_mut().poll(&mut Context::from_waker(&waker)).is_ready());
+            if done {
+                *recv = None;
+            }
+        }
+    }
+    for receivers in [1, 32, 33, 100] {
+        let (tx, rx) = broadcast::channel::<u32>(4);
+        let got = Arc::new(AtomicUsize::new(0));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        for _ in 0..receivers {
+            let mut rx = tx.subscribe();
+            let got = got.clone();
+            let task = Arc::new(Inline {
+                recv: std::sync::Mutex::new(Some(Box::pin(async move {
+                    while rx.recv().await.is_ok() {
+                        got.fetch_add(1, Ordering::SeqCst);
+                    }
+                }))),
+                wakes: wakes.clone(),
+            });
+            std::task::Wake::wake(task);
+        }
+        drop(rx);
+        for round in 1..=3 {
+            tx.send(round).unwrap();
+            assert_eq!(
+                wakes.load(Ordering::SeqCst),
+                receivers * (1 + round as usize)
+            );
+            assert_eq!(got.load(Ordering::SeqCst), receivers * round as usize);
+        }
+        drop(tx);
+        assert_eq!(wakes.load(Ordering::SeqCst), receivers * 5);
+    }
+}

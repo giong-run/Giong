@@ -128,3 +128,56 @@ fn no_wake_up_is_lost_while_parked() {
 fn no_wake_up_is_lost_while_spinning() {
     assert_eq!(race(true), 0, "wake-ups lost");
 }
+
+/// A job for any worker, queued at a random moment while the only worker is
+/// about to go to sleep: either the worker sees the job, or whoever queued it
+/// sees the worker asleep and wakes it.
+#[test]
+#[cfg_attr(miri, ignore = "a race on real hardware")]
+fn no_balanced_job_is_lost_while_parking() {
+    let (tx, rx) = std::sync::mpsc::channel::<giong::Handle>();
+    let queue = std::thread::spawn(move || {
+        let handle = rx.recv().unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let mut lost = None;
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        // Without the look before the park, a job is lost within the first
+        // hundred.
+        let begun = Instant::now();
+        for i in 1..=20_000 {
+            if begun.elapsed() > Duration::from_secs(5) {
+                eprintln!("a slow machine: {i} jobs");
+                break;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            for _ in 0..rng % 2000 {
+                std::hint::spin_loop();
+            }
+            let ran = seen.clone();
+            let _job = handle.spawn_balanced(move || {
+                ran.store(i, Ordering::Release);
+                async {}
+            });
+            let start = Instant::now();
+            while seen.load(Ordering::Acquire) < i && start.elapsed() < Duration::from_secs(20) {
+                std::hint::spin_loop();
+            }
+            if seen.load(Ordering::Acquire) < i {
+                lost = Some(i);
+                break;
+            }
+        }
+        handle.shutdown();
+        lost
+    });
+    giong::Builder::new()
+        .workers(1)
+        .block_on(async move {
+            tx.send(giong::handle()).unwrap();
+            giong::shutdown_signal().await;
+        })
+        .unwrap();
+    assert_eq!(queue.join().unwrap(), None, "a job was never run");
+}
