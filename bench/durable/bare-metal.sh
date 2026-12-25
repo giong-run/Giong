@@ -14,7 +14,7 @@
 set -euo pipefail
 ROOT=/home/user/giong
 OUT=/home/user/out
-BRANCH=${BRANCH:-claude/project-thread-9283w7}
+BRANCH=${BRANCH:-main}
 export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
 # A download that stalls is tried again rather than failing the setup.
 export CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=60
@@ -26,7 +26,7 @@ setup() {
   grep -q '^precedence ::ffff:0:0/96' /etc/gai.conf 2>/dev/null ||
     echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
   apt-get update -q
-  apt-get install -yq build-essential pkg-config git curl tmux sqlite3 xz-utils \
+  apt-get install -yq build-essential pkg-config git curl tmux xz-utils \
     python3-venv postgresql-16 postgresql-client-16 nvme-cli
   # pg.sh runs its own cluster on port 5433; the packaged one stays off.
   systemctl disable --now postgresql || true
@@ -52,7 +52,8 @@ setup() {
   (cd dbos-ts && npm ci --no-audit --no-fund)
   [ -x /home/user/dbos-venv/bin/python ] || python3 -m venv /home/user/dbos-venv
   /home/user/dbos-venv/bin/pip install -q -r dbos/requirements.txt
-  (cd giong && cargo build --release -q)
+  (cd giong && CARGO_TARGET_DIR=$PWD/../target/giong cargo build --release -q)
+  (cd dbos-rs && CARGO_TARGET_DIR=$PWD/../target/dbos-rs cargo build --release -q)
   (cd "$ROOT/giong-durable" && cargo test --release --all-features --test crash --no-run -q)
   machine > "$OUT/machine.txt"
 }

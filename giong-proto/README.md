@@ -96,10 +96,11 @@ editions (`edition = "2023"`) and extensions are not supported; no JSON or text 
 
 ## Speed
 
-`bench/proto.sh` against prost 0.13 with its defaults (as tonic uses it), one core of the
-cloud VM, median of 10 rounds; raw data in [`bench/results/proto/`](../bench/results/proto).
-"decode+read" decodes and reads every field, the fair comparison since views read
-repeated fields lazily:
+`bench/proto.sh` against prost 0.13 with its defaults (tonic 0.14 uses prost 0.14, not
+measured here), one core of the cloud VM, median of 10 rounds; raw data in
+[`bench/results/proto/`](../bench/results/proto). "decode+read" decodes and reads every
+field, the fair comparison since views read repeated fields lazily, except in the last row,
+which reads only names, numbers and type names:
 
 | Message | Bytes | decode+read prost → giong-proto | ratio | encode prost → giong-proto | ratio | heap allocations per decode, prost / giong-proto |
 |---|---:|---|---:|---|---:|---|
@@ -107,7 +108,10 @@ repeated fields lazily:
 | user record (strings, map) | 187 | 462 ns → 186 ns | 2.49x | 72 ns → 51 ns | 1.42x | 17 / 0 |
 | list of 100 items | 9211 | 17.3 µs → 11.9 µs | 1.45x | 5.6 µs → 2.9 µs | 1.97x | 607 / 0 |
 | 64 KiB bytes field | 65552 | 3.0 µs → 16 ns | 192.26x | 1.5 µs → 1.5 µs | 1.00x | 3 / 0 |
-| descriptor.proto set (upb's benchmark input) | 53773 | 198.6 µs → 100.9 µs | 1.97x | not measured (no hand-built message) | – | 3688 / 0 |
+| descriptors of descriptor.proto and the benchmark's own file, with source info | 53773 | 198.6 µs → 100.9 µs | 1.97x | not measured (no hand-built message) | – | 3688 / 0 |
+
+Timed with an allocator that counts: it adds an atomic increment to each of prost's
+allocations, so the decode ratios are somewhat too high.
 
 What a view costs instead of allocations: nested messages inside repeated fields are
 parsed once at decode (to check them) and again when the iterator reaches them, so

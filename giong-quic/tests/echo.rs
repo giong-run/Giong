@@ -1,7 +1,9 @@
 //! giong-quic end to end: its own client against its own server, and
 //! quinn (on Tokio, another thread) against a giong-quic server.
 
+use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -587,6 +589,109 @@ fn a_close_is_sent_even_when_the_next_turn_comes_late() {
         };
         assert!(end.contains("42"), "{end}");
     });
+}
+
+/// How a client's connection ended, and what it still read of its stream.
+/// The server writes "bye", closes with code 42 and lets go; the client's
+/// next datagram gets a stateless reset. The client reads those of the
+/// server's datagrams in one turn that `deliver` picks, by whether each came
+/// after the close.
+fn ends(deliver: fn(late: bool) -> bool) -> (String, Vec<u8>) {
+    let (tls, ca) = server_tls();
+    let cfg = ServerConfig::new(tls).unwrap();
+    giong::block_on(async move {
+        let server = Endpoint::server("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = server.local_addr().unwrap();
+        // Between the two: what comes from the server waits in `held` while
+        // `hold` is set.
+        let socket = || {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            Rc::new(socket)
+        };
+        let (front, back) = (socket(), socket());
+        let relay = front.local_addr().unwrap();
+        let from = client.local_addr().unwrap();
+        let hold = Rc::new(Cell::new(false));
+        let held = Rc::new(RefCell::new(Vec::new()));
+        let (f, b, h, kept) = (front.clone(), back, hold.clone(), held.clone());
+        giong::spawn(async move {
+            let mut buf = [0; 2048];
+            loop {
+                while let Ok((n, _)) = f.recv_from(&mut buf) {
+                    b.send_to(&buf[..n], to).unwrap();
+                }
+                while let Ok((n, _)) = b.recv_from(&mut buf) {
+                    if h.get() {
+                        kept.borrow_mut().push(buf[..n].to_vec());
+                    } else {
+                        f.send_to(&buf[..n], from).unwrap();
+                    }
+                }
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+
+        let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+        let accepting = giong::spawn(async move { (server.accept().await, server) });
+        let connected = client.connect(relay, "localhost", &cfg).await.unwrap();
+        let (accepted, _server) = accepting.await.unwrap();
+        let accepted = accepted.unwrap();
+        let (mut send, mut answers) = connected.open_bi().await.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        let (mut answer, mut recv) = accepted.accept_bi().await.unwrap();
+        assert_eq!(&recv.read().await.unwrap().unwrap()[..], b"hello");
+        giong::time::sleep(Duration::from_millis(50)).await;
+        hold.set(true);
+        answer.write_all(b"bye").await.unwrap();
+        giong::time::sleep(Duration::from_millis(20)).await;
+        assert!(!held.borrow().is_empty(), "the answer did not come");
+        accepted.close(42, b"done");
+        drop((accepted, answer, recv));
+        // Three probe timeouts, and the server has let go of it.
+        giong::time::sleep(Duration::from_secs(1)).await;
+        let closed = held.borrow().len();
+        while held.borrow().len() == closed {
+            send.write_all(&[b'x'; 600]).await.unwrap();
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Without a turn for the client in between: it reads them all in one.
+        hold.set(false);
+        for (i, datagram) in held.take().iter().enumerate() {
+            if deliver(i >= closed) {
+                front.send_to(datagram, from).unwrap();
+            }
+        }
+        let end = loop {
+            match send.write_all(b"more").await {
+                Ok(()) => giong::time::sleep(Duration::from_millis(1)).await,
+                Err(e) => break e.to_string(),
+            }
+        };
+        let mut read = Vec::new();
+        while let Ok(Some(data)) = answers.read().await {
+            read.extend_from_slice(&data);
+        }
+        (end, read)
+    })
+}
+
+/// A server that has let go of a connection answers what still comes for it
+/// with a stateless reset. One that the client reads together with the close
+/// does not take the place of the server's code.
+#[test]
+fn a_reset_right_behind_a_close_does_not_hide_its_code() {
+    let (end, read) = ends(|_| true);
+    assert!(end.contains("42"), "{end}");
+    // What came before the close is there as without the reset.
+    assert_eq!((end, read), ends(|late| !late));
+}
+
+#[test]
+fn a_reset_alone_ends_a_connection_as_one() {
+    let (end, _) = ends(|late| late);
+    assert!(end.contains("reset by peer"), "{end}");
 }
 
 /// quinn-proto reports no event for a close of our own, and tasks may

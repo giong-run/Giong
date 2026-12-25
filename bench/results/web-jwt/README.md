@@ -39,6 +39,6 @@ RS256 0.83x to 1.01x, PS256 0.86x to 0.92x, HS256 1.43x to 1.45x, HS512 1.67x to
 - With HMAC, where the signature costs about as much as the rest, giong-web is 1.4 to 1.7
   times as fast: its decoding, JSON and checks cost less than jsonwebtoken's.
 - With public keys the signature is almost all of the time. `ES384` uses giong-tls's own
-  P-384 and is 1.24 to 1.35 times as fast as aws-lc. With ring's P-384, as first written,
+  P-384 and checks a token 1.24 to 1.35 times as fast as jsonwebtoken on aws-lc-rs. With ring's P-384, as first written,
   it was three times slower (519 µs against 174 µs, every run). The others are ring's
   against aws-lc's: 0% to 17% slower for Ed25519, P-256 and RSA.

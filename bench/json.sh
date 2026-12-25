@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # giong-json against serde_json (what giong-mcp and giong-cli use today,
-# with `preserve_order` as giong-cli has it, and `float_roundtrip` so both
-# read floats exactly): parse and write speed, the heap a parsed document
+# with `preserve_order` as giong-cli has it, and `float_roundtrip` so that
+# it reads floats exactly; giong-json keeps a float as its text in a value): parse and write speed, the heap a parsed document
 # holds and the allocations it took, on the usual documents (twitter,
 # citm_catalog, canada from serde-rs/json-benchmark), and a JSON-RPC call
 # parsed and answered as giong-mcp does. See json/src/main.rs.

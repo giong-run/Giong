@@ -856,8 +856,8 @@ jobs:
   # and a well-behaved client mixed in must keep getting answers. One and four
   # workers, on epoll and on io_uring (scripts/slow-uploads.sh). Then in 48 MiB
   # under idle connections until it refuses them for low memory: it must not
-  # be OOM-killed, and must keep serving the ones it holds
-  # (scripts/idle-connections.sh).
+  # be OOM-killed, and must keep serving the ones it holds, also when its
+  # memory was lowered while it ran (scripts/idle-connections.sh).
   slow-uploads:
     needs: [plan, build]
     if: needs.plan.outputs.heavy == 'true'

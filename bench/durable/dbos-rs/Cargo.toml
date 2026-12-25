@@ -1,0 +1,15 @@
+[package]
+name = "durable-bench-dbos-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+dbos = "=0.7.0"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+debug = 1
