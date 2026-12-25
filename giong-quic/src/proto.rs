@@ -483,6 +483,15 @@ impl State {
                 }
                 Some(DatagramEvent::ConnectionEvent(ch, ev)) => {
                     let slot = self.slots.get(ch.0).copied().unwrap_or(usize::MAX);
+                    if let Some(Some(c)) = self.conns.get(slot) {
+                        if c.ch == ch && c.dirty && c.lost.is_none() && c.c.is_closed() {
+                            // It ended with a datagram of this batch, and
+                            // has not said why yet. quinn-proto keeps one
+                            // reason, the latest: the stateless reset behind
+                            // a close would hide the peer's code.
+                            self.process_one(slot, now);
+                        }
+                    }
                     if let Some(Some(c)) = self.conns.get_mut(slot) {
                         if c.ch == ch {
                             let handshaking = c.c.is_handshaking();
