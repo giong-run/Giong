@@ -251,6 +251,15 @@ impl Connection {
         self.sh.handshake(self.h).await
     }
 
+    /// The peer's address: the last one it has answered from. A packet that
+    /// only says it comes from another address does not change it, as anyone
+    /// can write any address on a packet. A client that has moved and does
+    /// not answer from there so keeps its old address, though what it sends
+    /// is still read.
+    ///
+    /// A connection accepted with [early data](ServerConfig::early_data)
+    /// has the address it began from until the handshake is over, and
+    /// nothing has proven that one yet.
     pub fn remote_addr(&self) -> SocketAddr {
         self.sh.remote_addr(self.h)
     }
