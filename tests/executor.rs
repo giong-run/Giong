@@ -132,6 +132,37 @@ fn abort_cancels_a_task_and_runs_its_destructors() {
     assert!(dropped.get());
 }
 
+/// A task on another worker aborted after its future was made and before it
+/// was polled: it has no waker yet for the abort to call, and must see the
+/// abort by itself.
+#[test]
+fn a_remote_task_aborted_before_its_first_poll_never_runs() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    giong::block_on(async {
+        // 1: the future was made. 2: it was polled.
+        let step = Arc::new(AtomicU32::new(0));
+        let seen = step.clone();
+        // This very worker, so that the steps come in a known order: the
+        // future is made between two turns, and polled after this task.
+        let handle = giong::handle().spawn_on(0, move || {
+            seen.store(1, Ordering::SeqCst);
+            async move {
+                seen.store(2, Ordering::SeqCst);
+                std::future::pending::<()>().await
+            }
+        });
+        while step.load(Ordering::SeqCst) == 0 {
+            giong::yield_now().await;
+        }
+        assert_eq!(step.load(Ordering::SeqCst), 1);
+        handle.abort();
+        let out = giong::time::timeout(Duration::from_secs(20), handle).await;
+        assert!(out.expect("the abort was lost").unwrap_err().is_cancelled());
+        assert_eq!(step.load(Ordering::SeqCst), 1);
+    });
+}
+
 #[test]
 fn abort_after_completion_is_a_noop() {
     giong::block_on(async {

@@ -167,22 +167,25 @@ pub mod mpsc {
 
     /// Stores `cx`'s waker as the receiver's (cloned only when it changed),
     /// remembers it in `stored`, and arms the channel: called with the lock
-    /// held and the queue empty.
+    /// held and the queue empty. Returns the waker it replaces, to be
+    /// dropped after the lock is released: dropping the last waker of a task
+    /// may run arbitrary code.
     #[inline]
     pub(super) fn arm(
         slot: &mut Option<Waker>,
         armed: &Armed,
         stored: &mut armed::Copied,
         waker: &Waker,
-    ) {
-        match slot {
-            Some(w) if w.will_wake(waker) => {}
-            _ => *slot = Some(waker.clone()),
-        }
+    ) -> Option<Waker> {
+        let old = match slot {
+            Some(w) if w.will_wake(waker) => None,
+            _ => slot.replace(waker.clone()),
+        };
         if let Some(w) = slot {
             stored.note(w);
         }
         armed.set();
+        old
     }
 
     pub(super) use armed::Copied;
@@ -351,12 +354,14 @@ pub mod mpsc {
                     if self.shared.armed.still(&self.stored, cx.waker()) {
                         return Poll::Pending;
                     }
+                    // Declared first, so dropped after the lock.
+                    let _old;
                     let mut state = self.shared.lock();
                     if state.queue.is_empty() {
                         if state.senders == 0 {
                             return Poll::Ready(None);
                         }
-                        arm(
+                        _old = arm(
                             &mut state.rx_waker,
                             &self.shared.armed,
                             &mut self.stored,
@@ -370,7 +375,7 @@ pub mod mpsc {
                     // wait without the lock. A value sent meanwhile wakes
                     // the task once, while it still has values to take.
                     if state.senders > 0 {
-                        arm(
+                        _old = arm(
                             &mut state.rx_waker,
                             &self.shared.armed,
                             &mut self.stored,
@@ -413,10 +418,10 @@ pub mod mpsc {
             let leftover = {
                 let mut state = self.shared.lock();
                 state.rx_alive = false;
-                state.rx_waker = None;
-                std::mem::take(&mut state.queue)
+                (state.rx_waker.take(), std::mem::take(&mut state.queue))
             };
-            // Dropped outside the lock: destructors may send on this channel.
+            // Dropped outside the lock: destructors may send on this channel,
+            // and so may what goes with the last waker of a task.
             drop(leftover);
         }
     }
