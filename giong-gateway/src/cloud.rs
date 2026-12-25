@@ -404,7 +404,12 @@ mod tests {
 
     /// The same for a gateway that sent `earlier` before, in that order.
     fn hinted_after(engine: Engine, path: &str, earlier: &[&str], body: &str) -> (Value, bool) {
-        let seen = Seen::new(64);
+        // A fixed key: with a random one, the digests of two earlier requests
+        // now and then push out the one a test asks for.
+        let seen = Seen {
+            key: 1,
+            ..Seen::new(SEEN_SLOTS)
+        };
         for sent in earlier {
             let scanned = scan::scan(sent.as_bytes()).expect("the test's body scans");
             hints_seen(
