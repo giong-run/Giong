@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong::time::{sleep, timeout};
 use giong_http::client::{Client, ErrorKind};
@@ -59,7 +59,7 @@ impl App {
 
 impl Handler for App {
     fn stream_body(&self, req: &Request) -> Option<u64> {
-        (req.path() != "/whole").then_some(1 << 20)
+        (req.path() != "/whole").then_some(8 << 20)
     }
 
     async fn call(&self, req: Request) -> Response {
@@ -290,6 +290,161 @@ fn a_body_begun_after_the_head_of_the_response_is_sent() {
         }
         drop(body);
         assert_eq!(read_all(&mut response).await, b"");
+    });
+}
+
+/// A server that answers as it reads takes no more of the body once the
+/// client's window is full of the answer: a client that reads nothing before
+/// its body is out waits for the server, and the server for it.
+#[test]
+fn the_response_is_read_while_a_body_held_in_memory_is_written() {
+    run(|| async {
+        let (base, client) = serve(App::default());
+        // Past the windows and the buffers of both directions together.
+        let (sent, shouted) = (vec![b'a'; 6 << 20], vec![b'A'; 6 << 20]);
+        let request = client.post(&format!("{base}/shout")).body(sent.clone());
+        let response = request.send().await.unwrap();
+        assert!(response.body() == shouted, "{response:?}");
+
+        let request = client.post(&format!("{base}/shout")).body(sent.clone());
+        let mut response = request.send_streaming().await.unwrap();
+        assert!(read_all(&mut response).await == shouted);
+
+        // Given up half-way, it ends the upload and costs nothing else.
+        let request = client.post(&format!("{base}/shout")).body(sent);
+        let mut response = request.send_streaming().await.unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        drop(response);
+        let again = client.post(&format!("{base}/whole")).body("abc");
+        assert_eq!(again.send().await.unwrap().body(), b"whole 3");
+    });
+}
+
+/// Rejected with nothing processed, a request goes again at once, also when
+/// the server says so of the body alone (STOP_SENDING) and leaves its own side
+/// of the stream open: nothing more would come on it.
+#[test]
+fn a_request_whose_body_is_rejected_goes_again_at_once() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let config = ServerConfig::new(server_tls).unwrap();
+        let endpoint = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let url = format!("https://{}/", endpoint.local_addr().unwrap());
+        let server = giong::spawn(async move {
+            let conn = endpoint.accept().await.unwrap();
+            let mut control = conn.open_uni().await.unwrap();
+            control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            // H3_REQUEST_REJECTED
+            recv.stop(0x10b);
+            let rejected = Instant::now();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let again = rejected.elapsed();
+            recv.read_to_end(4 << 20).await.unwrap();
+            send.write_all(&[0x01, 0x03, 0x00, 0x00, 0xd9])
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            // Until the client goes, which has its answer then.
+            let _ = conn.accept_bi().await;
+            again
+        });
+        let client = Client::builder()
+            .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
+            .timeout(Duration::from_secs(20))
+            .build();
+        let res = client.post(&url).body(vec![7; 3 << 20]).send().await;
+        assert_eq!(res.unwrap().status(), 200);
+        drop(client);
+        // An answer is waited for as long after another error.
+        let again = server.await.unwrap();
+        assert!(again < Duration::from_secs(4), "{again:?}");
+    });
+}
+
+/// A server that answers every request whole and at once, reads what the
+/// client sends 30 ms later, and writes down how much that was in all.
+fn answers_then_reads() -> (String, Client, Rc<RefCell<Vec<usize>>>) {
+    let (server_tls, client_tls) = tls();
+    let config = ServerConfig::new(server_tls).unwrap();
+    let endpoint = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let url = format!("https://{}/", endpoint.local_addr().unwrap());
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let log = read.clone();
+    giong::spawn(async move {
+        while let Some(conn) = endpoint.accept().await {
+            let log = log.clone();
+            giong::spawn(async move {
+                // The control stream, with empty SETTINGS.
+                let mut control = conn.open_uni().await.unwrap();
+                control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    // HEADERS with `:status 200`, of the static table.
+                    let head = [0x01, 0x03, 0x00, 0x00, 0xd9];
+                    send.write_all(&head).await.unwrap();
+                    send.finish().unwrap();
+                    let log = log.clone();
+                    giong::spawn(async move {
+                        sleep(Duration::from_millis(30)).await;
+                        let mut size = 0;
+                        while let Ok(Some(piece)) = recv.read().await {
+                            size += piece.len();
+                        }
+                        log.borrow_mut().push(size);
+                    });
+                }
+            });
+        }
+    });
+    let client = Client::builder()
+        .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
+        .timeout(Duration::from_secs(10))
+        .build();
+    (url, client, read)
+}
+
+/// Posts `size` bytes, streamed or not, to such a server, reads the answer
+/// and drops it, with the client if `last`; then waits for what the server
+/// read, which the heads of the request and of its frames add to.
+async fn gets_all(size: usize, streamed: bool, last: bool) {
+    let what = format!("{size} bytes, streamed: {streamed}, last: {last}");
+    let (url, client, read) = answers_then_reads();
+    let mut client = Some(client);
+    let post = client.as_ref().unwrap().post(&url);
+    if streamed {
+        let (request, body) = post.streamed_body();
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        client.take_if(|_| last);
+        for _ in 0..size >> 18 {
+            body.send(vec![7; 1 << 18]).await.expect(&what);
+        }
+    } else {
+        let request = post.body(vec![7; size]);
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        client.take_if(|_| last);
+    }
+    let arrived = async {
+        while read.borrow().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let arrived = timeout(Duration::from_secs(30), arrived).await;
+    arrived.expect(&what);
+    let got = read.borrow()[0];
+    assert!((size..size + 1000).contains(&got), "{what}: {got}");
+}
+
+/// The answer does not say that the body is not wanted (RFC 9114, section
+/// 4.1): a server that goes on reading gets all of it, after `send` has
+/// returned and the response is dropped, and the client perhaps too.
+#[test]
+fn a_server_that_answers_first_and_reads_later_gets_the_whole_body() {
+    run(|| async {
+        for size in [1 << 20, 3 << 20, 8 << 20] {
+            for (streamed, last) in [(false, false), (false, true), (true, false), (true, true)] {
+                gets_all(size, streamed, last).await;
+            }
+        }
     });
 }
 

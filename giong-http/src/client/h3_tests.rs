@@ -3,16 +3,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use giong_quic::{ClientConfig, Connection, Endpoint, SendStream, ServerConfig};
+use giong_quic::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
 
+use super::h3::Unsent;
 use super::h3_hostile::{ask, data, headers, pattern, serve, Data, Seeded, Source};
 use super::{Client, ClientBuilder, ErrorKind};
-use crate::h3::frame::{self, kind, Header, Settings};
+use crate::h3::frame::{self, kind, Code, Header, Settings};
 use crate::{Body, Handler, Request, Response, Server, Version};
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -577,6 +578,387 @@ fn a_streamed_request_rejected_after_its_body_was_taken_is_not_sent_again() {
         assert_eq!(err.kind(), ErrorKind::Closed, "{err}");
         assert!(err.to_string().contains("not sent again"), "{err}");
     });
+}
+
+/// The requests a server got: the streams to answer on and to read from.
+type Requests = Rc<RefCell<Vec<(SendStream, RecvStream)>>>;
+
+/// A server with small windows (four bodies it does not read fill the
+/// connection's) that sends the head of an answer at once, and the end after
+/// it if `whole`. The rest is the test's: it says nothing of the body, not
+/// that it will not read it either (STOP_SENDING). And a client for it.
+fn answers_at_once(whole: bool) -> (String, Client, Requests) {
+    answers_with(whole, 64 << 10, 256 << 10)
+}
+
+/// The same with these windows, a stream's and the connection's.
+fn answers_with(whole: bool, stream: u32, connection: u32) -> (String, Client, Requests) {
+    let (server_tls, client_tls) = tls();
+    let transport = giong_quic::TransportConfig::default().windows(stream, connection);
+    let config = ServerConfig::new(server_tls).unwrap().transport(transport);
+    let endpoint = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let url = format!("https://{}/", endpoint.local_addr().unwrap());
+    let client = Client::builder()
+        .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
+        .timeout(Duration::from_secs(20))
+        .build();
+    let requests = Requests::default();
+    let taken = requests.clone();
+    drop(giong::spawn(async move {
+        let conn = endpoint.accept().await.unwrap();
+        let _control = control(&conn).await;
+        while let Ok((mut send, recv)) = conn.accept_bi().await {
+            let _ = send.write_all(&headers(Some(200), &[])).await;
+            if whole {
+                let _ = send.finish();
+            }
+            taken.borrow_mut().push((send, recv));
+        }
+    }));
+    (url, client, requests)
+}
+
+/// The next request of [`answers_at_once`], once it is there.
+async fn taken(requests: &Requests) -> (SendStream, RecvStream) {
+    loop {
+        if let Some(request) = requests.borrow_mut().pop() {
+            return request;
+        }
+        giong::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The bodies of the first `count` requests were reset with `code`.
+async fn bodies_reset(requests: &Requests, count: usize, code: u64) {
+    let mut requests = requests.take();
+    assert!(requests.len() >= count, "{} requests", requests.len());
+    for (_, body) in &mut requests[..count] {
+        let end = body.read_to_end(2 << 20).await.map(|b| b.len());
+        let end = end.expect_err("a body that came whole");
+        assert_eq!(giong_quic::reset_code(&end), Some(code), "{end}");
+    }
+}
+
+/// Until it is let go, what is left of such a body holds the connection's
+/// window, and a request after them waits. Reset with H3_NO_ERROR: their
+/// requests were answered, not cancelled.
+#[test]
+fn bodies_in_memory_that_an_answered_server_never_reads_are_let_go() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        let post = || giong::spawn(client.post(&url).body(vec![7; 1 << 20]).send());
+        let posts = [post(), post(), post(), post()];
+        while requests.borrow().len() < 4 {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        for post in posts {
+            assert_eq!(post.await.unwrap().unwrap().status(), 200);
+        }
+        bodies_reset(&requests, 4, 0x100).await;
+    });
+}
+
+/// `send` holds the program back until a body in memory is out, as slow as
+/// the server may read it: bodies sent one after the other do not pile up.
+/// What ends one is how long the server takes nothing, not how long it takes
+/// for the whole: here half as long again as it may take nothing.
+#[test]
+fn a_response_is_over_once_the_body_in_memory_is_out() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        let read = Rc::new(Cell::new(0));
+        let (request, so_far) = (client.post(&url).body(vec![7; 1 << 20]), read.clone());
+        let sent = giong::spawn(async move {
+            let res = request.send().await;
+            (res.unwrap().status(), so_far.get())
+        });
+        let (_answer, mut body) = taken(&requests).await;
+        let mut next = 0;
+        while let Some(piece) = body.read().await.unwrap() {
+            read.set(read.get() + piece.len());
+            if read.get() > next {
+                next += 64 << 10;
+                giong::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(read.get() > 1 << 20, "{read:?}");
+        let (status, before) = sent.await.unwrap();
+        assert_eq!(status, 200);
+        // All but what the stream's window has room for.
+        assert!(before >= (1 << 20) - (64 << 10), "{before}");
+    });
+}
+
+/// The head and the pieces of the response are given out as they come, its end
+/// once the body is out. Asking for it again and again starts nothing anew, not
+/// the time of a server that takes nothing either.
+#[test]
+fn the_end_of_a_response_waits_for_the_body_in_memory() {
+    for reads in [true, false] {
+        run(|| async move {
+            let (url, client, requests) = answers_at_once(false);
+            let request = client.post(&url).body(vec![7; 1 << 20]);
+            let mut res = request.send_streaming().await.unwrap();
+            let (mut answer, mut body) = taken(&requests).await;
+            answer.write_all(&data(b"piece")).await.unwrap();
+            answer.finish().unwrap();
+            assert_eq!(res.chunk().await.unwrap().unwrap(), b"piece");
+            let mut asked = 0;
+            loop {
+                let soon = Duration::from_millis(300);
+                if let Ok(end) = giong::time::timeout(soon, res.chunk()).await {
+                    assert_eq!(end.unwrap(), None);
+                    break;
+                }
+                asked += 1;
+                assert!(asked < 10, "read: {reads}");
+                if reads {
+                    assert!(body.read_to_end(2 << 20).await.unwrap().len() > 1 << 20);
+                }
+            }
+            assert!(asked > 0, "read: {reads}");
+            if !reads {
+                requests.borrow_mut().push((answer, body));
+                bodies_reset(&requests, 1, 0x100).await;
+            }
+        });
+    }
+}
+
+/// The wait for the body is part of `send`, which has a timeout, and over when
+/// the server says that it wants no more of it, with any code: it has answered.
+#[test]
+fn a_wait_for_the_body_ends_with_the_request_and_at_the_servers_word() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        client.preconnect(&url).await.unwrap();
+        let request = client.post(&url).body(vec![7; 1 << 20]);
+        let err = request.timeout(Duration::from_millis(500)).send().await;
+        let err = err.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout, "{err}");
+        bodies_reset(&requests, 1, 0x10c).await;
+
+        let sent = giong::spawn(client.post(&url).body(vec![7; 1 << 20]).send());
+        let (_answer, mut body) = taken(&requests).await;
+        body.stop(0);
+        let sent = giong::time::timeout(Duration::from_millis(500), sent).await;
+        let res = sent.expect("a wait after STOP_SENDING").unwrap();
+        assert_eq!(res.unwrap().status(), 200);
+    });
+}
+
+/// A way to `server` that takes `rate` bytes a second, for `slow` after its
+/// first datagram, and any number then. Back it has no limit.
+fn slow_link(server: SocketAddr, rate: u32, slow: Duration) -> SocketAddr {
+    let bind = || Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (front, back) = (bind(), bind());
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(Mutex::new(None));
+    let (from, to, seen) = (front.clone(), back.clone(), client.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0; 65536];
+        let mut first = None;
+        while let Ok((n, peer)) = from.recv_from(&mut buf) {
+            *seen.lock().unwrap() = Some(peer);
+            if first.get_or_insert_with(Instant::now).elapsed() < slow {
+                std::thread::sleep(Duration::from_secs(n as u64) / rate);
+            }
+            let _ = to.send_to(&buf[..n], server);
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 65536];
+        while let Ok((n, _)) = back.recv_from(&mut buf) {
+            if let Some(peer) = *client.lock().unwrap() {
+                let _ = front.send_to(&buf[..n], peer);
+            }
+        }
+    });
+    addr
+}
+
+/// The windows open in steps, an eighth of 256 KiB here. A link that takes two
+/// seconds for one, twice as long as the server may take nothing, does not cost
+/// the body: it is on its way all the time.
+#[test]
+fn a_body_goes_out_whole_over_a_slow_link() {
+    run(|| async {
+        let (url, client, requests) = answers_with(true, 256 << 10, 256 << 10);
+        let server = url["https://".len()..url.len() - 1].parse().unwrap();
+        let link = slow_link(server, 16 << 10, Duration::from_secs(3));
+        let request = client.post(&format!("https://{link}/"));
+        let sent = giong::spawn(request.body(vec![7; 400 << 10]).send());
+        let (_answer, mut body) = taken(&requests).await;
+        let read = body.read_to_end(1 << 20).await.unwrap().len();
+        assert!(read > 400 << 10, "{read}");
+        assert_eq!(sent.await.unwrap().unwrap().status(), 200);
+    });
+}
+
+/// What goes out may be all for other requests: a body that is never read is
+/// let go beside them too, after twelve times as long.
+#[test]
+fn a_body_never_read_is_let_go_on_a_busy_connection() {
+    run(|| async {
+        let (url, client, requests) = answers_at_once(true);
+        let started = Instant::now();
+        let sent = giong::spawn(client.post(&url).body(vec![7; 1 << 20]).send());
+        let unread = taken(&requests).await;
+        while !sent.is_finished() {
+            let other = giong::spawn(client.post(&url).body(vec![7; 32 << 10]).send());
+            let (_answer, mut body) = taken(&requests).await;
+            body.read_to_end(64 << 10).await.unwrap();
+            assert_eq!(other.await.unwrap().unwrap().status(), 200);
+            giong::time::sleep(Duration::from_millis(50)).await;
+        }
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(11), "{took:?}");
+        // Not after its timeout, 20 seconds.
+        assert_eq!(sent.await.unwrap().unwrap().status(), 200);
+        requests.borrow_mut().push(unread);
+        bodies_reset(&requests, 1, 0x100).await;
+    });
+}
+
+/// A server that stops the body of its first request with `code` (and does
+/// not reset its own side, which RFC 9114 asks of one that rejects or cancels
+/// a request), and answers it with a 413 after `answer`, if that is given. It
+/// reads the next requests and answers them. Counts the requests.
+fn stops_first(endpoint: Endpoint, code: u32, answer: Option<Duration>) -> Rc<Cell<usize>> {
+    let requests = Rc::new(Cell::new(0));
+    let count = requests.clone();
+    drop(giong::spawn(async move {
+        let conn = endpoint.accept().await.unwrap();
+        let _control = control(&conn).await;
+        let (mut first, mut recv) = conn.accept_bi().await.unwrap();
+        count.set(1);
+        recv.stop(code);
+        if let Some(after) = answer {
+            giong::time::sleep(after).await;
+            let _ = first.write_all(&headers(Some(413), &[])).await;
+            let _ = first.finish();
+        }
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            count.set(count.get() + 1);
+            recv.read_to_end(4 << 20).await.unwrap();
+            send.write_all(&headers(Some(200), &[])).await.unwrap();
+            send.finish().unwrap();
+        }
+    }));
+    requests
+}
+
+/// The status, or the error, of a request whose body, too large to be out
+/// before the server says something, meets [`stops_first`]; and how many
+/// requests that took. A streamed body begins with the second.
+async fn stopped(
+    streamed: bool,
+    code: u32,
+    answer: Option<Duration>,
+) -> (Result<u16, super::Error>, usize) {
+    let (endpoint, url, client) = pair();
+    let requests = stops_first(endpoint, code, answer);
+    let request = client.post(&format!("{url}/"));
+    let sent = if streamed {
+        let (request, body) = request.streamed_body();
+        let count = requests.clone();
+        let producer = giong::spawn(async move {
+            while count.get() < 2 {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            body.send(vec![7; 2 << 20]).await.unwrap();
+        });
+        let sent = request.send().await;
+        drop(producer);
+        sent
+    } else {
+        request.body(vec![7; 2 << 20]).send().await
+    };
+    (sent.map(|res| res.status()), requests.get())
+}
+
+/// H3_REQUEST_REJECTED says that nothing of the request was processed.
+#[test]
+fn a_request_whose_body_the_server_rejects_is_sent_again() {
+    for streamed in [false, true] {
+        run(|| async move {
+            let (status, requests) = stopped(streamed, 0x10b, None).await;
+            assert_eq!((status.unwrap(), requests), (200, 2), "{streamed}");
+        });
+    }
+}
+
+/// A server that stops a body with another error may answer all the same
+/// (one that drops the body it does not want, with an error code of its QUIC
+/// library, then sends its 413), and is waited for, but not for long.
+#[test]
+fn a_server_that_stops_a_body_with_an_error_has_a_while_to_answer() {
+    for streamed in [false, true] {
+        run(|| async move {
+            let soon = Some(Duration::from_millis(100));
+            let (status, requests) = stopped(streamed, 0, soon).await;
+            assert_eq!((status.unwrap(), requests), (413, 1), "{streamed}");
+            let (status, requests) = stopped(streamed, 0x10c, None).await;
+            let err = status.unwrap_err();
+            assert_eq!((err.kind(), requests), (ErrorKind::Closed, 1), "{err}");
+            assert!(err.to_string().contains("error code 0x10c"), "{err}");
+        });
+    }
+}
+
+/// With H3_NO_ERROR the answer is certain, and may take its time.
+#[test]
+fn a_server_that_wants_no_more_of_a_body_has_time_to_answer() {
+    for streamed in [false, true] {
+        run(|| async move {
+            let late = Some(Duration::from_millis(1500));
+            let (status, requests) = stopped(streamed, 0x100, late).await;
+            assert_eq!((status.unwrap(), requests), (413, 1), "{streamed}");
+        });
+    }
+}
+
+/// The producer of a streamed one hears of it at once, not when the answer
+/// comes, also when it has not begun.
+#[test]
+fn a_producer_whose_body_is_not_wanted_is_told_before_the_answer() {
+    run(|| async {
+        let (endpoint, url, client) = pair();
+        let requests = stops_first(endpoint, 0x100, Some(Duration::from_millis(1500)));
+        let (request, body) = client.post(&format!("{url}/")).streamed_body();
+        let answered = Rc::new(Cell::new(false));
+        let after = answered.clone();
+        let producer = giong::spawn(async move {
+            while requests.get() == 0 {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            giong::time::sleep(Duration::from_millis(200)).await;
+            assert!(body.send("first").await.is_err());
+            assert!(!after.get(), "told after the answer");
+        });
+        let res = request.send().await.unwrap();
+        answered.set(true);
+        assert_eq!(res.status(), 413);
+        producer.await.unwrap();
+    });
+}
+
+/// Checked here and not at a server: neither QUIC engine shows what a stream
+/// is reset with once its reader has asked to stop.
+#[test]
+fn a_request_the_server_has_its_answer_for_is_not_cancelled() {
+    for (unsent, code) in [
+        (Unsent::Stopped(0x100), Code::NoError),
+        (Unsent::NotTaken, Code::NoError),
+        (Unsent::Stopped(0x10b), Code::RequestCancelled),
+        (Unsent::Stopped(0), Code::RequestCancelled),
+        (Unsent::Aborted, Code::RequestCancelled),
+        (Unsent::Lost, Code::RequestCancelled),
+    ] {
+        assert_eq!(unsent.code(), code, "{unsent:?}");
+    }
 }
 
 #[test]

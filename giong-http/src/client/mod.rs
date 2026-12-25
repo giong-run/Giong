@@ -476,6 +476,19 @@ impl ClientBuilder {
     /// that has no body, such as a 204 or the answer to a HEAD request: read
     /// it to its end to let the body finish.
     ///
+    /// A server may answer before it has read the request's body. The rest of
+    /// one held in memory ([`RequestBuilder::body`]) goes out while the
+    /// answer is read, and the answer ends once the body is out:
+    /// [`send`](RequestBuilder::send) returns then, as does the
+    /// [`chunk`](StreamingResponse::chunk) that gives `None`, both within
+    /// the request's timeout.
+    ///
+    /// A server that has answered whole and then takes nothing of the body
+    /// for five seconds does not get the rest: unread, it would hold up the
+    /// connection's other requests. While the connection is busy, with the
+    /// body itself on a slow link or with other requests, that takes up to a
+    /// minute.
+    ///
     /// `quic` carries the TLS settings, which must offer the ALPN protocol
     /// `h3` (`giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])`
     /// trusts the machine's certificate authorities), and the transport's: its idle timeout is what closes an unused
@@ -1525,9 +1538,7 @@ impl Client {
             let body = source.take().map(|s| Rc::new(h3::BodySource::new(s)));
             let response = async {
                 let Some(body) = &body else {
-                    let mut stream = conn.send(&req).await?;
-                    stream.response().await?;
-                    return Ok(stream);
+                    return conn.send(&req).await;
                 };
                 // The response's head is awaited while the body is sent.
                 conn.send_streamed(&req, body).await
@@ -2849,6 +2860,11 @@ impl RequestBuilder {
     /// it is the longest wait for each piece of the body, so a body that
     /// keeps arriving can take as long as it needs, and one that stops is
     /// noticed.
+    ///
+    /// Over HTTP/3 the response may come before the server has read the
+    /// request's body, and dropping it cancels what is left of that: read
+    /// the response to its end, also one without a body, for the server to
+    /// get all of the request's.
     ///
     /// Not cancel safe, like [`send`](Self::send).
     pub async fn send_streaming(self) -> Result<StreamingResponse, Error> {
