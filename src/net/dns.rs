@@ -464,7 +464,15 @@ impl Resolver {
             let waiting = match self.inner.flights.borrow_mut().entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut flight) => {
                     let (tx, rx) = oneshot::channel();
-                    flight.get_mut().push(tx);
+                    let waiting = flight.get_mut();
+                    // Lookups given up leave their channel here. Dropped
+                    // before the list would grow, it stays within twice
+                    // the lookups that still wait.
+                    if waiting.len() == waiting.capacity() {
+                        waiting.retain(|tx| !tx.is_closed());
+                        waiting.reserve(waiting.len().max(4));
+                    }
+                    waiting.push(tx);
                     rx
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -1513,6 +1521,32 @@ mod tests {
             };
             assert_eq!(addrs, [IpAddr::from([192, 0, 2, 1])]);
             assert_eq!(ttl, MAX_PARTIAL_TTL);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn lookups_given_up_do_not_pile_up_behind_the_one_under_way() {
+        let server = half_a_server(false);
+        crate::block_on(async {
+            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
+            let mut under_way = pin!(r.lookup_ip("slow.test"));
+            let mut waits = pin!(r.lookup_ip("slow.test"));
+            let once = |mut f: Pin<&mut dyn Future<Output = _>>| {
+                let polled: Poll<io::Result<Vec<IpAddr>>> = f
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+                assert!(polled.is_pending());
+            };
+            once(under_way.as_mut());
+            once(waits.as_mut());
+            for _ in 0..5000 {
+                once(pin!(r.lookup_ip("slow.test")));
+            }
+            let flights = r.inner.flights.borrow();
+            let kept = &flights["slow.test"];
+            assert!(kept.len() < 100, "{} waiters kept", kept.len());
+            assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 1);
         });
     }
 
