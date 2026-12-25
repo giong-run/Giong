@@ -25,8 +25,10 @@ runs under [One worker to N](#one-worker-to-n): a 4-vCPU virtual machine (Xeon
 2026, before 1.0, unless they name a date or a version, and were not repeated.
 
 "Monoio (tuned)" is Monoio with `DEFER_TASKRUN` passed through `uring_builder`. Monoio's
-default ring has no such flag and is about 20% slower on the small response; comparing
-against the default would flatter giong.
+default ring has no such flag and is about 20% slower on the small response here; comparing
+against the default would flatter giong. The [core primitives](#core-primitives) and the
+[lab](#benchmark-lab) ran Monoio on its default ring; one core was measured again with each of
+its three rings ([below](#benchmark-lab)).
 
 ## Throughput at 50 connections
 
@@ -34,7 +36,7 @@ against the default would flatter giong.
 |---|---|---|---|---|---|
 | Node.js (`http`) | 39.5k | 14.3k | 1.3k | 54k | 87.5 MB |
 | Bun | 147.7k | 22.1k | 2.4k | 126k | 27.2 MB |
-| Axum (Tokio + hyper) | 161.0k | 18.3k | 4.4k | 18k | 4.8 MB |
+| Axum (Tokio + hyper) | 161.0k | 18.3k | 4.4k | 18k ¹ | 4.8 MB |
 | Raw Tokio, own parser | 174.1k (168–179k) | 35.7k (35–38k) | 4.5k | 1.52M | 3.8 MB |
 | Hand-written epoll | 170.9k (159–175k) | 37.1k (36–37k) | 4.5k | 1.61M | 2.8 MB |
 | Glommio | 143.9k (133–149k) | 36.4k (34–37k) | 4.4k | 1.06M | 15.3 MB |
@@ -45,6 +47,13 @@ against the default would flatter giong.
 
 Requests per second; "Pipelined" sends 16 requests per write; "Memory" is resident memory
 after the run.
+
+¹ This is not Axum's speed. `axum::serve` leaves Nagle's algorithm on, so each batch of answers
+waits about 40 ms for the client's delayed ACK. With `TCP_NODELAY` set on its connections, Axum
+answers 133.8k pipelined requests/s where the same run gives 18.3k without it and giong-http
+1.80M; the other columns do not change (2026-12-25, one core, five rounds of 3 s,
+[`bench/results/pipelined-nodelay/`](../bench/results/pipelined-nodelay/summary.txt)). On two cores it
+was not measured with `TCP_NODELAY`.
 
 - **giong, tuned Monoio, raw Tokio and epoll are within noise on `/json`.** At this rate
   `wrk` is the bottleneck: in the `syscalls.sh` run below giong's core was busy 78% of the
@@ -57,9 +66,9 @@ after the run.
 - **`/users` separates the batching runtimes from the rest**: giong and Monoio at 63–64k,
   giong-http at 58k, and raw Tokio, epoll and Glommio at 35–37k. They send a whole batch of responses in one system call; a
   server that issues one `send` per response wakes the other vCPU each time, which is
-  expensive in a virtual machine. On bare metal the gap was 5 to 6%: 122k on giong, 117k on
-  epoll and 116k on raw Tokio
-  ([results](../bench/results/bare-metal-epyc-4345p/linux-7.0/README.md)). `giong-http`
+  expensive in a virtual machine. On bare metal the gap was 5 to 6%: 122.3k on giong, 116.6k on
+  epoll and 115.6k on raw Tokio, with giong-http level with those two at 116.0k
+  ([results](../bench/results/bare-metal-epyc-4345p/linux-7.0/run/summary.txt)). `giong-http`
   is 9% behind giong here.
 - **`/compute` is about the same for every Rust server** (4.0k to 4.5k), as it should be: the
   time goes into the function, not the runtime.
@@ -92,7 +101,8 @@ from `/proc`. It is the number to trust when the load generator is the limit.
   servers keep a read buffer per connection. Throughput ranges at 5,000 connections are
   wide (giong 120–162k, tuned Monoio 103–156k), so the CPU column is the one to read. On
   bare metal it is not the cheapest: 3.02 µs against 2.79 for epoll, 2.88 for raw Tokio and
-  2.99 for tuned Monoio, with level p99s (15.8 to 16.3 ms).
+  2.99 for tuned Monoio, with level p99s (15.8 to 16.3 ms;
+  [results](../bench/results/bare-metal-epyc-4345p/linux-7.0/scale/summary.txt)).
 - **At 50 and 1,000 connections giong, tuned Monoio and epoll are level** on CPU per
   request (4.4–4.6 µs); raw Tokio is 5–8% more expensive and Glommio 25–60%.
 - p99 is the noisiest number in the table. Raw Tokio's 50 ms at 1,000 connections is the
@@ -307,9 +317,11 @@ of this run was not kept, and it has not been repeated:
   system calls per request, and the same throughput as raw Tokio and the hand-written
   server on every route. At 5,000 connections it keeps the throughput of io_uring, 29%
   above the other two, at 16% more CPU per request than on io_uring.
-- **What sets giong apart comes from io_uring**: a batch of responses in one system call. On the
-  8 KB response that is worth 70% more requests per second and 40% less CPU per request on this
-  virtual machine, and 5 to 6% more requests on bare metal. Allow io_uring where you can.
+- **What sets giong apart from these epoll servers comes from io_uring**: a batch of responses in
+  one system call, as Monoio does too. On the 8 KB response giong on io_uring serves 70% more
+  requests per second than giong on epoll, with 40% less CPU per request, on this virtual machine.
+  On bare metal it serves 5 to 6% more than the hand-written epoll server and raw Tokio. Allow
+  io_uring where you can.
 - `giong-http` on epoll: 160.1k requests/s on `/json` against 175.6k on io_uring, and 1.05M
   against 1.28M pipelined; we have not found yet where the pipelined gap comes from.
 
@@ -320,7 +332,7 @@ other two; 100 connections, three rounds.
 
 | Server | `/json` | `/users` | `/compute` | Pipelined `/json` |
 |---|---|---|---|---|
-| Axum | 202.8k | 31.8k | 8.3k | 36k |
+| Axum | 202.8k | 31.8k | 8.3k | 36k ¹ |
 | Raw Tokio | 360.6k (354–361k) | 77.9k | 8.2k | 3.11M |
 | Hand-written epoll | 305.5k | 83.1k | 8.4k | 2.66M |
 | Glommio | 226.6k | 81.5k | 8.1k | 2.29M |
@@ -530,8 +542,8 @@ connection ended up).
 `bench/tls.sh`: `giong-http` + `giong-tls` against Axum + `axum-server`, in this run both on
 rustls with `ring`, so the TLS library and the cryptography were the same. The runtime, the HTTP
 layer, the TLS settings and the handlers differ: Axum has a router and serialises with serde,
-giong-http writes its JSON by hand. Since 1.6.9 giong-tls encrypts TLS 1.3 records itself and has
-its own X25519; that has not been measured against Axum. The server gets one core and `wrk` three (the load
+giong-http writes its JSON by hand. giong-tls has encrypted TLS 1.3 records itself since 1.6.9 and has had
+its own X25519 since 1.6.10; this benchmark has not been run again with them. The server gets one core and `wrk` three (the load
 generator has to encrypt too); 50 connections, TLS 1.3, an ECDSA P-256 certificate, seven
 interleaved rounds on a 4-vCPU VM (2026-11-17, [`bench/results/tls/`](../bench/results/tls/README.md)).
 The server's core was 97–100% busy in every row, so the server was the limit. The plain
@@ -547,8 +559,9 @@ HTTP rows are from the earlier session of five rounds (`bench/results/tls/2026-1
 | **giong-http + giong-tls** | **146.6k (136–155k)** | **48.7k (47–50k)** | **8.4k (7.9–9.1k)** | **116 µs** |
 
 - **On kept-alive connections giong's HTTPS is 1.8 times Axum + rustls on `/json` and 2.6
-  times on `/users`.** Most of the `/users` factor is not TLS but the handler: with the same serde
-  handler giong-web is 1.8 times Axum there, without TLS.
+  times on `/users`.** The `/users` factor is not TLS: without TLS giong-http is 2.8 times Axum
+  there. Part of it is the handler, which writes its JSON by hand where Axum's uses serde: with the
+  same serde handler giong-web is 1.8 times Axum, without TLS.
 - **On bare metal the factors are smaller** (2026-11-27, one core): `/json` 393k against 304k (1.3
   times), `/users` 101k against 51k (2.0 times), new connections 17.2k against 14.6k (1.18 times).
 - **TLS cost giong 4% on `/json` and 14% on `/users`**, where there are more bytes to encrypt, in
@@ -584,19 +597,19 @@ are in the [`giong-tls` README](../giong-tls/README.md#when-it-pays-off).
 
 `bench/postgres.sh`: [`giong-postgres`](../giong-postgres/README.md#performance) against
 tokio-postgres with deadpool-postgres, each client on one core, the same PostgreSQL 16
-server on the other three, 64 tasks issuing statements back to back. Medians, statements
-per second:
+server on the other three, 64 tasks issuing statements back to back, all clients taking turns
+in four rounds (2026-12-25). Medians, statements per second:
 
 | Client, connections | One row by key | p99 | 100 rows | p99 |
 |---|---|---|---|---|
-| **giong-postgres, 3** | **311.4k** | **0.43 ms** | **71.3k** | **2.0 ms** |
-| tokio-postgres + deadpool, 4 | 55.4k | 1.7 ms | 25.4k | 3.9 ms |
-| tokio-postgres + deadpool, 64 (its best) | 93.8k | 1.5 ms | 28.6k | 4.1 ms |
+| **giong-postgres, 3** | **390.6k** | **0.25 ms** | **73.5k** | **1.5 ms** |
+| tokio-postgres + deadpool, 16 | 86.4k | 1.1 ms | 32.3k | 2.4 ms |
+| tokio-postgres + deadpool, 64 (its best) | 125.1k | 0.86 ms | 37.2k | 2.1 ms |
 
 Statements from every task share the pool's connections and are pipelined, so one client
-core does 3.3 and 2.5 times the work of deadpool at its best. tokio-postgres can pipeline too when
-tasks share a few `Client`s; deadpool does not offer that, and it was not measured. The rows with 3
-and 64 connections are separate runs of 3 rounds each. Over one shared connection
+core does 3.1 and 2.0 times the work of deadpool at its best (3.3 and 2.5 times in the first runs,
+in November). tokio-postgres can pipeline too when
+tasks share a few `Client`s; deadpool does not offer that, and it was not measured. Over one shared connection, in earlier runs,
 both libraries pipeline and the server's single backend is the limit; there giong-postgres
 is 6% behind tokio-postgres at the median (52.1k against 55.6k by key, 24.6k against 25.9k on
 100 rows). With
@@ -631,19 +644,27 @@ the [giong-postgres README](../giong-postgres/README.md#batched-reads).
 
 `bench/mysql.sh`: [`giong-mysql`](../giong-mysql/README.md#performance) against mysql_async and
 SQLx on Tokio, each client on one core with its own pool, the same MySQL 8.0 server on the
-other three, 64 tasks issuing statements back to back. Medians, statements per second:
+other three, 64 tasks issuing statements back to back, all clients taking turns in five rounds
+(2026-12-25). Medians, statements per second:
 
 | Client, connections | One row by key | p99 | 100 rows | p99 |
 |---|---|---|---|---|
-| **giong-mysql, 3** | **150.7k** | **0.81 ms** | **38.9k** | **3.4 ms** |
-| SQLx, 64 (its best) | 29.3k | 3.9 ms | 10.4k | 9.1 ms |
-| mysql_async, 4 (its best) | 19.0k | 5.5 ms | 8.9k | 10.6 ms |
+| **giong-mysql, 3** | **185.8k** | **0.57 ms** | **42.4k** | **2.6 ms** |
+| mysql_async, 64 (its best) | 117.0k | 1.1 ms | 23.4k | 4.5 ms |
+| SQLx, 64 (its best), without its ping before each statement | 46.7k | 2.2 ms | 15.4k | 6.3 ms |
+| SQLx, 64, as it comes | 29.6k | 2.8 ms | 13.6k | 7.2 ms |
 
 Statements from every task share the pool's connections and are pipelined, so one client
-core does 5.1 and 3.7 times the work of SQLx at its best, and the server becomes the limit.
-One connection shared by every task does about what SQLx does with 64. The crate's README
-has the full table, including mysql_async's default pool settings and more connections
-than the server has cores.
+core does 1.6 and 1.8 times the work of mysql_async at its best, and 4.0 and 2.8 times that of
+SQLx. mysql_async does not reset a connection between statements here; by default it does. The
+crate's README has the full table.
+
+**Corrected on 2026-12-25.** This page said 5.1 and 3.7 times SQLx "at its best", with
+mysql_async slower still, at 19.0k and 8.9k; the README and the website said 5.1 times SQLx.
+That was wrong, and our benchmark's fault: it
+gave mysql_async's pool a minimum of one connection, so the pool closed connections that were
+idle for a moment and kept connecting again, and it left SQLx's ping before each statement on
+without saying so.
 
 ## Redis
 
@@ -754,7 +775,7 @@ Raw data: [bench/results/fs](../bench/results/fs/summary.txt).
 | Tokio, one core: `tokio::fs::File` | | | 80k | 75k |
 | Tokio, 4 cores: `tokio::fs::read`, `spawn_blocking` | 33k | 88k | 38k | 88k |
 
-- **Reads at an offset: 7.7 to 9.6 times Tokio at its best, 15 times `tokio::fs::File`, level
+- **Reads at an offset: 7.7 to 9.6 times Tokio at its best, 15 to 16 times `tokio::fs::File`, level
   with a blocking `std` call.** giong first copies from the page cache with
   `preadv2(RWF_NOWAIT)`, one system call that never waits for the disk, and goes through the
   ring only when the data is not cached. On Tokio every read is a hand-off to another thread
@@ -765,8 +786,9 @@ Raw data: [bench/results/fs](../bench/results/fs/summary.txt).
   and closing go through the ring. What giong buys is a worker that never waits when the data
   is not cached, which this benchmark does not measure.
 
-Measured on 2026-12-25 on a 4-vCPU cloud VM (Linux 6.18). Until then this table and the README
-gave Tokio's 163k on one task, `read_at` in `spawn_blocking`, the name `tokio::fs`. That run is
+Measured on 2026-12-25 on a 4-vCPU cloud VM (Linux 6.18). Until then the README called Tokio's
+163k on one task `tokio::fs`, and this table did not say what it was: `read_at` in
+`spawn_blocking`. That run is
 in [bench/results/fs/2026-11-17](../bench/results/fs/2026-11-17/summary.txt), and the one before
 the page-cache path in
 [bench/results/fs/before-core-pr](../bench/results/fs/before-core-pr/summary.txt).
@@ -796,9 +818,10 @@ runtime: [bench/results/core/vm](../bench/results/core/vm/README.md), this run's
 | resolve `localhost` | **157** (143) | 31,653 | | | | 33,260 |
 
 - **giong is ahead of every Tokio flavour in every row**, except TCP round trips, where giong,
-  Monoio (on its default ring) and Tokio are level within the rounds' ranges.
-- Two more workloads are in the raw data: `connect`, where giong is ahead (9.8 against 10.6 µs for
-  compio), and `timeout`, where smol is level (24.8 against 25.4 ns).
+  Monoio (on its default ring) and Tokio are level within the rounds' ranges, and 100,000 sleeping
+  tasks, where the ranges overlap too (below).
+- Two more workloads are in the raw data: `connect`, where giong is ahead on io_uring (9.8 against 10.6 µs for
+  compio) and behind compio on epoll (11.4), and `timeout`, where smol is level (24.8 against 25.4 ns).
 - **giong is ahead of Monoio and Glommio on spawning, yields, oneshots and the token
   chain** (38.3 against 44.3 ns to spawn and join, 62.7 against 72.0 per task in the
   chain). **Monoio is ahead on the three channel rows above, Glommio on bouncing a value.**
@@ -945,8 +968,11 @@ On bare metal on 2026-11-27, against h3 on quinn
 ¹ `bench/quic`'s own test server on giong's UDP sockets. The HTTP/3 rows run on the giong-quic crate;
 its raw streams have not been measured on bare metal.
 
-With 4 workers giong has one endpoint per worker on the same port, and quinn has one endpoint on
-Tokio's multi-thread runtime, its usual setup. quinn with several endpoints was not measured.
+With 4 workers giong has one endpoint per worker on the same port. In the HTTP/3 rows quinn has one
+endpoint on Tokio's multi-thread runtime, its usual setup; quinn with several endpoints was not
+measured. In the raw QUIC row quinn's test server runs on Tokio's current-thread runtime whatever the
+number of workers, so that row is quinn on one thread (94% of a core) against giong on four workers
+(113% of a core).
 
 ## Benchmark lab
 
@@ -961,8 +987,9 @@ every scenario and the raw data are in
 second run of the cores, connections, payload and mixed scenarios an hour later, which
 moves no row below from ahead to behind or back, in [`recheck/`](../bench/results/lab/cloud-4vcpu/recheck/summary.md).
 This VM was slower and noisier than the one of the first run (2026-11-21, at 1.0): every
-runtime's numbers moved, so compare the ratios between runs, not the absolute numbers. Three
-rows marked ² have been measured again since, below the table.
+runtime's numbers moved, so compare the ratios between runs, not the absolute numbers. The
+last column is that first run's ratio; its raw data is no longer in the repository. Monoio
+ran on its default ring. Three rows marked ² have been measured again since, below the table.
 
 | Scenario | Metric | giong | Best of the others | | | 1.0 (2026-11-21) |
 |---|---|---:|---|---:|---|---:|
@@ -984,10 +1011,15 @@ rows marked ² have been measured again since, below the table.
 
 ² Measured again after this run:
 
-- **One core and 1 KB answers are level with Monoio** since 1.6.20, which takes more completions
-  from io_uring in one go: 0.998 of Monoio's requests per second in both, over 18 and 14
-  interleaved rounds. The p99 of 1 KB answers is 1.14 times Monoio's
-  ([`bench/results/defer-drain/`](../bench/results/defer-drain/README.md)).
+- **One core is level with Monoio over 64 connections, and behind it over 16.** Since 1.6.20
+  giong takes more completions from io_uring in one go, which closed the gap over 64
+  connections ([`bench/results/defer-drain/`](../bench/results/defer-drain/README.md)). That
+  run and this table have Monoio on its default ring, so it was repeated on 2026-12-25 with
+  each of its rings (default, `COOP_TASKRUN`, `DEFER_TASKRUN`), 15 to 20 interleaved rounds.
+  Over 64 connections giong serves 2% to 5% more small answers, which is within the noise. Over
+  16 it serves 6% to 9% fewer 1 KB answers, 9% to 10% fewer 1 KB uploads and 6% to 7% fewer
+  16 KB answers (level with the `DEFER_TASKRUN` ring there), with a p99 from 4% lower to 19% higher
+  ([`bench/results/monoio-rings/`](../bench/results/monoio-rings/README.md)).
 - **The p99 at 8,000 connections did not reproduce**: on a second machine of the same kind the
   servers lie inside each other's ranges, with the 1.6.15 code too
   ([`bench/results/conns-8k/`](../bench/results/conns-8k/README.md)).
@@ -999,8 +1031,7 @@ The rest of the run:
   the second run).
 - **Still ahead** with two cores, on idle-connection memory and on peak memory under
   overload; level on answers of 64 KB and 1 MB.
-- **Still behind**: Monoio on 16 KB answers (0.955) and 1 KB uploads (0.945) on one core,
-  measured with 1.6.20, both with a higher p99 (1.42 and 1.24 times); Tokio on short requests
+- **Still behind**: Monoio on one core over 16 connections (above); Tokio on short requests
   mixed with long ones (p99 1.83 and 1.68 times Tokio's on two cores), where its work stealing
   moves a short request to another core while a long one computes and a thread-per-core runtime
   makes it wait (`giong_http::Server::rescue_after` set to 250 µs brings it level with axum and
@@ -1062,7 +1093,8 @@ Linux 6.18 ([`bench/overload.sh`](../bench/overload.sh), raw data in
 | | axum, off / with `LoadShed` | 0 / 0 | 0 / 0 | 10,234 / 10,167 ms |
 
 The percentages are of giong's capacity on io_uring (8,525 req/s); axum's is 7,890 and giong's on
-epoll 7,871, so 6,800 is 86% of theirs. giong on epoll also had 391 errors at 17,000.
+epoll 7,871, so 6,800 is 86% of theirs. giong on epoll with `max_queue_delay` also had errors at
+17,000: 1,097, 0 and 391 in its three runs of 15 s.
 
 Over capacity, a server without control answers nobody in time: the queue grows for
 everyone. tower's `LoadShed` refuses nothing here, because the queue is in front of the

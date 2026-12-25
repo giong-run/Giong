@@ -150,14 +150,14 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 |---|---|---|---|
 | **Memory per idle HTTP/2 connection**, lower is better | 2.7 KiB (giong-http) | 23.8 KiB (axum) | **8.8×** less, [bench/h2.sh](bench/h2.sh) |
 | **File reads**, 4 KiB reads/s, cached | 1.21M (giong::fs) | 158k (Tokio, spawn_blocking) | **7.7×**, [bench/fs.sh](bench/fs.sh) |
-| **MySQL**, statements/s, one row by key | 150.7k (giong-mysql) | 29.3k (SQLx) | **5.1×**, [bench/mysql.sh](bench/mysql.sh) |
-| **HTTP/2 over TLS**, requests/s, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
-| **PostgreSQL**, statements/s, one row by key | 311.4k (giong-postgres) | 93.8k (tokio-postgres, deadpool) | **3.3×**, [bench/postgres.sh](bench/postgres.sh) |
+| **HTTP/2 over TLS**, requests/s, 27-byte answers, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
+| **PostgreSQL**, statements/s, one row by key | 390.6k (giong-postgres) | 125.1k (tokio-postgres, deadpool) | **3.1×**, [bench/postgres.sh](bench/postgres.sh) |
+| **MySQL**, statements/s, one row by key | 185.8k (giong-mysql) | 117.0k (mysql_async) | **1.6×**, [bench/mysql.sh](bench/mysql.sh) |
 | **gRPC**, 100-byte unary calls/s, tonic's client | 259.0k (giong-grpc) | 172.8k (tonic) | **1.5×**, [bench/grpc.sh](bench/grpc.sh) |
-| **HTTPS**, requests/s, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
-| **HTTP/3**, requests/s, bare metal | 395.7k (giong-http) | 307.6k (h3 on quinn) | **1.3×**, [raw results](bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md) |
+| **HTTPS**, requests/s, 27-byte answers, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
+| **HTTP/3**, requests/s, 27-byte answers, bare metal | 395.7k (giong-http) | 307.6k (h3 on quinn) | **1.3×**, [raw results](bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md) |
 | **Routing and JSON**, requests/s | 152.5k (giong-web) | 118.3k (axum) | **1.3×**, [bench/web.sh](bench/web.sh) |
-| **Redis**, GETs/s, at half the CPU | 640k (giong-redis) | 492k (redis-rs) | **1.3×**, [bench/redis.sh](bench/redis.sh) |
+| **Redis**, GETs/s, at half the CPU per command | 640k (giong-redis) | 492k (redis-rs) | **1.3×**, [bench/redis.sh](bench/redis.sh) |
 
 <!-- /results -->
 
@@ -173,8 +173,9 @@ sends the statements of 64 tasks over 3.
 - Short requests that share two cores with long computations wait longer than on Tokio, which
   moves waiting work to another core: p99 2.37 ms against 1.29. giong-http does that only with
   `Server::rescue_after`, which costs throughput and is off by default.
-- On one core a tuned Monoio is level on small answers and 4 to 6% ahead on 16 KB answers and 1 KB
-  uploads, with a lower p99.
+- On one core Monoio is level over 64 connections and ahead over 16: giong serves 6 to 9% fewer
+  1 KB answers, 9 to 10% fewer 1 KB uploads and up to 7% fewer 16 KB answers, depending on
+  Monoio's io_uring settings ([all three measured](bench/results/monoio-rings/README.md)).
 - One PostgreSQL connection shared by every task is 6% behind tokio-postgres, unless
   `Config::gather_answers` is on.
 - An HTTP answer written by hand straight onto Tokio's sockets beats giong-http, 518k requests/s

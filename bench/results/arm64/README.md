@@ -46,8 +46,8 @@ show the same ordering.
 wrk runs on its own cores (one thread with 50 connections, or two threads with 100). `giong` and
 `tokio-raw` are the same program on the two runtimes, so that pair compares runtimes.
 `giong-http` and `axum` compare the libraries, but not the handlers: axum has a router and
-serialises with serde, and giong-http writes its JSON by hand, which decides most of the `users`
-row. All values are medians.
+serialises with serde, and giong-http writes its JSON by hand. On x86_64 that handler alone is worth
+about 1.7 times on `users` (`../web/`); it was not measured apart here. All values are medians.
 
 | endpoint | 1 core: giong | tokio-raw | Δ | 2 cores: giong | tokio-raw | Δ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -68,7 +68,8 @@ row. All values are medians.
 axum's pipelined result (19.5k req/s) is left out of the table: it does not show axum's
 speed. `axum::serve` leaves Nagle's algorithm on, and 800 requests in flight at 19.5k a
 second is 41 ms a batch, the length of a delayed ACK. The x86_64 results show the same
-(18.2k, 44 ms, `../summary.txt`).
+(18.2k, 44 ms, `../summary.txt`), and there axum answers 133.8k with `TCP_NODELAY` set
+(`../pipelined-nodelay/`).
 
 **Losses, stated plainly:**
 - **Memory.** Gióng's server holds 0.8 MB more than the same program on Tokio with one

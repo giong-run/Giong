@@ -13,7 +13,7 @@ no index. Medians of 3 rounds, range in brackets; every run is in `raw.csv`, the
 | client CPU for 1000 MiB | **0.49 s** | 1.05 s | 1.19 s |
 | client peak RSS | **4.5 MiB** | 36.3 MiB | 13.0 MiB |
 | COPY TO STDOUT, MiB/s | 114 (106-127) | 124 (104-130) | ~123 |
-| client CPU for 1000 MiB | **1.34 s** | 1.63 s | 1.33 s |
+| client CPU for 1000 MiB | 1.34 s | 1.63 s | 1.33 s |
 | client peak RSS | **4.3 MiB** | 38.4 MiB | 13.0 MiB |
 
 - **The server is the limit for every client**: its one backend is busy for the whole copy

@@ -1,7 +1,7 @@
 //! Load generator for bench/mysql.sh: mysql_async or SQLx on a current-thread
 //! Tokio runtime (one core, like one giong worker).
 //!
-//!   bench-mysql-tokio <url> <point|list> <async|async-default|sqlx> <tasks> <seconds>
+//!   bench-mysql-tokio <url> <point|list> <async|async-default|sqlx|sqlx-default> <tasks> <seconds>
 //!
 //! Each runs through its own pool of POOL_SIZE connections (4 by default),
 //! the usual way to use it in a service; both keep prepared statements per

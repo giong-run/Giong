@@ -33,9 +33,9 @@ number of attempts (4.25 on average for ML-DSA-44, 5.1 for 65, 3.85 for
   Keccak are those of the verification
   ([`../mldsa`](../mldsa/README.md)); the mask y is sampled four
   polynomials at a time.
-- Without AVX2 (`--cfg giong_pq_portable`, or an old processor) it is
-  1.9 to 2.2 times slower than aws-lc-rs, which has assembly for that case
-  too.
+- Without AVX2 (`--cfg giong_pq_portable`, or an old processor) it takes
+  1.9 to 2.2 times as long as aws-lc-rs does with its AVX2 assembly on this
+  machine. aws-lc-rs without AVX2, where it runs C too, was not measured.
 
 ## One key pair (`keygen.tsv`)
 
@@ -54,7 +54,7 @@ each ready to sign (for giong: its parts in the NTT domain and Â).
   instructions. It was up to 17% slower (27.6, 45.7 and 62.1 µs on the same
   machine before).
 - **Loss: with AVX2 alone it is still 11% to 13% slower** (ML-DSA-65 46.5
-  against 42.0 µs), and 2.3 to 2.5 times slower without AVX2. A server
+  against 42.0 µs), and without AVX2 it takes 2.3 to 2.5 times as long as aws-lc-rs with AVX2. A server
   does it once, when it loads a key given as a seed (a key given expanded
   is checked instead, about as costly), so it costs a few microseconds per
   process, not per handshake.
