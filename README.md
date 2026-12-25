@@ -306,7 +306,9 @@ write most of its code ([how](docs/DEVELOPMENT.md)). With contributions from:
   open at runtime shutdown ([#4](https://github.com/giong-run/Giong/issues/4), fixed in 0.2.1).
 - [@concacotdua](https://github.com/concacotdua): the `fast-gzip` feature of giong-web,
   31% less server CPU per gzipped response
-  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4).
+  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4), and
+  `BodySender::send_shared` of giong-http, asked for in
+  [#1181](https://github.com/giong-run/Giong/issues/1181) with an implementation of their own.
 
 Every release thanks its contributors in [CHANGELOG.md](CHANGELOG.md).
 
