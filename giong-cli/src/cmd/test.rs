@@ -5,7 +5,7 @@
 //! a finding with its panic message.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -219,15 +219,13 @@ fn is_build_setting(key: &str) -> bool {
         || matches!(key, "RUSTFLAGS" | "RUSTDOCFLAGS")
 }
 
-/// The `.env` variables the environment does not set already, and the names
-/// of those left out because they are build settings.
-pub(crate) fn env_from_dotenv(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
-    let Some((vars, _bad)) = dotenv::read(&root.join(".env")) else {
-        return (Vec::new(), Vec::new());
-    };
+/// The variables of the `.env` files in `settings` ([`dotenv::folders`])
+/// that the environment does not set already, and the names of those left
+/// out because they are build settings.
+pub(crate) fn env_from_dotenv(settings: &[PathBuf]) -> (Vec<(String, String)>, Vec<String>) {
     let mut env = Vec::new();
     let mut build = Vec::new();
-    for v in vars {
+    for v in dotenv::of_service(settings, ".env") {
         if is_build_setting(&v.key) {
             build.push(v.key);
         } else if std::env::var_os(&v.key).is_none() {
@@ -554,7 +552,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
     };
-    let (env, build_settings) = env_from_dotenv(&project.root);
+    let (env, build_settings) = env_from_dotenv(&project.settings_here());
     // A warm build of `giong dev --warm` that runs now makes way rather
     // than hold cargo's lock (src/cmd/warm.rs).
     super::warm::make_way(&project.root);
@@ -887,7 +885,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         )
         .unwrap();
         std::fs::write(dir.join(".env"), "FROM_DOTENV=yes\n").unwrap();
-        let (env, _) = env_from_dotenv(&dir);
+        let (env, _) = env_from_dotenv(std::slice::from_ref(&dir));
         let (first, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert_eq!((first.passed, first.failed), (3, 0), "{first:?}");
         let (second, _, _) =

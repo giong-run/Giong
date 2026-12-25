@@ -209,6 +209,8 @@ impl Schedule {
 /// The warm builds of one runner: the [`Schedule`] and the cargo it runs.
 pub(crate) struct Warm {
     root: PathBuf,
+    /// Whose `.env` `giong test` gives the tests, run where the runner was.
+    settings: Vec<PathBuf>,
     schedule: Schedule,
     child: Option<Child>,
     /// Whether `giong check` runs clippy here, asked once.
@@ -216,9 +218,10 @@ pub(crate) struct Warm {
 }
 
 impl Warm {
-    pub(crate) fn new(root: &Path) -> Warm {
+    pub(crate) fn new(root: &Path, settings: Vec<PathBuf>) -> Warm {
         Warm {
             root: root.to_path_buf(),
+            settings,
             schedule: Schedule::new(Instant::now()),
             child: None,
             clippy: None,
@@ -312,7 +315,7 @@ impl Warm {
                         .map(|w| w.to_string()),
                 );
                 words.push("--no-run".into());
-                env = super::test::env_from_dotenv(&self.root).0;
+                env = super::test::env_from_dotenv(&self.settings).0;
             }
         }
         let cargo = crate::project::cargo().get_program().to_os_string();
