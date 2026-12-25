@@ -280,7 +280,9 @@ fn agents_block(version: &str, offer: &Offer, serves: Serves) -> String {
 
 This project runs on [Gióng](https://giong.run) {version}, a thread-per-core async runtime
 for Rust: one worker per core, nothing shared between workers, no Tokio underneath. The
-skill in `.claude/skills/giong/SKILL.md` has every rule; the ones that matter most:
+skill in `.claude/skills/giong/SKILL.md` has every rule. The README of each giong crate, of
+the version this project uses, is in `~/.cargo/registry/src/*/<crate>-<version>/` once the
+project was built: read it before writing code against the crate. The rules that matter most:
 
 - **No macros.** `giong::Builder::new().shutdown_on_signals(true).build()?.run(|_worker| async {{ .. }})`
   starts a future per worker; tests use `giong::block_on(async {{ .. }})` in a plain `#[test]`.
@@ -288,8 +290,8 @@ skill in `.claude/skills/giong/SKILL.md` has every rule; the ones that matter mo
   Futures need not be `Send`; per-worker state is `Rc<RefCell<T>>`, never borrowed across
   an `.await`.
 - **Never block a worker**: `giong::fs`, `giong::net`, `giong::time`, never `std::fs`,
-  `std::net` or `std::thread::sleep` on a worker. Heavy work goes to `std::thread::spawn`
-  and comes back through `giong::sync::oneshot`.
+  `std::net` or `std::thread::sleep` on a worker. A call that blocks goes to
+  `giong::spawn_blocking(f).await`, a long computation to `giong::spawn_compute(f).await`.
 - **`bind` takes IP addresses** (`127.0.0.1:8080`), never `localhost`.
 - **Every wait for another party has a deadline**: `giong::time::timeout(duration, fut)`.
 - **Errors carry a code** (`GIONG-E0102: ... Fix: ...`). Match on `giong::error::code(&err)`,
