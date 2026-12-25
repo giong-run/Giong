@@ -1829,7 +1829,8 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
 /// Saves at the moments that matter, made by a cargo that stands in for the
 /// real one: `during` is run before the build and `after` once the program
 /// is linked, each once, and `log` has a line for the start of each build and
-/// one for the end of each that was not given up.
+/// one for the end of each that was not given up before that. `after` comes
+/// last: the runner may see that save before this cargo has ended.
 #[cfg(unix)]
 #[test]
 fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
@@ -1853,8 +1854,8 @@ echo start >> "$STEPS/log"
 step during
 "$REAL_CARGO" "$@"
 code=$?
-step after
 echo end >> "$STEPS/log"
+step after
 exit $code"#,
         "",
     );
