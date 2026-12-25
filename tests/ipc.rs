@@ -582,7 +582,6 @@ fn a_peer_with_full_blocking_eventfds_does_not_stop_the_worker() {
             let client = SockPath(p.0.clone());
             let client = std::thread::spawn(move || {
                 let (sock, _base, efds) = raw_client_with(&client, 4096, 0);
-                std::mem::forget(client);
                 for fd in efds {
                     let full = u64::MAX - 1;
                     // SAFETY: writes 8 bytes from a live u64.
@@ -591,7 +590,7 @@ fn a_peer_with_full_blocking_eventfds_does_not_stop_the_worker() {
                 }
                 let mut b = [0u8; 1];
                 std::io::Read::read_exact(&mut &sock, &mut b).unwrap();
-                (sock, efds)
+                (client, sock, efds)
             });
             let (tx, rx) = listener.accept().await.unwrap();
             let held = client.join().unwrap();
