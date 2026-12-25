@@ -1103,6 +1103,28 @@ service (the runtime and the sockets), where a concurrency limit cannot see it.
 the stalls this VM has (about 20 ms of lost CPU now and then): 2.9% on io_uring and 7.7% on
 epoll.
 
+## After a slow spell
+
+Clients that reuse the connection they used last (Go's `net/http` and Node's `http.Agent` do)
+can keep one worker full long after the cause is gone. Two workers, each with a database of its
+own that has 4 places and takes 10 ms, 530 requests a second at random times; for 10 s the
+database takes three times as long, then 30 s as before. Without and with
+`Server::spread_connections(true)`, medians of 6 rounds, 4-vCPU cloud VM, Linux 6.18
+([`bench/spread.sh`](../bench/spread.sh), raw data, a handler that computes and an even load in
+[`bench/results/spread/`](../bench/results/spread/README.md)):
+
+| | Before, p50 | 15 to 30 s after, p50 | p99 | Requests on the busiest worker | Connections closed |
+|---|---:|---:|---:|---:|---:|
+| io_uring, off | 10 ms | 110 ms | 136 ms | 74% | 0 |
+| io_uring, on | 10 ms | **10 ms** | 22 ms | 60% | 38 |
+| epoll, off | 11 ms | 91 ms | 113 ms | 73% | 0 |
+| epoll, on | 10 ms | **10 ms** | 20 ms | 61% | 36 |
+
+With it on, p50 was back after 2 to 3 s in all 12 runs (below 2.5 times the normal one, and it
+stayed there). Without, 8 of 12 were not back when the run ended, 30 s after the slow spell, 2
+were after 21 and 29 s, and 2 after 1 and 2 s. It does not help during the slow spell, and does
+not make the load even: a worker stops once it has no more than about twice what the other has.
+
 ## Short requests beside CPU-heavy ones
 
 One server core under two loads at once: 16 connections on `/json` (short) and 8 on a
@@ -1212,7 +1234,7 @@ Reproduce with `bench/run.sh`, `bench/scale.sh`, `bench/workers.sh`, `bench/sysc
 `bench/tls.sh`, `bench/fs.sh`, `bench/core.sh`, `bench/postgres.sh`, `bench/mysql.sh`,
 `bench/redis.sh`, `bench/http-client.sh`, `bench/web.sh`, `bench/memory.sh`, `bench/vs-node.sh`, `bench/vs-stacks.sh`, `bench/compat.sh`,
 `bench/udp-echo.sh`, `bench/grpc.sh`, `bench/quic.sh`, `bench/db-path.sh`,
-`bench/tenants.sh` (as root, for its cgroup), `bench/overload.sh`, `bench/memory-limit.sh` (as root), `bench/sync.sh` and `bench/lab/lab.py`; two cores with
+`bench/tenants.sh` (as root, for its cgroup), `bench/overload.sh`, `bench/spread.sh`, `bench/memory-limit.sh` (as root), `bench/sync.sh` and `bench/lab/lab.py`; two cores with
 `SERVER_CPU=2,3 LOAD_CPU=0,1 WRK_THREADS=2 CONNS=100 OUT=results/2core bench/run.sh 3`.
 Recorded output is in `bench/results/`. A change of a percent or two per request is below
 the noise of these runs; `bench/instructions.sh` counts the server's instructions per

@@ -134,6 +134,18 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   is safe to retry (`GIONG-E1135`): 79% of capacity answered in time. On a machine that
   stalls now and then it also refuses a few percent at normal load
   ([results](../bench/results/overload/README.md)).
+- **Behind clients that keep connections, let a full worker give some away.** A connection
+  stays on the worker that accepted it, and most HTTP clients (Go's `net/http`, Node's
+  `http.Agent`, connection pools of proxies) reuse the one they used last. After a slow spell
+  one worker can keep three quarters of the load that way, with every request on it waiting,
+  long after the cause is gone. `Server::spread_connections(true)` makes that worker close
+  the connection after up to one in ten of its answers until it has no more than about twice
+  what the least loaded worker has; the client opens another, which another worker may accept
+  ([results](../bench/results/spread/README.md)). It does not replace a limit on how long
+  requests may wait: a service whose callers all give up and try again needs that first. Over
+  HTTP/2 some clients fail requests when the `GOAWAY` arrives: leave it off for browsers that
+  connect without a proxy in between (Chrome now and then fails a `fetch`) and for Python's
+  `httpx`; Node's `http2` needs to try again.
 - **In a container, stay under its memory limit.** `Builder::memory_limit(0)` keeps the
   process under its cgroup's limit: the workers give back the memory they keep for reuse,
   then giong-http pauses partial requests, refuses new work (`GIONG-E0082`) and closes the

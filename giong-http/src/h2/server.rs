@@ -84,6 +84,7 @@ use crate::response::{Body, FileBody, Response};
 use crate::server::{
     catching, drop_quietly, give_buffer, take_buffer, Config, Handler, Slot, Transport,
 };
+use crate::spread::Handlers;
 use crate::stall::Stall;
 use crate::trailers::Trailers;
 
@@ -489,6 +490,9 @@ pub(crate) struct Session<'a> {
     settings_seen: bool,
     /// The last stream id of the GOAWAY we sent.
     goaway: Option<u32>,
+    /// The client was asked to open another connection (see
+    /// [`ask_to_leave`](Self::ask_to_leave)).
+    leaving: bool,
     failed: bool,
     resets: Budget,
     cheap: Budget,
@@ -560,6 +564,7 @@ impl<'a> Session<'a> {
             queue: VecDeque::new(),
             settings_seen: false,
             goaway: None,
+            leaving: false,
             failed: false,
             resets: Budget::new(resets.saturating_mul(2), resets),
             cheap: Budget::new(CHEAP_BURST, CHEAP_PER_SEC),
@@ -643,6 +648,7 @@ impl<'a> Session<'a> {
             && !self.grant_due
             && !self.peer_closed
             && self.goaway.is_none()
+            && !self.leaving
             && !self.failed
             && self.resets.full()
             && self.cheap.full();
@@ -875,6 +881,32 @@ impl<'a> Session<'a> {
         for slot in waiting {
             self.remove(slot, Failure::Cut, true);
         }
+    }
+
+    /// Asks the client to send its next requests on another connection,
+    /// without refusing one that is on its way (RFC 9113, section 6.8): a
+    /// GOAWAY that takes every stream. The client closes the connection once
+    /// its requests are answered. If it does not, the last GOAWAY follows
+    /// ([`go_away`](Self::go_away)) after `idle_timeout`, as on any other:
+    /// closed earlier, the connection could still hold the end of an answer
+    /// for a client on a slow link, which would lose it.
+    pub(crate) fn ask_to_leave(&mut self) {
+        self.leaving = true;
+        // Ahead of the answers that wait to be sent. A client that sees the
+        // end of an answer first sends its next request on this connection,
+        // and some then fail it (Node's `http2` does). What waits begins with
+        // a whole frame: `take_out` takes all there is.
+        let mut goaway = Vec::with_capacity(frame::HEAD_LEN + 8);
+        frame::write_goaway(&mut goaway, u32::MAX, Reason::NoError, b"");
+        self.reserve_out();
+        drop(self.out.splice(0..0, goaway));
+    }
+
+    /// Whether the client can be asked to leave: it was not, and the
+    /// connection does not end anyway. Nor before it has acknowledged the
+    /// server's SETTINGS, which must be the first frame it gets.
+    pub(crate) fn can_leave(&self) -> bool {
+        self.settings_acked && !self.leaving && self.goaway.is_none() && !self.failed
     }
 
     /// Stops taking new streams: GOAWAY with the last one taken. The
@@ -2723,15 +2755,16 @@ fn stop_handlers<F>(s: &mut Session, tasks: &mut [Option<HeapFuture<F>>], traces
 }
 
 /// Polls the handler of the stream in `slot`, if it has one, and sends its
-/// answer. A handler that panics loses its stream only.
+/// answer. A handler that panics loses its stream only. Returns whether it
+/// was answered.
 fn poll_handler<F: Future<Output = Response>>(
     s: &mut Session,
     tasks: &mut [Option<HeapFuture<F>>],
     traces: &mut Traces,
     slot: usize,
-) {
+) -> bool {
     let Some(Some(task)) = tasks.get_mut(slot) else {
-        return;
+        return false;
     };
     let waker = s.wakers.get(slot).clone();
     let mut cx = Context::from_waker(&waker);
@@ -2741,7 +2774,7 @@ fn poll_handler<F: Future<Output = Response>>(
         poll_traced(traces, slot, || catching(|| Pin::new(task).poll(&mut cx)))
     };
     match polled {
-        Ok(Poll::Pending) => {}
+        Ok(Poll::Pending) => return false,
         Ok(Poll::Ready(resp)) => {
             tasks[slot] = None;
             if traces.is_some() {
@@ -2757,6 +2790,7 @@ fn poll_handler<F: Future<Output = Response>>(
             s.handler_panicked(slot);
         }
     }
+    true
 }
 
 /// What woke the connection.
@@ -2838,6 +2872,12 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
 
         let mut tasks: Vec<Option<HeapFuture<_>>> = Vec::new();
         let mut traces = Traces(0);
+        // With `Server::spread_connections`. On the heap: without it, every
+        // connection would be larger for it.
+        let mut handlers = slot
+            .filter(|_| cfg.spread)
+            .and_then(Slot::spread)
+            .map(|spread| Box::new(Handlers::new(spread)));
         let mut polls: Vec<usize> = Vec::new();
         // Handlers woken while handlers wait for the client to take responses.
         let mut parked: Vec<usize> = Vec::new();
@@ -2876,6 +2916,8 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             stop_handlers(&mut s, &mut tasks, &mut traces);
             // Handlers to start, each polled at once, so that its answer counts
             // against the budget for responses before the next one starts.
+            // How many answered at once, and how many after they had waited.
+            let (mut at_once, mut ended) = (0u32, 0u32);
             while let Some((slot, req)) = s.next_start() {
                 if tasks.len() <= slot {
                     tasks.resize_with(slot + 1, || None);
@@ -2886,7 +2928,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 match catching(|| HeapFuture::with(move || handler.call(req))) {
                     Ok(task) => {
                         tasks[slot] = Some(task);
-                        poll_handler(&mut s, &mut tasks, &mut traces, slot);
+                        at_once += u32::from(poll_handler(&mut s, &mut tasks, &mut traces, slot));
                     }
                     Err(()) => {
                         if traces.is_some() {
@@ -2914,7 +2956,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     if s.handlers_wait() {
                         parked.push(slot);
                     } else {
-                        poll_handler(&mut s, &mut tasks, &mut traces, slot);
+                        ended += u32::from(poll_handler(&mut s, &mut tasks, &mut traces, slot));
                     }
                     s.service(slot);
                     stop_handlers(&mut s, &mut tasks, &mut traces);
@@ -2930,6 +2972,13 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             }
             s.fill();
             stop_handlers(&mut s, &mut tasks, &mut traces);
+            if let Some(handlers) = &mut handlers {
+                handlers.count(tasks.iter().flatten().count(), ended);
+                let answered = at_once + ended;
+                if answered != 0 && s.can_leave() && handlers.closes(answered, ended) {
+                    s.ask_to_leave();
+                }
+            }
 
             if write.is_none() && !s.out.is_empty() {
                 let (out, counted) = s.take_out();
@@ -3087,6 +3136,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         // out. Close our side, and read what is still on its way for a moment
         // so that the client does not get a reset instead of the GOAWAY.
         drop(tasks);
+        drop(handlers);
         recv.set(None);
         // On the heap, like the preface's receive: once per connection, and
         // inline its states would be kept beside every state of the loop.
@@ -3228,7 +3278,7 @@ mod tests {
         // frames that do no work above all: a client that waits for its
         // connection to park would have them whole again.
         type Busy = (&'static str, fn(&mut Session));
-        let busy: [Busy; 9] = [
+        let busy: [Busy; 10] = [
             ("SETTINGS to come", |s| s.settings_seen = false),
             ("SETTINGS not acknowledged", |s| s.settings_acked = false),
             ("resets", |s| assert!(s.resets.take())),
@@ -3238,6 +3288,7 @@ mod tests {
                 let _ = s.open(11, true, None, false);
             }),
             ("closing", |s| s.goaway = Some(0)),
+            ("a client asked to leave", |s| s.leaving = true),
             ("the client's side closed", |s| s.peer_closed = true),
             ("failed", |s| s.failed = true),
         ];
@@ -3254,6 +3305,21 @@ mod tests {
             (s.resets.last, s.cheap.last) = (resets, cheap);
             assert!(s.rest(epoch).is_some());
         }
+    }
+
+    /// The client is asked to leave ahead of the answers that wait to be
+    /// sent, and not before it has our SETTINGS.
+    #[test]
+    fn a_client_is_asked_to_leave_before_what_waits() {
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
+        assert!(!s.can_leave());
+        s.settings_acked = true;
+        s.out = vec![0, 0, 0, frame::DATA, 1, 0, 0, 0, 1];
+        assert!(s.can_leave());
+        s.ask_to_leave();
+        assert!(!s.can_leave());
+        assert_eq!(Head::parse(&s.out).kind, frame::GOAWAY);
     }
 
     #[test]
