@@ -83,11 +83,12 @@ fn run(argv: &[String]) -> ExitCode {
     let name = match args::command_of(argv) {
         Some(name) => name.to_string(),
         None => {
-            // `giong`, `giong --help`, `giong --version`.
+            // `giong`, `giong --help`, `giong --version`, and their short forms.
+            const KNOWN: [&str; 5] = ["--help", "-h", "--version", "-V", "--json"];
             if let Some(bad) = argv
                 .iter()
                 .take_while(|a| *a != "--")
-                .find(|a| !matches!(a.as_str(), "--help" | "--version" | "--json"))
+                .find(|a| !KNOWN.contains(&a.as_str()))
             {
                 let failure = report::Failure::new(
                     code::Code::USAGE,
@@ -96,7 +97,7 @@ fn run(argv: &[String]) -> ExitCode {
                 );
                 return fail("giong", &failure, json);
             }
-            if argv.iter().any(|a| a == "--version") {
+            if argv.iter().any(|a| a == "--version" || a == "-V") {
                 return cmd::version::print(json);
             }
             return cmd::help::print_overview(json);

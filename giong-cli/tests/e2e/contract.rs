@@ -77,6 +77,24 @@ fn sandboxed(run: crate::harness::Run, home: &Path) -> crate::harness::Run {
     run
 }
 
+/// What people type first at a program they do not know.
+#[test]
+fn h_and_v_are_help_and_version() {
+    let same = |short: &[&str], long: &[&str]| {
+        let (short, long) = (giong(short).run(), giong(long).run());
+        short.expect_code(0);
+        assert_eq!(short.stdout, long.stdout, "{}", short.dump());
+        assert!(!short.stdout.is_empty());
+    };
+    same(&["-h"], &["--help"]);
+    same(&["-V"], &["--version"]);
+    same(&["-V", "--json"], &["--version", "--json"]);
+    same(&["dev", "-h"], &["dev", "--help"]);
+    same(&["dev", "logs", "-h"], &["dev", "--help"]);
+    // -v means verbose to many programs, and nothing here.
+    giong(["-v"]).run().expect_code(2);
+}
+
 #[test]
 fn help_lists_every_command_and_each_has_usage() {
     let cmds = commands();

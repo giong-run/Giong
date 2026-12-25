@@ -379,6 +379,8 @@ fn a_project_is_built_started_and_compared_with_a_commit() {
             "user.name=t",
             "-c",
             "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-qm",
             "v1",
@@ -517,7 +519,8 @@ fn a_service_that_exits_is_reported_with_its_log() {
     .unwrap();
     std::fs::write(
         dir.join("src/main.rs"),
-        "fn main() { eprintln!(\"DATABASE_URL is not set\"); std::process::exit(1) }\n",
+        "fn main() {\n    let _ = std::env::var(\"LISTEN\");\n    \
+         eprintln!(\"DATABASE_URL is not set\");\n    std::process::exit(1)\n}\n",
     )
     .unwrap();
     let (code, v) = giong(&dir, &["bench", "--rate", "10"]);

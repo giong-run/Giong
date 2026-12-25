@@ -549,6 +549,103 @@ fn without_a_path_health_or_the_root_is_measured_and_nothing_else() {
     assert!(!notes(&v).contains("no path was given"));
 }
 
+/// A project with nothing to measure is told so before it is built: a worker
+/// was built for a minute and waited for another, and a gRPC service built
+/// for two. The sources here do not compile, so a build would be told.
+#[test]
+fn a_project_that_takes_no_http_is_refused_before_it_is_built() {
+    if !toolchain("a_project_that_takes_no_http_is_refused_before_it_is_built") {
+        return;
+    }
+    let dir = TempDir::new("bench-none");
+    new_package(&dir, "jobs", "");
+    dir.write("src/main.rs", "fn main() { this_does_not_compile }\n");
+    let refused = |extra: &[&str], code: &str, says: &str| {
+        let (out, v) = bench_project(&dir, extra, false);
+        assert_ne!(out.code(), 0, "{}", out.dump());
+        assert_eq!(v["error"]["code"], code, "{}", out.dump());
+        assert!(v["error"].to_string().contains(says), "{}", out.dump());
+    };
+    refused(&[], "GIONG-E5060", "nothing in this project listens");
+    assert!(!dir.join("target/release").exists(), "it was built");
+    // A path that somebody named answers, whatever the project looks like.
+    refused(&["--path", "/x"], "GIONG-E5002", "this_does_not_compile");
+    refused(&[], "GIONG-E5060", "--path");
+    // It may listen: that is seen once it runs.
+    dir.write(
+        "src/main.rs",
+        "fn main() { std::env::var(\"LISTEN\"); this_does_not_compile }\n",
+    );
+    refused(&[], "GIONG-E5002", "this_does_not_compile");
+
+    dir.write(
+        "grpc/Cargo.toml",
+        "[package]\nname = \"giong-grpc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("grpc/src/lib.rs", "");
+    new_package(
+        &dir,
+        "rpc",
+        "[dependencies]\ngiong-grpc = { path = \"grpc\" }\n",
+    );
+    dir.write(
+        "src/main.rs",
+        "use giong_grpc::{Code, Server};\nfn main() { \"LISTEN\" }\n",
+    );
+    refused(&[], "GIONG-E5063", "ghz");
+    // giong-web answers plain HTTP, beside gRPC and without a word of LISTEN.
+    dir.write(
+        "web/Cargo.toml",
+        "[package]\nname = \"giong-web\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("web/src/lib.rs", "");
+    let web = "giong-web = { path = \"web\" }\n";
+    let grpc = "giong-grpc = { path = \"grpc\" }\n";
+    for (name, dependencies) in [("web", web.to_string()), ("both", format!("{web}{grpc}"))] {
+        new_package(&dir, name, &format!("[dependencies]\n{dependencies}"));
+        dir.write(
+            "src/main.rs",
+            "use giong_grpc::Server;\nfn main() { this_does_not_compile }\n",
+        );
+        refused(&[], "GIONG-E5002", "cargo build --release failed");
+    }
+    // One that only calls such a service may answer plain HTTP.
+    new_package(&dir, "rpc", &format!("[dependencies]\n{grpc}"));
+    dir.write(
+        "src/main.rs",
+        "use giong_grpc::Channel;\nfn main() { \"LISTEN\"; this_does_not_compile }\n",
+    );
+    refused(&[], "GIONG-E5002", "cargo build --release failed");
+}
+
+/// The address may be read in code of the same owner outside the workspace,
+/// which a dependency by path names: such a project is built and asked.
+#[test]
+fn a_service_that_listens_in_a_crate_outside_the_workspace_is_measured() {
+    if !toolchain("a_service_that_listens_in_a_crate_outside_the_workspace_is_measured") {
+        return;
+    }
+    let dir = TempDir::new("bench-outside");
+    dir.write(
+        "kit/Cargo.toml",
+        "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write(
+        "kit/src/lib.rs",
+        &ROUTED.replace("fn main() {", "pub fn serve() {"),
+    );
+    dir.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nkit = { path = \"../kit\" }\n\n[workspace]\n",
+    );
+    dir.write("app/src/main.rs", "fn main() {\n    kit::serve()\n}\n");
+    let app = dir.join("app");
+    let (out, v) = bench_in(&app, &[], 200);
+    out.expect_code(0);
+    assert_eq!(v["data"]["path"], "/health", "{}", out.dump());
+}
+
 /// A path the service refuses is known after one answer: it was found out
 /// after the probe's three seconds of load, or the whole first round.
 #[test]
@@ -599,6 +696,8 @@ fn both_builds_answer_before_the_load() {
             "user.name=t",
             "-c",
             "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-qm",
             "v1",
