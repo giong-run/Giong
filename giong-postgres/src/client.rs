@@ -170,7 +170,15 @@ struct Conn {
 enum Tx {
     /// No `Transaction` is open.
     None,
+    /// `BEGIN` was sent and is not answered yet ([`State::begin`]). If it
+    /// fails, the server runs what comes after the next `Sync` outside the
+    /// transaction, and keeps it: so one request may share the `Sync` that
+    /// ends `BEGIN`, and nothing else is sent until the answer comes.
+    Opening,
     Open,
+    /// `BEGIN` failed ([`State::refused`]): no transaction is open, so
+    /// nothing more is sent until this one ends.
+    Refused,
     /// A statement in it was given up before its answer came (its future
     /// was dropped): it may have run, so committing would commit work the
     /// application believes undone. Nothing more is sent until it ends.
@@ -196,8 +204,17 @@ struct State {
     /// The last request in `out`, while it may still grow into a batch, or
     /// the batch it grew into.
     batch: Option<OpenBatch>,
-    /// How many slots of `queue` are a batch's guard or end, not requests.
+    /// How many slots of `queue` are a batch's guard or end, or a `BEGIN`
+    /// with a request behind it: the rest are answered with a
+    /// `ReadyForQuery` each.
     extra: usize,
+    /// The `BEGIN` of the newest [`Transaction`], until it is answered.
+    begin: Option<Rc<Slot>>,
+    /// Where the `Flush` after `BEGIN` starts in `out`, until it is written
+    /// or taken off.
+    flush_at: Option<usize>,
+    /// Why the open [`Transaction`] did not begin ([`Tx::Refused`]).
+    refused: Option<Error>,
     /// [`READ_ONLY`] is prepared (or its Parse is queued).
     read_only_prepared: bool,
     /// The statements of the batch being answered that have their answer:
@@ -218,7 +235,7 @@ struct OpenBatch {
 
 /// The most statements in one batch.
 const BATCH_MAX: usize = 16;
-/// The length of a `Sync` message.
+/// The length of a `Sync` message, and of a `Flush`.
 const SYNC_LEN: usize = 5;
 /// Makes the transaction of a batch read-only, until its `Sync`: a
 /// statement that writes then fails instead of writing what the batch's
@@ -260,6 +277,35 @@ fn read_only_guard(out: &mut Vec<u8>, prepared: bool) {
     debug_assert!(encoded.is_ok(), "a constant statement encodes");
 }
 
+impl State {
+    /// Whether `BEGIN` is the last request sent: nothing shares its `Sync`
+    /// yet.
+    fn begin_is_last(&self) -> bool {
+        self.begin.is_some()
+            && matches!(self.queue.back(), Some(slot) if slot.batch.get() == Role::Begin)
+    }
+
+    /// Takes the `Flush` after `BEGIN` off the end of `out`, if it is still
+    /// there: the `Sync` of what comes next does its work, and the server
+    /// answers both in one packet. Returns whether it was there.
+    fn take_flush(&mut self) -> bool {
+        match self.flush_at.take() {
+            Some(at) if at + SYNC_LEN == self.out.len() => {
+                self.out.truncate(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends `BEGIN` with a `Flush`: the server answers it at once, and still
+    /// skips what follows if it failed (a `Sync` would end that).
+    fn put_flush(&mut self) {
+        self.flush_at = Some(self.out.len());
+        protocol::flush(&mut self.out);
+    }
+}
+
 enum Entry {
     Ready { stmt: Rc<Statement>, used: u64 },
     Preparing(Rc<Slot>),
@@ -276,8 +322,9 @@ struct Slot {
     /// A statement of an open transaction: giving it up before its answer
     /// marks the transaction [`Tx::Abandoned`].
     in_tx: Option<Weak<Conn>>,
-    /// Its part in a batch: it ends with its own `CommandComplete` or
-    /// error, or (the batch's end) with the `ReadyForQuery`.
+    /// Its part in a batch, or in the start of a transaction: it ends with
+    /// its own `CommandComplete` or error, or (the batch's end) with the
+    /// `ReadyForQuery`.
     batch: Cell<Role>,
     inner: RefCell<SlotInner>,
 }
@@ -292,6 +339,10 @@ enum Role {
     Guard,
     /// The batch's `Sync`.
     End,
+    /// The `BEGIN` of a [`Transaction`]. The slot behind it always owns the
+    /// `Sync` that ends both: the transaction's first statement, or a
+    /// `Sync` sent on its own ([`Conn::sync_begin`]).
+    Begin,
 }
 
 enum Kind {
@@ -444,9 +495,27 @@ impl Drop for Wait {
 #[inline(never)]
 fn abandon_tx(slot: &Slot) {
     if let Some(conn) = slot.in_tx.as_ref().and_then(Weak::upgrade) {
-        if conn.tx.get() == Tx::Open {
-            conn.tx.set(Tx::Abandoned);
-        }
+        conn.abandon_tx();
+    }
+}
+
+/// A statement on its way to be sent, which may wait for the answer to
+/// `BEGIN` or for its own prepare first. Dropped there, it is given up, and
+/// counts in a transaction as one that was sent does: the application cannot
+/// tell the two apart, since it depends on what the connection has prepared
+/// and on how soon `BEGIN` was answered.
+struct Unsent<'a>(&'a Conn);
+
+impl Unsent<'_> {
+    /// It is sent now, or failed.
+    fn over(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_tx();
     }
 }
 
@@ -544,6 +613,9 @@ impl Client {
                 writer: None,
                 queue: VecDeque::new(),
                 extra: 0,
+                begin: None,
+                flush_at: None,
+                refused: None,
                 read_only_prepared: false,
                 held: Vec::new(),
                 batch_failed: false,
@@ -717,6 +789,9 @@ impl Client {
     /// on the server, and what they change stays.
     pub async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let unsent = Unsent(&self.conn);
+        self.conn.begun().await;
+        unsent.over();
         let slot = self
             .conn
             .enqueue(Kind::Simple, |out| protocol::query(out, sql))?;
@@ -729,6 +804,14 @@ impl Client {
     /// commit rolls it back. While it is open, it holds the client mutably,
     /// so no other statement can run on the connection outside it.
     ///
+    /// `BEGIN` is sent at once, so `now()` in the transaction is the time of
+    /// this call, but its answer is not waited for: the first statement
+    /// travels right behind it, which saves a round trip. If `BEGIN` fails
+    /// (the connection was lost, or a cancel request stopped it), the first
+    /// statement does not run and fails with that error, as do every later
+    /// one and [`commit`](Transaction::commit). This call itself fails only
+    /// when the connection is already known to be closed.
+    ///
     /// ```no_run
     /// # async fn f(client: &mut giong_postgres::Client) -> Result<(), giong_postgres::Error> {
     /// let tx = client.transaction().await?;
@@ -738,18 +821,14 @@ impl Client {
     /// # Ok(()) }
     /// ```
     ///
-    /// Cancel safe: if the future is dropped, a transaction it began is rolled
-    /// back.
+    /// Cancel safe: it waits for nothing, and dropping the transaction rolls
+    /// it back.
     pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        // The guard exists before BEGIN is sent: if this future is dropped
-        // while waiting, the guard's drop rolls the transaction back.
-        let tx = Transaction {
+        self.conn.begin()?;
+        Ok(Transaction {
             client: self,
             done: false,
-        };
-        tx.client.conn.tx.set(Tx::Open);
-        tx.client.batch_execute("BEGIN").await?;
-        Ok(tx)
+        })
     }
 
     /// A handle that asks the server to cancel whatever this connection is
@@ -862,6 +941,9 @@ impl Client {
     /// it). Nobody waits for the result; if it fails, the connection is
     /// closed.
     pub(crate) fn reset_session(&self) {
+        // The pool rolled back what was open: a `Transaction` that was
+        // leaked instead of dropped ends here.
+        self.conn.tx.set(Tx::None);
         let deallocate = self.conn.user_prepared.replace(false);
         let sql = if deallocate {
             let mut st = self.conn.state.borrow_mut();
@@ -879,11 +961,13 @@ impl Client {
         }
     }
 
-    /// Queues a statement whose result nobody waits for.
-    pub(crate) fn send_and_forget(&self, sql: &str) {
+    /// Queues a `ROLLBACK` whose result nobody waits for, and ends the
+    /// [`Transaction`]: what is sent next is outside it.
+    pub(crate) fn roll_back(&self) {
+        self.conn.tx.set(Tx::None);
         if let Ok(slot) = self
             .conn
-            .enqueue(Kind::Simple, |out| protocol::query(out, sql))
+            .enqueue(Kind::Simple, |out| protocol::query(out, "ROLLBACK"))
         {
             slot.inner.borrow_mut().abandoned = true;
         }
@@ -912,7 +996,10 @@ impl Client {
         // A statement a batch skipped, or that writes, is sent again alone.
         let mut alone = !batch;
         loop {
-            let slot = self.send(sql, params, !alone).await?;
+            let unsent = Unsent(&self.conn);
+            let slot = self.send(sql, params, !alone).await;
+            unsent.over();
+            let slot = slot?;
             #[cfg(feature = "allocator-api")]
             if store.is_arena() {
                 // Before the reader can see it: it runs only once this task
@@ -942,6 +1029,7 @@ impl Client {
     }
 
     /// Prepares the statement if needed and sends a Bind and Execute for it.
+    /// Until it is done the statement is [`Unsent`].
     async fn send(&self, sql: &str, params: &[&dyn ToSql], batch: bool) -> Result<Rc<Slot>, Error> {
         let stmt = self.conn.statement(sql).await?;
         if stmt.params.len() != params.len() {
@@ -950,6 +1038,9 @@ impl Client {
                 stmt.params.len(),
                 params.len()
             )));
+        }
+        if self.conn.waits_for_begin() {
+            self.conn.begin_answered().await;
         }
         let cached = stmt.conn.is_none();
         let encode = |out: &mut Vec<u8>| {
@@ -1023,6 +1114,15 @@ impl std::fmt::Debug for Client {
 }
 
 impl Conn {
+    /// Marks the open transaction, if there is one, as abandoned.
+    #[cold]
+    #[inline(never)]
+    fn abandon_tx(&self) {
+        if matches!(self.tx.get(), Tx::Open | Tx::Opening) {
+            self.tx.set(Tx::Abandoned);
+        }
+    }
+
     /// Appends a request's messages and queues its slot, or fails without
     /// sending anything.
     fn enqueue(
@@ -1034,14 +1134,90 @@ impl Conn {
     }
 
     /// The link a request sent in the open transaction keeps, or the error
-    /// if the transaction can no longer be committed.
+    /// if the transaction can no longer be committed, or never began.
     #[cold]
     #[inline(never)]
-    fn in_tx(&self) -> Result<Weak<Conn>, Error> {
-        match self.tx.get() {
-            Tx::Abandoned => Err(abandoned()),
+    fn in_tx(&self, st: &State) -> Result<Weak<Conn>, Error> {
+        match (self.tx.get(), &st.refused) {
+            (Tx::Abandoned, _) => Err(abandoned()),
+            (Tx::Refused, Some(e)) => Err(e.clone()),
             _ => Ok(self.weak.clone()),
         }
+    }
+
+    /// Queues the `BEGIN` of a [`Transaction`], in the extended protocol and
+    /// with a `Flush` instead of a `Sync` (see [`Tx::Opening`]).
+    fn begin(&self) -> Result<(), Error> {
+        // One still set belongs to a `Transaction` that was leaked.
+        self.tx.set(Tx::None);
+        let slot = self.enqueue(Kind::Simple, |out| {
+            protocol::parse(out, "", "BEGIN")?;
+            protocol::bind(
+                out,
+                "",
+                0,
+                |_, _| unreachable!("no parameters"),
+                [].into_iter(),
+            )?;
+            protocol::execute(out)
+        })?;
+        slot.batch.set(Role::Begin);
+        let mut st = self.state.borrow_mut();
+        st.put_flush();
+        st.begin = Some(slot);
+        st.refused = None;
+        self.tx.set(Tx::Opening);
+        Ok(())
+    }
+
+    /// Ends `BEGIN` with a `Sync` of its own, if nothing was sent behind it.
+    fn sync_begin(&self, st: &mut State) {
+        if !st.begin_is_last() {
+            return;
+        }
+        st.take_flush();
+        protocol::sync(&mut st.out);
+        st.extra += 1; // The BEGIN: the slot queued here has the answer.
+        let sync = Slot::new(Kind::Simple, false, false, None);
+        sync.inner.borrow_mut().abandoned = true;
+        st.queue.push_back(sync);
+        if let Some(w) = st.writer.take() {
+            w.wake();
+        }
+    }
+
+    /// Whether a prepare, or a statement, has to wait for the answer to
+    /// `BEGIN`: another request already shares its `Sync`.
+    #[inline]
+    fn waits_for_begin(&self) -> bool {
+        self.tx.get() == Tx::Opening && {
+            let st = self.state.borrow();
+            st.begin.is_some() && !st.begin_is_last()
+        }
+    }
+
+    /// Waits until the server has answered `BEGIN`, before any request that
+    /// cannot share its `Sync`: a simple query (after an error in `BEGIN`,
+    /// the server throws it away up to the `Sync`, and runs it outside the
+    /// transaction after it), and `COMMIT`. What is sent next fails if
+    /// `BEGIN` did.
+    async fn begun(&self) {
+        if self.tx.get() == Tx::Opening {
+            self.sync_begin(&mut self.state.borrow_mut());
+            self.begin_answered().await;
+        }
+    }
+
+    /// Waits for the answer to `BEGIN`, or for the connection to fail.
+    async fn begin_answered(&self) {
+        poll_fn(|cx| match &self.state.borrow().begin {
+            Some(slot) => {
+                slot.inner.borrow_mut().wakers.register(cx.waker());
+                Poll::Pending
+            }
+            None => Poll::Ready(()),
+        })
+        .await;
     }
 
     fn enqueue_with(
@@ -1057,14 +1233,34 @@ impl Conn {
         let in_tx = if self.tx.get() == Tx::None {
             None
         } else {
-            Some(self.in_tx()?)
+            Some(self.in_tx(&st)?)
         };
         // Anything else written after a batch ends it.
         st.batch = None;
+        // Only a request in the extended protocol, which the server skips
+        // when BEGIN fails, may end with the same Sync.
+        let joins_begin = st.begin_is_last()
+            && if matches!(kind, Kind::Prepare { .. } | Kind::Execute { .. }) {
+                true
+            } else {
+                self.sync_begin(&mut st);
+                false
+            };
+        debug_assert!(
+            joins_begin || self.tx.get() != Tx::Opening,
+            "sent before BEGIN was answered"
+        );
+        let unflushed = joins_begin && st.take_flush();
         let start = st.out.len();
         if let Err(e) = encode(&mut st.out) {
             st.out.truncate(start);
+            if unflushed {
+                st.put_flush();
+            }
             return Err(e);
+        }
+        if joins_begin {
+            st.extra += 1; // The BEGIN: this request has the answer of both.
         }
         let slot = Slot::new(kind, self.shared.get(), close_on_error, in_tx);
         self.requests.set(self.requests.get() + 1);
@@ -1196,6 +1392,11 @@ impl Conn {
                 }
             };
             let Some(slot) = pending else {
+                if self.waits_for_begin() {
+                    // Another task may prepare the statement meanwhile.
+                    self.begin_answered().await;
+                    continue;
+                }
                 return self.prepare(sql).await;
             };
             match (Wait { slot }).await {
@@ -1269,6 +1470,8 @@ impl Conn {
                 w.wake();
             }
             st.extra = 0;
+            st.begin = None;
+            st.flush_at = None;
             st.read_only_prepared = false;
             st.batch_failed = false;
             let mut slots = std::mem::take(&mut st.held);
@@ -1378,7 +1581,8 @@ impl Conn {
     }
 
     /// Requests sent (or queued to be) that the server has not answered,
-    /// not counting a batch's guard and end.
+    /// not counting a batch's guard and end, nor a `BEGIN` with a request
+    /// behind it.
     #[inline]
     fn owed(&self) -> usize {
         let st = self.state.borrow();
@@ -1583,6 +1787,9 @@ impl Conn {
     ///
     /// Returns whether the message is still to be handled, by the next slot.
     fn handle_batched(&self, slot: Rc<Slot>, msg: &Backend<'_>) -> Result<bool, Error> {
+        if slot.batch.get() == Role::Begin {
+            return self.handle_begin(&slot, msg);
+        }
         let mut inner = slot.inner.borrow_mut();
         match *msg {
             Backend::CommandComplete(command) => {
@@ -1679,6 +1886,53 @@ impl Conn {
         drop(inner);
         self.finish_member(&slot);
         Ok(false)
+    }
+
+    /// The answer to the `BEGIN` of a [`Transaction`], from the same three
+    /// messages. Returns whether the message is still to be handled, by the
+    /// next slot.
+    fn handle_begin(&self, slot: &Rc<Slot>, msg: &Backend<'_>) -> Result<bool, Error> {
+        let (error, handled) = match *msg {
+            Backend::CommandComplete(_) => (None, true),
+            Backend::ErrorResponse(fields) => (Some(self.db_error(fields, true)?), true),
+            _ => match slot.inner.borrow_mut().error.take() {
+                // Its error was too large to read, and skipped.
+                Some(e) if !self.state.borrow().begin_is_last() => (Some(e), false),
+                _ => return Err(Error::protocol("the server did not answer BEGIN")),
+            },
+        };
+        let error = error.map(|e| {
+            e.context("BEGIN failed, so the transaction did not start and nothing sent in it ran")
+        });
+        let mut st = self.state.borrow_mut();
+        if st.queue.len() == 1 {
+            // No statement came yet: the server is told that this is all for
+            // now, so that it counts the session as idle in a transaction
+            // (idle_in_transaction_session_timeout) or, after an error,
+            // stops skipping what comes.
+            self.sync_begin(&mut st);
+        }
+        st.queue.pop_front();
+        st.extra -= 1;
+        self.head_since.set(Some(giong::time::Instant::now()));
+        if let (Some(e), Some(next)) = (&error, st.queue.front()) {
+            // It ends with the same `Sync`: the server skips it.
+            next.inner.borrow_mut().error = Some(e.clone());
+        }
+        // Unless its transaction ended, and maybe another began, meanwhile.
+        if matches!(&st.begin, Some(begin) if Rc::ptr_eq(begin, slot)) {
+            st.begin = None;
+            if self.tx.get() == Tx::Opening {
+                self.tx.set(match error {
+                    None => Tx::Open,
+                    Some(_) => Tx::Refused,
+                });
+                st.refused = error;
+            }
+        }
+        drop(st);
+        slot.inner.borrow_mut().wakers.wake_all();
+        Ok(!handled)
     }
 
     /// Works out a finished request's outcome and wakes whoever waits.
@@ -2063,8 +2317,10 @@ async fn write_loop(conn: Rc<Conn>) {
                 return Poll::Ready(None);
             }
             if !st.out.is_empty() {
-                // What is written cannot grow: a batch ends here.
+                // What is written cannot grow: a batch ends here, and the
+                // `Flush` after a BEGIN stays.
                 st.batch = None;
+                st.flush_at = None;
                 #[cfg(feature = "copy")]
                 if let Some(w) = conn.copy_room.take() {
                     // `out` is empty again: a `CopyIn` fills it while this
@@ -2114,8 +2370,9 @@ async fn write_loop(conn: Rc<Conn>) {
 /// sent through it, [`commit`](Self::commit) included, fails with an
 /// [`ErrorKind::Db`] error that says so, and nothing more is sent. Drop the
 /// transaction or [`rollback`](Self::rollback) it, and run it again from the
-/// start. A statement whose answer had arrived before its future was
-/// dropped does not count: its outcome is known.
+/// start. That holds for one that still waited to be sent too (for the answer
+/// to `BEGIN`, or to be prepared). A statement whose answer had arrived before
+/// its future was dropped does not count: its outcome is known.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,
@@ -2133,10 +2390,10 @@ impl Transaction<'_> {
     /// Not cancel safe: if the future is dropped, the transaction may have been
     /// committed or rolled back, and the caller does not learn which.
     pub async fn commit(mut self) -> Result<(), Error> {
-        if self.client.conn.tx.get() == Tx::Abandoned {
-            // Dropping `self` rolls it back.
-            return Err(abandoned());
-        }
+        let conn = &self.client.conn;
+        conn.begun().await;
+        // Dropping `self` rolls it back.
+        conn.in_tx(&conn.state.borrow())?;
         self.end();
         let slot = self
             .client
@@ -2154,7 +2411,8 @@ impl Transaction<'_> {
 
     /// Runs one last statement and commits, sending the statement and the
     /// `COMMIT` together: one round trip for both. Returns the number of
-    /// rows the statement inserted, updated or deleted.
+    /// rows the statement inserted, updated or deleted. With no statement
+    /// before it, the whole transaction takes one round trip.
     ///
     /// If the statement fails, the transaction is rolled back and its error
     /// is returned. Use it to write a record that must commit with the rest
@@ -2163,9 +2421,6 @@ impl Transaction<'_> {
     /// Not cancel safe: if the future is dropped, the transaction may have
     /// been committed or rolled back, and the caller does not learn which.
     pub async fn commit_after(mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
-        if self.client.conn.tx.get() == Tx::Abandoned {
-            return Err(abandoned());
-        }
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         let stmt = self.client.send(sql, params, false).await?;
         self.end();
@@ -2216,8 +2471,7 @@ impl Deref for Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.end();
-            self.client.send_and_forget("ROLLBACK");
+            self.client.roll_back();
         }
     }
 }

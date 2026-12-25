@@ -19,6 +19,7 @@ mod pool;
 mod server;
 #[cfg(feature = "stream")]
 mod stream;
+mod transaction;
 
 /// Runs `f` on a giong runtime, or skips the test when there is no server.
 fn run<F, Fut>(f: F)
