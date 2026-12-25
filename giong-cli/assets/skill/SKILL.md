@@ -182,7 +182,7 @@ One project folder, one runner, on this machine, like `npm run dev`:
    another binary or address than it serves. A failed build says why (`GIONG-E5009`) and keeps
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
-   connection.
+   connection. `giong dev restart` starts it again without a change to the code.
 3. After each edit, `giong dev wait --json` returns once the build of the files as they are
    now serves (exit 0), or with the error that stopped it (exit 1); then try it with `curl`
    on the printed address.

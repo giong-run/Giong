@@ -5235,6 +5235,7 @@ Another `giong dev` is running for the same project: `.giong/dev.json` names its
 ## How to fix it
 
 - Use the one that runs: it rebuilds and restarts on every save. `giong dev status` says where it serves and how its last build went; `giong dev logs` prints the service's output (all of it is in `.giong/dev.log`).
+- To start the service again without a build: `giong dev restart`.
 - To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`. When you asked for something else, the fix names both commands.
 - One `giong dev` serves one binary of a workspace, not two at once. Let it serve the one you work on.
 
@@ -5352,11 +5353,13 @@ Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output
 "#),
     (5029, r#"# GIONG-E5029: the build of the files did not serve or fail in time
 
-Raised by the `giong` command (giong-cli): `giong dev wait`. In JSON output: `"code": "GIONG-E5029"`.
+Raised by the `giong` command (giong-cli): `giong dev wait` and `giong dev restart`. In JSON output: `"code": "GIONG-E5029"`.
 
 ## What happened
 
 `giong dev wait` returns once the build of the files as they were when it was run serves, or has failed. Neither happened within `--timeout` (120 seconds by default): the build or the service's start took longer, or files kept changing (a formatter or a generator writing in a loop), so each save started a new build. The message says what `giong dev` was doing when the time ran out.
+
+`giong dev restart` returns once the service that it asked for serves, or has failed. When the time runs out it still starts as soon as it can: `giong dev wait` then waits for it.
 
 ## How to fix it
 
@@ -5789,7 +5792,7 @@ giong-mcp's `overview` listed a warning other than a stuck worker: workers that 
 "#),
     (5057, r#"# GIONG-E5057: no running service to ask
 
-Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top`, `giong dashboard` and `giong dev wait`. In JSON output: `"code": "GIONG-E5057"`.
+Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top`, `giong dashboard`, `giong dev wait` and `giong dev restart`. In JSON output: `"code": "GIONG-E5057"`.
 
 ## What happened
 
@@ -5797,11 +5800,11 @@ The command reads a running service through its giong-mcp server, and found none
 
 `giong dev` can run and still have no service to ask: its last build failed, or no build serves yet. The message says which, and `giong dev status` shows the errors. Or `GIONG_MCP` is set for the service, in `.env` or where `giong dev` was started: its giong-mcp then listens there, and not on the socket that `giong dev` gives a service and these commands find.
 
-`giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
+`giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting. `giong dev restart` has the service of `giong dev` started again, and says the same when there is none.
 
 ## How to fix it
 
-- For `giong dev wait`: start `giong dev --background` in the project, then wait.
+- For `giong dev wait`: start `giong dev --background` in the project, then wait. For `giong dev restart`: start it the same way, which is all there is to do.
 - When `giong dev` runs and its build failed: fix the code and save, run `giong dev wait`, then ask again.
 - When `GIONG_MCP` is set for the service: pass that address with `--mcp`, with the service's `GIONG_MCP_TOKEN`, or take `GIONG_MCP` out of `.env`.
 - Start the service with `giong dev` in the project and run the command from the same project.

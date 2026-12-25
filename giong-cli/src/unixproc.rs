@@ -1,5 +1,6 @@
-//! Signals to a process or its group, the user this one runs as and, on
-//! macOS, when a process started, asked of the system itself (Unix).
+//! Signals to a process or its group, the user this one runs as, the terminal a
+//! person types at and, on macOS, when a process started, asked of the system
+//! itself (Unix).
 //!
 //! Also passes the signal that ends `giong dev` on to its service, and takes
 //! the lock by which SQLite keeps programs apart ([`lock_sqlite`]).
@@ -128,6 +129,91 @@ pub(crate) fn is_anothers(pid: u32) -> bool {
 pub(crate) fn user() -> u32 {
     // SAFETY: geteuid(2) takes nothing and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Whether standard input is the terminal this process belongs to, and the
+/// terminal takes what a person types for this process's group: not for a
+/// shell that started it with `&`, or that got the terminal back after
+/// Ctrl-Z and `bg`. None when standard input is no such terminal.
+pub(crate) fn in_foreground() -> Option<bool> {
+    has_terminal(libc::STDIN_FILENO)
+}
+
+/// [`in_foreground`] for the terminal on standard error, where the progress
+/// of a build is drawn.
+pub(crate) fn draws_in_foreground() -> Option<bool> {
+    has_terminal(libc::STDERR_FILENO)
+}
+
+fn has_terminal(fd: libc::c_int) -> Option<bool> {
+    // SAFETY: tcgetpgrp takes a descriptor and getpgrp nothing.
+    let (group, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
+    (group != -1).then_some(group == own)
+}
+
+/// Whether the terminal on standard input gives whole lines, as a shell
+/// leaves it. A program that wants each key as it is typed (`less`, in
+/// `giong dev | less`) turns that off, and what is typed is then its own.
+pub(crate) fn gives_lines() -> bool {
+    // SAFETY: an all-zero `termios`, which holds only numbers, is valid, and
+    // tcgetattr writes one of them.
+    unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(libc::STDIN_FILENO, &mut settings) == 0
+            && settings.c_lflag & libc::ICANON != 0
+    }
+}
+
+/// Waits until something typed can be read from standard input, `limit` at
+/// most. (`select`, since `poll` does not know terminals on every macOS.)
+pub(crate) fn typed_within(limit: std::time::Duration) -> bool {
+    let mut limit = libc::timeval {
+        tv_sec: limit.as_secs() as libc::time_t,
+        tv_usec: limit.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: an `fd_set` holds only bits, of which all zero are valid, and
+    // descriptor 0 is one of those it has room for; select reads and writes
+    // the two values it is given, which outlive the call.
+    unsafe {
+        let mut wanted: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(libc::STDIN_FILENO, &mut wanted);
+        let none = std::ptr::null_mut();
+        libc::select(libc::STDIN_FILENO + 1, &mut wanted, none, none, &mut limit) > 0
+    }
+}
+
+/// Reads what was typed, one line at a time as a terminal gives it. In the
+/// background the system would stop the whole process for it (`SIGTTIN`):
+/// this fails instead, also when the group lost the terminal just now.
+pub(crate) fn read_typed(buf: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: both sets are plain bits, made by sigemptyset or filled by the
+    // system before they are read. The mask is this thread's own, and is put
+    // back before anything else runs on it. read writes at most `buf.len()`
+    // bytes into `buf`.
+    let (n, error) = unsafe {
+        let mut stop: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut stop);
+        libc::sigaddset(&mut stop, libc::SIGTTIN);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stop, &mut before);
+        let n = libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len());
+        let error = std::io::Error::last_os_error();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        (n, error)
+    };
+    usize::try_from(n).map_err(|_| error)
+}
+
+/// How many columns the terminal on standard error has.
+pub(crate) fn terminal_columns() -> Option<usize> {
+    // SAFETY: an all-zero `winsize`, which holds only numbers, is valid, and
+    // TIOCGWINSZ writes one of them.
+    let (ok, size) = unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        let ok = libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) == 0;
+        (ok, size)
+    };
+    (ok && size.ws_col > 0).then_some(usize::from(size.ws_col))
 }
 
 /// What macOS tells of a process of this user (or, to root, of anyone).

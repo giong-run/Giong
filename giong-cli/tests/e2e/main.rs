@@ -5,8 +5,8 @@
 //!   document, exit status, no hangs, no writes when it fails), for every
 //!   command `giong help --json` lists, so new commands are covered at once.
 //! - one file per command with its scenarios (`dev_ctl`: giong dev --background, status, logs, stop;
-//!   `dev_layouts`: giong dev with path dependencies and in workspaces; `dev_warm`: giong dev
-//!   --warm).
+//!   `dev_layouts`: giong dev with path dependencies and in workspaces; `dev_restart`: giong dev
+//!   restart; `dev_term`: giong dev in a terminal; `dev_warm`: giong dev --warm).
 //! - `scenarios`: whole workflows across commands (new, dev, edit, reload).
 //!
 //! `GIONG_E2E_SLOW=1` also runs the scenarios that build generated projects;
@@ -26,6 +26,10 @@ mod contract;
 mod dashboard;
 mod dev_ctl;
 mod dev_layouts;
+mod dev_restart;
+// Unix only: they run giong dev in a pseudo terminal.
+#[cfg(unix)]
+mod dev_term;
 // Unix only: the cancel test stands a shell script in for cargo.
 #[cfg(unix)]
 mod dev_warm;

@@ -1,6 +1,6 @@
 //! The words of `giong dev` that control a runner instead of being one:
-//! `--background`, `status`, `logs` and `stop`, and the list of running
-//! `giong dev` processes behind `--all`.
+//! `--background`, `status`, `wait`, `restart`, `logs` and `stop`, and the
+//! list of running `giong dev` processes behind `--all`.
 //!
 //! One project has one runner, in the foreground or in the background, and
 //! these find it through `.giong/dev.json`. A runner is asked to stop with a
@@ -126,17 +126,16 @@ pub fn registered() -> Vec<PathBuf> {
 /// A word `giong dev` does not have: the command that does what the word
 /// says in npm, docker compose and Rails, else the closest of its own.
 pub fn unknown_word(word: &str) -> Failure {
-    let words = "the words are status, wait, logs and stop; arguments for the service go after --";
+    let words = "the words are status, wait, restart, logs and stop; arguments for the service go \
+                 after --";
     let fix = match word {
         "start" | "run" | "up" | "server" | "watch" => {
             "giong dev alone runs the service (giong dev --background returns once it serves)"
                 .to_string()
         }
-        "restart" | "reload" => {
-            "giong dev restarts the service on every save; to start it over, giong dev stop, then \
-             giong dev --background"
-                .to_string()
-        }
+        "reload" => "giong dev restart starts the service again without a build (a save does it \
+                     by itself, with one)"
+            .to_string(),
         "ps" | "ls" | "list" => {
             "giong dev status says what runs here (--all: in every project of this machine)"
                 .to_string()
@@ -147,7 +146,12 @@ pub fn unknown_word(word: &str) -> Failure {
         "down" | "kill" | "quit" => {
             "giong dev stop stops the service and what giong started for it".to_string()
         }
-        _ => crate::args::guess("dev", word, &["status", "wait", "logs", "stop"], words),
+        _ => crate::args::guess(
+            "dev",
+            word,
+            &["status", "wait", "restart", "logs", "stop"],
+            words,
+        ),
     };
     Failure::new(Code::USAGE, format!("giong dev has no word {word:?}"), fix)
 }
@@ -189,7 +193,11 @@ pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
     runs_here(&root, &state)
         && state.get("restart_taken_at").is_some()
         && (!only_failed || may_miss_a_database(&state))
-        && state::create(&state::dir(&root).join(super::dev::RESTART_FILE)).is_ok()
+        && state::replace(
+            &state::dir(&root).join(super::dev::RESTART_FILE),
+            b"giong db",
+        )
+        .is_ok()
 }
 
 /// Asks the `giong dev` that runs for `root` to stop its service, which may
@@ -734,6 +742,73 @@ const WAIT_DEFAULT: u64 = 120;
 /// after the waiter's time means a look that began after every save the
 /// waiter made before it asked, with its outcome in the same `dev.json`.
 pub fn wait(args: &Args) -> Result<Report, Failure> {
+    ask_and_wait(
+        args,
+        &Asks {
+            word: "wait",
+            file: super::dev::WAIT_FILE,
+            says: "",
+            answered: "synced_at",
+            older: "cannot be waited for",
+            nothing_to: "there is no build to wait for",
+            until: "the build of the files served",
+            timed_out: "the build of the files did not serve or fail",
+            serves: "The files as they are now serve",
+            fails: "The build of the files as they are now did not serve",
+        },
+    )
+}
+
+/// `giong dev restart [--timeout S]`: the service starts again, without a
+/// build when the last one worked, and it returns once the new process serves
+/// or has failed, as [`wait`] does and with the same document.
+///
+/// The request (`.giong/restart`) is taken by the next start of the service,
+/// whatever it is for, or by a failed build that this start needed. The
+/// runner then writes the time as `restart_taken_at`, in the same `dev.json`
+/// that says `starting` (or that it failed). A time at or after this one's,
+/// with nothing under way, is the outcome of a process started after it was
+/// asked for. A request that is still there is another one's, made after that
+/// start: the process that serves now is about to be replaced.
+pub fn restart(args: &Args) -> Result<Report, Failure> {
+    ask_and_wait(
+        args,
+        &Asks {
+            word: "restart",
+            file: super::dev::RESTART_FILE,
+            says: super::dev::RESTART_WORD,
+            answered: "restart_taken_at",
+            older: "does not know this word",
+            nothing_to: "there is no service to start again",
+            until: "the service served again",
+            timed_out: "the service did not start again or fail",
+            serves: "The service started again",
+            fails: "The service did not start again",
+        },
+    )
+}
+
+/// A request to the runner that is answered in `dev.json`.
+struct Asks {
+    word: &'static str,
+    /// The file in `.giong/` that asks, and what it holds.
+    file: &'static str,
+    says: &'static str,
+    /// The field with the time of the last request that has its outcome.
+    answered: &'static str,
+    /// What to say about a runner that does not write that field, about no
+    /// runner, about one that ended before `until`, and about the outcome.
+    older: &'static str,
+    nothing_to: &'static str,
+    until: &'static str,
+    timed_out: &'static str,
+    serves: &'static str,
+    fails: &'static str,
+}
+
+/// Asks the runner of this project and returns the status once it has done
+/// what was asked, or has failed.
+fn ask_and_wait(args: &Args, asks: &Asks) -> Result<Report, Failure> {
     let limit = Duration::from_secs(
         args.number::<u64>("timeout")?
             .unwrap_or(WAIT_DEFAULT)
@@ -744,54 +819,88 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
         Failure::new(
             Code::NO_SERVICE,
             what,
-            "start giong dev (giong dev --background in this project), then giong dev wait",
+            format!(
+                "start giong dev (giong dev --background in this project){}",
+                if asks.word == "wait" {
+                    ", then giong dev wait"
+                } else {
+                    ""
+                }
+            ),
         )
     };
     let started = Instant::now();
     let state = read_state(&root).unwrap_or(Value::Null);
     if !runs_here(&root, &state) {
         return Err(not_running(format!(
-            "giong dev does not run in {}, so there is no build to wait for",
-            root.display()
+            "giong dev does not run in {}, so {}",
+            root.display(),
+            asks.nothing_to
         )));
     }
-    if state.get("synced_at").is_none() {
+    if asks.word == "restart" && state["once"] == true {
         return Err(Failure::new(
             Code::USAGE,
-            "the giong dev running here was started by an older giong, which cannot be waited for",
+            "the giong dev running here was started with --once: it runs the service one time, \
+             until it exits, and takes no request to start it again",
+            "giong dev stop, then giong dev --background",
+        ));
+    }
+    if state.get(asks.answered).is_none() {
+        return Err(Failure::new(
+            Code::USAGE,
+            format!(
+                "the giong dev running here was started by an older giong, which {}",
+                asks.older
+            ),
             "giong dev stop, then giong dev --background with this giong",
         ));
     }
     let asked = unix_ms();
-    let request = state::dir(&root).join(super::dev::WAIT_FILE);
-    state::create(&request).map_err(|e| {
+    let request = state::dir(&root).join(asks.file);
+    state::replace(&request, asks.says.as_bytes()).map_err(|e| {
         Failure::new(
             Code::USAGE,
             format!("{} cannot be written: {e}", request.display()),
             "check that the project directory is writable and that .giong is a folder of its own, not a link",
         )
     })?;
-    loop {
+    let (p, findings) = loop {
+        // Looked for before the state is read: a request taken in between
+        // has the runner at work in that state, or in a later one.
+        let taken = !state::exists(&request);
         let state = read_state(&root).unwrap_or(Value::Null);
         if !runs_here(&root, &state) {
             return Err(not_running(format!(
-                "giong dev stopped in {} before the build of the files served",
-                root.display()
+                "giong dev stopped in {} before {}",
+                root.display(),
+                asks.until
             )));
         }
         // A build of a later save already under way: its outcome is the
         // answer (the files changed again after the waiter asked).
         let settled = state["build"]["state"] != "building" && state["starting"] != true;
-        if settled && state["synced_at"].as_u64().is_some_and(|at| at >= asked) {
-            break;
+        let answered = state[asks.answered].as_u64().is_some_and(|at| at >= asked);
+        if settled && answered && (taken || asks.word == "wait") {
+            // Read anew, so another build or start may have begun since (a
+            // save, a second `giong dev restart`): then that is waited for.
+            let status = project_status(&root);
+            if matches!(status.0["state"].as_str(), Some("serving" | "failed")) {
+                break status;
+            }
         }
         if started.elapsed() >= limit {
-            let _ = fs::remove_file(&request);
+            // A start that was asked for is still wanted, and the request may
+            // be somebody else's too.
+            if asks.word == "wait" {
+                let _ = fs::remove_file(&request);
+            }
             let (p, _) = project_status(&root);
             return Err(Failure::new(
                 Code::DEV_WAIT_TIMEOUT,
                 format!(
-                    "the build of the files did not serve or fail within {} s (giong dev is {})",
+                    "{} within {} s (giong dev is {})",
+                    asks.timed_out,
                     limit.as_secs(),
                     p["state"].as_str().unwrap_or("running")
                 ),
@@ -799,20 +908,13 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     let waited = started.elapsed();
-    let (p, findings) = project_status(&root);
     let mut report = Report::new("dev");
     report.line(if findings.is_empty() {
-        format!(
-            "The files as they are now serve (waited {:.1} s).",
-            waited.as_secs_f64()
-        )
+        format!("{} (waited {:.1} s).", asks.serves, waited.as_secs_f64())
     } else {
-        format!(
-            "The build of the files as they are now did not serve (waited {:.1} s):",
-            waited.as_secs_f64()
-        )
+        format!("{} (waited {:.1} s):", asks.fails, waited.as_secs_f64())
     });
     for l in status_lines(&p) {
         report.line(l);
@@ -1336,19 +1438,26 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     let root = project.root.clone();
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);
+    let log_path = state::dir(&root).join("runner.log");
     if now["running"] == true {
         let state = read_state(&root).unwrap_or(Value::Null);
         let missing = not_served(args, &project, &state)?;
         if !missing.is_empty() {
             report.push(serves_another(&state, &missing, argv));
-            return Ok(fill(report, &root));
+            return Ok(fill(report, &root, None));
         }
+        // One in a terminal said there where its dashboard is.
+        let dashboard = (now["background"] == true)
+            .then(|| state::read_to_string(&log_path).ok())
+            .flatten()
+            .and_then(|log| log.lines().find_map(dashboard_of));
         report.line("giong dev already runs for this project:".to_string());
         // What only a start can turn on, and nothing it serves.
         let later: Vec<&str> = ["warm", "ui", "ui-port", "grace", "ready-timeout"]
             .into_iter()
             .filter(|f| args.has(f) || args.value(f).is_some())
             .filter(|f| *f != "warm" || !state["warm"].is_object())
+            .filter(|f| *f != "ui" || dashboard.is_none())
             .collect();
         if !later.is_empty() {
             report.line(format!(
@@ -1356,9 +1465,8 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                 later.join(", --")
             ));
         }
-        return Ok(fill(report, &root));
+        return Ok(fill(report, &root, dashboard));
     }
-    let log_path = state::dir(&root).join("runner.log");
     let cannot = |e: std::io::Error| {
         Failure::new(
             Code::USAGE,
@@ -1398,6 +1506,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     let mut outcome = None;
     let mut last_doc = Value::Null;
     let mut warnings = Vec::new();
+    let mut dashboard = None;
     while outcome.is_none() {
         std::thread::sleep(Duration::from_millis(100));
         let ended = matches!(child.try_wait(), Ok(Some(_)));
@@ -1410,6 +1519,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
         partial.push_str(&chunk);
         while let Some(end) = partial.find('\n') {
             let line: String = partial.drain(..=end).collect();
+            dashboard = dashboard.or_else(|| dashboard_of(&line));
             let Ok(v) = giong_json::parse(line.trim()) else {
                 continue;
             };
@@ -1487,7 +1597,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                 "giong dev still builds after {} s; giong dev status says when it serves",
                 START_WAIT.as_secs()
             ));
-            return Ok(fill(report, &root));
+            return Ok(fill(report, &root, dashboard));
         }
     }
     for w in warnings {
@@ -1539,7 +1649,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
             return Ok(report);
         }
     }
-    Ok(fill(report, &root))
+    Ok(fill(report, &root, dashboard))
 }
 
 /// What `giong dev --background` was asked to serve and the running one,
@@ -1644,12 +1754,29 @@ fn serves_another(state: &Value, missing: &[String], argv: &[String]) -> Finding
     ))
 }
 
-/// The status of `root` into `report`, with how to follow and stop it.
-fn fill(mut report: Report, root: &Path) -> Report {
+/// The address of the dashboard, when `line` of a runner's log is the event
+/// that says it. It holds the token that lets a browser in, so only the one
+/// who starts the runner is told it: `giong dev status` does not have it, nor
+/// does `.giong/dev.json`.
+fn dashboard_of(line: &str) -> Option<String> {
+    if !line.contains("\"dashboard\"") {
+        return None;
+    }
+    let v = giong_json::parse(line.trim()).ok()?;
+    (v["event"] == "dashboard").then(|| v["url"].as_str().map(String::from))?
+}
+
+/// The status of `root` into `report`, with how to follow and stop it, and
+/// where the runner serves the dashboard.
+fn fill(mut report: Report, root: &Path, dashboard: Option<String>) -> Report {
     let (p, findings) = project_status(root);
     for l in status_lines(&p) {
         report.line(l);
     }
+    if let Some(url) = &dashboard {
+        report.line(format!("  Dashboard: {url}"));
+    }
+    report.data("dashboard", json!(dashboard));
     // Findings of the status repeat those of the start (a failed build).
     if report.ok() {
         for f in findings {
@@ -1981,7 +2108,8 @@ mod tests {
         for (word, names) in [
             ("log", "did you mean giong dev logs?"),
             ("stauts", "did you mean giong dev status?"),
-            ("restart", "giong dev stop, then giong dev --background"),
+            ("restrat", "did you mean giong dev restart?"),
+            ("reload", "giong dev restart starts the service again"),
             ("start", "giong dev --background"),
             ("ps", "giong dev status"),
             ("down", "giong dev stop"),

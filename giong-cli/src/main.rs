@@ -20,6 +20,7 @@ mod hist;
 mod host;
 #[cfg(target_os = "linux")]
 mod inotify;
+mod keys;
 mod leash;
 mod lint;
 mod lockfile;
@@ -43,6 +44,7 @@ mod sha256;
 mod state;
 mod store;
 mod template;
+mod term;
 mod tmp;
 #[cfg(unix)]
 mod unixproc;

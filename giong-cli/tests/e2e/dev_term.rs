@@ -1,0 +1,883 @@
+//! What a person sees and can do while `giong dev` runs in a terminal, on a
+//! real pseudo terminal: colours, a request as one row, cargo's progress, the
+//! keys. What matters as much: a pipe gets what it always got, no request
+//! drives the terminal, and the terminal is the shell's again whenever
+//! `giong dev` is not in its foreground.
+//!
+//! As in `dev_ctl`, the service is std-only and every test has its own
+//! `GIONG_HOME`. A test waits for what it expects on the screen; nothing here
+//! counts on how long a build takes.
+
+// openpty, and making the terminal the child's own.
+#![allow(unsafe_code)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::harness::*;
+
+/// Logs each request as giong-web's `Logger` does, after a line that is no
+/// JSON, and answers it with its pid.
+const SERVICE: &str = r##"use std::io::{Read, Write};
+fn main() {
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    println!("a line of the service");
+    for mut s in l.incoming().flatten() {
+        let mut head = [0u8; 1024];
+        let n = s.read(&mut head).unwrap_or(0);
+        let head = String::from_utf8_lossy(&head[..n]).into_owned();
+        // giong dev only connects, to see whether the service listens.
+        let Some(path) = head.split(' ').nth(1) else { continue };
+        let ts = "2026-11-13T08:40:01.123456Z";
+        let (level, path, status, error) = match path {
+            "/hostile" => ("info", r"/\u001b[2J\u001b]0;owned\u0007\u009b31m", 404, ""),
+            "/fail" => ("error", path, 500, r#","error":{"code":"GIONG-E1200","detail":"Internal Server Error","cause":"disk\u001b[2J full"}"#),
+            _ => ("info", path, 200, ""),
+        };
+        println!(r#"{{"ts":"{ts}","level":"{level}","event":"request","method":"GET","path":"{path}","route":null,"status":{status},"duration_us":1530,"bytes":3,"request_id":null,"peer":null,"worker":0{error}}}"#);
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", std::process::id());
+    }
+}
+"##;
+
+/// A build script that waits while `$E2E_GATE/closed` exists.
+const GATE: &str = r#"fn main() {
+    let closed = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap()).join("closed");
+    while closed.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+"#;
+
+struct Project {
+    dir: TempDir,
+    gate: TempDir,
+    port: u16,
+}
+
+impl Project {
+    fn new(tag: &str) -> Project {
+        let dir = TempDir::new(tag);
+        new_package(&dir, "seen", "");
+        dir.write("src/main.rs", SERVICE);
+        let port = free_port();
+        dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let gate = TempDir::new("term-gate");
+        Project { dir, gate, port }
+    }
+
+    /// `program` in the project, as a person's shell would start it.
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(self.dir.path())
+            .env("GIONG_HOME", self.dir.join("home"))
+            .env("E2E_GATE", self.gate.path())
+            .env("TERM", "xterm-256color");
+        for name in NOT_IN_A_SHELL.iter().chain(&["NO_COLOR", "LISTEN"]) {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    fn get(&self, path: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out.rsplit("\r\n\r\n").next().unwrap_or("").to_string()
+    }
+
+    /// `giong dev wait`: only a runner that runs answers it.
+    fn runner_answers(&self) {
+        let out = giong(["dev", "wait", "--json"])
+            .dir(self.dir.path())
+            .env("GIONG_HOME", self.dir.join("home"))
+            .timeout(Duration::from_secs(150))
+            .run();
+        out.expect_code(0);
+    }
+
+    fn state(&self) -> giong_json::Value {
+        giong_json::parse(&self.dir.read(".giong/dev.json")).unwrap()
+    }
+}
+
+/// Opens the gate, so that no build script waits on, and stops the runner.
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.gate.join("closed"));
+        let _ = giong(["dev", "stop"])
+            .dir(self.dir.path())
+            .env("GIONG_HOME", self.dir.join("home"))
+            .timeout(Duration::from_secs(90))
+            .run();
+    }
+}
+
+/// A program in a terminal of its own, 100 columns wide.
+struct Terminal {
+    child: Child,
+    master: File,
+    /// The other end, to look at the terminal with. macOS takes it away from
+    /// everyone when the program that was started here ends: what is looked at
+    /// after `giong dev` needs a shell around it, as a person has.
+    slave: File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    /// How much of the screen the test has looked at.
+    seen: usize,
+}
+
+impl Terminal {
+    fn start(cmd: Command) -> Terminal {
+        Terminal::start_into(None, cmd)
+    }
+
+    /// With standard output somewhere else than in the terminal, when it is
+    /// given.
+    fn start_into(output: Option<File>, mut cmd: Command) -> Terminal {
+        let (master, slave) = pty();
+        let end = || Stdio::from(slave.try_clone().unwrap());
+        cmd.stdin(end())
+            .stdout(output.map_or_else(end, Stdio::from))
+            .stderr(end());
+        // SAFETY: only async signal safe calls between fork and exec: a new
+        // session, with the terminal on standard input as its own.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let (mut from, to) = (master.try_clone().unwrap(), Arc::clone(&screen));
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut chunk) {
+                to.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        Terminal {
+            child,
+            master,
+            slave,
+            screen,
+            seen: 0,
+        }
+    }
+
+    /// What is on the screen since the test last looked. A terminal shows a
+    /// line end as two bytes.
+    fn new_text(&self) -> String {
+        let screen = self.screen.lock().unwrap();
+        String::from_utf8_lossy(&screen[self.seen..]).replace("\r\n", "\n")
+    }
+
+    /// Waits until `text` is on the screen, below what the test has looked
+    /// at, and gives everything from there to its end.
+    fn wait(&mut self, text: &str) -> String {
+        let start = Instant::now();
+        loop {
+            {
+                let screen = self.screen.lock().unwrap();
+                // As the terminal gets it.
+                let wanted = text.replace('\n', "\r\n");
+                let new = &screen[self.seen..];
+                if let Some(at) = new
+                    .windows(wanted.len())
+                    .position(|w| w == wanted.as_bytes())
+                {
+                    let end = at + wanted.len();
+                    let found = String::from_utf8_lossy(&new[..end]).replace("\r\n", "\n");
+                    self.seen += end;
+                    return found;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{text:?} did not come; since then:\n{:?}",
+                self.new_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn types(&mut self, text: &str) {
+        self.master.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// How the terminal is set up.
+    fn settings(&self) -> String {
+        // SAFETY: an all-zero termios, which holds only numbers, is valid,
+        // and tcgetattr fills it.
+        let t = unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.slave.as_raw_fd(), &mut t), 0);
+            t
+        };
+        format!(
+            "{:x} {:x} {:x} {:x} {:?}",
+            t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag, t.c_cc
+        )
+    }
+
+    /// Waits for the program to end; its exit code.
+    fn ends(&mut self) -> Option<i32> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "it did not end; since then:\n{:?}",
+                self.new_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Both ends of a new terminal, neither open in what other tests start.
+fn pty() -> (File, File) {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes the two descriptors and reads the size; the
+    // settings and the name may be null. Both descriptors are new, and are
+    // owned by the files made of them.
+    unsafe {
+        let none = std::ptr::null_mut();
+        // `*mut` is what macOS takes, and Linux takes it as `*const`.
+        let size = std::ptr::addr_of_mut!(size);
+        let made = libc::openpty(&mut master, &mut slave, none, none.cast(), size);
+        assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+        for fd in [master, slave] {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let own = |fd| File::from(OwnedFd::from_raw_fd(fd));
+        (own(master), own(slave))
+    }
+}
+
+/// Both ends of a pipe that is full: a write to it waits until somebody reads.
+fn full_pipe() -> (File, File) {
+    let mut ends = [-1; 2];
+    // SAFETY: pipe writes the two descriptors; both are new, and are owned by
+    // the files made of them.
+    let (from, mut to) = unsafe {
+        let made = libc::pipe(ends.as_mut_ptr());
+        assert_eq!(made, 0, "pipe: {}", std::io::Error::last_os_error());
+        ends.map(|fd| File::from(OwnedFd::from_raw_fd(fd))).into()
+    };
+    let set = |file: &File, command, value: i32| {
+        // SAFETY: both commands take a number and touch no memory.
+        assert_ne!(unsafe { libc::fcntl(file.as_raw_fd(), command, value) }, -1);
+    };
+    for end in [&from, &to] {
+        set(end, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    set(&to, libc::F_SETFL, libc::O_NONBLOCK);
+    // One byte at a time: a longer write fails while there is still room.
+    while to.write(b".").is_ok() {}
+    set(&to, libc::F_SETFL, 0);
+    (from, to)
+}
+
+/// The program that opens a browser, standing in for the system's: it writes
+/// down what it was asked for.
+fn fake_opener(p: &Project) -> std::ffi::OsString {
+    let bin = p.gate.join("bin");
+    let name = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let to = p.gate.join("opened");
+    fake_tool(
+        &bin,
+        name,
+        &format!(
+            "echo \"$@\" > '{0}.new' && mv '{0}.new' '{0}'",
+            to.display()
+        ),
+        "",
+    );
+    path_with(&bin)
+}
+
+const HINT: &str = "press h + Enter for the keys";
+
+#[test]
+fn a_person_sees_rows_and_uses_the_keys() {
+    if !toolchain("a_person_sees_rows_and_uses_the_keys") {
+        return;
+    }
+    let p = Project::new("term");
+    let mut cmd = p.command("sh", &["-c"]);
+    cmd.arg(
+        "\"$E2E_GIONG\" dev --ui\n\
+         echo \"left with $?\"\n\
+         until [ -e \"$E2E_GATE/looked\" ]; do sleep 0.05; done\n",
+    )
+    .env("E2E_GIONG", GIONG)
+    .env("PATH", fake_opener(&p))
+    .env("DISPLAY", ":0");
+    let mut t = Terminal::start(cmd);
+    let before = t.settings();
+
+    // The runner's lines: the prefix dim, ready green, the address bold.
+    let start = t.wait(HINT);
+    let ready = "\u{1b}[2mgiong dev:\u{1b}[0m \u{1b}[1m\u{1b}[32mready\u{1b}[0m in ";
+    assert!(start.contains(ready), "{start:?}");
+    let dashboard = "dashboard on \u{1b}[1m\u{1b}[36mhttp://127.0.0.1:";
+    assert!(start.contains(dashboard), "{start:?}");
+    assert!(start.contains("\na line of the service\n"), "{start:?}");
+    assert_eq!(start.matches(HINT).count(), 1);
+
+    // A request is one row, and the log keeps the line as it came.
+    let first = p.get("/ok");
+    t.wait("\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok \u{1b}[32m200\u{1b}[0m \u{1b}[2m1.5 ms\u{1b}[0m\n");
+    p.get("/hostile");
+    let row = t.wait("1.5 ms\u{1b}[0m\n");
+    assert!(
+        row.contains("GET /\\u001b[2J\\u001b]0;owned\\u0007\\u009b31m \u{1b}[33m404"),
+        "{row:?}"
+    );
+    p.get("/fail");
+    let row = t.wait("GIONG-E1200: disk\\u001b[2J full\u{1b}[0m\n");
+    assert!(row.contains("GET /fail \u{1b}[31m500\u{1b}[0m"), "{row:?}");
+    let all = String::from_utf8_lossy(&t.screen.lock().unwrap()).into_owned();
+    for alive in ["\u{1b}[2J", "\u{1b}]", "\u{7}", "\u{9b}"] {
+        assert!(
+            !all.contains(alive),
+            "{alive:?} reached the terminal: {all:?}"
+        );
+    }
+    let log = p.dir.read(".giong/dev.log");
+    assert!(log.contains("{\"ts\":\"2026-11-13T08:40:01.123456Z\",\"level\":\"info\""));
+    assert!(
+        log.contains("\\u001b[2J") && !log.contains('\u{1b}'),
+        "{log}"
+    );
+
+    // The keys. An empty line is no key, and its answer would come before
+    // that of the next one.
+    t.types("\nzz\u{1}\n");
+    let said = t.wait("h + Enter lists them");
+    assert!(said.contains("no key \"zz\\u0001\": "), "{said:?}");
+    assert_eq!(said.matches("no key").count(), 1, "{said:?}");
+    t.types("h\n");
+    let list = t.wait("  h  this list");
+    for key in ["  r  ", "  o  ", "  c  ", "  q  "] {
+        assert!(list.contains(key), "{list:?}");
+    }
+    t.types("o\n");
+    t.wait(&format!("opening http://127.0.0.1:{}", p.port));
+    let start = Instant::now();
+    while !p.gate.join("opened").exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "nothing opened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.gate.read("opened"),
+        format!("http://127.0.0.1:{}\n", p.port)
+    );
+    t.types("c\n");
+    t.wait("\u{1b}[H\u{1b}[2J");
+
+    // r: another process of the same build.
+    let build = p.state()["build"].clone();
+    t.types("r\n");
+    let again = t.wait("ready\u{1b}[0m in ");
+    assert!(again.contains("the service starts again"), "{again:?}");
+    assert!(!again.contains("building"), "{again:?}");
+    assert_ne!(p.get("/ok"), first);
+    assert_eq!(p.state()["build"], build);
+    assert_eq!(p.state()["restarts"], 1);
+
+    // q: the service and the runner end, the terminal is as it was, and what
+    // was typed after it is still there for the shell.
+    t.types("q\necho for the shell\n");
+    t.wait("stopping");
+    t.wait("left with 0\n");
+    assert!(TcpStream::connect(("127.0.0.1", p.port)).is_err());
+    assert!(!p.dir.join(".giong/dev.json").exists());
+    assert_eq!(t.settings(), before);
+    let mut left = [0u8; 100];
+    let n = t.slave.read(&mut left).unwrap();
+    assert_eq!(left[..n], *b"echo for the shell\n");
+    p.gate.write("looked", "");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// The address is the one the service has now, also when it moved since the
+/// keys were first told of, or had none then.
+#[test]
+fn the_keys_know_where_the_service_is_now() {
+    if !toolchain("the_keys_know_where_the_service_is_now") {
+        return;
+    }
+    let p = Project::new("term-moves");
+    p.dir.write(".env.example", "");
+    let own = format!(".unwrap_or(\"127.0.0.1:{}\".into())", p.port);
+    p.dir
+        .write("src/main.rs", &SERVICE.replacen(".unwrap()", &own, 1));
+    let mut cmd = p.command(GIONG, &["dev"]);
+    cmd.env("PATH", fake_opener(&p)).env("DISPLAY", ":0");
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    t.types("o\n");
+    t.wait("does not know the service's address: set LISTEN in .env");
+    for port in [p.port, free_port()] {
+        p.dir.write(".env", &format!("LISTEN=127.0.0.1:{port}\n"));
+        t.wait(&format!("LISTEN is 127.0.0.1:{port} now"));
+        t.wait("ready\u{1b}[0m in ");
+        t.types("o\nh\n");
+        let said = t.wait("  h  this list");
+        for wanted in ["opening ", "  o  open "] {
+            let wanted = format!("{wanted}http://127.0.0.1:{port}");
+            assert!(said.contains(&wanted), "{wanted}: {said:?}");
+        }
+    }
+    t.types("q\n");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// A pipe, a file and CI get the bytes they always got: the service's lines
+/// as they came, and the runner's without a colour, a progress line or a word
+/// about keys.
+#[test]
+fn a_pipe_gets_what_it_always_got() {
+    if !toolchain("a_pipe_gets_what_it_always_got") {
+        return;
+    }
+    let p = Project::new("term-pipe");
+    // The person is at the terminal on standard input alone.
+    let (_master, slave) = pty();
+    let (out, err) = (p.gate.join("out"), p.gate.join("err"));
+    let mut child = p
+        .command(GIONG, &["dev"])
+        .stdin(slave)
+        .stdout(File::create(&out).unwrap())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let wait = |file: &str, text: &str| {
+        let start = Instant::now();
+        while !p.gate.read(file).contains(text) {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{text:?} did not come:\n{}",
+                p.gate.read(file)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("err", "watching ");
+    for path in ["/ok", "/hostile", "/fail"] {
+        p.get(path);
+    }
+    wait("out", "disk");
+    let stopped = giong(["dev", "stop"])
+        .dir(p.dir.path())
+        .env("GIONG_HOME", p.dir.join("home"))
+        .run();
+    stopped.expect_code(0);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let line = |level: &str, path: &str, status: u32, error: &str| {
+        format!(
+            "{{\"ts\":\"2026-11-13T08:40:01.123456Z\",\"level\":\"{level}\",\"event\":\"request\",\
+             \"method\":\"GET\",\"path\":\"{path}\",\"route\":null,\"status\":{status},\
+             \"duration_us\":1530,\"bytes\":3,\"request_id\":null,\"peer\":null,\"worker\":0{error}}}\n"
+        )
+    };
+    let wanted = [
+        "a line of the service\n".to_string(),
+        line("info", "/ok", 200, ""),
+        line(
+            "info",
+            "/\\u001b[2J\\u001b]0;owned\\u0007\\u009b31m",
+            404,
+            "",
+        ),
+        line(
+            "error",
+            "/fail",
+            500,
+            ",\"error\":{\"code\":\"GIONG-E1200\",\"detail\":\"Internal Server Error\",\
+             \"cause\":\"disk\\u001b[2J full\"}",
+        ),
+    ]
+    .concat();
+    assert_eq!(p.gate.read("out"), wanted);
+    assert_eq!(p.dir.read(".giong/dev.log"), wanted);
+    // How long it took is the only thing that differs from run to run.
+    let said: String = p
+        .gate
+        .read("err")
+        .split_inclusive('\n')
+        .map(|l| match (l.find(" in "), l.find(" s")) {
+            (Some(from), Some(to)) if l.contains("built") || l.contains("ready") => {
+                format!("{} in N{}", &l[..from], &l[to..])
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    let dir = p.dir.path().display();
+    let port = p.port;
+    assert_eq!(
+        said,
+        format!(
+            "giong dev: no LISTEN in --listen, the environment or .env: serving on .env.example's, \
+             127.0.0.1:{port}\n\
+             giong dev: this project's giong is older than 1.5, which cannot share giong dev's \
+             sockets: each restart stops the old build first\n\
+             giong dev: building\n\
+             giong dev: built in N s\n\
+             giong dev: ready in N s, on http://127.0.0.1:{port}\n\
+             giong dev: watching {dir} for changes (Ctrl-C stops)\n\
+             giong dev: giong dev stop asked to stop\n"
+        )
+    );
+}
+
+/// Who asks for no colours, or has a terminal that knows none, reads what a
+/// pipe gets, and has the keys.
+#[test]
+fn without_colours_the_lines_are_as_in_a_pipe() {
+    if !toolchain("without_colours_the_lines_are_as_in_a_pipe") {
+        return;
+    }
+    for (name, value) in [("NO_COLOR", "1"), ("TERM", "dumb")] {
+        let p = Project::new("term-plain");
+        let mut cmd = p.command(GIONG, &["dev"]);
+        cmd.env(name, value);
+        let mut t = Terminal::start(cmd);
+        t.wait(&format!("giong dev: {HINT}\n"));
+        p.get("/ok");
+        let line = t.wait("\"worker\":0}\n");
+        assert!(
+            line.starts_with("{\"ts\":\"2026-11-13T08:40:01.123456Z\""),
+            "{line:?}"
+        );
+        // Nor the colours that the compiler gives its messages.
+        p.dir
+            .write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+        let failed = t.wait("nothing serves until the code compiles");
+        assert!(failed.contains("mismatched types"), "{failed:?}");
+        assert!(!failed.contains('\u{1b}'), "{name}: {failed:?}");
+        t.types("c\n");
+        if name == "TERM" {
+            t.wait("this terminal cannot be cleared");
+        } else {
+            t.wait("\u{1b}[H\u{1b}[2J");
+        }
+        t.types("q\n");
+        assert_eq!(t.ends(), Some(0));
+    }
+}
+
+/// Ctrl-Z and `bg` give the terminal back to the shell: what is typed is the
+/// shell's, and the system does not stop the runner for reading it (SIGTTIN).
+/// After `fg` the keys work again.
+#[test]
+fn in_the_background_the_terminal_is_the_shells() {
+    if !toolchain("in_the_background_the_terminal_is_the_shells") {
+        return;
+    }
+    let p = Project::new("term-bg");
+    // A shell that a person types in, which looks after its jobs by itself:
+    // told to with `set -m` instead, the one of macOS (bash 3.2) does not come
+    // back from a Ctrl-Z.
+    let mut cmd = p.command("sh", &["-ic"]);
+    cmd.arg(
+        "\"$E2E_GIONG\" dev\n\
+         bg\n\
+         echo 'in the background'\n\
+         until [ -e \"$E2E_GATE/typed\" ]; do sleep 0.05; done\n\
+         read -r line; echo \"the shell got $line\"\n\
+         read -r line; fg\n\
+         echo \"left with $?\"\n",
+    )
+    .env("E2E_GIONG", GIONG)
+    // What such a shell reads first.
+    .env_remove("ENV");
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    // Ctrl-Z.
+    t.types("\u{1a}");
+    t.wait("in the background\n");
+    p.runner_answers();
+    let first = p.get("/ok");
+    // The shell reads it only later, so the runner has all the time to do it
+    // wrong: a read of its own now would stop it.
+    t.types("r\n");
+    p.runner_answers();
+    p.gate.write("typed", "");
+    t.wait("the shell got r\n");
+    p.runner_answers();
+    assert_eq!(p.get("/ok"), first, "the key was taken from the shell");
+
+    t.types("go on\n");
+    // Back in the foreground: until then the shell has the terminal.
+    t.wait(" dev\n");
+    t.types("r\n");
+    t.wait("the service starts again");
+    t.wait("ready\u{1b}[0m in ");
+    assert_ne!(p.get("/ok"), first);
+    t.types("q\n");
+    t.wait("left with 0\n");
+}
+
+/// `giong dev | less`: the pager gets each key from the same terminal, which
+/// gives no whole lines then, and giong dev leaves them all to it.
+#[test]
+fn the_keys_of_a_pager_are_its_own() {
+    if !toolchain("the_keys_of_a_pager_are_its_own") {
+        return;
+    }
+    let p = Project::new("term-pager");
+    let mut cmd = p.command("sh", &["-c"]);
+    cmd.arg(
+        "until_there() { until [ -e \"$E2E_GATE/$1\" ]; do sleep 0.05; done; }\n\
+         \"$E2E_GIONG\" dev | {\n\
+         until_there page\n\
+         stty -icanon -echo min 1 time 0 </dev/tty\n\
+         : > \"$E2E_GATE/paging\"\n\
+         until_there typed\n\
+         dd bs=1 count=5 </dev/tty of=\"$E2E_GATE/got\" 2>/dev/null\n\
+         echo 'the pager is done' >/dev/tty\n\
+         cat >/dev/null\n\
+         }\n",
+    )
+    .env("E2E_GIONG", GIONG);
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    p.gate.write("page", "");
+    let start = Instant::now();
+    while !p.gate.join("paging").exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "no pager");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The pager reads only later: all the time to take one from it.
+    t.types("q\nr\n!");
+    p.runner_answers();
+    p.gate.write("typed", "");
+    t.wait("the pager is done");
+    assert_eq!(p.gate.read("got"), "q\nr\n!");
+    p.runner_answers();
+}
+
+/// `giong dev | less` with a first page that is full: the service's lines
+/// wait for the pager, and the runner goes on with its own work.
+#[test]
+fn a_pipe_that_nobody_reads_holds_up_no_build() {
+    if !toolchain("a_pipe_that_nobody_reads_holds_up_no_build") {
+        return;
+    }
+    let p = Project::new("term-full");
+    let (_pager, output) = full_pipe();
+    let mut t = Terminal::start_into(Some(output), p.command(GIONG, &["dev"]));
+    // The first line of the service waits already.
+    t.wait(HINT);
+    let first = p.get("/ok");
+    let changed = SERVICE.replace("a line of the service", "another line");
+    p.dir.write("src/main.rs", &changed);
+    t.wait("ready\u{1b}[0m in ");
+    let second = p.get("/ok");
+    assert_ne!(second, first);
+    t.types("r\n");
+    t.wait("ready\u{1b}[0m in ");
+    assert_ne!(p.get("/ok"), second);
+    t.types("q\n");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// The end of input (Ctrl-D) ends the keys and nothing else.
+#[test]
+fn the_end_of_input_ends_only_the_keys() {
+    if !toolchain("the_end_of_input_ends_only_the_keys") {
+        return;
+    }
+    let p = Project::new("term-eof");
+    let mut t = Terminal::start(p.command(GIONG, &["dev"]));
+    t.wait(HINT);
+    t.types("\u{4}");
+    t.wait("the keys are off");
+    p.runner_answers();
+    let first = p.get("/ok");
+    assert!(first.parse::<u32>().is_ok(), "{first}");
+}
+
+/// A long build shows cargo's progress on one line, which is gone when it
+/// ends; `q` ends the build of a save.
+#[test]
+fn a_long_build_shows_its_progress_and_q_ends_it() {
+    if !toolchain("a_long_build_shows_its_progress_and_q_ends_it") {
+        return;
+    }
+    let p = Project::new("term-progress");
+    p.dir.write("build.rs", GATE);
+    p.gate.write("closed", "");
+    let mut t = Terminal::start(p.command(GIONG, &["dev"]));
+    let start = t.wait("compiling ");
+    assert!(
+        start.ends_with("\r\u{1b}[K\u{1b}[2mgiong dev: \u{1b}[0mcompiling "),
+        "{start:?}"
+    );
+    assert_eq!(p.state()["build"]["state"], "building");
+    // Redrawn while cargo says nothing new: the seconds go on.
+    let more = t.wait(" s)\u{1b}[0m\r\u{1b}[K");
+    assert!(more.contains("seen(build)"), "{more:?}");
+    std::fs::remove_file(p.gate.join("closed")).unwrap();
+    let rest = t.wait("built in ");
+    assert!(
+        rest.ends_with("\r\u{1b}[K\u{1b}[2mgiong dev:\u{1b}[0m built in "),
+        "{rest:?}"
+    );
+    let after = t.wait(HINT);
+    assert!(!after.contains("\u{1b}[K"), "{after:?}");
+
+    p.gate.write("closed", "");
+    p.dir.write("src/main.rs", &(SERVICE.to_string() + "\n"));
+    // A line of the service that comes meanwhile stands above the progress.
+    t.wait("compiling ");
+    p.get("/ok");
+    let row = t.wait("compiling ");
+    assert!(
+        row.contains("\r\u{1b}[K\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok "),
+        "{row:?}"
+    );
+    t.types("q\n");
+    t.wait("stopping");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// Started with `&`, giong dev draws no progress: the line it would draw on is
+/// the shell's prompt, with what the person types there.
+#[test]
+fn in_the_background_no_progress_is_drawn() {
+    if !toolchain("in_the_background_no_progress_is_drawn") {
+        return;
+    }
+    let p = Project::new("term-bg-progress");
+    p.dir.write("build.rs", GATE);
+    p.gate.write("closed", "");
+    let mut cmd = p.command("sh", &["-c"]);
+    cmd.arg(
+        "set -m\n\
+         \"$E2E_GIONG\" dev &\n\
+         until [ -e \"$E2E_GATE/fg\" ]; do sleep 0.05; done\n\
+         fg\n",
+    )
+    .env("E2E_GIONG", GIONG);
+    let mut t = Terminal::start(cmd);
+    t.wait("building\n");
+    // Longer than a build has to last for its progress to be shown. A slow
+    // machine makes this a weaker test, never one that fails.
+    std::thread::sleep(Duration::from_secs(3));
+    let drawn = t.new_text();
+    assert!(!drawn.contains("\u{1b}[K"), "{drawn:?}");
+    // In the foreground it comes.
+    p.gate.write("fg", "");
+    t.wait("compiling ");
+    std::fs::remove_file(p.gate.join("closed")).unwrap();
+    t.wait(HINT);
+    t.types("q\n");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// git asks for a password on the terminal while cargo fetches a dependency:
+/// the question stays there to be read, and the answer is git's.
+#[test]
+fn a_question_of_git_is_not_drawn_over() {
+    if !toolchain("a_question_of_git_is_not_drawn_over") {
+        return;
+    }
+    let p = Project::new("term-git");
+    let bin = p.gate.join("bin");
+    // It asks when the test says so, and reads the answer after a while in
+    // which a progress line would have been drawn again.
+    fake_tool(
+        &bin,
+        "git",
+        "case \"$*\" in *fetch*)\n\
+         until [ -e \"$E2E_GATE/ask\" ]; do sleep 0.05; done\n\
+         printf 'Password for e2e: ' >/dev/tty\n\
+         sleep 3\n\
+         read -r answer </dev/tty\n\
+         echo \"git got $answer\" >/dev/tty\n\
+         exit 1;;\n\
+         esac\n\
+         echo 'git version 2.40.0'",
+        "",
+    );
+    let mut cmd = p.command(GIONG, &["dev"]);
+    cmd.env("PATH", path_with(&bin))
+        .env("CARGO_HOME", p.gate.join("cargo"))
+        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+        .env("CARGO_NET_RETRY", "0");
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    let manifest = p.dir.read("Cargo.toml");
+    p.dir.write(
+        "Cargo.toml",
+        &format!(
+            "{manifest}\n[dependencies]\nsecret = {{ git = \"http://127.0.0.1:1/secret\" }}\n"
+        ),
+    );
+    t.wait("updating git repository `http://127.0.0.1:1/secret`");
+    p.gate.write("ask", "");
+    t.wait("Password for e2e: ");
+    t.types("hunter2\n");
+    let asked = t.wait("git got hunter2\n");
+    assert!(!asked.contains('\u{1b}'), "{asked:?}");
+    t.wait("nothing serves until the code compiles");
+}
+
+/// `q` while a new build starts and does not come to serve: nobody waits for
+/// `--ready-timeout`, and no failure is told.
+#[test]
+fn q_ends_a_start_that_does_not_come() {
+    if !toolchain("q_ends_a_start_that_does_not_come") {
+        return;
+    }
+    let p = Project::new("term-start");
+    let mut t = Terminal::start(p.command(GIONG, &["dev", "--ready-timeout", "3600"]));
+    t.wait(HINT);
+    p.dir.write(
+        "src/main.rs",
+        "fn main() {\n    println!(\"up, and never listening\");\n    loop {\n        \
+         std::thread::park();\n    }\n}\n",
+    );
+    t.wait("up, and never listening\n");
+    t.types("q\n");
+    let said = t.wait("stopping");
+    assert!(!said.contains("GIONG-E"), "{said:?}");
+    assert_eq!(t.ends(), Some(0));
+}
