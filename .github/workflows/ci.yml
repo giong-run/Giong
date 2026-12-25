@@ -1425,12 +1425,92 @@ jobs:
   # syscall layer and its lock-free code under a weak memory model, where a
   # missing barrier shows that x86's stronger ordering hides; and aarch64's ABI
   # (an unsigned c_char, other struct layouts). The tests on io_uring and on
-  # epoll, two rounds each, with a build of their own (the `build` job's is
-  # x86_64; it takes about 15 minutes here, a round about 6), and
-  # ThreadSanitizer once on each driver: four jobs side by side. The merge
+  # epoll, two rounds each, on the build of the `arm64-build` jobs. The merge
   # queue only (Workflow v2.2, docs/WORKFLOW.md); a pull request that wants it
   # dispatches CI on its branch.
   arm64:
+    name: arm64 (${{ matrix.check }})
+    needs: [plan, arm64-build]
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [io_uring, epoll]
+    env:
+      # Two rounds, with several test binaries at once (scripts/side-by-side.py).
+      ROUNDS: 2
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs }}
+      GIONG_TEST_EXPECT_DRIVER: io_uring
+      GIONG_KTLS_REQUIRED: 1
+      GIONG_PGBOUNCER_REQUIRED: 1
+    steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - run: uname -r
+      # The release build of the `arm64-build` jobs. If it cannot be had (it is kept
+      # for a day, so a job run again later finds none), this job builds the
+      # test binaries itself, as scripts/shared-build.sh says in a warning.
+      - name: "net: fetch the release build"
+        id: fetch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
+        with:
+          pattern: arm64-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          pattern: arm64-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
+      # As in `test`: Redis and PgBouncer from the cache of .deb files, the
+      # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
+      # too), the kernel's tls module.
+      - name: "net: install redis-server and pgbouncer, load tls"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server pgbouncer gdb
+          stop-services: redis-server pgbouncer
+          modules: tls
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
+      # The locked-memory limit is lifted as in the test job.
+      - name: Tests (${{ matrix.check }})
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          suite=test
+          if [ "$CHECK" = epoll ]; then suite=epoll; fi
+          scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh "$suite"
+
+  # What makes a build of its own on arm64: ThreadSanitizer once on each driver, and the
+  # constant-time check.
+  arm64-checks:
     name: arm64 (${{ matrix.check }})
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
@@ -1439,11 +1519,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A round of the tests a job: two jobs that each build cost runner time, but as one
-        # job of two rounds this was among the last of the whole run (37 minutes).
-        check: [io_uring 1, io_uring 2, epoll 1, epoll 2, tsan io_uring, tsan epoll, tsan flate, constant-time]
+        check: [tsan io_uring, tsan epoll, tsan flate, constant-time]
     env:
-      ROUNDS: 2
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
       GIONG_PGBOUNCER_REQUIRED: 1
@@ -1491,13 +1568,53 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           watch="scripts/ci-watch.py --job-minutes 60 --"
           case "$CHECK" in
-              "io_uring "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh test ;;
-              "epoll "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh epoll ;;
               "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
               "tsan flate") ROUNDS=1 $watch scripts/check.sh tsan flate ;;
               constant-time) $watch scripts/ct.sh ;;
           esac
+
+  # The release build of the test binaries on arm64, once and in parts, as `build` makes it
+  # for x86_64: until Workflow v3.3 four jobs each made it whole, 25 of their 35 minutes.
+  arm64-build:
+    name: arm64-build (${{ matrix.part }})
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        part: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # The sources of the dependencies in memory. ring's build script names its files to
+      # cargo in the order the directory lists them, and cargo compares that list in order.
+      # A disk lists them in an order of its own, so every binary that uses ring would look
+      # out of date beside the libraries of another part: 5 to 13 minutes of linking again
+      # in every job below. tmpfs lists them as cargo unpacked them, the same everywhere.
+      - run: |
+          mkdir -p "$CARGO_HOME/registry/src"
+          sudo mount -t tmpfs -o "size=2g,mode=755,uid=$(id -u),gid=$(id -g)" tmpfs "$CARGO_HOME/registry/src"
+      # An artifact's name takes no slash: arm64-build-1 is part 1/4.
+      - id: pack
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          echo "number=${PART%/*}" >> "$GITHUB_OUTPUT"
+          scripts/shared-build.sh pack "$RUNNER_TEMP/arm64-build-${PART%/*}.tar.zst" "$PART"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-build-${{ steps.pack.outputs.number }}
+          path: ${{ runner.temp }}/arm64-build-${{ steps.pack.outputs.number }}.tar.zst
+          if-no-files-found: error
+          # Packed with zstd already.
+          compression-level: 0
+          retention-days: 1
+          # A run started again uploads it again.
+          overwrite: true
 
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
@@ -1526,7 +1643,7 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
+    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64-build, arm64, arm64-checks, macos, windows]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
