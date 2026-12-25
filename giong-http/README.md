@@ -115,8 +115,8 @@ Other status codes: `408` the request was too slow, `413` the body is too large,
 Turn on the `tls` feature to get `Server::serve_tls`, which uses the [`giong-tls`](../giong-tls/README.md) crate (rustls, TLS 1.2 and 1.3):
 
 ```toml
-giong-http = { version = "1.6.37", features = ["tls"] }
-giong-tls = "1.6.37"
+giong-http = { version = "1.6.38", features = ["tls"] }
+giong-tls = "1.6.38"
 ```
 
 ```rust,no_run
@@ -150,8 +150,8 @@ Handlers, limits, timeouts and graceful shutdown are the same as for plain HTTP.
 With the `acme` feature (off by default) the server gets its certificates from Let's Encrypt, or any authority that speaks ACME (RFC 8555), and renews them without a restart. There is no certbot, no cron job and no port 80.
 
 ```toml
-giong-http = { version = "1.6.37", features = ["acme"] }
-giong-tls = "1.6.37"
+giong-http = { version = "1.6.38", features = ["acme"] }
+giong-tls = "1.6.38"
 ```
 
 ```rust,no_run
@@ -296,7 +296,7 @@ with its own copy of the handler, and gives each connection back. Nothing of a c
 between threads, and responses keep the order of their requests.
 
 ```toml
-giong-http = { version = "1.6.37", features = ["rescue"] }
+giong-http = { version = "1.6.38", features = ["rescue"] }
 ```
 
 ```rust,ignore
@@ -343,8 +343,8 @@ have it. Its API is stable from 1.6.0 on, as the rest of giong-http is
 ([docs/STABILITY.md](../docs/STABILITY.md)); `unstable-http3`, its name before, still works.
 
 ```toml
-giong-http = { version = "1.6.37", features = ["http3", "client"] }
-giong-quic = "1.6.37"
+giong-http = { version = "1.6.38", features = ["http3", "client"] }
+giong-quic = "1.6.38"
 ```
 
 ```rust,ignore
@@ -396,7 +396,7 @@ async fn serve() -> std::io::Result<()> {
 The `websocket` feature adds WebSocket (RFC 6455) to the server and, with `client`, to the client, with permessage-deflate (RFC 7692) on [`giong-flate`](../giong-flate/README.md): no third-party crate.
 
 ```toml
-giong-http = { version = "1.6.37", features = ["websocket"] }
+giong-http = { version = "1.6.38", features = ["websocket"] }
 ```
 
 ```rust,ignore
@@ -456,7 +456,7 @@ Losses, as measured:
 The `client` feature adds an HTTP/1.1 and HTTP/2 client, `giong_http::client` (HTTPS included, through giong-tls):
 
 ```toml
-giong-http = { version = "1.6.37", features = ["client"] }
+giong-http = { version = "1.6.38", features = ["client"] }
 ```
 
 ```rust,no_run
