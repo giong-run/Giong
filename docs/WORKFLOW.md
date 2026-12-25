@@ -215,6 +215,13 @@ jobs at once, more than there are runners, most of them building the same crate 
 crate's targets are now built once and run side by side (`scripts/fuzz-short.sh`): 16 jobs.
 The nightly run keeps a job, and ten minutes, per target.
 
+**What a push to `main` runs.** Nothing, when the merge queue passed the very commit, now also
+when it changed the CI workflows: 3 of 40 pushes did, and each ran every job once more, taking
+half of the runners from the queue for most of an hour. What that run was for, the caches that
+only a run on `main` can leave to pull requests, comes from one run in the night after such a
+push, which takes its turn. A commit without a green run of the queue still runs every job at
+once.
+
 **Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time where
 GitHub answers a page of 100 with 502. It does so for some runs every time, which blinded
 both for 25 minutes on 2026-12-23. And no job goes on in a run that was stopped: the tests
