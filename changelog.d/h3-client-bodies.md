@@ -21,7 +21,8 @@
 - **giong-http**: an HTTP/3 server that stops a streamed request body (`STOP_SENDING`) and says
   nothing more no longer costs the whole timeout: a request it rejected unprocessed is sent again
   at once if nothing of the body was taken, and after another error code the client waits five
-  seconds for an answer.
+  seconds for an answer. A request with its body in memory failed at once after such a code, and
+  the answer, a 413 for one, was thrown away: it waits those five seconds too.
 - **giong-http**: an HTTP/3 client with `ClientBuilder::qpack_table_size` and early data
   acknowledges the server's QPACK insertions also after the server refused that data. A request
   given up in it had ended the stream the client says this on, for as long as the connection
