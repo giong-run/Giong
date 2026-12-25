@@ -7,6 +7,8 @@
 //! applied by this command, all of a suggestion's edits or none, so that
 //! `--dry-run` shows exactly what a run would change, overlapping fixes are
 //! never both applied, and a file that changed meanwhile is left alone.
+//! Last, `cargo fmt` formats what differs from it ([`crate::format`]): the
+//! fixes above may have left a line too long.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,18 +20,20 @@ use giong_json::json;
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
+use crate::format;
 use crate::project::{cargo, cargo_missing, first_error, Project};
 use crate::report::{Edit, Failure, Finding, Report, Severity};
 
 pub const COMMAND: Command = Command {
     name: "fix",
-    summary: "apply the fixes that need no judgement (compiler, clippy, giong check)",
+    summary: "apply the fixes that need no judgement (compiler, clippy, giong check, cargo fmt)",
     usage: "giong fix [--dry-run] [--allow-dirty] [-- <cargo flags>]\n\n\
             Applies the compiler's and clippy's machine-applicable suggestions and the edits \
             giong check attaches to its findings, then looks again (fixes can reveal more), up \
-            to three rounds. Each fix is applied whole or not at all; two fixes that touch the \
-            same code are never both applied, and nothing is written while the code does not \
-            compile. --dry-run shows the changes without writing. It refuses to edit a git \
+            to three rounds, and then formats the code with cargo fmt (unless the project is \
+            written in a style of its own). Each fix is applied whole or not at all; two fixes \
+            that touch the same code are never both applied, and nothing is written while the \
+            code does not compile. --dry-run shows the changes without writing. It refuses to edit a git \
             repository with changes that are not committed (untracked files, or no commit \
             yet), unless --allow-dirty. Flags after -- go to cargo (--features x, -p name).",
     flags: &[
@@ -579,6 +583,12 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
             .at(&e.file, line as u32, col as u32),
         );
     }
+    // Not with code that does not compile, which nothing is written to.
+    let formatted = if broken {
+        Vec::new()
+    } else {
+        format_files(project, &args.rest, dry_run, &mut r)
+    };
     if !clippy {
         r.push(
             Finding::new(Code::FIX_FAILED, Severity::Info, "clippy is not installed")
@@ -586,10 +596,12 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
                 .fix("rustup component add clippy"),
         );
     }
-    let files: std::collections::BTreeSet<&str> = done
+    let mut files: std::collections::BTreeSet<&str> = done
         .iter()
         .flat_map(|(f, _)| f.edits.iter().map(|e| e.file.as_str()))
         .collect();
+    let fixed_files = files.len();
+    files.extend(formatted.iter().map(String::as_str));
     r.data("dry_run", json!(dry_run));
     r.data(
         "fixes",
@@ -602,12 +614,13 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
             .collect::<Vec<_>>()),
     );
     r.data("files", json!(files.iter().collect::<Vec<_>>()));
+    r.data("formatted", json!(formatted));
     let verb = if dry_run { "Would fix" } else { "Fixed" };
     if done.is_empty() && broken {
         r.line("Nothing was changed.");
-    } else if done.is_empty() {
+    } else if done.is_empty() && formatted.is_empty() {
         r.line("Nothing to fix by itself. giong check lists what needs a decision.");
-    } else {
+    } else if !done.is_empty() {
         if !dry_run {
             for (fix, line) in &done {
                 r.line(format!("{}:{line}: {}", fix.edits[0].file, fix.title));
@@ -616,10 +629,79 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
         r.line(format!(
             "{verb} {} problem(s) in {} file(s).",
             done.len(),
-            files.len()
+            fixed_files
+        ));
+    }
+    if !formatted.is_empty() {
+        r.line(format!(
+            "{} {} file(s) with cargo fmt: {}.",
+            if dry_run { "Would format" } else { "Formatted" },
+            formatted.len(),
+            format::named(&formatted)
         ));
     }
     Ok(r)
+}
+
+/// Formats the files that differ from what `cargo fmt` writes (with
+/// `dry_run`, shows what it would change), and gives their names. A project
+/// that is written in a style of its own is left as it is: rewriting all of
+/// it is a decision, and `giong check` says how to make it.
+fn format_files(
+    project: &Project,
+    cargo_args: &[String],
+    dry_run: bool,
+    r: &mut Report,
+) -> Vec<String> {
+    let Some(found) = format::check(project, cargo_args).filter(|u| u.own_style.is_none()) else {
+        return Vec::new();
+    };
+    // `cargo fmt` cannot leave one file out, and git was asked about the
+    // project only.
+    if !found.outside.is_empty() {
+        r.push(
+            Finding::new(
+                Code::FIX_FAILED,
+                Severity::Warning,
+                "the code was not formatted: cargo fmt would also write files outside the project",
+            )
+            .detail(format::named(&found.outside))
+            .fix("run cargo fmt yourself if those files may change with it"),
+        );
+        return Vec::new();
+    }
+    if found.files.is_empty() {
+        return Vec::new();
+    }
+    if dry_run {
+        let diff = format::diff(project, cargo_args).unwrap_or_default();
+        for l in diff.lines() {
+            r.line(l.trim_end().to_string());
+        }
+        return found.files;
+    }
+    let wrote = format::write(project, cargo_args);
+    let left = format::check(project, cargo_args).map_or(Vec::new(), |u| u.files);
+    if !wrote || !left.is_empty() {
+        r.push(
+            Finding::new(
+                Code::FIX_FAILED,
+                Severity::Warning,
+                "cargo fmt could not format every file",
+            )
+            .detail(format::named(if left.is_empty() {
+                &found.files
+            } else {
+                &left
+            }))
+            .fix("run cargo fmt to see why"),
+        );
+    }
+    found
+        .files
+        .into_iter()
+        .filter(|f| !left.contains(f))
+        .collect()
 }
 
 #[cfg(test)]

@@ -73,4 +73,4 @@ Crates that need no runtime (serde, rustls) work as they are. WebSocket is giong
 
 ## Let the tools find the rest
 
-`giong check` reports the mistakes a port usually leaves: a blocking call inside async code (`GIONG-E5006`), a listener bound to a host name (`GIONG-E5007`), a `RefCell` borrow held across an `.await` (`GIONG-E5008`). `giong doctor` lists dependencies that need the Tokio runtime.
+`giong check` reports the mistakes a port usually leaves: a blocking call inside async code (`GIONG-E5006`), a listener bound to a host name (`GIONG-E5007`), a `RefCell` borrow held across an `.await` (`GIONG-E5008`). It lists the dependencies that need the Tokio runtime too (`GIONG-E5004`), as `giong doctor` does.

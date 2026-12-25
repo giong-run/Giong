@@ -396,3 +396,214 @@ fn nonsense_flag_values_are_refused() {
         assert_eq!(v["error"]["code"], "GIONG-E5000", "{bad:?}\n{}", out.dump());
     }
 }
+
+/// A service with the routes `giong bench` has to choose from, on the
+/// standard library: `/health` answers when `E2E_HEALTH` is set, and its
+/// giong-mcp (a Unix socket in `GIONG_MCP`) lists a route that changes
+/// something, one with a parameter, one that fails and one that answers. It
+/// prints every request, so a test can count them in the log.
+const ROUTED: &str = r##"use std::io::{Read, Write};
+const ROUTES: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"apps":[{"workers":[0],"routes":[
+    {"method":"POST","pattern":"/items","params":[],"catch_all":false,"added_at":"src/main.rs:1"},
+    {"method":"GET","pattern":"/items/{id}","params":["id"],"catch_all":false,"added_at":"src/main.rs:2"},
+    {"method":"GET","pattern":"/broken","params":[],"catch_all":false,"added_at":"src/main.rs:3"},
+    {"method":"GET","pattern":"/items","params":[],"catch_all":false,"added_at":"src/main.rs:4"}]}]}}}"#;
+/// Reads one request, its body included, and answers it.
+fn answer(s: &mut (impl Read + Write)) {
+    let (mut buf, mut got) = ([0u8; 4096], Vec::new());
+    let line = loop {
+        let text = String::from_utf8_lossy(&got).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().find_map(|l| l.strip_prefix("Content-Length: "));
+            if body.len() >= length.map_or(0, |n| n.parse().unwrap()) {
+                break head.lines().next().unwrap().to_string();
+            }
+        }
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    };
+    println!("request {line}");
+    let health = std::env::var_os("E2E_HEALTH").is_some();
+    let (status, body) = match line.trim_end_matches(" HTTP/1.1") {
+        "POST /mcp" => (200, ROUTES),
+        "GET /health" if health => (200, "up"),
+        "GET /items" => (200, "[]"),
+        "GET /broken" => (500, "boom"),
+        _ => (404, "no such route"),
+    };
+    let _ = write!(
+        s,
+        "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+fn main() {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var("GIONG_MCP").ok().and_then(|v| v.strip_prefix("unix:").map(String::from)) {
+        let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || l.incoming().flatten().for_each(|mut s| answer(&mut s)));
+    }
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        std::thread::spawn(move || answer(&mut s));
+    }
+}
+"##;
+
+/// `giong bench` in the project of [`ROUTED`], with a short light load.
+fn bench_project(dir: &TempDir, extra: &[&str], health: bool) -> (Out, Value) {
+    let mut run = giong(["bench", "--conns", "2", "--warmup", "0"]);
+    for a in ["--rate", "50", "--duration", "0.3", "--json"]
+        .iter()
+        .chain(extra)
+    {
+        run = run.arg(*a);
+    }
+    if health {
+        run = run.env("E2E_HEALTH", "1");
+    }
+    let out = run
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .timeout(Duration::from_secs(300))
+        .run();
+    let v = out.report("bench");
+    (out, v)
+}
+
+/// `giong bench` in a project fresh from `giong new` built for a minute,
+/// measured 173,675 answers of 404 on `/` and gave up. It now looks for a
+/// path that answers: /health first, else a route its giong-mcp lists.
+#[test]
+fn without_a_path_one_that_answers_is_measured() {
+    if !toolchain("without_a_path_one_that_answers_is_measured") {
+        return;
+    }
+    let dir = TempDir::new("bench-path");
+    new_package(&dir, "routed", "");
+    dir.write("src/main.rs", ROUTED);
+    let notes = |v: &Value| v["data"]["notes"].to_string();
+
+    let (out, v) = bench_project(&dir, &[], true);
+    out.expect_code(0);
+    assert_eq!(v["data"]["path"], "/health", "{}", out.dump());
+    assert!(notes(&v).contains("measured /health, because no path was given"));
+
+    // Not the POST, not the one with a parameter, not the one that fails.
+    #[cfg(unix)]
+    {
+        let (out, v) = bench_project(&dir, &[], false);
+        out.expect_code(0);
+        assert_eq!(v["data"]["path"], "/items", "{}", out.dump());
+        assert_eq!(round(&v)["statuses"]["200"], round(&v)["answered"]);
+        assert!(notes(&v).contains("measured /items, because no path was given"));
+        let sockets = std::fs::read_dir(dir.join(".giong"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".sock"))
+            .count();
+        assert_eq!(sockets, 0, "the socket of the look for a path stayed");
+    }
+
+    // A path the user names is the one measured, whatever else would answer.
+    let (out, v) = bench_project(&dir, &["--path", "/items"], true);
+    out.expect_code(0);
+    assert_eq!(v["data"]["path"], "/items", "{}", out.dump());
+    assert!(!notes(&v).contains("no path was given"));
+}
+
+/// A path the service refuses is known after one answer: it was found out
+/// after the probe's three seconds of load, or the whole first round.
+#[test]
+fn a_path_the_service_refuses_gets_no_load() {
+    if !toolchain("a_path_the_service_refuses_gets_no_load") {
+        return;
+    }
+    let dir = TempDir::new("bench-refused");
+    new_package(&dir, "routed", "");
+    dir.write("src/main.rs", ROUTED);
+    let (out, v) = bench_project(&dir, &["--path", "/nope"], true);
+    out.expect_code(2);
+    assert_eq!(v["error"]["code"], "GIONG-E5063", "{}", out.dump());
+    let what = v["error"]["message"].as_str().unwrap();
+    assert!(what.contains("GET /nope answered 404"), "{what}");
+    let log = dir.read(".giong/bench/service.log");
+    let sent = log.matches("request GET /nope").count();
+    assert!((1..=5).contains(&sent), "{sent} requests were sent\n{log}");
+}
+
+/// With `--against`, both builds answer the request before any load, one after
+/// the other: the first was asked twice and the second not at all. The
+/// service has a second address of its own, which two at once cannot bind.
+#[test]
+fn both_builds_answer_before_the_load() {
+    let git = |args: &[&str], dir: &std::path::Path| {
+        let mut git = std::process::Command::new("git");
+        git.args(args).current_dir(dir).output()
+    };
+    let here = std::path::Path::new(".");
+    if !toolchain("both_builds_answer_before_the_load") || git(&["--version"], here).is_err() {
+        return;
+    }
+    let dir = TempDir::new("bench-both");
+    new_package(&dir, "routed", "");
+    let alone = format!(
+        "fn main() {{\n    let _alone = std::net::TcpListener::bind(\"127.0.0.1:{}\").unwrap();",
+        free_port()
+    );
+    let source = ROUTED.replace("fn main() {", &alone);
+    dir.write("src/main.rs", &source);
+    dir.write(".gitignore", "target\n.giong\nhome\n");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "v1",
+        ],
+    ] {
+        let done = git(args, dir.path()).unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+    }
+    let against = ["--against", "HEAD", "--rounds", "1"];
+    let (out, v) = bench_project(&dir, &against, true);
+    out.expect_code(0);
+    assert_eq!(v["data"]["path"], "/health", "{}", out.dump());
+
+    // The change no longer has the route.
+    dir.write(
+        "src/main.rs",
+        &source.replace("GET /items\"", "GET /gone\""),
+    );
+    let load = [&against[..], &["--path", "/items"]].concat();
+    let (out, v) = bench_project(&dir, &load, true);
+    out.expect_code(2);
+    let what = v["error"]["message"].as_str().unwrap();
+    assert!(what.contains("GET /items answered 404"), "{what}");
+    assert!(what.contains("no load was sent"), "{what}");
+}
+
+/// A service that fails now and then is measured, with its failures counted:
+/// the first answer alone does not end the run.
+#[test]
+fn a_first_answer_that_fails_does_not_end_the_run() {
+    let url = serve(Arc::new(|n, s: &mut TcpStream| {
+        s.write_all(if n == 0 {
+            b"HTTP/1.1 503 x\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            OK
+        })
+        .map(|()| true)
+    }));
+    let load = ["--rate", "50", "--conns", "2", "--duration", "0.3"];
+    let (out, v) = bench(&url, &load, Duration::from_secs(60));
+    out.expect_code(0);
+    assert_eq!(round(&v)["failed"], 0, "{}", out.dump());
+}

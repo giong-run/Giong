@@ -12,6 +12,7 @@ mod dashboard;
 #[cfg(unix)]
 mod devsock;
 mod dotenv;
+mod format;
 mod hist;
 mod host;
 #[cfg(target_os = "linux")]

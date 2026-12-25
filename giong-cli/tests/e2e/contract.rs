@@ -282,3 +282,34 @@ fn coverage_of_commands_by_scenarios() {
         eprintln!("NOTE: no scenario tests yet for: {}", missing.join(", "));
     }
 }
+
+/// A word out of the habit of npm, cargo or docker compose is refused with
+/// the command that does it here. `giong stop` suggested `giong top`, and
+/// `giong dev log` nothing at all.
+#[test]
+fn words_of_other_tools_are_answered_with_the_command() {
+    for (args, names) in [
+        (&["stop"][..], "giong dev stop"),
+        (&["logs"], "giong dev logs"),
+        (&["build"], "cargo build"),
+        (&["db:migrate"], "giong db migrate"),
+        (&["dev", "log"], "did you mean giong dev logs?"),
+        (&["dev", "restart"], "giong dev stop, then giong dev"),
+    ] {
+        let out = giong(args).arg("--json").run();
+        let v = crate::schema::parse_single_document(&out.stdout).unwrap();
+        out.expect_code(2);
+        assert_eq!(v["error"]["code"], "GIONG-E5000", "{}", out.dump());
+        let fix = v["error"]["fix"].as_str().unwrap();
+        assert!(fix.contains(names), "{args:?}: {fix}");
+    }
+    // giong serve is about models, and prints no JSON.
+    let out = giong(["serve"]).run();
+    out.expect_code(2);
+    assert!(
+        out.stderr
+            .contains("the service of this project instead: giong dev"),
+        "{}",
+        out.dump()
+    );
+}
