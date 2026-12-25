@@ -2118,6 +2118,7 @@ impl<'a> Session<'a> {
             return;
         }
         if self.conn_unacked >= CONN_WINDOW / 4 {
+            self.reserve_out();
             frame::write_window_update(&mut self.out, 0, self.conn_unacked);
             self.conn_recv += i64::from(self.conn_unacked);
             self.conn_unacked = 0;
@@ -2193,6 +2194,9 @@ impl<'a> Session<'a> {
                 }
             }
             let before = reserved(st.recv_window);
+            if self.out.capacity() == 0 {
+                self.out = take_buffer();
+            }
             frame::write_window_update(&mut self.out, id, more);
             st.recv_window += i64::from(more);
             st.unacked -= more;
@@ -2963,6 +2967,12 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             if (!parked.is_empty() || s.starts_waiting()) && !s.handlers_wait() {
                 // The client took enough of the responses meanwhile.
                 continue;
+            }
+
+            // Streams may be open and quiet for minutes, as an event stream
+            // is: nothing to send keeps no buffer meanwhile.
+            if s.out.is_empty() && s.out.capacity() > 0 {
+                give_buffer(mem::take(&mut s.out));
             }
 
             let rest = rest_at(&s, idle, heard, told);

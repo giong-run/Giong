@@ -513,6 +513,13 @@ impl StreamBody {
             }
         }
     }
+
+    /// Whether [`poll_next`](Self::poll_next) would wait: no piece has come
+    /// that was not taken yet, nor the end.
+    pub(crate) fn is_waiting(&self) -> bool {
+        let outlet = self.outlet.borrow();
+        outlet.piece.is_none() && outlet.end.is_none()
+    }
 }
 
 impl StreamBody {
