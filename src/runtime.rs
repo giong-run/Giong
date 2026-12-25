@@ -4647,6 +4647,50 @@ mod tests {
         });
     }
 
+    /// The buffer of a burst of work from other threads is given back once
+    /// the burst is over, neither buffer of the pair kept.
+    #[test]
+    fn a_burst_of_injected_work_leaves_no_large_buffer() {
+        crate::block_on(async {
+            for _ in 0..4 * super::INJECTED_KEPT {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+            }
+            // Each turn swaps the two buffers.
+            for _ in 0..3 {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+                crate::yield_now().await;
+            }
+            super::with_worker(|w| {
+                let drained = w.injected.take();
+                let room = drained
+                    .capacity()
+                    .max(super::lock(&w.shared.injector).capacity());
+                assert!(room <= super::INJECTED_KEPT, "room for {room} items kept");
+            });
+        });
+    }
+
+    /// A server makes a shutdown signal for every wait: one that is dropped
+    /// takes its place in the worker's list with it.
+    #[test]
+    fn a_dropped_shutdown_signal_leaves_the_list() {
+        use std::future::Future;
+        crate::block_on(async {
+            let listed = || super::with_worker(|w| w.shutdown_waiters.borrow().len());
+            let before = listed();
+            for _ in 0..3 {
+                let mut signal = std::pin::pin!(super::shutdown_signal());
+                std::future::poll_fn(|cx| {
+                    assert!(signal.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(listed(), before + 1);
+            }
+            assert_eq!(listed(), before);
+        });
+    }
+
     /// A burst of short tasks that is over gives its memory back within a
     /// few quiet seconds; a worker that keeps busy after it stops looking
     /// (its sleeps are its own again) until another burst is done.
