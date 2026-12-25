@@ -1,5 +1,5 @@
 //! HTTP requests as steps: the idempotency key, recording, replay without
-//! sending, and a failed request that is tried again with the same key.
+//! sending, and requests that get no response.
 #![cfg(feature = "http")]
 
 use std::cell::RefCell;
@@ -7,14 +7,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use giong::net::TcpListener;
-use giong_durable::http::IDEMPOTENCY_KEY;
-use giong_durable::{Code, Durable, MemoryJournal};
+use giong_durable::{Code, Durable, Failure, MemoryJournal, Retry, Run};
 use giong_http::client::Client;
 use giong_http::{Request, Response, Server};
 
+type Seen = Rc<RefCell<Vec<String>>>;
+
 /// A payments service that remembers each key it has seen, and answers a
-/// repeated key with the first answer, as such services do.
-fn payments(seen: Rc<RefCell<Vec<String>>>) -> String {
+/// repeated key as such. A body of `503x2` is answered 503 twice.
+fn payments(seen: Seen) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     giong::spawn(async move {
@@ -26,15 +27,25 @@ fn payments(seen: Rc<RefCell<Vec<String>>>) -> String {
             .serve(listener, move |req: Request| {
                 let seen = seen.clone();
                 async move {
-                    let key = req.header_str("idempotency-key").unwrap_or("").to_owned();
+                    let keys = req
+                        .headers()
+                        .filter(|h| h.0.eq_ignore_ascii_case("idempotency-key"));
+                    let keys: Vec<_> = keys.map(|h| String::from_utf8_lossy(h.1)).collect();
+                    let key = keys.join(" and ");
                     let mut seen = seen.borrow_mut();
                     let first = !seen.contains(&key);
-                    seen.push(key.clone());
-                    Response::text(format!(
-                        "charged {} key={key} first={first}",
-                        String::from_utf8_lossy(req.body())
-                    ))
-                    .header("X-Charge", "ch_1")
+                    seen.push(key);
+                    let body = String::from_utf8_lossy(req.body()).into_owned();
+                    let status = match body.split_once('x') {
+                        Some((s, times)) if seen.len() <= times.parse().unwrap() => {
+                            s.parse().unwrap()
+                        }
+                        _ if body == "0" => 402,
+                        _ => 200,
+                    };
+                    Response::new(status)
+                        .body(format!("charged {body}, first={first}"))
+                        .header("X-Charge", "ch_1")
                 }
             })
             .await
@@ -42,46 +53,106 @@ fn payments(seen: Rc<RefCell<Vec<String>>>) -> String {
     format!("http://{addr}")
 }
 
+/// After a crash the recorded responses are returned and nothing is sent:
+/// also when the service has another address by then.
 #[test]
-fn a_request_step_carries_its_key_and_replays_without_sending() {
+fn a_recorded_response_is_not_asked_for_again() {
+    let journal = MemoryJournal::new();
+    let seen: Seen = Rc::default();
+    for crash in [true, false] {
+        let (journal, sent) = (journal.clone(), seen.clone());
+        giong::block_on(async move {
+            let base = payments(sent.clone());
+            let d = Durable::builder(journal)
+                .workflow("pay", async move |run: &mut Run<MemoryJournal>, _: ()| {
+                    let client = Client::new();
+                    let url = format!("{base}/charges");
+                    let r = run
+                        .http("charge", &client, "POST", &url, |r| r.body("100"))
+                        .await?;
+                    assert!(r.is_success());
+                    assert_eq!(r.header("x-charge"), Some("ch_1"));
+                    // Refused, and still a response.
+                    let no = run
+                        .http("tip", &client, "POST", &url, |r| r.body("0"))
+                        .await?;
+                    assert_eq!((no.status, no.is_success()), (402, false));
+                    if crash {
+                        std::future::pending::<()>().await;
+                    }
+                    String::from_utf8(r.body).map_err(Failure::from)
+                })
+                .lease(Duration::from_millis(100))
+                .open()
+                .await
+                .unwrap();
+            if crash {
+                d.start("pay", 1, &()).await.unwrap();
+                while sent.borrow().len() < 2 {
+                    giong::time::sleep(Duration::from_millis(5)).await;
+                }
+                giong::time::sleep(Duration::from_millis(50)).await;
+            } else {
+                assert_eq!(
+                    d.call::<_, String>("pay", 1, &()).await.unwrap(),
+                    "charged 100, first=true"
+                );
+            }
+        });
+    }
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2, "the replay sent nothing: {seen:?}");
+    assert_ne!(seen[0], seen[1], "each step has its own key");
+}
+
+/// A server that cannot answer now is asked again with the same key, and the
+/// last it says is the step's result.
+#[test]
+fn a_server_that_is_busy_is_asked_again_with_the_same_key() {
     giong::block_on(async {
-        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen: Seen = Rc::default();
         let base = payments(seen.clone());
-        let client = Client::new();
-        let d = Durable::new(MemoryJournal::default());
-        let mut run = d.start(7, &100u64).await.unwrap();
-        let key = run.key();
-        let url = format!("{base}/charges");
-        let r = run
-            .http(&client, "POST", &url, |req| req.body("100"))
+        let d = Durable::builder(MemoryJournal::new())
+            .workflow(
+                "pay",
+                async move |run: &mut Run<MemoryJournal>, busy: String| {
+                    let client = Client::new();
+                    let own = busy == "503x1";
+                    let build = |r: giong_http::client::RequestBuilder| {
+                        let r = r.body(busy.clone());
+                        if own {
+                            r.header("idempotency-key", "my own")
+                        } else {
+                            r
+                        }
+                    };
+                    let quick = Retry::new().first_wait(Duration::from_millis(1));
+                    let sent = run.http_with("charge", quick, &client, "POST", &base, build);
+                    Ok(sent.await?.status)
+                },
+            )
+            .open()
             .await
             .unwrap();
-        assert_eq!(r.status, 200);
-        assert_eq!(r.header("x-charge"), Some("ch_1"));
-        assert_eq!(
-            String::from_utf8_lossy(&r.body),
-            format!("charged 100 key={key} first=true")
-        );
-        assert_eq!(*seen.borrow(), vec![key.clone()]);
-        // A crash before finish: recovery replays the response, sends nothing.
-        drop(run);
-        let mut runs = d.recover().await.unwrap();
-        let mut run = runs.pop().unwrap();
-        let again = run
-            .http(&client, "POST", &url, |req| req.body("100"))
-            .await
-            .unwrap();
-        assert_eq!(again, r);
-        assert_eq!(seen.borrow().len(), 1, "replay sent nothing");
-        run.finish(()).await.unwrap();
-        let _ = IDEMPOTENCY_KEY;
+        for (busy, status, times) in [
+            ("503x2", 200, 3),
+            ("429x4", 200, 5),
+            ("504x9", 504, 5),
+            ("503x1", 200, 2),
+            ("501x1", 501, 1),
+        ] {
+            let got: u16 = d.call("pay", busy, &busy.to_owned()).await.unwrap();
+            let keys = std::mem::take(&mut *seen.borrow_mut());
+            assert_eq!((got, keys.len()), (status, times), "{busy}");
+            assert!(keys.iter().all(|k| *k == keys[0]), "{busy}: {keys:?}");
+            assert_eq!(keys[0] == "my own", busy == "503x1");
+        }
     });
 }
 
 #[test]
-fn a_request_that_gets_no_response_records_nothing_and_goes_again_with_its_key() {
+fn a_request_without_a_response_is_sent_again_and_then_recorded_as_failed() {
     giong::block_on(async {
-        // Nothing listens here: the first attempt fails before a response.
         // The port stays bound, without listening, for the whole test: a
         // port that was only closed went to the payments service of another
         // test of this run, which answered the request.
@@ -92,53 +163,39 @@ fn a_request_that_gets_no_response_records_nothing_and_goes_again_with_its_key()
                 .unwrap();
             s
         };
-        let dead_url = format!(
-            "http://{}/charges",
+        let url = format!(
+            "http://{}/charges?token=secret",
             dead.local_addr().unwrap().as_socket().unwrap()
         );
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .build();
-        let d = Durable::new(MemoryJournal::default());
-        let mut run = d.start(8, &1u64).await.unwrap();
-        let key = run.key();
-        let e = run
-            .http(&client, "POST", &dead_url, |req| req)
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), Code::DurableRequest);
-        assert_eq!(run.key(), key, "the step was not used up");
-        assert_eq!(d.journal().entries().len(), 1, "only the start");
-
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let base = payments(seen.clone());
-        let r = run
-            .http(&client, "POST", &format!("{base}/charges"), |req| req)
-            .await
-            .unwrap();
-        assert!(r.is_success());
-        assert_eq!(*seen.borrow(), vec![key]);
-    });
-}
-
-#[test]
-fn a_different_request_at_a_recorded_step_is_a_divergence() {
-    giong::block_on(async {
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let base = payments(seen.clone());
-        let client = Client::new();
-        let d = Durable::new(MemoryJournal::default());
-        let mut run = d.start(9, &1u64).await.unwrap();
-        run.http(&client, "POST", &format!("{base}/a"), |req| req)
+        let built = Rc::new(RefCell::new(0));
+        let count = built.clone();
+        let d = Durable::builder(MemoryJournal::new())
+            .workflow(
+                "w",
+                async move |run: &mut Run<MemoryJournal>, url: String| {
+                    let client = Client::new();
+                    let build = |r: giong_http::client::RequestBuilder| {
+                        *count.borrow_mut() += 1;
+                        r
+                    };
+                    let quick = Retry::new().first_wait(Duration::from_millis(1));
+                    let sent = run.http_with("get", quick, &client, "GET", &url, build);
+                    let e = sent.await.unwrap_err();
+                    assert_eq!(e.code(), Code::DurableRequest);
+                    assert!(e.to_string().contains("after 5 attempts"), "{e}");
+                    assert!(!e.to_string().contains("secret"), "{e}");
+                    // A request that can never be sent is not tried again.
+                    let e = run.http("ftp", &client, "GET", "ftp://x", |r| r).await;
+                    let e = e.unwrap_err();
+                    assert_eq!(e.code(), Code::DurableRequest);
+                    assert!(!e.to_string().contains("attempts"), "{e}");
+                    Ok(())
+                },
+            )
+            .open()
             .await
             .unwrap();
-        drop(run);
-        let mut run = d.recover().await.unwrap().pop().unwrap();
-        let e = run
-            .http(&client, "POST", &format!("{base}/b"), |req| req)
-            .await
-            .unwrap_err();
-        assert_eq!(e.code(), Code::DurableDivergence);
-        assert_eq!(seen.borrow().len(), 1);
+        d.call::<_, ()>("w", 1, &url).await.unwrap();
+        assert_eq!(*built.borrow(), 5);
     });
 }

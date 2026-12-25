@@ -2650,6 +2650,17 @@ impl RequestBuilder {
         self
     }
 
+    /// Adds the header `name` unless the request has one by that name: for
+    /// giong-durable, whose requests carry a key unless they have their own.
+    #[doc(hidden)]
+    pub fn header_if_absent(self, name: &str, value: impl AsRef<str>) -> Self {
+        let there = |(n, _): &(String, String)| n.eq_ignore_ascii_case(name);
+        if self.headers.iter().any(there) {
+            return self;
+        }
+        self.header(name, value)
+    }
+
     /// Adds a header whose value is a capability grant's secret (see
     /// [`giong::grant::secret`]), such as `Authorization` with a bearer
     /// token. The value is revealed for each connection the request goes

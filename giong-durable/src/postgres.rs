@@ -1,60 +1,209 @@
 //! The PostgreSQL journal, in the application's own database.
 //!
-//! Plain entries (starts, plain steps, finishes) are group-committed: the
-//! appends of one worker turn become one multi-row `INSERT`, one round trip
-//! and one WAL flush. A [`Run::tx_step`] writes its record inside the step's
-//! own transaction instead, so the step's writes and its record commit or
-//! roll back together and the step never runs twice.
+//! Starts, plain steps and finishes are group-committed: those of one
+//! worker turn go in one statement, one round trip and one WAL flush. A
+//! [`Run::tx_step`] writes its record inside the step's own transaction
+//! instead, so the step's writes and its record commit or roll back
+//! together, and the step's writes happen once.
+//!
+//! Any number of processes can share the journal. Each worker holds a lease
+//! on the workflows it runs (one row, renewed three times per lease), and
+//! takes over those of workers whose lease ran out. The primary key of a
+//! step's record is what decides when two executions meet all the same: the
+//! first record stands, and the other execution stops.
+//!
+//! # Tables
+//!
+//! * [`WORKFLOWS`]: one row per workflow: its key, input, owner, and outcome
+//!   once it finished; `stuck` is why its code cannot go on, if it cannot.
+//! * [`STEPS`]: one row per recorded step: the workflow's run, the step's
+//!   place and its name.
+//! * [`INBOX`]: messages for running workflows.
+//! * [`WORKERS`]: one row per worker with a lease.
+//!
+//! The first three have 400 rows named `filler` that are no workflow's (a
+//! query of your own leaves them out with `key NOT LIKE 'filler %'`), and
+//! `VACUUM` leaves them their size (`vacuum_truncate` is off): so PostgreSQL
+//! finds a workflow, its steps and its messages by an index, also right after
+//! the tables were created or emptied.
+//!
+//! Where a workflow stands:
+//!
+//! ```sql
+//! SELECT w.key, w.stuck, s.seq, s.name FROM giong_durable_workflows w
+//! LEFT JOIN LATERAL (
+//!     SELECT seq, name FROM giong_durable_steps WHERE run = w.run ORDER BY seq DESC LIMIT 1
+//! ) s ON true WHERE w.key = 'checkout/DH-1042';
+//! ```
 
-use std::cell::{Cell, RefCell};
-use std::fmt::Write as _;
-use std::future::Future;
-use std::pin::Pin;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::rc::Rc;
-
-use giong_postgres::{Pool, Transaction};
-
-use crate::group::{Backend, GroupCommit, GroupStats};
+use std::task::Poll;
 use std::time::Duration;
 
-use crate::{name_hash, Code, Entry, Error, Journal, Kind, Message, Run, Value, WorkflowId};
+use giong_postgres::types::{Encoded, Format};
+use giong_postgres::{Client, ErrorKind, FromSql, Pool, Row, ToSql, Transaction, Type};
 
-/// The table the journal lives in.
-pub const TABLE: &str = "giong_durable_journal";
+use crate::engine::news_id;
+use crate::group::{Backend, GroupCommit};
+use crate::store::{
+    new_run, step_name, Answer, Key, Kind, Lease, Loaded, Message, Outcome, Record, Start, Store,
+    Tally, Wait,
+};
+use crate::value::encoded;
+use crate::{Code, Error, Failure, Retry, Run, Value};
 
+/// The table of workflows.
+pub const WORKFLOWS: &str = "giong_durable_workflows";
+/// The table of recorded steps.
+pub const STEPS: &str = "giong_durable_steps";
 /// The table messages for workflows wait in.
-pub const MESSAGES: &str = "giong_durable_messages";
-
-/// The channel a journal [`with_notifications`](PgJournal::with_notifications)
-/// notifies, with the workflow's id as the payload, when a message for a
-/// workflow is stored or a workflow finishes.
+pub const INBOX: &str = "giong_durable_inbox";
+/// The table of workers and their leases.
+pub const WORKERS: &str = "giong_durable_workers";
+/// The channel a journal [with notifications](PgJournal::with_notifications)
+/// tells, when a message for a workflow is stored or a workflow finishes.
 pub const CHANNEL: &str = "giong_durable";
 
-/// A journal in a PostgreSQL table, written through one worker's pool.
+/// Milliseconds since the Unix epoch by the database's clock, which is one
+/// clock for all workers. The time the statement arrived: one value for the
+/// whole statement, which an index can be asked for.
+const NOW: &str = "(extract(epoch FROM statement_timestamp()) * 1000)::bigint";
+
+/// The journal's tables, each by its name with its schema: a statement finds
+/// them whatever `search_path` its connection has. And the statements that
+/// are made of parts, so that each has one text and is prepared once.
+struct Tables {
+    workflows: String,
+    steps: String,
+    inbox: String,
+    workers: String,
+    write: [OnceCell<String>; 16],
+    write_one: [OnceCell<String>; 4],
+    send: [OnceCell<String>; 2],
+    is_there: OnceCell<String>,
+    step: OnceCell<String>,
+    start_and_step: OnceCell<String>,
+}
+
+impl Tables {
+    /// Those in `schema`, a name in quotes if it needs them.
+    fn of(schema: &str) -> Tables {
+        let of = |table: &str| format!("{schema}.{table}");
+        Tables {
+            workflows: of(WORKFLOWS),
+            steps: of(STEPS),
+            inbox: of(INBOX),
+            workers: of(WORKERS),
+            write: Default::default(),
+            write_one: Default::default(),
+            send: Default::default(),
+            is_there: OnceCell::new(),
+            step: OnceCell::new(),
+            start_and_step: OnceCell::new(),
+        }
+    }
+}
+
+/// A journal in PostgreSQL tables, written through one worker's pool.
 pub struct PgJournal {
+    /// Known once the journal is registered.
+    tables: Rc<OnceCell<Tables>>,
     gc: Rc<GroupCommit<Writer>>,
+    /// Messages, those of one worker turn together. Apart from the records:
+    /// neither waits for the other's commit.
+    sends: Rc<GroupCommit<Sender>>,
+    /// This worker's row in [`WORKERS`], once registered.
+    owner: Cell<i64>,
+}
+
+impl fmt::Debug for PgJournal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgJournal")
+            .field("worker", &self.owner.get())
+            .field("notifications", &self.sends.backend().notify.get())
+            .finish_non_exhaustive()
+    }
 }
 
 struct Writer {
     pool: Pool,
-    /// Set by `with_notifications`: tells [`CHANNEL`] of finishes.
+    tables: Rc<OnceCell<Tables>>,
+    /// Set by `with_notifications`.
     notifier: RefCell<Option<Rc<Notifier>>>,
 }
 
-/// Tells [`CHANNEL`] which workflows finished, a batch per worker turn, the
-/// way the group commit writes records: one `pg_notify` statement for the
-/// finishes of one turn, outside any transaction, so that the transactions
-/// that finish workflows do not queue on the lock PostgreSQL takes for
-/// notifying commits. Nothing waits for it: a notification is a hint, and a
-/// lost one costs a waiting workflow its poll interval.
+/// A write that joins the worker turn's statement.
+enum Item {
+    Start {
+        start: Start,
+        owner: i64,
+    },
+    Step {
+        start: Start,
+        record: Record,
+    },
+    Finish {
+        start: Start,
+        record: Record,
+        owner: i64,
+    },
+}
+
+/// The run of a workflow, as PostgreSQL's `uuid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct RunId(u128);
+
+impl ToSql for RunId {
+    fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, giong_postgres::Error> {
+        if ty != Type::UUID {
+            return Err(giong_postgres::Error::conversion(format!(
+                "a run is a uuid, not {ty}"
+            )));
+        }
+        out.extend_from_slice(&self.0.to_be_bytes());
+        Ok(Encoded::Binary)
+    }
+}
+
+impl<'a> FromSql<'a> for RunId {
+    fn from_sql(ty: Type, format: Format, raw: &'a [u8]) -> Result<Self, giong_postgres::Error> {
+        let bad = || giong_postgres::Error::conversion(format!("expected a uuid, got {ty}"));
+        if ty != Type::UUID {
+            return Err(bad());
+        }
+        if format == Format::Binary {
+            let raw = raw.try_into().map_err(|_| bad())?;
+            return Ok(RunId(u128::from_be_bytes(raw)));
+        }
+        let mut run = 0u128;
+        let mut digits = 0;
+        for &b in raw.iter().filter(|&&b| b != b'-') {
+            let d = (b as char).to_digit(16).ok_or_else(bad)?;
+            run = run << 4 | u128::from(d);
+            digits += 1;
+        }
+        (digits == 32).then_some(RunId(run)).ok_or_else(bad)
+    }
+}
+
+/// Tells [`CHANNEL`] which workflows finished, a batch per worker turn,
+/// outside any transaction, so that the transactions that finish workflows
+/// do not queue on the lock PostgreSQL takes for notifying commits. Nothing
+/// waits for it: a notification is a hint, and a lost one costs a waiting
+/// workflow its poll interval.
 struct Notifier {
     pool: Pool,
-    pending: RefCell<Vec<WorkflowId>>,
+    pending: RefCell<Vec<u64>>,
     flushing: Cell<bool>,
 }
 
 impl Notifier {
-    fn finished(self: &Rc<Self>, workflow: WorkflowId) {
+    fn finished(self: &Rc<Self>, workflow: u64) {
         self.pending.borrow_mut().push(workflow);
         if !self.flushing.replace(true) {
             giong::spawn(notify_finishes(self.clone()));
@@ -62,9 +211,25 @@ impl Notifier {
     }
 }
 
-/// The most bytes of workflow ids one notification carries (PostgreSQL's
-/// limit is 8000).
+/// The most bytes of numbers one notification carries (PostgreSQL's limit is
+/// 8000).
 const PAYLOAD: usize = 7900;
+
+/// The numbers `ids` as the payloads of notifications.
+fn payloads(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let mut payloads = vec![String::new()];
+    for id in ids {
+        if payloads.last().is_some_and(|p| p.len() + 21 > PAYLOAD) {
+            payloads.push(String::new());
+        }
+        let payload = payloads.last_mut().expect("never empty");
+        if !payload.is_empty() {
+            payload.push(',');
+        }
+        let _ = write!(payload, "{id}");
+    }
+    payloads
+}
 
 async fn notify_finishes(n: Rc<Notifier>) {
     loop {
@@ -74,91 +239,334 @@ async fn notify_finishes(n: Rc<Notifier>) {
             n.flushing.set(false);
             return;
         }
-        let mut payload = String::new();
-        let mut payloads = Vec::new();
-        for id in ids {
-            if payload.len() + 21 > PAYLOAD {
-                payloads.push(std::mem::take(&mut payload));
-            }
-            if !payload.is_empty() {
-                payload.push(',');
-            }
-            let _ = write!(payload, "{id}");
-        }
-        payloads.push(payload);
-        // One round trip, and no WAL flush to wait for: a notification is a
-        // hint, so its transaction need not be durable. The payloads are
-        // digits and commas, safe in a literal.
+        // One round trip, and no WAL flush to wait for: the transaction need
+        // not be durable. The payloads are digits and commas, safe in a
+        // literal.
         let mut sql = String::from("BEGIN; SET LOCAL synchronous_commit = off;");
-        for p in &payloads {
+        for p in payloads(ids) {
             let _ = write!(sql, " SELECT pg_notify('{CHANNEL}', '{p}');");
         }
         sql.push_str(" COMMIT");
-        // If it is lost, waiting workflows find the finishes at their next
-        // poll.
         let _ = n.pool.batch_execute(&sql).await;
     }
 }
 
-impl PgJournal {
-    /// Creates the journal's table if it is missing. Run once, from any
-    /// worker, before the journals are used.
-    ///
-    /// Cancel safe: `CREATE TABLE IF NOT EXISTS` either ran or did not.
-    pub async fn migrate(pool: &Pool) -> Result<(), Error> {
-        pool.batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS {TABLE} (
-                 workflow BIGINT NOT NULL,
-                 seq INT NOT NULL,
-                 kind SMALLINT NOT NULL,
-                 name INT NOT NULL,
-                 data BYTEA NOT NULL,
-                 at BIGINT NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
-                 PRIMARY KEY (workflow, seq)
-             );
-             ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS
-                 at BIGINT NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
-             CREATE INDEX IF NOT EXISTS {TABLE}_finished ON {TABLE} (at) WHERE kind = 2;
-             CREATE TABLE IF NOT EXISTS {MESSAGES} (
-                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                 workflow BIGINT NOT NULL,
-                 topic TEXT NOT NULL,
-                 key TEXT UNIQUE,
-                 data BYTEA NOT NULL,
-                 consumed BOOLEAN NOT NULL DEFAULT false
-             );
-             CREATE INDEX IF NOT EXISTS {MESSAGES}_waiting ON {MESSAGES} (workflow, topic, id)
-                 WHERE NOT consumed"
-        ))
+/// The key of the advisory lock that [`PgJournal::migrate`] creates the
+/// tables under: "giongdur" in ASCII.
+const MIGRATING: i64 = 0x6769_6f6e_6764_7572;
+
+/// The journal's tables and indexes, in the order they are created, each
+/// with the statement that creates it in `schema`.
+fn parts(schema: &str) -> Vec<(String, String)> {
+    let index = |table: &str, what: &str, on: &str| {
+        let name = format!("{table}_{what}");
+        let unique = if what == "once" { "UNIQUE " } else { "" };
+        let sql = format!("CREATE {unique}INDEX IF NOT EXISTS {name} ON {schema}.{table} {on}");
+        (name, sql)
+    };
+    vec![
+        (
+            WORKERS.to_owned(),
+            // until: when the lease ends; 0 once another worker began to
+            // take the worker's workflows over. remaining: the names of the
+            // workflows it left that no worker ran when somebody last
+            // looked.
+            format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.{WORKERS} (
+                     id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                     until BIGINT NOT NULL,
+                     remaining TEXT[]
+                 )"
+            ),
+        ),
+        (
+            WORKFLOWS.to_owned(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.{WORKFLOWS} (
+                     key TEXT COLLATE \"C\" NOT NULL,
+                     run UUID NOT NULL,
+                     owner BIGINT,
+                     started BIGINT NOT NULL DEFAULT {NOW},
+                     finished BIGINT,
+                     input BYTEA NOT NULL,
+                     outcome BYTEA,
+                     stuck TEXT,
+                     CONSTRAINT {WORKFLOWS}_pkey PRIMARY KEY (key)
+                 ) WITH (vacuum_truncate = false);
+                 COMMENT ON TABLE {schema}.{WORKFLOWS} IS '{FORMAT_IS}{FORMAT}'"
+            ),
+        ),
+        index(
+            WORKFLOWS,
+            "unfinished",
+            "(owner, key) WHERE finished IS NULL",
+        ),
+        index(
+            WORKFLOWS,
+            "finished",
+            "(finished) WHERE finished IS NOT NULL",
+        ),
+        (
+            STEPS.to_owned(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.{STEPS} (
+                     run UUID NOT NULL,
+                     seq INT NOT NULL,
+                     name TEXT COLLATE \"C\" NOT NULL,
+                     data BYTEA NOT NULL,
+                     CONSTRAINT {STEPS}_pkey PRIMARY KEY (run, seq)
+                 ) WITH (vacuum_truncate = false)"
+            ),
+        ),
+        (
+            INBOX.to_owned(),
+            // A message goes when it is received. One with a `once` stays
+            // until its workflow is forgotten, `consumed`, so that the same
+            // message again is known.
+            format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.{INBOX} (
+                     id BIGINT GENERATED ALWAYS AS IDENTITY,
+                     run UUID NOT NULL,
+                     topic TEXT COLLATE \"C\" NOT NULL,
+                     once TEXT COLLATE \"C\",
+                     data BYTEA NOT NULL,
+                     consumed BOOLEAN NOT NULL DEFAULT false,
+                     CONSTRAINT {INBOX}_pkey PRIMARY KEY (id)
+                 ) WITH (vacuum_truncate = false)"
+            ),
+        ),
+        index(INBOX, "once", "(run, once) WHERE once IS NOT NULL"),
+        index(INBOX, "waiting", "(run, topic, id) WHERE NOT consumed"),
+    ]
+}
+
+/// The statements that put [`FILLERS`] rows that are no workflow's into the
+/// tables, those that are not there.
+///
+/// The planner reads a table as a whole when it takes it for small, and a
+/// connection keeps such a plan while the table fills. Small is a table of a
+/// few pages, and also a large one that had next to no rows when autovacuum
+/// last looked, as the inbox has most of the time: the planner then takes the
+/// way through a large index for the longer one. With a thousand messages at
+/// once, each of them had it read the thousand. `ANALYZE` helps until the
+/// table is empty again.
+///
+/// To look a row up is estimated at four times the index's pages by the
+/// table's rows, and to read the table at its pages. With 400 rows that are
+/// always there, the index is the shorter way unless it has about a hundred
+/// times as many pages as the table. It has not: the table does not get
+/// smaller when its rows go, because of `vacuum_truncate = false`. (The rows
+/// count once `ANALYZE` has seen them. A `VACUUM` alone passes over pages
+/// that nothing changed and may take them for empty; autovacuum does both.)
+///
+/// Nothing asks for them: their key is no workflow's, which has a `/`, their
+/// `run` is no workflow's either, their steps have a place that no step has,
+/// and they are finished in the year 9999, too late to be forgotten.
+fn fillers(schema: &str) -> [String; 3] {
+    // Four to a page, the most that TOAST leaves alone: 1,900 bytes in a page
+    // of 8 KB.
+    let data = "decode(repeat('00', current_setting('block_size')::int / 4 - 148), 'hex')";
+    let n = format!("generate_series(1, {FILLERS}) AS n ON CONFLICT DO NOTHING");
+    let run = "('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid";
+    [
+        format!(
+            "INSERT INTO {schema}.{WORKFLOWS} (key, run, started, finished, input)
+             SELECT 'filler ' || n, {run}, 0, 253402300799000, {data} FROM {n}"
+        ),
+        format!(
+            "INSERT INTO {schema}.{STEPS} (run, seq, name, data)
+             SELECT {run}, 0, 'filler', {data} FROM {n}"
+        ),
+        // With a `once`, for the index of those that have one.
+        format!(
+            "INSERT INTO {schema}.{INBOX} (id, run, topic, once, data) OVERRIDING SYSTEM VALUE
+             SELECT -n, {run}, 'filler', 'filler', {data} FROM {n}"
+        ),
+    ]
+}
+
+/// A hundred pages of them: a page of the table is taken for four times as
+/// cheap as one that is looked up, and some statements look up ten rows, as far
+/// as the planner can tell.
+const FILLERS: usize = 400;
+
+/// Whether the tables have them: a `TRUNCATE` takes them away.
+async fn filled(client: &Client, schema: &str) -> Result<bool, Error> {
+    let there = format!(
+        "SELECT EXISTS (SELECT 1 FROM {schema}.{WORKFLOWS} WHERE key = 'filler 1')
+         AND EXISTS (SELECT 1 FROM {schema}.{STEPS}
+                     WHERE run = '00000000-0000-0000-0000-000000000001')
+         AND EXISTS (SELECT 1 FROM {schema}.{INBOX} WHERE id = -1)"
+    );
+    let row = client
+        .query_one(&there, &[])
         .await
-        .map_err(Error::journal)
+        .map_err(Error::journal)?;
+    get(&row, 0)
+}
+
+/// The format of what the tables hold. A change that this version could
+/// misread takes the next number.
+const FORMAT: u32 = 1;
+
+/// What the comment on [`WORKFLOWS`] says before the number of the format.
+const FORMAT_IS: &str = "giong-durable, format ";
+
+/// The schema the journal's tables are in, and the one where they would be
+/// created: each as SQL writes its name.
+struct Place {
+    there: Option<String>,
+    new: Option<String>,
+}
+
+/// Where the journal's tables are. A connection looks through the schemas of
+/// its `search_path` in order, and they need not be in the first.
+///
+/// Fails if they have a format this version does not know (a newer version
+/// made them, and this one was rolled back to), or the database has an
+/// encoding that has no room for some of the characters of a key.
+async fn find(client: &Client) -> Result<Place, Error> {
+    let row = client
+        .query_one(
+            "SELECT quote_ident(n.nspname), quote_ident(current_schema()),
+                    obj_description(c.oid, 'pg_class'), current_setting('server_encoding')
+             FROM (SELECT to_regclass($1) AS oid) t
+             LEFT JOIN pg_class c ON c.oid = t.oid
+             LEFT JOIN pg_namespace n ON n.oid = c.relnamespace",
+            &[&WORKFLOWS],
+        )
+        .await
+        .map_err(Error::journal)?;
+    let encoding: String = get(&row, 3)?;
+    // The second takes the bytes as they come.
+    if !["UTF8", "SQL_ASCII"].contains(&&*encoding) {
+        return Err(Error::new(
+            Code::DurableJournal,
+            format!("the database's encoding is {encoding}, and the journal needs UTF8"),
+            "create the journal in a database with ENCODING 'UTF8': the keys, names and errors \
+             of workflows may have any character.",
+        ));
+    }
+    // A copy of a database may leave the comments out.
+    let comment: Option<String> = get(&row, 2)?;
+    let format = comment.and_then(|c| c.strip_prefix(FORMAT_IS)?.parse::<u32>().ok());
+    if let Some(format) = format.filter(|&f| f > FORMAT) {
+        return Err(Error::new(
+            Code::DurableJournal,
+            format!(
+                "the journal's tables have format {format}, and this version of giong-durable \
+                 knows {FORMAT}"
+            ),
+            "a newer version of giong-durable changed them: run that version in every process \
+             that shares the journal.",
+        ));
+    }
+    Ok(Place {
+        there: get(&row, 0)?,
+        new: get(&row, 1)?,
+    })
+}
+
+/// The statements for the [`parts`] of the journal that are not in `schema`
+/// yet. Reads the catalog only: no lock on the tables themselves.
+async fn missing(client: &Client, schema: &str) -> Result<Vec<String>, Error> {
+    let parts = parts(schema);
+    let names: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
+    let rows = client
+        .query(
+            "SELECT c.relname::text FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE quote_ident(n.nspname) = $1 AND c.relname = ANY($2::text[])",
+            &[&schema, &names],
+        )
+        .await
+        .map_err(Error::journal)?;
+    let there: Vec<String> = rows.iter().map(|r| get(r, 0)).collect::<Result<_, _>>()?;
+    Ok(parts
+        .into_iter()
+        .filter(|(name, _)| !there.contains(name))
+        .map(|(_, create)| create)
+        .collect())
+}
+
+impl PgJournal {
+    /// Creates the journal's tables and indexes if they are missing. Run it
+    /// before the journals are used: at every start of the service, say.
+    ///
+    /// Any number of processes and workers may run it at once: one creates
+    /// what is missing, under an advisory lock of PostgreSQL, and the others
+    /// wait for it. When nothing is missing it only reads.
+    ///
+    /// It also puts back the rows that the journal has of its own (see
+    /// [`postgres`](self)) after a `TRUNCATE`, and into tables that were made
+    /// from a dump.
+    ///
+    /// They are created where `CREATE TABLE` puts a table: in the first
+    /// schema of the connection's `search_path`. Once they are there, they
+    /// are found in any of its schemas.
+    ///
+    /// Cancel safe: it happens in one transaction, which commits whole or
+    /// not at all; run it again to be sure.
+    pub async fn migrate(pool: &Pool) -> Result<(), Error> {
+        let mut c = pool.get().await.map_err(Error::journal)?;
+        if let Some(schema) = &find(&c).await?.there {
+            if missing(&c, schema).await?.is_empty() && filled(&c, schema).await? {
+                return Ok(());
+            }
+        }
+        let tx = c.transaction().await.map_err(Error::journal)?;
+        // Whatever the database's default is: after the wait for the lock it
+        // has to see what the migration before it did.
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(Error::journal)?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATING])
+            .await
+            .map_err(Error::journal)?;
+        // Another migration may have created them before this one had the
+        // lock.
+        let place = find(&tx).await?;
+        let schema = place.there.or(place.new).ok_or_else(|| {
+            Error::journal("no schema of the connection's search_path is there to create tables in")
+        })?;
+        for sql in missing(&tx, &schema)
+            .await?
+            .into_iter()
+            .chain(fillers(&schema))
+        {
+            tx.batch_execute(&sql).await.map_err(Error::journal)?;
+        }
+        tx.commit().await.map_err(Error::journal)
     }
 
     /// A journal written through `pool` (this worker's pool).
     pub fn new(pool: Pool) -> Self {
+        let tables = Rc::<OnceCell<Tables>>::default();
         PgJournal {
+            tables: tables.clone(),
             gc: GroupCommit::new(Writer {
-                pool,
+                pool: pool.clone(),
+                tables: tables.clone(),
                 notifier: RefCell::new(None),
             }),
+            sends: GroupCommit::new(Sender {
+                pool,
+                tables,
+                notify: Cell::new(false),
+            }),
+            owner: Cell::new(0),
         }
     }
 
-    /// Makes this journal notify [`CHANNEL`] when it stores a message for a
-    /// workflow or records a workflow's finish, with the workflow's id as
-    /// the payload, so that [`listener`](Self::listener)s in other processes
-    /// wake the workflows waiting on it in [`Run::recv`] and [`Run::join`]
-    /// at once instead of at their next poll.
+    /// Tells the other processes at once when a message for a workflow is
+    /// stored or a workflow finishes, and listens for what they tell, on a
+    /// connection of its own: their waiting workflows then go on without
+    /// waiting for the next [`poll`](crate::Builder::poll). Turn it on in
+    /// every process that shares the journal.
     ///
-    /// Costs nothing when off (the default). When on, a message is stored
-    /// with its notification in one statement, and finishes are notified a
-    /// batch per worker turn: one more statement, outside any transaction,
-    /// that nothing waits for (a comma-separated list of ids, up to 7,900
-    /// bytes per notification). Measured on a 4-vCPU VM, that costs about
-    /// 10% of throughput on transactional steps and 2-6% on plain steps
-    /// (`bench/durable/README.md`); notifying inside each finishing
-    /// transaction instead cost 45% at 64 concurrent workflows, because
-    /// PostgreSQL serializes notifying commits on one lock.
+    /// Off, it costs nothing. On, each message is stored with its
+    /// notification in one statement, and finishes are told once per worker
+    /// turn, in a statement of its own that nothing waits for.
     #[cfg(feature = "listen")]
     pub fn with_notifications(self) -> Self {
         let pool = self.pool().clone();
@@ -167,50 +575,8 @@ impl PgJournal {
             pending: RefCell::new(Vec::new()),
             flushing: Cell::new(false),
         }));
+        self.sends.backend().notify.set(true);
         self
-    }
-
-    /// Listens to [`CHANNEL`] on a connection of its own and wakes the
-    /// workflows of this process waiting for the workflow each notification
-    /// names; when notifications may have been missed (the connection was
-    /// opened again), wakes every waiting workflow, so each looks again.
-    /// One per process is enough: it wakes waiting workflows on every
-    /// worker.
-    ///
-    /// Spawn it, and keep it running; it ends only with an error that is
-    /// not transient. Journals that store messages or finish workflows
-    /// waited on in another process need
-    /// [`with_notifications`](Self::with_notifications). With a listener
-    /// running, [`Durable::with_poll`](crate::Durable::with_poll) can be
-    /// set much longer: it only covers what a lost connection hides.
-    ///
-    /// Cancel safe: dropping it closes its connection.
-    #[cfg(feature = "listen")]
-    pub fn listener(&self) -> impl Future<Output = Error> + 'static {
-        use giong_postgres::ErrorKind;
-        let pool = self.pool().clone();
-        async move {
-            let mut listener = match pool.listen(CHANNEL).await {
-                Ok(l) => l,
-                Err(e) => return Error::journal(e),
-            };
-            // What was stored before the listener started is looked at again.
-            crate::wait::wake_waiters(None);
-            loop {
-                match listener.recv().await {
-                    Ok(n) => {
-                        for id in n.payload().split(',') {
-                            crate::wait::wake_waiters(id.parse().ok());
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotificationsMissed => {
-                        crate::wait::wake_waiters(None)
-                    }
-                    Err(e) if e.is_transient() => {}
-                    Err(e) => return Error::journal(e),
-                }
-            }
-        }
     }
 
     /// The pool it writes through.
@@ -218,418 +584,1641 @@ impl PgJournal {
         &self.gc.backend().pool
     }
 
-    /// How the group commit batched so far.
-    pub fn stats(&self) -> GroupStats {
-        self.gc.stats()
+    fn tables(&self) -> &Tables {
+        known(&self.tables)
+    }
+
+    async fn query(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
+        let rows = apart(self.pool().query(sql, params)).await;
+        rows.map_err(Error::journal)
+    }
+}
+
+impl Writer {
+    fn finished(&self, key: &str) {
+        if let Some(n) = &*self.notifier.borrow() {
+            n.finished(news_id(key));
+        }
+    }
+}
+
+fn known(tables: &OnceCell<Tables>) -> &Tables {
+    tables.get().expect("the engine registers a journal first")
+}
+
+/// Runs `f` in memory of its own: the future of a statement takes 5 KiB,
+/// which every waiting workflow would keep for as long as it waits.
+fn apart<F: Future>(f: F) -> Pin<Box<F>> {
+    Box::pin(f)
+}
+
+fn get<'a, T: FromSql<'a>>(row: &'a Row, column: usize) -> Result<T, Error> {
+    row.get(column).map_err(Error::journal)
+}
+
+/// The most items and bytes of data one statement writes, unless one item
+/// alone has more: PostgreSQL refuses a message of 1 GiB, and closes the
+/// connection over it.
+const CHUNK: (usize, usize) = (1000, 16 << 20);
+
+/// Splits `items`, of `len` bytes each, into what one statement writes.
+fn chunks(items: Vec<usize>, len: impl Fn(usize) -> usize) -> Vec<Vec<usize>> {
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut bytes = usize::MAX;
+    for i in items {
+        let len = len(i);
+        match chunks.last_mut() {
+            Some(c) if c.len() < CHUNK.0 && len <= CHUNK.1.saturating_sub(bytes) => {
+                c.push(i);
+                bytes += len;
+            }
+            _ => {
+                chunks.push(vec![i]);
+                bytes = len;
+            }
+        }
+    }
+    chunks
+}
+
+/// Stores messages.
+struct Sender {
+    pool: Pool,
+    tables: Rc<OnceCell<Tables>>,
+    /// Tell the other processes: set by `with_notifications`.
+    notify: Cell<bool>,
+}
+
+impl Backend for Sender {
+    type Item = Message;
+
+    fn refused(m: &Message) -> Error {
+        Error::not_running(&m.to)
+    }
+
+    async fn commit(&self, batch: &[Message]) -> Result<Vec<bool>, Error> {
+        // Sorted, so that two workers that store messages with the same keys
+        // wait for each other in one order; those for one workflow stay in
+        // the order they were sent in.
+        let mut order: Vec<usize> = (0..batch.len()).collect();
+        order.sort_by_key(|&i| &batch[i].to);
+        let chunks = chunks(order, |i| batch[i].data.len());
+        let stored = together(async || self.store(batch, &chunks).await).await?;
+        Ok(stored)
+    }
+}
+
+/// The result of `batch`, a transaction that is made again when it lost
+/// against another: nothing of it was stored then. That is so in a deadlock
+/// (the keys of one workflow, in another order on each side), and for a
+/// database whose transactions are repeatable read or serializable unless
+/// they say otherwise, whenever PostgreSQL cannot tell that two of them
+/// would have the same result one after the other.
+async fn together<T>(
+    mut batch: impl AsyncFnMut() -> Result<T, giong_postgres::Error>,
+) -> Result<T, Error> {
+    let mut tries = 0;
+    loop {
+        match batch().await {
+            Err(e) if matches!(e.server_code(), Some("40P01" | "40001")) && tries < 10 => {
+                // Up to 1 ms, 2, 4 .. 64: not in step with who won.
+                let most = 1000u64 << tries.min(6);
+                giong::time::sleep(Duration::from_micros(new_run() as u64 % most)).await;
+                tries += 1;
+            }
+            result => return result.map_err(Error::journal),
+        }
+    }
+}
+
+impl Sender {
+    /// Stores the messages of `batch`; says for each whether its workflow
+    /// runs, or had a message with its key.
+    async fn store(
+        &self,
+        batch: &[Message],
+        chunks: &[Vec<usize>],
+    ) -> Result<Vec<bool>, giong_postgres::Error> {
+        let mut stored = vec![false; batch.len()];
+        if let [chunk] = chunks {
+            self.store_chunk(&self.pool, batch, chunk, &mut stored)
+                .await?;
+        } else {
+            let mut c = self.pool.get().await?;
+            let tx = c.transaction().await?;
+            for chunk in chunks {
+                self.store_chunk(&*tx, batch, chunk, &mut stored).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(stored)
+    }
+
+    async fn store_chunk(
+        &self,
+        on: &impl Queries,
+        batch: &[Message],
+        chunk: &[usize],
+        stored: &mut [bool],
+    ) -> Result<(), giong_postgres::Error> {
+        let all = || chunk.iter().map(|&i| &batch[i]);
+        let to: Vec<&str> = all().map(|m| &*m.to).collect();
+        let topics: Vec<&str> = all().map(|m| &*m.topic).collect();
+        let keys: Vec<Option<&str>> = all().map(|m| m.key.as_deref()).collect();
+        let data: Vec<Bytes> = all().map(|m| Bytes(&m.data)).collect();
+        let mut params: Vec<&dyn ToSql> = vec![&to, &topics, &keys, &data];
+        let told;
+        if self.notify.get() {
+            // Sorted by workflow, so each is there once.
+            let mut ids: Vec<u64> = to.iter().map(|to| news_id(to)).collect();
+            ids.dedup();
+            told = payloads(ids);
+            params.push(&told);
+        }
+        let rows = on
+            .rows(known(&self.tables).send(self.notify.get()), &params)
+            .await?;
+        for r in &rows {
+            let n: i64 = r.get(0)?;
+            stored[chunk[n as usize - 1]] = true;
+        }
+        Ok(())
+    }
+}
+
+impl Tables {
+    /// The statement that stores messages, and returns the places in the
+    /// batch of those whose workflow runs or had a message with the same key.
+    fn send(&self, notify: bool) -> &str {
+        let Tables {
+            workflows, inbox, ..
+        } = self;
+        self.send[usize::from(notify)].get_or_init(|| {
+            let (tell, told) = if notify {
+                (
+                    format!(
+                        ", n AS (SELECT pg_notify('{CHANNEL}', p) FROM unnest($5::text[]) AS p
+                         WHERE EXISTS (SELECT 1 FROM i))"
+                    ),
+                    ", (SELECT count(*) FROM n)",
+                )
+            } else {
+                (String::new(), "")
+            };
+            // Every part of a WITH sees the tables as they were before it: `i`
+            // says what was stored now, the last line what was there.
+            format!(
+                "WITH m AS (
+                 SELECT v.*, w.run, w.finished
+                 FROM unnest({}, {}, {}, {}) WITH ORDINALITY
+                      AS v (key, topic, once, data, n),
+                 LATERAL (SELECT run, finished FROM {workflows} WHERE key = v.key LIMIT 1) w
+             ), i AS (
+                 INSERT INTO {inbox} (run, topic, once, data)
+                 SELECT run, topic, once, data FROM m WHERE finished IS NULL ORDER BY n
+                 ON CONFLICT DO NOTHING RETURNING run
+             ){tell}
+             SELECT n{told} FROM m WHERE finished IS NULL OR once IS NOT NULL AND (
+                 SELECT b.id FROM {inbox} b WHERE b.run = m.run AND b.once = m.once
+             ) IS NOT NULL",
+                unseen(1, "text"),
+                unseen(2, "text"),
+                unseen(3, "text"),
+                unseen(4, "bytea")
+            )
+        })
     }
 }
 
 impl Backend for Writer {
-    type Item = Entry;
+    type Item = Item;
 
-    fn refused(e: &Entry) -> Error {
-        Error::duplicate(e)
+    fn refused(item: &Item) -> Error {
+        match item {
+            Item::Start { start, .. } => Error::already_started(&start.key),
+            Item::Step { start, record } | Item::Finish { start, record, .. } => {
+                Error::conflict(&start.key, record.seq)
+            }
+        }
     }
 
-    async fn commit(&self, batch: &[Entry]) -> Result<Vec<bool>, Error> {
-        let mut written_keys = Vec::with_capacity(batch.len());
-        if batch.len() <= MAX_ROWS {
-            // One statement, in its own implicit transaction: one round trip.
-            let cols = int_cols(batch);
-            let rows = self
-                .pool
-                .query(insert_sql(batch.len(), true), &params(&cols, batch))
-                .await
-                .map_err(Error::journal)?;
-            for r in &rows {
-                written_keys.push(key(r)?);
-            }
-        } else {
-            let mut c = self.pool.get().await.map_err(Error::journal)?;
-            let tx = c.transaction().await.map_err(Error::journal)?;
-            for chunk in batch.chunks(MAX_ROWS) {
-                let cols = int_cols(chunk);
-                let rows = tx
-                    .query(insert_sql(chunk.len(), true), &params(&cols, chunk))
-                    .await
-                    .map_err(Error::journal)?;
-                for r in &rows {
-                    written_keys.push(key(r)?);
-                }
-            }
-            tx.commit().await.map_err(Error::journal)?;
-        }
-        written_keys.sort_unstable();
-        let written: Vec<bool> = batch
-            .iter()
-            .map(|e| {
-                written_keys
-                    .binary_search(&(e.workflow as i64, e.seq as i32))
-                    .is_ok()
-            })
-            .collect();
-        if let Some(n) = &*self.notifier.borrow() {
-            for (e, w) in batch.iter().zip(&written) {
-                if *w && e.kind == Kind::Finish {
-                    n.finished(e.workflow);
-                }
+    async fn commit(&self, batch: &[Item]) -> Result<Vec<bool>, Error> {
+        // In the order of their places, so that two journals that write
+        // some of the same places wait for each other's rows in one order.
+        let mut order: Vec<usize> = (0..batch.len()).collect();
+        order.sort_by_key(|&i| batch[i].place());
+        // Of two items at one place only the first is sent: the row that
+        // comes back is its row and nobody else's.
+        order.dedup_by_key(|i| batch[*i].place());
+        let chunks = chunks(order, |i| batch[i].len());
+        let written = together(async || self.store(batch, &chunks).await).await?;
+        for (item, written) in batch.iter().zip(&written) {
+            if let (Item::Finish { start, .. }, true) = (item, written) {
+                self.finished(&start.key);
             }
         }
         Ok(written)
     }
 }
 
-fn key(r: &giong_postgres::Row) -> Result<(i64, i32), Error> {
-    Ok((
-        r.get::<i64>(0).map_err(Error::journal)?,
-        r.get::<i32>(1).map_err(Error::journal)?,
-    ))
+impl Writer {
+    /// Writes the items of `batch`; says for each whether it was written.
+    async fn store(
+        &self,
+        batch: &[Item],
+        chunks: &[Vec<usize>],
+    ) -> Result<Vec<bool>, giong_postgres::Error> {
+        let tables = known(&self.tables);
+        let mut written = vec![false; batch.len()];
+        if let [chunk] = chunks {
+            // One statement in a transaction of its own: one round trip.
+            write(&self.pool, tables, batch, chunk, &mut written).await?;
+        } else {
+            let mut c = self.pool.get().await?;
+            let tx = c.transaction().await?;
+            for chunk in chunks {
+                write(&*tx, tables, batch, chunk, &mut written).await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(written)
+    }
 }
 
-/// The workflows finished before `$1` milliseconds ago.
-fn finished_before() -> String {
-    format!(
-        "SELECT workflow FROM {TABLE} WHERE kind = 2 \
-         AND at < (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $1"
-    )
+impl Item {
+    /// What it writes to: no two items of one place are both written.
+    fn place(&self) -> (u8, &str, u128, u32) {
+        match self {
+            Item::Start { start, .. } => (0, &start.key, 0, 0),
+            Item::Step { start, record } | Item::Finish { start, record, .. } => {
+                (1, "", start.run, record.seq)
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Item::Start { start, .. } => start.input.len(),
+            Item::Step { record, .. } | Item::Finish { record, .. } => {
+                record.name.len() + record.data.len()
+            }
+        }
+    }
+}
+
+/// Where a statement runs.
+trait Queries {
+    async fn rows(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Vec<Row>, giong_postgres::Error>;
+
+    /// The number of rows it wrote.
+    async fn count(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, giong_postgres::Error>;
+}
+
+impl Queries for Pool {
+    async fn rows(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Vec<Row>, giong_postgres::Error> {
+        self.query(sql, params).await
+    }
+
+    async fn count(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, giong_postgres::Error> {
+        self.execute(sql, params).await
+    }
+}
+
+impl Queries for Client {
+    async fn rows(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Vec<Row>, giong_postgres::Error> {
+        self.query(sql, params).await
+    }
+
+    async fn count(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, giong_postgres::Error> {
+        self.execute(sql, params).await
+    }
+}
+
+const STARTS: usize = 1;
+const RECORDS: usize = 2;
+const FINISHES: usize = 4;
+/// Messages that some of the records received.
+const TAKES: usize = 8;
+
+impl Tables {
+    /// The statement that writes the `parts` of a batch (a sum of [`STARTS`],
+    /// [`RECORDS`], [`FINISHES`] and [`TAKES`]) and returns the part, run and
+    /// place of each row it wrote. Made once each, so that the prepared
+    /// statements are reused.
+    fn write(&self, parts: usize) -> &str {
+        let Tables {
+            workflows,
+            steps,
+            inbox,
+            ..
+        } = self;
+        self.write[parts].get_or_init(|| {
+            let mut n = 0;
+            let mut p = || {
+                n += 1;
+                n
+            };
+            let mut with = Vec::new();
+            let mut select = Vec::new();
+            if parts & STARTS != 0 {
+                with.push(format!(
+                    "s AS (INSERT INTO {workflows} (key, run, owner, input)
+                     SELECT * FROM unnest(${}::text[], ${}::uuid[], ${}::bigint[], ${}::bytea[])
+                     ON CONFLICT DO NOTHING RETURNING run)",
+                    p(),
+                    p(),
+                    p(),
+                    p()
+                ));
+                select.push(format!("SELECT {STARTS} AS part, run, 0 AS seq FROM s"));
+            }
+            if parts & RECORDS != 0 {
+                with.push(format!(
+                    "r AS (INSERT INTO {steps} (run, seq, name, data)
+                     SELECT * FROM unnest({}, {}, {}, {})
+                     ON CONFLICT DO NOTHING RETURNING run, seq)",
+                    unseen(p(), "uuid"),
+                    unseen(p(), "int"),
+                    unseen(p(), "text"),
+                    unseen(p(), "bytea")
+                ));
+                select.push(format!("SELECT {RECORDS} AS part, run, seq FROM r"));
+            }
+            if parts & FINISHES != 0 {
+                // Each workflow is looked up by itself, and updated where it was
+                // found: the planner could take the whole for a join, and read a
+                // table or an index from end to end for it.
+                //
+                // The workflow's place must still be free, and the workflow this
+                // worker's: one that was replaced and runs other code than its
+                // successor would end the workflow under it.
+                let (keys, runs, seqs) =
+                    (unseen(p(), "text"), unseen(p(), "uuid"), unseen(p(), "int"));
+                let (owners, outcomes) = (unseen(p(), "bigint"), unseen(p(), "bytea"));
+                with.push(format!(
+                    "e AS MATERIALIZED (
+                         SELECT v.*, (SELECT w.ctid FROM {workflows} w WHERE w.key = v.key) AS at
+                         FROM unnest({keys}, {runs}, {seqs}, {owners}, {outcomes})
+                              AS v (key, run, seq, owner, outcome)
+                         WHERE (
+                             SELECT o.seq FROM {steps} o WHERE o.run = v.run AND o.seq = v.seq
+                         ) IS NULL
+                     ), f AS (
+                         UPDATE {workflows} w
+                         SET finished = {NOW}, outcome = e.outcome, owner = NULL
+                         FROM e WHERE w.ctid = e.at AND w.run = e.run
+                         AND (w.finished IS NULL AND w.owner = e.owner) IS TRUE
+                         RETURNING w.run, e.seq
+                     )"
+                ));
+                select.push(format!("SELECT {FINISHES} AS part, run, seq FROM f"));
+            }
+            if parts & TAKES != 0 {
+                // A message goes with the record that has it: another execution
+                // may have recorded something else at that place, and the
+                // message is still to be received then.
+                //
+                // As one condition, `run` and `once` fit no index, and that of
+                // `id` is left: the one of the messages with a `once` has all
+                // that the workflow got.
+                let (runs, seqs, ids) = (
+                    unseen(p(), "uuid"),
+                    unseen(p(), "int"),
+                    unseen(p(), "bigint"),
+                );
+                with.push(format!(
+                    "v AS MATERIALIZED (
+                         SELECT v.run, v.id
+                         FROM unnest({runs}, {seqs}, {ids}) AS v (run, seq, id)
+                         WHERE EXISTS (SELECT 1 FROM r WHERE r.run = v.run AND r.seq = v.seq)
+                     ), d AS (
+                         DELETE FROM {inbox} WHERE ctid = ANY(ARRAY(SELECT (
+                             SELECT b.ctid FROM {inbox} b
+                             WHERE b.id = v.id AND b.run = v.run AND b.once IS NULL
+                         ) FROM v))
+                     ), o AS (
+                         UPDATE {inbox} SET consumed = true WHERE ctid = ANY(ARRAY(SELECT (
+                             SELECT b.ctid FROM {inbox} b
+                             WHERE b.id = v.id AND (b.run = v.run AND b.once IS NOT NULL) IS TRUE
+                         ) FROM v))
+                     )"
+                ));
+            }
+            format!("WITH {} {}", with.join(", "), select.join(" UNION ALL "))
+        })
+    }
+
+    /// The statement that writes one item alone, one with `part` of
+    /// [`STARTS`] to [`TAKES`]: a row or none. A batch of one is common, and
+    /// costs the server half as much this way.
+    fn write_one(&self, part: usize) -> &str {
+        let Tables {
+            workflows,
+            steps,
+            inbox,
+            ..
+        } = self;
+        self.write_one[part.ilog2() as usize].get_or_init(|| match part {
+            STARTS => format!(
+                "INSERT INTO {workflows} (key, run, owner, input) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT DO NOTHING"
+            ),
+            RECORDS => format!(
+                "INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT DO NOTHING"
+            ),
+            TAKES => format!(
+                "WITH r AS (
+                     INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT DO NOTHING RETURNING seq
+                 ), d AS (
+                     DELETE FROM {inbox} WHERE id = $5 AND run = $1 AND once IS NULL
+                     AND EXISTS (SELECT 1 FROM r)
+                 ), o AS (
+                     UPDATE {inbox} SET consumed = true
+                     WHERE id = $5 AND (run = $1 AND once IS NOT NULL) IS TRUE
+                     AND EXISTS (SELECT 1 FROM r)
+                 )
+                 SELECT seq FROM r"
+            ),
+            // What `write` asks for, of one key: any index finds one row.
+            _ => format!(
+                "UPDATE {workflows} SET finished = {NOW}, outcome = $5, owner = NULL
+                 WHERE key = $1 AND run = $2 AND owner = $4 AND finished IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM {steps} o WHERE o.run = $2 AND o.seq = $3)"
+            ),
+        })
+    }
+
+    /// Whether there is a workflow of a key.
+    fn is_there(&self) -> &str {
+        let Tables { workflows, .. } = self;
+        self.is_there
+            .get_or_init(|| format!("SELECT 1 FROM {workflows} WHERE key = $1"))
+    }
+
+    /// The statement that a step's transaction ends with. It fails if the
+    /// workflow is not this worker's any more: whoever took it over may have
+    /// run the step, finished the workflow and forgotten it, and then
+    /// nothing else tells that the step was done.
+    fn step(&self) -> &str {
+        let Tables {
+            workflows, steps, ..
+        } = self;
+        self.step.get_or_init(|| {
+            format!(
+                "INSERT INTO {steps} (run, seq, name, data) VALUES ((
+                     SELECT run FROM {workflows} WHERE key = $5 AND run = $1 AND owner = $6
+                 ), $2, $3, $4)"
+            )
+        })
+    }
+
+    /// The same, for the first step of a workflow whose start is not in the
+    /// journal yet.
+    fn start_and_step(&self) -> &str {
+        let Tables {
+            workflows, steps, ..
+        } = self;
+        self.start_and_step.get_or_init(|| {
+            format!(
+                "WITH w AS (INSERT INTO {workflows} (key, run, owner, input)
+                     VALUES ($5, $1, $6, $7))
+                 INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)"
+            )
+        })
+    }
+}
+
+/// Parameter `n`, an array of `of`, for a statement that finds rows by it.
+///
+/// PostgreSQL plans a statement again for every execution as long as that
+/// looks cheaper than one plan for all. With the few keys of a small batch it
+/// does, and planning then takes longer than the rest of the statement; with
+/// the many of a large one the planner may read the whole of a table for them
+/// that it would otherwise go through by an index. Behind a `SELECT` it sees
+/// neither the keys nor how many there are: it takes them for ten, both plans
+/// cost the same, and it keeps the one.
+fn unseen(n: usize, of: &str) -> String {
+    format!("(SELECT ${n}::{of}[])::{of}[]")
+}
+
+/// Writes one item, and says whether it was written.
+async fn write_one(
+    on: &impl Queries,
+    tables: &Tables,
+    item: &Item,
+) -> Result<bool, giong_postgres::Error> {
+    let rows = match item {
+        Item::Start { start, owner } => {
+            let params: [&dyn ToSql; 4] = [&&*start.key, &RunId(start.run), owner, &&*start.input];
+            on.count(tables.write_one(STARTS), &params).await?
+        }
+        Item::Step { start, record } => {
+            let (run, seq, name) = (RunId(start.run), record.seq as i32, &*record.name);
+            match record.takes.map(|id| id as i64) {
+                None => {
+                    let params: [&dyn ToSql; 4] = [&run, &seq, &name, &record.data];
+                    on.count(tables.write_one(RECORDS), &params).await?
+                }
+                Some(id) => {
+                    let params: [&dyn ToSql; 5] = [&run, &seq, &name, &record.data, &id];
+                    on.count(tables.write_one(TAKES), &params).await?
+                }
+            }
+        }
+        Item::Finish {
+            start,
+            record,
+            owner,
+        } => {
+            let (key, run, seq) = (&*start.key, RunId(start.run), record.seq as i32);
+            let params: [&dyn ToSql; 5] = [&key, &run, &seq, owner, &record.data];
+            on.count(tables.write_one(FINISHES), &params).await?
+        }
+    };
+    Ok(rows == 1)
+}
+
+/// Writes the items `chunk` of `batch`, and marks those that were written.
+async fn write(
+    on: &impl Queries,
+    tables: &Tables,
+    batch: &[Item],
+    chunk: &[usize],
+    written: &mut [bool],
+) -> Result<(), giong_postgres::Error> {
+    if let &[i] = chunk {
+        written[i] = write_one(on, tables, &batch[i]).await?;
+        return Ok(());
+    }
+    let (mut keys, mut runs, mut owners, mut inputs) = (vec![], vec![], vec![], vec![]);
+    let (mut step_runs, mut seqs, mut names, mut values) = (vec![], vec![], vec![], vec![]);
+    let (mut done_keys, mut done_runs, mut done_seqs) = (vec![], vec![], vec![]);
+    let (mut done_by, mut outcomes) = (vec![], vec![]);
+    let (mut take_runs, mut take_seqs, mut taken) = (vec![], vec![], vec![]);
+    for &i in chunk {
+        match &batch[i] {
+            Item::Start { start, owner } => {
+                keys.push(&*start.key);
+                runs.push(RunId(start.run));
+                owners.push(*owner);
+                inputs.push(Bytes(&start.input));
+            }
+            Item::Step { start, record } => {
+                step_runs.push(RunId(start.run));
+                seqs.push(record.seq as i32);
+                names.push(&*record.name);
+                values.push(Bytes(&record.data));
+                if let Some(id) = record.takes {
+                    take_runs.push(RunId(start.run));
+                    take_seqs.push(record.seq as i32);
+                    taken.push(id as i64);
+                }
+            }
+            Item::Finish {
+                start,
+                record,
+                owner,
+            } => {
+                done_keys.push(&*start.key);
+                done_runs.push(RunId(start.run));
+                done_seqs.push(record.seq as i32);
+                done_by.push(*owner);
+                outcomes.push(Bytes(&record.data));
+            }
+        }
+    }
+    let mut parts = 0;
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(16);
+    if !keys.is_empty() {
+        parts |= STARTS;
+        params.extend([&keys as &dyn ToSql, &runs, &owners, &inputs]);
+    }
+    if !step_runs.is_empty() {
+        parts |= RECORDS;
+        params.extend([&step_runs as &dyn ToSql, &seqs, &names, &values]);
+    }
+    if !done_keys.is_empty() {
+        parts |= FINISHES;
+        params.extend([&done_keys as &dyn ToSql, &done_runs, &done_seqs]);
+        params.extend([&done_by as &dyn ToSql, &outcomes]);
+    }
+    if !taken.is_empty() {
+        parts |= TAKES;
+        params.extend([&take_runs as &dyn ToSql, &take_seqs, &taken]);
+    }
+    let rows = on.rows(tables.write(parts), &params).await?;
+    if rows.len() == chunk.len() {
+        for &i in chunk {
+            written[i] = true;
+        }
+        return Ok(());
+    }
+    let mut there = HashSet::with_capacity(rows.len());
+    for r in &rows {
+        there.insert((
+            r.get::<i32>(0)? as usize,
+            r.get::<RunId>(1)?.0,
+            r.get::<i32>(2)? as u32,
+        ));
+    }
+    for &i in chunk {
+        written[i] = there.contains(&match &batch[i] {
+            Item::Start { start, .. } => (STARTS, start.run, 0),
+            Item::Step { start, record } => (RECORDS, start.run, record.seq),
+            Item::Finish { start, record, .. } => (FINISHES, start.run, record.seq),
+        });
+    }
+    Ok(())
+}
+
+/// Bytes as an element of an array parameter: a slice of numbers would be an
+/// array itself.
+struct Bytes<'a>(&'a [u8]);
+
+impl ToSql for Bytes<'_> {
+    fn to_sql(&self, ty: Type, out: &mut Vec<u8>) -> Result<Encoded, giong_postgres::Error> {
+        self.0.to_sql(ty, out)
+    }
+}
+
+/// The value of column `column` in the one row that `from` (a table and its
+/// `WHERE`, with the parameters `keys`) names, read in slices that fit into
+/// a result ([`Config::max_result_size`](giong_postgres::Config::max_result_size));
+/// `None` if there is no such row, or no longer.
+async fn large_value(
+    pool: &Pool,
+    column: &str,
+    from: &str,
+    keys: &[&dyn ToSql],
+) -> Result<Option<Vec<u8>>, Error> {
+    let n = keys.len();
+    let sql = format!(
+        "SELECT substring({column} FROM ${} FOR ${}) FROM {from}",
+        n + 1,
+        n + 2
+    );
+    let mut data = Vec::new();
+    let mut slice: i32 = 16 << 20;
+    loop {
+        let at = data.len() as i32 + 1;
+        let mut params = keys.to_vec();
+        params.extend([&at as &dyn ToSql, &slice]);
+        match pool.query_opt(&sql, &params).await {
+            Ok(Some(row)) => {
+                let Some(got) = get::<Option<Vec<u8>>>(&row, 0)? else {
+                    return Ok(None);
+                };
+                data.extend_from_slice(&got);
+                if got.len() < slice as usize {
+                    return Ok(Some(data));
+                }
+            }
+            Ok(None) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::TooLarge && slice > 1024 => slice /= 2,
+            Err(e) => return Err(Error::journal(e)),
+        }
+    }
+}
+
+/// `column` of workflow `key`, `None` if there is no such row or no value.
+async fn value(j: &PgJournal, column: &str, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+    let from = format!("{} WHERE key = $1", j.tables().workflows);
+    match j
+        .pool()
+        .query_opt(&format!("SELECT {column} FROM {from}"), &[&&**key])
+        .await
+    {
+        Ok(None) => Ok(None),
+        Ok(Some(row)) => get(&row, 0),
+        Err(e) if e.kind() == ErrorKind::TooLarge => {
+            large_value(j.pool(), column, &from, &[&&**key]).await
+        }
+        Err(e) => Err(Error::journal(e)),
+    }
 }
 
 impl PgJournal {
-    /// Deletes the messages and the records matching `which` of workflows
-    /// finished more than `older_than` ago, in one statement.
-    async fn delete(&self, older_than: Duration, which: &str) -> Result<u64, Error> {
-        let ms = older_than.as_millis() as i64;
-        let row = self
-            .pool()
-            .query_one(
-                &format!(
-                    "WITH done AS ({}),
-                     m AS (DELETE FROM {MESSAGES} WHERE workflow IN (SELECT workflow FROM done) RETURNING 1),
-                     j AS (DELETE FROM {TABLE} WHERE {which} AND workflow IN (SELECT workflow FROM done) RETURNING 1)
-                     SELECT (SELECT count(*) FROM m) + (SELECT count(*) FROM j)",
-                    finished_before()
-                ),
-                &[&ms],
-            )
-            .await
-            .map_err(Error::journal)?;
-        row.get::<i64>(0).map(|n| n as u64).map_err(Error::journal)
-    }
-}
-
-impl Journal for PgJournal {
-    async fn output(&self, workflow: WorkflowId) -> Result<Option<Vec<u8>>, Error> {
-        let row = self
-            .pool()
-            .query_opt(
-                &format!("SELECT data FROM {TABLE} WHERE workflow = $1 AND kind = 2"),
-                &[&(workflow as i64)],
-            )
-            .await
-            .map_err(Error::journal)?;
-        row.map(|r| r.get::<Vec<u8>>(0).map_err(Error::journal))
-            .transpose()
+    /// The workflows `keys` with their records, those of them that are
+    /// unfinished and this worker's.
+    async fn read(&self, keys: &[Key]) -> Result<Vec<Loaded>, Error> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut todo = vec![keys.to_vec()];
+        while let Some(mut keys) = todo.pop() {
+            match self.read_together(&keys).await {
+                Ok(loaded) => out.extend(loaded),
+                Err(e) if e.kind() == ErrorKind::TooLarge => {
+                    if keys.len() > 1 {
+                        let second = keys.split_off(keys.len() / 2);
+                        todo.extend([second, keys]);
+                    } else {
+                        out.extend(self.read_piecewise(&keys[0]).await?);
+                    }
+                }
+                Err(e) => return Err(Error::journal(e)),
+            }
+        }
+        Ok(out)
     }
 
-    async fn compact(&self, older_than: Duration) -> Result<u64, Error> {
-        self.delete(older_than, "kind = 1").await
-    }
-
-    async fn forget(&self, older_than: Duration) -> Result<u64, Error> {
-        self.delete(older_than, "true").await
-    }
-
-    async fn send(&self, m: Message) -> Result<(), Error> {
-        let insert = format!(
-            "INSERT INTO {MESSAGES} (workflow, topic, key, data) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (key) DO NOTHING"
-        );
-        let sql = if self.gc.backend().notifier.borrow().is_some() {
-            format!(
-                "WITH m AS ({insert} RETURNING workflow) \
-                 SELECT pg_notify('{CHANNEL}', workflow::text) FROM m"
-            )
-        } else {
-            insert
-        };
-        self.pool()
-            .execute(&sql, &[&(m.workflow as i64), &m.topic, &m.key, &m.data])
-            .await
-            .map(|_| ())
-            .map_err(Error::journal)
-    }
-
-    async fn receive(
-        &self,
-        workflow: WorkflowId,
-        topic: &str,
-        skip: &[u64],
-    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
-        // Among the first skip.len() + 1 waiting messages, at least one is
-        // not skipped, if any is.
+    async fn read_together(&self, keys: &[Key]) -> Result<Vec<Loaded>, giong_postgres::Error> {
+        let Tables {
+            workflows, steps, ..
+        } = self.tables();
+        let keys: Vec<&str> = keys.iter().map(|k| &**k).collect();
+        let me = self.owner.get();
         let rows = self
             .pool()
             .query(
                 &format!(
-                    "SELECT id, data FROM {MESSAGES} WHERE workflow = $1 AND topic = $2 \
-                     AND NOT consumed ORDER BY id LIMIT $3"
+                    "SELECT key, run, input FROM {workflows}
+                     WHERE key = ANY($1::text[]) AND (owner = $2 AND finished IS NULL) IS TRUE"
                 ),
-                &[&(workflow as i64), &topic, &(skip.len() as i64 + 1)],
+                &[&keys, &me],
             )
-            .await
-            .map_err(Error::journal)?;
+            .await?;
+        let mut loaded = Vec::with_capacity(rows.len());
+        let mut runs = Vec::with_capacity(rows.len());
+        let mut at = HashMap::with_capacity(rows.len());
         for r in &rows {
-            let id = r.get::<i64>(0).map_err(Error::journal)? as u64;
-            if !skip.contains(&id) {
-                return Ok(Some((id, r.get::<Vec<u8>>(1).map_err(Error::journal)?)));
+            let run: RunId = r.get(1)?;
+            at.insert(run, loaded.len());
+            runs.push(run);
+            loaded.push(Loaded {
+                start: Start {
+                    key: r.get::<&str>(0)?.into(),
+                    run: run.0,
+                    input: r.get::<&[u8]>(2)?.into(),
+                },
+                records: Vec::new(),
+            });
+        }
+        let rows = self
+            .pool()
+            .query(
+                &format!(
+                    "SELECT run, seq, name, data FROM {steps}
+                     WHERE run = ANY($1::uuid[]) ORDER BY run, seq"
+                ),
+                &[&runs],
+            )
+            .await?;
+        for r in &rows {
+            if let Some(&i) = at.get(&r.get::<RunId>(0)?) {
+                loaded[i].records.push(Record {
+                    seq: r.get::<i32>(1)? as u32,
+                    kind: Kind::Step,
+                    name: r.get::<&str>(2)?.into(),
+                    data: r.get(3)?,
+                    takes: None,
+                });
             }
         }
-        Ok(None)
+        Ok(loaded)
     }
 
-    async fn consumed(&self, id: u64) -> Result<(), Error> {
-        self.pool()
-            .execute(
-                &format!("UPDATE {MESSAGES} SET consumed = true WHERE id = $1"),
-                &[&(id as i64)],
+    /// One workflow whose input and records together are more than a result
+    /// may be, value by value.
+    async fn read_piecewise(&self, key: &Key) -> Result<Option<Loaded>, Error> {
+        let Tables {
+            workflows, steps, ..
+        } = self.tables();
+        let pool = self.pool();
+        let me = self.owner.get();
+        let rows = self
+            .query(
+                &format!(
+                    "SELECT run FROM {workflows}
+                     WHERE key = $1 AND owner = $2 AND finished IS NULL"
+                ),
+                &[&&**key, &me],
             )
-            .await
-            .map(|_| ())
-            .map_err(Error::journal)
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let run: RunId = get(row, 0)?;
+        let Some(input) = value(self, "input", key).await? else {
+            return Ok(None);
+        };
+        // As many records at a time as fit, one by one where they are large.
+        let page = format!(
+            "SELECT seq, name, data FROM {steps} WHERE run = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+        );
+        let one = format!(
+            "SELECT seq, name FROM {steps} WHERE run = $1 AND seq > $2 ORDER BY seq LIMIT 1"
+        );
+        let mut records: Vec<Record> = Vec::new();
+        let mut limit = 4096i64;
+        loop {
+            let last = records.last().map_or(-1, |r| r.seq as i32);
+            let step = |r: &Row, data: Vec<u8>| -> Result<Record, Error> {
+                Ok(Record {
+                    seq: get::<i32>(r, 0)? as u32,
+                    kind: Kind::Step,
+                    name: get::<&str>(r, 1)?.into(),
+                    data,
+                    takes: None,
+                })
+            };
+            match pool.query(&page, &[&run, &last, &limit]).await {
+                Ok(rows) => {
+                    for r in &rows {
+                        records.push(step(r, get(r, 2)?)?);
+                    }
+                    if (rows.len() as i64) < limit {
+                        break;
+                    }
+                    limit = (limit * 2).min(4096);
+                }
+                Err(e) if e.kind() == ErrorKind::TooLarge && limit > 1 => limit /= 2,
+                Err(e) if e.kind() == ErrorKind::TooLarge => {
+                    let rows = self.query(&one, &[&run, &last]).await?;
+                    let Some(r) = rows.first() else { break };
+                    let from = format!("{steps} WHERE run = $1 AND seq = $2");
+                    let seq: i32 = get(r, 0)?;
+                    let Some(data) = large_value(pool, "data", &from, &[&run, &seq]).await? else {
+                        return Ok(None);
+                    };
+                    records.push(step(r, data)?);
+                    limit = 16;
+                }
+                Err(e) => return Err(Error::journal(e)),
+            }
+        }
+        Ok(Some(Loaded {
+            start: Start {
+                key: key.clone(),
+                run: run.0,
+                input: input.into(),
+            },
+            records,
+        }))
     }
 
-    async fn append(&self, entry: Entry) -> Result<(), Error> {
-        self.gc.append(entry).await
+    /// Runs `sql`, which deletes at most `most` workflows that finished `age`
+    /// milliseconds ago or before, and returns how many it were.
+    async fn forget_some(
+        &self,
+        sql: &str,
+        age: i64,
+        most: i64,
+    ) -> Result<i64, giong_postgres::Error> {
+        let mut c = self.pool().get().await?;
+        let tx = c.transaction().await?;
+        // Through the primary keys. Where a few workflows have most of the
+        // records, the planner would take any thousand workflows to have
+        // most of them too, and read the whole table for each batch.
+        tx.batch_execute("SET LOCAL enable_seqscan = off").await?;
+        let n = tx.query_one(sql, &[&age, &most]).await?.get(0)?;
+        tx.commit().await?;
+        Ok(n)
     }
 
-    async fn unfinished(&self) -> Result<Vec<Vec<Entry>>, Error> {
-        // A process killed after sending its last write leaves the server to
-        // run and commit it anyway, possibly after this read: the recovered
-        // execution would then run those steps again and find their records
-        // taken (E0706) with no other execution alive. SHARE mode waits for
-        // every transaction that has written to the journal to end, and
-        // holds new writes back until this read is done, so the read sees
-        // such a write or it never happens. What it cannot wait for is a
-        // statement the server has not started yet: one still unread in the
-        // dead client's socket, which the server picks up within
-        // microseconds, long before a new process starts and connects.
+    /// Makes workflows of worker `from` this worker's; returns their keys.
+    async fn take_over(&self, names: &[String], max: usize) -> Result<Option<Vec<Key>>, Error> {
+        let Tables {
+            workflows, workers, ..
+        } = self.tables();
+        let me = self.owner.get();
         let mut c = self.pool().get().await.map_err(Error::journal)?;
         let tx = c.transaction().await.map_err(Error::journal)?;
-        tx.batch_execute(&format!("LOCK TABLE {TABLE} IN SHARE MODE"))
+        // What follows locks a row and then reads what others did before that.
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(Error::journal)?;
+        // This worker's row first, shared: nobody can take this one over
+        // while it takes over from another.
+        let alive = tx
+            .query(
+                &format!("SELECT 1 FROM {workers} WHERE id = $1 AND until > {NOW} FOR SHARE"),
+                &[&me],
+            )
+            .await
+            .map_err(Error::journal)?;
+        if alive.is_empty() {
+            return Ok(None);
+        }
+        // The lock on the dead worker's row decides who takes its workflows,
+        // and holds back a renewal, which then finds `until` at 0.
+        let dead = tx
+            .query_opt(
+                &format!(
+                    "SELECT id FROM {workers} WHERE until <= {NOW}
+                     AND (remaining IS NULL OR remaining && $1::text[])
+                     ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+                ),
+                &[&names],
+            )
+            .await
+            .map_err(Error::journal)?;
+        let Some(dead) = dead else {
+            return Ok(None);
+        };
+        let dead: i64 = get(&dead, 0)?;
+        // Each part is asked for in a way that leaves one index for it, also
+        // when the planner knows nothing of the table: after a restore, say.
         let rows = tx
             .query(
                 &format!(
-                    "SELECT workflow, seq, kind, name, data FROM {TABLE} j
-                     WHERE NOT EXISTS (SELECT 1 FROM {TABLE} f WHERE f.workflow = j.workflow AND f.kind = 2)
-                     ORDER BY workflow, seq"
+                    "UPDATE {workflows} SET owner = $1, stuck = NULL WHERE key = ANY(ARRAY(
+                         SELECT key FROM {workflows}
+                         WHERE owner = ANY(ARRAY[$2::bigint]) AND finished IS NULL
+                         AND split_part(key, '/', 1) = ANY($3::text[])
+                         ORDER BY owner, key LIMIT $4
+                     )) AND (owner = $2 AND finished IS NULL) IS TRUE RETURNING key"
+                ),
+                &[&me, &dead, &names, &(max as i64)],
+            )
+            .await
+            .map_err(Error::journal)?;
+        let mut keys: Vec<Key> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            keys.push(get::<&str>(r, 0)?.into());
+        }
+        if keys.len() < max {
+            // None of `names` are left; other processes may run the rest.
+            tx.execute(
+                &format!(
+                    "UPDATE {workers} SET until = 0, remaining = ARRAY(
+                         SELECT DISTINCT split_part(key, '/', 1) FROM {workflows}
+                         WHERE owner = $1 AND finished IS NULL
+                     ) WHERE id = $1"
+                ),
+                &[&dead],
+            )
+            .await
+            .map_err(Error::journal)?;
+            tx.execute(
+                &format!("DELETE FROM {workers} WHERE id = $1 AND remaining = '{{}}'"),
+                &[&dead],
+            )
+            .await
+            .map_err(Error::journal)?;
+        } else {
+            tx.execute(
+                &format!("UPDATE {workers} SET until = 0 WHERE id = $1"),
+                &[&dead],
+            )
+            .await
+            .map_err(Error::journal)?;
+        }
+        tx.commit().await.map_err(Error::journal)?;
+        Ok(Some(keys))
+    }
+}
+
+/// Whether the row `w` of the table of workflows is one whose worker cannot
+/// go on with it. What a worker said that is gone does not count: another one
+/// tries it again.
+fn is_stuck(workers: &str) -> String {
+    format!(
+        "(w.stuck IS NOT NULL AND EXISTS (
+             SELECT 1 FROM {workers} o WHERE o.id = w.owner AND o.until > {NOW}
+         ))"
+    )
+}
+
+fn millis(d: Duration) -> i64 {
+    // Longer than the clock can count is longer than anything lasts; a
+    // quarter of the range leaves room to add the clock to it.
+    i64::try_from(d.as_millis())
+        .unwrap_or(i64::MAX)
+        .min(i64::MAX / 4)
+}
+
+impl Store for PgJournal {
+    const SHARED: bool = true;
+
+    async fn register(&self, length: Duration) -> Result<(), Error> {
+        // Starts still on their way belong to the lease that was lost: they
+        // are in the table, or failed, before anybody looks for them below.
+        self.gc.idle().await;
+        if self.tables.get().is_none() {
+            let place = find(&*self.pool().get().await.map_err(Error::journal)?).await?;
+            let schema = place.there.ok_or_else(|| {
+                Error::new(
+                    Code::DurableJournal,
+                    format!(
+                        "there is no table {WORKFLOWS} in the schemas of the connection's \
+                         search_path"
+                    ),
+                    "run PgJournal::migrate before Builder::open, with a pool that connects to \
+                     the same database with the same search_path.",
+                )
+            })?;
+            let _ = self.tables.set(Tables::of(&schema));
+        }
+        let Tables {
+            workflows, workers, ..
+        } = self.tables();
+        let before = self.owner.get();
+        if before != 0 {
+            self.pool()
+                .execute(
+                    &format!(
+                        "INSERT INTO {workers} (id, until) VALUES ($1, 0)
+                         ON CONFLICT (id) DO UPDATE SET until = 0, remaining = NULL"
+                    ),
+                    &[&before],
+                )
+                .await
+                .map_err(Error::journal)?;
+        }
+        let rows = self
+            .query(
+                &format!("INSERT INTO {workers} (until) VALUES ({NOW} + $1) RETURNING id"),
+                &[&millis(length)],
+            )
+            .await?;
+        let me = rows
+            .first()
+            .ok_or_else(|| Error::journal("no row came back"))?;
+        self.owner.set(get(me, 0)?);
+        // A worker that lost its lease while a start of its own was on the
+        // way, and then crashed, leaves a workflow whose owner nobody knows.
+        self.pool()
+            .execute(
+                &format!(
+                    "INSERT INTO {workers} (id, until)
+                     SELECT DISTINCT owner, 0 FROM {workflows} w
+                     WHERE finished IS NULL AND owner IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM {workers} o WHERE o.id = w.owner)
+                     ON CONFLICT DO NOTHING"
                 ),
                 &[],
             )
             .await
             .map_err(Error::journal)?;
-        tx.commit().await.map_err(Error::journal)?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let get = |e: giong_postgres::Error| Error::journal(e);
-            entries.push(Entry {
-                workflow: r.get::<i64>(0).map_err(get)? as u64,
-                seq: r.get::<i32>(1).map_err(get)? as u32,
-                kind: Kind::from_i64(r.get::<i16>(2).map_err(get)? as i64).unwrap_or(Kind::Step),
-                name: r.get::<i32>(3).map_err(get)? as u32,
-                data: r.get::<Vec<u8>>(4).map_err(get)?,
-            });
-        }
-        Ok(crate::group_unfinished(entries))
-    }
-}
-
-/// The most rows one prepared `INSERT` carries.
-const MAX_ROWS: usize = 64;
-
-/// `INSERT INTO <TABLE> ... VALUES ($1, ..., $5), ...` for 1 to [`MAX_ROWS`]
-/// rows, made once each, so the prepared statements are reused. `ignore`
-/// adds `ON CONFLICT DO NOTHING RETURNING workflow, seq`: rows the journal
-/// already holds are left as they were, and the rows written come back.
-fn insert_sql(rows: usize, ignore: bool) -> &'static str {
-    use std::sync::OnceLock;
-    static PLAIN: [OnceLock<String>; MAX_ROWS] = [const { OnceLock::new() }; MAX_ROWS];
-    static IGNORE: [OnceLock<String>; MAX_ROWS] = [const { OnceLock::new() }; MAX_ROWS];
-    let cell = if ignore { &IGNORE } else { &PLAIN };
-    cell[rows - 1].get_or_init(|| {
-        let mut sql = format!("INSERT INTO {TABLE} (workflow, seq, kind, name, data) VALUES ");
-        for r in 0..rows {
-            if r > 0 {
-                sql.push_str(", ");
-            }
-            let b = r * 5;
-            let _ = write!(
-                sql,
-                "(${}, ${}, ${}, ${}, ${})",
-                b + 1,
-                b + 2,
-                b + 3,
-                b + 4,
-                b + 5
-            );
-        }
-        if ignore {
-            sql.push_str(" ON CONFLICT DO NOTHING RETURNING workflow, seq");
-        }
-        sql
-    })
-}
-
-/// The integer columns of `rows`, which the parameters borrow.
-fn int_cols(rows: &[Entry]) -> Vec<(i64, i32, i16, i32)> {
-    rows.iter()
-        .map(|e| {
-            (
-                e.workflow as i64,
-                e.seq as i32,
-                e.kind as i16,
-                e.name as i32,
+        // Or it gives the workflow to a row that was looked through before.
+        self.pool()
+            .execute(
+                &format!(
+                    "UPDATE {workers} SET remaining = NULL WHERE until = 0 AND remaining IS NOT NULL"
+                ),
+                &[],
             )
-        })
-        .collect()
-}
-
-fn params<'a>(
-    cols: &'a [(i64, i32, i16, i32)],
-    rows: &'a [Entry],
-) -> Vec<&'a dyn giong_postgres::ToSql> {
-    let mut p: Vec<&dyn giong_postgres::ToSql> = Vec::with_capacity(rows.len() * 5);
-    for (c, e) in cols.iter().zip(rows) {
-        p.extend([
-            &c.0 as &dyn giong_postgres::ToSql,
-            &c.1,
-            &c.2,
-            &c.3,
-            &e.data,
-        ]);
+            .await
+            .map(|_| ())
+            .map_err(Error::journal)
     }
-    p
+
+    async fn renew(&self, length: Duration) -> Result<Lease, Error> {
+        let Tables { workers, .. } = self.tables();
+        // Also once it ran out, as long as nobody acted on that.
+        let sql = format!("UPDATE {workers} SET until = {NOW} + $2 WHERE id = $1 AND until > 0");
+        let (me, length_ms) = (self.owner.get(), millis(length));
+        let params: [&dyn ToSql; 2] = [&me, &length_ms];
+        // The steps may hold every connection of the pool for longer than
+        // the lease: it must not run out over that.
+        let pooled = giong::time::timeout(length / 12, self.pool().get()).await;
+        let renewed = match pooled {
+            Ok(Ok(c)) => c.execute(&sql, &params).await,
+            Ok(Err(e)) => Err(e),
+            Err(_) => match self.pool().connect_outside().await {
+                Ok(c) => c.execute(&sql, &params).await,
+                Err(e) => Err(e),
+            },
+        };
+        let renewed = renewed.map_err(Error::journal)?;
+        Ok(if renewed == 1 {
+            Lease::Held
+        } else {
+            Lease::Lost
+        })
+    }
+
+    async fn release(&self) -> Result<(), Error> {
+        let Tables { workers, .. } = self.tables();
+        self.gc.close().await;
+        self.sends.close().await;
+        self.pool()
+            .execute(
+                &format!("UPDATE {workers} SET until = 0 WHERE id = $1"),
+                &[&self.owner.get()],
+            )
+            .await
+            .map(|_| ())
+            .map_err(Error::journal)
+    }
+
+    async fn claim(&self, names: &[String], max: usize) -> Result<Vec<Loaded>, Error> {
+        let Tables { workers, .. } = self.tables();
+        loop {
+            // Looked for without a lock first: there is seldom anything.
+            let dead = self
+                .query(
+                    &format!(
+                        "SELECT 1 FROM {workers} WHERE until <= {NOW}
+                         AND (remaining IS NULL OR remaining && $1::text[]) LIMIT 1"
+                    ),
+                    &[&names],
+                )
+                .await?;
+            if dead.is_empty() {
+                return Ok(Vec::new());
+            }
+            match self.take_over(names, max).await? {
+                None => return Ok(Vec::new()),
+                // That worker left nothing: another may have.
+                Some(keys) if keys.is_empty() => {}
+                Some(keys) => return self.read(&keys).await,
+            }
+        }
+    }
+
+    async fn held(&self) -> Result<Vec<Key>, Error> {
+        let Tables { workflows, .. } = self.tables();
+        let sql = format!("SELECT key FROM {workflows} WHERE owner = $1 AND finished IS NULL");
+        let rows = self.query(&sql, &[&self.owner.get()]).await?;
+        rows.iter().map(|r| Ok(get::<&str>(r, 0)?.into())).collect()
+    }
+
+    async fn load(&self, key: &Key) -> Result<Option<Loaded>, Error> {
+        Ok(apart(self.read(std::slice::from_ref(key))).await?.pop())
+    }
+
+    async fn start(&self, start: Start) -> Result<(), Error> {
+        let owner = self.owner.get();
+        self.gc.append(Item::Start { start, owner }).await
+    }
+
+    fn append(&self, start: &Start, record: Record) -> impl Future<Output = Result<(), Error>> {
+        let (start, owner) = (start.clone(), self.owner.get());
+        let item = match record.kind {
+            Kind::Finish => Item::Finish {
+                start,
+                record,
+                owner,
+            },
+            _ => Item::Step { start, record },
+        };
+        self.gc.append(item)
+    }
+
+    async fn input(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        apart(value(self, "input", key)).await
+    }
+
+    async fn outcome(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        apart(value(self, "outcome", key)).await
+    }
+
+    async fn stuck(&self, key: &Key, run: u128, error: &str) -> Result<(), Error> {
+        let Tables { workflows, .. } = self.tables();
+        let sql = format!(
+            "UPDATE {workflows} SET stuck = $4
+             WHERE key = $1 AND run = $2 AND owner = $3 AND finished IS NULL"
+        );
+        // A panic's message may have the one character that a text here
+        // cannot.
+        let error = error.replace('\0', "");
+        let params: [&dyn ToSql; 4] = [&&**key, &RunId(run), &self.owner.get(), &error];
+        let written = self.pool().execute(&sql, &params).await;
+        written.map_err(Error::journal)?;
+        self.gc.backend().finished(key);
+        Ok(())
+    }
+
+    async fn answer(&self, key: &Key) -> Result<Option<Answer>, Error> {
+        let Tables { workflows, .. } = self.tables();
+        if let Some(data) = self.outcome(key).await? {
+            return Ok(Some(Answer::Ended(data)));
+        }
+        let sql = format!(
+            "SELECT CASE WHEN {} THEN stuck END FROM {workflows} w WHERE key = $1",
+            is_stuck(&self.tables().workers)
+        );
+        let rows = self.query(&sql, &[&&**key]).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let stuck: Option<String> = get(row, 0)?;
+        Ok(Some(stuck.map_or(Answer::Running, Answer::Stuck)))
+    }
+
+    async fn send(&self, m: Message) -> Result<bool, Error> {
+        match self.sends.append(m).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.code() == Code::DurableNotRunning => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn receive(&self, key: &Key, topic: &str) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        let Tables {
+            workflows, inbox, ..
+        } = self.tables();
+        // Asked for in this way, and in this order, the first message is
+        // found through the index of the waiting ones (see [`fillers`]). For
+        // `run = (SELECT ..)` and
+        // `ORDER BY id` the planner would read all messages in the order they
+        // came in, if few workflows have most of them.
+        let first = |columns: &str| {
+            format!(
+                "SELECT {columns} FROM {inbox}
+                 WHERE run = ANY(ARRAY(SELECT run FROM {workflows} WHERE key = $1))
+                 AND topic = $2 AND NOT consumed ORDER BY run, topic, id LIMIT 1"
+            )
+        };
+        let keys: [&dyn ToSql; 2] = [&&**key, &topic];
+        apart(async {
+            match self.pool().query_opt(&first("id, data"), &keys).await {
+                Ok(None) => Ok(None),
+                Ok(Some(r)) => Ok(Some((get::<i64>(&r, 0)? as u64, get(&r, 1)?))),
+                Err(e) if e.kind() == ErrorKind::TooLarge => {
+                    let rows = self.query(&first("run, id"), &keys).await?;
+                    let Some(r) = rows.first() else {
+                        return Ok(None);
+                    };
+                    let (run, id): (RunId, i64) = (get(r, 0)?, get(r, 1)?);
+                    let from = format!("{inbox} WHERE run = $1 AND id = $2");
+                    let data = large_value(self.pool(), "data", &from, &[&run, &id]).await?;
+                    Ok(data.map(|data| (id as u64, data)))
+                }
+                Err(e) => Err(Error::journal(e)),
+            }
+        })
+        .await
+    }
+
+    async fn news(&self, waits: &[Wait]) -> Result<Vec<Key>, Error> {
+        let Tables {
+            workflows, inbox, ..
+        } = self.tables();
+        let keys: Vec<&str> = waits.iter().map(|w| &**w.key()).collect();
+        let topics: Vec<Option<&str>> = waits
+            .iter()
+            .map(|w| match w {
+                Wait::End(_) | Wait::Answer(_) => None,
+                Wait::Message(_, topic) => Some(&**topic),
+            })
+            .collect();
+        let calls = waits.iter().map(|w| matches!(w, Wait::Answer(_)));
+        let calls: Vec<bool> = calls.collect();
+        // The first message rather than `EXISTS`, for which the planner may
+        // read the whole inbox for each workflow that waits: see `receive`.
+        let rows = self
+            .query(
+                &format!(
+                    "SELECT v.key
+                     FROM unnest($1::text[], $2::text[], $3::bool[]) AS v (key, topic, call)
+                     LEFT JOIN LATERAL (
+                         SELECT * FROM {workflows} WHERE key = v.key LIMIT 1
+                     ) w ON true
+                     WHERE CASE
+                         WHEN w.key IS NULL THEN v.call
+                         WHEN v.topic IS NULL
+                         THEN w.finished IS NOT NULL OR (v.call AND {})
+                         ELSE (
+                             SELECT b.id FROM {inbox} b
+                             WHERE b.run = ANY(ARRAY[w.run]) AND b.topic = v.topic
+                             AND NOT b.consumed ORDER BY b.run, b.topic, b.id LIMIT 1
+                         ) IS NOT NULL
+                     END",
+                    is_stuck(&self.tables().workers)
+                ),
+                &[&keys, &topics, &calls],
+            )
+            .await?;
+        rows.iter().map(|r| Ok(get::<&str>(r, 0)?.into())).collect()
+    }
+
+    async fn forget(&self, older_than: Duration, max: usize) -> Result<u64, Error> {
+        let Tables {
+            workflows,
+            steps,
+            inbox,
+            ..
+        } = self.tables();
+        let sql = format!(
+            "WITH gone AS (
+                 DELETE FROM {workflows} WHERE key = ANY(ARRAY(
+                     SELECT key FROM {workflows} WHERE finished <= {NOW} - $1
+                     ORDER BY finished LIMIT $2 FOR UPDATE SKIP LOCKED
+                 )) AND finished IS NOT NULL RETURNING run
+             ), s AS (
+                 DELETE FROM {steps} WHERE run = ANY(ARRAY(SELECT run FROM gone))
+             ), m AS (
+                 DELETE FROM {inbox} WHERE run = ANY(ARRAY(SELECT run FROM gone)) AND NOT consumed
+             ), o AS (
+                 DELETE FROM {inbox} WHERE run = ANY(ARRAY(SELECT run FROM gone))
+                 AND once IS NOT NULL AND consumed
+             )
+             SELECT count(*) FROM gone"
+        );
+        let (age, mut most, mut gone) = (millis(older_than), max as i64, 0);
+        loop {
+            match self.forget_some(&sql, age, most).await {
+                Ok(n) => {
+                    gone += n;
+                    if n < most || gone >= max as i64 {
+                        return Ok(gone as u64);
+                    }
+                }
+                // Their records are too many for the time a statement has.
+                Err(e) if e.server_code() == Some("57014") && most > 1 => most = (most / 8).max(1),
+                Err(e) => return Err(Error::journal(e)),
+            }
+        }
+    }
+
+    async fn tally(&self, workflow: &str, name: &str) -> Result<Tally, Error> {
+        let Tables {
+            workflows, steps, ..
+        } = self.tables();
+        // With the "C" collation, '0' is the character after '/'.
+        let (from, to) = (format!("{workflow}/"), format!("{workflow}0"));
+        let rows = self
+            .query(
+                &format!(
+                    "SELECT s.data, count(*) FROM {workflows} w LEFT JOIN LATERAL (
+                         SELECT data FROM {steps} WHERE run = w.run AND name = $3
+                         ORDER BY seq LIMIT 1
+                     ) s ON true
+                     WHERE w.finished IS NULL AND w.key >= $1 AND w.key < $2 GROUP BY s.data"
+                ),
+                &[&from, &to, &name],
+            )
+            .await?;
+        let mut tally = Tally::default();
+        for r in &rows {
+            let n = get::<i64>(r, 1)? as u64;
+            match get::<Option<Vec<u8>>>(r, 0)? {
+                Some(data) => tally.values.push((data, n)),
+                None => tally.none = n,
+            }
+        }
+        Ok(tally)
+    }
+
+    #[cfg(feature = "listen")]
+    async fn listen(&self) {
+        use crate::news::tell;
+        if self.gc.backend().notifier.borrow().is_none() {
+            return;
+        }
+        loop {
+            if let Ok(mut listener) = self.pool().listen(CHANNEL).await {
+                // What was stored before it listened is looked for.
+                tell(None);
+                loop {
+                    match listener.recv().await {
+                        Ok(n) => {
+                            for id in n.payload().split(',') {
+                                if let Ok(id) = id.parse() {
+                                    tell(Some(id));
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotificationsMissed => tell(None),
+                        Err(e) if e.is_transient() => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            giong::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
 }
 
-/// The future a transactional step's body returns.
-pub type TxFuture<'t, T> = Pin<Box<dyn Future<Output = Result<T, giong_postgres::Error>> + 't>>;
+/// Whether the database could not be asked, went away under the statement,
+/// is starting or stopping, or takes no writes: the pool's connection is to
+/// a server that is a standby since a failover.
+fn is_down(e: &giong_postgres::Error) -> bool {
+    match e.server_code() {
+        None => e.is_transient(),
+        Some("53300" | "25006") => true,
+        Some(code) => code.starts_with("57P") || code.starts_with("08"),
+    }
+}
 
 impl Run<PgJournal> {
     /// Runs the step `name` in one transaction of the journal's database,
-    /// and records its value in the same transaction: the step's writes and
-    /// its record commit together, or neither does. On replay, returns the
-    /// recorded value without touching the database.
+    /// and records its value in the same transaction: what the step writes
+    /// there and its record commit together, or neither does, so a crash
+    /// never makes it write twice. On replay it returns the recorded value
+    /// without touching the database.
     ///
     /// ```ignore
-    /// let id = run.tx_step("reserve", |tx| Box::pin(async move {
-    ///     tx.execute("UPDATE stock SET n = n - 1 WHERE sku = $1", &[&sku]).await?;
-    ///     Ok(sku)
-    /// })).await?;
+    /// let left: i64 = run
+    ///     .tx_step("reserve", async |tx| {
+    ///         let row = tx
+    ///             .query_one("UPDATE stock SET n = n - 1 WHERE sku = $1 RETURNING n", &[&sku])
+    ///             .await?;
+    ///         Ok(row.get("n")?)
+    ///     })
+    ///     .await?;
     /// ```
     ///
-    /// Not cancel safe: if the future is dropped before the commit is sent,
-    /// the transaction rolls back and nothing is recorded; once the commit is
-    /// on its way, the step may have committed. Drop the `Run` too, and
-    /// continue from [`Durable::recover`](crate::Durable::recover).
-    pub async fn tx_step<T, F>(&mut self, name: &str, f: F) -> Result<T, Error>
-    where
-        T: Value,
-        F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
-    {
-        self.tx(name, f, false).await
-    }
-
-    /// The workflow's last step, as [`tx_step`](Self::tx_step), with the
-    /// workflow's finish recorded in the same transaction: the step's
-    /// writes, its record and the finish commit together. Returns the step's
-    /// value, which is the workflow's output.
+    /// When `body` fails the transaction is rolled back, and it is tried
+    /// again as [`step`](Self::step) is. While the database does not answer,
+    /// the workflow waits for it, and no attempt is counted.
     ///
-    /// Not cancel safe, like [`tx_step`](Self::tx_step).
-    pub async fn tx_finish<T, F>(mut self, name: &str, f: F) -> Result<T, Error>
-    where
-        T: Value,
-        F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
-    {
-        let replayed = self.replaying();
-        let value = self.tx(name, f, true).await?;
-        if replayed {
-            // The step was recorded before the crash, the finish was not.
-            return self.finish(value).await;
-        }
-        Ok(value)
+    /// The record is written with the role that is in force when `body`
+    /// returns: if that sets another one, it needs `INSERT` on the journal's
+    /// tables.
+    ///
+    /// When a workflow that ran before is [called](crate::Durable::call)
+    /// again and a `tx_step` is its first step, `body` may begin once more: it
+    /// is dropped and rolled back as soon as the database says that there is
+    /// one, within `body`'s first round trip.
+    ///
+    /// Not cancel safe: see [`Run`].
+    pub async fn tx_step<T: Value>(
+        &mut self,
+        name: &str,
+        body: impl AsyncFnMut(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
+        self.tx_step_with(name, Retry::new(), body).await
     }
 
-    async fn tx<T, F>(&mut self, name: &str, f: F, finish: bool) -> Result<T, Error>
-    where
-        T: Value,
-        F: for<'t> FnOnce(&'t Transaction<'t>) -> TxFuture<'t, T>,
-    {
-        let seq = self.next;
-        let h = name_hash(name);
-        if let Some(e) = self.take_recorded(seq, h, name)? {
-            self.next += 1;
-            return T::decode(&e.data);
+    /// [`tx_step`](Self::tx_step), tried as `retry` says.
+    ///
+    /// Not cancel safe: see [`Run`].
+    pub async fn tx_step_with<T: Value>(
+        &mut self,
+        name: &str,
+        retry: Retry,
+        mut body: impl AsyncFnMut(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
+        if let Some(outcome) = self.recorded(name).await {
+            return self.replayed(name, outcome).await;
         }
-        let step_failed = |e: giong_postgres::Error| {
-            Error::new(
-                Code::DurableStep,
-                format!("step {seq} {name:?} of workflow {} failed: {e}", self.id),
-                "the step's transaction was rolled back and nothing was recorded; fix the \
-                 cause and run the workflow again (recover), which runs this step again.",
-            )
-        };
-        let mut client = self.journal.pool().get().await.map_err(Error::journal)?;
-        let tx = client.transaction().await.map_err(Error::journal)?;
-        let value = f(&tx).await.map_err(step_failed)?;
-        let mut data = Vec::new();
-        value.encode(&mut data);
-        // Up to three records in one statement: a deferred start, the step,
-        // the finish. Sent with the COMMIT, in one round trip.
-        let mut rows: Vec<Entry> = Vec::with_capacity(3);
-        if self.unstarted {
-            rows.push(self.start_entry());
+        self.begin(name).await;
+        let engine = self.engine.clone();
+        let mut busy = engine.busy();
+        let mut attempt = 1;
+        loop {
+            let failure = match apart(self.transaction(name, &mut body)).await {
+                Ok(value) => {
+                    self.now_started();
+                    self.ended();
+                    return Ok(value);
+                }
+                Err(Broken::Step(failure)) => failure,
+                Err(Broken::Run(e)) => return self.broke(e).await,
+            };
+            // From here on it is tried again after a crash too. And if the
+            // workflow ran before, and the step fails because it did its
+            // work then, that is known now and not after the last attempt.
+            self.ensure_started().await;
+            match self.again(name, retry, &mut attempt, &failure, busy).await {
+                Some(b) => busy = b,
+                None => return Err(self.fail(name, attempt, failure).await),
+            }
         }
-        rows.push(Entry {
-            workflow: self.id,
-            seq,
-            kind: Kind::Step,
-            name: h,
-            data: data.clone(),
-        });
-        if finish {
-            rows.push(Entry {
-                workflow: self.id,
-                seq: seq + 1,
-                kind: Kind::Finish,
-                name: 0,
-                data,
+    }
+
+    async fn transaction<T: Value>(
+        &self,
+        name: &str,
+        body: &mut impl AsyncFnMut(&Transaction<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Broken> {
+        let journal = &self.engine.journal;
+        let down = |e| Broken::Run(Error::journal(e));
+        let mut client = journal.pool().get().await.map_err(down)?;
+        let tx = client.transaction().await.map_err(down)?;
+        let result = {
+            let mut body = pin!(body(&tx));
+            // A workflow that ran before does not run again: whether there
+            // is one is asked ahead of the step's own first statement, in
+            // the same round trip, and the step stops at the answer.
+            let (key, there) = (&*self.start.key, journal.tables().is_there());
+            let mut there = pin!(async {
+                if self.unstarted {
+                    tx.query_opt(there, &[&key]).await
+                } else {
+                    Ok(None)
+                }
             });
-        }
-        let cols = int_cols(&rows);
-        // A finish is notified after the commit, in the worker's batch, not
-        // inside this transaction: notifying transactions queue on one lock
-        // in PostgreSQL, which cost 45% of throughput at 64 concurrent
-        // workflows when each finishing transaction notified.
-        if let Err(e) = tx
-            .commit_after(insert_sql(rows.len(), false), &params(&cols, &rows))
-            .await
-        {
-            // The journal already holds one of these places: the step's
-            // writes were rolled back with the insert.
-            if e.server_code() == Some("23505") {
-                return Err(Error::duplicate(&rows[0]));
+            let mut known = false;
+            poll_fn(|cx| {
+                if !known {
+                    match there.as_mut().poll(cx) {
+                        Poll::Pending => {}
+                        Poll::Ready(Ok(None)) => known = true,
+                        Poll::Ready(Ok(Some(_))) => {
+                            let e = Error::already_started(&self.start.key);
+                            return Poll::Ready(Err(Broken::Run(e)));
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(down(e))),
+                    }
+                }
+                body.as_mut().poll(cx).map(Ok)
+            })
+            .await?
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(failure) => {
+                // Wherever the step's own error types keep it.
+                let causes = std::iter::successors(failure.source(), |e| e.source());
+                let cause = causes.filter_map(|e| e.downcast_ref()).next();
+                return Err(match cause {
+                    // The database is away, not the step wrong.
+                    Some(e) if is_down(e) => down(e.clone()),
+                    _ => Broken::Step(failure),
+                });
             }
-            return Err(Error::journal(e));
-        }
-        self.unstarted = false;
-        self.next += 1;
-        if finish {
-            if let Some(n) = &*self.journal.gc.backend().notifier.borrow() {
-                n.finished(self.id);
+        };
+        let data = Outcome::Done(encoded(&value).map_err(Broken::Run)?).encode();
+        // Sent with the COMMIT, in one round trip.
+        let (run, seq) = (RunId(self.start.run), self.next as i32);
+        let (name, key, owner) = (&*step_name(name), &*self.start.key, journal.owner.get());
+        let step: [&dyn ToSql; 6] = [&run, &seq, &name, &data, &key, &owner];
+        let committed = if self.unstarted {
+            let input = &*self.start.input;
+            let mut params = step.to_vec();
+            params.push(&input);
+            tx.commit_after(journal.tables().start_and_step(), &params)
+                .await
+        } else {
+            tx.commit_after(journal.tables().step(), &step).await
+        };
+        let Err(e) = committed else {
+            return Ok(value);
+        };
+        // What the commit itself found wrong: a place that is taken, a
+        // workflow that is not this worker's any more (it has no `run` then),
+        // a constraint of the application's that was deferred to the commit,
+        // or a conflict of a serializable transaction.
+        let constraint = e.db().and_then(|e| e.constraint()).unwrap_or_default();
+        let table = e.db().and_then(|e| e.table()).unwrap_or_default();
+        let not_ours = e.server_code() == Some("23502") && table == STEPS;
+        Err(
+            if not_ours || constraint.strip_suffix("_pkey") == Some(STEPS) {
+                Broken::Run(Error::conflict(&self.start.key, self.next))
+            } else if constraint.strip_suffix("_pkey") == Some(WORKFLOWS) {
+                Broken::Run(Error::already_started(&self.start.key))
+            } else if e.server_code().is_some() && !is_down(&e) {
+                Broken::Step(e.into())
+            } else {
+                down(e)
+            },
+        )
+    }
+}
+
+/// Why a transactional step's attempt recorded nothing.
+enum Broken {
+    /// The step failed, and may be tried again.
+    Step(Failure),
+    /// This execution cannot go on.
+    Run(Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a plan would do with an array whose length it sees shows with
+    /// large batches only, and then in one run of several (see [`unseen`]).
+    #[test]
+    fn the_planner_sees_no_array_it_finds_rows_by() {
+        let tables = Tables::of("s");
+        // The starts find no rows, they only insert.
+        for parts in (0..16).filter(|parts| parts & STARTS == 0 && *parts != 0) {
+            let sql = tables.write(parts);
+            assert!(sql.contains("$1"), "{sql}");
+            for (at, _) in sql.match_indices('$') {
+                assert!(sql[..at].ends_with("(SELECT "), "at {at} of {sql}");
             }
-            crate::wait::wake_waiters(Some(self.id));
         }
-        Ok(value)
+    }
+
+    /// PostgreSQL refuses a statement of 1 GiB: no statement grows past what
+    /// it may, and nothing is left out or out of order.
+    #[test]
+    fn a_batch_is_split_by_count_and_by_size() {
+        let split = |sizes: &[usize]| -> Vec<Vec<usize>> {
+            let split = chunks((0..sizes.len()).collect(), |i| sizes[i]);
+            let whole: Vec<usize> = split.concat();
+            assert_eq!(whole, (0..sizes.len()).collect::<Vec<_>>());
+            split
+        };
+        const M: usize = 1 << 20;
+        assert_eq!(split(&[8 * M, 8 * M, 1]).len(), 2);
+        assert_eq!(split(&[1, 300 * M, 300 * M, 1]).len(), 4);
+        assert_eq!(split(&[300 * M]).len(), 1);
+        let by_count = split(&[0; 2500]);
+        assert_eq!(
+            by_count.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1000, 1000, 500]
+        );
+        assert!(split(&[]).is_empty());
     }
 }
