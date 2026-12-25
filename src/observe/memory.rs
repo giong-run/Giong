@@ -331,6 +331,10 @@ struct Reading {
     limit: u64,
     used: u64,
     pressure: f32,
+    /// More is used than at the last reading.
+    rising: bool,
+    /// The largest burst of growth seen lately ([`Growth::read`]), in bytes.
+    burst: f64,
 }
 
 impl Reading {
@@ -343,16 +347,14 @@ impl Reading {
     }
 }
 
-/// The stage, and what it takes to move on from it.
+/// How what is used grows: of the cgroup and of the process itself apart,
+/// since going from the one to the other is no growth.
 #[derive(Debug)]
-struct Ladder {
-    stage: MemoryStage,
+struct Growth {
+    /// The limit the use counts against, and the cgroup that sets it.
+    of: (u64, usize),
     /// Use at the last reading.
     last_used: u64,
-    /// The limit at the last reading.
-    last_limit: u64,
-    /// When the stage last changed.
-    since: Option<Instant>,
     /// The readings of the last [`BURST_WINDOW`], oldest first.
     recent: VecDeque<(Instant, u64)>,
     /// The largest growth of use seen within [`BURST_WINDOW`], in bytes,
@@ -362,13 +364,11 @@ struct Ladder {
     burst_at: Option<Instant>,
 }
 
-impl Default for Ladder {
+impl Default for Growth {
     fn default() -> Self {
         Self {
-            stage: MemoryStage::Normal,
+            of: (0, 0),
             last_used: 0,
-            last_limit: 0,
-            since: None,
             recent: VecDeque::with_capacity(64),
             burst: 0.0,
             burst_at: None,
@@ -376,57 +376,22 @@ impl Default for Ladder {
     }
 }
 
-impl Ladder {
-    /// The stage for reading `r`, taken at `now`: up at once, down by one
-    /// stage at a time and only once the stage has held [`DWELL`], and only
-    /// as far as a reading with [`MARGIN`] less left would allow.
-    ///
-    /// What counts as left is what is left less twice the largest burst of
-    /// growth seen lately (see [`burst`](Self::burst)): work admitted in the
-    /// instant before a reading, each piece taking a large share of the
-    /// limit, is past a fixed threshold before any reading sees it, so the
-    /// thresholds move back by what such an instant has taken before.
-    fn step(&mut self, r: &Reading, now: Instant) -> MemoryStage {
+impl Growth {
+    /// Takes in that `used` counts against the limit `of` at `now`. Returns
+    /// whether that is more than at the last reading, and the burst: the
+    /// largest growth of use within [`BURST_WINDOW`] seen lately, halving
+    /// every [`BURST_HALF_LIFE`].
+    fn read(&mut self, of: (u64, usize), used: u64, now: Instant) -> (bool, f64) {
         // What counts as used changes with the limit, without any growth:
         // it may be another cgroup's use now, or include the page cache
         // that counted as free nearer to the limit.
-        if r.limit != self.last_limit {
-            self.last_limit = r.limit;
-            self.last_used = r.used;
+        if self.of != of {
+            self.of = of;
+            self.last_used = used;
             self.recent.clear();
         }
-        let rising = r.used > self.last_used;
-        self.last_used = r.used;
-        let burst = self.burst(r.used, now);
-        let left = if r.limit == 0 {
-            0.0
-        } else {
-            (r.limit.saturating_sub(r.used) as f64 - BURST_HEADROOM * burst) / r.limit as f64
-        };
-        let real = r.left_share();
-        let raw = classify(left, real, r.pressure, rising);
-        let next = if raw >= self.stage {
-            raw
-        } else if self
-            .since
-            .is_some_and(|t| now.saturating_duration_since(t) < DWELL)
-        {
-            self.stage
-        } else {
-            let relaxed = classify(left - MARGIN, real - MARGIN, r.pressure * 2.0, rising).max(raw);
-            relaxed.max(below(self.stage)).min(self.stage)
-        };
-        if next != self.stage {
-            self.stage = next;
-            self.since = Some(now);
-        }
-        self.stage
-    }
-
-    /// Takes in a reading of `used` at `now` and returns the burst: the
-    /// largest growth of use within [`BURST_WINDOW`] seen lately, halving
-    /// every [`BURST_HALF_LIFE`].
-    fn burst(&mut self, used: u64, now: Instant) -> f64 {
+        let rising = used > self.last_used;
+        self.last_used = used;
         while self
             .recent
             .front()
@@ -446,7 +411,62 @@ impl Ladder {
         }
         self.burst_at = Some(now);
         self.burst = self.burst.max(growth);
-        self.burst
+        (rising, self.burst)
+    }
+}
+
+/// The stage, and what it takes to move on from it.
+#[derive(Debug)]
+struct Ladder {
+    stage: MemoryStage,
+    /// When the stage last changed.
+    since: Option<Instant>,
+}
+
+impl Default for Ladder {
+    fn default() -> Self {
+        Self {
+            stage: MemoryStage::Normal,
+            since: None,
+        }
+    }
+}
+
+impl Ladder {
+    /// The stage for reading `r`, taken at `now`: up at once, down by one
+    /// stage at a time and only once the stage has held [`DWELL`], and only
+    /// as far as a reading with [`MARGIN`] less left would allow.
+    ///
+    /// What counts as left is what is left less twice the largest burst of
+    /// growth seen lately (see [`Growth::read`]): work admitted in the
+    /// instant before a reading, each piece taking a large share of the
+    /// limit, is past a fixed threshold before any reading sees it, so the
+    /// thresholds move back by what such an instant has taken before.
+    fn step(&mut self, r: &Reading, now: Instant) -> MemoryStage {
+        let left = if r.limit == 0 {
+            0.0
+        } else {
+            (r.limit.saturating_sub(r.used) as f64 - BURST_HEADROOM * r.burst) / r.limit as f64
+        };
+        let real = r.left_share();
+        let raw = classify(left, real, r.pressure, r.rising);
+        let next = if raw >= self.stage {
+            raw
+        } else if self
+            .since
+            .is_some_and(|t| now.saturating_duration_since(t) < DWELL)
+        {
+            self.stage
+        } else {
+            let relaxed =
+                classify(left - MARGIN, real - MARGIN, r.pressure * 2.0, r.rising).max(raw);
+            relaxed.max(below(self.stage)).min(self.stage)
+        };
+        if next != self.stage {
+            self.stage = next;
+            self.since = Some(now);
+        }
+        self.stage
     }
 }
 
@@ -619,16 +639,15 @@ impl Cgroups {
         }
     }
 
-    /// The smallest limit when they were last read and the cgroup that sets
-    /// it (the innermost of equals); `None` if none of them has one.
-    fn bound(&self) -> Option<(u64, &Level)> {
-        let limits = self.levels.iter().flat_map(|level| {
+    /// The smallest limit when they were last read and the place in `levels`
+    /// of the cgroup that sets it (the innermost of equals); `None` if none
+    /// of them has one.
+    fn bound(&self) -> Option<(u64, usize)> {
+        let limits = self.levels.iter().enumerate().flat_map(|(at, level)| {
             let files = level.limits.iter();
-            files.map(move |&(_, last)| (last, level))
+            files.map(move |&(_, last)| (last, at))
         });
-        limits
-            .min_by_key(|&(limit, _)| limit)
-            .filter(|&(limit, _)| limit != NONE)
+        limits.min().filter(|&(limit, _)| limit != NONE)
     }
 }
 
@@ -673,6 +692,8 @@ pub(crate) struct Sources {
     /// PSI of the machine, for a cgroup without one.
     #[cfg(target_os = "linux")]
     pressure: Option<File>,
+    cgroup_growth: Growth,
+    own_growth: Growth,
     buf: Vec<u8>,
 }
 
@@ -698,6 +719,8 @@ impl Sources {
             statm: (bytes != 0)
                 .then(|| File::open("/proc/self/statm").ok())
                 .flatten(),
+            cgroup_growth: Growth::default(),
+            own_growth: Growth::default(),
             buf: Vec::with_capacity(8 * 1024),
         })
     }
@@ -708,17 +731,23 @@ impl Sources {
     fn read(&mut self, now: Instant) -> Option<Reading> {
         self.cgroup.follow(now, &mut self.buf);
         let pressure = self.pressure().unwrap_or(0.0);
-        let cgroup = self.cgroup_used().map(|(limit, used)| Reading {
-            limit,
-            used,
-            pressure,
-        });
-        let own = match self.explicit {
-            Some(limit) => self.own_used().map(|used| Reading {
+        let reading = |growth: &mut Growth, limit, at, used| {
+            let (rising, burst) = growth.read((limit, at), used, now);
+            Reading {
                 limit,
                 used,
                 pressure,
-            }),
+                rising,
+                burst,
+            }
+        };
+        let cgroup = self
+            .cgroup_used()
+            .map(|(limit, at, used)| reading(&mut self.cgroup_growth, limit, at, used));
+        let own = match self.explicit {
+            Some(limit) => self
+                .own_used()
+                .map(|used| reading(&mut self.own_growth, limit, 0, used)),
             None => None,
         };
         match (cgroup, own) {
@@ -734,14 +763,18 @@ impl Sources {
                     limit: NONE,
                     used: 0,
                     pressure,
+                    rising: false,
+                    burst: 0.0,
                 })
             }
             (a, b) => a.or(b),
         }
     }
 
-    fn cgroup_used(&mut self) -> Option<(u64, u64)> {
-        let (limit, cg) = self.cgroup.bound()?;
+    /// The cgroup's limit, which cgroup sets it, and what that one uses.
+    fn cgroup_used(&mut self) -> Option<(u64, usize, u64)> {
+        let (limit, at) = self.cgroup.bound()?;
+        let cg = &self.cgroup.levels[at];
         let usage = read_all(&cg.usage, &mut self.buf).ok()?;
         let usage: u64 = std::str::from_utf8(usage).ok()?.trim().parse().ok()?;
         let reclaimable = match cg.stat.as_ref() {
@@ -755,12 +788,13 @@ impl Sources {
             }
             None => 0,
         };
-        Some((limit, usage.saturating_sub(reclaimable)))
+        Some((limit, at, usage.saturating_sub(reclaimable)))
     }
 
     #[cfg(target_os = "linux")]
     fn pressure(&mut self) -> Option<f32> {
-        let cgroup = self.cgroup.bound().and_then(|(_, cg)| cg.pressure.as_ref());
+        let bound = self.cgroup.bound();
+        let cgroup = bound.and_then(|(_, at)| self.cgroup.levels[at].pressure.as_ref());
         let text = read_all(cgroup.or(self.pressure.as_ref())?, &mut self.buf).ok()?;
         some_avg10(std::str::from_utf8(text).ok()?)
     }
@@ -932,9 +966,29 @@ mod win {
 mod tests {
     use super::*;
 
+    /// A ladder that goes by the growth of the readings it is given.
+    #[derive(Default)]
+    struct Steps {
+        growth: Growth,
+        ladder: Ladder,
+    }
+
+    impl Steps {
+        fn step(&mut self, r: &Reading, now: Instant) -> MemoryStage {
+            let (rising, burst) = self.growth.read((r.limit, 0), r.used, now);
+            let r = Reading {
+                rising,
+                burst,
+                ..*r
+            };
+            self.ladder.step(&r, now)
+        }
+    }
+
     /// Steps `l` with readings a second apart, past every dwell.
-    fn step(l: &mut Ladder, r: &Reading) -> MemoryStage {
+    fn step(l: &mut Steps, r: &Reading) -> MemoryStage {
         let now = l
+            .growth
             .burst_at
             .map_or_else(Instant::now, |t| t + Duration::from_secs(1));
         l.step(r, now)
@@ -945,12 +999,14 @@ mod tests {
             limit,
             used,
             pressure,
+            rising: false,
+            burst: 0.0,
         }
     }
 
     #[test]
     fn the_stages_follow_the_share_left() {
-        let mut l = Ladder::default();
+        let mut l = Steps::default();
         assert_eq!(step(&mut l, &reading(100, 50, 0.0)), MemoryStage::Normal);
         assert_eq!(step(&mut l, &reading(100, 81, 0.0)), MemoryStage::GiveBack);
         assert_eq!(step(&mut l, &reading(100, 91, 0.0)), MemoryStage::Pause);
@@ -962,7 +1018,7 @@ mod tests {
 
     #[test]
     fn a_stage_is_left_only_with_a_margin() {
-        let mut l = Ladder::default();
+        let mut l = Steps::default();
         assert_eq!(step(&mut l, &reading(1000, 950, 0.0)), MemoryStage::Refuse);
         // 6% left: above the 5% to enter, below 7% to leave.
         assert_eq!(step(&mut l, &reading(1000, 940, 0.0)), MemoryStage::Refuse);
@@ -977,7 +1033,7 @@ mod tests {
 
     #[test]
     fn a_stage_holds_for_its_dwell_before_going_down() {
-        let mut l = Ladder::default();
+        let mut l = Steps::default();
         let t = Instant::now();
         assert_eq!(l.step(&reading(100, 96, 0.0), t), MemoryStage::Refuse);
         let freed = reading(100, 10, 0.0);
@@ -995,7 +1051,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_growth_moves_the_thresholds_back() {
-        let mut l = Ladder::default();
+        let mut l = Steps::default();
         let t = Instant::now();
         let ms = Duration::from_millis(1);
         assert_eq!(l.step(&reading(1000, 500, 0.0), t), MemoryStage::Normal);
@@ -1010,7 +1066,7 @@ mod tests {
             MemoryStage::GiveBack
         );
         // Steady growth of the same size over a second is no burst.
-        let mut steady = Ladder::default();
+        let mut steady = Steps::default();
         for i in 0..=100 {
             let at = t + Duration::from_millis(i * 10);
             assert_eq!(
@@ -1025,7 +1081,7 @@ mod tests {
 
     #[test]
     fn pressure_alone_gives_memory_back() {
-        let mut l = Ladder::default();
+        let mut l = Steps::default();
         assert_eq!(step(&mut l, &reading(100, 10, 12.5)), MemoryStage::GiveBack);
         // Back under half the threshold to leave.
         assert_eq!(step(&mut l, &reading(100, 10, 7.0)), MemoryStage::GiveBack);
@@ -1069,6 +1125,23 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(file), text).unwrap();
         }
+
+        /// What the memory thread reads, with these cgroups and without the
+        /// machine's pressure, for a process whose `/proc/self/cgroup` reads
+        /// `own`.
+        fn sources(&self, explicit: Option<u64>, own: &str) -> Sources {
+            Sources {
+                explicit,
+                cgroup: Cgroups::open(&self.0, own),
+                #[cfg(target_os = "linux")]
+                statm: File::open("/proc/self/statm").ok(),
+                #[cfg(target_os = "linux")]
+                pressure: None,
+                cgroup_growth: Growth::default(),
+                own_growth: Growth::default(),
+                buf: Vec::new(),
+            }
+        }
     }
 
     impl Drop for Root {
@@ -1082,7 +1155,8 @@ mod tests {
         let root = Root::new("memlimit");
         let bound = |own: &str| {
             let cgroups = Cgroups::open(&root.0, own);
-            cgroups.bound().map(|(limit, level)| (limit, level.v2))
+            let bound = cgroups.bound();
+            bound.map(|(limit, at)| (limit, cgroups.levels[at].v2))
         };
         root.write("system.slice", "memory.max", "1073741824\n");
         root.write("system.slice", "memory.current", "0\n");
@@ -1119,15 +1193,7 @@ mod tests {
         root.write("pod", "memory.current", &mib(300));
         root.write("pod/app", "memory.max", &mib(512));
         root.write("pod/app", "memory.current", &mib(245));
-        let mut sources = Sources {
-            explicit: None,
-            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
-            #[cfg(target_os = "linux")]
-            statm: None,
-            #[cfg(target_os = "linux")]
-            pressure: None,
-            buf: Vec::new(),
-        };
+        let mut sources = root.sources(None, "0::/pod/app\n");
         let mut ladder = Ladder::default();
         let mut now = Instant::now();
         let mut later = |time: Duration| {
@@ -1176,13 +1242,7 @@ mod tests {
         let root = Root::new("memlimit-given");
         root.write("app", "memory.max", "max\n");
         root.write("app", "memory.current", &(96u64 << 20).to_string());
-        let mut sources = Sources {
-            explicit: Some(1 << 40),
-            cgroup: Cgroups::open(&root.0, "0::/app\n"),
-            statm: File::open("/proc/self/statm").ok(),
-            pressure: None,
-            buf: Vec::new(),
-        };
+        let mut sources = root.sources(Some(1 << 40), "0::/app\n");
         let now = Instant::now();
         assert_eq!(sources.read(now).unwrap().limit, 1 << 40);
         // A cgroup limit set later counts too, if it leaves less.
@@ -1195,36 +1255,30 @@ mod tests {
     }
 
     /// Raising one cgroup's limit until another one of the path counts is no
-    /// growth of use: half of the limit is left, so nothing is held back.
-    #[cfg(target_os = "linux")]
+    /// growth of use, though that one's limit is the same: 41% of it is left,
+    /// so nothing is held back.
     #[test]
     fn another_cgroup_s_use_is_no_burst() {
         let root = Root::new("memlimit-switch");
         let mib = |n: u64| (n << 20).to_string();
-        root.write("pod", "memory.max", &mib(1000));
-        root.write("pod", "memory.current", &mib(500));
+        root.write("pod", "memory.max", &mib(512));
+        root.write("pod", "memory.current", &mib(300));
         root.write("pod/app", "memory.max", &mib(512));
-        root.write("pod/app", "memory.current", &mib(300));
-        let mut sources = Sources {
-            explicit: None,
-            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
-            statm: None,
-            pressure: None,
-            buf: Vec::new(),
-        };
+        root.write("pod/app", "memory.current", &mib(200));
+        let mut sources = root.sources(None, "0::/pod/app\n");
         let mut ladder = Ladder::default();
         let start = Instant::now();
-        // 41% left at first: the thread reads every 5 ms.
+        // The thread reads every 5 ms when less than half is left.
         for i in 0..40 {
             if i == 20 {
                 root.write("pod/app", "memory.max", &mib(1024));
             }
             let now = start + CLOSE * i;
             let reading = sources.read(now).unwrap();
+            assert_eq!(reading.used, if i < 20 { 200 << 20 } else { 300 << 20 });
             let stage = ladder.step(&reading, now);
             assert_eq!(stage, MemoryStage::Normal, "{reading:?}");
         }
-        assert_eq!(sources.cgroup.bound().unwrap().0, 1000 << 20);
     }
 
     /// Every kind of limit file is read again, not only `memory.max`.
@@ -1263,17 +1317,12 @@ mod tests {
         let root = Root::new("memlimit-unread");
         root.write("app", "memory.max", "268435456\n");
         root.write("app", "memory.current", "");
-        let mut sources = Sources {
-            explicit: None,
-            cgroup: Cgroups::open(&root.0, "0::/app\n"),
-            statm: None,
-            pressure: None,
-            buf: Vec::new(),
-        };
+        let mut sources = root.sources(None, "0::/app\n");
         let now = Instant::now();
         assert_eq!(sources.read(now), None);
         // Nor is a limit given in bytes gone with the cgroup's.
         sources.explicit = Some(1 << 30);
+        sources.statm = None;
         root.write("app", "memory.max", "max\n");
         assert_eq!(sources.read(now + LIMITS_EVERY), None);
     }
@@ -1292,13 +1341,7 @@ mod tests {
             let psi = format!("some avg10={avg10}.00 avg60=0.00 avg300=0.00 total=1\n");
             root.write(dir, "memory.pressure", &psi);
         }
-        let mut sources = Sources {
-            explicit: None,
-            cgroup: Cgroups::open(&root.0, "0::/pod/app\n"),
-            statm: None,
-            pressure: None,
-            buf: Vec::new(),
-        };
+        let mut sources = root.sources(None, "0::/pod/app\n");
         let now = Instant::now();
         assert_eq!(sources.read(now), Some(reading(100, 80, 1.0)));
         root.write("pod", "memory.max", "95\n");
@@ -1339,14 +1382,8 @@ mod tests {
         let root = Root::new("memlimit-smaller");
         root.write("app", "memory.max", "1073741824\n");
         root.write("app", "memory.current", "0\n");
-        let mut sources = Sources {
-            // One page: less than the process holds.
-            explicit: Some(4096),
-            cgroup: Cgroups::open(&root.0, "0::/app\n"),
-            statm: File::open("/proc/self/statm").ok(),
-            pressure: None,
-            buf: Vec::new(),
-        };
+        // One page: less than the process holds.
+        let mut sources = root.sources(Some(4096), "0::/app\n");
         let now = Instant::now();
         assert_eq!(sources.read(now).unwrap().limit, 4096);
         root.write("app", "memory.max", "536870912\n");
@@ -1363,15 +1400,7 @@ mod tests {
         root.write("app", "memory.current", &mib(510));
         let stat = format!("inactive_file {}\n", mib(210));
         root.write("app", "memory.stat", &stat);
-        let mut sources = Sources {
-            explicit: None,
-            cgroup: Cgroups::open(&root.0, "0::/app\n"),
-            #[cfg(target_os = "linux")]
-            statm: None,
-            #[cfg(target_os = "linux")]
-            pressure: None,
-            buf: Vec::new(),
-        };
+        let mut sources = root.sources(None, "0::/app\n");
         let mut ladder = Ladder::default();
         let start = Instant::now();
         for i in 0..40 {
@@ -1384,6 +1413,57 @@ mod tests {
             let stage = ladder.step(&reading, now);
             assert_eq!(stage, MemoryStage::Normal, "{reading:?}");
         }
+    }
+
+    /// The process's own use and the cgroup's, each against its limit, can
+    /// leave the smaller share in turns. That is no growth, and the growth
+    /// there is still counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_limits_that_take_turns_are_no_burst_and_hide_none() {
+        const OWN: u64 = 250_000;
+        const CGROUP: u64 = 256_000;
+        let root = Root::new("memlimit-turns");
+        let page = page_size();
+        // `share` of each limit is used, a little more of the one or of the
+        // other.
+        let hold = |i: u32, share: f64| {
+            let more = if i % 2 == 0 { 0.0001 } else { -0.0001 };
+            let own = (OWN as f64 * (share + more)) as u64;
+            let cgroup = (CGROUP as f64 * (share - more)) as u64;
+            root.write("", "statm", &format!("0 {own} 0 0 0 0 0\n"));
+            root.write("app", "memory.current", &(cgroup * page).to_string());
+        };
+        root.write("app", "memory.max", &(CGROUP * page).to_string());
+        hold(0, 0.78);
+        // One reading a millisecond, as near the limit.
+        let run = |share: &dyn Fn(u32) -> f64| {
+            let mut sources = root.sources(Some(OWN * page), "0::/app\n");
+            sources.statm = File::open(root.0.join("statm")).ok();
+            let mut ladder = Ladder::default();
+            let mut burst = 0.0;
+            let start = Instant::now();
+            let stages = (0..60).map(|i| {
+                hold(i, share(i));
+                let now = start + EDGE * i;
+                let reading = sources.read(now).unwrap();
+                let limit = if i % 2 == 0 { OWN } else { CGROUP };
+                assert_eq!(reading.limit, limit * page);
+                burst = reading.burst;
+                ladder.step(&reading, now)
+            });
+            let highest = stages.max().unwrap();
+            (highest, burst / page as f64)
+        };
+        // 22% left all the time: a burst of the difference between the two
+        // would hold work back.
+        let (highest, burst) = run(&|_| 0.78);
+        assert_eq!(highest, MemoryStage::Normal);
+        assert!(burst < 100.0, "{burst} pages");
+        // From 3% left to 0.35%.
+        let (highest, burst) = run(&|i| 0.97 + 0.0265 * f64::from(i) / 59.0);
+        assert_eq!(highest, MemoryStage::Cut);
+        assert!((2000.0..2600.0).contains(&burst), "{burst} pages");
     }
 
     #[test]
