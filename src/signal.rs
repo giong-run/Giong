@@ -219,6 +219,7 @@ fn start_thread() -> io::Result<()> {
 /// The signal thread: wakes the listeners of each signal the handler reports.
 fn dispatch(read_fd: i32) {
     let mut buf = [0u8; 64];
+    let mut seen = [0u64; SIGNALS];
     loop {
         // SAFETY: a valid buffer; the descriptor is ours for good.
         let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -228,10 +229,18 @@ fn dispatch(read_fd: i32) {
             }
             return;
         }
-        let got = &buf[..n as usize];
+        // By the counts, not by the bytes: a signal that finds the pipe full
+        // of another's bytes leaves none of its own. Its count went up
+        // before it tried, and the bytes that filled the pipe are still to
+        // be read then, so a look after one of those reads sees it.
+        let mut came = [false; SIGNALS];
+        for (signal, count) in COUNTS.iter().enumerate() {
+            let now = count.load(Ordering::SeqCst);
+            came[signal] = mem::replace(&mut seen[signal], now) != now;
+        }
         let wakers: Vec<Waker> = lock(&registry().listeners)
             .iter()
-            .filter(|l| got.contains(&(l.signal as u8)))
+            .filter(|l| came[l.signal as usize])
             .filter_map(|l| lock(&l.waker).take())
             .collect();
         for waker in wakers {
@@ -375,5 +384,64 @@ impl std::fmt::Debug for Signals {
         f.debug_struct("Signals")
             .field("signal", &self.shared.signal)
             .finish()
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    struct Count(AtomicUsize);
+
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The bytes waiting in the pipe that ends at the dispatcher.
+    fn queued(fd: i32) -> i32 {
+        let mut n: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one int.
+        assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) }, 0);
+        n
+    }
+
+    /// A storm of one signal fills the pipe while the dispatcher is busy:
+    /// another signal's byte then finds no room, and its listener must be
+    /// woken all the same.
+    #[test]
+    fn a_signal_whose_byte_finds_the_pipe_full_wakes_its_listener() {
+        let _storm = listen(SignalKind::WINDOW_CHANGE).unwrap();
+        let mut rare = listen(SignalKind::USER2).unwrap();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        assert!(rare
+            .poll_recv(&mut Context::from_waker(&waker))
+            .is_pending());
+        let fd = WAKE_FD.load(Ordering::SeqCst);
+        let byte = [libc::SIGWINCH as u8];
+        // SAFETY: writes one byte to the pipe, as the handler does.
+        let put = || unsafe { libc::write(fd, byte.as_ptr().cast(), 1) } == 1;
+        let limit = Instant::now() + Duration::from_secs(60);
+        {
+            // The dispatcher takes one read's worth and waits here.
+            let _busy = lock(&registry().listeners);
+            assert!(put());
+            while queued(fd) != 0 {
+                assert!(Instant::now() < limit, "the dispatcher does not read");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while put() {}
+            // SAFETY: sends a signal to this thread, which has a handler.
+            assert_eq!(unsafe { libc::raise(libc::SIGUSR2) }, 0);
+        }
+        while count.0.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < limit, "the listener was never woken");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rare.poll_recv(&mut Context::from_waker(&waker)).is_ready());
     }
 }
