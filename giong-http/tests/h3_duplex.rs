@@ -271,6 +271,28 @@ fn the_response_is_read_while_the_request_is_written() {
     });
 }
 
+/// A server may speak first: its head comes before anything of the body was
+/// given to the connection, and the body goes out after it all the same.
+#[test]
+fn a_body_begun_after_the_head_of_the_response_is_sent() {
+    run(|| async {
+        let (base, client) = serve(App::default());
+        let (request, body) = client.post(&format!("{base}/shout")).streamed_body();
+        let mut response = timeout(Duration::from_secs(5), request.send_streaming())
+            .await
+            .expect("the response before the request's body")
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        for word in ["first", "second"] {
+            body.send(word).await.unwrap();
+            let piece = response.chunk().await.unwrap().unwrap();
+            assert_eq!(piece, word.to_ascii_uppercase().as_bytes());
+        }
+        drop(body);
+        assert_eq!(read_all(&mut response).await, b"");
+    });
+}
+
 #[test]
 fn an_aborted_request_body_cancels_the_request() {
     run(|| async {

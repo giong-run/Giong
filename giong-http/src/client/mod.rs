@@ -1534,13 +1534,14 @@ impl Client {
             };
             let answered = response.await;
             // Whether the request can be sent again: always without a
-            // streamed body, with one only if nothing was taken from it.
+            // streamed body, with one only if nothing was taken from it. One
+            // that was answered goes on sending its body, begun or not.
             let resend = match &body {
-                None => true,
-                Some(body) => {
+                Some(body) if answered.is_err() => {
                     *source = body.unused();
                     source.is_some()
                 }
+                _ => true,
             };
             match answered {
                 // 425 Too Early: the server will take the request once the
