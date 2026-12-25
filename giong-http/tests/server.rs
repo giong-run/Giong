@@ -1201,6 +1201,55 @@ fn at_the_connection_limit_new_clients_wait_their_turn() {
     }
 }
 
+/// The connection asked to make room may have received a request in that
+/// moment: while it serves that one, however long, another idle connection
+/// makes room.
+#[cfg(unix)]
+#[test]
+fn at_the_connection_limit_a_request_that_comes_late_keeps_no_room_from_others() {
+    static BLOCKED: AtomicBool = AtomicBool::new(false);
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    let server = TestServer::start(
+        Server::new().max_connections(2),
+        |req: Request| async move {
+            match req.path() {
+                // The worker sees nothing of what comes meanwhile.
+                "/block" => {
+                    BLOCKED.store(true, Ordering::SeqCst);
+                    while !GO_ON.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                "/long" => {
+                    while !RELEASED.load(Ordering::SeqCst) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                _ => {}
+            }
+            Response::text("done")
+        },
+    );
+    let mut first = server.client();
+    first.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(first.reply().status, 200);
+    let mut other = server.client();
+    other.send("GET /block HTTP/1.1\r\nHost: t\r\n\r\n");
+    while !BLOCKED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The new client is there first, then the request.
+    let mut new = server.client();
+    new.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    first.send("GET /long HTTP/1.1\r\nHost: t\r\n\r\n");
+    GO_ON.store(true, Ordering::SeqCst);
+    assert_eq!(other.reply().status, 200);
+    assert_eq!(new.reply().status, 200);
+    RELEASED.store(true, Ordering::SeqCst);
+    assert_eq!(first.reply().status, 200);
+}
+
 #[cfg(unix)]
 #[test]
 fn at_the_connection_limit_a_connection_mid_request_keeps_its_place() {

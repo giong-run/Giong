@@ -4,6 +4,8 @@
 //! `child_generation` with the listening socket passed as systemd does.
 #![cfg(all(feature = "unstable-handoff", feature = "tls", target_os = "linux"))]
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -44,6 +46,10 @@ async fn answer(req: Request) -> Response {
     if req.path() == "/slow" {
         giong::time::sleep(SLOW).await;
     }
+    if req.path() == "/worker" {
+        let (pid, worker) = (std::process::id(), giong::worker_id());
+        return Response::new(200).body(format!("pid {pid} worker {worker}"));
+    }
     Response::new(200).body(format!("pid {}", std::process::id()))
 }
 
@@ -66,24 +72,43 @@ fn child_generation() {
     let dir = PathBuf::from(dir);
     let tls = std::env::var_os("GIONG_HANDOFF_TEST_TLS").is_some();
     let sockets = Arc::new(giong::net::activated_sockets().unwrap());
+    let workers = std::env::var("GIONG_HANDOFF_TEST_WORKERS").map_or(1, |w| w.parse().unwrap());
     giong::Builder::new()
-        .workers(1)
+        .workers(workers)
         .shutdown_on_signals(true)
         .build()
         .unwrap()
-        .run(move |_| {
+        .run(move |worker| {
             let (sockets, dir) = (sockets.clone(), dir.clone());
             async move {
                 let listener = sockets[0].tcp_listener().unwrap();
                 let server = server(&dir.join("handoff.sock"));
+                let serving = dir.join(format!("serving-{}-{worker}", std::process::id()));
                 if tls {
-                    server.serve_tls(listener, acceptor(&dir), answer).await;
+                    let serve = server.serve_tls(listener, acceptor(&dir), answer);
+                    tell_once_polled(serve, &serving).await;
                 } else {
-                    server.serve(listener, answer).await;
+                    tell_once_polled(server.serve(listener, answer), &serving).await;
                 }
             }
         })
         .unwrap();
+}
+
+/// Runs `serve`, and makes the file `serving` once it has been polled: this
+/// worker's accept loop runs, and takes connections over.
+async fn tell_once_polled(serve: impl Future<Output = ()>, serving: &Path) {
+    let mut serve = std::pin::pin!(serve);
+    let mut told = false;
+    std::future::poll_fn(|cx| {
+        let polled = serve.as_mut().poll(cx);
+        if !told {
+            told = true;
+            std::fs::write(serving, "").unwrap();
+        }
+        polled
+    })
+    .await
 }
 
 struct Setup {
@@ -115,9 +140,14 @@ fn inode(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.ino())
 }
 
-/// Starts the new generation with the listening socket, and waits until it
-/// has bound the hand-over path.
+/// Starts the new generation, of one worker, with the listening socket, and
+/// waits until it has bound the hand-over path.
 fn start_child(s: &Setup, tls: bool) -> Child {
+    start_child_with(s, tls, 1)
+}
+
+/// As [`start_child`], with this many workers, all of them serving.
+fn start_child_with(s: &Setup, tls: bool, workers: usize) -> Child {
     let sock = s.dir.join("handoff.sock");
     let before = inode(&sock);
     // SAFETY: plain system call on a descriptor this process owns.
@@ -128,6 +158,7 @@ fn start_child(s: &Setup, tls: bool) -> Child {
         .arg("LISTEN_PID=$$ exec \"$0\" --exact child_generation --ignored --nocapture")
         .arg(std::env::current_exe().unwrap())
         .env("LISTEN_FDS", "1")
+        .env("GIONG_HANDOFF_TEST_WORKERS", workers.to_string())
         .env("GIONG_HANDOFF_TEST_DIR", &s.dir);
     if tls {
         cmd.env("GIONG_HANDOFF_TEST_TLS", "1");
@@ -145,7 +176,11 @@ fn start_child(s: &Setup, tls: bool) -> Child {
     // SAFETY: closes this process's duplicate.
     unsafe { libc::close(fd) };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while inode(&sock) == before {
+    let serving = |worker| {
+        let name = format!("serving-{}-{worker}", child.id());
+        s.dir.join(name).exists()
+    };
+    while inode(&sock) == before || !(0..workers).all(serving) {
         assert!(
             Instant::now() < deadline,
             "the new generation did not start"
@@ -153,6 +188,25 @@ fn start_child(s: &Setup, tls: bool) -> Child {
         std::thread::sleep(Duration::from_millis(5));
     }
     child
+}
+
+/// A generation that a failed test does not leave behind.
+struct Generation(Child);
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Generation {
+    /// Shuts it down and waits until it has handed its connections over.
+    fn stop(mut self) {
+        // SAFETY: plain system call.
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        assert!(self.0.wait().unwrap().success());
+    }
 }
 
 fn stop(mut child: Child) {
@@ -536,4 +590,63 @@ fn an_upgraded_websocket_closes_with_going_away_and_is_not_handed_over() {
     assert_eq!(pid_of(&read_response(&mut idle).unwrap()), child.id());
     stop(child);
     let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// Connections are spread over the workers of the process that takes them,
+/// whichever of its workers the old one's reached: over several deploys, to
+/// more workers and to fewer. All used to go to one worker, and stay there.
+fn handed_connections_spread(name: &str, tls: bool) {
+    trait Client: Read + Write {}
+    impl<T: Read + Write> Client for T {}
+    const CONNECTIONS: usize = 64;
+    let s = setup(name);
+    let addr = s.listener.local_addr().unwrap();
+    let mut old = Generation(start_child_with(&s, tls, 4));
+    let mut clients: Vec<Box<dyn Client>> = (0..CONNECTIONS)
+        .map(|_| -> Box<dyn Client> {
+            if tls {
+                return Box::new(tls_client(addr, s.roots.clone()));
+            }
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            Box::new(c)
+        })
+        .collect();
+    // The process `pid` answers every connection: how many on each worker.
+    let mut ask = |pid: u32| {
+        let mut on = BTreeMap::<usize, usize>::new();
+        for c in &mut clients {
+            c.write_all(b"GET /worker HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                .unwrap();
+            let body = read_response(c).unwrap();
+            let (by, worker) = body.split_once(" worker ").unwrap();
+            assert_eq!(pid_of(by), pid);
+            *on.entry(worker.parse().unwrap()).or_default() += 1;
+        }
+        on
+    };
+    ask(old.0.id());
+    for workers in [4, 4, 2, 6, 1, 3] {
+        let new = Generation(start_child_with(&s, tls, workers));
+        old.stop();
+        let on = ask(new.0.id());
+        let most = CONNECTIONS.div_ceil(workers) * 3 / 2;
+        assert!(
+            on.len() == workers && on.values().all(|&n| n <= most),
+            "{CONNECTIONS} connections on {workers} workers, at most {most} on each: {on:?}"
+        );
+        old = new;
+    }
+    old.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn handed_connections_spread_over_the_new_process_workers() {
+    handed_connections_spread("spread", false);
+}
+
+#[test]
+fn handed_tls_connections_spread_over_the_new_process_workers() {
+    handed_connections_spread("spread-tls", true);
 }

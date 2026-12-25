@@ -188,7 +188,7 @@ struct Inlet {
     taken: u64,
     /// The trailer fields a body that ended well ended with.
     trailers: Option<Trailers>,
-    reader: Option<Waker>,
+    readers: Waiters,
     writer: Option<Waker>,
 }
 
@@ -233,9 +233,7 @@ impl Pipe {
                 return Poll::Pending;
             }
             inlet.piece = piece.take();
-            if let Some(reader) = inlet.reader.take() {
-                reader.wake();
-            }
+            inlet.readers.wake();
             Poll::Ready(())
         })
         .await
@@ -252,9 +250,7 @@ impl Pipe {
             return Err(piece);
         }
         inlet.piece = Some(piece);
-        if let Some(reader) = inlet.reader.take() {
-            reader.wake();
-        }
+        inlet.readers.wake();
         Ok(())
     }
 
@@ -293,9 +289,7 @@ impl Pipe {
             }
             inlet.end = Some(end);
         }
-        if let Some(reader) = inlet.reader.take() {
-            reader.wake();
-        }
+        inlet.readers.wake();
     }
 }
 
@@ -383,7 +377,7 @@ impl BodyStream {
                 Some(Ok(())) => Poll::Ready(Ok(None)),
                 Some(Err(failure)) => Poll::Ready(Err(failure.into_io())),
                 None => {
-                    inlet.reader = Some(cx.waker().clone());
+                    inlet.readers.add(cx.waker());
                     Poll::Pending
                 }
             }
@@ -465,7 +459,7 @@ struct Outlet {
     end: Option<Result<Option<Trailers>, ()>>,
     /// The connection stopped taking pieces (client gone, `HEAD`, 204).
     closed: bool,
-    sender: Option<Waker>,
+    senders: Waiters,
     receiver: Option<Waker>,
     /// Woken when the connection stops taking pieces: the task waiting in
     /// [`BodySender::closed`], which may not be the one that sends.
@@ -499,9 +493,7 @@ impl StreamBody {
     pub(crate) fn poll_next(&self, waker: &Waker) -> Poll<Next> {
         let mut outlet = self.outlet.borrow_mut();
         if let Some(piece) = outlet.piece.take() {
-            if let Some(sender) = outlet.sender.take() {
-                sender.wake();
-            }
+            outlet.senders.wake();
             return Poll::Ready(Next::Piece(piece));
         }
         match &mut outlet.end {
@@ -512,6 +504,13 @@ impl StreamBody {
                 Poll::Pending
             }
         }
+    }
+
+    /// Whether [`poll_next`](Self::poll_next) would wait: no piece has come
+    /// that was not taken yet, nor the end.
+    pub(crate) fn is_waiting(&self) -> bool {
+        let outlet = self.outlet.borrow();
+        outlet.piece.is_none() && outlet.end.is_none()
     }
 }
 
@@ -526,9 +525,7 @@ impl StreamBody {
         if let Some(piece) = outlet.piece.take() {
             into.extend_from_slice(&piece);
         }
-        if let Some(sender) = outlet.sender.take() {
-            sender.wake();
-        }
+        outlet.senders.wake();
         true
     }
 }
@@ -538,9 +535,7 @@ impl Drop for StreamBody {
         let mut outlet = self.outlet.borrow_mut();
         outlet.closed = true;
         outlet.piece = None;
-        if let Some(sender) = outlet.sender.take() {
-            sender.wake();
-        }
+        outlet.senders.wake();
         if let Some(watcher) = outlet.watcher.take() {
             watcher.wake();
         }
@@ -594,7 +589,7 @@ impl BodySender {
                 return Poll::Ready(Err(not_sent()));
             }
             if outlet.piece.is_some() {
-                outlet.sender = Some(cx.waker().clone());
+                outlet.senders.add(cx.waker());
                 return Poll::Pending;
             }
             outlet.piece = piece.take();
@@ -649,6 +644,10 @@ impl BodySender {
     /// Over HTTP/1.1 a connection that is writing a streamed body does not
     /// read, so a client that goes away is only noticed when the next
     /// piece is written: there, [`send`](Self::send) is what tells.
+    /// Over HTTP/2, a client that closes its connection without resetting
+    /// the stream is noticed after about twice
+    /// [`write_timeout`](crate::Server::write_timeout): until then it may
+    /// have closed its side only, and still read.
     ///
     /// May be awaited in another task than the one that sends, by one task
     /// at a time.
@@ -707,6 +706,39 @@ fn set_waker(slot: &mut Option<Waker>, waker: &Waker) {
     }
 }
 
+/// The tasks that wait for the same thing: one as a rule, but a
+/// [`BodyStream`] can be cloned and a [`BodySender`] shared. All of them are
+/// woken, and those too late for the piece, or the room for one, wait again.
+#[derive(Default)]
+struct Waiters {
+    one: Option<Waker>,
+    /// Those beyond the first.
+    more: Vec<Waker>,
+}
+
+impl Waiters {
+    fn add(&mut self, waker: &Waker) {
+        match &self.one {
+            None => self.one = Some(waker.clone()),
+            Some(one) if one.will_wake(waker) => {}
+            Some(_) => {
+                if !self.more.iter().any(|w| w.will_wake(waker)) {
+                    self.more.push(waker.clone());
+                }
+            }
+        }
+    }
+
+    fn wake(&mut self) {
+        if let Some(one) = self.one.take() {
+            one.wake();
+        }
+        for waker in self.more.drain(..) {
+            waker.wake();
+        }
+    }
+}
+
 /// A connected sender and body.
 pub(crate) fn channel() -> (BodySender, StreamBody) {
     let outlet = Rc::new(RefCell::new(Outlet::default()));
@@ -721,6 +753,62 @@ pub(crate) fn channel() -> (BodySender, StreamBody) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// A [`BodyStream`] can be cloned: each task that reads it is woken, by
+    /// a piece as by the end.
+    #[test]
+    fn everyone_who_reads_a_body_hears_of_its_end() {
+        giong::block_on(async {
+            let pipe = Rc::new(Pipe::new(None));
+            let body = BodyStream::new(pipe.clone());
+            let read = |body: BodyStream| {
+                giong::spawn(async move {
+                    let mut read = 0;
+                    while let Some(piece) = body.chunk().await.unwrap() {
+                        read += piece.len();
+                    }
+                    read
+                })
+            };
+            let readers = [read(body.clone()), read(body.clone()), read(body)];
+            giong::yield_now().await;
+            pipe.put(vec![0; 3]).await;
+            pipe.put(vec![0; 4]).await;
+            pipe.finish(Ok(()));
+            let mut total = 0;
+            for reader in readers {
+                let read = giong::time::timeout(LIMIT, reader).await;
+                total += read.expect("a reader was forgotten").unwrap();
+            }
+            assert_eq!(total, 7);
+        });
+    }
+
+    /// `send` takes `&self`: two tasks that share the sender (events, and a
+    /// heartbeat between them) both go on, and both hear of a client gone.
+    #[test]
+    fn everyone_who_sends_a_body_goes_on() {
+        giong::block_on(async {
+            let (sender, body) = channel();
+            let sender = Rc::new(sender);
+            let send = |sender: Rc<BodySender>| {
+                giong::spawn(async move { while sender.send(vec![1; 10]).await.is_ok() {} })
+            };
+            let senders = [send(sender.clone()), send(sender.clone()), send(sender)];
+            for _ in 0..10 {
+                let next = giong::time::timeout(LIMIT, body.next()).await;
+                assert!(matches!(next, Ok(Next::Piece(_))));
+            }
+            giong::yield_now().await;
+            drop(body);
+            for sender in senders {
+                let done = giong::time::timeout(LIMIT, sender).await;
+                done.expect("a sender was forgotten").unwrap();
+            }
+        });
+    }
 
     /// The fix is a sentence: the message reads "... Fix: <fix>. See <url>".
     #[test]

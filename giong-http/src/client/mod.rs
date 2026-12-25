@@ -1191,6 +1191,7 @@ impl Client {
             if let Some(pool) = weak.upgrade() {
                 match event {
                     h2::Event::StreamClosed => pool::h2_stream_closed(&pool),
+                    h2::Event::MoreStreams => pool::h2_more_streams(&pool),
                     h2::Event::Closed => pool::h2_closed(&pool, id),
                 }
             }
