@@ -1641,6 +1641,34 @@ mod tests {
         assert_eq!(*woken.lock().unwrap(), ["d2", "b"]);
     }
 
+    /// A buffer wakes the tasks that wait wherever it goes back to: into a
+    /// ring, from which their receives take it, or to the spare ones.
+    #[test]
+    fn a_buffer_that_comes_back_wakes_those_that_wait_from_either_place() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let pool = pool(4, 64);
+        assert!(pool.ensure_published(Some(RingId::Whole)));
+        let ring = pool.ring(RingId::Whole);
+        let lent = ring.published.get() as u16;
+        for bid in 0..lent {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        let (spare, _, _) = pool.next_free().unwrap();
+        pool.take_next();
+        for (bid, published) in [(0, 1), (1, 2), (spare, 2)] {
+            let woken = Arc::new(Woken(false.into()));
+            pool.wait(1, &Cell::new(0), &woken.clone().into());
+            pool.release(bid);
+            assert_eq!(ring.published.get(), published);
+            assert!(woken.0.load(Ordering::Relaxed), "buffer {bid}");
+        }
+    }
+
     #[test]
     fn epoll_takes_spare_buffers_and_gets_them_back() {
         let pool = BufPool::new(2, 64).unwrap();

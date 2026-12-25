@@ -6785,6 +6785,72 @@ mod tests {
         }
     }
 
+    /// Polls `wait` once, which has to begin to wait, and drops it.
+    async fn waits<F: std::future::Future>(wait: F) {
+        let mut wait = std::pin::pin!(wait);
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending(), "did not wait");
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// `wait` with a limit no working machine reaches: one that takes longer
+    /// was never woken.
+    async fn woken<F: std::future::Future>(wait: F) -> F::Output {
+        let wait = crate::time::timeout(Duration::from_secs(5), wait);
+        wait.await.expect("nothing woke the task")
+    }
+
+    /// A connected pair of streams, the first of which has received a byte
+    /// with `recv_into`: its receives take a whole buffer each.
+    async fn bulk_stream() -> (crate::net::TcpStream, std::net::TcpStream) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = crate::net::TcpStream::from_std(listener.accept().unwrap().0);
+        peer.write_all(b"!").unwrap();
+        let (got, _) = stream.recv_into(Vec::with_capacity(1)).await;
+        assert_eq!(got.unwrap(), 1);
+        (stream, peer)
+    }
+
+    /// How many stream receives wait in the driver for a whole buffer.
+    fn waiting_for_a_whole_buffer() -> usize {
+        crate::runtime::with_worker(|w| match &*w.driver.borrow() {
+            crate::driver::Driver::Uring(u) => u.starved_recvs.live,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        })
+    }
+
+    /// `recv_into` stops a receive that waits for a whole buffer, which the
+    /// kernel has never seen: no completion says so, the driver does. It
+    /// then needs no buffer of the pool, and neither does it get one.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn recv_into_takes_over_from_a_receive_that_waits_for_a_buffer() {
+        use std::io::Write as _;
+        at_rest_with(4, |_stream, _peer| async move {
+            let (hog, mut hog_peer) = bulk_stream().await;
+            let (stream, mut peer) = bulk_stream().await;
+            let mut held = Vec::new();
+            while crate::runtime::with_worker(|w| {
+                w.driver.borrow().ensure_recv_buffer(RecvKind::Datagram)
+            }) {
+                hog_peer.write_all(b"kept").unwrap();
+                held.push(woken(hog.recv()).await.unwrap());
+            }
+            waits(stream.recv()).await;
+            assert_eq!(waiting_for_a_whole_buffer(), 1);
+            peer.write_all(b"hello").unwrap();
+            let (got, data) = woken(stream.recv_into(Vec::with_capacity(8))).await;
+            assert_eq!((got.unwrap(), &data[..]), (5, &b"hello"[..]));
+            assert_eq!(waiting_for_a_whole_buffer(), 0);
+            drop(held);
+        });
+    }
+
     /// Lets the worker run until no receive of `kind` finds a buffer: from
     /// the turn on in which data nobody reads filled the last one.
     async fn pool_filled(kind: RecvKind) {
@@ -6824,11 +6890,7 @@ mod tests {
             let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let stream = crate::net::TcpStream::from_std(listener.accept().unwrap().0);
             peer.write_all(b"hello").unwrap();
-            let recv = crate::time::timeout(Duration::from_secs(5), stream.recv()).await;
-            assert_eq!(
-                &recv.expect("sleeps with a buffer to be had").unwrap()[..],
-                b"hello"
-            );
+            assert_eq!(&woken(stream.recv()).await.unwrap()[..], b"hello");
             drop(held);
         });
     }
@@ -6846,22 +6908,14 @@ mod tests {
             let held = stalled.recv_from().await.unwrap();
             // The receive that found the ring empty after this one has
             // ended: one more goes in, with the last buffer.
-            {
-                let mut again = std::pin::pin!(stalled.recv_from());
-                std::future::poll_fn(|cx| {
-                    assert!(std::future::Future::poll(again.as_mut(), cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-            }
+            waits(stalled.recv_from()).await;
             peer.send_to(b"unread", to).unwrap();
             pool_filled(RecvKind::Datagram).await;
 
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             peer.send_to(b"hello", socket.local_addr().unwrap())
                 .unwrap();
-            let recv = crate::time::timeout(Duration::from_secs(5), socket.recv_from()).await;
-            let (data, _) = recv.expect("sleeps with a buffer to be had").unwrap();
+            let (data, _) = woken(socket.recv_from()).await.unwrap();
             assert_eq!(&data[..], b"hello");
             drop(held);
         });

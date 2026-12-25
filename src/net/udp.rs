@@ -2047,6 +2047,38 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// The epoll driver takes several datagrams in one system call. Those a
+    /// closed socket did not hand out give their buffers back.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot run the drivers")]
+    fn a_closed_socket_gives_back_the_buffers_of_datagrams_received_ahead() {
+        use super::UdpSocket;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::Epoll)
+            .recv_buffers(64, 2048);
+        run.block_on(async {
+            let free = || crate::runtime::with_worker(|w| w.driver.borrow().pool().free());
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..40 {
+                peer.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+            }
+            // The number asked for at once doubles from one receive to the
+            // next: some are ahead after the third.
+            let mut read = 0;
+            while free() == 64 {
+                assert!(read < 40, "nothing received ahead");
+                drop(socket.recv_from().await.unwrap());
+                read += 1;
+            }
+            drop(socket);
+            assert_eq!(free(), 64);
+        })
+        .unwrap();
+    }
+
     /// Sockets that wait for a receive buffer and are closed before one
     /// comes back leave nothing behind, however long the readers keep the
     /// buffers and however many sockets come and go.
