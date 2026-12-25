@@ -498,6 +498,7 @@ pub fn engines_in(manifest: &str) -> Vec<Engine> {
             !l.starts_with('#')
                 && (l.starts_with(&format!("{krate} "))
                     || l.starts_with(&format!("{krate}="))
+                    || l.starts_with(&format!("{krate}."))
                     || l.contains(&format!("dependencies.{krate}]")))
         });
         if named {
@@ -1188,6 +1189,17 @@ pub struct Migration {
     pub transaction: bool,
 }
 
+impl Migration {
+    /// Whether it has no statement yet, only comments, as `giong db new`
+    /// writes it. It is left for when it has one, as the services leave it:
+    /// recorded now, the SQL written into it later would count as a change.
+    fn is_empty(&self) -> bool {
+        self.sql
+            .lines()
+            .all(|l| l.trim().is_empty() || l.trim().starts_with("--"))
+    }
+}
+
 /// Reads `migrations/` in order. A `.sql` file whose name does not follow
 /// `NNNN_name.sql`, or two files with one version, is an error.
 pub fn read_migrations(dir: &Path) -> Result<Vec<Migration>, Failure> {
@@ -1522,6 +1534,13 @@ fn migrate(r: &Runner, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     let mut applied_now = Vec::new();
     let mut applied_meanwhile = 0;
     for m in &p.pending {
+        if m.is_empty() {
+            rep.line(format!(
+                "migrations/{} has no statement yet: not applied",
+                m.file
+            ));
+            continue;
+        }
         let started = Instant::now();
         let out = r.run(&locked_apply_script(r.engine(), m), None, false)?;
         if !out.ok {
@@ -2374,11 +2393,11 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
 
 /// What a new migration starts with: how it is applied, and what holds for
 /// PostgreSQL unless the project uses only other engines.
-fn migration_header(name: &str, engines: &[Engine]) -> String {
+pub fn migration_header(name: &str, engines: &[Engine]) -> String {
     let mut text = format!(
         "-- {name}\n-- Plain SQL, applied once and in order: by the service when it starts, if \
-         giong new wrote it,\n-- or by giong db migrate. Never edit it once applied: write a new \
-         migration.\n"
+         giong new or giong\n-- add wrote it, or by giong db migrate. Never edit it once applied: \
+         write a new migration.\n"
     );
     if engines.contains(&Engine::Postgres) || !engines.iter().any(|e| e.sql()) {
         text.push_str(
@@ -3048,6 +3067,10 @@ mod tests {
         assert_eq!(
             engines_in("[dependencies.giong-mysql]\nversion = \"1\""),
             [Engine::Mysql]
+        );
+        assert_eq!(
+            engines_in("[dependencies]\ngiong-postgres.workspace = true"),
+            [Engine::Postgres]
         );
         assert!(engines_in("[dependencies]\ngiong-postgres-extra = \"1\"").is_empty());
     }

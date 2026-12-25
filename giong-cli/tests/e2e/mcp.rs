@@ -17,6 +17,7 @@ const NOT_TOOLS: &[&str] = &[
     "help",
     "version",
     "new",
+    "add",
     "ai",
     "test",
     // They serve until stopped (giong-gateway's command).

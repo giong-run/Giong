@@ -4882,7 +4882,7 @@ The command line names a command `giong` does not have, a flag the command does 
 "#),
     (5001, r#"# GIONG-E5001: no Cargo project here
 
-Raised by the `giong` command (giong-cli): commands that work on a project (`dev`, `check`, `doctor`, `clean`). In JSON output: `"code": "GIONG-E5001"`.
+Raised by the `giong` command (giong-cli): commands that work on a project (`dev`, `check`, `doctor`, `clean`, `add`). In JSON output: `"code": "GIONG-E5001"`.
 
 ## What happened
 
@@ -5392,26 +5392,29 @@ Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code":
 "#),
     (5032, r#"# GIONG-E5032: the template does not offer that choice
 
-Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5032"`.
+Raised by the `giong` command (giong-cli): `giong new` and `giong add`. In JSON output: `"code": "GIONG-E5032"`.
 
 ## What happened
 
 The template, a store in `--db`, or the combination asked for is not one `giong new` offers: the templates are `web`, `grpc` and `worker`; the stores `postgres`, `mysql` and `redis`. A project takes one SQL database (postgres or mysql, with redis besides it in `web`); the `worker` template takes its jobs from one store and serves nothing, so it has no `--tls`; the `grpc` template has no database example yet. Nothing was written.
 
+`giong add postgres` and `giong add mysql` say it in a project that is on another SQL database: its crate (`rusqlite`, `giong-postgres`, `giong-mysql`) is in `Cargo.toml`, or `DATABASE_URL` in `.env` or `.env.example` is the address of another kind. `giong add redis` says it when `REDIS_URL` is the address of something else. Nothing was changed.
+
 ## How to fix it
 
 - Use one of the choices the message names; `giong new --help` lists them.
+- To move a project from SQLite to PostgreSQL, start one beside it with `giong new <name> --db postgres`: it has the same layout. Move your code there and write its SQL and `migrations/` for PostgreSQL. When an old `DATABASE_URL` is all that is left of the other database, take the line out and run `giong add` again.
 - For a gRPC service with a database, start from `--template grpc` and add the pool to the service struct by hand, built in each worker as `src/main.rs` of the `web` template does.
 
 [All error codes](README.md)
 "#),
     (5033, r#"# GIONG-E5033: a file of the project could not be written
 
-Raised by the `giong` command (giong-cli): `giong new`, `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5033"`.
+Raised by the `giong` command (giong-cli): `giong new`, `giong add`, `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5033"`.
 
 ## What happened
 
-A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. `giong db reset` says it when the SQLite file cannot be moved aside: on Windows a file that a running service has open cannot be renamed, and nothing was changed. The same code names a bug in giong-cli's own templates, which the message then says.
+A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong add` puts back what it had changed, and names a file that could not be put back; `giong ai init` reports the file and goes on with the others. `giong add` also says it when a file changed while it worked, or when `Cargo.toml` is a link to a file outside the project, which it does not write through. `giong db reset` says it when the SQLite file cannot be moved aside: on Windows a file that a running service has open cannot be renamed, and nothing was changed. The same code names a bug in giong-cli's own templates, which the message then says.
 
 ## How to fix it
 
@@ -5438,15 +5441,18 @@ Up to giong 1.4, only the runtime crate (`giong`) built on Windows, so `giong ne
 "#),
     (5035, r#"# GIONG-E5035: --giong-path is not a giong checkout
 
-Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5035"`.
+Raised by the `giong` command (giong-cli): `giong new` and `giong add`. In JSON output: `"code": "GIONG-E5035"`.
 
 ## What happened
 
 `--giong-path` makes the new project depend on the giong crates of a checkout by path instead of crates.io (for working on giong itself, and for giong's own CI). The directory given does not exist or is not a checkout of giong: it has no root `Cargo.toml` for the `giong` package with `giong-web/` beside it. Nothing was written.
 
+`giong add` says it in a project that takes giong by path, when the crate to add is not in that checkout, or the path does not say where it is. Nothing was changed.
+
 ## How to fix it
 
 - Give the directory of a clone of https://github.com/giong-run/Giong (the one holding its root `Cargo.toml`).
+- For `giong add`, point the path in `Cargo.toml` at a checkout that has the crate, or add the crate by hand beside the others.
 - Leave the flag out to use the released crates.
 
 [All error codes](README.md)
@@ -5487,11 +5493,11 @@ Raised by the `giong` command (giong-cli): `giong ai init` (also run by `giong n
 "#),
     (5038, r#"# GIONG-E5038: the project uses another giong version than this command
 
-Raised by the `giong` command (giong-cli): `giong ai init`. In JSON output: `"code": "GIONG-E5038"`.
+Raised by the `giong` command (giong-cli): `giong ai init` and `giong add`. In JSON output: `"code": "GIONG-E5038"`.
 
 ## What happened
 
-The project depends on a giong `major.minor` other than the one this `giong` command comes with. The skill and the rules `giong ai init` writes describe the command's release, so an agent may use an API the project's version lacks, or miss one it has. The files were written anyway.
+The project depends on a giong `major.minor` other than the one this `giong` command comes with. The skill and the rules `giong ai init` writes describe the command's release, so an agent may use an API the project's version lacks, or miss one it has. The files were written anyway. `giong add` gives the crate it adds the project's version, and writes files and lines of the command's release, which may not fit an older one.
 
 ## How to fix it
 
@@ -5502,11 +5508,11 @@ The project depends on a giong `major.minor` other than the one this `giong` com
 "#),
     (5039, r#"# GIONG-E5039: the project does not depend on giong
 
-Raised by the `giong` command (giong-cli): `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5039"`.
+Raised by the `giong` command (giong-cli): `giong ai init`, `giong add` and `giong upgrade`. In JSON output: `"code": "GIONG-E5039"`.
 
 ## What happened
 
-No package of the workspace has `giong` in its `[dependencies]`, so the rules written for agents may not apply here. The files were written anyway, so a project about to move to giong can have them first.
+No package of the workspace has `giong` in its `[dependencies]`, so the rules written for agents may not apply here. `giong ai init` wrote the files anyway, so a project about to move to giong can have them first; `giong add` changed nothing.
 
 ## How to fix it
 
@@ -6433,15 +6439,18 @@ giong upgrade asks crates.io for the newest giong release through `cargo info gi
 "#),
     (5098, r#"# GIONG-E5098: a giong dependency is written in a form giong upgrade cannot edit
 
-Raised by the `giong` command (giong-cli): `giong upgrade`. In JSON output: `"code": "GIONG-E5098"`.
+Raised by the `giong` command (giong-cli): `giong upgrade` and `giong add`. In JSON output: `"code": "GIONG-E5098"`.
 
 ## What happened
 
 giong upgrade edits only the version of each giong dependency and leaves every other byte of `Cargo.toml` as it is. It reads dependencies written on one line (`giong = "1.4"`, `giong = { version = "1.4", ... }`), as dotted keys (`giong.version = "1.4"`) and as tables of their own (`[dependencies.giong]`). After editing, it asks cargo for every requirement again; one that still does not allow the new release was written in a form it did not read, or the edited file no longer parses. Nothing was changed: the files were put back as they were.
 
+`giong add` writes the crate of a store beside giong in `[dependencies]`, in the same form, and then asks cargo too. It says this when giong is not in `[dependencies]` (only in a `[target.*]` table, for example), or when cargo does not see the new dependency; nothing was changed either.
+
 ## How to fix it
 
 - Change the version of the dependency reported by hand, or write it in one of the forms above, then `giong upgrade` again.
+- For `giong add`, write the crate into `[dependencies]` by hand, then run it again: it adds the rest.
 - `giong upgrade --dry-run` lists every edit it would make.
 
 [All error codes](README.md)

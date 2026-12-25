@@ -25,6 +25,7 @@ giong doctor     # is this machine (and project) ready?
 giong dev --background  # build, run on localhost and rebuild on every save; returns once it serves
 giong dev status        # what runs, where, and how the last build went (logs, restart, stop: the same way)
 giong dev wait          # after an edit: returns once the files as they are now serve, or with the error
+giong add redis  # put PostgreSQL, MySQL or Redis into the project you have
 giong check      # compiler errors, clippy and giong's own checks in one report
 giong upgrade    # move the project (and this command) to the newest giong release
 ```
@@ -102,6 +103,42 @@ Writes a project that builds, passes `clippy -D warnings` and passes its tests f
 SQLite needs nothing installed or started: the database is the file `data/<name>.db`, made at the first start, compiled in through rusqlite (feature `bundled`). Its calls block, so the project's `src/db.rs` runs each one on giong's blocking lane (`giong::spawn_blocking`), with one write connection and a few read connections in WAL mode shared by every worker; the tests use a file of their own each, and the CI workflow starts no service. One copy of the service owns a file; for several machines start from `--db postgres`.
 
 `--tls` serves HTTPS or gRPC over TLS when `TLS_CERT` and `TLS_KEY` are set. `sqlite`, `postgres` and `mysql` exclude each other, `grpc` takes no database and `worker` one, without `--tls`: anything else is refused with `GIONG-E5032` and the choices that work. The directory must be new or empty (`GIONG-E5031`); a write that fails takes back everything it made. Every combination is built, linted, tested on io_uring and on epoll against real databases, started and stopped with `SIGTERM` on every pull request.
+
+## giong add
+
+```sh
+giong add <postgres|mysql|redis> [--dry-run]
+```
+
+Puts a store into the project you have, as `giong new --db` would have: one command, safe to run twice. In the project of the current directory (a member of a workspace when you are in one) it
+
+- adds the crate to `Cargo.toml` in the form giong itself has there: the same version, a path beside it, or `workspace = true`;
+- adds `DATABASE_URL` or `REDIS_URL` to `.env.example`, and to `.env` when there is one;
+- writes the template's files: for PostgreSQL and MySQL `build.rs`, `src/migrations.rs`, `migrations/0001_init.sql` and a users API in `src/users.rs`, for Redis counters in `src/counters.rs`;
+- prints the lines that connect them in your own code, each with its file and line (`snippets` in the JSON document; the line numbers are those before any of them is put in), then the commands that come next.
+
+```text
+$ giong add redis
+Added Redis to api:
+
+  changed     Cargo.toml  (+ giong-redis)
+  changed     .env.example  (+ REDIS_URL)
+  created     src/counters.rs
+
+Your code is not edited. These lines connect it:
+(The numbers are those of the files as they are now: start with the last of a file.)
+
+src/lib.rs
+  before line 23: pub mod db;
+    mod counters;
+  after line 28: pub struct State {
+        pub redis: giong_redis::Pool,
+...
+```
+
+It never edits Rust code and never replaces a file: one that is there already is named and left alone. Everything is worked out before the first write, and a step that fails puts back what was written. In a project that `giong new` wrote, the lines fit as printed. In a project laid out in another way, the worker and grpc templates included, it adds the crate, the variable and the migrations, and prints the lines that connect any service, without an example; where `build.rs` is the project's own, the migrations are not embedded and `giong db migrate` applies them.
+
+A project has one SQL database: `postgres` and `mysql` are refused beside another one, SQLite included, with `GIONG-E5032`, and nothing changes. `giong new <name> --db postgres` starts a project on PostgreSQL with the same layout to move your code to. Redis goes with any of them. Other crates come with `cargo add`.
 
 ## giong ai init
 
@@ -266,7 +303,7 @@ giong db migrate       # apply what is new; giong db status shows what is applie
 giong db down          # stop it; --volumes also deletes the data
 ```
 
-Starts the databases the project depends on in containers, with a random password, a free port and a volume, and writes `DATABASE_URL` or `REDIS_URL` into `.env` (owner-only, git-ignored). Each checkout gets its own container, named after the package, the engine and a short hash of the project's path (`giong-shop-postgres-3fa2c1`), so two copies of a project never share a database. The container is recorded in `.giong/processes.json`: `giong dev status` lists it and `giong dev stop` stops it, keeping its data; the next `giong dev` starts it again. A workspace has one such record, at its root, for the databases of all its members. Migrations are forward-only SQL files `migrations/NNNN_name.sql`; each PostgreSQL file runs in one transaction (unless its first line is `-- giong:no-transaction`), each applied file is recorded with its SHA-256 checksum, a changed applied file is refused and a failing one names its line. With a `DATABASE_URL` of your own, `migrate` and `status` work on that database. `giong db reset --yes` empties a database `giong db up` started. The services `giong new` writes (SQLite, PostgreSQL or MySQL) apply the same files themselves when they start, recorded the same way, so the command and the service each skip what the other applied and both refuse a changed file (`GIONG-E5043`); copies of a service that start at once, and `giong db migrate`, take turns through a lock in the database (a PostgreSQL advisory lock, MySQL's `GET_LOCK`, waited for at most 60 seconds), so each file runs once. Without `psql`, `mysql` or `sqlite3` installed, `migrate` and `status` say so, and the service needs none of them.
+Starts the databases the project depends on in containers, with a random password, a free port and a volume, and writes `DATABASE_URL` or `REDIS_URL` into `.env` (owner-only, git-ignored). Each checkout gets its own container, named after the package, the engine and a short hash of the project's path (`giong-shop-postgres-3fa2c1`), so two copies of a project never share a database. The container is recorded in `.giong/processes.json`: `giong dev status` lists it and `giong dev stop` stops it, keeping its data; the next `giong dev` starts it again. A workspace has one such record, at its root, for the databases of all its members. Migrations are forward-only SQL files `migrations/NNNN_name.sql`; each PostgreSQL file runs in one transaction (unless its first line is `-- giong:no-transaction`), each applied file is recorded with its SHA-256 checksum, a changed applied file is refused, a failing one names its line, and one without a statement yet (as `giong db new` writes it) is left for when it has one. With a `DATABASE_URL` of your own, `migrate` and `status` work on that database. `giong db reset --yes` empties a database `giong db up` started. The services `giong new` writes (SQLite, PostgreSQL or MySQL) apply the same files themselves when they start, recorded the same way, so the command and the service each skip what the other applied and both refuse a changed file (`GIONG-E5043`); copies of a service that start at once, and `giong db migrate`, take turns through a lock in the database (a PostgreSQL advisory lock, MySQL's `GET_LOCK`, waited for at most 60 seconds), so each file runs once. Without `psql`, `mysql` or `sqlite3` installed, `migrate` and `status` say so, and the service needs none of them.
 
 SQLite (a project that depends on rusqlite) has no server: `giong db up` only writes `DATABASE_URL=sqlite:data/<name>.db` into `.env` when it names no SQLite file yet, and without it `migrate` and `status` use the file the service opens by default. They run through the `sqlite3` shell (apt install sqlite3, brew install sqlite; macOS has it), each file in one transaction. `giong db reset --yes` needs no shell: it moves the file aside when it is inside the project, with its `-wal` and `-shm`, to a name with the time in it (`data/api.before-reset-20261225T014006Z.db`), and deletes nothing. The service makes a new file at its next start. A relative name counts from the directory `giong dev` starts the service in: the project, or the root of the workspace for a member, so both have the same file open. `cargo run` in the member's directory counts from there instead: `giong db status` says so when it finds the file only there.
 

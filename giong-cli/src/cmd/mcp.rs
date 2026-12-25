@@ -118,8 +118,9 @@ pub const TOOL_ENV: &str = "GIONG_MCP_TOOL";
 
 /// The commands that are tools. `dashboard` never returns, `help`
 /// and `version` say nothing an agent needs, `new` and `ai` write a whole
-/// project, and `test` runs the project's code: none is a tool. A thread
-/// that adds a command adds its policy here, or it is not served.
+/// project, `add` ends with lines to put into the code by hand, and `test`
+/// runs the project's code: none is a tool. A thread that adds a command
+/// adds its policy here, or it is not served.
 pub const POLICIES: &[Policy] = &[
     read_only("doctor", "checks this machine and project"),
     read_only("check", "lints the project"),
@@ -1513,6 +1514,7 @@ mod tests {
         // Commands with no policy are not tools.
         for name in [
             "new",
+            "add",
             "ai",
             "test",
             "dashboard",

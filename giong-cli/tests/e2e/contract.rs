@@ -23,6 +23,7 @@ const SCENARIOS: &[&str] = &[
     "version",
     "help",
     "new",
+    "add",
     "dev",
     "ai",
     "fix",

@@ -18,6 +18,7 @@
 mod harness;
 mod schema;
 
+mod add;
 mod bench;
 mod cache;
 mod check;

@@ -158,6 +158,7 @@ the cause and the fix.
 | You want | Run |
 |---|---|
 | Start a project | `giong new api` (a users API on SQLite; templates `web`, `grpc`, `worker`; `--db postgres`, `mysql`, `sqlite`, `redis`, comma-separated, or `none`; `--tls`) |
+| A store in the project I have | `giong add postgres`, `mysql` or `redis` (crate, variable, files; put the lines it prints, `snippets` with `--json`, into the code, the last of each file first) |
 | Teach this project to your agent | `giong ai init` (`giong new` does it) |
 | Work on it | `giong dev --background`, once (see Local development) |
 | Is my machine right? | `giong doctor` |
