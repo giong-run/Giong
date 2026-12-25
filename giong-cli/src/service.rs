@@ -8,7 +8,8 @@
 //!    too when the service has one);
 //! 2. `GIONG_MCP` (and `GIONG_MCP_TOKEN`), as the service itself reads them;
 //! 3. `.giong/dev.json` in the project, which `giong dev` writes for the run it
-//!    is serving (`mcp_socket`, `mcp_token`).
+//!    is serving (`mcp_socket`, `mcp_token`); in a workspace it is at the
+//!    root, above the member the command may run in ([`served_from`]).
 //!
 //! The client is plain HTTP/1.1 over a loopback socket or a Unix socket, one
 //! request per connection, with the standard library only.
@@ -93,6 +94,12 @@ pub struct DevState {
 }
 
 impl DevState {
+    /// The `.giong/dev.json` for the project around `dir`
+    /// ([`served_from`]); `None` when there is none.
+    pub fn around(dir: &Path) -> Option<DevState> {
+        DevState::read(&served_from(dir)?)
+    }
+
     /// Reads `.giong/dev.json` under `root`; `None` when there is none.
     pub fn read(root: &Path) -> Option<DevState> {
         let text = crate::state::read_to_string(&root.join(".giong").join("dev.json")).ok()?;
@@ -162,6 +169,35 @@ fn inside_giong(root: &Path, p: PathBuf) -> Option<PathBuf> {
     folder.starts_with(giong).then_some(p)
 }
 
+/// The nearest directory at or above `start`, in the same checkout, where
+/// `giong dev` runs or ran. Not above the checkout's own top: a git worktree
+/// is often kept inside the main checkout (`.claude/worktrees/<name>`), and
+/// a command said there is not about the main one.
+pub fn served_above(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let state = dir.join(".giong");
+        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if crate::watch::checkout_top(dir) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The directory whose `.giong` tells of the `giong dev` of the project
+/// around `dir`: a workspace has one, at its root, for every member. With
+/// none, the project's own.
+pub fn served_from(dir: &Path) -> Option<PathBuf> {
+    served_above(dir).or_else(|| find_manifest_dir(dir))
+}
+
+/// What the `giong dev` of the project here wrote, if any.
+pub fn dev_state() -> Option<DevState> {
+    DevState::around(&std::env::current_dir().ok()?)
+}
+
 /// The project root of the current directory, if in one.
 pub fn project_root() -> Option<PathBuf> {
     find_manifest_dir(&std::env::current_dir().ok()?)
@@ -223,15 +259,13 @@ pub fn locate(mcp_flag: Option<&str>) -> Result<Service, Failure> {
             found_in: "GIONG_MCP".into(),
         });
     }
-    if let Some(root) = project_root() {
-        if let Some(dev) = DevState::read(&root) {
-            if let Some(sock) = dev.mcp_socket {
-                return Ok(Service {
-                    endpoint: Endpoint::Unix(sock),
-                    token: dev.mcp_token,
-                    found_in: ".giong/dev.json".into(),
-                });
-            }
+    if let Some(dev) = dev_state() {
+        if let Some(sock) = dev.mcp_socket {
+            return Ok(Service {
+                endpoint: Endpoint::Unix(sock),
+                token: dev.mcp_token,
+                found_in: ".giong/dev.json".into(),
+            });
         }
     }
     Err(Failure::new(

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -190,17 +191,53 @@ fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {
 impl Snapshot {
     /// Looks at every file under `roots` (files or directories). Under a
     /// directory root, what its `.gitignore` ignores is not looked at: the
-    /// file is read again each time, so an edit to it counts at once.
+    /// file is read again each time, so an edit to it counts at once. Where
+    /// one root is inside another, its files are looked at once, by the
+    /// rules of the root that comes first. That one is the project, looked
+    /// at whole; the others are packages it is built from, and a package
+    /// inside such a one is another package: the build may not read it, and
+    /// it is a root itself when it does ([`roots`]). A dependency at the top
+    /// of a large workspace would otherwise bring all of it.
     pub fn take(roots: &[PathBuf]) -> Snapshot {
         let mut snap = Snapshot::default();
-        for root in roots {
-            let ignore = Ignore::read(root);
-            snap.walk(root, root, &ignore);
+        for (i, root) in roots.iter().enumerate() {
+            snap.add(root, i == 0);
         }
         snap
     }
 
-    fn walk(&mut self, root: &Path, path: &Path, ignore: &Ignore) {
+    /// Looks again at the files of the roots in `touched`, and keeps the
+    /// others as they were seen.
+    fn look_again(&mut self, roots: &[PathBuf], touched: &BTreeSet<PathBuf>) {
+        for root in touched {
+            // In this order what is under a root comes right after it.
+            let its = |p: &&PathBuf| deepest(roots, p) == Some(root);
+            let from = || (Bound::Included(root.as_path()), Bound::Unbounded);
+            let files = self.files.range::<Path, _>(from()).map(|(p, _)| p);
+            let files = files.take_while(|p| p.starts_with(root)).filter(its);
+            for path in files.cloned().collect::<Vec<_>>() {
+                self.files.remove(&path);
+            }
+            let dirs = self.dirs.range::<Path, _>(from());
+            let dirs = dirs.take_while(|p| p.starts_with(root)).filter(its);
+            for path in dirs.cloned().collect::<Vec<_>>() {
+                self.dirs.remove(&path);
+            }
+        }
+        for (i, root) in roots.iter().enumerate() {
+            if touched.contains(root) {
+                self.add(root, i == 0);
+            }
+        }
+    }
+
+    fn add(&mut self, root: &Path, whole: bool) {
+        if !self.truncated {
+            self.walk(root, root, whole, &Ignore::read(root));
+        }
+    }
+
+    fn walk(&mut self, root: &Path, path: &Path, whole: bool, ignore: &Ignore) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
@@ -209,20 +246,24 @@ impl Snapshot {
             .ok()
             .filter(|r| !r.as_os_str().is_empty());
         if meta.is_dir() {
-            if skips_dir(path, rel, ignore) {
+            // Another root's already.
+            if self.dirs.contains(path) || skips_dir(path, rel, ignore) {
                 return;
             }
             let Ok(entries) = fs::read_dir(path) else {
                 return;
             };
-            self.dirs.insert(path.to_path_buf());
             let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            if !whole && rel.is_some() && children.iter().any(|c| c.ends_with("Cargo.toml")) {
+                return;
+            }
+            self.dirs.insert(path.to_path_buf());
             children.sort();
             for c in children {
                 if self.truncated {
                     return;
                 }
-                self.walk(root, &c, ignore);
+                self.walk(root, &c, whole, ignore);
             }
         } else if meta.is_file() {
             if self.files.len() >= MAX_FILES {
@@ -243,21 +284,22 @@ impl Snapshot {
         }
     }
 
-    /// Files added, removed or changed since `before`.
+    /// Files added, removed or changed since `before`, sorted. Both maps are
+    /// in the same order, so they are read side by side: a lookup of each
+    /// path in the other one took longer than looking at the files.
     pub fn changed_since(&self, before: &Snapshot) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        let mut had = before.files.iter().peekable();
         for (path, stamp) in &self.files {
-            if before.files.get(path) != Some(stamp) {
+            while let Some((gone, _)) = had.next_if(|(p, _)| *p < path) {
+                out.push(gone.clone());
+            }
+            let same = had.next_if(|(p, _)| *p == path);
+            if same.map(|(_, before)| before) != Some(stamp) {
                 out.push(path.clone());
             }
         }
-        for path in before.files.keys() {
-            if !self.files.contains_key(path) {
-                out.push(path.clone());
-            }
-        }
-        out.sort();
-        out.dedup();
+        out.extend(had.map(|(gone, _)| gone.clone()));
         out
     }
 }
@@ -409,6 +451,108 @@ fn glob(p: &[u8], t: &[u8]) -> bool {
     }
 }
 
+/// The directories to watch for a service built from `packages`, the
+/// directories of the packages its build reads from disk (its own, the other
+/// members of its workspace, its path dependencies): `project` first, then
+/// each package that is not under a root already. One that is there but not
+/// looked into, because the project's `.gitignore` names it or a symbolic
+/// link leads to it, is a root of its own. Cargo also reads the `Cargo.toml`
+/// of the workspace that such a package is in ([`manifests_above`]).
+pub fn roots<'a>(project: &Path, packages: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let mut roots = vec![project.to_path_buf()];
+    let mut snap = Snapshot::take(&roots);
+    // In this order a directory comes before the ones inside it.
+    let packages: BTreeSet<PathBuf> = packages.into_iter().map(|p| resolved(p)).collect();
+    for dir in packages {
+        // Past the limit nothing more would be looked at.
+        if snap.truncated {
+            break;
+        }
+        // A directory that is not there yet counts once it is made.
+        let covered =
+            snap.dirs.contains(&dir) || (!dir.exists() && roots.iter().any(|r| dir.starts_with(r)));
+        if covered {
+            continue;
+        }
+        let mut above = manifests_above(&dir);
+        above.retain(|m| !snap.files.contains_key(m) && !roots.contains(m));
+        snap.add(&dir, false);
+        roots.push(dir);
+        roots.extend(above);
+    }
+    roots
+}
+
+/// A path with its symbolic links followed, which the walk does not do. Left
+/// as it is on Windows, where the result is a `\\?\` path that no other
+/// path here starts with.
+pub fn resolved(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return path.to_path_buf();
+    }
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The `Cargo.toml` files above the package in `dir`, up to that of its
+/// workspace, which the package may inherit from (`version.workspace = true`).
+/// One that names no workspace counts too: it may be the workspace's, broken
+/// by the save that this look came after.
+fn manifests_above(dir: &Path) -> Vec<PathBuf> {
+    let of_workspace = |manifest: &Path| {
+        fs::read_to_string(manifest)
+            .is_ok_and(|text| text.lines().any(|l| l.trim().starts_with("[workspace")))
+    };
+    let mut above = Vec::new();
+    if of_workspace(&dir.join("Cargo.toml")) {
+        return above;
+    }
+    for dir in dir.ancestors().skip(1) {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            let last = of_workspace(&manifest);
+            above.push(manifest);
+            if last {
+                break;
+            }
+        }
+    }
+    above
+}
+
+/// The directory of `dirs` that `path` is in, the deepest when they are
+/// inside one another.
+pub fn deepest<'a>(
+    dirs: impl IntoIterator<Item = &'a PathBuf>,
+    path: &Path,
+) -> Option<&'a PathBuf> {
+    dirs.into_iter()
+        .filter(|d| path.starts_with(d))
+        .max_by_key(|d| d.components().count())
+}
+
+/// `path` as seen from `dir`, for people: `src/main.rs`, `../shared/src/lib.rs`.
+/// The whole path when the two have nothing but the file system in common.
+pub fn relative(dir: &Path, path: &Path) -> String {
+    let common = dir
+        .components()
+        .zip(path.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let named = path
+        .components()
+        .take(common)
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+    if !named {
+        return path.display().to_string();
+    }
+    let up = dir.components().count() - common;
+    let out: PathBuf = std::iter::repeat(std::path::Component::ParentDir)
+        .take(up)
+        .chain(path.components().skip(common))
+        .collect();
+    out.display().to_string()
+}
+
 /// What changed, once the files settled.
 #[derive(Debug)]
 pub struct Changes {
@@ -501,7 +645,7 @@ impl Watcher {
             if !told && !(now && late) {
                 return false;
             }
-            let files = self.scan();
+            let files = self.scan(!told);
             return self.differs(&files);
         }
         if !now && self.looked_at.elapsed() < pause_after(self.look_took) {
@@ -535,6 +679,44 @@ impl Watcher {
         );
     }
 
+    /// What is watched, the project first.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Watches `roots` from now on. What was seen under the roots that stay
+    /// is kept, so a change there that was not told yet still is. What is
+    /// under a new root counts as seen, but for the files written at `since`
+    /// or later: when the build that read them began, by the clock of the
+    /// file system. Such a file may be newer than what the build read, so
+    /// the next look tells it as a change. True when there is one.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>, since: SystemTime) -> bool {
+        let before = std::mem::replace(&mut self.roots, roots);
+        if self.events.is_some() {
+            let added = self.roots.iter().filter(|r| !before.contains(r));
+            if let Some(why) = added.filter_map(|r| on_a_network(r)).next() {
+                self.fall_back(why);
+            }
+        }
+        let now = self.scan(true);
+        let roots = &self.roots;
+        let mut files = std::mem::take(&mut self.seen.files);
+        files.retain(|p, _| deepest(&before, p).is_some_and(|r| roots.contains(r)));
+        for (path, stamp) in &now.files {
+            let new_root = deepest(roots, path).is_some_and(|r| !before.contains(r));
+            let read = stamp.modified.map_or(true, |at| at < since);
+            if new_root && read && !files.contains_key(path) {
+                files.insert(path.clone(), *stamp);
+            }
+        }
+        self.seen = Snapshot {
+            files,
+            dirs: now.dirs.clone(),
+            truncated: now.truncated,
+        };
+        !now.changed_since(&self.seen).is_empty()
+    }
+
     /// `events` or `polling`.
     pub fn mode(&self) -> &'static str {
         if self.events.is_some() {
@@ -555,6 +737,24 @@ impl Watcher {
         let snap = Snapshot::take(&self.roots);
         self.looked_at = Instant::now();
         self.look_took = self.looked_at - start;
+        #[cfg(test)]
+        {
+            self.looks += 1;
+        }
+        snap
+    }
+
+    /// Looks at the roots in `touched` and takes the others as they are in
+    /// `known`; at every file without the two.
+    fn look_from(
+        &mut self,
+        known: Option<Snapshot>,
+        touched: Option<&BTreeSet<PathBuf>>,
+    ) -> Snapshot {
+        let (Some(mut snap), Some(touched)) = (known, touched) else {
+            return self.look();
+        };
+        snap.look_again(&self.roots, touched);
         #[cfg(test)]
         {
             self.looks += 1;
@@ -667,6 +867,7 @@ impl Watcher {
                 self.events = Some(Events {
                     source,
                     last_scan: Instant::now(),
+                    known: None,
                     unheard: 0,
                 });
             }
@@ -678,18 +879,25 @@ impl Watcher {
         }
         // Watches every directory, then looks again: a file written before
         // its directory was watched raised no event.
-        let snap = self.scan();
+        let snap = self.scan(true);
         if self.events.is_some() {
             self.seen = snap;
         }
     }
 
-    /// Looks at the files, and watches the directories found. What was made
-    /// in a new one before it was watched raised no event: the files are
-    /// looked at again, until a look finds no directory the one before it
-    /// did not ([`MAX_AGAIN`] times at most).
-    fn scan(&mut self) -> Snapshot {
-        let mut snap = self.look();
+    /// Looks at the files, and watches the directories found. Unless
+    /// `everything`, only at the roots that had an event since the last look.
+    /// What was made in a new directory before it was watched raised no
+    /// event: the files are looked at again, until a look finds no directory
+    /// the one before it did not ([`MAX_AGAIN`] times at most).
+    fn scan(&mut self, everything: bool) -> Snapshot {
+        let Some(ev) = self.events.as_mut() else {
+            return self.look();
+        };
+        let known = ev.known.take().filter(|k| !everything && !k.truncated);
+        let touched = ev.source.touched().filter(|_| known.is_some());
+        let partly = touched.is_some();
+        let mut snap = self.look_from(known, touched.as_ref());
         for _ in 0..MAX_AGAIN {
             let Some(ev) = self.events.as_mut() else {
                 return snap;
@@ -699,7 +907,19 @@ impl Watcher {
                 .iter()
                 .map(|r| (r.clone(), Ignore::read(r)))
                 .collect();
-            match ev.source.sync(&snap.dirs, ignores) {
+            // A root that is a file, or is not there yet, has its events in
+            // the directory that holds it.
+            let beside: Vec<PathBuf> = self
+                .roots
+                .iter()
+                .filter(|r| !snap.dirs.contains(*r))
+                .filter_map(|r| holder(r).map(Path::to_path_buf))
+                .collect();
+            let mut dirs = std::borrow::Cow::Borrowed(&snap.dirs);
+            if !beside.is_empty() {
+                dirs.to_mut().extend(beside);
+            }
+            match ev.source.sync(&dirs, ignores) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(why) => {
@@ -707,7 +927,7 @@ impl Watcher {
                     return snap;
                 }
             }
-            let again = self.look();
+            let again = self.look_from(Some(snap.clone()), touched.as_ref());
             let all_watched = again.dirs.is_subset(&snap.dirs);
             snap = again;
             if all_watched {
@@ -715,7 +935,10 @@ impl Watcher {
             }
         }
         if let Some(ev) = self.events.as_mut() {
-            ev.last_scan = Instant::now();
+            if !partly {
+                ev.last_scan = Instant::now();
+            }
+            ev.known = Some(snap.clone());
         }
         snap
     }
@@ -776,7 +999,7 @@ impl Watcher {
             return None;
         }
         let seen_at = Instant::now();
-        let mut last = self.scan();
+        let mut last = self.scan(rescan);
         let mut changed = last.changed_since(&self.seen);
         self.still_written(&changed);
         if changed.is_empty() {
@@ -787,7 +1010,7 @@ impl Watcher {
         let mut heard = relevant;
         loop {
             heard |= self.wait_for_quiet(deadline);
-            let look = self.scan();
+            let look = self.scan(false);
             let more = look.changed_since(&last);
             last = look;
             let again = self.still_written(&more);
@@ -864,6 +1087,10 @@ impl Watcher {
 struct Events {
     source: Box<dyn Source>,
     last_scan: Instant,
+    /// What the last look saw: the next one is only at the roots that had an
+    /// event since ([`Source::touched`]), not at every package of a large
+    /// dependency. `None`: everything is looked at next.
+    known: Option<Snapshot>,
     /// The changes found without an event since the last one that had one.
     unheard: u32,
 }
@@ -875,10 +1102,15 @@ trait Source: Send {
     /// a change (not a skipped file).
     fn read(&mut self, wait: Duration) -> io::Result<bool>;
 
-    /// Watches exactly `dirs`, the directories the last look found, with
-    /// what each root ignores: whether a directory was added (its files may
-    /// have been written before it was watched). Fails, with the note to
-    /// show, when events cannot be had any more.
+    /// The roots that the events read since the last call are about. `None`
+    /// when they do not say, or some were lost: anything may have changed.
+    fn touched(&mut self) -> Option<BTreeSet<PathBuf>>;
+
+    /// Watches exactly `dirs`, the directories the last look found, for the
+    /// roots in `ignores` (the project's first) with what each ignores:
+    /// whether a directory was added (its files may have been written before
+    /// it was watched). Fails, with the note to show, when events cannot be
+    /// had any more.
     fn sync(
         &mut self,
         dirs: &BTreeSet<PathBuf>,
@@ -913,14 +1145,34 @@ fn system_events(_roots: &[PathBuf]) -> StartedSource {
     Ok(None)
 }
 
-/// The note for a root on a network file system.
+/// The note for a root on a network file system, `None` for any other.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn on_a_network(root: &Path, fs: &str) -> String {
-    format!(
+fn on_a_network(root: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    use crate::fsevents::network_filesystem;
+    #[cfg(target_os = "linux")]
+    use crate::inotify::network_filesystem;
+    let fs = network_filesystem(root)?;
+    Some(format!(
         "{} is on {fs}, where a change made on another machine raises no event: {}",
         root.display(),
         polling_rate()
-    )
+    ))
+}
+
+/// Windows polls everywhere.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn on_a_network(_root: &Path) -> Option<String> {
+    None
+}
+
+/// The directory whose events tell of `root`: itself, or the one that holds
+/// it when it is a file or is not there yet.
+fn holder(root: &Path) -> Option<&Path> {
+    if root.is_dir() {
+        return Some(root);
+    }
+    root.parent().filter(|d| d.is_dir())
 }
 
 /// Whether an event about `path`, an entry of a watched directory, may be a
@@ -947,14 +1199,14 @@ struct InotifyEvents {
     ino: crate::inotify::Inotify,
     ignores: Vec<(PathBuf, Ignore)>,
     writing: HashSet<PathBuf>,
+    /// See [`Source::touched`].
+    touched: Option<BTreeSet<PathBuf>>,
 }
 
 #[cfg(target_os = "linux")]
 fn system_events(roots: &[PathBuf]) -> StartedSource {
-    for root in roots {
-        if let Some(fs) = crate::inotify::network_filesystem(root) {
-            return Err(on_a_network(root, fs));
-        }
+    if let Some(why) = roots.iter().find_map(|r| on_a_network(r)) {
+        return Err(why);
     }
     let ino = crate::inotify::Inotify::new().map_err(|e| {
         format!(
@@ -966,21 +1218,23 @@ fn system_events(roots: &[PathBuf]) -> StartedSource {
         ino,
         ignores: Vec::new(),
         writing: HashSet::new(),
+        touched: None,
     })))
 }
 
 #[cfg(target_os = "linux")]
 impl InotifyEvents {
-    /// Whether an event is about something watched.
-    fn counts(&self, e: &crate::inotify::Event, path: &Path) -> bool {
-        if e.name.is_none() {
-            // The watched directory itself moved or went.
-            return true;
-        }
-        let Some((root, ignore)) = self.ignores.iter().find(|(r, _)| path.starts_with(r)) else {
-            return true;
-        };
-        entry_counts(path, path.strip_prefix(root).ok(), e.is_dir(), ignore)
+    /// The root an event about an entry of a watched directory is in, when
+    /// the entry counts.
+    fn root_of(&self, e: &crate::inotify::Event, path: &Path) -> Option<PathBuf> {
+        // By the rules of the root that looks at it ([`Snapshot::take`]).
+        // None: beside a root that is a file ([`holder`]).
+        let (root, ignore) = self
+            .ignores
+            .iter()
+            .filter(|(r, _)| path.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())?;
+        entry_counts(path, path.strip_prefix(root).ok(), e.is_dir(), ignore).then(|| root.clone())
     }
 }
 
@@ -992,14 +1246,24 @@ impl Source for InotifyEvents {
             if e.overflow() {
                 // Events were lost: look at everything.
                 self.writing.clear();
+                self.touched = None;
+                relevant = true;
+                continue;
+            }
+            if e.name.is_none() {
+                // The watched directory itself moved or went.
+                self.touched = None;
                 relevant = true;
                 continue;
             }
             let path = e.path();
-            if !self.counts(&e, &path) {
+            let Some(root) = self.root_of(&e, &path) else {
                 continue;
-            }
+            };
             relevant = true;
+            if let Some(touched) = &mut self.touched {
+                touched.insert(root);
+            }
             if e.finished() {
                 self.writing.remove(&path);
             } else if e.modified() && self.writing.len() < MAX_TOLD {
@@ -1007,6 +1271,10 @@ impl Source for InotifyEvents {
             }
         }
         Ok(relevant)
+    }
+
+    fn touched(&mut self) -> Option<BTreeSet<PathBuf>> {
+        self.touched.replace(BTreeSet::new())
     }
 
     fn sync(
@@ -1087,10 +1355,8 @@ type StartStream = Box<dyn Fn(&[PathBuf], Arc<Inbox>) -> io::Result<Box<dyn Any 
 
 #[cfg(target_os = "macos")]
 fn system_events(roots: &[PathBuf]) -> StartedSource {
-    for root in roots {
-        if let Some(fs) = crate::fsevents::network_filesystem(root) {
-            return Err(on_a_network(root, &fs));
-        }
+    if let Some(why) = roots.iter().find_map(|r| on_a_network(r)) {
+        return Err(why);
     }
     let start: StartStream = Box::new(|dirs, inbox| {
         let stream = crate::fsevents::Stream::start(dirs, move |events| inbox.deliver(events))?;
@@ -1115,13 +1381,17 @@ struct Inbox {
 #[derive(Default)]
 struct Heard {
     roots: Vec<Root>,
+    /// The real paths of the directories the stream is over ([`holder`]).
+    over: Vec<PathBuf>,
     /// The directories watched, by their real paths.
     dirs: HashSet<PathBuf>,
     /// An event came that may be a change.
     relevant: bool,
+    /// See [`Source::touched`].
+    touched: Option<BTreeSet<PathBuf>>,
     /// The files an event said are complete, since the last look.
     finished: HashSet<PathBuf>,
-    /// The root itself was moved or deleted: the stream is over.
+    /// A root itself was moved or deleted: the stream says no more of it.
     root_changed: bool,
 }
 
@@ -1158,26 +1428,38 @@ impl Heard {
     fn take(&mut self, e: &Event<'_>) {
         if e.everything() {
             self.root_changed |= e.root_changed();
+            self.touched = None;
             self.relevant = true;
             return;
         }
-        let Some((root, rel)) = self
+        // By the rules of the root that looks at it ([`Snapshot::take`]).
+        let root = self
             .roots
             .iter()
-            .find_map(|r| Some((r, e.path.strip_prefix(&r.real).ok()?)))
-        else {
-            // Above the root, or a name for it not thought of: a look too
-            // many costs less than a save not seen.
-            self.relevant = true;
+            .filter(|r| e.path.starts_with(&r.real))
+            .max_by_key(|r| r.real.components().count());
+        let Some(root) = root else {
+            // Beside a root that is a file ([`holder`]), or else above every
+            // root, or a name for one not thought of: a look too many costs
+            // less than a save not seen.
+            if !self.over.iter().any(|d| e.path.starts_with(d)) {
+                self.touched = None;
+                self.relevant = true;
+            }
             return;
         };
+        let rel = e.path.strip_prefix(&root.real).unwrap_or(e.path);
         if !self.counts(e, rel, &root.ignore) {
             return;
         }
         self.relevant = true;
         if e.finished() && !e.is_dir() && self.finished.len() < MAX_TOLD {
-            let path = root.path.join(rel);
-            self.finished.insert(path);
+            self.finished.insert(under(&root.path, rel));
+        }
+        if let Some(touched) = &mut self.touched {
+            if !touched.contains(&root.path) {
+                touched.insert(root.path.clone());
+            }
         }
     }
 
@@ -1196,10 +1478,30 @@ impl Heard {
     }
 }
 
+/// `rel` under `root`, or `root` itself when it is empty: `join` would end
+/// the path of a file with a slash.
+#[cfg(any(target_os = "macos", test))]
+fn under(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        return root.to_path_buf();
+    }
+    root.join(rel)
+}
+
 /// What a panic in [`Inbox::deliver`] leaves behind.
 #[cfg(any(target_os = "macos", test))]
 fn panicked<T>(_: PoisonError<T>) -> io::Error {
     io::Error::other("a bug in giong: taking an event panicked")
+}
+
+/// `dirs` without those inside another: a stream tells of all that is below
+/// its directories.
+#[cfg(any(target_os = "macos", test))]
+fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    // In this order a directory comes before the ones inside it.
+    dirs.sort();
+    dirs.dedup_by(|inside, dir| inside.starts_with(dir));
+    dirs
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1215,20 +1517,38 @@ impl FsEvents {
         })
     }
 
+    /// The directories a stream has to be over for `roots` as they are now.
+    fn wants(roots: &[PathBuf]) -> Vec<PathBuf> {
+        let real = |r: &PathBuf| fs::canonicalize(holder(r)?).ok();
+        outermost(roots.iter().filter_map(real).collect())
+    }
+
     /// A new stream over `roots` and the inbox it delivers to.
     fn connect(
         roots: &[PathBuf],
         start: &StartStream,
     ) -> io::Result<(Arc<Inbox>, Box<dyn Any + Send>)> {
         let mut heard = Heard::default();
-        for root in roots {
+        for (i, root) in roots.iter().enumerate() {
+            let found = holder(root).map(|d| Ok((d, fs::canonicalize(d)?)));
+            let (dir, real) = match found {
+                Some(Ok(found)) => found,
+                // The project's own directory: nothing to tell of.
+                Some(Err(e)) if i == 0 => return Err(e),
+                None if i == 0 => return Err(io::ErrorKind::NotFound.into()),
+                // Seen by the look every [`RESCAN`] once it is there.
+                _ => continue,
+            };
+            let rel = root.strip_prefix(dir).unwrap_or(Path::new(""));
             heard.roots.push(Root {
                 path: root.clone(),
-                real: fs::canonicalize(root)?,
+                real: under(&real, rel),
                 ignore: Ignore::default(),
             });
+            heard.over.push(real);
         }
-        let real: Vec<PathBuf> = heard.roots.iter().map(|r| r.real.clone()).collect();
+        heard.over = outermost(std::mem::take(&mut heard.over));
+        let real = heard.over.clone();
         let inbox = Arc::new(Inbox {
             heard: Mutex::new(heard),
             arrived: Condvar::new(),
@@ -1254,23 +1574,31 @@ impl Source for FsEvents {
         Ok(std::mem::take(&mut heard.relevant))
     }
 
+    fn touched(&mut self) -> Option<BTreeSet<PathBuf>> {
+        self.inbox
+            .heard
+            .lock()
+            .ok()?
+            .touched
+            .replace(BTreeSet::new())
+    }
+
     fn sync(
         &mut self,
         dirs: &BTreeSet<PathBuf>,
         ignores: Vec<(PathBuf, Ignore)>,
     ) -> Result<bool, String> {
         let stopped = |e: io::Error| format!("file events stopped ({e}): {}", polling_rate());
-        let over = self
-            .inbox
-            .heard
-            .lock()
-            .map_err(|e| stopped(panicked(e)))?
-            .root_changed;
-        if over && ignores.iter().all(|(root, _)| root.is_dir()) {
-            // Another directory is at the root's path now, and the old
-            // stream says nothing of it. (Its lock is let go of above:
+        let (over, lost) = {
+            let heard = self.inbox.heard.lock().map_err(|e| stopped(panicked(e)))?;
+            (heard.over.clone(), heard.root_changed)
+        };
+        let roots: Vec<PathBuf> = ignores.iter().map(|(root, _)| root.clone()).collect();
+        let there = roots.first().is_some_and(|project| project.is_dir());
+        if there && (lost || over != FsEvents::wants(&roots)) {
+            // Other roots, or another directory at the path of one, of which
+            // the old stream says nothing. (Its lock is let go of above:
             // dropping the old stream waits for a callback that wants it.)
-            let roots: Vec<PathBuf> = ignores.iter().map(|(root, _)| root.clone()).collect();
             (self.inbox, self.stream) = FsEvents::connect(&roots, &self.start).map_err(&stopped)?;
         }
         let mut heard = self.inbox.heard.lock().map_err(|e| stopped(panicked(e)))?;
@@ -1282,10 +1610,11 @@ impl Source for FsEvents {
         let real: HashSet<PathBuf> = dirs
             .iter()
             .filter_map(|d| {
-                heard
-                    .roots
-                    .iter()
-                    .find_map(|r| Some(r.real.join(d.strip_prefix(&r.path).ok()?)))
+                let inside = heard.roots.iter().filter(|r| d.starts_with(&r.path));
+                match inside.max_by_key(|r| r.path.components().count()) {
+                    Some(r) => Some(under(&r.real, d.strip_prefix(&r.path).ok()?)),
+                    None => fs::canonicalize(d).ok(),
+                }
             })
             .collect();
         let added = !real.is_subset(&heard.dirs);
@@ -1680,6 +2009,205 @@ mod tests {
         }
     }
 
+    /// Added, removed and changed files, at the ends and in between.
+    #[test]
+    fn two_looks_differ_in_what_was_added_removed_or_changed() {
+        let look = |files: &[(&str, u64)]| Snapshot {
+            files: files
+                .iter()
+                .map(|&(p, len)| {
+                    let modified = None;
+                    (PathBuf::from(p), Stamp { modified, len })
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        let before = look(&[("a", 1), ("b", 1), ("d", 1), ("d/x", 1), ("y", 1), ("z", 1)]);
+        let after = look(&[("b", 1), ("c", 1), ("d", 2), ("d/x", 1), ("d.x", 1)]);
+        let want = ["a", "c", "d", "d.x", "y", "z"].map(PathBuf::from);
+        assert_eq!(after.changed_since(&before), want);
+        assert_eq!(before.changed_since(&after), want);
+        assert!(after.changed_since(&after).is_empty());
+        assert_eq!(look(&[]).changed_since(&look(&[("a", 1)])), want[..1]);
+    }
+
+    fn tree(tag: &str, files: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("giong-cli-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let d = resolved(&d);
+        for file in files {
+            fs::create_dir_all(d.join(file).parent().unwrap()).unwrap();
+            fs::write(d.join(file), "").unwrap();
+        }
+        d
+    }
+
+    /// Every package the build reads is watched, each once: one inside the
+    /// project is the project's already, unless its `.gitignore` leaves it
+    /// out. Of a dependency, a package inside it that the build does not
+    /// read is left out.
+    #[test]
+    fn a_package_is_a_root_only_when_no_other_root_has_it() {
+        let d = tree(
+            "roots",
+            &[
+                "app/Cargo.toml",
+                "app/src/main.rs",
+                "app/crates/core/Cargo.toml",
+                "app/vendored/dep/Cargo.toml",
+                "shared/Cargo.toml",
+                "shared/src/lib.rs",
+                "shared/inner/Cargo.toml",
+                "shared/inner/src/lib.rs",
+                "shared/unused/Cargo.toml",
+                "shared/unused/src/lib.rs",
+                "group/Cargo.toml",
+                "group/one/Cargo.toml",
+                "group/two/Cargo.toml",
+                "own/Cargo.toml",
+                "own/three/Cargo.toml",
+            ],
+        );
+        fs::write(d.join("app/.gitignore"), "/vendored\n").unwrap();
+        // Its workspace's Cargo.toml counts, also when a save has just broken it
+        // (the group's is empty); a package that is a workspace has none above.
+        fs::write(d.join("own/three/Cargo.toml"), "[workspace]\n").unwrap();
+        let app = d.join("app");
+        let packages: Vec<PathBuf> = [
+            "shared/inner",
+            "app",
+            "app/crates/core",
+            "app/vendored/dep",
+            "shared",
+            "group/one",
+            "group/two",
+            "own/three",
+            // Not there yet: seen once it is made.
+            "app/later",
+            "later",
+        ]
+        .iter()
+        .map(|p| d.join(p))
+        .collect();
+        let got = roots(&app, &packages);
+        let want = [
+            "app",
+            "app/vendored/dep",
+            "group/one",
+            "group/Cargo.toml",
+            "group/two",
+            "later",
+            "own/three",
+            "shared",
+            "shared/inner",
+        ];
+        assert_eq!(got, want.map(|p| d.join(p)));
+        let snap = Snapshot::take(&got);
+        let has = |p: &str| snap.files.contains_key(&d.join(p));
+        assert!(has("shared/src/lib.rs") && has("shared/inner/src/lib.rs"));
+        assert!(!has("shared/unused/src/lib.rs"));
+
+        // Around the project there may be a package too, which it is part of.
+        let core = d.join("app/crates/core");
+        let got = roots(&core, [&app]);
+        assert_eq!(got, [core.clone(), app.clone()]);
+        assert_eq!(deepest(&got, &core.join("Cargo.toml")), Some(&core));
+        assert_eq!(deepest(&got, &app.join("src/main.rs")), Some(&app));
+        assert_eq!(deepest(&got, &d), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_behind_a_link_is_watched_where_it_is() {
+        let d = tree(
+            "roots-link",
+            &["app/Cargo.toml", "shared/Cargo.toml", "shared/src/lib.rs"],
+        );
+        std::os::unix::fs::symlink("../shared", d.join("app/shared")).unwrap();
+        let got = roots(&d.join("app"), [&d.join("app/shared")]);
+        assert_eq!(got, [d.join("app"), d.join("shared")]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Roots that come after the first build: what the build read is known,
+    /// a file written since it began is a change, and from then on saves
+    /// there are seen as in the project, also of a single file and in a
+    /// directory that is made later.
+    #[test]
+    fn roots_added_later_are_watched_from_the_build_on() {
+        for events in [true, false] {
+            let d = tree(
+                &format!("roots-later-{events}"),
+                &["app/a.rs", "shared/old.rs", "ws/Cargo.toml", "ws/other.txt"],
+            );
+            let app = vec![d.join("app")];
+            let mut w = if events {
+                Watcher::new(app.clone())
+            } else {
+                Watcher::polling(app.clone())
+            };
+            let mode = w.mode();
+            let roots = ["app", "shared", "ws/Cargo.toml", "later"].map(|p| d.join(p));
+            let long_ago = SystemTime::now() - Duration::from_secs(3600);
+            fs::File::options()
+                .write(true)
+                .open(d.join("shared/old.rs"))
+                .and_then(|f| f.set_modified(long_ago))
+                .unwrap();
+            let began = SystemTime::now() - Duration::from_secs(1800);
+            fs::File::options()
+                .write(true)
+                .open(d.join("ws/Cargo.toml"))
+                .and_then(|f| f.set_modified(long_ago))
+                .unwrap();
+            fs::write(d.join("shared/new.rs"), "").unwrap();
+            // Changed in the project and not told yet: still a change.
+            fs::write(d.join("app/a.rs"), "// a").unwrap();
+            assert!(w.set_roots(roots.to_vec(), began));
+            assert_eq!(w.mode(), mode, "{:?}", w.take_notes());
+            assert_eq!(w.roots(), roots);
+            let c = w.look_now(&mut || {}).expect("the two changes");
+            assert_eq!(c.files, [d.join("app/a.rs"), d.join("shared/new.rs")]);
+            assert!(!w.set_roots(roots.to_vec(), began));
+
+            for file in ["shared/old.rs", "ws/Cargo.toml", "app/a.rs"] {
+                fs::write(d.join(file), "// saved").unwrap();
+                assert_eq!(next_change(&mut w).files, [d.join(file)]);
+            }
+            // Beside the one file, in a directory that is not watched.
+            fs::write(d.join("ws/other.txt"), "x").unwrap();
+            assert!(w.look_now(&mut || {}).is_none());
+            fs::create_dir_all(d.join("later")).unwrap();
+            fs::write(d.join("later/lib.rs"), "").unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("later/lib.rs")]);
+
+            // Without a root its files are not there, and nothing changed.
+            assert!(!w.set_roots(app, began));
+            assert!(w.look_now(&mut || {}).is_none());
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_path_is_shown_as_seen_from_the_project() {
+        let show = |dir: &str, path: &str| relative(Path::new(dir), Path::new(path));
+        let up = |p: &str| PathBuf::from(p).display().to_string();
+        if cfg!(unix) {
+            assert_eq!(show("/w/app", "/w/app/src/main.rs"), "src/main.rs");
+            assert_eq!(
+                show("/w/app", "/w/shared/src/lib.rs"),
+                "../shared/src/lib.rs"
+            );
+            assert_eq!(show("/w/a/b", "/w/x"), "../../x");
+            assert_eq!(show("/w/app", "/srv/x.rs"), "/srv/x.rs");
+        } else {
+            assert_eq!(show(r"C:\w\app", r"C:\w\x\a.rs"), up(r"..\x\a.rs"));
+            assert_eq!(show(r"C:\w\app", r"D:\x\a.rs"), up(r"D:\x\a.rs"));
+        }
+    }
+
     /// `look_now` sees a save at once, without an event read or the next
     /// poll (`giong dev wait` asks for it), and nothing when nothing changed.
     #[test]
@@ -1863,6 +2391,8 @@ mod tests {
         real: PathBuf,
         /// An inbox for each stream started.
         streams: Arc<Mutex<Vec<Arc<Inbox>>>>,
+        /// The directories of the last stream.
+        over: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     const CREATED: u32 = 0x100;
@@ -1872,12 +2402,20 @@ mod tests {
 
     impl Fed {
         fn new(root: &Path) -> Fed {
+            Fed::within(root, root)
+        }
+
+        /// Of the project at `root`, with events named from `dir`, which
+        /// holds it.
+        fn within(dir: &Path, root: &Path) -> Fed {
             let streams = Arc::new(Mutex::new(Vec::new()));
+            let over = Arc::new(Mutex::new(Vec::new()));
             let mut w = Watcher::polling(vec![root.to_path_buf()]);
             w.start_events(|roots| {
-                let streams = streams.clone();
-                let start: StartStream = Box::new(move |_, inbox| {
+                let (streams, over) = (streams.clone(), over.clone());
+                let start: StartStream = Box::new(move |dirs, inbox| {
                     streams.lock().unwrap().push(inbox);
+                    *over.lock().unwrap() = dirs.to_vec();
                     Ok(Box::new(()))
                 });
                 Ok(Some(Box::new(FsEvents::open(roots, start).unwrap())))
@@ -1885,8 +2423,9 @@ mod tests {
             assert_eq!(w.mode(), "events");
             Fed {
                 w,
-                real: fs::canonicalize(root).unwrap(),
+                real: fs::canonicalize(dir).unwrap(),
                 streams,
+                over,
             }
         }
 
@@ -1894,7 +2433,7 @@ mod tests {
             self.streams.lock().unwrap().last().unwrap().clone()
         }
 
-        /// Gives an event about `path`, under the root.
+        /// Gives an event about `path`, under the directory.
         fn tell(&self, path: &str, flags: u32) {
             let path = self.real.join(path);
             let event = Event { path: &path, flags };
@@ -2106,6 +2645,9 @@ mod tests {
             ) -> Result<bool, String> {
                 Ok(false)
             }
+            fn touched(&mut self) -> Option<BTreeSet<PathBuf>> {
+                None
+            }
             fn quiet(&self) -> Duration {
                 Duration::ZERO
             }
@@ -2166,6 +2708,9 @@ mod tests {
                 }
                 let before = std::mem::replace(&mut *self.watched.lock().unwrap(), dirs.clone());
                 Ok(!dirs.is_subset(&before))
+            }
+            fn touched(&mut self) -> Option<BTreeSet<PathBuf>> {
+                None
             }
             fn quiet(&self) -> Duration {
                 Duration::ZERO
@@ -2283,6 +2828,91 @@ mod tests {
         assert!(fed.asks());
         fs::remove_dir_all(&d).unwrap();
         fs::remove_dir_all(d.with_extension("old")).unwrap();
+    }
+
+    /// A project with a package beside it, one inside it, and the workspace's
+    /// `Cargo.toml`, a file: one stream over the outermost directories, each
+    /// event by the rules of the root that has the file, and what lies beside
+    /// a root that is a file asks for no look.
+    #[test]
+    fn fsevents_of_several_roots_go_to_the_one_that_looks() {
+        let d = project(
+            "fsevents-roots",
+            &[
+                ("app/.gitignore", "vendor/\n"),
+                ("app/src/main.rs", ""),
+                ("app/vendor/lib/src/lib.rs", ""),
+                ("app/vendor/lib/.gitignore", "made/\n"),
+                ("app/vendor/other/src/lib.rs", ""),
+                ("shared/src/lib.rs", ""),
+                ("ws/Cargo.toml", ""),
+                ("ws/other/src/lib.rs", ""),
+            ],
+        );
+        let roots = ["app", "app/vendor/lib", "shared", "ws/Cargo.toml"].map(|p| d.join(p));
+        let mut fed = Fed::within(&d, &roots[0]);
+        assert!(!fed.w.set_roots(roots.to_vec(), SystemTime::now()));
+        let over = ["app", "shared", "ws"].map(|p| fed.real.join(p));
+        assert_eq!(*fed.over.lock().unwrap(), over);
+        fed.source().touched();
+        for (path, root) in [
+            ("app/src/main.rs", Some("app")),
+            ("app/vendor/lib/src/lib.rs", Some("app/vendor/lib")),
+            ("app/vendor/lib/made/x.rs", None),
+            ("app/vendor/other/src/lib.rs", None),
+            ("shared/src/lib.rs", Some("shared")),
+            ("ws/Cargo.toml", Some("ws/Cargo.toml")),
+            ("ws/other.txt", None),
+            ("ws/other/src/lib.rs", None),
+        ] {
+            fed.tell(path, SAVED);
+            assert_eq!(fed.asks(), root.is_some(), "{path}");
+            let touched = fed.source().touched().expect("only some of the roots");
+            let expected: BTreeSet<PathBuf> = root.iter().map(|r| d.join(r)).collect();
+            assert_eq!(touched, expected, "{path}");
+        }
+        for file in ["shared/src/lib.rs", "ws/Cargo.toml"] {
+            fs::write(d.join(file), "// saved").unwrap();
+            fed.tell(file, SAVED);
+            let c = fed.w.next(POLL).expect("a save under one of the roots");
+            assert_eq!(c.files, [d.join(file)]);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A stream cannot be given more directories: other roots get a new one,
+    /// and so does a root that was not there when the stream began.
+    #[test]
+    fn other_roots_get_a_new_stream() {
+        let d = project(
+            "fsevents-more",
+            &[("app/src/main.rs", ""), ("shared/lib.rs", "")],
+        );
+        let mut fed = Fed::within(&d, &d.join("app"));
+        assert_eq!(*fed.over.lock().unwrap(), [fed.real.join("app")]);
+        let roots = ["app", "shared", "gen/api"].map(|p| d.join(p));
+        assert!(!fed.w.set_roots(roots.to_vec(), SystemTime::now()));
+        let over = ["app", "shared"].map(|p| fed.real.join(p));
+        assert_eq!(*fed.over.lock().unwrap(), over);
+        assert_eq!(fed.streams.lock().unwrap().len(), 2);
+        fed.tell("shared/lib.rs", SAVED);
+        assert!(fed.asks());
+
+        fs::create_dir_all(d.join("gen/api")).unwrap();
+        fs::write(d.join("gen/api/lib.rs"), "").unwrap();
+        assert!(fed.rescan().is_some());
+        let over = ["app", "gen/api", "shared"].map(|p| fed.real.join(p));
+        assert_eq!(*fed.over.lock().unwrap(), over);
+        fed.asks();
+        fed.tell("gen/api/lib.rs", SAVED);
+        assert!(fed.asks());
+        assert_eq!(fed.w.mode(), "events", "{:?}", fed.w.take_notes());
+
+        // The same roots at the next looks: the same stream.
+        let streams = fed.streams.lock().unwrap().len();
+        fed.rescan();
+        assert_eq!(fed.streams.lock().unwrap().len(), streams);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// Where no stream can be had the files are polled, and a note says why.

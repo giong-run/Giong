@@ -455,6 +455,66 @@ pub fn scan(text: &str) -> Vec<Dep> {
     deps
 }
 
+/// The value of every `path = "..."` in a Cargo.toml, whatever table it is
+/// in: of the path dependencies, `[patch]` and `[workspace.dependencies]`,
+/// and of targets, which name a file.
+pub fn path_values(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = &line[..content_end(line)];
+        for (at, _) in line.match_indices("path") {
+            let part_of_a_word =
+                line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let value = line[at + "path".len()..]
+                .trim_start()
+                .strip_prefix('=')
+                .map(str::trim_start);
+            let (false, Some(value)) = (part_of_a_word, value) else {
+                continue;
+            };
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+            let Some((quote, end)) = quote.and_then(|q| Some((q, value[1..].find(q)?))) else {
+                continue;
+            };
+            let value = &value[1..1 + end];
+            out.push(if quote == '"' {
+                value.replace("\\\\", "\\")
+            } else {
+                value.to_string()
+            });
+        }
+    }
+    out
+}
+
+/// Whether a Cargo.toml or a `.cargo/config.toml` rules incremental
+/// compilation out for the dev profile: `incremental = false` in
+/// `[profile.dev]` or, in the configuration, in `[build]`, or a wrapper
+/// around rustc there (sccache refuses an incremental build).
+pub fn turns_incremental_off(text: &str) -> bool {
+    let mut table = String::new();
+    text.lines().any(|line| {
+        let line = line[..content_end(line)].trim();
+        if line.starts_with('[') {
+            table = line.trim_matches(|c| c == '[' || c == ']').to_string();
+            return false;
+        }
+        let Some((key, value)) = key_value(line) else {
+            return false;
+        };
+        let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let key = bare(&format!("{table}.{key}"));
+        let value = bare(&line[value]);
+        match key.trim_start_matches('.') {
+            "profile.dev.incremental" | "build.incremental" => value == "false",
+            "build.rustc-wrapper" | "build.rustc-workspace-wrapper" => value.len() > 2,
+            "build" if value.contains("-wrapper=") => true,
+            "profile.dev" | "profile" | "build" => value.contains("incremental=false"),
+            _ => false,
+        }
+    })
+}
+
 /// One version to change in a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -482,6 +542,53 @@ mod tests {
 
     fn v(s: &str) -> Version {
         crate::host::parse_version(s).unwrap()
+    }
+
+    #[test]
+    fn every_path_a_manifest_names_is_found() {
+        let text = r#"
+[lib]
+path = "src/lib.rs" # path = "comment"
+[dependencies]
+shared = { version = "1", path = "../shared" }
+a.path='../a'
+workpath = "no"
+b = "path"
+[dependencies.c]
+path   =   "..\\c"
+[patch.crates-io]
+d = {path="/abs/d"}
+"#;
+        assert_eq!(
+            path_values(text),
+            ["src/lib.rs", "../shared", "../a", r"..\c", "/abs/d"]
+        );
+    }
+
+    #[test]
+    fn incremental_turned_off_is_found_in_every_form() {
+        for text in [
+            "[profile.dev]\ndebug = 1\nincremental = false\n",
+            "[build]\nincremental=false # slow disk\n",
+            "profile.dev.incremental = false\n",
+            "[profile]\ndev = { incremental = false }\n",
+            "build = { jobs = 2, incremental = false }\n",
+            "[build]\nrustc-wrapper = \"sccache\"\n",
+            "build.rustc-workspace-wrapper = '/usr/bin/sccache'\n",
+            "build = { rustc-wrapper = \"sccache\" }\n",
+        ] {
+            assert!(turns_incremental_off(text), "{text}");
+        }
+        for text in [
+            "",
+            "[profile.dev]\nincremental = true\n",
+            "[profile.dev]\n# incremental = false\n",
+            "[profile.release]\nincremental = false\n",
+            "[package.metadata.x]\nincremental = false\n",
+            "[build]\nrustc-wrapper = \"\"\n",
+        ] {
+            assert!(!turns_incremental_off(text), "{text}");
+        }
     }
 
     #[test]

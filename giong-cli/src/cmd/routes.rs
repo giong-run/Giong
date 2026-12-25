@@ -7,7 +7,7 @@ use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::report::{Failure, Report};
-use crate::service::{self, DevState};
+use crate::service;
 
 pub const MCP_FLAG: Flag = Flag {
     name: "mcp",
@@ -106,8 +106,7 @@ pub fn base_url(flag: Option<&str>) -> String {
     if let Some(b) = flag {
         return b.trim_end_matches('/').to_string();
     }
-    service::project_root()
-        .and_then(|root| DevState::read(&root))
+    service::dev_state()
         .and_then(|d| d.listen.into_iter().next())
         // DevState keeps only loopback host:port entries: a committed
         // dev.json cannot send requests (and replay's env values) elsewhere.
@@ -156,13 +155,14 @@ pub fn curl(base: &str, r: &Route) -> String {
 }
 
 /// `s` as one word for a POSIX shell: as it is when it holds only letters,
-/// digits, `-` and `_` (every method people write), else single-quoted. The
+/// digits and `-_./:,=` (every method people write, an address, a path),
+/// else single-quoted. The
 /// method comes from the service, which may be someone else's (`--mcp`), and
 /// HTTP allows `|`, `&`, `$` and a backquote in one.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:,=".contains(&b))
     {
         s.to_string()
     } else {

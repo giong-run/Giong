@@ -1062,7 +1062,7 @@ fn dev_status(dir: Option<PathBuf>) -> Value {
     let dir = dir
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let root = crate::project::find_manifest_dir(&dir).unwrap_or(dir);
+    let root = crate::service::served_from(&dir).unwrap_or(dir);
     super::devctl::let_the_log_arrive(&root);
     let doc = match crate::state::read_to_string(&crate::state::dir(&root).join("dev.json"))
         .ok()

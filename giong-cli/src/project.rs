@@ -1,12 +1,15 @@
 //! The Cargo project a command works on, found the way cargo finds it.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use giong_json::Value;
 
 use crate::code::Code;
+use crate::dotenv;
+use crate::manifest;
 use crate::report::Failure;
 
 /// A Cargo project: the package or workspace that contains the current
@@ -100,6 +103,17 @@ impl Project {
         })
     }
 
+    /// The folders of the settings (`.env`) of the package around the
+    /// current directory: the workspace's root and the package's own
+    /// ([`dotenv::folders`]).
+    pub fn settings_here(&self) -> Vec<PathBuf> {
+        let package = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| find_manifest_dir(&cwd))
+            .unwrap_or_else(|| self.root.clone());
+        dotenv::folders(&self.root, &package)
+    }
+
     /// The packages of the workspace (not the dependencies).
     pub fn packages(&self) -> impl Iterator<Item = &Value> {
         self.metadata["packages"].as_array().into_iter().flatten()
@@ -109,6 +123,63 @@ impl Project {
     pub fn manifest(&self) -> String {
         fs::read_to_string(self.root.join("Cargo.toml")).unwrap_or_default()
     }
+}
+
+/// [`Project::settings_here`] for the package in `dir`, without a
+/// [`Project`]. Cargo is asked for the workspace only when there is a
+/// Cargo.toml above that could be one.
+pub fn settings_folders(dir: &Path) -> Vec<PathBuf> {
+    let above = dir.ancestors().skip(1);
+    let root = if above.into_iter().any(|d| d.join("Cargo.toml").is_file()) {
+        Project::at(dir).ok().map(|p| p.root)
+    } else {
+        None
+    };
+    dotenv::folders(root.as_deref().unwrap_or(dir), dir)
+}
+
+/// The most packages [`declared_packages`] follows.
+const MAX_DECLARED: usize = 500;
+
+/// The directories of the packages that the Cargo.toml files in `from` name
+/// by path, and those that theirs name, `from` included. Read from the text:
+/// it is for a build that failed, when cargo may not have come to the
+/// package whose fix would mend it (its Cargo.toml does not parse, or it is
+/// not there yet).
+pub fn declared_packages(from: impl IntoIterator<Item = PathBuf>) -> BTreeSet<PathBuf> {
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut next: Vec<PathBuf> = from.into_iter().collect();
+    while let Some(dir) = next.pop() {
+        if found.len() >= MAX_DECLARED || !found.insert(dir.clone()) {
+            continue;
+        }
+        let text = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        for path in manifest::path_values(&text) {
+            let named = plain(&dir.join(path));
+            // A target's file, or a folder that is no package.
+            let other = named.is_file() || (named.is_dir() && !named.join("Cargo.toml").is_file());
+            if !other {
+                next.push(named);
+            }
+        }
+    }
+    found
+}
+
+/// A path without its `.` and `..` parts, as cargo writes it: `/p/app/../shared`
+/// is `/p/shared`.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// `cargo`, as the environment names it (`CARGO` when run through cargo).
@@ -151,6 +222,33 @@ mod tests {
             return;
         }
         assert_eq!(find_manifest_dir(&here.join("src")).as_deref(), Some(here));
+    }
+
+    #[test]
+    fn packages_named_by_path_are_followed_through_their_manifests() {
+        let d = std::env::temp_dir().join(format!("giong-cli-declared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let write = |rel: &str, text: &str| {
+            let p = d.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write("app/src/main.rs", "");
+        write(
+            "app/Cargo.toml",
+            "[[bin]]\npath = \"src/main.rs\"\n[dependencies]\na = { path = \"../a\" }\n\
+             gone = { path = \"../gone\" }\n",
+        );
+        // `a` does not parse as TOML, and names the app again.
+        write(
+            "a/Cargo.toml",
+            "oops\nb.path = \"./../b\"\napp.path = \"../app\"\n",
+        );
+        write("b/Cargo.toml", "[package.metadata]\npath = \"data\"\n");
+        fs::create_dir_all(d.join("b/data")).unwrap();
+        let want = ["a", "app", "b", "gone"].map(|p| d.join(p));
+        assert_eq!(declared_packages([d.join("app")]), BTreeSet::from(want));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
