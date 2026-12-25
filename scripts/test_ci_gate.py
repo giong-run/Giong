@@ -164,6 +164,13 @@ class KnownFlakes(unittest.TestCase):
         self.assertEqual(gate.failed_tests("test pool::late - should panic ... FAILED\ntest a ... ok\n"),
                          ["pool::late"])
 
+    def test_a_test_that_hung_is_a_failed_test(self):
+        # What scripts/ci-watch.py writes when it ends such a step.
+        log = ("2026-12-25T17:14:27.0Z ...test a::late has been running for over 60 seconds\n"
+               "2026-12-25T17:29:27.0Z ci-watch: hung test: a::late\n")
+        self.assertEqual(gate.failed_tests(log), ["a::late"])
+        self.assertIn("did not end", gate.excerpt(log, "a::late"))
+
     def test_a_kernels_job_keeps_what_the_failed_test_printed(self):
         guest = ("[    1.234567] a line of the kernel\n"
                  "GIONG-RUN giong-4f25ed6b\n\nrunning 3 tests\n.\nuring::tests::late --- FAILED\n.\n"

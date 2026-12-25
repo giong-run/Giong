@@ -117,9 +117,10 @@ binary that has run for 20 minutes is a hang, one that has run for 20 seconds is
 runner), each thread's name, state, system call and kernel stack for the ones that are
 not plain tools (gdb's stacks too where it is installed), the kernel log since the step
 began, the containers and the memory left; then it kills the step, names whatever
-survived `SIGKILL`, and fails the step with exit status 124. The log is kept, and
-libtest's own "has been running for over 60 seconds" line in it names the test. The gate
-treats it like any failed test step: a hang is a bug. Nothing else changes: without a
+survived `SIGKILL`, and fails the step with exit status 124. The log is kept. A test that
+hangs does not wait for the limit: once libtest has said that it "has been running for over
+60 seconds", 15 minutes without output end the step, and `ci-watch: hung test: NAME` names
+it for the gate, which treats it like any failed test: a hang is a bug. Nothing else changes: without a
 hang the command's output and exit status pass through, and on a developer's machine
 (no `GIONG_JOB_STARTED`) the script runs the command in its place. A new long step gets
 the same two lines; `scripts/test_ci_watch.py` (in `lint`) fails when a `--job-minutes`

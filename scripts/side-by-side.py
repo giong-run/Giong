@@ -18,7 +18,8 @@ What a reader of the log relies on (scripts/ci-gate.py is one):
   - What a binary prints appears in one piece, under its name, when it ends.
   - After a failure no further binary starts, as with `cargo test`; those that run already
     end first. The last lines name every binary that failed, and the exit status is 101.
-  - A binary still running after a minute is named then and every minute after it. When the
+  - A binary still running after a minute is named then and every minute after it, with what
+    libtest says of its slow tests, by which scripts/ci-watch.py ends a round that hangs. When the
     round is stopped from outside (SIGTERM, as scripts/ci-watch.py does before the job's
     time limit), the binaries that were running are named, with what they had printed.
 
@@ -39,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # After how many seconds a binary that still runs is named, and how often again.
 SLOW = float(os.environ.get("SIDE_BY_SIDE_SLOW", 60))
+SLOW_TEST = re.compile(r"test \S+(?: - should panic)? has been running for over \d+ seconds")
 
 
 def record(path, argv):
@@ -147,10 +149,11 @@ class Round:
             if now - told >= SLOW:
                 told = now
                 with self.lock:
-                    slow = [f"{n} ({now - s:.0f} s)" for n, s, _ in self.running.values()
-                            if now - s >= SLOW]
+                    slow = [(f"{n} ({now - s:.0f} s)", SLOW_TEST.findall(self.printed(f)))
+                            for n, s, f in self.running.values() if now - s >= SLOW]
                 if slow:
-                    self.say("side-by-side: still running: " + ", ".join(slow))
+                    self.say("\n".join(["side-by-side: still running: " + ", ".join(n for n, _ in slow),
+                                        *(line for _, tests in slow for line in tests)]))
         if self.failed:
             self.say("error: test failed: " + ", ".join(self.failed))
             if self.todo:

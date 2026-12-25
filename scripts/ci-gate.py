@@ -147,6 +147,10 @@ FAILURE_NAME = re.compile(r"^    (\S+)$")
 PROGRESS_FAILED = re.compile(r"^(?:test )?([\w:]+)(?: - should panic)?(?: --- | \.\.\. )FAILED\s*$")
 
 
+# What scripts/ci-watch.py says of a test that never ended: libtest lists only those that did.
+HUNG = re.compile(r"^ci-watch: hung test: (\S+)$")
+
+
 def step_kind(name):
     if name.startswith(NEEDS_STEPS):
         return "needs"
@@ -160,12 +164,12 @@ def failed_tests(log):
     its output and once without; a name is kept once), and those of its progress lines.
     The `kernels` jobs keep only the progress lines: the list of a test that failed inside
     the virtual machine never reaches the log, and until 2026-12-22 a known flake was no
-    known flake there (#1084 ejected two pull requests)."""
+    known flake there (#1084 ejected two pull requests). A test that hung is one too."""
     names = []
     listing = False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
-        m = PROGRESS_FAILED.match(line)
+        m = PROGRESS_FAILED.match(line) or HUNG.match(line)
         if m and m.group(1) not in names:
             names.append(m.group(1))
         if line.strip() == "failures:":
@@ -317,6 +321,9 @@ def excerpt(log, name, lines=20):
     out, inside = [], False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
+        m = HUNG.match(line)
+        if m and m.group(1) == name:
+            return "It did not end. The end of the step's log shows its threads."
         if line.startswith("---- "):
             inside = line.startswith(f"---- {name} ")
             continue

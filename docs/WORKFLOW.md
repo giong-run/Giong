@@ -210,7 +210,14 @@ In the merge queue `scripts/check.sh test` and `fallback` now run four at once
 three held: 6 jobs instead of 18. Cargo still builds and lists the binaries and gives each its
 directory and environment. What a binary prints comes in one piece when it ends, so the gate
 names a failed test as before; one that hangs is named every minute, and again when the job is
-stopped. A pull request still runs its round one binary after another, as a developer's `cargo
+stopped.
+
+A test that hangs used to hold its job until the limit, and the queue with it: 41 minutes on
+2026-12-25, for one `fallback` job with the other 96 done. `scripts/ci-watch.py` now ends the step
+after 15 minutes without output, once libtest has announced a slow test. In six good queue runs the
+longest such silence was 389 s. The gate reads the test's name and opens the issue, as for a failure.
+
+A pull request still runs its round one binary after another, as a developer's `cargo
 test` does, so that a test that needs the machine for itself, or cannot bear company, is met by
 both.
 

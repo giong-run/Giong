@@ -53,6 +53,9 @@ fn THIS_may_fail() {
 fn THIS_may_hang() {
     if what("THIS hangs") {
         eprintln!("THIS is about to hang");
+        // What libtest prints after a minute, past the capture of its output.
+        let line = "test THIS_may_hang has been running for over 60 seconds\n";
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
 }
@@ -137,6 +140,9 @@ class SideBySide(unittest.TestCase):
         for line in process.stdout:
             seen += line
             if "still running: small/two (" in line:
+                # libtest's own line, by which scripts/ci-watch.py knows of the hang.
+                self.assertEqual(process.stdout.readline(),
+                                 "test two_may_hang has been running for over 60 seconds\n")
                 break
         process.send_signal(signal.SIGTERM)
         out, _ = process.communicate(timeout=30)
