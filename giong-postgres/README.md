@@ -130,6 +130,7 @@ Both are tested in CI against PgBouncer in transaction mode.
 | `row.is_null(column)`, `row.columns()`, `row.len()` | Whether a value is `NULL`; the columns' names and types; how many there are. |
 | `Pool::new(config, max_size)` | A pool for the current worker. Connections are opened when needed, up to `max_size`. Size it to the database server's cores, shared among the workers (see [Performance](#performance)). |
 | `.wait_timeout(duration)` | How long `get()` and the statement methods wait when every connection is taken, 5 s by default. |
+| `.max_pipeline(statements)` | The most statements the statement methods keep on one connection at a time, 1024 by default. A limit of 16, say, together with a short `wait_timeout` keeps a slow server from collecting work nobody waits for any more. |
 | `.idle_timeout(duration)`, `.max_lifetime(duration)` | Close a connection unused for this long (10 min by default); replace one older than this (30 min, less up to 10% so that connections opened together are not replaced together). |
 | `pool.query(..)` and the other statement methods | Run on the least busy connection, pipelined with other tasks' statements. They refuse transaction statements, session changes and `COPY ... FROM STDIN` before sending them (`ErrorKind::Statement`). |
 | `Config::gather_answers(true)` | While the server owes a connection two answers or more, its reader lets them gather for 20 µs before it reads, so the server stops waking it once per statement: 3.5 times the point statements on one connection shared by many tasks, at the cost of a busy client core (see [Performance](#performance)). Off by default. |
@@ -195,7 +196,7 @@ An error from the server affects only its own statement: the statements that oth
 | `Pool::wait_timeout` | 5 s | `ErrorKind::PoolTimeout`. It bounds the wait for a connection; a task that opens a new connection itself waits up to `connect_timeout` instead. |
 | `Pool::idle_timeout` | 10 min | The connection is closed. |
 | `Pool::max_lifetime` | 30 min, less up to 10% | The connection is closed once no statement uses it, and a new one is opened when needed. |
-| Statements on one pooled connection at a time | 1024 | The statement methods use another connection, or wait for room. A `Client` used directly has no such bound: its callers decide how many tasks share it. |
+| Statements on one pooled connection at a time (`Pool::max_pipeline`) | 1024 | The statement methods use another connection, or wait for room. A `Client` used directly has no such bound: its callers decide how many tasks share it. |
 
 ## Performance
 
