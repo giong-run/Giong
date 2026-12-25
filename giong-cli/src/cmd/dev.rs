@@ -1182,6 +1182,7 @@ impl Dev {
                    "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
         );
         let mut asked = None;
+        let mut news = state::News::of(&self.project.root);
         loop {
             if let Some(keys) = self.keys.as_ref().filter(|_| self.served) {
                 keys.tell();
@@ -1227,26 +1228,35 @@ impl Dev {
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
                 // waits for a look at the files rather than for this wait,
-                // someone asks for a start or for the database, `giong check`
+                // someone asks for an end, a start or the database, `giong check`
                 // or `giong test` asks the warm build to make way, or a key
                 // was typed. What has the name of a request already was not
                 // taken as one ([`state::take`]): it would end every wait.
                 let root = self.project.root.clone();
                 let dir = state::dir(&root);
-                let mut requests = vec![dir.join(WAIT_FILE), dir.join(RESTART_FILE)];
+                let names = [WAIT_FILE, RESTART_FILE, STOP_FILE];
+                let mut requests: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
                 requests.extend(self_warms.then(|| dir.join(warm::YIELD_FILE)));
                 requests.retain(|r| !state::asked(r));
                 // Both closures need the runner, and never run at once.
                 let runner = RefCell::new(&mut *self);
+                let mut first = true;
                 let mut asked = || {
                     // An error of the service goes to dev.json while the
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
-                    runner.borrow().write_state_if_asked();
-                    requests.iter().any(|r| state::asked(r))
-                        || devctl::let_go_asked(&root).is_some()
-                        || runner.borrow().keys.as_ref().is_some_and(Keys::pending)
+                    // Once in every wait whatever the time of `.giong` says:
+                    // not every file system keeps it.
+                    if std::mem::take(&mut first) || news.any() {
+                        runner.borrow().write_state_if_asked();
+                        if requests.iter().any(|r| state::asked(r))
+                            || devctl::let_go_asked(&root).is_some()
+                        {
+                            return true;
+                        }
+                    }
+                    runner.borrow().keys.as_ref().is_some_and(Keys::pending)
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
                 watcher.next_until(left.unwrap_or(POLL).min(POLL), &mut seen, &mut asked)
