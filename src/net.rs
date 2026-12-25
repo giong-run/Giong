@@ -2069,18 +2069,14 @@ impl TcpListener {
             let (sock, held) = share::bind(share::Proto::Tcp, addr, true, || {
                 Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
             })?;
-            let listener = Self {
+            Ok(Self {
                 inner: ListenSocket::new(sock),
                 balance: None,
                 held,
                 lent: Cell::new(false),
                 #[cfg(windows)]
                 spread: None,
-            };
-            // A failure from here on drops `listener`, which gives the
-            // port up.
-            listener.inner.socket().listen(4096)?;
-            Ok(listener)
+            })
         };
         #[cfg(unix)]
         return bind();
