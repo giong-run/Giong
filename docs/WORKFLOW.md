@@ -210,6 +210,18 @@ within two seconds of each other.
 
 Soaks and the long fuzz runs do not take turns yet.
 
+**The one-minute fuzz runs take a job per crate, not per target.** Every merge used to start 85
+jobs at once, more than there are runners, most of them building the same crate again. A
+crate's targets are now built once and run side by side (`scripts/fuzz-short.sh`): 16 jobs.
+The nightly run keeps a job, and ten minutes, per target.
+
+**What a push to `main` runs.** Nothing, when the merge queue passed the very commit, now also
+when it changed the CI workflows: 3 of 40 pushes did, and each ran every job once more, taking
+half of the runners from the queue for most of an hour. What that run was for, the caches that
+only a run on `main` can leave to pull requests, comes from one run in the night after such a
+push, which takes its turn. A commit without a green run of the queue still runs every job at
+once.
+
 **Two repairs of v3.1.** The gate and the watch ask for a run's jobs 50 at a time where
 GitHub answers a page of 100 with 502. It does so for some runs every time, which blinded
 both for 25 minutes on 2026-12-23. And no job goes on in a run that was stopped: the tests
@@ -402,7 +414,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 - **v3.2** (2026-12-24): a run of CI dispatched on a branch waits, an hour at most, until the
   merge queue has the runners it needs and no earlier dispatched run is going on; no job
-  goes on in a stopped run; the gate reads a run's jobs in pages GitHub does answer.
+  goes on in a stopped run; the short fuzz runs take 16 jobs instead of 85; the gate reads
+  a run's jobs in pages GitHub does answer.
 - **v3.1** (2026-12-22): queue runs that have failed for good, or whose group is gone, are
   stopped (`.github/workflows/queue-watch.yml`).
 - **v3** (2026-12-22): the release build in four jobs, the rounds of the tests in three, the

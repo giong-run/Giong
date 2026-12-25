@@ -423,7 +423,7 @@ pub(crate) enum Io {
         addr: *const SockAddr,
         len: SockLen,
         /// The socket was made non-blocking where it was made (see
-        /// [`Driver::nonblocking_sockets`]): the epoll driver registers it
+        /// [`Driver::nonblocking_sockets`]): a readiness driver registers it
         /// without `FIONBIO`, and, since nothing can have been received on
         /// a socket that has not begun to connect, starts it dry (see
         /// `readiness::Registration::dry`). Always `false` elsewhere.
@@ -436,7 +436,7 @@ pub(crate) enum Io {
         buf: *mut u8,
         len: u32,
         /// A TCP stream's, where a receive that comes back short found the
-        /// socket empty: the epoll driver then makes no receive on it until
+        /// socket empty: a readiness driver then makes no receive on it until
         /// the poller reports data (see `readiness::Registration::dry`).
         /// `false` for every other socket, and where a short receive can
         /// leave data behind (kernel TLS stops at the end of a record).
@@ -575,9 +575,10 @@ pub(crate) enum Io {
         in_worker: bool,
     },
     /// Runs `job` on a blocking thread: the file operations Windows has no
-    /// overlapped form of (opens, metadata, renames, directory listings).
-    /// The result is what [`BlockingJob::run`] returns.
-    #[cfg(windows)]
+    /// overlapped form of (opens, metadata, renames, directory listings),
+    /// and on kqueue a whole file read or written in one go. The result is
+    /// what [`BlockingJob::run`] returns.
+    #[cfg(any(windows, target_os = "macos", giong_libkqueue))]
     Blocking { job: *mut dyn BlockingJob },
     /// `TransmitFile`: sends `len` bytes of `file` from `offset` on the
     /// stream socket `fd`, straight from the system's file cache.
@@ -603,9 +604,10 @@ pub(crate) enum ProbeKind {
 /// What an [`Io::Blocking`] runs. It lives in the operation's resources, so
 /// the driver keeps it until the job has reported, and only the blocking
 /// thread touches it in between.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", giong_libkqueue))]
 pub(crate) trait BlockingJob: Send {
-    /// Does the work; 0 or more on success, a negated error code on failure.
+    /// Does the work; 0 or more on success (on Unix a descriptor, which is
+    /// closed if nobody takes it), a negated error code on failure.
     fn run(&mut self) -> i32;
 }
 
@@ -624,6 +626,10 @@ impl Io {
         }
         #[cfg(target_os = "linux")]
         if matches!(self, Io::Probe { .. }) {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        if matches!(self, Io::Blocking { .. }) {
             return true;
         }
         matches!(self, Io::OpenAt { .. })
@@ -1460,8 +1466,7 @@ impl Driver {
     }
 
     /// Stream receive `key` can come back short with more data queued (see
-    /// `Readiness::recv_stops_short`). Only the epoll driver skips receives
-    /// after a short one.
+    /// `Readiness::recv_stops_short`): kernel TLS, so Linux only.
     pub(crate) fn recv_stops_short(&mut self, key: usize) {
         match self {
             #[cfg(target_os = "linux")]
@@ -1474,8 +1479,7 @@ impl Driver {
     }
 
     /// The caller's own non-blocking receive on stream `fd` came back short
-    /// (see `Readiness::recv_came_short`). Only the epoll driver keeps
-    /// track of empty sockets.
+    /// (see `Readiness::recv_came_short`). Linux only, as its callers are.
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_came_short(&mut self, fd: i32) {
         if let Driver::Epoll(d) = self {
@@ -1687,23 +1691,31 @@ impl Driver {
     /// be non-blocking from the start (`SOCK_NONBLOCK`), and then announced
     /// with [`nonblocking_known`](Self::nonblocking_known): the epoll
     /// driver, which would otherwise set the mode with `FIONBIO` when it
-    /// first uses the socket. io_uring needs no mode, and its sockets keep
+    /// first uses the socket, and the kqueue driver, which sets it once
+    /// where the socket is made. io_uring needs no mode, and its sockets keep
     /// the one they have always had. Not in a replay: its sockets are
     /// stand-ins that the driver never uses.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[inline]
     pub(crate) fn nonblocking_sockets(&self) -> bool {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
             return false;
         }
-        matches!(self, Driver::Epoll(_))
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(_) => false,
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(_) => true,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(_) => true,
+        }
     }
 
     /// Says that socket `fd`, which a new [`TcpStream`](crate::net::TcpStream)
     /// or datagram socket of this worker owns from now on, was made
     /// non-blocking where it was made (`SOCK_NONBLOCK` in `socket` or
-    /// `accept4`): the epoll driver registers it without `FIONBIO`. (A
+    /// `accept4`): the readiness driver registers it without `FIONBIO`. (A
     /// socket about to connect says so in its [`Io::Connect`] instead.)
     ///
     /// The fact goes with the socket object to the worker that wraps it (a
@@ -1715,10 +1727,15 @@ impl Driver {
     /// as long as the worker. So the mark never outlives the socket it was
     /// made for, and a blocking socket that gets the number later (from
     /// `from_std`, say) is still made non-blocking.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn nonblocking_known(&mut self, fd: RawSock) {
-        if let Driver::Epoll(d) = self {
-            d.nonblocking_known(fd);
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(_) => {}
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.nonblocking_known(fd),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.nonblocking_known(fd),
         }
     }
 
