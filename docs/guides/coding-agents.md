@@ -34,6 +34,7 @@ giong dev wait --json           # after each edit: returns once the files as the
 curl http://127.0.0.1:8080/health
 giong dev status --json         # is it up, where, and why not (failure: code, cause, compiler's text or last lines, fix); recent_errors: the last panics and 5xx, with route and cause
 giong dev logs --lines 50       # what the service printed
+giong dev restart               # starts the service again without a change to the code
 giong check --json              # compiler, clippy and giong's own checks: run before calling it done
 giong fix                       # applies the fixes that need no judgement
 giong test                      # the tests, on io_uring and on epoll

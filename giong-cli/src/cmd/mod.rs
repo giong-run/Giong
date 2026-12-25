@@ -114,8 +114,8 @@ const HABITS: &[(&[&str], &str)] = &[
     ),
     (
         &["restart", "reload"],
-        "giong dev restarts the service on every save; to start it over, giong dev stop, then \
-         giong dev --background",
+        "giong dev restart starts the service again without a build; giong dev does it by itself \
+         on every save",
     ),
     (
         &["status", "ps", "ls", "list"],
@@ -281,6 +281,7 @@ mod tests {
             ("ps", "giong dev status"),
             ("run", "giong dev"),
             ("start", "giong dev --background"),
+            ("restart", "giong dev restart"),
             ("build", "cargo build"),
             ("lint", "giong check"),
             ("fmt", "cargo fmt"),

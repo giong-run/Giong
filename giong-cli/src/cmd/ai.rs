@@ -244,7 +244,8 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      watching: fix the code.\n\
      2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing\n   \
      a connection. A change that does not compile or does not start stops the service: no old\n   \
-     build answers, a request is refused until the code works, and the next save serves again.\n\
+     build answers, a request is refused until the code works, and the next save serves again.\n   \
+     `giong dev restart` starts it again without a change to the code.\n\
      3. After each edit, run `giong dev wait --json`: it returns once the build of the files as\n   \
      they are now serves (exit 0), or with the error that stopped it (exit 1). Then:\n   \
      {try_it}\
@@ -1118,6 +1119,7 @@ mod tests {
             "giong dev --background",
             "giong dev status",
             "giong dev logs",
+            "giong dev restart",
             "giong dev stop",
             "http://127.0.0.1:PORT",
             "Do not run the service with `cargo run`",

@@ -312,7 +312,7 @@ fn words_of_other_tools_are_answered_with_the_command() {
         (&["build"], "cargo build"),
         (&["db:migrate"], "giong db migrate"),
         (&["dev", "log"], "did you mean giong dev logs?"),
-        (&["dev", "restart"], "giong dev stop, then giong dev"),
+        (&["dev", "reload"], "giong dev restart starts"),
     ] {
         let out = giong(args).arg("--json").run();
         let v = crate::schema::parse_single_document(&out.stdout).unwrap();

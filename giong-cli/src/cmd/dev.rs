@@ -66,10 +66,12 @@ use crate::args::{Args, Flag, Kind};
 use crate::build;
 use crate::code::Code;
 use crate::dotenv;
+use crate::keys::Keys;
 use crate::project::{self, Project};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
+use crate::term::{Progress, Screen};
 use crate::watch::{self, Change, Snapshot, Watcher, POLL};
 
 pub const COMMAND: Command = Command {
@@ -80,6 +82,7 @@ pub const COMMAND: Command = Command {
             [--ui] [--ui-port N] [--warm] [-- service arguments]\n\
             giong dev status [--all]\n\
             giong dev wait [--timeout S]\n\
+            giong dev restart [--timeout S]\n\
             giong dev logs [--lines N] [--follow]\n\
             giong dev stop [--all]\n\n\
             One giong dev per project serves it on localhost and rebuilds on every save; there \
@@ -88,6 +91,7 @@ pub const COMMAND: Command = Command {
             it serves, with its address; status says what runs (with --all: on this machine), \
             wait returns once the build of the files as they are now serves or has failed \
             (after an edit: giong dev wait --json, then send requests), \
+            restart starts the service again without a build and returns as wait does, \
             logs prints the service's last lines (--follow, -f: and every new one until \
             Ctrl-C or giong dev stops), and stop stops it and what giong started for \
             the project (a database container, its data kept).\n\n\
@@ -99,7 +103,9 @@ pub const COMMAND: Command = Command {
             building, on the new address when LISTEN changed. It watches the project and the \
             path dependencies outside it. The service gets the variables of .env (in a \
             workspace the root's, then its own package's), WORKERS=2 (unless set, or \
-            --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
+            --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. In a terminal a request is \
+            one row and keys work: h and Enter lists them. --once builds, runs the service until \
+            it exits, and stops. \
             The listening addresses come from --listen or LISTEN (environment, then .env, then \
             .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
@@ -137,8 +143,8 @@ pub const COMMAND: Command = Command {
         Flag {
             name: "timeout",
             kind: Kind::Value,
-            help: "with wait: the most seconds to wait for the build to serve or fail (default \
-                   120)",
+            help: "with wait or restart: the most seconds to wait for the service to serve or \
+                   fail (default 120)",
         },
         Flag {
             name: "release",
@@ -245,9 +251,12 @@ const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
-/// The file in `.giong/` by which `giong db` asks the runner to start the
-/// service again on the database it changed ([`devctl::ask_restart`]).
+/// The file in `.giong/` by which `giong dev restart`, and `giong db` for the
+/// database it changed, ask the runner to start the service again
+/// ([`devctl::ask_restart`]). It holds who asks.
 pub(crate) const RESTART_FILE: &str = "restart";
+/// What [`RESTART_FILE`] holds when `giong dev restart` asks.
+pub(crate) const RESTART_WORD: &str = "giong dev restart";
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -259,6 +268,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
         Some("status") => return devctl::status(args),
         Some("wait") => return devctl::wait(args),
+        Some("restart") => return devctl::restart(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
         Some(word) => return Err(devctl::unknown_word(word)),
@@ -272,7 +282,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
         return Err(Failure::new(
             Code::USAGE,
             "--all, --lines, --follow and --timeout go with a word: giong dev status --all, giong \
-             dev stop --all, giong dev logs --lines N --follow, giong dev wait --timeout S",
+             dev stop --all, giong dev logs --lines N --follow, giong dev wait --timeout S, giong \
+             dev restart --timeout S",
             "add the word",
         ));
     }
@@ -380,6 +391,10 @@ struct Retiring {
 struct Dev {
     project: Project,
     json: bool,
+    /// Where it writes for people, when not with `--json`.
+    screen: Arc<Screen>,
+    /// The keys a person can use, once the first build is over.
+    keys: Option<Keys>,
     package: String,
     bin: String,
     /// The directory of the package that has the binary.
@@ -457,8 +472,12 @@ struct Dev {
     /// began (Unix ms), written once what it found was built and served or
     /// failed: a waiter that asked before then has its answer.
     synced_at: Option<u64>,
-    /// When a request of `giong db` to start the service again was last
-    /// taken ([`Dev::restart_asked`]).
+    /// The service is to start again, and has not since ([`Dev::restart_asked`]).
+    restart_wanted: bool,
+    /// When a request to start the service again was last taken: at that
+    /// start, or at the build it needed that failed. Written with a state
+    /// that says so, so whoever asked before then finds the outcome of its
+    /// request once `starting` and `building` are over.
     restart_taken_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
@@ -575,8 +594,14 @@ pub fn sources(from: &[PathBuf]) -> String {
 
 /// One pass of the build store over `profile`, and its hourly gc: says
 /// what it saved, and nothing when it saved nothing or could not run
-/// (`giong cache` tells why).
-fn store_pass(profile: &Path, build_dir: &Path, root: &Path, json: bool, cancel: &AtomicBool) {
+/// (`giong cache` tells why). Without a `screen` it says so in JSON.
+fn store_pass(
+    profile: &Path,
+    build_dir: &Path,
+    root: &Path,
+    screen: Option<&Screen>,
+    cancel: &AtomicBool,
+) {
     let Ok(store) = store::Store::open() else {
         return;
     };
@@ -588,14 +613,14 @@ fn store_pass(profile: &Path, build_dir: &Path, root: &Path, json: bool, cancel:
     };
     let _ = store::note_built(&store, build_dir, root);
     let say = |message: String, fields: Value| {
-        if json {
+        if let Some(screen) = screen {
+            screen.say("store", false, &message);
+        } else {
             let mut doc = json!({"event": "store", "message": message, "time": unix_ms()});
             if let (Some(d), Value::Object(f)) = (doc.as_object_mut(), fields) {
                 d.extend(f);
             }
             let _ = writeln!(std::io::stdout().lock(), "{doc}");
-        } else {
-            let _ = writeln!(std::io::stderr().lock(), "giong dev: {message}");
         }
     };
     if pass.linked_bytes > 0 {
@@ -682,6 +707,8 @@ impl Dev {
         })?;
         let mut dev = Dev {
             json: args.json(),
+            screen: Arc::new(Screen::new(args.json())),
+            keys: None,
             package,
             bin,
             package_dir,
@@ -723,6 +750,7 @@ impl Dev {
             failure: None,
             starting: false,
             synced_at: None,
+            restart_wanted: false,
             restart_taken_at: None,
             recent_errors: Arc::new(Mutex::new(RecentErrors::default())),
             newest: None,
@@ -965,6 +993,12 @@ impl Dev {
         if self.once {
             return self.wait_once();
         }
+        if !self.json && !self.background {
+            self.keys = Keys::start(
+                &self.screen,
+                self.addresses.first().map(|a| probe_address(*a)),
+            );
+        }
         // The first build may have written Cargo.lock: not a change to build
         // again for, nor one of dependencies when it comes with a save made
         // during that build.
@@ -982,16 +1016,19 @@ impl Dev {
             json!({"watch": watcher.mode(),
                    "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
         );
-        let (mut asked, mut again) = (None, false);
+        let mut asked = None;
         loop {
+            if let Some(keys) = self.keys.as_ref().filter(|_| self.served) {
+                keys.tell();
+            }
             // `giong dev wait` asked: the files are looked at now, and once
             // what changed is built and served (or failed), the time of the
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
             asked = self.wait_asked().or(asked);
-            // `giong db` asked for a start on the database it changed. What
-            // it wrote (.env) is looked at now too, so one start does both.
-            again |= self.restart_asked();
+            // A start was asked for: what changed (.env, by `giong db`) is
+            // looked at now too, so one start does both.
+            let again = self.restart_asked();
             // The build starts right after a save, and is given up when
             // another one follows; the files settle before the next.
             watcher.hurry(self.deps_built && self.given_up == 0);
@@ -1006,8 +1043,8 @@ impl Dev {
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
                 // waits for a look at the files rather than for this wait,
-                // `giong db` asks for a start, or `giong check` or `giong
-                // test` asks the warm build to make way.
+                // someone asks for a start, `giong check` or `giong test`
+                // asks the warm build to make way, or a key was typed.
                 let request = state::dir(&self.project.root).join(WAIT_FILE);
                 let restart = state::dir(&self.project.root).join(RESTART_FILE);
                 let make_way = state::dir(&self.project.root).join(warm::YIELD_FILE);
@@ -1021,6 +1058,7 @@ impl Dev {
                     state::exists(&request)
                         || state::exists(&restart)
                         || (self_warms && state::exists(&make_way))
+                        || runner.borrow().keys.as_ref().is_some_and(Keys::pending)
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
                 watcher.next_until(POLL, &mut seen, &mut asked)
@@ -1041,16 +1079,16 @@ impl Dev {
             self.make_way_if_asked();
             self.tick_warm();
             self.write_state_on_errors();
-            let (starts, looked) = (self.starts, changes.is_some());
             if let Some(changes) = self.with_unbuilt(changes) {
                 self.changed(changes, before, &mut watcher);
             }
             if self.unbuilt.is_empty() {
-                // Not when the changes started it already.
-                if std::mem::take(&mut again) && self.starts == starts {
-                    if self.exe.is_some() {
+                // Not when the changes started it already, or failed to.
+                if self.restart_wanted {
+                    // `cargo clean` takes the binary away.
+                    if self.exe.as_ref().is_some_and(|exe| exe.is_file()) {
                         self.restart(Instant::now());
-                    } else if !looked {
+                    } else {
                         self.rebuild(Instant::now(), &[], None);
                     }
                 }
@@ -1256,20 +1294,37 @@ impl Dev {
         Some(unix_ms())
     }
 
-    /// `giong db` asked for the service to start again (`.giong/restart`).
+    /// Whether the service is to start again: `giong dev restart` or `giong
+    /// db` asked (`.giong/restart`), or the key `r`, and no start answered
+    /// yet ([`Dev::restart_answered`]).
     fn restart_asked(&mut self) -> bool {
         let request = state::dir(&self.project.root).join(RESTART_FILE);
-        if !state::exists(&request) {
-            return false;
+        if state::exists(&request) {
+            let who = state::read_to_string(&request).unwrap_or_default();
+            let _ = fs::remove_file(&request);
+            let message = if who == RESTART_WORD {
+                "giong dev restart asked for it: the service starts again"
+            } else {
+                "giong db changed the database: the service starts again on it"
+            };
+            self.say("note", message.into(), json!({}));
+            self.restart_wanted = true;
         }
-        let _ = fs::remove_file(&request);
-        self.restart_taken_at = Some(unix_ms());
-        self.say(
-            "note",
-            "giong db changed the database: the service starts again on it".into(),
-            json!({}),
-        );
-        true
+        if self.keys.as_ref().is_some_and(Keys::restart) {
+            self.say("note", "the service starts again".into(), json!({}));
+            self.restart_wanted = true;
+        }
+        self.restart_wanted
+    }
+
+    /// The start that begins now, or the build it needed and that failed, is
+    /// the answer to every request made until now. The caller writes the
+    /// state, which says at once that it is under way or has failed.
+    fn restart_answered(&mut self) {
+        if self.restart_asked() {
+            self.restart_wanted = false;
+            self.restart_taken_at = Some(unix_ms());
+        }
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -1401,8 +1456,20 @@ impl Dev {
         }
     }
 
-    /// `giong dev stop` asked this runner to stop (`.giong/stop`).
-    fn stop_asked(&self) -> bool {
+    /// Whether the key `q` was typed.
+    fn quits(&self) -> bool {
+        self.keys.as_ref().is_some_and(Keys::quit)
+    }
+
+    /// `giong dev stop` (`.giong/stop`) or the key `q` asked this runner to
+    /// stop.
+    fn stop_asked(&mut self) -> bool {
+        if self.quits() {
+            self.say("stopping", "stopping".into(), json!({}));
+            // The person saw what went wrong as it happened.
+            self.report = Report::new("dev").quiet();
+            return true;
+        }
         let request = state::dir(&self.project.root).join("stop");
         if !state::exists(&request) {
             return false;
@@ -1478,7 +1545,12 @@ impl Dev {
                 return;
             }
         }
-        if let Some(pid) = self.same_build_serves(changed) {
+        let kept = if self.restart_asked() {
+            None
+        } else {
+            self.same_build_serves(changed)
+        };
+        if let Some(pid) = kept {
             self.write_state();
             self.say(
                 "note",
@@ -1640,25 +1712,41 @@ impl Dev {
             &[]
         };
         let root = &self.project.root;
+        let progress = Progress::start(&self.screen);
+        let said = progress.as_ref().map(Progress::listener);
+        let keys = self.keys.as_ref();
         let ran = match watcher {
             None => {
+                // This cargo has the terminal, and may ask for a password
+                // there to fetch a dependency.
+                keys.inspect(|k| k.pause(true));
                 let began = Instant::now();
                 let mut told = 0;
+                // The progress line says as much already.
+                let quiet = said.is_some();
                 let mut tell = |compiled: usize| {
+                    if quiet {
+                        return;
+                    }
                     if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
                         self.say("building", message, json!({"compiled": compiled}));
                     }
                 };
-                build::run_for_service(root, "build", &cargo_args, env, &mut tell).map(Some)
+                let ran = build::run_for_service(root, "build", &cargo_args, env, said, &mut tell);
+                keys.inspect(|k| k.pause(false));
+                ran.map(Some)
             }
             Some(w) => {
-                let mut saved = || w.saved_since(false);
-                match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
+                let quit = || keys.is_some_and(Keys::quit);
+                let mut give_up = || quit() || w.saved_since(false);
+                let ran = build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
+                match ran {
                     Ok(Some(_)) if w.saved_since(true) => Ok(None),
                     ran => ran,
                 }
             }
         };
+        drop(progress);
         let outcome = match ran {
             Ok(Some(mut o)) => {
                 self.note_packages(&mut o);
@@ -1712,16 +1800,15 @@ impl Dev {
             .collect();
         if !self.json {
             // Errors first, as cargo would show them, in colour.
-            let mut err = std::io::stderr().lock();
             for r in &outcome.rendered {
-                let _ = write!(err, "{r}");
+                self.screen.text(r);
             }
             // cargo that failed before the compiler said anything (a build
             // script, a crate it cannot fetch): what it printed was read, not
             // passed on.
             for f in &outcome.findings {
                 if f.code == Code::CARGO_FAILED {
-                    let _ = writeln!(err, "{}", f.detail);
+                    self.screen.text(&format!("{}\n", f.detail));
                 }
             }
         }
@@ -1791,6 +1878,11 @@ impl Dev {
         let Some(exe) = self.exe.clone() else {
             return;
         };
+        self.restart_answered();
+        // Said before the running build is asked to end: with `dev.json` as it
+        // was, whoever looks meanwhile finds a service that stopped by itself.
+        self.starting = true;
+        self.write_state();
         let mut stopped_first = match self.follow_address() {
             Ok(stopped) => stopped,
             Err(f) => return self.cannot_start(f, None),
@@ -1807,8 +1899,6 @@ impl Dev {
         if let Err(f) = self.bind() {
             return self.cannot_start(f, stopped_first);
         }
-        self.starting = true;
-        self.write_state();
         let started = self.start(&exe, shared);
         self.starting = false;
         match started {
@@ -1832,6 +1922,8 @@ impl Dev {
                 }
                 self.start_store_pass();
             }
+            // The next turn of [`Dev::serve`] stops.
+            Err(_) if self.quits() => {}
             Err(finding) => {
                 ends_with_us(Role::Starting, None);
                 self.report.push(finding.clone());
@@ -1844,6 +1936,7 @@ impl Dev {
     /// A start that failed before the service was started: `LISTEN` is no
     /// address, or it cannot be bound. The next save tries again.
     fn cannot_start(&mut self, f: Failure, stopped: Option<u32>) {
+        self.starting = false;
         let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
         self.report.push(finding.clone());
         let fields = json!({"finding": finding.to_json()});
@@ -1863,6 +1956,9 @@ impl Dev {
         mut fields: Value,
         stopped_before: Option<u32>,
     ) {
+        if stage == "build" {
+            self.restart_answered();
+        }
         let pid = self.current.as_ref().map(|old| old.pid);
         self.stop_serving();
         let stopped = pid.or(stopped_before);
@@ -1899,7 +1995,7 @@ impl Dev {
         self.write_state();
         self.say(event, message, fields);
         if !self.json && !fix.is_empty() {
-            let _ = writeln!(std::io::stderr().lock(), "giong dev:   fix: {fix}");
+            self.screen.say("fix", false, &format!("  fix: {fix}"));
         }
     }
 
@@ -2115,6 +2211,9 @@ impl Dev {
                 }
                 return Err(self.exited_finding(&service, Some(status)));
             }
+            if self.quits() {
+                return Err(given_up(&mut service));
+            }
             let now = Instant::now();
             // A main thread that panicked ends the process: wait for that
             // (the backtrace can take a while on Windows) instead of calling
@@ -2251,6 +2350,9 @@ impl Dev {
                 }
                 return Err(self.exited_finding(service, Some(status)));
             }
+            if self.quits() {
+                return Err(given_up(service));
+            }
             let settled = settle_until.is_some_and(|t| Instant::now() >= t);
             if settled && !service.main_panicked.load(Ordering::Relaxed) {
                 return Ok(binds);
@@ -2342,28 +2444,26 @@ impl Dev {
             let recent = Arc::clone(&self.recent_errors);
             let root = self.project.root.clone();
             let pid = service.pid;
-            let echo = !self.json;
-            let mut shown = Echo::new(&root, &service.mcp);
+            let screen = (!self.json).then(|| Arc::clone(&self.screen));
+            let mut echo = Echo::new(&root, &service.mcp);
             let main_panicked = Arc::clone(&service.main_panicked);
             let spoke = Arc::clone(&service.spoke);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
                 let mut scan = PanicScan::default();
-                let print = |bytes: &[u8]| {
-                    let _ = if is_err {
-                        std::io::stderr().lock().write_all(bytes)
-                    } else {
-                        std::io::stdout().lock().write_all(bytes)
-                    };
+                let show = |lines: Vec<u8>| {
+                    if let Some(screen) = &screen {
+                        for line in lines.split_inclusive(|b| *b == b'\n') {
+                            screen.service(is_err, line);
+                        }
+                    }
                 };
                 loop {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) | Err(_) => {
-                            if echo {
-                                print(&shown.rest());
-                            }
+                            show(echo.rest());
                             break;
                         }
                         Ok(_) => {}
@@ -2375,12 +2475,10 @@ impl Dev {
                     if let Ok(mut f) = log.lock() {
                         f.write_line(&line);
                     }
-                    if echo {
-                        print(&shown.line(&line));
-                    }
+                    show(echo.line(&line));
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
                     // Not one of the service's last words either.
-                    if shown.is_own(&text) {
+                    if echo.is_own(&text) {
                         continue;
                     }
                     // `thread 'main' panicked at`, or `thread 'main' (id)
@@ -2730,6 +2828,7 @@ impl Dev {
             "starting": self.starting,
             "synced_at": self.synced_at,
             "restart_taken_at": self.restart_taken_at,
+            "once": self.once,
             "recent_errors": self.recent_errors_json(),
             "warnings": {"count": self.build.warnings, "first": self.warnings},
             // `--warm` (null without): state, step, took_ms.
@@ -2784,7 +2883,9 @@ impl Dev {
             }
             let _ = writeln!(std::io::stdout().lock(), "{doc}");
         } else {
-            let _ = writeln!(std::io::stderr().lock(), "giong dev: {message}");
+            // `failure`, or the finding of a program that --once ran.
+            let failed = fields.get("failure").or(fields.get("finding")).is_some();
+            self.screen.say(event, failed, &message);
         }
     }
 
@@ -2855,7 +2956,7 @@ impl Dev {
             .join(if self.release { "release" } else { "debug" });
         let build_dir = self.project.build_dir.clone();
         let root = self.project.root.clone();
-        let json = self.json;
+        let screen = (!self.json).then(|| Arc::clone(&self.screen));
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let leaving = self.cargo_leaving.take();
@@ -2867,7 +2968,7 @@ impl Dev {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            store_pass(&profile, &build_dir, &root, json, &stop);
+            store_pass(&profile, &build_dir, &root, screen.as_deref(), &stop);
         });
         self.store_pass = Some((handle, cancel));
     }
@@ -2881,6 +2982,10 @@ impl Dev {
 
     /// Stops everything it started and removes its state file.
     fn shutdown(&mut self) {
+        // What is typed from here on is for the shell.
+        if let Some(keys) = &self.keys {
+            keys.pause(true);
+        }
         if let Some(w) = self.warm.as_mut() {
             w.stop();
         }
@@ -2900,6 +3005,7 @@ impl Dev {
         // The folder of short socket paths, when the project's was too long.
         #[cfg(unix)]
         let _ = fs::remove_dir(short_socket_dir());
+        self.screen.end();
     }
 }
 
@@ -3146,6 +3252,14 @@ fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<
     } else {
         format!("still building after {} s ({crates})", elapsed.as_secs())
     })
+}
+
+/// Ends a new build that nobody waits for any more: `q` was typed. What it
+/// gives is shown to no one ([`Dev::restart`]).
+fn given_up(service: &mut Service) -> Finding {
+    let _ = service.child.kill();
+    let _ = service.child.wait();
+    start_failed("giong dev was asked to stop before the service served".into())
 }
 
 /// A service that returned from `main` (status 0) while giong dev watched.

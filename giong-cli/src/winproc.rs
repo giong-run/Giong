@@ -1,11 +1,12 @@
-//! The parent of a process on Windows, from a Toolhelp32 snapshot, and the
-//! identity and link count of a file.
+//! The parent of a process on Windows, from a Toolhelp32 snapshot, the
+//! identity and link count of a file, and a console that shows colours.
 //!
 //! `giong dev status` and `stop` trust a service pid from `.giong/dev.json`
 //! only when the verified runner is its parent; Windows offers no command
 //! that tells a parent quickly, so this asks the system directly (#385).
 //! The build store (src/store.rs) needs to know which files are hard links
-//! of one another, which std tells only on Unix.
+//! of one another, which std tells only on Unix. `giong dev` (src/term.rs)
+//! writes escape sequences, which a console shows only when asked to.
 //!
 //! With `noinherit`, `devsock`, `inotify`, `fsevents` and `unixproc`, one of the six
 //! modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
@@ -50,6 +51,88 @@ extern "system" {
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInformation) -> i32;
+    fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+    fn GetConsoleScreenBufferInfo(console: *mut c_void, info: *mut ScreenBuffer) -> i32;
+}
+
+/// CONSOLE_SCREEN_BUFFER_INFO, laid out as in wincon.h.
+#[repr(C)]
+#[derive(Default)]
+struct ScreenBuffer {
+    size: [i16; 2],
+    cursor: [i16; 2],
+    attributes: u16,
+    /// Left, top, right and bottom of what the window shows.
+    window: [i16; 4],
+    largest: [i16; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<ScreenBuffer>() == 22);
+
+/// A console asked to show escape sequences, and the mode it had before.
+pub struct Console {
+    /// The handle, as a number: this process keeps it open to its end, and
+    /// any of its threads may use it.
+    handle: usize,
+    before: u32,
+}
+
+impl Console {
+    pub fn of_stdout() -> Option<Console> {
+        use std::os::windows::io::AsRawHandle;
+        Console::ask(std::io::stdout().as_raw_handle().cast())
+    }
+
+    pub fn of_stderr() -> Option<Console> {
+        use std::os::windows::io::AsRawHandle;
+        Console::ask(std::io::stderr().as_raw_handle().cast())
+    }
+
+    /// None when `handle` is no console (a terminal of MSYS is a pipe), or
+    /// one of a Windows that knows no escape sequences.
+    fn ask(handle: *mut c_void) -> Option<Console> {
+        const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        let mut before = 0;
+        // SAFETY: the handle is this process's own standard handle, open
+        // until it ends, and `before` is a live u32. On a handle that is no
+        // console both calls fail and change nothing.
+        let ok = unsafe {
+            GetConsoleMode(handle, &mut before) != 0
+                && SetConsoleMode(
+                    handle,
+                    before | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                ) != 0
+        };
+        ok.then_some(Console {
+            handle: handle as usize,
+            before,
+        })
+    }
+
+    /// Gives the console the mode it had.
+    pub fn restore(&self) {
+        // SAFETY: as in `ask`.
+        unsafe {
+            SetConsoleMode(self.handle as *mut c_void, self.before);
+        }
+    }
+}
+
+/// How many columns the console on standard error shows.
+pub fn terminal_columns() -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = ScreenBuffer::default();
+    // SAFETY: the handle is this process's own standard error, and `info` a
+    // live, writable CONSOLE_SCREEN_BUFFER_INFO that the call fills.
+    let ok = unsafe {
+        GetConsoleScreenBufferInfo(std::io::stderr().as_raw_handle().cast(), &mut info) != 0
+    };
+    let [left, _, right, _] = info.window;
+    usize::try_from(i32::from(right) - i32::from(left) + 1)
+        .ok()
+        .filter(|_| ok)
 }
 
 /// BY_HANDLE_FILE_INFORMATION, laid out as in fileapi.h.

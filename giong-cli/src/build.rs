@@ -102,9 +102,13 @@ pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi
 /// How often [`run_unless`] asks whether to give the build up.
 const ASK_EVERY: Duration = Duration::from_millis(25);
 
+/// Called with what cargo says while it runs: each line of its standard
+/// error, and its progress bar each time it is drawn.
+pub type Said = Box<dyn FnMut(&str) + Send>;
+
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, &[], |_| false, &mut |_| {})
+    run_until(dir, subcommand, args, &[], |_| false, None, &mut |_| {})
 }
 
 /// [`run`] with variables added to cargo's environment, for a build whose
@@ -112,15 +116,16 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
 /// the build is done ([`leave`]). `tell` is called again and again until then,
 /// at least every [`ASK_EVERY`], with how many crates cargo has compiled: the
 /// first build of a project can take minutes, and cargo prints nothing to a
-/// pipe.
+/// pipe. With `said`, it is asked for its progress bar there.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
+    said: Option<Said>,
     tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, env, told, tell)
+    run_until(dir, subcommand, args, env, told, said, tell)
 }
 
 /// `cargo <subcommand>` up to its exit, or up to the first message after
@@ -131,13 +136,14 @@ fn run_until(
     args: &[String],
     env: &[(&str, &str)],
     enough: fn(&Outcome) -> bool,
+    said: Option<Said>,
     tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
-    set_up(&mut cmd, dir, subcommand, args, env);
+    set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
     let mut child = cmd.spawn().map_err(cargo_missing)?;
-    let err_thread = read_stderr(&mut child);
+    let err_thread = read_stderr(&mut child, said);
     let mut out = Outcome::default();
     let lines = stdout_lines(&mut child);
     loop {
@@ -179,18 +185,19 @@ pub fn run_unless(
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
+    said: Option<Said>,
     give_up: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Outcome>, Failure> {
     let start = Instant::now();
     let program = cargo().get_program().to_os_string();
     let mut cmd = leashed(&program, Priority::Normal);
-    set_up(&mut cmd, dir, subcommand, args, env);
+    set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run_for_service(dir, subcommand, args, env, &mut |_| {}).map(Some),
+        Err(_) => return run_for_service(dir, subcommand, args, env, said, &mut |_| {}).map(Some),
     };
-    let err_thread = read_stderr(&mut child);
+    let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
     let mut out = Outcome::default();
     let mut asked = Instant::now();
@@ -223,7 +230,21 @@ pub fn run_unless(
     Ok(Some(out))
 }
 
-fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String], env: &[(&str, &str)]) {
+fn set_up(
+    cmd: &mut Command,
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    bar: bool,
+) {
+    if bar {
+        // Cargo draws its bar on a terminal only, and here it writes to a
+        // pipe. Wide, since the names it builds come last and are cut first.
+        cmd.env("CARGO_TERM_PROGRESS_WHEN", "always")
+            .env("CARGO_TERM_PROGRESS_WIDTH", "240")
+            .env("CARGO_TERM_PROGRESS_TERM_INTEGRATION", "false");
+    }
     cmd.arg(subcommand)
         .arg(MESSAGE_FORMAT)
         .args(args)
@@ -241,12 +262,16 @@ fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String], env:
 /// manifest among them.
 type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 
-fn read_stderr(child: &mut Child) -> Stderr {
+fn read_stderr(child: &mut Child, said: Option<Said>) -> Stderr {
     let stderr = child.stderr.take().expect("piped");
     std::thread::spawn(move || {
         let mut tail: Vec<String> = Vec::new();
         let mut manifest = ManifestWarnings::default();
-        for line in lossy_lines(stderr) {
+        let lines: Box<dyn Iterator<Item = String>> = match said {
+            Some(said) => Box::new(lines_without_bars(stderr, said)),
+            None => Box::new(lossy_lines(stderr)),
+        };
+        for line in lines {
             manifest.line(&line);
             tail.push(line);
             if tail.len() > 40 {
@@ -423,6 +448,50 @@ pub(crate) fn lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = St
                 }
                 Some(String::from_utf8_lossy(&buf).into_owned())
             }
+        }
+    })
+}
+
+/// [`lossy_lines`] of cargo's standard error when it draws its progress bar
+/// there, without the bar. Cargo ends each bar with a carriage return and
+/// writes the next bar, or a line, over it, as in
+/// `Building [==>   ] 3/10: serde\r   Compiling syn v2.0.1\n`. `said` gets
+/// the bars and the lines, each as soon as it is there.
+fn lines_without_bars(stream: impl std::io::Read, mut said: Said) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || loop {
+        let (used, end) = match reader.fill_buf() {
+            Ok(bytes) => match bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) {
+                Some(at) => {
+                    line.extend_from_slice(&bytes[..at]);
+                    (at + 1, Some(bytes[at]))
+                }
+                None => {
+                    line.extend_from_slice(bytes);
+                    (bytes.len(), None)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => (0, None),
+        };
+        reader.consume(used);
+        if end.is_none() && used > 0 {
+            continue;
+        }
+        if end.is_none() && line.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+        said(&text);
+        if end != Some(b'\r') {
+            return Some(text);
+        }
+        // The end of a line that a program of Windows wrote, not of a bar:
+        // only the next byte says, and it may be a long time coming.
+        if reader.fill_buf().is_ok_and(|next| next.starts_with(b"\n")) {
+            reader.consume(1);
+            return Some(text);
         }
     })
 }
@@ -788,6 +857,37 @@ mod tests {
         let place = found[1].place.as_ref().unwrap();
         assert_eq!((place.file.as_str(), place.line), ("member/Cargo.toml", 9));
         assert_eq!(found[1].title, "unused dependency `b`");
+    }
+
+    /// What cargo writes to a pipe when it is asked for its bar there, with
+    /// a line end of Windows and a line that is cut off.
+    #[test]
+    fn the_progress_bar_is_told_and_is_in_no_line() {
+        use std::sync::{Arc, Mutex};
+        let stderr = b"   Compiling a v0.1.0\n    Building [>  ] 0/2: a   \r    \
+            Building [=> ] 1/2: b   \rwarning: unused\r\nCMake Error [x]: no\r\n    Finished\r\nlast";
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let said = {
+            let told = Arc::clone(&told);
+            Box::new(move |text: &str| told.lock().unwrap().push(text.trim().to_string()))
+        };
+        let lines: Vec<String> = lines_without_bars(&stderr[..], said).collect();
+        assert_eq!(
+            lines,
+            [
+                "   Compiling a v0.1.0",
+                "warning: unused",
+                "CMake Error [x]: no",
+                "    Finished",
+                "last"
+            ]
+        );
+        let told = told.lock().unwrap();
+        assert_eq!(
+            told[1..3],
+            ["Building [>  ] 0/2: a", "Building [=> ] 1/2: b"]
+        );
+        assert_eq!(told.len(), 7);
     }
 
     #[test]
