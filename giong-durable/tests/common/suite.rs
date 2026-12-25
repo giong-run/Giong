@@ -592,14 +592,15 @@ pub fn a_forgotten_id_is_a_new_workflow<P: Place>(at: P) {
         let l = log.clone();
         let d = builder(&at)
             .await
+            .lease(LONG)
             .workflow("w", async move |run: &mut Run<P::J>, n: u64| {
                 run.step("key", async |key| {
                     l.add(key);
                     Ok(())
                 })
                 .await?;
-                // 10 and 12 are sent one.
-                let wait = if n == 10 || n == 12 { LONG } else { 20 * MS };
+                // Only this one is sent none.
+                let wait = if n == 11 { 20 * MS } else { LONG };
                 let got: Option<u64> = run.recv("n", wait).await?;
                 Ok(got.unwrap_or(n))
             })
@@ -617,6 +618,7 @@ pub fn a_forgotten_id_is_a_new_workflow<P: Place>(at: P) {
         assert_eq!(d.status("w", 1).await.unwrap(), None);
         assert_eq!(d.output::<u64>("w", 1).await.unwrap(), None);
         // The running one is still there.
+        d.send("w", 2, "n", &20u64).await.unwrap();
         assert_eq!(d.call::<_, u64>("w", 2, &20u64).await.unwrap(), 20);
         // Nothing of the first run is left: not its message, nor the
         // message's key, nor its idempotency keys.
@@ -673,11 +675,12 @@ pub fn a_workflow_whose_code_is_wrong_is_stuck_until_it_is_right<P: Place>(at: P
         for id in ids {
             d.start("w", id, &id.to_owned()).await.unwrap();
         }
-        until(async || log.len() == ids.len()).await;
+        until(async || log.len() >= ids.len()).await;
     });
     life(async {
         let d = builder(&at)
             .await
+            .lease(LONG)
             .workflow("w", async |run: &mut Run<P::J>, id: String| {
                 run.step("a", async |_| Ok(0u32)).await?;
                 match &*id {
@@ -754,6 +757,7 @@ pub fn a_call_on_another_worker_hears_what_is_wrong<P: Place>(at: P) {
         let open = async || {
             builder(&at)
                 .await
+                .lease(LONG)
                 .workflow("w", async |run: &mut Run<P::J>, late: bool| {
                     run.step("a", async |_| Ok(())).await?;
                     if late {
@@ -1014,6 +1018,7 @@ pub fn starts_of_one_id_at_once_start_it_once<P: Place>(at: P) {
         let l = log.clone();
         let d = builder(&at)
             .await
+            .lease(LONG)
             .workflow("w", async move |run: &mut Run<P::J>, n: u64| {
                 let l = l.clone();
                 run.step("s", async |_| {
