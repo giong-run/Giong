@@ -95,10 +95,11 @@ jobs:
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
-        # Every target. `dir` is where the crate's fuzz/ directory is, when
-        # not in `crate/`. `flags` adds libFuzzer options: DNS answers over
-        # TCP reach 64 KiB, and one must never take long to parse (it would
-        # freeze a worker).
+        # Every target (scripts/release.py check compares the list with the
+        # fuzz_targets/ directories). `dir` is where the crate's fuzz/
+        # directory is, when not in `crate/`. `flags` adds libFuzzer options:
+        # DNS answers over TCP reach 64 KiB, and one must never take long to
+        # parse (it would freeze a worker).
         run: |
           all=$(jq -c -s . <<'EOF'
           { "crate": "giong", "dir": ".", "target": "dns_response", "flags": "-max_len=65538 -timeout=2" }
@@ -120,6 +121,7 @@ jobs:
           { "crate": "giong-http", "target": "acme" }
           { "crate": "giong-http", "target": "h3_server" }
           { "crate": "giong-http", "target": "h3_client" }
+          { "crate": "giong-http", "target": "websocket" }
           { "crate": "giong-postgres", "target": "messages" }
           { "crate": "giong-postgres", "target": "scram" }
           { "crate": "giong-postgres", "target": "url" }
