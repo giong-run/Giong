@@ -1286,14 +1286,30 @@ Where giong is behind:
   CPU cycles or less; ahead on 2025. The same as before.
 - **Small files read by a single task**: 4 to 5% fewer a second.
 - **Against 1.6.36**, one case is slower on some machines: JSON over 256 connections to the
-  bare server lost 15 and 17% on two of 16 machines, both with an EPYC 7763 (still 16 to 18%
-  more than Tokio), and gained 3 to 18% on the other 14. With `giong-http` it gained 2 to 25%
-  on all 16. On those two machines both versions run at one of two speeds, about 145 and
-  about 122 thousand a second: 1.6.36 took the slow one in one round of nine, this version in
-  eight. Most likely the difference is what the server pays for waking the load generator,
+  bare server lost 13, 15 and 17% on three of 17 machines with Windows Server 2022, all three
+  with an EPYC 7763 (still 16 to 20% more than Tokio), and gained 3 to 18% on the other 14,
+  at least five of them with that CPU. With `giong-http` it gained 2 to 25% on all 17. On the
+  two slower machines that ran it nine times both versions run at one of two speeds, about 145
+  and about 122 thousand a second: 1.6.36 took the slow one in one round of nine, this version
+  in eight. Most likely the difference is what the server pays for waking the load generator,
   whose threads sleep until the next answer comes: with load threads that never sleep, this
-  version serves 12% more on the machine of the two that ran it, and 5 to 12% more on all
-  eight that did. The wake-ups themselves were not counted.
+  version serves 12% more on the one of the three that ran it, and 5 to 12% more on all eight
+  machines that did. The wake-ups themselves were not counted.
+
+  Five other cases came out more than 3% lower than 1.6.36, each on one machine; on the
+  others the same case was at most 2% lower, or higher. The ranges overlap, except for the
+  uploads to `giong-http`. They may be noise, but five runs do not settle it.
+
+  | Thousands a second | giong (range) | 1.6.36 (range) | elsewhere |
+  |---|---|---|---|
+  | `fs::metadata`, 16 tasks, 2025, 1 CPU | 126.4 (92 to 136) | 137.0 (129 to 139) | -2% on 2022 |
+  | 16 KiB uploads, 2022, 2 CPUs | 98.1 (82 to 112) | 109.1 (90 to 120) | +1 to +18% on eleven |
+  | 16 KiB uploads to `giong-http`, 2022, 1 CPU | 70.3 (56 to 71) | 73.3 (73 to 74) | +5 to +28% on eleven |
+  | appends of 4 tasks, 2022, 1 CPU | 50.8 (48 to 54) | 53.5 (50 to 57) | +2% on 2025 |
+  | `read_at`, 16 tasks, 2022, 1 CPU | 181.1 (178 to 189) | 188.2 (181 to 189) | +1% on 2025 |
+
+  Answers of 1 MiB were 3 to 8% lower in four of these cells; over 25 runs they are level
+  (-0.3 to +11%).
 
 Reproduce with `bench/windows.sh`; the raw data, with two CPUs too, is in
 [`bench/results/windows`](../bench/results/windows).
