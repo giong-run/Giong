@@ -21,7 +21,7 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
+use crate::executor::{drop_quietly, Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -187,7 +187,10 @@ impl WorkerShared {
             self.closed.store(true, Ordering::Release);
             mem::take(&mut *queue)
         };
-        drop(dropped);
+        // One by one, and quietly, as the tasks themselves are: a panic in
+        // what a job captured would cut short the teardown this is part of,
+        // and a second one end the process.
+        dropped.into_iter().for_each(drop_quietly);
     }
 }
 
@@ -607,8 +610,8 @@ impl RuntimeShared {
             self.jobs_len.taken();
         }
         // Outside the lock: dropping a job cancels its handle, which wakes
-        // whoever awaits it.
-        drop(stranded);
+        // whoever awaits it. Quietly, as in `WorkerShared::close`.
+        stranded.into_iter().for_each(drop_quietly);
         self.lanes.stop();
     }
 

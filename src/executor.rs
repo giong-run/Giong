@@ -968,7 +968,7 @@ fn panicked_in_drop<T>(
 
 /// Drops a value, swallowing a panic from its destructor so that one broken
 /// task cannot take the whole worker thread down.
-fn drop_quietly<T>(value: T) {
+pub(crate) fn drop_quietly<T>(value: T) {
     let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(value)));
 }
 
