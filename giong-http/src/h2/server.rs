@@ -2968,6 +2968,9 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             }
             if let Some(slot) = slot {
                 slot.set_idle(idle);
+                if s.open_streams() > 0 {
+                    slot.serves();
+                }
             }
 
             // Streams woken while the others were polled: let the rest of the

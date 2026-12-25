@@ -2428,6 +2428,33 @@ impl Slot {
         self.mark(idle);
     }
 
+    /// The connection serves a request. If it was asked to close, the
+    /// request arrived just before: it closes after it, but that may take
+    /// long, so another idle connection may be asked meanwhile.
+    #[inline]
+    pub(crate) fn serves(&self) {
+        if self.slots.evicting.get() != 0 {
+            self.serves_on();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn serves_on(&self) {
+        let slots = &*self.slots;
+        if self.place == NO_PLACE {
+            return;
+        }
+        let (word, bit) = (self.place as usize / 64, 1u64 << (self.place % 64));
+        let mut evicted = slots.evicted.borrow_mut();
+        if evicted[word] & bit != 0 {
+            evicted[word] &= !bit;
+            drop(evicted);
+            slots.evicting.set(slots.evicting.get() - 1);
+            slots.waiting.wake();
+        }
+    }
+
     /// The wait for the next request ended without anything received (the
     /// connection parks, or its deadline passed): no longer idle, but
     /// unlike `set_idle(false)` this does not count as having been busy.
@@ -4677,6 +4704,9 @@ impl<T: Transport> Conn<T> {
         };
         match received {
             Ok(chunk) if !chunk.is_empty() => {
+                if let Some(slot) = &self._slot {
+                    slot.serves();
+                }
                 self.append(&chunk);
                 drop(chunk);
                 self.account(0)
@@ -5272,6 +5302,55 @@ mod tests {
                 taken.expect("a slot").expect("taken");
             }
             assert_eq!(slots.open.get(), 0);
+        });
+    }
+
+    /// A connection asked to close may have received a request just before.
+    /// While it serves that one, which may take for ever (an event stream),
+    /// another idle connection is asked to make room.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_serves_on_does_not_keep_others_from_making_room() {
+        use std::os::fd::AsRawFd;
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (ours, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                ours.set_nonblocking(true).unwrap();
+                let mut slot = slots.take(false).await;
+                slot.set_fd(ours.as_raw_fd());
+                slot.set_idle(false);
+                slot.set_idle(true);
+                held.push((slot, ours, client));
+            }
+            let asked = |i: usize| {
+                let mut ours: &std::os::unix::net::UnixStream = &held[i].1;
+                matches!(std::io::Read::read(&mut ours, &mut [0]), Ok(0))
+            };
+            let waiter = slots.clone();
+            let waiter = giong::spawn(async move { waiter.take(true).await });
+            giong::yield_now().await;
+            assert_eq!([asked(0), asked(1)], [true, false]);
+            // It reads the end, as it should: no reason to ask another.
+            held[0].0.end_idle_wait();
+            giong::yield_now().await;
+            assert!(!asked(1));
+            // Or a request.
+            held[0].0.set_idle(false);
+            held[0].0.serves();
+            for _ in 0..100 {
+                giong::yield_now().await;
+            }
+            assert!(asked(1), "nobody makes room");
+            drop(held.pop());
+            drop(
+                giong::time::timeout(Duration::from_secs(20), waiter)
+                    .await
+                    .unwrap(),
+            );
+            drop(held);
+            assert_eq!((slots.open.get(), slots.evicting.get()), (0, 0));
         });
     }
 
