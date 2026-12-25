@@ -2456,6 +2456,27 @@ mod tests {
         super::bind(addr, Some(sc)).unwrap()
     }
 
+    /// A burst to many clients at once leaves a few buffers behind, not all
+    /// that it took.
+    #[test]
+    fn a_burst_leaves_few_spare_buffers() {
+        giong::block_on(async {
+            let (sh, _) = server_with(1);
+            let to = sh.sock.local_addr().unwrap();
+            for _ in 0..2 * super::SPARE_MAX {
+                let one = super::Send {
+                    data: vec![0; 1200],
+                    to,
+                    segment: 0,
+                    ecn: 0,
+                    src: None,
+                };
+                super::send(sh.clone(), one).await;
+            }
+            assert_eq!(sh.st.borrow().spare.len(), super::SPARE_MAX);
+        });
+    }
+
     /// A client without a socket: its packets are given to the server by
     /// hand, as from any address and at any moment.
     struct Peer {
