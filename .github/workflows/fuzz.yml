@@ -10,8 +10,8 @@ name: Fuzz
 # against the reference one. Every night each target runs for 10 minutes and
 # its corpus is kept in the Actions cache, so the corpus keeps growing. A pull
 # request gets a one-minute run of the targets of the crates it changes, and
-# of the targets that go through them (one
-# target of each crate when it changes this file), and a push to main a
+# of the targets that go through them (every
+# target when it changes this file), and a push to main a
 # one-minute run of every target, which catches a change in one crate that
 # breaks another's target. A crash fails the job and uploads the input that
 # caused it.
@@ -202,11 +202,8 @@ jobs:
           if [ "$EVENT" = pull_request ]; then
             changed=$(git diff --name-only HEAD^1 HEAD)
             if grep -qxE '\.github/workflows/fuzz\.yml|scripts/fuzz-(reach\.py|short\.sh)' <<<"$changed"; then
-              # A change to this file or to its scripts: one target of
-              # each crate, enough to see that every crate's fuzz job still
-              # runs.
-              all=$(jq -c 'group_by(.crate) | map(.[0])' <<<"$all")
-              crates=$(jq -c '[.[].crate]' <<<"$all")
+              # A change to this file or to its scripts: every target.
+              crates=$(jq -c '[.[].crate] | unique' <<<"$all")
             else
               # The crate of each changed file: its top directory, or the
               # core crate for src/ and fuzz/.
