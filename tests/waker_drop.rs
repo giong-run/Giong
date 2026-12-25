@@ -275,14 +275,16 @@ fn a_scope_lets_go_of_wakers_unlocked() {
             })));
             let mut run = Box::pin(scope.run(std::future::pending::<std::io::Result<()>>()));
             for _ in 0..3 {
-                let child = child.clone();
+                let of = child.clone();
                 poll_with(
                     run.as_mut(),
                     waker(&ran, move || {
-                        let waker = child.lock().unwrap().take();
-                        waker.expect("the child was polled").wake();
+                        if let Some(waker) = of.lock().unwrap().take() {
+                            waker.wake();
+                        }
                     }),
                 );
+                assert!(child.lock().unwrap().is_some(), "the child is polled");
             }
             assert_eq!(ran.load(Ordering::SeqCst), 2);
             drop(run);
