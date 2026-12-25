@@ -456,7 +456,8 @@ BUILD = dict(
     lede=("giong's stack is its own crates, with no macros in the runtime or the framework. The "
           "same small JSON service, with request ids, logging, gzip and a timeout, on giong-web and "
           "on axum with tower-http, each with only the features it uses. The clean debug build is a "
-          "quarter shorter; an edit, a release build and the binary come out about the same:"),
+          "quarter shorter. An edit and a release build take about as long on both, and giong's "
+          "binary is 5% larger:"),
     rows=[  # (what, giong, axum, giong value, axum value) -- lower is better on every row
         ("Crates in the build", "14", "72", 14, 72),
         ("Clean debug build", "9.0 s", "12.3 s", 8.96, 12.26),
