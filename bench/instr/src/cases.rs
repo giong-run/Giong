@@ -757,7 +757,7 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     // moved the io_uring `idle-http1` heap by 24.6 or 36.9 bytes per
     // connection from one CI run to the next (#507).
     // A connection that has had its answer was accepted too, and may have
-    // parked since (an HTTPS one, after 1 s of handshakes): its task is gone,
+    // parked since (a TLS one, after 1 s of handshakes): its task is gone,
     // so the task count alone could wait forever.
     let mut opened = 0;
     let mut sent = 0;
@@ -777,19 +777,18 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     while !done.load(Ordering::Acquire) {
         giong::time::sleep(Duration::from_millis(5)).await;
     }
-    // An idle TLS connection gives its record keys back after
-    // Server::park_idle_after (1 s): wait until every connection has, or the
-    // count would depend on how long the handshakes took. An HTTPS one also
-    // parks then, and its task's memory goes back to the allocator at the
-    // latest a second after the last connection parked (`Parking::release_at`
-    // in giong-http): 2.5 s. The other cases measure after 200 ms.
+    // An idle connection parks after Server::park_idle_after (1 s), and its
+    // task's memory goes back to the allocator at the latest a second after
+    // the last connection parked (`Parking::release_at` in giong-http). Over
+    // TLS, wait until every connection has (2.5 s), or the count would
+    // depend on how long the handshakes took. The other cases measure what
+    // a connection holds before it parks, after 200 ms.
     // BENCH_IDLE_SETTLE_MS overrides them all.
     let settle = std::env::var("BENCH_IDLE_SETTLE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(match proto {
-            Proto::Https => 2500,
-            Proto::H2Tls => 1500,
+            Proto::Https | Proto::H2Tls => 2500,
             _ => 200,
         });
     giong::time::sleep(Duration::from_millis(settle)).await;

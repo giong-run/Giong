@@ -15,6 +15,6 @@ mod wake;
 pub(crate) use frame::PREFACE;
 #[cfg(feature = "http3")]
 pub(crate) use server::budget;
-pub(crate) use server::serve;
+pub(crate) use server::{serve, Rested};
 #[cfg(test)]
 mod tests;
