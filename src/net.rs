@@ -322,6 +322,9 @@ pub(crate) mod nobufs {
 /// of the worker whose driver it belongs to.
 pub(crate) struct MultiSlot {
     kind: MultiKind,
+    /// Its place among the tasks that wait for a pool buffer, once it has
+    /// waited (see `BufPool::wait`).
+    waits_at: Cell<u32>,
     key: Cell<Option<(usize, usize)>>,
 }
 
@@ -329,6 +332,7 @@ impl MultiSlot {
     pub(crate) fn new(kind: MultiKind) -> Self {
         Self {
             kind,
+            waits_at: Cell::new(0),
             key: Cell::new(None),
         }
     }
@@ -1200,7 +1204,7 @@ impl StreamSocket {
                             true => RecvKind::StreamOnce,
                             false => RecvKind::Stream,
                         };
-                        if !wait_for_pool(&mut driver, cx, kind) {
+                        if !wait_for_pool(&mut driver, cx, kind, key, &self.recv) {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
@@ -1916,10 +1920,16 @@ impl Drop for StreamSocket {
 
 /// Makes sure the kernel has a pool buffer to receive into before a receive
 /// of `kind` is armed. Returns `false` if the caller has to wait for one
-/// (its waker is registered with the pool). On io_uring a stream receive of
+/// (its waker is registered with the pool, for operation `key` of `slot`). On io_uring a stream receive of
 /// one buffer never waits here: the driver arms it without a buffer and
 /// submits it when one is free (`Uring::defer_recv`).
-pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, kind: RecvKind) -> bool {
+pub(crate) fn wait_for_pool(
+    driver: &mut Driver,
+    cx: &mut Context<'_>,
+    kind: RecvKind,
+    key: usize,
+    slot: &MultiSlot,
+) -> bool {
     if driver.ensure_recv_buffer(kind) {
         return true;
     }
@@ -1931,7 +1941,7 @@ pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, kind: Rec
     }
     // ... and if user code holds all the rest, wait for one to come back
     // instead of spinning on ENOBUFS.
-    driver.pool().wait(cx.waker());
+    driver.pool().wait(key, &slot.waits_at, cx.waker());
     if unread {
         // Data that came in this turn is left alone until the next one, and
         // if its readers never take it, no buffer comes back and no

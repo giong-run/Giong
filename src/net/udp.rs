@@ -831,7 +831,7 @@ impl UdpSocket {
                         }
                     }
                     MultiPoll::NeedArm => {
-                        if !wait_for_pool(&mut driver, cx, RecvKind::Datagram) {
+                        if !wait_for_pool(&mut driver, cx, RecvKind::Datagram, key, &self.recv) {
                             return Poll::Pending;
                         }
                         #[cfg(not(feature = "unstable-udp-offload"))]

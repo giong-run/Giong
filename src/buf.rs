@@ -428,7 +428,7 @@ pub(crate) struct BufPool {
     /// a worker touches close to what its traffic needs.
     spare: RefCell<Vec<u16>>,
     /// Tasks waiting for a buffer to come back.
-    waiters: RefCell<Vec<Waker>>,
+    waiters: RefCell<Vec<(usize, Waker)>>,
     /// The packed ring gets no buffers (see
     /// [`starve_packed`](Self::starve_packed)).
     packed_starved: Cell<bool>,
@@ -971,17 +971,30 @@ impl BufPool {
     fn wake_waiters(&self) {
         if !self.waiters.borrow().is_empty() {
             let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-            for waker in waiters {
+            for (_, waker) in waiters {
                 waker.wake();
             }
         }
     }
 
-    /// Registers a task to be woken when a buffer is recycled.
-    pub(crate) fn wait(&self, waker: &Waker) {
+    /// Registers the task that polls receive operation `key` to be woken
+    /// when a buffer is recycled.
+    ///
+    /// `at` is where the operation's owner keeps its place in the list: a
+    /// task polled again before a buffer came back is found there, without
+    /// a search. Every buffer that comes back wakes them all, and those
+    /// that get none register again, so with a search the tasks that wait
+    /// cost the square of their number for each buffer. The place is good
+    /// while the list has this operation there; after a wake-up, or a key
+    /// used again, it does not, or has one whose owner is gone.
+    pub(crate) fn wait(&self, key: usize, at: &Cell<u32>, waker: &Waker) {
         let mut waiters = self.waiters.borrow_mut();
-        if !waiters.iter().any(|w| w.will_wake(waker)) {
-            waiters.push(waker.clone());
+        match waiters.get_mut(at.get() as usize) {
+            Some((waiting, old)) if *waiting == key => old.clone_from(waker),
+            _ => {
+                at.set(waiters.len() as u32);
+                waiters.push((key, waker.clone()));
+            }
         }
     }
 
@@ -1507,6 +1520,57 @@ mod tests {
         let ring = pool.ring(RingId::Whole);
         assert_eq!((ring.out.get(), ring.target.get()), (0, 16));
         assert_eq!(pool.lend_whole(100), 32);
+    }
+
+    /// The tasks that wait for a buffer are woken in the order they came,
+    /// once each however often they were polled in between, through the
+    /// waker they were last polled with.
+    #[test]
+    fn a_task_that_waits_for_a_buffer_keeps_its_place() {
+        use std::sync::{Arc, Mutex};
+        struct Woken(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let waker = |name| Waker::from(Arc::new(Woken(name, woken.clone())));
+
+        let pool = BufPool::new(2, 64).unwrap();
+        let places = [const { Cell::new(0) }; 3];
+        let spend = || {
+            let (bid, _, _) = pool.next_free().unwrap();
+            pool.take_next();
+            bid
+        };
+        let held = spend();
+        for (key, name) in [
+            (7, "a"),
+            (8, "b"),
+            (9, "c"),
+            (8, "b2"),
+            (7, "a2"),
+            (8, "b3"),
+        ] {
+            pool.wait(key, &places[key - 7], &waker(name));
+        }
+        // The operation of "c" ended and its key went to another one, whose
+        // place is a new one.
+        let place = Cell::new(0);
+        pool.wait(9, &place, &waker("d"));
+        assert_eq!(pool.waiters.borrow().len(), 4);
+        pool.release(held);
+        assert_eq!(*woken.lock().unwrap(), ["a2", "b3", "c", "d"]);
+
+        // Woken, they are no longer in the list: the places are void.
+        woken.lock().unwrap().clear();
+        let held = spend();
+        pool.wait(9, &place, &waker("d"));
+        pool.wait(8, &places[1], &waker("b"));
+        pool.wait(9, &place, &waker("d2"));
+        pool.release(held);
+        assert_eq!(*woken.lock().unwrap(), ["d2", "b"]);
     }
 
     #[test]
