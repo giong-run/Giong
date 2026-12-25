@@ -548,3 +548,55 @@ fn optional_lets_anonymous_requests_through() {
     );
     refused(&get(&app, "/", Some(&expired)), "expired");
 }
+
+/// One `Jwt` on two routers, cloned with another audience: a token let
+/// through by the one, again and again, is not by the other.
+#[test]
+fn a_token_seen_before_is_checked_for_each_audience() {
+    let jwt = Jwt::new(all_keys()).issuer("https://auth.test");
+    let app = |audience| {
+        Router::new()
+            .get("/me", whoami)
+            .layer(jwt.clone().audience(audience))
+            .build(())
+    };
+    let (api, admin) = (app("api"), app("admin"));
+    for alg in ALGS {
+        let token = token(alg, &good_claims());
+        for _ in 0..3 {
+            assert_eq!(text(&get(&api, "/me", Some(&token))), "ada admin", "{alg}");
+            refused(&get(&admin, "/me", Some(&token)), "another audience");
+        }
+    }
+}
+
+/// A new `Jwt`, as after a key was changed or taken away, knows nothing of
+/// what the last one let in.
+#[test]
+fn a_token_seen_before_is_refused_once_its_key_is_gone() {
+    let only_p384 = || {
+        JwtKeys::new()
+            .ec_pem(None, &key_file("p384.pub.pem"))
+            .unwrap()
+    };
+    let (before, after) = (make_app(all_keys()), make_app(only_p384()));
+    for alg in ["EdDSA", "ES256", "RS256", "PS512", "HS256"] {
+        let token = token(alg, &good_claims());
+        for _ in 0..2 {
+            assert_eq!(get(&before, "/me", Some(&token)).status(), 200, "{alg}");
+            assert_eq!(get(&after, "/me", Some(&token)).status(), 401, "{alg}");
+        }
+    }
+    // The same algorithm with another key.
+    let other = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    let jwks = format!(
+        r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{}"}}]}}"#,
+        b64(other.public_key().as_ref())
+    );
+    let rotated = make_app(JwtKeys::new().jwks(&jwks).unwrap());
+    let token = token("EdDSA", &good_claims());
+    for _ in 0..2 {
+        assert_eq!(get(&before, "/me", Some(&token)).status(), 200);
+        assert_eq!(get(&rotated, "/me", Some(&token)).status(), 401);
+    }
+}
