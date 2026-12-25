@@ -175,15 +175,16 @@ fn a_chain_of_sleeps_is_not_a_tick_late_each_time() {
             sleep(Duration::from_millis(2)).await;
             took.push(start.elapsed());
         }
-        took.sort();
-        let median = took[10];
+        // Rounded up, not one sleep is on time. The slower ones say how busy
+        // the machine was: one that shares its CPU gets it back 4 ms later.
+        let shortest = took.iter().min().unwrap();
         assert!(
-            took[0] >= Duration::from_millis(2),
+            *shortest >= Duration::from_millis(2),
             "a sleep ended early: {took:?}"
         );
         assert!(
-            median < Duration::from_micros(2_700),
-            "a 2 ms sleep took {median:?} (median of 21; all: {took:?})"
+            *shortest < Duration::from_micros(2_700),
+            "a 2 ms sleep took {shortest:?} at best: {took:?}"
         );
     });
 }

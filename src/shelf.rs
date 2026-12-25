@@ -483,27 +483,30 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "looks at bytes that nothing is said of")]
     fn a_value_taken_out_leaves_nothing_behind() {
-        fn holds<T>(place: &T, byte: u8) -> usize {
+        /// Whether a value of 100 times `byte` is in `place`, or a part of
+        /// one: eight in a row, as one or two may be there by chance.
+        fn holds<T>(place: &T, byte: u8) -> bool {
             let at = std::ptr::from_ref(place).cast::<u8>();
             // SAFETY: within `place`. Bytes that were never written may be
             // anything, which is all that is asked of them.
             let bytes = (0..size_of::<T>()).map(|i| unsafe { at.add(i).read_volatile() });
-            bytes.filter(|&b| b == byte).count()
+            bytes.collect::<Vec<_>>().windows(8).any(|w| w == [byte; 8])
         }
         let mut rack = Rack::default();
         let kept = rack.put([0xbb_u8; 100]);
         let spot = rack.put([0xaa; 100]);
         let bay = |rack: &Rack<[u8; 100]>, byte| holds(&**rack.chunks[0].as_ref().unwrap(), byte);
-        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (100, 100));
+        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (true, true));
         assert_eq!(rack.take(spot), [0xaa; 100]);
-        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (0, 100));
+        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (false, true));
         assert_eq!(rack.take(kept), [0xbb; 100]);
 
         // With and without a byte of its own to say that there is none.
         let mut place = Some((Box::new(7), [0xaa_u8; 100]));
+        assert!(holds(&place, 0xaa));
         let (seven, bytes) = take_out(&mut place).unwrap();
         assert_eq!((*seven, bytes), (7, [0xaa; 100]));
-        assert!(place.is_none() && holds(&place, 0xaa) == 0);
+        assert!(place.is_none() && !holds(&place, 0xaa));
         assert!(take_out(&mut place).is_none() && place.is_none());
     }
 
