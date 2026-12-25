@@ -255,7 +255,8 @@ impl Connection {
     /// only says it comes from another address does not change it, as anyone
     /// can write any address on a packet. A client that has moved and does
     /// not answer from there so keeps its old address, though what it sends
-    /// is still read.
+    /// is still read: from eight such addresses in a row, and one more each
+    /// second. Past that it is dropped.
     ///
     /// A connection accepted with [early data](ServerConfig::early_data)
     /// has the address it began from until the handshake is over, and

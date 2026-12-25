@@ -156,7 +156,10 @@ pub(crate) mod flags {
     pub const TINY_CACHE: u8 = 4;
     /// A fourth statement whose future is dropped while it is being prepared.
     pub const DROPPED: u8 = 8;
-    /// A transaction: `BEGIN`, a statement, `COMMIT`.
+    /// A transaction: `BEGIN`, a statement, `COMMIT`. With [`COPY_DROPPED`]:
+    /// one whose first two requests are sent at once, given up, and one whose
+    /// `BEGIN` is answered before its first statement, ended by
+    /// `commit_after`.
     pub const TRANSACTION: u8 = 16;
     /// `COPY ... FROM STDIN` of more than its buffer holds, then
     /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
@@ -164,8 +167,7 @@ pub(crate) mod flags {
     pub const COPY: u8 = 32;
     /// With [`COPY`]: the `CopyIn` is dropped instead of finished, and the
     /// `CopyOut` after its first chunk. With [`STREAM`]: the `RowStream` is
-    /// dropped after its first row.
-    #[cfg_attr(not(any(feature = "copy", feature = "stream")), allow(dead_code))]
+    /// dropped after its first row. With [`TRANSACTION`]: see there.
     pub const COPY_DROPPED: u8 = 64;
     /// A statement streamed with `query_stream`, its rows read to the end
     /// (with the `stream` feature).
@@ -180,7 +182,7 @@ pub(crate) mod flags {
 const SERVER_PATIENCE: Duration = Duration::from_millis(10);
 
 /// Plays a server on `sock` that answers each request of the client (each
-/// `Sync`, simple query, `CopyDone` and `CopyFail`) with the next of `answers`, as it is,
+/// `Sync`, `Flush`, simple query, `CopyDone` and `CopyFail`) with the next of `answers`, as it is,
 /// whether or not it makes sense. It closes the connection when the answers
 /// run out, when the client says goodbye, or when the client stops asking.
 async fn serve(sock: UnixStream, answers: Vec<Vec<u8>>, patience: Duration) {
@@ -197,7 +199,7 @@ async fn serve(sock: UnixStream, answers: Vec<Vec<u8>>, patience: Duration) {
             let tag = pending[0];
             pending.drain(..1 + len);
             match tag {
-                b'S' | b'Q' | b'c' | b'f' => requests += 1,
+                b'S' | b'H' | b'Q' | b'c' | b'f' => requests += 1,
                 b'X' => return,
                 _ => {}
             }
@@ -294,7 +296,9 @@ pub(crate) async fn session_with(
             outcomes.push(task.await.expect("a statement task panicked"));
         }
         let mut client = Rc::try_unwrap(client).expect("the tasks are done");
-        if flags & flags::TRANSACTION != 0 {
+        if flags & flags::TRANSACTION != 0 && flags & flags::COPY_DROPPED != 0 {
+            outcomes.push(transactions(&mut client).await);
+        } else if flags & flags::TRANSACTION != 0 {
             outcomes.push(
                 async {
                     let tx = client.transaction().await?;
@@ -334,6 +338,42 @@ pub(crate) async fn session_with(
         });
     let _ = server.await;
     outcomes
+}
+
+/// The other ways a transaction starts, through [`session`]'s connection.
+async fn transactions(client: &mut Client) -> Result<(), Error> {
+    let tx = client.transaction().await?;
+    {
+        let mut first = pin!(tx.execute("UPDATE t SET a = 1", &[]));
+        let mut second = pin!(tx.batch_execute("SELECT 1"));
+        let (mut one, mut two) = (None, None);
+        poll_fn(|cx| {
+            if one.is_none() {
+                if let Poll::Ready(r) = first.as_mut().poll(cx) {
+                    one = Some(r);
+                }
+            }
+            if two.is_none() {
+                if let Poll::Ready(r) = second.as_mut().poll(cx) {
+                    two = Some(r);
+                }
+            }
+            if one.is_some() && two.is_some() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        one.expect("polled until ready")?;
+        two.expect("polled until ready")?;
+    }
+    drop(tx);
+    let tx = client.transaction().await?;
+    while tx.in_flight() > 0 {
+        giong::time::sleep(Duration::from_micros(100)).await;
+    }
+    tx.commit_after("UPDATE t SET a = 1", &[]).await.map(|_| ())
 }
 
 /// Copies data in, more than the copy's buffer holds so that it waits for

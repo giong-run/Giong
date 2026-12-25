@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use giong::net::{SendOptions, UdpSocket};
@@ -80,6 +80,17 @@ struct Conn {
     answers: u64,
     /// quinn-proto took another address for the peer's since the last turn.
     moved: bool,
+    /// When the last of the moves is forgotten that nothing has proven: a
+    /// second for each (see [`Conn::comes_from`]).
+    unproven: Option<Instant>,
+    /// The bytes that came from quinn-proto's address for the peer since it
+    /// took that one, and those that went there before anybody had answered
+    /// from there (see [`Conn::held`]).
+    came: usize,
+    went: usize,
+    /// Where datagrams came from that did not move the peer there, each
+    /// large enough for an answer to a PATH_CHALLENGE in it.
+    asked: Vec<SocketAddr>,
     /// The name quinn-proto has for it. It gives the name to a new
     /// connection as soon as this one has drained, which can be before
     /// the last handle to this one is dropped: handles are slots of
@@ -141,6 +152,15 @@ struct Conn {
     resets: Vec<Waker>,
 }
 
+/// Moves a peer may make without an answer from where it went.
+const MOVES_UNPROVEN: u32 = 8;
+/// How long each counts.
+const A_MOVE: Duration = Duration::from_secs(1);
+/// quinn-proto keeps as many PATH_CHALLENGEs to answer.
+const ASKED_MAX: usize = 16;
+/// The size of the datagrams quinn-proto has PATH_RESPONSEs in.
+const ANSWER: usize = 1200;
+
 /// quinn-proto's name for the stream a handle knows.
 fn qid(s: Sid) -> StreamId {
     StreamId::from(quinn_proto::VarInt::from_u64(s.id).expect("a stream ID quinn-proto gave"))
@@ -169,15 +189,117 @@ impl Conn {
     /// address, which goes to that one. There is always room for it: what
     /// comes before it, with an ACK of all 64 ranges, is under 1,130 bytes,
     /// and a packet has 1,184 or more.
+    ///
+    /// The peer may have moved on by then. quinn-proto sends a
+    /// PATH_CHALLENGE to the address it left, too, if the peer had answered
+    /// from there, and to no other.
     fn sent(&mut self, before: Option<(u64, u64)>, to: SocketAddr) {
-        if before.is_some()
-            && to == self.c.remote_address()
-            && before == self.moving()
-            && !self.c.is_closed()
-        {
+        let Some((challenges, _)) = before else {
+            return;
+        };
+        let answered = if to == self.c.remote_address() {
+            before == self.moving() && !self.c.is_closed()
+        } else {
+            to != self.at && self.c.stats().frame_tx.path_challenge > challenges
+        };
+        if answered {
             self.at = to;
             self.answers = self.c.stats().frame_rx.path_response;
+            self.unproven = self.unproven.and_then(|at| at.checked_sub(A_MOVE));
         }
+    }
+
+    /// The address quinn-proto is told a datagram from `from` came from, if
+    /// it gets it at all. It follows the peer there: it sends a datagram of
+    /// at least 1,200 bytes, 1,452 with much to send, to each address the
+    /// peer seems to have moved to, for as little as 33 that came from there
+    /// (RFC 9000, 8.1, allows three times those), and remembers it until the
+    /// peer acknowledges something newer. A client with a connection of its
+    /// own could so have any address flooded, or the server's memory filled,
+    /// with one small packet after another that names a new source.
+    ///
+    /// So a peer moves to eight addresses in a row that it does not answer
+    /// from, and to one more each second. Past that a datagram from
+    /// anywhere but the address it has now or the last it has answered from
+    /// is read as if from the one it has. It is no less the peer's, and one
+    /// behind something that sends its packets out by several addresses in
+    /// turns would lose most of them. It counts for nothing in
+    /// [`Conn::held`], and an answer to a PATH_CHALLENGE proves the address
+    /// that was asked, wherever it came from (RFC 9000, 8.2.3).
+    ///
+    /// And one that is elsewhere does not move to a loopback address: what
+    /// goes there is for a program on this machine (RFC 9000, 21.5.6).
+    ///
+    /// Before the end of the handshake nobody moves. quinn-proto reads
+    /// nothing from elsewhere then, but counts it, and sends three times as
+    /// much to the first address, which nothing has proven.
+    fn comes_from(&self, from: SocketAddr, now: Instant) -> Option<SocketAddr> {
+        let has = self.c.remote_address();
+        if self.c.is_handshaking() || self.c.is_closed() && !self.connected {
+            return (from == has).then_some(from);
+        }
+        let here = |a: SocketAddr| a.ip().to_canonical().is_loopback();
+        if here(from) && !here(self.at) {
+            return None;
+        }
+        let moves = from == self.at || self.stays_until().is_none_or(|at| at <= now);
+        Some(if moves { from } else { has })
+    }
+
+    /// Until when it moves no more than back to [`Conn::at`].
+    fn stays_until(&self) -> Option<Instant> {
+        self.unproven?.checked_sub((MOVES_UNPROVEN - 1) * A_MOVE)
+    }
+
+    /// After a datagram of `size` bytes from `from`, which came while
+    /// quinn-proto had the peer at `was`.
+    fn followed(&mut self, was: SocketAddr, from: SocketAddr, size: usize, now: Instant) {
+        let to = self.c.remote_address();
+        if to != was {
+            self.moved = true;
+            (self.came, self.went) = (0, 0);
+            if to != self.at {
+                self.unproven = Some(self.unproven.map_or(now, |at| at.max(now)) + A_MOVE);
+            }
+        }
+        if from == to {
+            self.came = self.came.saturating_add(size);
+        } else if from != self.at && 3 * size >= ANSWER && !self.asked.contains(&from) {
+            if self.asked.len() == ASKED_MAX {
+                self.asked.remove(0);
+            }
+            self.asked.push(from);
+        }
+    }
+
+    /// Where the peer has not answered from yet, nothing more goes once
+    /// three times what came from there went there (RFC 9000, 8.1).
+    /// quinn-proto has the same limit, but raises it with every datagram
+    /// that names the connection, wherever that came from, and has MTU
+    /// probes go in spite of it. It is not asked for what may not go: it
+    /// would take that for lost.
+    fn held(&self) -> bool {
+        self.went > 0 && self.went >= self.came.saturating_mul(3)
+    }
+
+    /// Whether a datagram of `size` bytes goes to `to`, once [`Conn::sent`]
+    /// has seen it. The answer to a PATH_CHALLENGE from elsewhere has 1,200
+    /// bytes, for as little as 35 that came from there; it goes if there
+    /// were 400, as in the datagram of a client that keeps to RFC 9000
+    /// (8.2.1) there are.
+    fn may_go(&mut self, to: SocketAddr, size: usize) -> bool {
+        if to == self.at {
+            return true;
+        }
+        if to == self.c.remote_address() {
+            let goes = !self.held();
+            if goes {
+                self.went += size;
+            }
+            return goes;
+        }
+        let asked = self.asked.iter().position(|&a| a == to);
+        asked.is_some_and(|i| self.asked.swap_remove(i) == to)
     }
 
     /// Which path it is on, by its congestion controller: each has its own.
@@ -249,6 +371,9 @@ struct State {
     late: Vec<Forwarded>,
     /// There is none: they are refused.
     refuses: bool,
+    /// The last of [`Conn::stays_until`]: before that a datagram may have to
+    /// be handed to quinn-proto a second time.
+    stays: Option<Instant>,
     /// Server: the TLS configuration accepts early data.
     early_data: bool,
     scratch: Vec<u8>,
@@ -378,6 +503,10 @@ impl State {
             at: c.remote_address(),
             answers: 0,
             moved: false,
+            unproven: None,
+            came: 0,
+            went: 0,
+            asked: Vec::new(),
             c,
             ch,
             connected: false,
@@ -461,10 +590,13 @@ impl State {
     ) {
         {
             self.scratch.clear();
+            let size = one.len();
             // Closed: what a new client sends is kept as it came, for an
             // endpoint that is open.
             let ty = one.first().copied().unwrap_or(0);
             let copy = (self.closed && !self.refuses && ty & 0x80 != 0).then(|| one.clone());
+            let again = self.stays.is_some_and(|until| now < until);
+            let again = again.then(|| one.clone());
             let event = self
                 .ep
                 .handle(now, from, local, ecn, one, &mut self.scratch);
@@ -542,12 +674,25 @@ impl State {
                         }
                     }
                     if let Some(Some(c)) = self.conns.get_mut(slot) {
-                        if c.ch == ch {
+                        let at = c.comes_from(from, now).filter(|_| c.ch == ch);
+                        let ev = match (at, again) {
+                            (Some(at), _) if at == from => Some(ev),
+                            // The event has the address it was made with.
+                            (Some(at), Some(one)) => {
+                                match self.ep.handle(now, at, local, ecn, one, &mut self.scratch) {
+                                    Some(DatagramEvent::ConnectionEvent(_, ev)) => Some(ev),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(ev) = ev {
                             let handshaking = c.c.is_handshaking();
                             let was = c.c.remote_address();
                             let closing = c.closing.clone();
                             Closable::building_for(&closing, || c.c.handle_event(ev));
-                            c.moved |= c.c.remote_address() != was;
+                            c.followed(was, from, size, now);
+                            self.stays = self.stays.max(c.stays_until());
                             c.take_early(handshaking);
                             if c.c.is_closed() {
                                 // The next datagram may need its place.
@@ -823,9 +968,17 @@ impl State {
             loop {
                 self.scratch.clear();
                 let before = conn.moving();
-                match conn.c.poll_transmit(now, self.segments, &mut self.scratch) {
+                let away = conn.c.remote_address() != conn.at;
+                if away && before.is_none() && conn.held() {
+                    break;
+                }
+                let segments = if away { 1 } else { self.segments };
+                match conn.c.poll_transmit(now, segments, &mut self.scratch) {
                     Some(t) => {
                         conn.sent(before, t.destination);
+                        if !conn.may_go(t.destination, t.size) {
+                            continue;
+                        }
                         // The packets go out from the buffer they were
                         // built in: it is swapped for a spare one rather
                         // than copied (a GSO batch is up to 10 datagrams).
@@ -1134,6 +1287,7 @@ pub(crate) fn bind(
             places: MAX_UNACCEPTED,
             late: Vec::new(),
             refuses: false,
+            stays: None,
             early_data: server.is_some_and(|s| s.early_data),
             scratch: Vec::with_capacity(65_536),
             sends: Vec::new(),
@@ -2085,7 +2239,12 @@ mod tests {
             let tls = QuicClientConfig::try_from(cc.tls.clone()).unwrap();
             let tls = Forger(Arc::new(tls), frames.clone());
             let mut config = quinn_proto::ClientConfig::new(Arc::new(tls));
-            config.transport_config(Arc::new(cc.transport.to_proto().unwrap()));
+            let mut transport = cc.transport.to_proto().unwrap();
+            // It may send without an answer.
+            let mut window = quinn_proto::congestion::CubicConfig::default();
+            window.initial_window(1 << 30);
+            transport.congestion_controller_factory(Arc::new(window));
+            config.transport_config(Arc::new(transport));
             config.token_store(cc.tokens.clone());
             let (ch, c) = ep.connect(now, config, to, "localhost").unwrap();
             let from = from.parse().unwrap();
@@ -2198,6 +2357,19 @@ mod tests {
             let frames = [[0x1a, 1, 2, 3, 4, 5, 6, 7, 8], [0x1b; 9]].concat();
             *self.frames.lock().unwrap() = Some(frames);
             self.says(sh, id, from);
+            self.frames.lock().unwrap().take();
+        }
+
+        /// A packet of about 30 bytes and `size` that moves nothing, only
+        /// asks for an answer to `from`.
+        fn asks(&mut self, sh: &Shared, id: quinn_proto::StreamId, from: SocketAddr, size: usize) {
+            let mut frames = vec![0x1a, 1, 2, 3, 4, 5, 6, 7, 8];
+            frames.resize(size.max(9), 0);
+            *self.frames.lock().unwrap() = Some(frames);
+            self.c.send_stream(id).write(&vec![7; size]).unwrap();
+            let own = std::mem::replace(&mut self.from, from);
+            self.send(sh);
+            self.from = own;
             self.frames.lock().unwrap().take();
         }
     }
@@ -2331,6 +2503,330 @@ mod tests {
         });
     }
 
+    /// A client that has a connection sends as from one address after
+    /// another, none of which answers. Each gets one datagram of 1,200 bytes
+    /// at most, and only a few get one.
+    #[test]
+    fn a_client_cannot_have_one_address_after_another_flooded() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, now) = (peer.from, peer.now());
+            let forged = |i: u16| SocketAddr::from(([198, 51, (i >> 8) as u8, i as u8], 443));
+            let taken = || sh.st.borrow_mut().conn(0).c.remote_address();
+            let mut to = std::collections::HashMap::new();
+            for i in 0..1000 {
+                peer.says(&sh, id, forged(i));
+                // It may come home at any time.
+                if i % 3 == 0 {
+                    peer.says(&sh, id, home);
+                    assert_eq!(taken(), home);
+                }
+                let mut st = sh.st.borrow_mut();
+                st.process(now);
+                for s in std::mem::take(&mut st.sends) {
+                    *to.entry(s.to).or_insert(0) += s.data.len();
+                }
+            }
+            assert!(to.remove(&home).is_some());
+            let bytes: usize = to.values().sum();
+            assert!(
+                to.len() <= 8 && bytes <= 8 * 1200,
+                "{bytes} bytes to {} addresses",
+                to.len()
+            );
+            assert_eq!(sh.remote_addr(0), home);
+            // Later it is followed again.
+            let next = forged(1000);
+            peer.still = Some(now + Duration::from_secs(1));
+            peer.says(&sh, id, next);
+            assert_eq!(taken(), next);
+        });
+    }
+
+    /// Nor with packets that move nothing: each asks for an answer of 1,200
+    /// bytes. The client knows the numbers of the server's packets, and
+    /// acknowledges those it never gets.
+    #[test]
+    fn an_answer_elsewhere_is_three_times_the_question_at_most() {
+        for (size, due) in [(9, 0), (300, 0), (360, 0), (400, 1200), (1100, 1200)] {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                let (home, start) = (peer.from, peer.now());
+                for i in 0..200u8 {
+                    let now = start + Duration::from_millis(1) * u32::from(i);
+                    peer.still = Some(now);
+                    peer.c.handle_timeout(now);
+                    peer.c.ping();
+                    peer.send(&sh);
+                    // Up to three before the server's turn.
+                    let elsewhere = |n| SocketAddr::from(([198, 51, n, i], 443));
+                    for n in 0..=i % 3 {
+                        peer.asks(&sh, id, elsewhere(n), size);
+                    }
+                    let mut st = sh.st.borrow_mut();
+                    st.process(now);
+                    let sends = std::mem::take(&mut st.sends);
+                    drop(st);
+                    for n in 0..=i % 3 {
+                        let to = sends.iter().filter(|s| s.to == elsewhere(n));
+                        let bytes: usize = to.map(|s| s.data.len()).sum();
+                        assert_eq!(bytes, due, "the answer to {size} bytes and a header");
+                    }
+                    sends.iter().for_each(|s| peer.receive(&sh, &s.data));
+                }
+                assert_eq!(sh.remote_addr(0), home);
+            });
+        }
+    }
+
+    /// What the server sends to `to` within ten seconds of `now`, where
+    /// nothing answers.
+    fn bytes_to(sh: &Shared, now: Instant, to: SocketAddr) -> usize {
+        let mut st = sh.st.borrow_mut();
+        for tenths in 0..100 {
+            st.process(now + Duration::from_millis(100 * tenths));
+        }
+        let sends = std::mem::take(&mut st.sends);
+        let to = sends.iter().filter(|s| s.to == to);
+        to.map(|s| s.data.len()).sum()
+    }
+
+    /// A client's first packet names an address it cannot be reached at, and
+    /// more comes for the connection from where it is. That is not read, and
+    /// lets the server send no more to the first address, also once the
+    /// connection is closed.
+    #[test]
+    fn what_comes_from_elsewhere_buys_a_new_address_nothing() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let mut peer = Peer::new(&sh, &cc, "198.51.100.7:443");
+            let (forged, now) = (peer.from, Instant::now());
+            peer.still = Some(now);
+            let flight = peer.flight();
+            let got: usize = flight.iter().map(|d| d.len()).sum();
+            let home = "203.0.113.66:1".parse().unwrap();
+            for from in [[forged; 1].as_slice(), &[home; 20]].concat() {
+                for d in &flight {
+                    let mut st = sh.st.borrow_mut();
+                    st.handle(now, from, None, 0, d.clone(), None);
+                }
+            }
+            let sent = bytes_to(&sh, now, forged);
+            // quinn-proto sends one datagram more than it may.
+            assert!(sent <= 3 * got + 1200, "{sent} bytes for {got}");
+            let mut st = sh.st.borrow_mut();
+            let c = st.conn(0);
+            c.c.close(now, 0u32.into(), bytes::Bytes::new());
+            assert!(!c.c.is_handshaking());
+            assert_eq!(c.comes_from(forged, now), Some(forged));
+            assert_eq!(c.comes_from(home, now), None);
+        });
+    }
+
+    /// The same with a client that has a connection and names another
+    /// address, from which nothing answers, then sends from its own what
+    /// cannot be read.
+    #[test]
+    fn what_comes_from_home_buys_the_next_address_nothing() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, now) = (peer.from, peer.now());
+            let forged = "198.51.100.7:443".parse().unwrap();
+            peer.c.send_stream(id).write(&[7; 30]).unwrap();
+            let flight = peer.flight();
+            let got: usize = flight.iter().map(|d| d.len()).sum();
+            let mut st = sh.st.borrow_mut();
+            let c = &mut st.conn(0).c;
+            let down = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            c.send_stream(down).write(&[1; 300_000]).unwrap();
+            for d in &flight {
+                st.handle(now, forged, None, 0, d.clone(), None);
+            }
+            for _ in 0..20 {
+                let mut d = flight[0].clone();
+                d.resize(1200, 7);
+                st.handle(now, home, None, 0, d, None);
+            }
+            drop(st);
+            let sent = bytes_to(&sh, now, forged);
+            assert!((1200..=3 * got + 1200).contains(&sent), "{sent} for {got}");
+        });
+    }
+
+    /// A client moves, and `late` datagrams it had sent before come behind
+    /// the first one from its new address, `size` bytes each: it is asked
+    /// there at once, and what the server has for it goes on.
+    #[test]
+    fn old_packets_do_not_hold_up_a_client_that_moves() {
+        const WAY: Duration = Duration::from_millis(20);
+        for (late, size) in [(0, 0), (1, 500), (1, 1100), (3, 1100), (10, 1100), (12, 1)] {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                let (home, next) = (peer.from, "203.0.113.77:1".parse().unwrap());
+                let mut before = Vec::new();
+                for _ in 0..late {
+                    peer.c.send_stream(id).write(&vec![7; size]).unwrap();
+                    before.extend(peer.flight());
+                }
+                peer.c.send_stream(id).write(&[7; 30]).unwrap();
+                let first = peer.flight();
+                peer.from = next;
+                let start = peer.now();
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let down = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(down).write(&[1; 100_000]).unwrap();
+                for d in first {
+                    st.handle(start, next, None, 0, d, None);
+                }
+                for d in before {
+                    st.handle(start, home, None, 0, d, None);
+                }
+                drop(st);
+                // What is on its way, and when it arrives.
+                let mut up = std::collections::VecDeque::new();
+                let mut downward = std::collections::VecDeque::new();
+                let (mut proven, mut bytes) = (None, 0);
+                for ms in 0..1000 {
+                    let now = start + Duration::from_millis(ms);
+                    let mut st = sh.st.borrow_mut();
+                    while up.front().is_some_and(|&(at, _)| at <= now) {
+                        let d = up.pop_front().unwrap().1;
+                        st.handle(now, next, None, 0, d, None);
+                    }
+                    st.process(now);
+                    for s in std::mem::take(&mut st.sends) {
+                        if s.to == next {
+                            let size = if s.segment > 0 {
+                                s.segment
+                            } else {
+                                s.data.len()
+                            };
+                            let datagrams = s.data.chunks(size);
+                            downward.extend(datagrams.map(|d| (now + WAY, d.to_vec())));
+                        }
+                    }
+                    drop(st);
+                    if proven.is_none() && sh.remote_addr(0) == next {
+                        proven = Some(ms);
+                    }
+                    peer.still = Some(now);
+                    while downward.front().is_some_and(|&(at, _)| at <= now) {
+                        let d = downward.pop_front().unwrap().1;
+                        bytes += d.len();
+                        peer.receive(&sh, &d);
+                    }
+                    peer.c.handle_timeout(now);
+                    up.extend(peer.flight().into_iter().map(|d| (now + WAY, d)));
+                }
+                assert!(
+                    proven.is_some_and(|ms| ms <= 50) && bytes >= 100_000,
+                    "{late} of {size}: proven after {proven:?} ms, {bytes} bytes in a second"
+                );
+            });
+        }
+    }
+
+    /// The answer from one address and the first packet from the next come
+    /// to the server together.
+    #[test]
+    fn a_client_that_moves_as_soon_as_it_has_answered_is_followed() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            for i in 0..100 {
+                let now = peer.now() + Duration::from_millis(30);
+                peer.still = Some(now);
+                peer.c.handle_timeout(now);
+                peer.from = SocketAddr::from(([198, 51, 100, i], 443));
+                let from = peer.from;
+                peer.says(&sh, id, from);
+                assert_eq!(sh.st.borrow_mut().conn(0).c.remote_address(), from);
+                peer.is_answered(&sh, now);
+                peer.send(&sh);
+            }
+            assert!(!peer.c.is_closed());
+        });
+    }
+
+    /// A client behind something that sends its packets out by several
+    /// addresses in turns: all of them are read, wherever the server has the
+    /// client, also the answer that proves the address it was asked at.
+    #[test]
+    fn what_comes_by_many_addresses_in_turns_is_read() {
+        for by in [2, 4, 16] {
+            giong::block_on(async {
+                let (sh, cc) = server_with(4);
+                let (mut peer, id) = settled(&sh, &cc);
+                let (home, now) = (peer.from, peer.now());
+                let by = |i: u16| SocketAddr::from(([203, 0, 113, 66], 1 + i % by));
+                let read = || sh.st.borrow_mut().conn(0).c.stats().frame_rx.stream;
+                let before = read();
+                for i in 0..100 {
+                    peer.says(&sh, id, by(i));
+                    unheard(&sh, now, [home]);
+                }
+                assert_eq!(read() - before, 100);
+                // A second later it moves once more. It hears the server there,
+                // and its answer goes out by yet another address.
+                let (next, now) = (by(1), now + Duration::from_secs(1));
+                peer.still = Some(now);
+                unheard(&sh, now, [home]);
+                peer.says(&sh, id, next);
+                peer.from = next;
+                peer.is_answered(&sh, now);
+                assert_eq!(sh.remote_addr(0), home);
+                peer.from = "203.0.113.66:99".parse().unwrap();
+                peer.send(&sh);
+                unheard(&sh, now, [home]);
+                assert_eq!(sh.remote_addr(0), next);
+            });
+        }
+    }
+
+    /// What goes to a loopback address is for a program on this machine.
+    #[test]
+    fn a_client_from_elsewhere_is_not_followed_to_this_machine() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let home = peer.from;
+            let taken = || sh.st.borrow_mut().conn(0).c.remote_address();
+            for here in ["127.0.0.1:53", "[::ffff:127.0.0.1]:53", "[::1]:53"] {
+                peer.says(&sh, id, here.parse().unwrap());
+                assert_eq!(taken(), home, "{here}");
+            }
+            // One that is on this machine may.
+            sh.st.borrow_mut().conn(0).at = "127.0.0.1:443".parse().unwrap();
+            let here = "127.0.0.2:53".parse().unwrap();
+            peer.says(&sh, id, here);
+            assert_eq!(taken(), here);
+        });
+    }
+
+    /// One that answers from where it goes may go on for good.
+    #[test]
+    fn a_client_that_answers_is_followed_everywhere() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let now = peer.now();
+            for i in 0..100 {
+                peer.from = SocketAddr::from(([198, 51, 100, i], 443));
+                for _ in 0..3 {
+                    let from = peer.from;
+                    peer.says(&sh, id, from);
+                    peer.is_answered(&sh, now);
+                }
+                assert_eq!(sh.remote_addr(0), peer.from);
+            }
+        });
+    }
+
     /// A client that resumes sends its 0-RTT data as from elsewhere: until
     /// the handshake is over a connection has the address it began from.
     #[test]
@@ -2447,6 +2943,8 @@ mod tests {
         }
         held.iter().for_each(|datagram| peer.receive(&sh, datagram));
         peer.from = own[1];
+        // As after a few seconds.
+        sh.st.borrow_mut().conn(0).unproven = None;
         // The client may have to find out first that all it had in flight is
         // lost.
         for _ in 0..if whole { 200 } else { 8 } {

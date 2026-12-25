@@ -229,7 +229,7 @@ impl Serves {
     }
 }
 
-/// How to work on the service: one `giong dev` per project, started once and
+/// How to work on the service: one `giong dev` per checkout, started once and
 /// kept, the way `npm run dev` is.
 fn dev_flow(offer: &Offer, serves: Serves) -> String {
     if !offer.dev_background {
@@ -253,10 +253,11 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      compiler's errors or the service's last lines in `detail`, and `fix`. A request that\n   \
      answered `500`: `recent_errors` holds the last panics, with the route and `file`:`line`.\n   \
      `giong dev logs --lines 100` shows the service's output and requests.\n\
-     5. `giong dev stop` when you are done. `--all` on `status` and `stop` covers every project\n   \
-     on this machine.\n\n\
+     5. `giong dev stop` when you are done. `giong dev status --all` lists every project on this\n   \
+     machine.\n\n\
      Do not run the service with `cargo run`, `cargo build --release`, Docker or a second\n\
-     terminal. One `giong dev` per project.\n")
+     terminal. One `giong dev` per checkout: in a git worktree, start its own on a free port\n\
+     (`giong dev --background --listen 127.0.0.1:PORT`) and leave the runners you did not start.\n")
 }
 
 fn agents_block(version: &str, offer: &Offer, serves: Serves) -> String {
