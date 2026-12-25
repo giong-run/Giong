@@ -196,6 +196,11 @@ impl Conn {
     /// The peer may have moved on by then. quinn-proto sends a
     /// PATH_CHALLENGE to the address it left, too, if the peer had answered
     /// from there, and to no other.
+    ///
+    /// That a PATH_RESPONSE has come from the peer since the address was
+    /// last set proves nothing by itself, since it may answer nothing. It
+    /// is asked for all the same: nobody is found to have answered who has
+    /// sent no answer, should quinn-proto ever leave out a challenge.
     fn sent(&mut self, before: Option<(u64, u64)>, to: SocketAddr) {
         let Some((challenges, _)) = before else {
             return;
@@ -2834,6 +2839,25 @@ mod tests {
                 }
                 assert_eq!(sh.remote_addr(0), peer.from);
             }
+        });
+    }
+
+    /// The server closes the connection while it waits for an answer from
+    /// the forged address, where the end of it then goes without a
+    /// PATH_CHALLENGE. The client has sent the answer to one it never got.
+    #[test]
+    fn the_end_of_a_connection_does_not_prove_an_address() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(4);
+            let (mut peer, id) = settled(&sh, &cc);
+            let (home, forged) = (peer.from, "203.0.113.67:2".parse().unwrap());
+            let now = peer.now();
+            peer.probes(&sh, id, home);
+            unheard(&sh, now, [home]);
+            peer.says(&sh, id, forged);
+            sh.close_conn(0, 0, b"");
+            assert_eq!(unheard(&sh, now, [forged]), [1]);
+            assert_eq!(sh.remote_addr(0), home);
         });
     }
 
