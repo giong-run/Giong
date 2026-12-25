@@ -13,7 +13,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use giong::net::{TcpListener, TcpStream, UnixStream};
-use giong::time::sleep;
+use giong::time::{sleep, timeout};
 use giong_postgres::{types::ToSql, Client, Config, Error, ErrorKind, Pool, Tls};
 
 use crate::run;
@@ -30,6 +30,9 @@ struct Wire {
     break_begin: Cell<bool>,
     /// The server's answers wait here in the proxy.
     hold: Cell<bool>,
+    /// The server's errors grow to more than a client with a small
+    /// `max_result_size` reads.
+    large_errors: Cell<bool>,
 }
 
 impl Wire {
@@ -59,6 +62,10 @@ async fn until(what: &str, mut happened: impl FnMut() -> bool) {
     }
     panic!("still waiting for {what}");
 }
+
+/// More than a client ever reads with a small `max_result_size`: up to 1 MiB
+/// it reads whatever the limit is.
+const LARGE: usize = 2 << 20;
 
 /// A proxy in front of the server, and the configuration to connect through
 /// it.
@@ -129,12 +136,31 @@ async fn requests(client: Rc<TcpStream>, server: Rc<UnixStream>, wire: Rc<Wire>)
 
 /// Passes the server's answers back.
 async fn answers(server: Rc<UnixStream>, client: Rc<TcpStream>, wire: Rc<Wire>) {
+    let mut pending = Vec::new();
     loop {
         let (n, mut chunk) = server.read(vec![0; 65536]).await;
         let Ok(n @ 1..) = n else { break };
         chunk.truncate(n);
         while wire.hold.get() {
             sleep(Duration::from_millis(1)).await;
+        }
+        if wire.large_errors.get() {
+            pending.extend_from_slice(&chunk);
+            chunk.clear();
+            while let Some(len) = pending.get(1..5) {
+                let len = 1 + i32::from_be_bytes(len.try_into().unwrap()) as usize;
+                if pending.len() < len {
+                    break;
+                }
+                let message: Vec<u8> = pending.drain(..len).collect();
+                if message[0] == b'E' {
+                    chunk.push(b'E');
+                    chunk.extend_from_slice(&(4 + LARGE as i32).to_be_bytes());
+                    chunk.resize(chunk.len() + LARGE, b'x');
+                } else {
+                    chunk.extend(message);
+                }
+            }
         }
         wire.answered.set(true);
         if client.write_all(chunk).await.0.is_err() {
@@ -258,6 +284,21 @@ fn begin_travels_with_the_first_request() {
         tx.commit().await.unwrap();
         assert_eq!(wire.turns().concat(), "PBEPDSBESBESQ");
         assert_eq!(count(&other, "tx_trips").await, 8);
+
+        // Two different new statements: the second is not even prepared
+        // before the answer to BEGIN.
+        let tx = client.transaction().await.unwrap();
+        let (a, b) = both(
+            tx.query_one("SELECT 'one'", &[]),
+            tx.query_one("SELECT 'two'", &[]),
+        )
+        .await;
+        assert_eq!(a.unwrap().get::<String>(0).unwrap(), "one");
+        assert_eq!(b.unwrap().get::<String>(0).unwrap(), "two");
+        tx.commit().await.unwrap();
+        let sent = wire.turns();
+        assert_eq!(sent[0], "PBEPDS", "{sent:?}");
+        assert_eq!(sent.concat().matches("PDS").count(), 2, "{sent:?}");
 
         // A simple query cannot share the Sync, so BEGIN gets its own.
         let tx = client.transaction().await.unwrap();
@@ -458,6 +499,63 @@ fn nothing_runs_when_begin_fails() {
             assert_usable(&mut client, &other, "tx_refused").await;
             assert_eq!(count(&other, "tx_refused").await, 1);
             other.execute("DELETE FROM tx_refused", &[]).await.unwrap();
+        }
+    });
+}
+
+/// The client throws such an error away unread, so that all it sees of the
+/// failed `BEGIN` is the `ReadyForQuery` of the statement behind it.
+#[test]
+fn nothing_runs_when_the_error_of_begin_is_too_large_to_read() {
+    run(|s| async move {
+        let (config, wire) = proxy(s);
+        let mut client = Client::connect(&config.max_result_size(1024))
+            .await
+            .unwrap();
+        let other = Client::connect(&s.local()).await.unwrap();
+        other
+            .batch_execute("DROP TABLE IF EXISTS tx_large; CREATE TABLE tx_large (id int)")
+            .await
+            .unwrap();
+        let refused = |e: Error| {
+            assert_eq!(e.kind(), ErrorKind::TooLarge, "{e}");
+            assert!(e.to_string().contains("BEGIN failed"), "{e}");
+        };
+        let insert = "INSERT INTO tx_large VALUES (1)";
+        for prepared in [false, true] {
+            if prepared {
+                client.execute(insert, &[]).await.unwrap();
+                other.execute("DELETE FROM tx_large", &[]).await.unwrap();
+            }
+            wire.break_begin.set(true);
+            wire.large_errors.set(true);
+
+            // A statement right behind it, and one after the answer.
+            let tx = client.transaction().await.unwrap();
+            let first = timeout(Duration::from_secs(20), tx.execute(insert, &[])).await;
+            refused(first.expect("the statement gets an answer").unwrap_err());
+            refused(tx.execute(insert, &[]).await.unwrap_err());
+            refused(tx.commit().await.unwrap_err());
+
+            // Two at once.
+            let tx = client.transaction().await.unwrap();
+            let (a, b) = both(tx.execute(insert, &[]), tx.batch_execute(insert)).await;
+            refused(a.unwrap_err());
+            refused(b.unwrap_err());
+            drop(tx);
+
+            // Nothing behind it but the Sync of its own.
+            let tx = client.transaction().await.unwrap();
+            refused(tx.batch_execute(insert).await.unwrap_err());
+            drop(tx);
+            let tx = client.transaction().await.unwrap();
+            refused(tx.commit().await.unwrap_err());
+
+            wire.large_errors.set(false);
+            wire.break_begin.set(false);
+            assert_usable(&mut client, &other, "tx_large").await;
+            assert_eq!(count(&other, "tx_large").await, 1, "prepared: {prepared}");
+            other.execute("DELETE FROM tx_large", &[]).await.unwrap();
         }
     });
 }
@@ -846,5 +944,51 @@ fn a_leaked_transaction_ends_when_its_connection_goes_back() {
             }
         }
         assert_eq!(pool.stats().opened, 1);
+    });
+}
+
+/// Without a pool nothing ends it on the server, but what the client knew of
+/// it (refused, given up, not answered yet) is not said of the next one.
+#[test]
+fn a_transaction_after_a_leaked_one_is_its_own() {
+    run(|s| async move {
+        for broken in [false, true] {
+            for at in 0..4 {
+                let (mut client, wire, other) = setup(s, "tx_after_leak").await;
+                wire.break_begin.set(broken);
+                let tx = client.transaction().await.unwrap();
+                let first = "INSERT INTO tx_after_leak VALUES (1)";
+                match at {
+                    0 => {}
+                    1 => until("the answer to BEGIN", || tx.in_flight() == 0).await,
+                    2 => start(&mut Box::pin(tx.execute(first, &[]))).await,
+                    _ => assert_eq!(tx.execute(first, &[]).await.is_err(), broken),
+                }
+                // Until then the proxy may still have to break its BEGIN.
+                until("the answers", || at == 0 || tx.in_flight() == 0).await;
+                std::mem::forget(tx);
+                if at != 0 {
+                    wire.break_begin.set(false);
+                }
+
+                let tx = client.transaction().await.unwrap();
+                let second = tx.execute("INSERT INTO tx_after_leak VALUES (2)", &[]);
+                let step = format!("step {at}, {broken}");
+                if at == 0 && broken {
+                    // Both were refused.
+                    let e = second.await.unwrap_err();
+                    assert_eq!(e.server_code(), Some("42601"), "{step}: {e}");
+                    drop(tx);
+                    wire.break_begin.set(false);
+                } else {
+                    assert_eq!(second.await.unwrap(), 1, "{step}");
+                    tx.commit().await.unwrap();
+                    let sql = "SELECT count(*) FROM tx_after_leak WHERE id = 2";
+                    let n: i64 = other.query_one(sql, &[]).await.unwrap().get(0).unwrap();
+                    assert_eq!(n, 1, "{step}");
+                }
+                assert_usable(&mut client, &other, "tx_after_leak").await;
+            }
+        }
     });
 }
