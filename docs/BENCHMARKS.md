@@ -1220,6 +1220,11 @@ loopback, the load generator on the same machine. Medians of five runs, thousand
 | `fs::read` of a 4 KB file, 1 task | **74.0** | 38.8 | 72.7 |
 | `fs::read` of a 4 KB file, 64 tasks | **184.6** | 118.1 | 151.1 |
 
+The two rows against axum are not equal work: axum goes through its router and serialises a
+struct with serde, while the `giong-http` server answers a fixed string and has no router. On
+Linux that difference is about 5% on `/json` ([measured with
+giong-web](#routing-json-and-middleware)).
+
 Differences below 2 or 3% are within what the rounds differ by. Where giong is behind:
 
 - **Four workers on a full machine**: about 5% fewer answers on raw TCP than Tokio, and 0.5 to
@@ -1232,10 +1237,71 @@ Differences below 2 or 3% are within what the rounds differ by. Where giong is b
 Reproduce with `bench/macos.py`; the raw data is in
 [`bench/results/macos`](../bench/results/macos).
 
+## Windows
+
+Against Tokio on GitHub's Windows Server runners, over loopback: shared virtual machines, so
+these compare runtimes on one machine and are not absolute numbers. HTTP/1.1, the server on
+one CPU, medians of five runs, thousands of requests per second (server CPU cycles per
+request in brackets). "Before" is giong 1.6.36.
+
+| Windows Server 2025, 1 CPU | giong | before | Tokio |
+|---|---|---|---|
+| JSON, 1 connection | 36.8 (42k) | 35.4 (44k) | **51.3** (48k) |
+| JSON, 16 connections | **122.5** (21k) | 99.4 (25k) | 88.9 (28k) |
+| JSON, 256 connections | **111.9** (23k) | 95.7 (26k) | 89.1 (28k) |
+| JSON, 2,000 connections | **64.0** (39k) | 59.0 (44k) | 54.0 (46k) |
+| 16 KiB answers | **79.8** (31k) | 72.6 (35k) | 72.4 (36k) |
+| 16 KiB uploads | **87.9** (29k) | 87.1 (30k) | 82.5 (31k) |
+| a connection per request | **12.8** (143k) | **12.8** (151k) | 10.5 (225k) |
+
+With `giong-http`, uploads of 1 MiB went from 3,088 to 6,835 a second on that machine and
+from 3,340 to 10,062 on Windows Server 2022: a worker keeps the read buffers of large
+requests while uploads follow one another. axum served 1,596 and 1,408. Both read the whole
+body into memory; axum also goes through a router and answers with the length, `giong-http`
+with an empty 200. What that costs was not measured; beside 1 MiB it should be little. Small
+files, thousands a second:
+
+| 1 CPU | 2025: giong | before | Tokio | 2022: giong | before | Tokio |
+|---|---|---|---|---|---|---|
+| `fs::read`, 16 tasks | 107.4 | 51.2 | **110.2** | **56.0** | 26.1 | 47.3 |
+| `fs::read`, 1 task | 28.4 | 25.3 | **29.9** | 12.7 | 12.3 | **13.2** |
+| `fs::write`, 16 tasks | 6.9 | 4.0 | 6.9 | 3.5 | 2.5 | 3.5 |
+| `fs::write`, 1 task | **9.7** | 6.5 | 9.5 | 4.1 | 2.9 | 4.1 |
+
+An idle connection takes 1.8 to 2.1 KB of memory, as before (Tokio: 6.1 to 7.5 KB). For up
+to two seconds after its last request it can take more, because its receive waits with a
+buffer: 18 KB each with 100 connections that sent 16 KiB, 4 KB with 1,000.
+
+Where giong is behind:
+
+- **One connection.** The median answer takes 27 us against Tokio's 19: giong's worker is
+  done sooner, sleeps, and the next request has to wake its CPU. With
+  `Builder::spin_when_busy` at 20 us (off by default) it takes 8 to 10 us, less than Tokio's
+  16 to 41 on the same machines.
+- **UDP echo** through one socket: 9 to 13% fewer datagrams a second.
+- **Answers of 1 MiB**: 5% fewer a second than Tokio on Windows Server 2022 with one CPU
+  (25 runs), level or ahead on the other three.
+- **Uploads of 1 MiB to the bare server** (no `giong-http`): on Windows Server 2022, 10%
+  fewer a second than Tokio on one CPU, and 2,372 against 8,234 on two, for a fifth of the
+  CPU cycles or less; ahead on 2025. The same as before.
+- **Small files read by a single task**: 4 to 5% fewer a second.
+- **Against 1.6.36**, one case is slower on some machines: JSON over 256 connections to the
+  bare server lost 15 and 17% on two of 16 machines, both with an EPYC 7763 (still 16 to 18%
+  more than Tokio), and gained 3 to 18% on the other 14. With `giong-http` it gained 2 to 25%
+  on all 16. On those two machines both versions run at one of two speeds, about 145 and
+  about 122 thousand a second: 1.6.36 took the slow one in one round of nine, this version in
+  eight. Most likely the difference is what the server pays for waking the load generator,
+  whose threads sleep until the next answer comes: with load threads that never sleep, this
+  version serves 12% more on the machine of the two that ran it, and 5 to 12% more on all
+  eight that did. The wake-ups themselves were not counted.
+
+Reproduce with `bench/windows.sh`; the raw data, with two CPUs too, is in
+[`bench/results/windows`](../bench/results/windows).
+
 ## What has not been measured
 
-- **Windows.** Correct and tested in CI, but not tuned, and no speed number for it is
-  published yet: the CI runners are shared virtual machines.
+- **Windows on hardware of our own**, and over a real network: the CI runners are shared
+  virtual machines.
 - **macOS over a real network**, and on any Mac but one M4.
 - **HTTP/3 against giong's own HTTP/2**, and any of the 1.6 releases on bare metal.
 - **More than eight cores, and the other tables on a physical network.** The bare-metal
