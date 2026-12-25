@@ -7,16 +7,23 @@ compiled when off). Public API approved on 2026-12-03: `Server::handoff_path`,
 
 ## The gap
 
-Every server that restarts without dropping connections today passes only its *listening*
-sockets to the new process: nginx and HAProxy reloads, Envoy's hot restart, Cloudflare's
-ecdysis (Rust, February 2026), systemd socket activation. Established keep-alive connections
-stay with the old process until it exits, and their clients then connect again: a TCP
-handshake, a TLS handshake, a cold start in the new process, all at once for every client.
-With post-quantum key exchange each TLS handshake costs more (measured in giong: +20.5%
+Most servers that restart without refusing connections pass only their *listening* sockets
+to the new process: nginx and HAProxy reloads, Envoy's hot restart, Cloudflare's ecdysis
+(Rust, February 2026), systemd socket activation. Established keep-alive connections stay
+with the old process until it exits, and their clients then connect again: a TCP handshake, a
+TLS handshake, a cold start in the new process, all at once for every client. With
+post-quantum key exchange each TLS handshake costs more (measured in giong: +20.5%
 instructions per handshake, ClientHello 228 to 1,450 bytes), so a deploy of a service with
 100k keep-alive clients causes a 100k-handshake storm.
 
-They cannot do more because the TLS state lives inside OpenSSL or BoringSSL objects. giong
+One that does more is MOSN, a proxy written in Go: its
+[smooth upgrade](https://mosn.github.io/en/docs/concept/smooth-upgrade), described in January
+2020, passes established connections too, with their TLS keys, sequence numbers and buffered
+data, also while requests are in progress on them. It was made for multiplexed protocols such
+as Dubbo and SOFARPC, which have no frame that asks a client to connect again. What follows
+moves idle HTTP/1.1 connections, and does it in a library.
+
+A server whose TLS state lives inside OpenSSL or BoringSSL objects cannot write it out. giong
 owns the TLS 1.3 record layer after rustls' handshake (`giong-tls/src/records.rs`), so a
 connection's state is about a hundred bytes it can write out.
 

@@ -269,9 +269,10 @@ grant's label. Decisions go to:
    payload is this module's to encode: verdict, effect kind, rule index, target. Until both
    features are on main, the call is behind `cfg(all(feature = "unstable-grants", feature =
    "unstable-record"))`.
-3. **Durable tasks** (thread "Prototype durable tasks in Gióng", giong-durable): the same event
-   in the durable journal, so a resumed task resumes under the grant it was started with (the
-   grant is recorded by label and rule digest; a resume under a different grant is refused).
+3. **Durable workflows** (giong-durable) are not a destination. A workflow runs in the context
+   its engine was opened in, before and after a crash, not under the grant of the task that
+   started it; a grant that should bind it is entered in the workflow's own code, which runs
+   again when it is resumed.
 
 ## giong-mcp
 

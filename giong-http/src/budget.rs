@@ -29,14 +29,20 @@ pub(crate) const FREE: usize = 4 * 1024;
 /// The default budget's ceiling, per worker.
 const DEFAULT_MAX: u64 = 64 * 1024 * 1024;
 
+/// What a worker holds before it looks, with each charge, whether the memory
+/// limit changed: a worker with less leaves that to the accepts, and to the
+/// first request it refuses ([`note_refused`]).
+const FOLLOW_FROM: u64 = 1024 * 1024;
+
 /// How often a worker says on stderr that it refused requests.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
 thread_local! {
     /// Bytes charged on this worker.
     static USED: Cell<u64> = const { Cell::new(0) };
-    /// The default budget for this worker, once worked out (0: not yet).
-    static AUTO: Cell<u64> = const { Cell::new(0) };
+    /// The default budget for this worker, once worked out (0: not yet), and
+    /// the memory limit it was worked out for.
+    static AUTO: Cell<(u64, Option<u64>)> = const { Cell::new((0, None)) };
     /// Requests refused since the last report, and when that was.
     static REFUSED: Cell<(u64, Option<Instant>)> = const { Cell::new((0, None)) };
 }
@@ -136,20 +142,34 @@ pub(crate) fn used() -> u64 {
 /// among the workers if that is less; but never less than `single` (one
 /// request at the server's own size limits), or the server would refuse
 /// requests it says it accepts.
+///
+/// It follows the cgroup's limit, which accept loops read again
+/// (`memory::low`), and so does this on a worker that holds
+/// [`FOLLOW_FROM`] or more, and one that refuses a request: connections that
+/// stay open bring requests without an accept.
 pub(crate) fn auto_limit(single: u64) -> u64 {
-    let auto = AUTO.with(|auto| {
-        if auto.get() == 0 {
+    if USED.with(Cell::get) >= FOLLOW_FROM {
+        crate::memory::follow_limit();
+    }
+    auto_for(crate::memory::limit()).max(single)
+}
+
+/// The default budget under the memory limit `cgroup`, worked out once for
+/// each limit there was.
+fn auto_for(cgroup: Option<u64>) -> u64 {
+    AUTO.with(|auto| {
+        let (bytes, made_for) = auto.get();
+        if bytes == 0 || made_for != cgroup {
             // Outside a runtime (a test driving a connection by hand), as
             // many workers as the runtime would start.
             let workers = match giong::try_worker_id() {
                 Some(_) => giong::handle().workers(),
                 None => std::thread::available_parallelism().map_or(1, |n| n.get()),
             } as u64;
-            auto.set(default_limit(cgroup_memory_limit(), workers));
+            auto.set((default_limit(cgroup, workers), cgroup));
         }
-        auto.get()
-    });
-    auto.max(single)
+        auto.get().0
+    })
 }
 
 fn default_limit(cgroup: Option<u64>, workers: u64) -> u64 {
@@ -159,15 +179,11 @@ fn default_limit(cgroup: Option<u64>, workers: u64) -> u64 {
     }
 }
 
-/// The memory limit of the process's cgroup (the smallest along its path).
-/// `None` without one.
-fn cgroup_memory_limit() -> Option<u64> {
-    crate::memory::cgroup().map(|cgroup| cgroup.limit)
-}
-
 /// Notes a refused request; at most once a minute per worker, says so on
 /// stderr, with the code and how many were refused.
 pub(crate) fn note_refused(limit: u64) {
+    // The budget may have grown since: the next request goes by that.
+    crate::memory::follow_limit();
     let _ = REFUSED.try_with(|refused| {
         let (count, last) = refused.get();
         let now = Instant::now();
@@ -232,8 +248,27 @@ mod tests {
         assert_eq!(default_limit(Some(128 << 20), 0), 32 << 20);
     }
 
+    #[test]
+    fn the_default_follows_a_limit_that_changes() {
+        // Outside a runtime, a worker for every CPU.
+        let workers = std::thread::available_parallelism().unwrap().get() as u64;
+        let share = |mib: u64| ((mib << 20) / 4 / workers).min(DEFAULT_MAX);
+        for mib in [64, 32, 32, 128] {
+            assert_eq!(auto_for(Some(mib << 20)), share(mib), "{mib} MiB");
+        }
+        assert_eq!(auto_for(None), DEFAULT_MAX);
+        assert_eq!(auto_for(Some(32 << 20)), share(32));
+    }
+
+    /// The default is never less than one request the server accepts.
+    #[test]
+    fn the_default_holds_one_request_whatever_the_limit() {
+        assert_eq!(auto_limit(1 << 40), 1 << 40);
+        assert!(auto_limit(0) > 0);
+    }
+
     fn limit_in(root: &Path, own: &str) -> Option<u64> {
-        crate::memory::cgroup_in(root, own).map(|cgroup| cgroup.limit)
+        crate::memory::Limits::open(root, own).least()
     }
 
     #[test]
