@@ -1,0 +1,19 @@
+[package]
+name = "bench-macos"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The servers and clients of bench/macos.py: UDP echo, connection churn and files, Gióng against Tokio"
+
+[dependencies]
+giong = { path = "../.." }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "fs"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = "line-tables-only"
+
+[workspace]
