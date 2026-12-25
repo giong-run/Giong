@@ -467,6 +467,38 @@ fn cancel_stops_the_children_and_keeps_a_finished_body_value() {
     });
 }
 
+/// A cancel that comes before the run's first poll holds: nothing in the
+/// scope starts.
+#[test]
+fn a_scope_cancelled_before_it_runs_starts_nothing() {
+    giong::block_on(async {
+        let started = Cell::new(false);
+        let scope = Scope::new();
+        let handle = scope.cancel_handle();
+        drop(scope.spawn(async {
+            started.set(true);
+            Ok(())
+        }));
+        let run = scope.run(async {
+            started.set(true);
+            pending::<io::Result<()>>().await
+        });
+        // Such as another branch of the same `join`, polled first.
+        handle.cancel();
+        let out = giong::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("the cancel was lost");
+        assert_eq!(error::code(&out.unwrap_err()), Some(Code::ScopeCancelled));
+        assert!(!started.get());
+        assert!(scope.is_cancelled());
+
+        // It ended that run and not the next one.
+        let out: io::Result<u32> = scope.run(async { Ok(7) }).await;
+        assert_eq!(out.unwrap(), 7);
+        assert!(!scope.is_cancelled());
+    });
+}
+
 #[test]
 fn a_scope_deadline_ends_the_run_and_children_inherit_it() {
     giong::block_on(async {
