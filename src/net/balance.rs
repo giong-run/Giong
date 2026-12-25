@@ -139,6 +139,11 @@ const NO_BASE: u64 = u64::MAX;
 struct WorkerBusy {
     /// The worker's busy nanoseconds at the last sample, or [`NO_BASE`].
     busy_at: AtomicU64,
+    /// When those were read, on [`clock_ns`]. Each worker has its own: the
+    /// thread that takes the sample can lose its core in the middle of it,
+    /// and with one time for the whole sample the work done meanwhile would
+    /// be missing from the next one, where a busy worker then looks idle.
+    read_at: AtomicU64,
     /// Its live tasks at the last sample.
     tasks_at: AtomicUsize,
     /// The share of its time it was busy, in parts per million: averaged
@@ -160,6 +165,7 @@ impl Busy {
             workers: (0..workers)
                 .map(|_| WorkerBusy {
                     busy_at: AtomicU64::new(NO_BASE),
+                    read_at: AtomicU64::new(0),
                     tasks_at: AtomicUsize::new(0),
                     share: AtomicU64::new(0),
                     polls_at: AtomicU64::new(0),
@@ -183,12 +189,12 @@ impl Busy {
         // Another member may have finished a sample in the meantime.
         let last = self.taken_at.load(Ordering::Acquire);
         if last == 0 || now.saturating_sub(last) >= SAMPLE_EVERY_NS {
-            self.sample(rt, now, last);
+            self.sample(rt, last);
         }
         self.sampling.store(false, Ordering::Release);
     }
 
-    fn sample(&self, rt: &RuntimeShared, now: u64, last: u64) {
+    fn sample(&self, rt: &RuntimeShared, last: u64) {
         let (mut busy_sum, mut tasks_sum) = (0u64, 0u64);
         for (i, w) in self.workers.iter().enumerate() {
             let (tasks, _, _) = rt.counts_of(i);
@@ -202,7 +208,9 @@ impl Busy {
                 w.share.store(0, Ordering::Relaxed);
                 continue;
             };
+            let now = clock_ns();
             let busy_was = w.busy_at.swap(busy, Ordering::Relaxed);
+            let read_was = w.read_at.swap(now, Ordering::Relaxed);
             // With no sample of the worker to compare with (the group's
             // first, or its CPU time could not be read at the last one), it
             // is measured since it started: so a member accepting while
@@ -210,7 +218,7 @@ impl Busy {
             // figures never measured.
             let based = last != 0 && busy_was != NO_BASE;
             let (busy_was, polls_was, window) = if based {
-                (busy_was, polls_was, now.saturating_sub(last))
+                (busy_was, polls_was, now.saturating_sub(read_was))
             } else {
                 (0, 0, now.saturating_sub(started))
             };
@@ -243,7 +251,7 @@ impl Busy {
         }
         let per_task = (busy_sum / tasks_sum.max(1)).max(MIN_COST);
         self.per_task.store(per_task, Ordering::Relaxed);
-        self.taken_at.store(now, Ordering::Release);
+        self.taken_at.store(clock_ns(), Ordering::Release);
     }
 
     /// How busy worker `i` is expected to be: its busy share in the last
@@ -539,6 +547,8 @@ mod tests {
         // drops its last one; then worker 0 hands the connection over. It
         // used to land in a mailbox nobody would read again, and the client
         // got neither a reply nor a close.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let _real = crate::runtime::fake_cpu::set(None);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let peer = StdListener::bind("127.0.0.1:0").unwrap();
         let barrier = Arc::new(Barrier::new(2));
@@ -569,6 +579,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*result.lock().unwrap(), Some((true, 0)));
+    }
+
+    /// The thread that takes a sample can lose its core in the middle of it,
+    /// for tens of milliseconds on a crowded machine. A worker that was busy
+    /// all the while still counts as busy in the samples that follow: here
+    /// the first sample stalls for 30 ms before it reads the CPU time.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn a_sample_held_up_does_not_make_a_busy_worker_look_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use super::{Busy, SAMPLE_EVERY_NS, SATURATED};
+        use crate::observe::clock_ns;
+
+        static STALL: AtomicBool = AtomicBool::new(true);
+        let _fake = crate::runtime::fake_cpu::set(Some(|_, started| {
+            if STALL.swap(false, Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            clock_ns().saturating_sub(started)
+        }));
+        let rt = crate::Builder::new()
+            .workers(1)
+            .balance_by_cpu_time(true)
+            .build()
+            .unwrap();
+        let shares = Arc::new(Mutex::new(Vec::new()));
+        let out = shares.clone();
+        rt.run(move |_| {
+            let out = out.clone();
+            async move {
+                let rt = crate::runtime::with_worker(|w| w.rt.clone());
+                let busy = Busy::new(1);
+                for _ in 0..3 {
+                    busy.refresh(&rt);
+                    let share = busy.workers[0].share.load(Ordering::Relaxed);
+                    out.lock().unwrap().push(share);
+                    std::thread::sleep(Duration::from_nanos(SAMPLE_EVERY_NS));
+                }
+            }
+        })
+        .unwrap();
+        let shares = shares.lock().unwrap();
+        assert!(
+            shares.iter().all(|&share| share >= SATURATED),
+            "busy all the time, in parts per million: {shares:?}"
+        );
     }
 
     /// Two workers with balanced listeners: worker 0 holds 50 idle tasks
