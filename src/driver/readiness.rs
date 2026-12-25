@@ -2496,6 +2496,36 @@ mod tests {
         );
     }
 
+    /// The wait for the blocking threads takes such a ring back first, or
+    /// it would not wait.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot poll the bell")]
+    fn a_wait_takes_back_a_ring_whose_result_is_gone() {
+        let done = Completions::new().unwrap();
+        let rung = || {
+            let mut bell = libc::pollfd {
+                fd: done.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized `pollfd`, of a descriptor `done` keeps
+            // open.
+            unsafe { libc::poll(&mut bell, 1, 0) == 1 }
+        };
+        done.ring();
+        assert!(rung());
+        done.wait(1);
+        assert!(!rung());
+        // One with a result stays, and ends the wait.
+        done.push(7, 1);
+        done.wait(60_000);
+        assert!(rung());
+        let mut taken = Vec::new();
+        done.take(&mut taken);
+        assert_eq!(taken, [(7, 1)]);
+        assert!(!rung());
+    }
+
     /// The end of a runtime waits for the blocking threads, which report one
     /// at a time and late, though the worker's own bell was rung before and
     /// nobody saw it: without the wait the worker's memory is leaked.
