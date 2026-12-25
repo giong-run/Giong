@@ -71,6 +71,7 @@ jobs:
       heavy: ${{ steps.plan.outputs.heavy }}
       rounds: ${{ steps.plan.outputs.rounds }}
       round_lists: ${{ steps.plan.outputs.round_lists }}
+      test_jobs: ${{ steps.plan.outputs.test_jobs }}
       tsan: ${{ steps.plan.outputs.tsan }}
       fallback: ${{ steps.plan.outputs.fallback }}
       verus: ${{ steps.plan.outputs.verus }}
@@ -141,6 +142,9 @@ jobs:
       - run: |
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/test_burn_in.py
+      # A round with several test binaries at once names what fails and what hangs, in the
+      # words the CI gate reads (scripts/side-by-side.py).
+      - run: python3 scripts/test_side_by_side.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
       # scripts/ci-watch.py ends a step that hangs and reports it, passes
@@ -268,12 +272,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rounds: ${{ fromJSON(needs.plan.outputs.round_lists || '["1", "2 3", "4 5"]') }}
+        rounds: ${{ fromJSON(needs.plan.outputs.round_lists || '["1 2 3 4 5"]') }}
     env:
-      # Five rounds in the merge queue, spread over three jobs, and one on a pull request
-      # (job `plan`).
+      # Five rounds in the merge queue, with several test binaries at once, and one on a
+      # pull request, one binary after another (job `plan`).
       ROUNDS: ${{ needs.plan.outputs.rounds || 5 }}
       ROUND_LIST: ${{ matrix.rounds }}
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs || 4 }}
       # giong must choose io_uring by itself on the runner: if a runner kernel
       # ever refuses it, the run fails instead of quietly testing epoll only.
       GIONG_TEST_EXPECT_DRIVER: io_uring
@@ -644,9 +649,7 @@ jobs:
     # Every tier in the merge queue; the epoll tier alone on a pull request.
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
-    # Five rounds in one job took 35 to 43 minutes on a usual runner and up to 47; since
-    # Workflow v3 three jobs share them, and this limit is for a runner that has to
-    # build for itself.
+    # For a runner that has to build for itself, which takes about half an hour.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -656,6 +659,7 @@ jobs:
     env:
       ROUNDS: ${{ needs.plan.outputs.rounds }}
       ROUND_LIST: ${{ matrix.rounds }}
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs }}
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
     steps:
