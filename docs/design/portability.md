@@ -191,8 +191,10 @@ What the boundary still assumes, and what was agreed with the IOCP work
 4. Error codes: macOS-specific codes continue from `E0028`; Windows has
    `E0060` to `E0079`.
 5. Multishot accept becomes a loop of `AcceptEx` on sockets created ahead;
-   multishot receive becomes a zero-byte `WSARecv` (no pool buffer held by
-   an idle connection) followed by a receive into a pool buffer, the same
+   multishot receive becomes a `WSARecv` into a pool buffer, which at most a
+   quarter of the pool may be lent to at a time. The others, and connections
+   that stayed silent for a second or two, wait with a zero-byte `WSARecv`
+   (no pool buffer held) followed by a receive into a pool buffer, the same
    "try on poll" the readiness driver does.
 6. File modes and `DirEntry::ino` are left out of a Windows build, as the
    1.0 API freeze decided. Unix sockets came to Windows in 1.5: Winsock's

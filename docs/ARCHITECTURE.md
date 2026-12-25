@@ -87,9 +87,10 @@ The other systems have one driver each, chosen by default (`DriverKind` is
   port.
 - **I/O completion ports on Windows** (`DriverKind::Iocp`, `GIONG_DRIVER=iocp`): operations
   complete the way they do on io_uring, so buffers are handed over and handed back the same
-  way. Multishot accept is `AcceptEx` into a socket made ahead; an idle connection waits
-  with a zero-byte receive and holds no buffer; a dropped operation is cancelled with
-  `CancelIoEx` and its buffer kept until the kernel lets go of it. Windows has no
+  way. Multishot accept is `AcceptEx` into a socket made ahead; a busy connection receives
+  straight into a pool buffer; an idle one gives its buffer up within two seconds and
+  waits with a zero-byte receive; a dropped operation is cancelled with `CancelIoEx` and
+  its buffer kept until the kernel lets go of it. Windows has no
   `SO_REUSEPORT`, so the workers of an address share one socket: connections are handed to
   them in turn, datagrams by a hash of the sender's address.
 
