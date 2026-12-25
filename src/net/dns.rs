@@ -34,7 +34,7 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 /// created should not stay missing for long).
 const MAX_MISSING_TTL: Duration = Duration::from_secs(30);
 /// Longest addresses of one family are cached when the query for the other
-/// family went unanswered: long enough that a server which never answers
+/// family failed or went unanswered: long enough that a server which never answers
 /// `AAAA` costs one short wait per half minute, short enough that a lost
 /// answer does not hide the other family for the full TTL.
 const MAX_PARTIAL_TTL: Duration = Duration::from_secs(30);
@@ -793,7 +793,8 @@ async fn ask_both(server: SocketAddr, name: &str, wait: Duration) -> io::Result<
     }
     if !addrs.is_empty() {
         let mut ttl = Duration::from_secs(ttl.into());
-        if partial {
+        // A family whose query failed may have addresses too: ask again soon.
+        if partial || err.is_some() {
             ttl = ttl.min(MAX_PARTIAL_TTL);
         }
         return Ok(Outcome::Found(addrs, ttl));
@@ -1474,6 +1475,46 @@ pub(crate) mod fuzzing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DNS server on a thread that answers `A` queries with one address
+    /// (TTL 300) and `AAAA` queries with SERVFAIL, or nothing at all.
+    fn half_a_server(answers: bool) -> SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if !answers {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                if reply[n - 3] == TYPE_A as u8 {
+                    reply[7] = 1;
+                    reply.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
+                } else {
+                    reply[3] |= 2;
+                }
+                let _ = socket.send_to(&reply, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn a_family_whose_query_failed_is_asked_for_again_soon() {
+        let server = half_a_server(true);
+        crate::block_on(async {
+            let outcome = ask_both(server, "half.test", Duration::from_secs(20)).await;
+            let Ok(Outcome::Found(addrs, ttl)) = outcome else {
+                panic!("no addresses");
+            };
+            assert_eq!(addrs, [IpAddr::from([192, 0, 2, 1])]);
+            assert_eq!(ttl, MAX_PARTIAL_TTL);
+        });
+    }
 
     #[cfg(windows)]
     #[test]
