@@ -1934,6 +1934,20 @@ fn parking_server() -> Server {
     Server::new().park_idle_after(Duration::from_millis(20))
 }
 
+/// A client may wait before its first bytes for longer than a connection
+/// stays unparked: what it then sends is still its connection's first.
+#[test]
+fn a_connection_that_parked_before_its_first_bytes_may_speak_http2() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = Client::connect(server.addr);
+    // Accepted (an answer on a later connection says so), and then parked.
+    drop(server.client());
+    server.all_parked(base);
+    c.handshake(&[]);
+    assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+}
+
 /// The header tables of both sides, the windows, the client's address and
 /// settings, and the last stream are after a park as they were before it.
 #[test]

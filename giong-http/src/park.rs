@@ -899,6 +899,8 @@ impl<S: Parkable> Parking<S> {
     /// Serves a connection another process handed over, as a revived one.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn adopt(&self, stream: S, slot: Slot, received: Vec<u8>) {
+        // Whether it had a request is not known: taken as one that had.
+        slot.allow_idle();
         (self.revive)(stream, slot, None, Was::Http1(received));
     }
 

@@ -3552,13 +3552,15 @@ impl<T: Transport> Conn<T> {
         }
     }
 
-    /// A connection that parked, served again (see [`Parking`]): it has
-    /// had its first request.
+    /// A connection that parked, served again (see [`Parking`]). If it
+    /// parked before it received anything, what comes now is its first
+    /// request, or the preface of HTTP/2.
     /// `received`: bytes that arrived for it and that its stream does not
     /// hold (a connection handed over from another process), read first.
     fn revived(mut self, received: Vec<u8>) -> Self {
         self.first = false;
         if let Some(slot) = &self._slot {
+            self.first = !slot.ready.get();
             slot.allow_idle();
         }
         if !received.is_empty() {
