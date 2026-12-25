@@ -2047,6 +2047,21 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::net::SocketAddr;
+    use std::{mem, ptr};
+
+    use crate::sys::socket::SockAddr;
+
+    use crate::sys::SockAddrStorage;
+
+    use super::{
+        cmsg_align, parse_addr, parse_control, Message, CMSG_HDR, CMSG_INT_SPACE,
+        CMSG_PKTINFO6_SPACE, CONTROL_SPACE,
+    };
+    #[cfg(target_os = "linux")]
+    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv6Addr};
+
     /// The epoll driver takes several datagrams in one system call. Those a
     /// closed socket did not hand out give their buffers back.
     #[test]
@@ -2083,7 +2098,6 @@ mod tests {
     /// comes back leave nothing behind, however long the readers keep the
     /// buffers and however many sockets come and go.
     #[test]
-    #[cfg(unix)]
     #[cfg_attr(miri, ignore = "Miri cannot run the drivers")]
     fn sockets_closed_while_they_wait_for_a_buffer_leave_the_list() {
         use std::time::Duration;
@@ -2124,21 +2138,6 @@ mod tests {
         })
         .unwrap();
     }
-
-    use std::net::SocketAddr;
-    use std::{mem, ptr};
-
-    use crate::sys::socket::SockAddr;
-
-    use crate::sys::SockAddrStorage;
-
-    use super::{
-        cmsg_align, parse_addr, parse_control, Message, CMSG_HDR, CMSG_INT_SPACE,
-        CMSG_PKTINFO6_SPACE, CONTROL_SPACE,
-    };
-    #[cfg(target_os = "linux")]
-    use std::net::Ipv4Addr;
-    use std::net::{IpAddr, Ipv6Addr};
 
     /// A control message as the kernel lays it out, padded to its space.
     fn cmsg(level: i32, kind: i32, data: &[u8]) -> Vec<u8> {

@@ -1922,10 +1922,10 @@ impl Drop for StreamSocket {
 }
 
 /// Makes sure the kernel has a pool buffer to receive into before a receive
-/// of `kind` is armed. Returns `false` if the caller has to wait for one
-/// (its waker is registered with the pool, for operation `key` of `slot`). On io_uring a stream receive of
-/// one buffer never waits here: the driver arms it without a buffer and
-/// submits it when one is free (`Uring::defer_recv`).
+/// of `kind` is armed. Returns `false` if the caller has to wait for one: its
+/// waker is then registered with the pool, for operation `key` of `slot`. On
+/// io_uring a stream receive of one buffer never waits here: the driver arms
+/// it without a buffer and submits it when one is free (`Uring::defer_recv`).
 pub(crate) fn wait_for_pool(
     driver: &mut Driver,
     cx: &mut Context<'_>,
