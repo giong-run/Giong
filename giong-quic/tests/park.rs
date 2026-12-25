@@ -204,12 +204,13 @@ fn a_new_stream_wakes_it_and_all_that_came_is_there() {
             if uni_first {
                 uni().await;
             }
+            // Open until the connection is over.
+            let mut answers = Vec::new();
             for n in 0..3u8 {
                 let (mut ask, answer) = client.open_bi().await.unwrap();
                 ask.write_all(&[n]).await.unwrap();
                 ask.finish().unwrap();
-                // Open until the connection is over.
-                std::mem::forget(answer);
+                answers.push(answer);
             }
             if !uni_first {
                 uni().await;

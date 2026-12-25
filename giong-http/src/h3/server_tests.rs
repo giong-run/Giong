@@ -2,6 +2,7 @@
 //! frames by hand (so that it can also write wrong ones) against
 //! `Server::serve_h3` on the same worker.
 
+use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -1964,14 +1965,14 @@ fn a_connection_that_came_back_soon_waits_longer_before_it_parks_again() {
 fn a_parked_connection_remembers_what_the_client_said() {
     // MAX_PUSH_ID 5, GOAWAY 8.
     const SAID: &[u8] = b"\x0d\x01\x05\x07\x01\x08";
-    async fn told() -> Client {
+    async fn told(open: &RefCell<Vec<SendStream>>) -> Client {
         let mut client = connect_to(Server::new().park_idle_after(PARK)).await;
         client.control.write_all(SAID).await.unwrap();
         for kind in [0x02, 0x03] {
             let mut qpack = client.conn.open_uni().await.unwrap();
             qpack.write_all(&[kind]).await.unwrap();
             // Open for as long as the connection.
-            std::mem::forget(qpack);
+            open.borrow_mut().push(qpack);
         }
         let before = parks();
         assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
@@ -1979,6 +1980,7 @@ fn a_parked_connection_remembers_what_the_client_said() {
         client
     }
     run_parking(|| async {
+        let open = RefCell::new(Vec::new());
         let control: [(&[u8], &str); 6] = [
             // MAX_PUSH_ID 4 goes down, GOAWAY 12 goes up: H3_ID_ERROR.
             (b"\x0d\x01\x04", "264"),
@@ -1994,31 +1996,31 @@ fn a_parked_connection_remembers_what_the_client_said() {
             (b"\x07\x02\x04\x04", "262"),
         ];
         for (bytes, code) in control {
-            let mut client = told().await;
+            let mut client = told(&open).await;
             client.control.write_all(bytes).await.unwrap();
             let seen = closed_with(&client).await;
             assert!(seen.contains(code), "{bytes:?}: {seen}");
         }
         // A second stream of each critical kind: H3_STREAM_CREATION_ERROR.
         for kind in [0x00, 0x02, 0x03] {
-            let client = told().await;
+            let client = told(&open).await;
             let mut second = client.conn.open_uni().await.unwrap();
             second.write_all(&[kind]).await.unwrap();
             let seen = closed_with(&client).await;
             assert!(seen.contains("259"), "{kind}: {seen}");
         }
         // The end of one: H3_CLOSED_CRITICAL_STREAM.
-        let mut client = told().await;
+        let mut client = told(&open).await;
         client.control.finish().unwrap();
         let seen = closed_with(&client).await;
         assert!(seen.contains("260"), "{seen}");
-        let mut client = told().await;
+        let mut client = told(&open).await;
         client.control.reset(0);
         let seen = closed_with(&client).await;
         assert!(seen.contains("260"), "{seen}");
         // An urgency for the request before the park: nothing to keep for
         // it, so the connection parks again.
-        let mut client = told().await;
+        let mut client = told(&open).await;
         let before = parks();
         let update = priority_update(kind::PRIORITY_UPDATE_REQUEST, 0, "u=0");
         client.control.write_all(&update).await.unwrap();
