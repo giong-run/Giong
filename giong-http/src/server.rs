@@ -196,7 +196,11 @@ pub(crate) fn take_buffer() -> Vec<u8> {
             pool.bytes -= buf.capacity();
             Some(buf)
         })
-        .unwrap_or_else(|| Vec::with_capacity(BUFFER_SIZE))
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            tests::BUFFERS_MADE.set(tests::BUFFERS_MADE.get() + 1);
+            Vec::with_capacity(BUFFER_SIZE)
+        })
 }
 
 pub(crate) fn give_buffer(mut buf: Vec<u8>) {
@@ -801,15 +805,16 @@ impl Server {
     /// At start the server binds `path`, a Unix socket (bound beside it and
     /// renamed over it, so the path always leads to a live process), and
     /// takes up the connections an older process of the service hands it
-    /// there. At shutdown it hands its own idle HTTP/1.1 connections, plain
-    /// or TLS 1.3, to the process that bound `path` since: the socket and,
-    /// for TLS, the connection's record state (about 100 bytes). Requests
-    /// being answered finish first, their connections left open, and
-    /// follow: the serving future ends once every connection that can move
-    /// has moved or closed, or [`write_timeout`](Self::write_timeout)
-    /// after the [`shutdown_linger`](Self::shutdown_linger), whichever
-    /// comes first. The receiver must run as the same user, from the same
-    /// executable file or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
+    /// there, spread evenly over its workers that serve then. At shutdown it
+    /// hands its own idle HTTP/1.1 connections, plain or TLS 1.3, to the
+    /// process that bound `path` since: the socket and, for TLS, the
+    /// connection's record state (about 100 bytes). Requests being answered
+    /// finish first, their connections left open, and follow: the serving
+    /// future ends once every connection that can move has moved or closed,
+    /// or [`write_timeout`](Self::write_timeout) after the
+    /// [`shutdown_linger`](Self::shutdown_linger), whichever comes first.
+    /// The receiver must run as the same user, from the same executable file
+    /// or the one [`handoff_allow_exe`](Self::handoff_allow_exe)
     /// names (`GIONG-E0055` otherwise). With no newer process at `path`, the
     /// server shuts down as without it.
     ///
@@ -1997,7 +2002,7 @@ impl Server {
         if let Some(parking) = handing_over {
             let wait = poll_fn(|cx| {
                 // Slots are given back as connections close or are sent.
-                slots.waiter.set(Some(cx.waker().clone()));
+                slots.waiting.add(cx.waker());
                 match parking.poll_handed_over(cx.waker()) {
                     // Requests being answered: their connections follow.
                     Poll::Ready(true) if slots.open.get() > slots.staying.get() => Poll::Pending,
@@ -2041,28 +2046,47 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
     // The task holds the slots only while a hand-over runs: otherwise the
     // accept loop's `Parking` would never see its slots go.
     let weak = Rc::downgrade(slots);
+    let attach = |(fd, state): crate::handoff::Incoming, mut slot: Slot, parking: &Parking<P>| {
+        slot.set_fd(std::os::fd::AsRawFd::as_raw_fd(&fd));
+        match P::attach(fd, state) {
+            Ok((stream, received)) => parking.adopt(stream, slot, received),
+            // That connection closes; the others go on.
+            Err(e) => crate::handoff::note_failure(&e),
+        }
+    };
+    // This loop's share of what any loop of the process receives.
+    let take_up = {
+        let (weak, parking) = (weak.clone(), parking.clone());
+        move |share: &crate::handoff::Share| {
+            let Some(slots) = weak.upgrade() else {
+                return;
+            };
+            // The slot first: a connection taken out of the share runs.
+            while let Some(slot) = slots.try_take() {
+                let Some(conn) = share.next() else {
+                    return;
+                };
+                attach(conn, slot, &parking);
+            }
+        }
+    };
+    let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
+    let path: Rc<std::path::Path> = path.into();
     drop(giong::spawn(async move {
+        // Until the shutdown: the round holds the `Parking`, too.
+        let _round = round;
         while let Some(Ok(stream)) = giong::until_shutdown(listener.accept()).await {
-            let (weak, parking) = (weak.clone(), parking.clone());
+            let (weak, parking, path) = (weak.clone(), parking.clone(), path.clone());
             drop(giong::spawn(async move {
-                let adopt = |fd: std::os::fd::OwnedFd, state: crate::handoff::Secret| {
-                    let (weak, parking) = (weak.clone(), parking.clone());
-                    async move {
-                        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                let adopt = |batch| async {
+                    for conn in
+                        crate::handoff::deal(&path, P::KIND, batch, crate::handoff::TAKE_WITHIN)
+                            .await
+                    {
                         let Some(slots) = weak.upgrade() else {
                             return;
                         };
-                        let (stream, received) = match P::attach(fd, state) {
-                            Ok(attached) => attached,
-                            Err(e) => {
-                                // That connection closes; the others go on.
-                                crate::handoff::note_failure(&e);
-                                return;
-                            }
-                        };
-                        let mut slot = slots.take(false).await;
-                        slot.set_fd(raw);
-                        parking.adopt(stream, slot, received);
+                        attach(conn, slots.take(false).await, &parking);
                     }
                 };
                 if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
@@ -2094,7 +2118,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
 struct Slots {
     open: Cell<usize>,
     max: usize,
-    waiter: Cell<Option<Waker>>,
+    waiting: Waiting,
     /// Per place: the connection's socket, and when it last became idle.
     places: RefCell<Vec<Place>>,
     /// A bit per place: a connection is in it.
@@ -2117,6 +2141,33 @@ struct Slots {
     /// [`Slot::stays`]).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     staying: Cell<usize>,
+}
+
+/// The tasks that wait for a change in [`Slots`]: the accept loop, and those
+/// that take connections over from an older process.
+#[derive(Default)]
+struct Waiting(RefCell<Vec<Waker>>);
+
+impl Waiting {
+    fn add(&self, waker: &Waker) {
+        let mut waiting = self.0.borrow_mut();
+        if !waiting.iter().any(|w| w.will_wake(waker)) {
+            waiting.push(waker.clone());
+        }
+    }
+
+    /// Wakes them all: each looks again whether it can go on, and waits
+    /// again if not.
+    fn wake(&self) {
+        let waiting = self.0.borrow().len();
+        for _ in 0..waiting {
+            // Not under the borrow.
+            let waker = self.0.borrow_mut().pop();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
 }
 
 /// The counts behind `Server::max_connections_per_ip`, in [`Slots`].
@@ -2166,7 +2217,7 @@ impl Slots {
         Self {
             open: Cell::new(0),
             max,
-            waiter: Cell::new(None),
+            waiting: Waiting::default(),
             places: RefCell::new(Vec::new()),
             used: RefCell::new(Vec::new()),
             idle: RefCell::new(Vec::new()),
@@ -2205,19 +2256,10 @@ impl Slots {
     /// Meanwhile, with `evict` (a new connection waits for the slot), asks
     /// an idle connection to close, unless one asked is still closing.
     async fn take(self: &Rc<Self>, evict: bool) -> Slot {
-        poll_fn(|cx| {
-            if !self.full() {
-                self.open.set(self.open.get() + 1);
-                Poll::Ready(Slot {
-                    slots: self.clone(),
-                    place: NO_PLACE,
-                    ready: Cell::new(false),
-                    port: Cell::new(0),
-                    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-                    stays: Cell::new(false),
-                })
-            } else {
-                self.waiter.set(Some(cx.waker().clone()));
+        poll_fn(|cx| match self.try_take() {
+            Some(slot) => Poll::Ready(slot),
+            None => {
+                self.waiting.add(cx.waker());
                 if evict && self.evicting.get() == 0 {
                     self.evict_one();
                 }
@@ -2225,6 +2267,22 @@ impl Slots {
             }
         })
         .await
+    }
+
+    /// Takes a slot, if fewer than `max` connections are open.
+    fn try_take(self: &Rc<Self>) -> Option<Slot> {
+        if self.full() {
+            return None;
+        }
+        self.open.set(self.open.get() + 1);
+        Some(Slot {
+            slots: self.clone(),
+            place: NO_PLACE,
+            ready: Cell::new(false),
+            port: Cell::new(0),
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            stays: Cell::new(false),
+        })
     }
 
     /// Asks the connection idle longest to close, if one is idle.
@@ -2351,9 +2409,7 @@ impl Slot {
         let slots = &*self.slots;
         slots.idle.borrow_mut()[place / 64] |= 1u64 << (place % 64);
         if slots.full() {
-            if let Some(waker) = slots.waiter.take() {
-                waker.wake();
-            }
+            slots.waiting.wake();
         }
     }
 
@@ -2371,6 +2427,33 @@ impl Slot {
             self.ready.set(true);
         }
         self.mark(idle);
+    }
+
+    /// The connection serves a request. If it was asked to close, the
+    /// request arrived just before: it closes after it, but that may take
+    /// long, so another idle connection may be asked meanwhile.
+    #[inline]
+    pub(crate) fn serves(&self) {
+        if self.slots.evicting.get() != 0 {
+            self.serves_on();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn serves_on(&self) {
+        let slots = &*self.slots;
+        if self.place == NO_PLACE {
+            return;
+        }
+        let (word, bit) = (self.place as usize / 64, 1u64 << (self.place % 64));
+        let mut evicted = slots.evicted.borrow_mut();
+        if evicted[word] & bit != 0 {
+            evicted[word] &= !bit;
+            drop(evicted);
+            slots.evicting.set(slots.evicting.get() - 1);
+            slots.waiting.wake();
+        }
     }
 
     /// The wait for the next request ended without anything received (the
@@ -2401,9 +2484,7 @@ impl Slot {
             slots.next_idle.set(order.wrapping_add(1));
             slots.places.borrow_mut()[place].since = order;
             if slots.full() {
-                if let Some(waker) = slots.waiter.take() {
-                    waker.wake();
-                }
+                slots.waiting.wake();
             }
         }
     }
@@ -2429,9 +2510,7 @@ impl Slot {
         if !self.stays.replace(true) {
             let slots = &*self.slots;
             slots.staying.set(slots.staying.get() + 1);
-            if let Some(waker) = slots.waiter.take() {
-                waker.wake();
-            }
+            slots.waiting.wake();
         }
     }
 
@@ -2513,9 +2592,7 @@ impl Drop for Slot {
         if self.stays.get() {
             slots.staying.set(slots.staying.get() - 1);
         }
-        if let Some(waker) = slots.waiter.take() {
-            waker.wake();
-        }
+        slots.waiting.wake();
     }
 }
 
@@ -3503,13 +3580,15 @@ impl<T: Transport> Conn<T> {
         }
     }
 
-    /// A connection that parked, served again (see [`Parking`]): it has
-    /// had its first request.
+    /// A connection that parked, served again (see [`Parking`]). If it
+    /// parked before it received anything, what comes now is its first
+    /// request, or the preface of HTTP/2.
     /// `received`: bytes that arrived for it and that its stream does not
     /// hold (a connection handed over from another process), read first.
     fn revived(mut self, received: Vec<u8>) -> Self {
         self.first = false;
         if let Some(slot) = &self._slot {
+            self.first = !slot.ready.get();
             slot.allow_idle();
         }
         if !received.is_empty() {
@@ -3808,10 +3887,7 @@ impl<T: Transport> Conn<T> {
                 (stream, keep_alive)
             };
             if let Some(body) = stream {
-                if HeapFuture::with(|| self.write_stream(&body, minor == 1))
-                    .await
-                    .is_err()
-                {
+                if self.write_stream(&body, minor == 1).await.is_err() {
                     return Ran::Done;
                 }
             }
@@ -4136,58 +4212,69 @@ impl<T: Transport> Conn<T> {
     /// written as soon as it arrives. `Err` if the client stopped reading
     /// or the producer aborted: the connection then closes without ending
     /// the body, so the client can tell it is incomplete.
-    async fn write_stream(&mut self, body: &StreamBody, chunked: bool) -> Result<(), End> {
-        // A large piece went out without the CRLF that ends its chunk.
-        let mut open = false;
-        loop {
-            let mut next = pin!(body.next());
-            let next = match poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
-                Poll::Ready(next) => next,
-                Poll::Pending => {
-                    // Nothing more yet: what is waiting goes out now.
-                    self.flush().await?;
-                    next.await
+    ///
+    /// Part of every connection's future, so it keeps little across its waits
+    /// (and is not an `async fn`, which keeps its arguments twice).
+    #[allow(clippy::manual_async_fn)]
+    fn write_stream<'a>(
+        &'a mut self,
+        body: &'a StreamBody,
+        chunked: bool,
+    ) -> impl Future<Output = Result<(), End>> + 'a {
+        async move {
+            // A large piece went out without the CRLF that ends its chunk.
+            let mut open = false;
+            loop {
+                let waiting = body.is_waiting();
+                if waiting && self.buf.capacity() != 0 {
+                    self.release_read_buffer();
                 }
-            };
-            // Nothing may be appended after a separate body.
-            if !matches!(self.body, Body::Empty) {
-                self.flush().await?;
-            }
-            self.reserve_out();
-            if open {
-                self.out.extend_from_slice(b"\r\n");
-                open = false;
-            }
-            match next {
-                Next::Piece(piece) => {
-                    if chunked {
-                        push_hex(&mut self.out, piece.len());
-                        self.out.extend_from_slice(b"\r\n");
-                    }
-                    if piece.len() >= SEPARATE_BODY_AT {
-                        // Sent from where it is.
-                        self.body = Body::Owned(piece);
-                        open = chunked;
-                    } else {
-                        self.out.extend_from_slice(&piece);
+                // Nothing more yet: what there is goes out now. And nothing may
+                // be appended after a separate body.
+                if waiting || !matches!(self.body, Body::Empty) {
+                    self.flush().await?;
+                }
+                // The next piece may be minutes away: neither buffer is kept.
+                if body.is_waiting() {
+                    give_buffer(mem::take(&mut self.out));
+                }
+                let next = poll_fn(|cx| body.poll_next(cx.waker())).await;
+                self.reserve_out();
+                if open {
+                    self.out.extend_from_slice(b"\r\n");
+                    open = false;
+                }
+                match next {
+                    Next::Piece(piece) => {
                         if chunked {
+                            push_hex(&mut self.out, piece.len());
                             self.out.extend_from_slice(b"\r\n");
                         }
-                    }
-                }
-                Next::End(trailers) => {
-                    if chunked {
-                        self.out.extend_from_slice(b"0\r\n");
-                        if let Some(trailers) = trailers {
-                            trailers.write_lines(&mut self.out);
+                        if piece.len() >= SEPARATE_BODY_AT {
+                            // Sent from where it is.
+                            self.body = Body::Owned(piece);
+                            open = chunked;
+                        } else {
+                            self.out.extend_from_slice(&piece);
+                            if chunked {
+                                self.out.extend_from_slice(b"\r\n");
+                            }
                         }
-                        self.out.extend_from_slice(b"\r\n");
                     }
-                    return Ok(());
-                }
-                Next::Aborted => {
-                    let _ = self.flush().await;
-                    return Err(End::Close);
+                    Next::End(trailers) => {
+                        if chunked {
+                            self.out.extend_from_slice(b"0\r\n");
+                            if let Some(trailers) = trailers {
+                                trailers.write_lines(&mut self.out);
+                            }
+                            self.out.extend_from_slice(b"\r\n");
+                        }
+                        return Ok(());
+                    }
+                    Next::Aborted => {
+                        let _ = self.flush().await;
+                        return Err(End::Close);
+                    }
                 }
             }
         }
@@ -4618,6 +4705,9 @@ impl<T: Transport> Conn<T> {
         };
         match received {
             Ok(chunk) if !chunk.is_empty() => {
+                if let Some(slot) = &self._slot {
+                    slot.serves();
+                }
                 self.append(&chunk);
                 drop(chunk);
                 self.account(0)
@@ -5195,6 +5285,76 @@ mod tests {
         assert_eq!(leftover, (true, true));
     }
 
+    /// The accept loop and a hand-over can wait for a slot at once: each gets
+    /// one as they come free, whichever began to wait last.
+    #[test]
+    fn everyone_who_waits_for_a_slot_gets_one() {
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let held = [slots.take(false).await, slots.take(false).await];
+            let wait = |slots: Rc<Slots>| giong::spawn(async move { slots.take(false).await });
+            let first = wait(slots.clone());
+            giong::yield_now().await;
+            let second = wait(slots.clone());
+            giong::yield_now().await;
+            drop(held);
+            for taken in [first, second] {
+                let taken = giong::time::timeout(Duration::from_secs(20), taken).await;
+                taken.expect("a slot").expect("taken");
+            }
+            assert_eq!(slots.open.get(), 0);
+        });
+    }
+
+    /// A connection asked to close may have received a request just before.
+    /// While it serves that one, which may take for ever (an event stream),
+    /// another idle connection is asked to make room.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_serves_on_does_not_keep_others_from_making_room() {
+        use std::os::fd::AsRawFd;
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (ours, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                ours.set_nonblocking(true).unwrap();
+                let mut slot = slots.take(false).await;
+                slot.set_fd(ours.as_raw_fd());
+                slot.set_idle(false);
+                slot.set_idle(true);
+                held.push((slot, ours, client));
+            }
+            let asked = |i: usize| {
+                let mut ours: &std::os::unix::net::UnixStream = &held[i].1;
+                matches!(std::io::Read::read(&mut ours, &mut [0]), Ok(0))
+            };
+            let waiter = slots.clone();
+            let waiter = giong::spawn(async move { waiter.take(true).await });
+            giong::yield_now().await;
+            assert_eq!([asked(0), asked(1)], [true, false]);
+            // It reads the end, as it should: no reason to ask another.
+            held[0].0.end_idle_wait();
+            giong::yield_now().await;
+            assert!(!asked(1));
+            // Or a request.
+            held[0].0.set_idle(false);
+            held[0].0.serves();
+            for _ in 0..100 {
+                giong::yield_now().await;
+            }
+            assert!(asked(1), "nobody makes room");
+            drop(held.pop());
+            drop(
+                giong::time::timeout(Duration::from_secs(20), waiter)
+                    .await
+                    .unwrap(),
+            );
+            drop(held);
+            assert_eq!((slots.open.get(), slots.evicting.get()), (0, 0));
+        });
+    }
+
     /// A connection's place in the accept loop's bookkeeping follows the
     /// connections open at once, not its file descriptor number, and a
     /// freed place is taken again first.
@@ -5476,6 +5636,114 @@ mod tests {
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
             })
             .expect("runtime");
+    }
+
+    thread_local! {
+        /// Buffers `take_buffer` made on this thread.
+        pub(super) static BUFFERS_MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Reads from `stream` until what was received ends with `end`.
+    async fn read_until(stream: &TcpStream, end: &[u8]) {
+        let mut got = Vec::new();
+        while !got.ends_with(end) {
+            let chunk = giong::time::timeout(Duration::from_secs(30), stream.recv());
+            let chunk = chunk.await.expect("an answer in time").expect("recv");
+            let so_far = String::from_utf8_lossy(&got);
+            assert!(!chunk.is_empty(), "closed after {so_far:?}");
+            got.extend_from_slice(&chunk);
+        }
+    }
+
+    /// Opens event streams with `request`, whose first event ends with
+    /// `first`, and checks that the server keeps no buffer for one that waits
+    /// for its producer: every buffer made is back in the worker's pool. The
+    /// same after another event, which comes with `more` around it.
+    fn quiet_event_streams_keep_no_buffer(request: Vec<u8>, first: &'static [u8], more: &[u8]) {
+        async fn all_buffers_are_back() {
+            let start = Instant::now();
+            while BUFFERS.with_borrow(|pool| pool.buffers.len()) < BUFFERS_MADE.get() {
+                let kept = BUFFERS_MADE.get() - BUFFERS.with_borrow(|pool| pool.buffers.len());
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{kept} buffers kept"
+                );
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        giong::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let senders: Rc<RefCell<Vec<crate::BodySender>>> = Rc::default();
+            let kept = senders.clone();
+            let handler = move |_: Request| {
+                let kept = kept.clone();
+                async move {
+                    let (tx, body) = Body::channel();
+                    tx.send("data: one\n\n").await.expect("the first event");
+                    kept.borrow_mut().push(tx);
+                    Response::new(200).body(body)
+                }
+            };
+            let server = Server::new().http2_prior_knowledge(true);
+            let _server = giong::spawn(async move { server.serve(listener, handler).await });
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let client = TcpStream::connect(addr).await.expect("connect");
+                client.write_all(request.clone()).await.0.expect("write");
+                read_until(&client, first).await;
+                clients.push(client);
+                all_buffers_are_back().await;
+            }
+            assert!(BUFFERS_MADE.get() > 0, "the test counts no buffer");
+            let senders = mem::take(&mut *senders.borrow_mut());
+            for (tx, client) in senders.iter().zip(&clients) {
+                tx.send("data: two\n\n").await.expect("the second event");
+                read_until(client, more).await;
+            }
+            all_buffers_are_back().await;
+        });
+    }
+
+    #[test]
+    fn a_quiet_http1_event_stream_keeps_no_buffer() {
+        quiet_event_streams_keep_no_buffer(
+            b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            b"b\r\ndata: one\n\n\r\n",
+            b"b\r\ndata: two\n\n\r\n",
+        );
+    }
+
+    #[test]
+    fn a_quiet_http2_event_stream_keeps_no_buffer() {
+        let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS, its acknowledgement for the server's, and the HEADERS of
+        // GET / on stream 1 (:method GET, :scheme http, :path /, :authority t).
+        request.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        request.extend_from_slice(&[0, 0, 0, 4, 1, 0, 0, 0, 0]);
+        request.extend_from_slice(&[0, 0, 6, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84, 1, 1, b't']);
+        quiet_event_streams_keep_no_buffer(request, b"data: one\n\n", b"data: two\n\n");
+    }
+
+    /// The future that writes a streamed body is part of the connection's:
+    /// it must not become the largest state of it, for idle connections pay
+    /// for that one.
+    #[test]
+    fn a_streamed_body_adds_nothing_to_a_connection_future() {
+        giong::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let mut conn = Conn::new(stream, Rc::new(Server::new().cfg), None);
+            let handler = |_: Request| async { Response::new(200) };
+            let waits = mem::size_of_val(&conn.next_request(&handler));
+            let (_tx, body) = crate::body::channel();
+            let writes = mem::size_of_val(&conn.write_stream(&body, true));
+            assert!(
+                writes <= waits,
+                "writing a body takes {writes} bytes, waiting for a request {waits}"
+            );
+        });
     }
 
     /// What an idle connection costs is mostly its task, the connection's

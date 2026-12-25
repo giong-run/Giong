@@ -442,9 +442,11 @@ mod tests {
                 append
             };
             let second = appending(2).await;
-            while !gc.committing.get() {
+            // Until it hangs, not only until it began.
+            while !matches!(gc.backend().next.get(), Next::Write) {
                 giong::yield_now().await;
             }
+            assert!(gc.committing.get());
             let third = appending(3).await;
             (gc.clone(), second, third)
         });

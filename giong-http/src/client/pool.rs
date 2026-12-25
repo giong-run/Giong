@@ -300,6 +300,12 @@ pub(crate) fn h2_stream_closed(pool: &Shared) {
     }
 }
 
+/// An HTTP/2 connection has room for more streams than it had: everyone in
+/// line looks again.
+pub(crate) fn h2_more_streams(pool: &Shared) {
+    retry_all(pool.borrow_mut());
+}
+
 /// HTTP/2 connection `id` ended: it leaves the pool, and its place goes to
 /// the first in line.
 pub(crate) fn h2_closed(pool: &Shared, id: u64) {

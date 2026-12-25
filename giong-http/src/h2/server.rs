@@ -455,9 +455,11 @@ pub(crate) struct Session<'a> {
     peer_closed: bool,
     conn_recv: i64,
     conn_unacked: u32,
-    /// Body bytes the streams hold, and how many they may.
+    /// Body bytes the streams hold, at most `budget`.
     held: u64,
-    body_budget: u64,
+    /// How many bytes of bodies the streams may hold, and how many of
+    /// responses.
+    budget: u64,
     /// The window streams start with once the client has our SETTINGS.
     initial_window: u32,
     /// The client has acknowledged our SETTINGS: streams it opens from now
@@ -469,7 +471,6 @@ pub(crate) struct Session<'a> {
     unsent: u64,
     /// Of `unsent`, the bytes in `out`.
     out_unsent: u64,
-    unsent_budget: u64,
     /// Requests whose handlers are due to start, in order.
     starts: VecDeque<(usize, Request)>,
     /// Window may be due: data was dealt with, or the budget freed.
@@ -501,8 +502,10 @@ pub(crate) struct Session<'a> {
     pub(crate) wakers: Wakers,
     /// Since when no stream has been open.
     idle_since: Instant,
-    /// When the client must have acknowledged our SETTINGS by.
-    settings_deadline: Instant,
+    /// When the client must have acknowledged our SETTINGS by. Once it has
+    /// closed its side it can acknowledge nothing: then when to see whether
+    /// it is still there (see [`probe_after`](Self::probe_after)).
+    look_at: Instant,
     /// Requests have followed one another within `KEEP_STREAMS`: the memory
     /// for streams is kept between them, and given back once the connection
     /// has been idle for that long.
@@ -542,12 +545,11 @@ impl<'a> Session<'a> {
             conn_recv: i64::from(CONN_WINDOW),
             conn_unacked: 0,
             held: 0,
-            body_budget: budget(cfg),
+            budget: budget(cfg),
             initial_window: initial_window(cfg),
             settings_acked: false,
             unsent: 0,
             out_unsent: 0,
-            unsent_budget: budget(cfg),
             starts: VecDeque::new(),
             grant_due: false,
             streams: Vec::new(),
@@ -567,7 +569,7 @@ impl<'a> Session<'a> {
             events: Vec::new(),
             wakers: Wakers::default(),
             idle_since: Instant::now(),
-            settings_deadline: Instant::now() + SETTINGS_ACK_TIMEOUT,
+            look_at: Instant::now() + SETTINGS_ACK_TIMEOUT,
             warm: false,
             released: false,
             starts_shrunk: false,
@@ -715,7 +717,7 @@ impl<'a> Session<'a> {
     /// Handlers wait: the connection holds as many response bytes as it
     /// may, and the client has not taken them yet.
     pub(crate) fn handlers_wait(&self) -> bool {
-        self.unsent >= self.unsent_budget
+        self.unsent >= self.budget
     }
 
     /// Requests whose handlers have not started yet.
@@ -793,7 +795,7 @@ impl<'a> Session<'a> {
     /// Takes the output to write, and the bytes of it that count against
     /// the budget for responses until [`wrote`](Self::wrote) is called.
     pub(crate) fn take_out(&mut self) -> (Vec<u8>, u64) {
-        let out = mem::replace(&mut self.out, take_buffer());
+        let out = mem::take(&mut self.out);
         (out, mem::take(&mut self.out_unsent))
     }
 
@@ -875,6 +877,16 @@ impl<'a> Session<'a> {
         for slot in waiting {
             self.remove(slot, Failure::Cut, true);
         }
+        self.look_at = Instant::now() + self.probe_after();
+    }
+
+    /// How long after the client closed its side, and then how often, a PING
+    /// is sent while a response is not over. A client that still reads is
+    /// free to ignore it. From one that is gone it brings a reset, which
+    /// fails the write after it: a response with nothing to send (a quiet
+    /// event stream) would otherwise keep the connection for ever.
+    fn probe_after(&self) -> Duration {
+        self.cfg.write_timeout.max(Duration::from_millis(100))
     }
 
     /// Stops taking new streams: GOAWAY with the last one taken. The
@@ -1335,7 +1347,7 @@ impl<'a> Session<'a> {
                     .is_some_and(|st| !st.remote_done && !matches!(st.recv, Recv::Done))
             })
             .count() as u64;
-        receiving > 0 && (receiving + 1) * u64::from(frame::DEFAULT_WINDOW) > self.body_budget
+        receiving > 0 && (receiving + 1) * u64::from(frame::DEFAULT_WINDOW) > self.budget
     }
 
     /// Adds a stream.
@@ -2118,6 +2130,7 @@ impl<'a> Session<'a> {
             return;
         }
         if self.conn_unacked >= CONN_WINDOW / 4 {
+            self.reserve_out();
             frame::write_window_update(&mut self.out, 0, self.conn_unacked);
             self.conn_recv += i64::from(self.conn_unacked);
             self.conn_unacked = 0;
@@ -2170,7 +2183,7 @@ impl<'a> Session<'a> {
             if holds && !first {
                 let before = reserved(st.recv_window);
                 let after = reserved(st.recv_window + i64::from(more));
-                if committed + (after - before) > self.body_budget {
+                if committed + (after - before) > self.budget {
                     // The budget has no room for all of it. A body buffered
                     // whole waits: what it holds counts against the budget
                     // until its handler takes it.
@@ -2184,7 +2197,7 @@ impl<'a> Session<'a> {
                     if st.recv_window > share / 2 {
                         continue;
                     }
-                    let room = self.body_budget.saturating_sub(committed);
+                    let room = self.budget.saturating_sub(committed);
                     let to_share = (share - st.recv_window.max(0)) as u64;
                     more = more.min((to_share + room).min(u64::from(u32::MAX)) as u32);
                     if more == 0 {
@@ -2193,6 +2206,9 @@ impl<'a> Session<'a> {
                 }
             }
             let before = reserved(st.recv_window);
+            if self.out.capacity() == 0 {
+                self.out = take_buffer();
+            }
             frame::write_window_update(&mut self.out, id, more);
             st.recv_window += i64::from(more);
             st.unacked -= more;
@@ -2225,13 +2241,25 @@ impl<'a> Session<'a> {
             }
             let needs_window = st.has_data();
             if needs_window && conn_send <= 0 {
-                // Everything waits for the connection window.
-                for &slot in &self.queue {
-                    if let Some(st) = self.streams[slot].as_mut().filter(|st| st.has_data()) {
-                        st.blocked_since.get_or_insert(now);
+                // All data waits for the connection window; the end of a
+                // body, which takes none, goes ahead of it.
+                let mut end = None;
+                for (i, &slot) in self.queue.iter().enumerate() {
+                    match self.streams[slot].as_mut() {
+                        Some(st) if st.has_data() => {
+                            st.blocked_since.get_or_insert(now);
+                        }
+                        _ => {
+                            end = Some(i);
+                            break;
+                        }
                     }
                 }
-                break;
+                let Some(slot) = end.and_then(|i| self.queue.remove(i)) else {
+                    break;
+                };
+                self.queue.push_front(slot);
+                continue;
             }
             self.queue.pop_front();
             st.queued = false;
@@ -2330,8 +2358,13 @@ impl<'a> Session<'a> {
         if let Some(block) = &self.block {
             at(block.deadline);
         }
-        if !self.settings_acked && !self.failed {
-            at(self.settings_deadline);
+        let looks = if self.peer_closed {
+            !self.ids.is_empty()
+        } else {
+            !self.settings_acked && !self.failed
+        };
+        if looks {
+            at(self.look_at);
         }
         if self.ids.is_empty() {
             if self.goaway.is_none() {
@@ -2368,7 +2401,7 @@ impl<'a> Session<'a> {
     /// Handles what timed out by `now`.
     pub(crate) fn on_timer(&mut self, now: Instant) {
         let min_rate = self.cfg.min_body_rate;
-        if !self.settings_acked && self.settings_deadline <= now {
+        if self.look_at <= now && !self.settings_acked && !self.peer_closed {
             self.fail(ConnError {
                 reason: Reason::SettingsTimeout,
                 code: Code::Http2Protocol,
@@ -2391,6 +2424,11 @@ impl<'a> Session<'a> {
         {
             self.go_away();
             return;
+        }
+        if self.peer_closed && self.look_at <= now {
+            self.reserve_out();
+            frame::write_ping(&mut self.out, false, &[0; 8]);
+            self.look_at = now + self.probe_after();
         }
         let write_timeout = self.blocked_limit();
         let slots: Vec<usize> = self.ids.iter().map(|&(_, slot)| slot).collect();
@@ -2952,17 +2990,28 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
             }
             if let Some(slot) = slot {
                 slot.set_idle(idle);
+                if s.open_streams() > 0 {
+                    slot.serves();
+                }
             }
 
             // Streams woken while the others were polled: let the rest of the
-            // worker run first, then poll them.
-            if s.wakers.drain(&mut polls) {
+            // worker run first, then poll them. The wait below is gone through
+            // all the same, without waiting: a handler that is woken each time
+            // it is polled must not hold up the write, the frames received,
+            // the timers and the shutdown.
+            let busy = s.wakers.drain(&mut polls);
+            if busy {
                 giong::yield_now().await;
-                continue;
-            }
-            if (!parked.is_empty() || s.starts_waiting()) && !s.handlers_wait() {
+            } else if (!parked.is_empty() || s.starts_waiting()) && !s.handlers_wait() {
                 // The client took enough of the responses meanwhile.
                 continue;
+            }
+
+            // Streams may be open and quiet for minutes, as an event stream
+            // is: nothing to send keeps no buffer meanwhile.
+            if !busy && s.out.is_empty() && s.out.capacity() > 0 {
+                give_buffer(mem::take(&mut s.out));
             }
 
             let rest = rest_at(&s, idle, heard, told);
@@ -2986,7 +3035,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                         }
                     }
                 }
-                if s.wakers.take(cx.waker(), &mut polls) {
+                if !busy && s.wakers.take(cx.waker(), &mut polls) {
                     return Poll::Ready(Wake::Streams);
                 }
                 let rang = if shutting_down {
@@ -3001,6 +3050,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 match rang {
                     Poll::Ready(Rang::Shutdown) => Poll::Ready(Wake::Shutdown),
                     Poll::Ready(Rang::Deadline) => Poll::Ready(Wake::Timer),
+                    Poll::Pending if busy => Poll::Ready(Wake::Streams),
                     Poll::Pending => Poll::Pending,
                 }
             })
@@ -3303,7 +3353,7 @@ mod tests {
     fn a_client_that_never_acknowledges_our_settings_is_cut_off() {
         let cfg = crate::Server::new().cfg;
         let mut s = Session::new(&cfg, None);
-        let deadline = s.settings_deadline;
+        let deadline = s.look_at;
         assert_eq!(s.next_deadline(), Some(deadline));
         s.on_timer(deadline - Duration::from_millis(1));
         assert!(!s.failed());
@@ -3331,7 +3381,27 @@ mod tests {
         )
         .unwrap();
         assert!(s.settings_acked);
-        assert_ne!(s.next_deadline(), Some(s.settings_deadline));
+        assert_ne!(s.next_deadline(), Some(s.look_at));
+    }
+
+    /// A client that closed its side can acknowledge nothing: its request is
+    /// answered however long that takes, with a look now and then whether it
+    /// is still there.
+    #[test]
+    fn a_client_that_closed_its_side_owes_no_acknowledgement() {
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
+        let slot = s.open(1, true, None, false);
+        s.on_eof();
+        let (closed, late) = (s.look_at, Instant::now() + 2 * SETTINGS_ACK_TIMEOUT);
+        assert!(!s.settings_acked && s.next_deadline() == Some(closed));
+        s.out.clear();
+        s.on_timer(closed.max(late));
+        assert!(!s.failed());
+        assert_eq!(s.out[3], frame::PING);
+        assert_eq!(s.look_at, closed.max(late) + s.probe_after());
+        s.remove(slot, Failure::Abandoned, false);
+        assert_ne!(s.next_deadline(), Some(s.look_at), "nothing to look for");
     }
 
     #[test]

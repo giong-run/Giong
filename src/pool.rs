@@ -404,6 +404,39 @@ impl Pool {
 mod tests {
     use super::*;
 
+    /// Two jobs queued before an idle thread wakes up need two threads: the
+    /// first may wait for the second.
+    #[test]
+    fn jobs_queued_together_do_not_share_one_idle_thread() {
+        // The idle thread may wake up between the two: several goes.
+        for _ in 0..20 {
+            let pool = Pool::new(PoolConfig {
+                name: "test-pool",
+                max_threads: 4,
+                idle: Duration::from_secs(60),
+                nice: 0,
+                fair: false,
+                stack_size: None,
+            });
+            assert!(pool.spawn(Box::new(|| {})).is_ok());
+            while pool.stats().threads != 1 || pool.stats().busy != 0 {
+                thread::yield_now();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (done, ended) = std::sync::mpsc::channel();
+            let waits = move || {
+                let _ = done.send(rx.recv_timeout(Duration::from_secs(20)));
+            };
+            let sends = move || {
+                let _ = tx.send(());
+            };
+            assert!(pool.spawn(Box::new(waits)).is_ok());
+            assert!(pool.spawn(Box::new(sends)).is_ok());
+            assert_eq!(ended.recv(), Ok(Ok(())), "the second job had no thread");
+            pool.stop();
+        }
+    }
+
     fn run_one(q: &mut Queue, class: u64, owner: Owner) {
         q.push(true, class, 1, owner, Box::new(|| {}));
         let (c, job) = q.pop(true).expect("just queued");
