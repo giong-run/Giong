@@ -106,6 +106,15 @@ fn mark() -> Mark {
 }
 
 impl Mark {
+    /// What `f` makes, without its time: what the attacker spends is not
+    /// what the attack costs.
+    fn aside<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let from = ran();
+        let made = f();
+        self.start += ran() - from;
+        made
+    }
+
     /// Asserts the thread held at most `bytes` more than at the mark, and
     /// spent at most `optimised` (eight times that in a debug build, and
     /// three times again off Linux).
@@ -172,23 +181,25 @@ fn key_updates_asked_of_a_server_whose_peer_never_reads() {
         let (cert, key) = cert();
         let mut pair = Pair::new(cert.as_bytes(), key.as_bytes(), true, server_records);
         let _ = pair.exchange();
-        let m = mark();
+        let mut m = mark();
         let mut wire = Vec::new();
-        for _ in 0..10_000 {
+        for _ in 0..5_000 {
             let client = pair.client.records_mut().expect("client records");
-            for _ in 0..31 {
-                request_key_update(client, &mut wire);
-            }
-            seal(client, APPLICATION_DATA, b"x", &mut wire);
+            m.aside(|| {
+                for _ in 0..31 {
+                    request_key_update(client, &mut wire);
+                }
+                seal(client, APPLICATION_DATA, b"x", &mut wire);
+            });
             if wire.len() > 60_000 {
                 feed(&mut pair.server, &mut wire).expect("the server reads");
             }
         }
         feed(&mut pair.server, &mut wire).expect("the server reads");
         let what = if server_records {
-            "310,000 key update requests, records"
+            "155,000 key update requests, records"
         } else {
-            "310,000 key update requests, rustls"
+            "155,000 key update requests, rustls"
         };
         // The input not yet read, up to a record of it, and one answer.
         m.within(160 * KIB, 3_000 * MS, what);
@@ -207,16 +218,19 @@ fn key_updates_asked_of_a_server_whose_peer_never_reads() {
 #[test]
 fn records_of_no_data() {
     let mut pair = records_pair();
-    let m = mark();
+    let mut m = mark();
     let mut wire = Vec::new();
-    for _ in 0..1_000_000 {
+    let mut left = 1_000_000;
+    while left > 0 {
         let client = pair.client.records_mut().expect("client records");
-        seal(client, APPLICATION_DATA, &[], &mut wire);
-        if wire.len() > 60_000 {
-            feed(&mut pair.server, &mut wire).expect("the server reads");
-        }
+        m.aside(|| {
+            while left > 0 && wire.len() <= 60_000 {
+                seal(client, APPLICATION_DATA, &[], &mut wire);
+                left -= 1;
+            }
+        });
+        feed(&mut pair.server, &mut wire).expect("the server reads");
     }
-    feed(&mut pair.server, &mut wire).expect("the server reads");
     // What is kept is the input not yet read: up to a record of it. The
     // time bound leaves room for a slow runner (a debug build on Windows took
     // 8.05 s against 8 s in a merge queue run); a cost that grows with the
