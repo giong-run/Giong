@@ -99,6 +99,11 @@ async fn chat(url: &str, model: &str) -> giong_http::client::Response {
         .unwrap()
 }
 
+/// The body of an answer, as text.
+fn text(r: &giong_http::client::Response) -> &str {
+    std::str::from_utf8(r.body()).unwrap_or("not UTF-8")
+}
+
 /// Whether the gateway's answer says that another program took an engine's
 /// `{port}` before the engine was started. The gateway picks the port when
 /// it is built and checks it again just before it starts the engine; a
@@ -110,8 +115,7 @@ async fn chat(url: &str, model: &str) -> giong_http::client::Response {
 /// the gateway's own probe until its exec, which the gateway now rules
 /// out.)
 fn port_taken(r: &giong_http::client::Response) -> bool {
-    let text = std::str::from_utf8(r.body()).unwrap_or("");
-    let Some(rest) = text.split("another program listens on its port ").nth(1) else {
+    let Some(rest) = text(r).split("another program listens on its port ").nth(1) else {
         return false;
     };
     if r.header("giong-error") != Some("GIONG-E4412") {
@@ -226,7 +230,9 @@ fn engine_url(g: &Gateway, model: usize) -> String {
 #[test]
 fn starts_an_engine_on_the_first_request_and_stops_it_when_idle() {
     run(async {
-        let (engine, url, r) = with_free_ports(|| async {
+        // All of it is tried again when a port was taken: the engine lets go
+        // of its own when it stops, and the second start finds it free or not.
+        with_free_ports(|| async {
             let g = Gateway::builder()
                 .model(
                     Model::new("m")
@@ -240,26 +246,30 @@ fn starts_an_engine_on_the_first_request_and_stops_it_when_idle() {
             assert!(!up(&engine).await);
             let url = front(g);
             let r = chat(&url, "m").await;
-            (!port_taken(&r)).then_some((engine, url, r))
+            if port_taken(&r) {
+                return None;
+            }
+            assert_eq!(r.status(), 200, "{}", text(&r));
+            let port = engine.rsplit(':').next().unwrap();
+            assert!(text(&r).contains(&format!("port {port}")));
+            assert!(up(&engine).await);
+            // A second without requests: stopped.
+            let idle = Instant::now();
+            while up(&engine).await {
+                assert!(idle.elapsed() < Duration::from_secs(15), "never stopped");
+                giong::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(idle.elapsed() >= Duration::from_millis(500));
+            // The next request starts it again.
+            let r = chat(&url, "m").await;
+            if port_taken(&r) {
+                return None;
+            }
+            assert_eq!(r.status(), 200, "{}", text(&r));
+            assert!(up(&engine).await);
+            Some(())
         })
         .await;
-        assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
-        let port = engine.rsplit(':').next().unwrap();
-        assert!(std::str::from_utf8(r.body())
-            .unwrap()
-            .contains(&format!("port {port}")));
-        assert!(up(&engine).await);
-        // A second without requests: stopped.
-        let idle = Instant::now();
-        while up(&engine).await {
-            assert!(idle.elapsed() < Duration::from_secs(15), "never stopped");
-            giong::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(idle.elapsed() >= Duration::from_millis(500));
-        // The next request starts it again.
-        let r = chat(&url, "m").await;
-        assert_eq!(r.status(), 200);
-        assert!(up(&engine).await);
     });
 }
 
@@ -270,7 +280,7 @@ fn starts_an_engine_on_the_first_request_and_stops_it_when_idle() {
 #[test]
 fn an_engine_starts_again_the_moment_it_has_stopped() {
     run(async {
-        let (g, url, r) = with_free_ports(|| async {
+        with_free_ports(|| async {
             let g = Gateway::builder()
                 .model(
                     Model::new("m")
@@ -280,18 +290,27 @@ fn an_engine_starts_again_the_moment_it_has_stopped() {
                 .unwrap();
             let url = front(g.clone());
             let r = chat(&url, "m").await;
-            (!port_taken(&r)).then_some((g, url, r))
+            if port_taken(&r) {
+                return None;
+            }
+            assert_eq!(r.status(), 200, "{}", text(&r));
+            for _ in 0..3 {
+                // Set aside: it stops, or has stopped.
+                while g.status().models()[0].backends()[0].healthy() {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+                let asked = Instant::now();
+                let r = chat(&url, "m").await;
+                // Another program has the port only if it kept it for the
+                // whole second that a start waits. Sooner is the fault.
+                if asked.elapsed() >= Duration::from_secs(1) && port_taken(&r) {
+                    return None;
+                }
+                assert_eq!(r.status(), 200, "{}", text(&r));
+            }
+            Some(())
         })
         .await;
-        assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
-        for _ in 0..3 {
-            // Set aside: it stops, or has stopped.
-            while g.status().models()[0].backends()[0].healthy() {
-                giong::time::sleep(Duration::from_millis(1)).await;
-            }
-            let r = chat(&url, "m").await;
-            assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
-        }
     });
 }
 
@@ -430,7 +449,7 @@ fn an_engine_that_is_not_ready_in_time_is_e4413_and_stopped() {
 #[test]
 fn an_exclusive_group_runs_one_engine_at_a_time() {
     run(async {
-        let (a, b, url) = with_free_ports(|| async {
+        with_free_ports(|| async {
             let g = Gateway::builder()
                 .model(Model::new("a").backend(launched(mock_launch().exclusive_group("gpu"))))
                 .model(Model::new("b").backend(launched(mock_launch().exclusive_group("gpu"))))
@@ -439,24 +458,19 @@ fn an_exclusive_group_runs_one_engine_at_a_time() {
             let (a, b) = (engine_url(&g, 0), engine_url(&g, 1));
             assert_ne!(a, b);
             let url = front(g);
-            let r = chat(&url, "a").await;
-            if port_taken(&r) {
-                return None;
+            // Each one's request stops the other first; the last starts one
+            // that ran before.
+            for (model, on, off) in [("a", &a, &b), ("b", &b, &a), ("a", &a, &b)] {
+                let r = chat(&url, model).await;
+                if port_taken(&r) {
+                    return None;
+                }
+                assert_eq!(r.status(), 200, "{model}: {}", text(&r));
+                assert!(up(on).await && !up(off).await, "after {model}'s request");
             }
-            assert_eq!(r.status(), 200);
-            assert!(up(&a).await && !up(&b).await);
-            // b's request stops a first.
-            let r = chat(&url, "b").await;
-            if port_taken(&r) {
-                return None;
-            }
-            assert_eq!(r.status(), 200);
-            Some((a, b, url))
+            Some(())
         })
         .await;
-        assert!(!up(&a).await && up(&b).await);
-        assert_eq!(chat(&url, "a").await.status(), 200);
-        assert!(up(&a).await && !up(&b).await);
     });
 }
 
