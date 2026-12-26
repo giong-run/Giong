@@ -78,14 +78,24 @@ impl Waiters {
 }
 
 /// Bytes a turn of a driver makes before it hands them to the socket, which
-/// says only then whether it is full. The connections that have more go
-/// first in the next one, which comes at once.
+/// says only then whether it is full; less while that is to hold less (see
+/// [`Depth`](crate::depth::Depth)). The connections that have more go first
+/// in the next one, which comes at once.
 pub(crate) const MADE_AT_ONCE: usize = 128 << 10;
 
 /// What a batch of `len` bytes counts for in [`MADE_AT_ONCE`]: a small one
 /// is a system call too.
 pub(crate) fn made(len: usize) -> usize {
     len.max(2048)
+}
+
+/// How many a batch of `len` bytes is, `segment` each but the last; 0 for one.
+pub(crate) fn datagrams(len: usize, segment: usize) -> usize {
+    if segment == 0 {
+        1
+    } else {
+        len.div_ceil(segment)
+    }
 }
 
 /// Answers to packets of no connection that wait for a full socket: any
@@ -102,7 +112,7 @@ pub(crate) const ANSWERS_WAITING: usize = 256;
 #[derive(Default)]
 pub(crate) struct Line {
     /// Slots, and since when they wait.
-    classes: [VecDeque<(Instant, usize)>; 6],
+    classes: [VecDeque<(Instant, usize)>; 7],
     len: usize,
     served: u64,
 }
@@ -113,11 +123,11 @@ const OLDEST: u64 = 4;
 impl Line {
     /// The connection in slot `i` waits, and has sent `sent` bytes.
     pub(crate) fn push(&mut self, i: usize, sent: u64, now: Instant) {
-        // From 64 KiB to 16 MiB.
-        let class = (sent >> 16)
+        // From 16 KiB to 16 MiB.
+        let class = (sent >> 14)
             .checked_ilog2()
             .map_or(0, |n| n as usize / 2 + 1);
-        self.classes[class.min(5)].push_back((now, i));
+        self.classes[class.min(6)].push_back((now, i));
         self.len += 1;
     }
 
@@ -139,29 +149,47 @@ impl Line {
         self.len == 0
     }
 
+    /// Whether one of them has sent less than 1 MiB. Not if it is less than
+    /// 16 KiB: that may be a client's upload, which has only ACKs to send, and
+    /// the first datagrams of an answer have no need of more turns.
+    pub(crate) fn has_short(&self) -> bool {
+        self.classes[1..4].iter().any(|c| !c.is_empty())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.classes.iter().flatten().map(|&(_, i)| i)
     }
 }
 
 /// Ends a send that did not go at its first poll, and calls `full` if that is
-/// for want of room in the socket. It may also be that the task had made all
+/// for want of room in the socket, then again each time as long after as that
+/// says; with `false` before that is sure. It may also be that the task had made all
 /// the system calls giong allows it in one poll, or that io_uring still had
 /// an operation to hand over before: that is over when the task comes up
 /// again, after the runtime has been to the kernel. (A wait for an I/O slot
 /// of the endpoint's `giong::budget::Budget` is not, and counts as a full
 /// socket.)
-pub(crate) async fn sent<T>(send: impl Future<Output = T>, full: impl FnOnce()) -> T {
+pub(crate) async fn sent<T>(
+    send: impl Future<Output = T>,
+    mut full: impl FnMut(bool) -> Option<Duration>,
+) -> T {
     let mut send = pin!(send);
-    let (mut full, mut again) = (Some(full), false);
+    let (mut again, mut first) = (false, true);
+    let (mut alarm, mut at) = (giong::time::Alarm::new(), None);
     poll_fn(|cx| {
         let sent = send.as_mut().poll(cx);
-        if sent.is_pending() {
-            if !std::mem::replace(&mut again, true) {
-                cx.waker().wake_by_ref();
-            } else if let Some(full) = full.take() {
-                full();
-            }
+        if sent.is_ready() {
+            return sent;
+        }
+        if !std::mem::replace(&mut again, true) {
+            full(false);
+            cx.waker().wake_by_ref();
+            return sent;
+        }
+        while std::mem::take(&mut first)
+            || at.is_some_and(|at| alarm.poll_deadline(at, cx).is_ready())
+        {
+            at = full(true).map(|after| Instant::now() + after);
         }
         sent
     })
@@ -289,19 +317,33 @@ pub(crate) mod slow {
     const SLOWER: u64 = if cfg!(giong_tsan) { 20 } else { 1 };
     /// Bytes a second that leave it.
     const RATE: u64 = 4_000_000 / SLOWER;
-    /// What it holds, which is as many bytes at each rate.
-    const FULL: Duration = Duration::from_millis(20 * SLOWER);
+    /// What it holds, unless [`Depth`](crate::depth::Depth) has set that.
+    const HOLDS: usize = 80_000;
 
     thread_local! {
         /// The port of the socket that is slow, and when it will be empty.
         static BUSY: Cell<Option<(u16, Instant)>> = const { Cell::new(None) };
         /// Sends that wait for room, and the most there were at once.
         static WAITING: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// What it holds, and the least that was.
+        static HOLDS_NOW: Cell<usize> = const { Cell::new(HOLDS) };
+        static HELD_LEAST: Cell<usize> = const { Cell::new(HOLDS) };
+        /// What it says that it holds, if not that.
+        static SAYS: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     pub(crate) fn socket(port: Option<u16>) {
         BUSY.set(port.map(|p| (p, Instant::now())));
+        HOLDS_NOW.set(HOLDS);
+        HELD_LEAST.set(HOLDS);
+        SAYS.set(None);
         WAITING.set((0, 0));
+    }
+
+    /// It holds only `bytes`, and what is in it stays there for `long`.
+    pub(crate) fn keeps(bytes: usize, long: Duration) {
+        HOLDS_NOW.set(bytes);
+        BUSY.set(BUSY.get().map(|(port, _)| (port, Instant::now() + long)));
     }
 
     pub(crate) fn is_on() -> bool {
@@ -312,19 +354,53 @@ pub(crate) mod slow {
         WAITING.get().1
     }
 
+    pub(crate) fn holds() -> usize {
+        HOLDS_NOW.get()
+    }
+
+    pub(crate) fn held_least() -> usize {
+        HELD_LEAST.get()
+    }
+
+    fn time(bytes: usize) -> Duration {
+        Duration::from_nanos(bytes as u64 * 1_000_000_000 / RATE)
+    }
+
+    /// When the socket will be empty, if it is this one.
+    fn busy(sock: &giong::net::UdpSocket) -> Option<Instant> {
+        let (port, busy) = BUSY.get()?;
+        (sock.local_addr().unwrap().port() == port).then_some(busy)
+    }
+
+    pub(crate) fn says(bytes: usize) {
+        SAYS.set(Some(bytes));
+    }
+
+    /// What is still in it.
+    pub(crate) fn queued(sock: &giong::net::UdpSocket) -> Option<usize> {
+        let left = busy(sock)?.saturating_duration_since(Instant::now());
+        let left = (left.as_nanos() as u64 * RATE / 1_000_000_000) as usize;
+        Some(SAYS.get().unwrap_or(left))
+    }
+
+    /// It holds `bytes` from now on.
+    pub(crate) fn resize(sock: &giong::net::UdpSocket, bytes: usize) {
+        if busy(sock).is_some() {
+            HOLDS_NOW.set(bytes);
+            HELD_LEAST.set(bytes.min(held_least()));
+        }
+    }
+
     /// Returns once there is room, and takes it. Like the kernel's, whoever
     /// asks first when there is some gets it.
     pub(crate) async fn room(sock: &giong::net::UdpSocket, len: usize) {
         let mut waits = false;
-        while let Some((port, busy)) = BUSY.get() {
-            if sock.local_addr().unwrap().port() != port {
-                break;
-            }
+        while let Some(until) = busy(sock) {
             let now = Instant::now();
-            let left = busy.saturating_duration_since(now);
-            if left < FULL {
-                let takes = Duration::from_nanos(len as u64 * 1_000_000_000 / RATE);
-                BUSY.set(Some((port, busy.max(now) + takes)));
+            let (left, full) = (until.saturating_duration_since(now), time(holds()));
+            if left < full {
+                let port = sock.local_addr().unwrap().port();
+                BUSY.set(Some((port, until.max(now) + time(len))));
                 break;
             }
             if !waits {
@@ -333,7 +409,7 @@ pub(crate) mod slow {
                 WAITING.set((n + 1, most.max(n + 1)));
             }
             // Linux says so when half of it is free.
-            giong::time::sleep(left - FULL / 2).await;
+            giong::time::sleep(left - full / 2).await;
         }
         if waits {
             // None, if the test has ended since.
@@ -344,6 +420,7 @@ pub(crate) mod slow {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     use super::*;
@@ -510,6 +587,12 @@ mod tests {
         assert_eq!(order, waited);
         assert!(line.is_empty());
 
+        for (sent, short) in [(0, false), (1 << 20, false), (20_000, true)] {
+            line.push(0, sent, start);
+            assert_eq!(line.has_short(), short, "{sent}");
+        }
+        line = Line::default();
+
         line.push(0, 1 << 30, start);
         let pops = (1..100).find(|&n| {
             line.push(n, 0, start + ms * n as u32);
@@ -559,15 +642,40 @@ mod tests {
             });
             take(&ours, SIZE).await;
             let (stats, most) = (sent.await.unwrap(), slow::most_waiting());
+            let holds = slow::held_least();
             slow::socket(None);
             assert!(most > 0, "the socket was never full");
             let built = watch.await.unwrap();
             let window = stats.congestion_window;
             let good = (stats.lost_packets, stats.congestion_events, most) == (0, 0, 1)
                 && built <= 64
-                && (80_000..WINDOW).contains(&window);
-            let what = format!("{most} sends and {built} batches waited, {stats:?}");
+                && (80_000..WINDOW).contains(&window)
+                // What goes out in 4 ms, or a little more.
+                && (holds < 20_000 || cfg!(not(target_os = "linux")));
+            let what = format!("{most} sends and {built} batches waited, {holds}, {stats:?}");
             good.then_some(()).ok_or(what)
+        });
+    }
+
+    /// A worker with something else to do comes late to a socket that holds
+    /// little: it is empty by then, and is to hold more.
+    #[test]
+    #[cfg(all(feature = "unstable-native-quic", target_os = "linux"))]
+    fn a_driver_that_comes_late_gets_a_fuller_socket() {
+        // Under ThreadSanitizer the socket is slower than that.
+        const LATE: Duration = Duration::from_millis(if cfg!(giong_tsan) { 200 } else { 12 });
+        on_both(|_listener, ours, theirs| async move {
+            giong::spawn(async move {
+                while slow::is_on() {
+                    std::thread::sleep(LATE);
+                    giong::time::sleep(LATE / 12).await;
+                }
+            });
+            giong::spawn(async move { give(&theirs, 1_500_000).await });
+            take(&ours, 1_500_000).await;
+            let holds = slow::holds();
+            slow::socket(None);
+            (holds > 60_000).then_some(()).ok_or(format!("{holds}"))
         });
     }
 
@@ -584,11 +692,40 @@ mod tests {
                 let mut cx = std::task::Context::from_waker(Waker::noop());
                 if send.as_mut().poll(&mut cx).is_pending() {
                     put_off += 1;
-                    let (r, _) = sent(send, || panic!("the socket is not full")).await;
+                    let full = |sure: bool| {
+                        assert!(!sure, "the socket is not full");
+                        None
+                    };
+                    let (r, _) = sent(send, full).await;
                     r.unwrap();
                 }
             }
             assert!(put_off > 0);
+        });
+    }
+
+    /// Who waits for room says so again when asked to, and not else.
+    #[test]
+    fn a_send_that_waits_for_long_says_so_again() {
+        giong::block_on(async {
+            for (after, says) in [(None, &[false, true][..]), (Some(1), &[false, true, true])] {
+                let said = RefCell::new(Vec::new());
+                let send = async {
+                    while said.borrow().len() < says.len() {
+                        giong::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    // Time for once more.
+                    giong::time::sleep(Duration::from_millis(5)).await;
+                };
+                sent(send, |sure| {
+                    said.borrow_mut().push(sure);
+                    after.map(Duration::from_millis)
+                })
+                .await;
+                let said = said.into_inner();
+                assert!(said.starts_with(says), "{after:?}: {said:?}");
+                assert!(after.is_some() || said == says, "{said:?}");
+            }
         });
     }
 

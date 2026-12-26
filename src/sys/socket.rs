@@ -781,6 +781,21 @@ impl Socket {
         self.get_int(SOL_SOCKET, SO_SNDBUF).map(|v| v as usize)
     }
 
+    /// Bytes in the send buffer, as `SO_SNDBUF` counts them (`SIOCOUTQ`).
+    #[cfg_attr(not(any(feature = "unstable-udp-offload", test)), allow(dead_code))]
+    pub(crate) fn send_queued(&self) -> io::Result<usize> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut held: Int = 0;
+            // SAFETY: a plain ioctl on our own socket; the kernel writes an
+            // int, and `held` is one.
+            let r = unsafe { libc::ioctl(self.raw(), libc::TIOCOUTQ, &mut held) };
+            check(r).map(|_| held as usize)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// `SO_RCVBUF`.
     #[cfg_attr(not(any(feature = "unstable-udp-offload", test)), allow(dead_code))]
     pub(crate) fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
@@ -1136,6 +1151,12 @@ mod tests {
         sock.set_recv_buffer_size(64 * 1024).unwrap();
         assert!(sock.send_buffer_size().unwrap() >= 64 * 1024);
         assert!(sock.recv_buffer_size().unwrap() >= 64 * 1024);
+        match sock.send_queued() {
+            Ok(held) => assert_eq!(held, 0),
+            // gVisor does not know it.
+            Err(_) if std::env::var_os("GIONG_TEST_GVISOR").is_some() => {}
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
+        }
         sock.set_nonblocking(true).unwrap();
     }
 

@@ -29,6 +29,7 @@ use bytes::BytesMut;
 use giong::sync::mpsc::{bounded, Receiver, Sender, TrySendError};
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 
+use crate::depth::Pool;
 use crate::native::cid::{self, owner, Entropy, Home};
 
 /// Datagrams one endpoint holds from the others before it drops new ones, as a
@@ -64,6 +65,7 @@ struct Seat {
     /// The key of its Retry tokens, which its configuration's clones share.
     tokens: TokenSecret,
     peer: Peer,
+    pool: Arc<Pool>,
 }
 
 /// What address validation tokens are made with.
@@ -143,6 +145,7 @@ pub(crate) struct Member {
     seen: u64,
     peers: HashMap<Home, Peer>,
     tokens: TokenSecret,
+    pool: Arc<Pool>,
     /// Where a client's first packets may go: of every worker, the first
     /// endpoint that is open, sorted, and whether that takes the tokens of
     /// this one; kept with `peers` so that an Initial packet allocates
@@ -171,6 +174,7 @@ impl Member {
             .flat_map(|worker| (0..cid::PLACES).map(move |place| Home { worker, place }))
             .find(|home| group.iter().all(|s| s.home != *home))
             .expect("fewer endpoints on one address than 2^22");
+        let pool = group.first().map(|s| s.pool.clone()).unwrap_or_default();
         group.push(Seat {
             id,
             worker,
@@ -178,6 +182,7 @@ impl Member {
             open: true,
             tokens: tokens.clone(),
             peer: Peer { tx, held },
+            pool: pool.clone(),
         });
         GENERATION.fetch_add(1, Ordering::Release);
         let member = Member {
@@ -188,6 +193,7 @@ impl Member {
             seen: u64::MAX,
             peers: HashMap::new(),
             tokens: tokens.clone(),
+            pool,
             takers: Vec::new(),
         };
         (member, inbox)
@@ -196,6 +202,11 @@ impl Member {
     /// What the endpoint's connection IDs name.
     pub(crate) fn home(&self) -> Home {
         self.home
+    }
+
+    /// What the sockets of the address share.
+    pub(crate) fn pool(&self) -> Arc<Pool> {
+        self.pool.clone()
     }
 
     /// What closes the endpoint for new clients.

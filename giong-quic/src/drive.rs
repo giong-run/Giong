@@ -24,9 +24,10 @@ use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
 use crate::common::{
-    add_waker, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
+    add_waker, datagrams, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING,
 };
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
+use crate::depth::Depth;
 use crate::engine::{Dir, Sid};
 use crate::error::{self, Why};
 use crate::native::conn::{Closed, Event, Next};
@@ -323,7 +324,7 @@ struct State {
     /// The endpoint's answers (Retry, refusal, stateless reset).
     answer: Vec<u8>,
     sends: Vec<Send>,
-    /// What this turn has put there, against [`MADE_AT_ONCE`].
+    /// What this turn has put there, against [`Depth::at_once`].
     made: usize,
     /// A send did not go at once: a task waits for it, and then sends what
     /// is in `waiting`, in order. Datagrams sent past those that wait look
@@ -333,6 +334,7 @@ struct State {
     /// The socket had no room for it (see [`sent`]), and there are still
     /// some in line since.
     slow: bool,
+    depth: Depth,
     /// Connections that may have something to send, while the socket is
     /// full: built now, it would lie here and count as in flight, and the
     /// windows would grow to hold ever more of it. They are served before any
@@ -434,6 +436,15 @@ impl State {
         }
     }
 
+    /// A turn begins: how much the socket is to hold from now on.
+    fn look_at_the_socket(&mut self, sock: &UdpSocket, now: Instant) {
+        if !self.slow {
+            self.depth.quiet(sock, now);
+        } else if !self.full && !self.line.is_empty() {
+            self.depth.turn(sock, now, self.line.has_short());
+        }
+    }
+
     /// Timers, events and transmits of every connection that needs it.
     /// Returns the next deadline.
     fn process(&mut self, now: Instant) -> Option<Instant> {
@@ -468,7 +479,7 @@ impl State {
             }
         }
         self.wake = false;
-        while !self.full && self.made < MADE_AT_ONCE {
+        while !self.full && self.made < self.depth.at_once() {
             let Some((i, waited)) = self.line.pop(now) else {
                 break;
             };
@@ -493,7 +504,10 @@ impl State {
         if !self.full {
             // More than went into this turn: another follows at once.
             self.wake |= !self.line.is_empty();
-            self.slow &= !self.line.is_empty();
+            if self.line.is_empty() {
+                self.slow = false;
+                self.depth.rest(now);
+            }
         }
         let next = self.timers.peek().map(|&Reverse((at, _))| at);
         next.into_iter().chain(self.shed(now)).min()
@@ -705,6 +719,13 @@ impl State {
         self.arm(i, now);
     }
 
+    /// A turn is over, and a short answer may have got in line.
+    fn hurry(&mut self, sock: &UdpSocket) {
+        if self.line.has_short() {
+            self.depth.hurry(sock);
+        }
+    }
+
     /// The socket has no room. Those in line hear it now, the others when
     /// they get there.
     fn fill(&mut self) {
@@ -722,7 +743,7 @@ impl State {
     /// enough. The one datagram that says it is closed does not, as the
     /// connection may be gone by then.
     fn waits(&mut self, i: usize, now: Instant, used: usize) -> bool {
-        let busy = self.full || self.made + used >= MADE_AT_ONCE;
+        let busy = self.full || self.made + used >= self.depth.at_once();
         if !busy || self.ep.conn(i).is_closing() {
             return false;
         }
@@ -843,7 +864,9 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
         }
         let (deadline, sends, done) = {
             let mut st = sh.st.borrow_mut();
+            st.look_at_the_socket(&sh.sock, now);
             let deadline = st.process(now);
+            st.hurry(&sh.sock);
             let done = st.closed && st.conns.iter().all(Option::is_none);
             (deadline, std::mem::take(&mut st.sends), done)
         };
@@ -852,12 +875,7 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
                 sh.st.borrow_mut().waiting.push_back(s);
                 continue;
             }
-            let mut send = Box::pin(send(sh.clone(), s));
-            let mut cx = std::task::Context::from_waker(Waker::noop());
-            if send.as_mut().poll(&mut cx).is_pending() {
-                sh.st.borrow_mut().full = true;
-                giong::spawn(send_waiting(sh.clone(), send));
-            }
+            send_now(&sh, s);
         }
         if done {
             return;
@@ -969,10 +987,31 @@ fn here(
     st.recv = buf;
 }
 
+/// Sends one batch, or has it wait in a task of its own.
+fn send_now(sh: &Rc<Shared>, s: Send) {
+    let mut send = Box::pin(send(sh.clone(), s));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    if send.as_mut().poll(&mut cx).is_pending() {
+        let mut st = sh.st.borrow_mut();
+        st.full = true;
+        st.depth.refused(&sh.sock, Instant::now());
+        drop(st);
+        giong::spawn(send_waiting(sh.clone(), send));
+    }
+}
+
 /// Ends the send that did not go at once, sends what waited behind it, then
 /// has the driver go on.
 async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
-    let full = || sh.st.borrow_mut().fill();
+    let full = |sure: bool| {
+        let mut st = sh.st.borrow_mut();
+        if !sure {
+            st.depth.refused(&sh.sock, Instant::now());
+            return None;
+        }
+        st.fill();
+        st.depth.waits(&sh.sock, Instant::now())
+    };
     sent(first, full).await;
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
@@ -1006,7 +1045,10 @@ async fn send(sh: Rc<Shared>, s: Send) {
             }
         }
     }
-    sh.st.borrow_mut().give_back(v);
+    let mut st = sh.st.borrow_mut();
+    st.depth
+        .took(&sh.sock, v.len(), datagrams(v.len(), s.segment));
+    st.give_back(v);
 }
 
 /// The settings the QUIC interop runner's test cases need and the API does
@@ -1079,7 +1121,6 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         config.retry_above = 0;
     }
     let sh = Rc::new(Shared {
-        sock,
         door: route.as_ref().map(|(member, _)| member.door()),
         st: RefCell::new(State {
             ep: Endpoint::new(config),
@@ -1099,6 +1140,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             made: 0,
             full: false,
             slow: false,
+            depth: Depth::new(&sock, route.as_ref().map(|(member, _)| member.pool())),
             waiting: VecDeque::new(),
             line: Line::default(),
             segments,
@@ -1107,6 +1149,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             shed_at: None,
             timers: BinaryHeap::new(),
         }),
+        sock,
     });
     giong::spawn(drive(sh.clone(), route));
     Ok(sh)
@@ -1704,6 +1747,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::common::{slow, MADE_AT_ONCE};
     use crate::native::conn::tests::strangers;
     use crate::native::packet;
     use crate::{ClientConfig, TransportConfig};
@@ -1897,6 +1941,237 @@ mod tests {
                 st.waiting.extend(answers);
             }
             assert_eq!(st.waiting.len(), ANSWERS_WAITING);
+        });
+    }
+
+    /// A turn of `from` at `now`, and what it sends reaches `to`.
+    fn passes(from: &Shared, to: &Shared, now: Instant) {
+        let sends = {
+            let mut st = from.st.borrow_mut();
+            st.process(now);
+            std::mem::take(&mut st.sends)
+        };
+        let (at, home) = (listener_at(from), Some([127, 0, 0, 1].into()));
+        for mut s in sends {
+            let segment = (s.segment > 0).then_some(s.segment);
+            let mut st = to.st.borrow_mut();
+            st.handle(now, at, home, 0, &mut s.data, segment);
+        }
+    }
+
+    /// It opens a stream and writes `bytes`.
+    fn writes(sh: &Shared, i: usize, bytes: usize) {
+        let mut st = sh.st.borrow_mut();
+        let conn = st.ep.conn(i);
+        let id = conn.open(stream::Dir::Uni).unwrap();
+        assert!(conn.write(id, vec![7; bytes].into()));
+        st.mark(i);
+    }
+
+    /// What stays in the socket, whatever the interface takes, does not hold
+    /// the other connections up for as long as its buffer is small.
+    #[test]
+    fn a_batch_that_waits_for_long_gets_the_socket_its_own_buffer() {
+        giong::block_on(async {
+            let (sh, s, _ep, _c) = native_pair().await;
+            writes(&sh, s, 100_000);
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            slow::keeps(20_000, Duration::from_secs(60));
+            let first = {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(20_000, Instant::now());
+                st.process(Instant::now());
+                st.sends.swap_remove(0)
+            };
+            // One that comes after another waits from when it is refused.
+            let next = Send {
+                data: first.data.clone(),
+                ..first
+            };
+            sh.st.borrow_mut().waiting.push_back(next);
+            {
+                let mut waits = Box::pin(send_waiting(sh.clone(), async {}));
+                let mut cx = std::task::Context::from_waker(Waker::noop());
+                assert!(waits.as_mut().poll(&mut cx).is_pending());
+                assert!(sh.st.borrow().depth.is_waiting());
+            }
+            sh.st.borrow_mut().depth = Depth::less(20_000, Instant::now());
+            send_now(&sh, first);
+            assert!(sh.st.borrow().depth.is_waiting());
+            let long = Instant::now() + Duration::from_secs(20);
+            while slow::holds() == 20_000 {
+                assert!(Instant::now() < long);
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(slow::holds(), 1 << 20);
+            slow::socket(None);
+        });
+    }
+
+    /// A short answer does not wait for all that a full socket holds: that
+    /// one is to hold more at once, and not less when it has gone.
+    #[test]
+    fn a_short_answer_in_line_gets_room_in_a_full_socket() {
+        giong::block_on(async {
+            let (sh, s, _ep, _c) = native_pair().await;
+            let now = Instant::now();
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            sh.st.borrow_mut().depth = Depth::less(20_000, now);
+            slow::resize(&sh.sock, 20_000);
+            let push = |sent| {
+                let mut st = sh.st.borrow_mut();
+                (st.slow, st.full) = (true, true);
+                st.line.push(s, sent, now);
+                st.mark(usize::MAX);
+            };
+            push(10 << 20);
+            giong::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(slow::holds(), 20_000);
+            push(100_000);
+            let long = Instant::now() + Duration::from_secs(20);
+            while slow::holds() == 20_000 {
+                assert!(Instant::now() < long);
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(slow::holds(), 80_000);
+            sh.st.borrow_mut().line = Line::default();
+            push(10 << 20);
+            giong::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(slow::holds(), 80_000);
+            sh.st.borrow_mut().full = false;
+            slow::socket(None);
+        });
+    }
+
+    /// While the socket is to hold less, a turn makes less than a quarter of
+    /// that. A batch that waited for room says whether the socket had run
+    /// empty, one that did not says nothing.
+    #[test]
+    fn a_turn_makes_little_for_a_socket_that_is_to_hold_little() {
+        giong::block_on(async {
+            let (sh, s, _ep, _c) = native_pair().await;
+            writes(&sh, s, 100_000);
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            let now = Instant::now();
+            let mut sends = {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(20_000, now);
+                st.process(now);
+                std::mem::take(&mut st.sends)
+            };
+            let made: usize = sends.iter().map(|s| s.data.len()).sum();
+            let mtu = sh.st.borrow_mut().ep.conn(s).stats().mtu as usize;
+            assert!((2_400..2_550 + mtu).contains(&made), "{made}");
+            let batch = sends.swap_remove(0);
+            let counts = batch.data.len() + 1_280 * datagrams(batch.data.len(), batch.segment);
+            for (waited, holds, empty) in [
+                (false, counts, false),
+                (true, counts + 1, false),
+                (true, counts, true),
+            ] {
+                let again = Send {
+                    data: batch.data.clone(),
+                    to: sh.local_addr().unwrap(),
+                    ..batch
+                };
+                let ms = Duration::from_millis(1);
+                sh.st.borrow_mut().depth = Depth::less(20_000, now);
+                slow::keeps(20_000, if waited { 200 * ms } else { Duration::ZERO });
+                slow::says(if waited { 20_000 } else { holds });
+                send_now(&sh, again);
+                assert_eq!(sh.st.borrow().full, waited);
+                slow::says(holds);
+                // The worker has something else to do until there is room, and
+                // long since.
+                std::thread::sleep(if waited { 210 * ms } else { Duration::ZERO });
+                while sh.st.borrow().full {
+                    giong::time::sleep(ms).await;
+                }
+                let mut st = sh.st.borrow_mut();
+                assert_eq!(st.depth.was_empty(), empty, "{waited} {holds}");
+            }
+            slow::socket(None);
+            // It has its own buffer again a second after somebody waited.
+            let mut st = sh.st.borrow_mut();
+            for (secs, slow, own) in [(0, false, false), (2, true, false), (2, false, true)] {
+                st.slow = slow;
+                st.line = Line::default();
+                st.look_at_the_socket(&sh.sock, now + Duration::from_secs(secs));
+                assert_eq!(st.depth.at_once() == MADE_AT_ONCE, own, "{secs} {slow}");
+            }
+        });
+    }
+
+    /// The time in line counts for the pacer: it would have let that much
+    /// go, but not more than the window has room for.
+    #[test]
+    fn who_has_waited_in_line_is_not_paced_for_it() {
+        giong::block_on(async {
+            let (listener, s, ep, _c) = native_pair().await;
+            // From here on nothing waits: the drivers do not come between.
+            let (mut now, ms) = (Instant::now(), Duration::from_millis(1));
+            writes(&listener, s, 1_000_000);
+            // Some round trips of 100 ms, for a window of many datagrams.
+            let path = || listener.st.borrow_mut().ep.conn(s).stats();
+            while path().congestion_window < 100_000 {
+                passes(&listener, &ep, now);
+                now += 100 * ms;
+                passes(&ep, &listener, now);
+            }
+            let path = path();
+            let mut st = listener.st.borrow_mut();
+            let mut sent = |now, full| {
+                st.full = full;
+                st.slow |= full;
+                st.mark(s);
+                st.process(now);
+                let sends = std::mem::take(&mut st.sends);
+                sends.iter().map(|s| s.data.len()).sum::<usize>()
+            };
+            let burst = sent(now, false);
+            assert!(burst > 5_000 && sent(now, false) == 0, "{burst}");
+            assert_eq!(sent(now + 20 * ms, true), 0);
+            let waited = sent(now + 40 * ms, false);
+            let window = path.congestion_window as usize;
+            let rate = window as f64 * 1.25 / path.rtt.as_secs_f64();
+            let due = (rate * 0.02) as usize;
+            assert!(waited > due && waited < due + 20_000, "{waited} for {due}");
+            assert_eq!(sent(now + 40 * ms, false), 0);
+            assert_eq!(sent(now + 50 * ms, true), 0);
+            let turns = std::iter::repeat_with(|| sent(now + 140 * ms, false));
+            let rest: usize = turns.take_while(|n| *n > 0).sum();
+            let all = burst + waited + rest;
+            assert!(all <= window && all + 20_000 > window, "{all} of {window}");
+        });
+    }
+
+    /// What a connection has sent counts until the peer has all there was, and
+    /// not less while it stands in line.
+    #[test]
+    fn a_connection_at_rest_has_sent_nothing() {
+        giong::block_on(async {
+            let (listener, s, ep, _c) = native_pair().await;
+            let mut now = Instant::now();
+            let burst = || listener.st.borrow_mut().ep.conn(s).burst;
+            let mut acknowledged = || {
+                now += Duration::from_millis(30);
+                passes(&ep, &listener, now);
+                passes(&listener, &ep, now);
+                now
+            };
+            writes(&listener, s, 5_000);
+            passes(&listener, &ep, Instant::now());
+            listener.st.borrow_mut().full = true;
+            writes(&listener, s, 1);
+            passes(&listener, &ep, Instant::now());
+            assert!(listener.st.borrow().conns[s].as_ref().unwrap().in_line);
+            acknowledged();
+            assert!(burst() > 5_000, "{}", burst());
+            listener.st.borrow_mut().full = false;
+            // It sends the byte, and hears that this has come.
+            acknowledged();
+            acknowledged();
+            assert_eq!(burst(), 0);
         });
     }
 
