@@ -141,30 +141,35 @@ with `rest`, 3.87 and 3.85 with `park`. Instructions for a request on a busy con
 (callgrind, epoll, 20 connections, 300 requests each less the same with none, 4 runs): 36.4
 thousand before and 36.6 after, with runs 0.4 thousand apart.
 
-## With the engine as it goes in, 2026-12-25
+## With the engine as it goes in, 2026-12-26
 
-The sections above were measured on an earlier state of Gióng's engine, which has since had its
-packet loss, path and key handling reworked. Again with that engine, without (`base`) and with
-(`park`) both changes, 4,000 connections, 3 rounds (`final-memory.csv`), median per connection:
+The sections above were measured on earlier states of Gióng's engine, which has since had its
+packet loss, path and key handling reworked. Again with the final one, without (`base`,
+0367f5ba) and with (`park`) both changes, 4,000 connections, 3 rounds (`final-memory.csv`),
+median per connection:
 
 | | `base` | `park` | |
 |---|---:|---:|---:|
-| opened in 8 waves, each silent before the next comes (`WAVES=8`) | 13.79 KB | **3.47 KB** | -75% |
-| opened all at once (`WAVES=1`) | 13.76 KB | **4.64 KB** | -66% |
+| opened in 8 waves, each silent before the next comes (`WAVES=8`) | 13.75 KB | **3.48 KB** | -75% |
+| opened all at once (`WAVES=1`) | 13.79 KB | **4.66 KB** | -66% |
 
 CPU per request on 1,000 connections, a server of each kind at the same time on a core of its
 own, the cores changing sides with every round (`final-cpu.csv`), median:
 
 | | `base` | `park` | over `base` in the same round |
 |---|---:|---:|---:|
-| every 3 s (`PAUSE=3000 R=4`), 8 rounds | 77.1 µs | 84.2 µs | +6.8 µs (+4.0 to +8.9), +9% |
-| every 12 s (`PAUSE=12000 R=1`), 9 rounds | 121.9 µs | 166.8 µs | +40.8 µs (+34.2 to +51.3), +33% |
+| every 3 s (`PAUSE=3000 R=4`), 8 rounds | 111.8 µs | 120.2 µs | +7.7 µs (+2.5 to +10.3), +7% |
+| every 12 s (`PAUSE=12000 R=1`), 9 rounds | 196.1 µs | 259.6 µs | +63.3 µs (+47.6 to +71.3), +32% |
+
+The machine was slower that day: a day earlier the same runs, on the engine a few commits
+before, took 77.1 and 84.2 µs every 3 s (+9%), 121.9 and 166.8 µs every 12 s (+33%). The
+difference in percent is what carries over.
 
 Instructions for a request on a busy connection (callgrind, epoll, 5 runs, median): 30.3 thousand
-and 30.6, +0.8%.
+and 30.5, +0.7%.
 
-Half an hour of connections that come and go, as further up, with both changes
-(`final-churn.csv`, a line every 10 s). Every request was answered, by connections that had been
+Half an hour of connections that come and go, as further up, with both changes, on the engine
+of 2026-12-25 (`final-churn.csv`, a line every 10 s). Every request was answered, by connections that had been
 put away and brought back as well:
 
 | Server | Connections | of them never closed | Tasks and timers left | Heap after 2 minutes | after 30 more |
