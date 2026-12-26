@@ -556,8 +556,14 @@ fn listening_to_a_server_without_news() {
 struct News(StreamingResponse, Vec<u8>);
 
 impl News {
+    /// The next event. The limit is for all of it: a keep-alive comes every
+    /// five seconds and is not news.
     async fn next(&mut self) -> Value {
-        let wait = Duration::from_secs(30);
+        let news = giong::time::timeout(Duration::from_secs(30), self.read()).await;
+        news.expect("no news")
+    }
+
+    async fn read(&mut self) -> Value {
         loop {
             if let Some(end) = self.1.windows(2).position(|w| w == b"\n\n") {
                 let event: Vec<u8> = self.1.drain(..end + 2).collect();
@@ -566,8 +572,7 @@ impl News {
                     None => continue,
                 }
             }
-            let chunk = giong::time::timeout(wait, self.0.chunk()).await;
-            let chunk = chunk.expect("no news").unwrap();
+            let chunk = self.0.chunk().await.unwrap();
             self.1.extend_from_slice(&chunk.expect("the stream ended"));
         }
     }

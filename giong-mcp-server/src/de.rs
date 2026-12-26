@@ -120,8 +120,11 @@ pub(crate) fn from_value<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<
 }
 
 /// Reads a `T` whose fields all arrive as texts, by the same rules.
-pub(crate) fn from_texts<'de, T: Deserialize<'de>>(values: &'de Map) -> Result<T, Error> {
-    T::deserialize(Texts(values))
+pub(crate) fn from_texts<'de, T: Deserialize<'de>>(values: &'de Value) -> Result<T, Error> {
+    match values {
+        Value::Object(values) => T::deserialize(Texts(values)),
+        other => from_value(other),
+    }
 }
 
 struct Texts<'de>(&'de Map);
@@ -665,9 +668,7 @@ mod tests {
             yes: bool,
             unit: Option<Unit>,
         }
-        let read = |value: Value| {
-            from_texts::<Typed>(value.as_object().unwrap()).map_err(|e| e.to_string())
-        };
+        let read = |value: Value| from_texts::<Typed>(&value).map_err(|e| e.to_string());
         let all = json!({ "id": "7", "text": "12", "ratio": "0.5", "yes": "true",
                           "unit": "celsius" });
         let expected = Typed {
@@ -680,7 +681,7 @@ mod tests {
         assert_eq!(read(all.clone()), Ok(expected));
         #[derive(Deserialize)]
         struct Wrapped(Typed);
-        let wrapped: Wrapped = from_texts(all.as_object().unwrap()).unwrap();
+        let wrapped: Wrapped = from_texts(&all).unwrap();
         assert_eq!(wrapped.0.id, Id(7));
         for (value, says) in [
             (json!({ "id": "7" }), "`text` is missing"),
@@ -706,6 +707,18 @@ mod tests {
             ),
         ] {
             assert_eq!(read(value).unwrap_err(), says);
+        }
+        // An f64 has no text for these either.
+        #[derive(Debug, Deserialize)]
+        struct Wide {
+            #[serde(rename = "at")]
+            _at: f64,
+        }
+        assert!(from_texts::<Wide>(&json!({ "at": "1e39" })).is_ok());
+        for text in ["nan", "inf", "-inf", "1e999"] {
+            let wrong = from_texts::<Wide>(&json!({ "at": text })).unwrap_err();
+            let says = format!("`at`: invalid type: string \"{text}\", expected f64");
+            assert_eq!(wrong.to_string(), says);
         }
     }
 
