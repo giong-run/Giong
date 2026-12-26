@@ -258,6 +258,13 @@ limits far from what they measure, or count instead of timing. It also led to a 
 `Server::serve_h3`, which can close a connection before the client has heard of the shutdown.
 It is being mended on its own.
 
+In the six hours after it came to main, the eleven groups that passed took 12.3 to 13.1 hours
+of runners (median 12.9) and 34 to 67 minutes (median 48). Five others were thrown out: one by
+a fault of its own, one by a fault of giong-gateway that was there before, one by a time bound
+in a job v3.3 does not touch, and two by weak tests. One of those had closed a listener and
+took its port for free, and a PostgreSQL of another test answered on it. A test that needs a
+port nobody answers on holds it with a socket that does not listen.
+
 **A machine too slow to compile gets one more try.** On 2026-12-26 a Windows machine needed 10
 min 40 s for a clippy that takes others 2 min 20 s, ran into the job's 45 minutes while it still
 linked the tests, and threw a pull request out of the queue, twice. When a job runs out of time
