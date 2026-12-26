@@ -69,6 +69,10 @@ fn child() {
         "unsealed" => case_unsealed(),
         #[cfg(feature = "unstable-grants")]
         "connect_filter" => case_connect_filter(),
+        #[cfg(feature = "unstable-grants")]
+        "later_manifest" => case_later_manifest(false),
+        #[cfg(feature = "unstable-grants")]
+        "later_manifest_that_writes" => case_later_manifest(true),
         other => panic!("unknown case {other}"),
     }
 }
@@ -744,12 +748,12 @@ fn case_connect_filter() {
             let line = report.layer(Layer::ConnectFilters).unwrap().clone();
             let filtered = line.state == LayerState::Applied;
             let kernel = kernel_version();
-            if giong::driver_kind() == giong::DriverKind::IoUring
-                && expect_complete()
-                && kernel >= (7, 2, 11)
-            {
+            let io_uring = giong::driver_kind() == giong::DriverKind::IoUring;
+            if io_uring && expect_complete() && kernel >= (7, 2, 11) {
                 assert!(filtered, "{report:?}");
             }
+            // An epoll worker connects with connect(2).
+            assert!(io_uring || !filtered, "{report:?}");
             if kernel < (7, 2, 11) {
                 assert_ne!(line.state, LayerState::Applied, "{report:?}");
             }
@@ -790,6 +794,63 @@ fn case_connect_filter() {
         })
         .unwrap();
     drop((allowed, other));
+}
+
+/// Runtimes without a manifest, then one with: the filter that the manifest
+/// needs is on the thread's new rings too, not only on the worker's own.
+#[cfg(feature = "unstable-grants")]
+fn case_later_manifest(writes: bool) {
+    use giong::grant::{Access, Grant};
+    let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (allowed, other) = (bind(), bind());
+    let (a, o) = (allowed.local_addr().unwrap(), other.local_addr().unwrap());
+    let state = || {
+        let report = giong::sandbox::report().unwrap();
+        report.layer(Layer::ConnectFilters).unwrap().state
+    };
+    for _ in 0..2 {
+        let state = giong::Builder::new()
+            .sandbox(Sandbox::best_effort())
+            .block_on(async { state() })
+            .unwrap();
+        assert_eq!(state, LayerState::NotNeeded);
+    }
+    let mut manifest = Grant::builder("service").connect_net("127.0.0.1/32", Some(a.port()));
+    if writes {
+        // More than the runtimes before it had: the thread cannot have it.
+        manifest = manifest.files(std::env::temp_dir(), Access::ReadWrite);
+    }
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .effects(manifest.build().unwrap())
+        .block_on(async move {
+            if state() != LayerState::Applied {
+                eprintln!("note: no connect filter here");
+                return;
+            }
+            // A runtime of the same thread's child, with a ring of its own.
+            let connect = |to| {
+                std::thread::spawn(move || {
+                    giong::block_on(async move {
+                        let stream = giong::net::TcpStream::connect(to).await;
+                        stream.map(drop).map_err(|e| e.raw_os_error())
+                    })
+                })
+                .join()
+                .unwrap()
+            };
+            assert_eq!(connect(a), Ok(()));
+            assert_eq!(connect(o), Err(Some(libc::EACCES)));
+        })
+        .unwrap();
+    drop((allowed, other));
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_that_comes_later_holds_on_new_rings_too() {
+    run_case("later_manifest", &[]);
+    run_case("later_manifest_that_writes", &[]);
 }
 
 #[test]
