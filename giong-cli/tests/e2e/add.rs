@@ -279,18 +279,19 @@ fn with_other_names(app: &Path) {
     let edit = |file: &str, what: &str, with: &str| {
         let path = app.join(file);
         let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace(what, with)).unwrap();
+        let named = text.replace(what, with);
+        std::fs::write(&path, &named).unwrap();
+        named != text
     };
-    let at = workspace().display().to_string();
+    // As `giong new` writes it: on Windows with a `\\?\` before the drive.
+    let at = std::fs::canonicalize(workspace()).unwrap();
+    let at = at.display();
     let names = format!(
         "\nrt = {{ package = \"giong\", path = '{at}' }}\n\
          pg = {{ package = \"giong-postgres\", path = '{at}/giong-postgres' }}\n"
     );
-    edit(
-        "Cargo.toml",
-        &format!("\ngiong = {{ path = '{at}' }}\n"),
-        &names,
-    );
+    let own = format!("\ngiong = {{ path = '{at}' }}\n");
+    assert!(edit("Cargo.toml", &own, &names), "no {own:?}");
     for file in [
         "src/lib.rs",
         "src/main.rs",
