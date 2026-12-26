@@ -1242,12 +1242,16 @@ fn a_client_that_is_dropped_closes_its_connections() {
 #[cfg(feature = "tls")]
 mod alt_svc {
     use super::*;
+    use crate::client::ALTERNATIVE_TIMEOUT;
     use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// An HTTPS server over TCP whose responses carry `alt_svc(port)` as
     /// their `Alt-Svc`, with `Server::serve_h3` behind `port`; and a client
-    /// that follows what the origin advertises.
+    /// that follows what the origin advertises. The client keeps its default
+    /// connect timeout, far above [`ALTERNATIVE_TIMEOUT`]: a short one would
+    /// also be the limit of the connects that must succeed, and those take
+    /// ten times as long on a crowded machine as on a quiet one.
     fn origin(alt_svc: impl Fn(u16) -> String + 'static, h3: bool) -> (String, Client) {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let (pem, key_pem) = (cert.cert.pem(), cert.key_pair.serialize_pem());
@@ -1304,7 +1308,6 @@ mod alt_svc {
         let client = Client::builder()
             .tls(TlsConnector::with_root_pem(pem.as_bytes()).unwrap())
             .http3(ClientConfig::new(client_tls).unwrap())
-            .connect_timeout(Duration::from_millis(400))
             .build();
         (format!("https://{addr}"), client)
     }
@@ -1346,7 +1349,7 @@ mod alt_svc {
             assert_eq!(res.version(), Version::Http2);
             let waited = started.elapsed();
             assert!(
-                waited >= Duration::from_millis(300) && waited < Duration::from_secs(3),
+                waited >= ALTERNATIVE_TIMEOUT && waited < 2 * ALTERNATIVE_TIMEOUT,
                 "{waited:?}"
             );
             // Those after it do not try again, though the origin goes on
@@ -1356,7 +1359,8 @@ mod alt_svc {
                 let res = client.get(&format!("{url}/")).send().await.unwrap();
                 assert_eq!(res.version(), Version::Http2);
             }
-            assert!(started.elapsed() < Duration::from_millis(300));
+            let took = started.elapsed();
+            assert!(took < ALTERNATIVE_TIMEOUT, "{took:?}");
         });
     }
 
@@ -1374,7 +1378,8 @@ mod alt_svc {
             client.get(&format!("{url}/")).send().await.unwrap();
             let started = std::time::Instant::now();
             assert_eq!(client.preconnect(&url).await.unwrap(), Version::Http2);
-            assert!(started.elapsed() < Duration::from_secs(3));
+            let waited = started.elapsed();
+            assert!(waited < 2 * ALTERNATIVE_TIMEOUT, "{waited:?}");
             let res = client.get(&format!("{url}/")).send().await.unwrap();
             assert_eq!(res.version(), Version::Http2);
         });
@@ -1423,7 +1428,7 @@ mod alt_svc {
                 assert_eq!(task.await.unwrap(), Version::Http2);
             }
             let waited = started.elapsed();
-            assert!(waited < Duration::from_millis(1500), "{waited:?}");
+            assert!(waited < 2 * ALTERNATIVE_TIMEOUT, "{waited:?}");
         });
     }
 
@@ -1512,7 +1517,6 @@ mod alt_svc {
                 Client::builder()
                     .tls(TlsConnector::with_root_pem(pem.as_bytes()).unwrap())
                     .http3(quic.clone())
-                    .connect_timeout(Duration::from_millis(400))
                     .timeout(Duration::from_secs(20))
                     .build()
             };
@@ -1533,7 +1537,7 @@ mod alt_svc {
             let res = second.get(&format!("{url}/")).send().await.unwrap();
             assert_eq!(res.version(), Version::Http2);
             let waited = started.elapsed();
-            assert!(waited < Duration::from_secs(3), "{waited:?}");
+            assert!(waited < 2 * ALTERNATIVE_TIMEOUT, "{waited:?}");
         });
     }
 
