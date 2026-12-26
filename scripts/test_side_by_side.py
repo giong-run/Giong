@@ -32,6 +32,8 @@ fn what(name: &str) -> bool {
 fn THIS_waits_for_the_others() {
     // All three have to run at once for any of them to get past this.
     if what("meet") {
+        // Each in a network of its own: one port for all of them.
+        let _port = what("one port").then(|| std::net::TcpListener::bind("127.0.0.1:4711").unwrap());
         let dir = std::path::PathBuf::from(std::env::var("MEET").unwrap());
         std::fs::write(dir.join("THIS"), "").unwrap();
         while std::fs::read_dir(&dir).unwrap().count() < 3 {
@@ -111,6 +113,11 @@ class SideBySide(unittest.TestCase):
     def test_they_run_at_the_same_time(self):
         with tempfile.TemporaryDirectory() as meet:
             status, out = self.run_it("meet", MEET=meet)
+        self.assertEqual(status, 0, out)
+
+    def test_each_has_the_machines_ports_to_itself(self):
+        with tempfile.TemporaryDirectory() as meet:
+            status, out = self.run_it("meet,one port", MEET=meet, CI="true")
         self.assertEqual(status, 0, out)
 
     def test_the_gate_reads_which_tests_failed_and_what_they_printed(self):
