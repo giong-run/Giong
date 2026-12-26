@@ -782,7 +782,9 @@ fn a_wait_for_the_body_ends_with_the_request_and_at_the_servers_word() {
 }
 
 /// A way to `server` that takes `rate` bytes a second, for `slow` after its
-/// first datagram, and any number then. Back it has no limit.
+/// first datagram, and any number then. Back it has no limit. What a sleep
+/// that ended late cost, it makes up for: macOS wakes a thread late by up to
+/// the length of its sleep, a tenth of a second at 13 KiB/s.
 fn slow_link(server: SocketAddr, rate: u32, slow: Duration) -> SocketAddr {
     let bind = || Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let (front, back) = (bind(), bind());
@@ -792,10 +794,15 @@ fn slow_link(server: SocketAddr, rate: u32, slow: Duration) -> SocketAddr {
     std::thread::spawn(move || {
         let mut buf = [0; 65536];
         let mut first = None;
+        // When it is to have taken all that it was given.
+        let mut free = Instant::now();
+        let late = Duration::from_millis(250);
         while let Ok((n, peer)) = from.recv_from(&mut buf) {
             *seen.lock().unwrap() = Some(peer);
-            if first.get_or_insert_with(Instant::now).elapsed() < slow {
-                std::thread::sleep(Duration::from_secs(n as u64) / rate);
+            let now = Instant::now();
+            if now - *first.get_or_insert(now) < slow {
+                free = free.max(now - late) + Duration::from_secs(n as u64) / rate;
+                std::thread::sleep(free.saturating_duration_since(now));
             }
             let _ = to.send_to(&buf[..n], server);
         }
