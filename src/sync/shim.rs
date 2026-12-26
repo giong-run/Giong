@@ -20,6 +20,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `atomic` as the standard library's, for the wait guard's thread, which
+/// loom does not model.
+#[cfg(not(all(loom, test)))]
+pub(crate) fn plain(atomic: &AtomicUsize) -> Option<&std::sync::atomic::AtomicUsize> {
+    Some(atomic)
+}
+
+#[cfg(all(loom, test))]
+pub(crate) fn plain(_: &AtomicUsize) -> Option<&std::sync::atomic::AtomicUsize> {
+    None
+}
+
 /// An `UnsafeCell` with loom's access tracking under the loom models.
 #[cfg(not(all(loom, test)))]
 pub(crate) struct Cell<T>(std::cell::UnsafeCell<T>);

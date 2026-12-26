@@ -391,6 +391,9 @@ struct Registration {
     /// An event said a short receive may leave something behind (see
     /// [`Poller::stops_short`] and `dry`). Never cleared.
     stops_short: bool,
+    /// How many sends began to wait for room, wrapping around (see
+    /// [`Readiness::sent_late`]).
+    sent_late: u8,
     /// Whether the poller watches it for writing.
     #[cfg(any(target_os = "macos", giong_libkqueue))]
     writing: Writing,
@@ -639,6 +642,8 @@ enum EOp {
     /// Waits for its descriptor; tried again when its future is polled.
     Ready {
         io: Io,
+        /// The connect is under way; for the others that use it, a wait has
+        /// begun.
         connecting: bool,
         /// The operation's place in the lists of its descriptor (see
         /// [`Waiter`]). [`LISTED`] once an attempt had to wait, unless it
@@ -1012,6 +1017,7 @@ impl<P: Poller> Readiness<P> {
             datagrams: 0,
             dry,
             stops_short: false,
+            sent_late: 0,
             #[cfg(any(target_os = "macos", giong_libkqueue))]
             writing,
             #[cfg(any(target_os = "macos", giong_libkqueue))]
@@ -1335,14 +1341,26 @@ impl<P: Poller> Readiness<P> {
                     len,
                     flags,
                     ..
-                } => (
-                    retry(|| libc::send(fd, buf.cast(), len as usize, flags | sys::SEND_DONTWAIT)),
-                    Dir::Write,
-                ),
-                Io::SendMsg { fd, msg, flags, .. } => (
-                    retry(|| libc::sendmsg(fd, msg, flags as i32 | sys::SEND_DONTWAIT)),
-                    Dir::Write,
-                ),
+                } => {
+                    let res = retry(|| {
+                        libc::send(fd, buf.cast(), len as usize, flags | sys::SEND_DONTWAIT)
+                    });
+                    // Here, not where a wait begins or ends: every receive
+                    // that waits goes through there.
+                    if is_would_block(res) && !*connecting {
+                        *connecting = true;
+                        self.count_sent_late(fd);
+                    }
+                    (res, Dir::Write)
+                }
+                Io::SendMsg { fd, msg, flags, .. } => {
+                    let res = retry(|| libc::sendmsg(fd, msg, flags as i32 | sys::SEND_DONTWAIT));
+                    if is_would_block(res) && !*connecting {
+                        *connecting = true;
+                        self.count_sent_late(fd);
+                    }
+                    (res, Dir::Write)
+                }
                 Io::SendTo {
                     fd,
                     buf,
@@ -1770,6 +1788,29 @@ impl<P: Poller> Readiness<P> {
     pub(crate) fn recv_came_short(&mut self, fd: RawFd) {
         if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
             reg.took(0, true);
+        }
+    }
+
+    /// A send on stream `fd` begins to wait for room, or the caller itself
+    /// sent something after it waited for room with `Io::Writable`.
+    #[cold]
+    pub(crate) fn count_sent_late(&mut self, fd: RawFd) {
+        if let Some(Some(Slot::Pollable(reg))) = self.fds.get_mut(fd as usize) {
+            reg.sent_late = reg.sent_late.wrapping_add(1);
+        }
+    }
+
+    /// A count that moves whenever a write on stream `fd` that found no room
+    /// sends some of its bytes later: the send for the rest of them is a new
+    /// one, and begins to wait, which is what is counted. A send is
+    /// tried again each time its future is polled, whether or not the poller
+    /// has reported room, so this tells that the peer took some long before
+    /// the poller does: that waits for a good part of the socket's buffer to
+    /// be free. `None` if the driver does not know the descriptor.
+    pub(crate) fn sent_late(&self, fd: RawFd) -> Option<u8> {
+        match self.fds.get(fd as usize) {
+            Some(Some(Slot::Pollable(reg))) => Some(reg.sent_late),
+            _ => None,
         }
     }
 
@@ -2988,6 +3029,7 @@ mod tests {
                     datagrams: 0,
                     dry: false,
                     stops_short: false,
+                    sent_late: 0,
                 },
                 places: HashMap::new(),
             }

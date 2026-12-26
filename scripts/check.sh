@@ -319,7 +319,7 @@ miri_lib() {
 # SO_REUSEPORT or Unix sockets, so the network tests stay out, except for the
 # file test in cancel.rs.
 miri_tests() {
-    local files=(fs executor channels sync_wait observe time multi task) file
+    local files=(fs executor channels sync_wait waits observe time multi task) file
     for file in "${files[@]}"; do
         echo "== Miri: tests/$file.rs"
         cargo +nightly miri test --quiet --test "$file"

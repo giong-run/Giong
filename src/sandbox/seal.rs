@@ -351,6 +351,24 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
     let r = sys_result(r as libc::c_long);
     close_if_fd(r);
     push(what, r);
+
+    let (family, ty, what) = match sandbox.network {
+        Network::None => (
+            libc::AF_UNIX,
+            libc::SOCK_DGRAM,
+            "socketpair (Unix datagram sockets, which send to any other)",
+        ),
+        Network::Connect => (
+            libc::AF_NETLINK,
+            libc::SOCK_RAW,
+            "socketpair (netlink sockets)",
+        ),
+    };
+    let mut pair = [-1; 2];
+    // SAFETY: `pair` has room for the two descriptors, which are closed.
+    let r = unsafe { libc::socketpair(family, ty | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) };
+    push(what, sys_result(r as libc::c_long));
+    pair.into_iter().for_each(close_if_fd);
     #[cfg(feature = "unstable-grants")]
     if let Some(e) = super::effects::get() {
         out.extend(try_manifest(&e.grant, e.baseline, sandbox.network));

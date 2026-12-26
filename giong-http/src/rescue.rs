@@ -868,6 +868,15 @@ impl Transport for Shared {
         <TcpStream as Transport>::write_all_with_body(&self.stream, head, body).await
     }
 
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> (io::Result<()>, Vec<u8>) {
+        <TcpStream as Transport>::write_all_with_shared(&self.stream, head, piece, end).await
+    }
+
     async fn write_all_with_file(
         &self,
         head: Vec<u8>,
@@ -1016,6 +1025,15 @@ impl Transport for Rescued {
 
     async fn write_all_with_body(&self, head: Vec<u8>, body: Body) -> (io::Result<()>, Vec<u8>) {
         <TcpStream as Transport>::write_all_with_body(self.answering(), head, body).await
+    }
+
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> (io::Result<()>, Vec<u8>) {
+        <TcpStream as Transport>::write_all_with_shared(self.answering(), head, piece, end).await
     }
 
     async fn write_all_with_file(

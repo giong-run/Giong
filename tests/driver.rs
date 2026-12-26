@@ -949,3 +949,87 @@ fn a_read_after_a_short_read_gets_what_comes_later_on_every_driver() {
             .unwrap();
     }
 }
+
+/// What giong-http's write timeout goes by where the system does not say how
+/// much a peer took: a write (or `send_file`) that found the socket full and
+/// is polled again counts what it could send then, with no event from the
+/// poller in between.
+#[test]
+#[cfg(unix)]
+fn a_write_polled_again_counts_what_it_sends_late() {
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::pin::pin;
+    use std::task::{Context, Wake};
+    use std::time::Instant;
+
+    const LEN: usize = 32 << 20;
+    /// Only the polls below run the write, not the poller's events.
+    struct Deaf;
+    impl Wake for Deaf {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    /// Polls `write` until it has filled the socket, then takes from `peer`,
+    /// polling again, until the count moves.
+    async fn moves(stream: &TcpStream, peer: &mut std::net::TcpStream, write: impl Future) {
+        let mut write = pin!(write);
+        let deaf = Arc::new(Deaf).into();
+        let mut cx = Context::from_waker(&deaf);
+        // Until two polls running sent nothing: the peer's side may still
+        // be making room for the first bytes.
+        let mut full = 0;
+        while full < 2 {
+            let before = stream.sent_late();
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            full = if stream.sent_late() == before {
+                full + 1
+            } else {
+                0
+            };
+            giong::time::sleep(Duration::from_millis(20)).await;
+        }
+        let before = stream.sent_late().expect("a stream that sent");
+        let start = Instant::now();
+        let mut buf = vec![0; 256 * 1024];
+        while stream.sent_late() == Some(before) {
+            assert!(start.elapsed() < Duration::from_secs(30), "no count");
+            assert!(peer.read(&mut buf).unwrap() > 0);
+            giong::yield_now().await; // a new budget
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("giong-sent-late-{}", std::process::id()));
+    std::fs::File::create(&path)
+        .and_then(|mut f| f.write_all(&vec![7; LEN]))
+        .unwrap();
+    let file = path.clone();
+    let run = giong::Builder::new()
+        .driver(READINESS)
+        .block_on(async move {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connect = || async {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                (stream, listener.accept().unwrap().0)
+            };
+            let (stream, mut peer) = connect().await;
+            // Room at once: nothing late.
+            stream.write_all(vec![1; 100]).await.0.unwrap();
+            assert_eq!(stream.sent_late(), Some(0));
+            moves(&stream, &mut peer, stream.write_all(vec![1; LEN])).await;
+            let (stream, mut peer) = connect().await;
+            moves(
+                &stream,
+                &mut peer,
+                stream.write_all_vectored(vec![vec![1; 10], vec![2; LEN]]),
+            )
+            .await;
+            let (stream, mut peer) = connect().await;
+            let file = giong::fs::File::open(&file).await.unwrap();
+            moves(&stream, &mut peer, stream.send_file(&file, 0, LEN as u64)).await;
+        });
+    let _ = std::fs::remove_file(path);
+    run.unwrap();
+}

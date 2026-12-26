@@ -10,8 +10,11 @@ use std::cell::RefCell;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::mem;
+use std::ops::Deref;
 use std::rc::Rc;
-use std::task::{Poll, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use giong::error::{Code, Error};
@@ -450,9 +453,33 @@ impl fmt::Debug for BodyStream {
 
 // ------------------------------------------------------------- responses
 
+/// One piece of a response body on its way to the connection. No larger
+/// than the `Vec` alone, so a stream that waits costs what it did.
+pub(crate) enum Piece {
+    Owned(Vec<u8>),
+    /// Bytes other bodies may be sending too ([`BodySender::send_shared`]).
+    Shared(Arc<[u8]>),
+}
+
+impl Default for Piece {
+    fn default() -> Self {
+        Piece::Owned(Vec::new())
+    }
+}
+
+impl Deref for Piece {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Piece::Owned(v) => v,
+            Piece::Shared(s) => s,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Outlet {
-    piece: Option<Vec<u8>>,
+    piece: Option<Piece>,
     /// The sender is done: `Ok` for a complete body (with the trailer
     /// fields to send after it, until the connection takes them), `Err`
     /// for an aborted one.
@@ -468,7 +495,7 @@ struct Outlet {
 
 /// What the connection gets from a streamed response body.
 pub(crate) enum Next {
-    Piece(Vec<u8>),
+    Piece(Piece),
     /// The end of the body, and the trailer fields to send after it.
     End(Option<Trailers>),
     Aborted,
@@ -484,6 +511,7 @@ pub struct StreamBody {
 
 impl StreamBody {
     /// The next piece the producer sent.
+    #[cfg(any(test, feature = "http3", feature = "client"))]
     pub(crate) async fn next(&self) -> Next {
         poll_fn(|cx| self.poll_next(cx.waker())).await
     }
@@ -517,14 +545,15 @@ impl StreamBody {
 impl StreamBody {
     /// Appends the piece that waits to `into`, if it is no more than
     /// `room` bytes: small pieces sent one after the other leave together.
+    /// A shared piece stays: appended, it would be a copy that a stalled
+    /// client's stream holds for itself.
     pub(crate) fn take_small(&self, into: &mut Vec<u8>, room: usize) -> bool {
         let mut outlet = self.outlet.borrow_mut();
-        if !outlet.piece.as_ref().is_some_and(|p| p.len() <= room) {
-            return false;
+        match &outlet.piece {
+            Some(Piece::Owned(piece)) if piece.len() <= room => into.extend_from_slice(piece),
+            _ => return false,
         }
-        if let Some(piece) = outlet.piece.take() {
-            into.extend_from_slice(&piece);
-        }
+        outlet.piece = None;
         outlet.senders.wake();
         true
     }
@@ -575,31 +604,83 @@ impl BodySender {
     /// away, the connection timed out writing, or the response has no body
     /// (`HEAD`, 204, 304). Stop producing then.
     pub async fn send(&self, piece: impl Into<Vec<u8>>) -> io::Result<()> {
-        let piece = piece.into();
-        if piece.is_empty() {
-            return if self.outlet.borrow().closed {
-                Err(not_sent())
-            } else {
-                Ok(())
-            };
+        let mut piece = Piece::Owned(piece.into());
+        poll_fn(|cx| self.poll_send(&mut piece, cx)).await
+    }
+
+    /// Sends one piece of the body as [`send`](Self::send) does, from an
+    /// allocation that other bodies may be sending too: an event rendered
+    /// once goes to every subscriber, each with a clone of the `Arc`. Pieces
+    /// of both kinds go out in the order they were sent.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use giong::sync::broadcast::Receiver;
+    /// use giong_http::{Body, Response};
+    ///
+    /// /// The events of a channel, to one of its subscribers.
+    /// fn subscribe(mut events: Receiver<Arc<[u8]>>) -> Response {
+    ///     let (tx, body) = Body::channel();
+    ///     drop(giong::spawn(async move {
+    ///         // Ends when the client goes away, or has fallen too far behind.
+    ///         while let Ok(event) = events.recv().await {
+    ///             if tx.send_shared(event).await.is_err() {
+    ///                 break;
+    ///             }
+    ///         }
+    ///     }));
+    ///     Response::new(200).header("Content-Type", "text/event-stream").body(body)
+    /// }
+    /// ```
+    ///
+    /// Until the connection writes it, the piece is the allocation and not a
+    /// copy. What the write copies depends on the connection:
+    ///
+    /// - HTTP/1.1 over TCP, a Unix socket or kernel TLS: nothing from 4 KiB
+    ///   on, the kernel takes the bytes from where they are. A smaller piece
+    ///   is copied next to its chunk's head, for one plain write.
+    /// - HTTP/1.1 over TLS in the process: every client has records of its
+    ///   own, encrypted from where the bytes are from 32 KiB on, and from
+    ///   such a copy below that.
+    /// - HTTP/2 and HTTP/3: what goes into the connection's output, a part at
+    ///   a time, as the client's flow control and the output's own limit let
+    ///   it go. The rest stays in the allocation.
+    ///
+    /// A client that has stopped reading keeps the allocation alive until
+    /// [`Server::write_timeout`](crate::Server::write_timeout) cuts it off.
+    /// Where the kernel sends from the allocation itself (io_uring, 16 KiB
+    /// and more), it may keep it until the client has the bytes or is gone.
+    ///
+    /// Cancel safe: if the future is dropped before it returns, the piece
+    /// was not sent.
+    ///
+    /// # Errors
+    ///
+    /// `GIONG-E1114`, as [`send`](Self::send).
+    pub async fn send_shared(&self, piece: Arc<[u8]>) -> io::Result<()> {
+        let mut piece = Piece::Shared(piece);
+        poll_fn(|cx| self.poll_send(&mut piece, cx)).await
+    }
+
+    /// Hands `piece` to the connection once it has taken the one before.
+    fn poll_send(&self, piece: &mut Piece, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut outlet = self.outlet.borrow_mut();
+        if outlet.closed {
+            return Poll::Ready(Err(not_sent()));
         }
-        let mut piece = Some(piece);
-        poll_fn(|cx| {
-            let mut outlet = self.outlet.borrow_mut();
-            if outlet.closed {
-                return Poll::Ready(Err(not_sent()));
-            }
-            if outlet.piece.is_some() {
-                outlet.senders.add(cx.waker());
-                return Poll::Pending;
-            }
-            outlet.piece = piece.take();
-            if let Some(receiver) = outlet.receiver.take() {
-                receiver.wake();
-            }
-            Poll::Ready(Ok(()))
-        })
-        .await
+        if piece.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        if outlet.piece.is_some() {
+            outlet.senders.add(cx.waker());
+            return Poll::Pending;
+        }
+        outlet.piece = Some(mem::take(piece));
+        if let Some(receiver) = outlet.receiver.take() {
+            receiver.wake();
+        }
+        Poll::Ready(Ok(()))
     }
 
     /// Ends the body as broken: the connection closes without the end of
@@ -811,6 +892,37 @@ mod tests {
         });
     }
 
+    /// A stream that waits costs what it did when a piece was a `Vec`.
+    #[test]
+    fn a_piece_is_no_larger_than_a_vec() {
+        assert_eq!(
+            mem::size_of::<Option<Piece>>(),
+            mem::size_of::<Option<Vec<u8>>>()
+        );
+        assert_eq!(mem::size_of::<Piece>(), mem::size_of::<Vec<u8>>());
+    }
+
+    /// A waiting HTTP/2 stream gathers the small pieces of `send`; a shared
+    /// one, gathered, would be a copy for each client.
+    #[test]
+    fn a_shared_piece_is_not_gathered() {
+        let (tx, body) = channel();
+        let shared: Arc<[u8]> = Arc::from(*b"shared");
+        let mut gathered = b"first ".to_vec();
+        giong::block_on(async {
+            tx.send("own ").await.unwrap();
+            assert!(!body.take_small(&mut gathered, 3));
+            assert!(body.take_small(&mut gathered, 4));
+            tx.send_shared(shared.clone()).await.unwrap();
+            assert!(!body.take_small(&mut gathered, 100));
+            assert_eq!(
+                (&gathered[..], Arc::strong_count(&shared)),
+                (&b"first own "[..], 2)
+            );
+            assert!(matches!(body.next().await, Next::Piece(p) if p[..] == *shared));
+        });
+    }
+
     /// The fix is a sentence: the message reads "... Fix: <fix>. See <url>".
     #[test]
     fn every_fix_is_a_sentence() {
@@ -941,9 +1053,9 @@ mod sender_tests {
             let (gives_up, second, third) = (wait("never"), wait("second"), wait("third"));
             giong::yield_now().await;
             gives_up.abort();
-            assert!(matches!(body.next().await, Next::Piece(p) if p == b"first"));
+            assert!(matches!(body.next().await, Next::Piece(p) if *p == *b"first"));
             let next = timeout(LONG, body.next()).await.expect("nobody sends");
-            assert!(matches!(next, Next::Piece(p) if p == b"second"));
+            assert!(matches!(next, Next::Piece(p) if *p == *b"second"));
             third.await.unwrap().unwrap();
             second.await.unwrap().unwrap();
 
