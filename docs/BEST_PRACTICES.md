@@ -114,6 +114,12 @@ let hash = giong::spawn_compute(move || expensive(input)).await;
   long is reported on stderr as one JSON line (`GIONG-E0027`, with the task, its CPU time and
   the system call it waits in) and kept in `Handle::hangs()`. Workers do no extra work for
   it.
+- A task that waits for a lock that never comes blocks no worker, so nothing above sees it.
+  `Builder::wait_guard(Duration::from_secs(5))` reports a task that waits that long in
+  `giong::sync`, with the reason (`GIONG-E0029`): a lock handed to a future that nobody
+  polls any more, a task waiting for its own lock, locks taken in opposite orders, or a
+  lock held across a long await. Turned on, it cost a TCP echo 6 to 8% more instructions,
+  and a wait that queues about 700.
 
 ## Timeouts, limits and cancellation
 

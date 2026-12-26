@@ -71,5 +71,6 @@ unless the task is about benchmarks.
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |
 | `src/observe/hang.rs` | `Builder::hang_guard`: the thread that reads each worker's pulse, the JSON line on stderr (`GIONG-E0027`), `Handle::hangs()` |
+| `src/observe/waits.rs` | `Builder::wait_guard`: the list of queued `giong::sync` waits, the thread that reads it and finds why one does not end, the JSON line on stderr (`GIONG-E0029`), `Handle::stuck_waits()`; the tag of worker and task that `Mutex` keeps of its last owner |
 | `src/observe/memory.rs` | `Builder::memory_limit`: the thread that reads the cgroup's working set and PSI pressure, the stages (`MemoryStage`), `Handle::memory()`; giong-http acts on the stages in `giong-http/src/memlimit.rs` |
 | `tests/` | integration tests, one file per area; `tests/cancel.rs` for dropped operations |

@@ -222,6 +222,8 @@ pub(crate) struct RuntimeShared {
     hang_guard: bool,
     /// What the hang guard has reported (see [`Handle::hangs`]).
     pub(crate) hangs: observe::HangReports,
+    /// What the wait guard has reported (see [`Handle::stuck_waits`]).
+    pub(crate) waits: observe::WaitReports,
     /// The memory limit (see [`Builder::memory_limit`]); `None` without one.
     pub(crate) memory: Option<Arc<observe::MemoryState>>,
 }
@@ -271,6 +273,9 @@ pub(crate) const RECORDING: u8 = 4;
 /// [`Builder::max_send_delay`], whose turns take the measured path, so that
 /// a runtime without it pays nothing for it.
 pub(crate) const SENDS_EARLY: u8 = 8;
+/// In [`RuntimeShared::measuring`]: a wait guard runs (see
+/// [`Builder::wait_guard`]), so a worker notes which task it polls.
+pub(crate) const WATCHING: u8 = 16;
 
 impl RuntimeShared {
     fn new(
@@ -298,6 +303,7 @@ impl RuntimeShared {
             by_cpu_time,
             hang_guard,
             hangs: observe::HangReports::default(),
+            waits: observe::WaitReports::default(),
             memory,
         }))
     }
@@ -411,6 +417,32 @@ impl RuntimeShared {
             load.queued.load(Ordering::Relaxed),
             load.incoming.load(Ordering::Relaxed),
         )
+    }
+
+    /// The process-wide id of worker `i`.
+    pub(crate) fn uid_of(&self, i: usize) -> usize {
+        self.workers[i].uid
+    }
+
+    /// Runs `f` on worker `i`, from any thread, unless it has stopped.
+    pub(crate) fn run_on(&self, i: usize, f: Box<dyn FnOnce() + Send>) {
+        self.sending(i);
+        if !self.workers[i].inject(Inject::Run(f)) {
+            self.received(i);
+        }
+    }
+
+    /// Whether worker `i` of this runtime is the one with the number `uid` in
+    /// the process.
+    pub(crate) fn has(&self, i: usize, uid: usize) -> bool {
+        self.workers.get(i).is_some_and(|w| w.uid == uid)
+    }
+
+    /// Whether worker `i` sleeps and nothing has been sent to it that it has
+    /// not taken: it has polled every task that it had to poll.
+    pub(crate) fn idle(&self, i: usize) -> bool {
+        let bell = &self.workers[i].bell;
+        bell.looks_asleep() && !bell.peek()
     }
 
     /// How many workers the runtime has.
@@ -1208,6 +1240,7 @@ impl Worker {
             }
             *slot = Some(self.clone());
         });
+        observe::waits::set_worker(self.shared.uid);
         CURRENT_UID.with(|c| c.set(self.shared.uid));
         #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
@@ -2277,6 +2310,7 @@ impl Worker {
         crate::record::close();
         let _ = WORKER.try_with(|w| w.borrow_mut().take());
         let _ = CURRENT_UID.try_with(|c| c.set(0));
+        observe::waits::set_worker(0);
         #[cfg(target_os = "linux")]
         let _ = NONBLOCKING_SOCKETS.try_with(|c| c.set(false));
     }
@@ -2327,6 +2361,8 @@ pub struct Builder {
     by_cpu_time: bool,
     /// `Duration::ZERO`: no hang guard.
     hang_guard: Duration,
+    /// See [`Builder::wait_guard`]; zero without one.
+    wait_guard: Duration,
     /// `None`: no memory limit; `Some(0)`: the cgroup's.
     memory_limit: Option<u64>,
     sandbox: Option<crate::sandbox::Sandbox>,
@@ -2375,6 +2411,7 @@ impl Builder {
             recv_bundles: false,
             by_cpu_time: false,
             hang_guard: Duration::ZERO,
+            wait_guard: Duration::ZERO,
             memory_limit: None,
             sandbox: None,
             #[cfg(feature = "unstable-grants")]
@@ -2774,6 +2811,78 @@ impl Builder {
             Duration::ZERO
         } else {
             after.clamp(observe::HANG_MIN, observe::HANG_MAX)
+        };
+        self
+    }
+
+    /// Reports tasks that wait in [`giong::sync`](crate::sync) for `after`
+    /// or longer, with the reason. Off by default.
+    ///
+    /// No thread is blocked and no task computes while a task waits for a
+    /// lock that never comes, so the [hang guard](Self::hang_guard) sees
+    /// nothing. A thread of the runtime, `giong-wait-guard`, looks four times
+    /// per `after` and writes one JSON line on stderr per stuck lock, and
+    /// another when nobody is stuck there any more:
+    ///
+    /// ```json
+    /// {"giong":"stuck-wait","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":5003,"worker":0,"task":"src/main.rs:40:9","waiters":1,"value":"my_app::Cache","holder":{"worker":0,"task":"src/main.rs:40:9","same_task":true},"fix":"...","docs":"..."}
+    /// {"giong":"stuck-wait-end","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":9120,"worker":0,"task":"src/main.rs:40:9"}
+    /// ```
+    ///
+    /// [`Handle::stuck_waits`] lists the last ones, and giong-mcp's
+    /// `overview` shows them. `cause` is one of
+    /// ([`GIONG-E0029`](crate::error::Code::WaitStuck)):
+    ///
+    /// - `not-polled`, a *futurelock*: the lock, the permit or the free slot
+    ///   of a bounded channel was handed to a future that its task keeps and
+    ///   does not poll, such as the `&mut` arm of a `select!` while another
+    ///   arm awaits. Everybody behind it waits, often the task itself.
+    /// - `own-task`: the task waits for a mutex it took itself.
+    /// - `circle`: tasks that took a mutex each wait for each other's.
+    /// - `held`: the lock has been held all this time.
+    /// - `busy`: the lock changes hands, but the queue is long.
+    ///
+    /// The first three seldom end by themselves. The guard knows tasks, not
+    /// the branches of one: under `join!` or in a
+    /// [`Scope`](crate::task::Scope), the branch that has the lock can still
+    /// let it go. If the reason changes to a worse one, the report changes
+    /// with it and is written again.
+    ///
+    /// A long wait for a semaphore or a channel is ordinary (idle workers
+    /// waiting for jobs, a slow receiver), so for those only `not-polled` is
+    /// reported.
+    ///
+    /// `after` is at least 20 ms and at most ten minutes; `Duration::ZERO`
+    /// turns the guard off. Choose more than the longest time the program
+    /// means to hold a lock; 5 seconds suits most services. While the guard
+    /// runs, a worker notes which task it polls (some 35 instructions per
+    /// turn of its loop, and a few per poll) and a wait that queues is entered
+    /// in a list that all workers share (some 700 instructions); a lock taken
+    /// at once costs what it does without a guard. A task that has
+    /// waited a quarter of `after` for a mutex is woken once, to look again
+    /// at who has it.
+    ///
+    /// The guard looks four times in `after` and reports what two looks agree
+    /// on, so a report comes some time after the threshold, and later still on
+    /// a loaded machine.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// giong::Builder::new()
+    ///     .wait_guard(Duration::from_secs(5))
+    ///     .build()?
+    ///     .run(|_| async {
+    ///         giong::shutdown_signal().await;
+    ///     })
+    /// # }
+    /// ```
+    pub fn wait_guard(mut self, after: Duration) -> Self {
+        self.wait_guard = if after.is_zero() {
+            Duration::ZERO
+        } else {
+            after.clamp(observe::WAIT_MIN, observe::WAIT_MAX)
         };
         self
     }
@@ -3308,6 +3417,7 @@ impl Builder {
             .memory
             .clone()
             .and_then(|state| observe::MemoryWatcher::start(rt.clone(), state));
+        let _waits = start_wait_guard(&rt, self.wait_guard);
         let _guard = (!self.hang_guard.is_zero())
             .then(|| observe::HangGuard::start(rt, self.hang_guard))
             .flatten();
@@ -3549,6 +3659,10 @@ impl Runtime {
         // then no worker runs, and its panic is raised below, now rather
         // than when the others end.
         let go = first_err.is_none() && reported == threads.len();
+        // Before any task runs, so that it knows of every wait.
+        let waits = go
+            .then(|| start_wait_guard(&self.shared, self.builder.wait_guard))
+            .flatten();
         gate.open(go);
         // Stopped (and joined) once the workers have ended.
         let guard = (go && !self.builder.hang_guard.is_zero())
@@ -3568,6 +3682,7 @@ impl Runtime {
             }
         }
         drop(memory);
+        drop(waits);
         drop(guard);
         drop(signals);
 
@@ -4078,6 +4193,31 @@ impl Handle {
         self.rt.hangs.list()
     }
 
+    /// The waits the runtime's wait guard has reported (see
+    /// [`Builder::wait_guard`]), oldest first: the last 32, of which those
+    /// that are over give way first. Empty without a wait guard.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// let rt = giong::Builder::new()
+    ///     .wait_guard(Duration::from_secs(5))
+    ///     .build()?;
+    /// let handle = rt.handle();
+    /// rt.run(|_| async {
+    ///     giong::shutdown_signal().await;
+    /// })?;
+    /// for wait in handle.stuck_waits() {
+    ///     println!("{:?} waited {:?} for {:?}: {:?}", wait.task, wait.waited, wait.on, wait.cause);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stuck_waits(&self) -> Vec<observe::StuckWait> {
+        self.rt.waits.list()
+    }
+
     /// The runtime's memory limit, what is used against it, the kernel's
     /// memory pressure and the stage giong is at (see
     /// [`Builder::memory_limit`]), as the runtime last read them: at most
@@ -4534,6 +4674,15 @@ pub(crate) mod fake_cpu {
 /// The CPUs the process could use when a runtime first pinned its workers,
 /// for giong's own threads to go back to.
 static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// Starts the wait guard of `rt` for waits of `after`, unless that is zero.
+fn start_wait_guard(rt: &Arc<RuntimeShared>, after: Duration) -> Option<observe::WaitGuard> {
+    if after.is_zero() {
+        return None;
+    }
+    rt.set_measuring(WATCHING, true);
+    observe::WaitGuard::start(rt.clone(), after)
+}
 
 /// Starts one of giong's own threads (blocking pools, the accept and signal
 /// threads, a recording's writer) on every CPU the process could use before
