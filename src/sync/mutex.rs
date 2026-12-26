@@ -375,7 +375,6 @@ mod tests {
             .build()
             .unwrap();
         let handle = rt.handle();
-        let seen = handle.clone();
         rt.run(move |_| {
             let handle = handle.clone();
             async move {
@@ -407,6 +406,13 @@ mod tests {
                     })
                     .await;
                 }
+                // Read before the tag is written: from then on this task does
+                // wait for itself, until the guard is gone a moment later,
+                // and on a slow machine the wait guard looks in between.
+                let waits = handle.stuck_waits();
+                assert_eq!(waits.len(), 1, "{waits:#?}");
+                assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
+                assert!(waits[0].holder.is_none(), "{waits:#?}");
                 lock.waited(tag());
                 drop(MutexGuard { lock: &lock });
                 drop(again.await);
@@ -414,9 +420,5 @@ mod tests {
             }
         })
         .unwrap();
-        let waits = seen.stuck_waits();
-        assert_eq!(waits.len(), 1, "{waits:#?}");
-        assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
-        assert!(waits[0].holder.is_none(), "{waits:#?}");
     }
 }
