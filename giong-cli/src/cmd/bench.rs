@@ -26,7 +26,9 @@ use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::dotenv;
 use crate::loadgen::{self, Outcome, Plan, Request, MAX_CONNS};
-use crate::project::{cargo, cargo_missing, find_manifest_dir, first_error, Project};
+use crate::project::{
+    cargo, cargo_missing, find_manifest_dir, first_error, settings_folders, Project,
+};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::service::{Endpoint, Service};
 
@@ -368,31 +370,30 @@ fn log_tail(log: &Path) -> String {
     s
 }
 
-/// The environment the service gets: `.env` under the process environment,
-/// a free `LISTEN`, no giong-mcp, and `WORKERS` only from the process
+/// The environment the service gets: the `.env` files of `settings`
+/// ([`dotenv::folders`]) under the process environment, a free `LISTEN`, no giong-mcp, and `WORKERS` only from the process
 /// environment or `--workers`. Returns the variables and notes for the
 /// report.
 fn service_env(
-    root: &Path,
+    settings: &[PathBuf],
     workers: Option<&str>,
 ) -> (Vec<(String, String)>, Vec<&'static str>, Vec<String>) {
     let mut set = Vec::new();
     let mut notes = Vec::new();
-    if let Some((vars, _)) = crate::state::read_to_string(&root.join(".env"))
-        .ok()
-        .map(|t| dotenv::parse(&t))
-    {
-        for v in vars {
-            if v.key == "WORKERS" {
-                if std::env::var_os("WORKERS").is_none() && workers.is_none() {
-                    notes.push("WORKERS from .env is ignored: the service runs one worker per core (--workers N to choose)".to_string());
-                }
-                continue;
+    // Never read through a link, as a cloned repository may hold one.
+    let files = settings
+        .iter()
+        .filter_map(|folder| crate::state::read_to_string(&folder.join(".env")).ok())
+        .map(|text| dotenv::parse(&text).0);
+    for v in dotenv::merge(files) {
+        if v.key == "WORKERS" {
+            if std::env::var_os("WORKERS").is_none() && workers.is_none() {
+                notes.push("WORKERS from .env is ignored: the service runs one worker per core (--workers N to choose)".to_string());
             }
-            if std::env::var_os(&v.key).is_none() {
-                set.retain(|(k, _): &(String, String)| *k != v.key);
-                set.push((v.key, v.value));
-            }
+            continue;
+        }
+        if std::env::var_os(&v.key).is_none() {
+            set.push((v.key, v.value));
         }
     }
     if let Some(w) = workers {
@@ -1235,7 +1236,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "the load generator shares this machine's {cores} cores with the service, so both builds pay for it alike; absolute numbers that matter come from two machines"
     ));
 
-    let env = service_env(&root, args.value("workers"));
+    let env = service_env(&settings_folders(&root), args.value("workers"));
     notes.extend(env.2.iter().cloned());
 
     // The first build, once it has answered a first request: the probe or the

@@ -209,6 +209,8 @@ impl Schedule {
 /// The warm builds of one runner: the [`Schedule`] and the cargo it runs.
 pub(crate) struct Warm {
     root: PathBuf,
+    /// Whose `.env` `giong test` gives the tests, run where the runner was.
+    settings: Vec<PathBuf>,
     schedule: Schedule,
     child: Option<Child>,
     /// Whether `giong check` runs clippy here, asked once.
@@ -216,9 +218,10 @@ pub(crate) struct Warm {
 }
 
 impl Warm {
-    pub(crate) fn new(root: &Path) -> Warm {
+    pub(crate) fn new(root: &Path, settings: Vec<PathBuf>) -> Warm {
         Warm {
             root: root.to_path_buf(),
+            settings,
             schedule: Schedule::new(Instant::now()),
             child: None,
             clippy: None,
@@ -312,7 +315,8 @@ impl Warm {
                         .map(|w| w.to_string()),
                 );
                 words.push("--no-run".into());
-                env = super::test::env_from_dotenv(&self.root).0;
+                env = super::test::env_from_dotenv(&self.settings).0;
+                env.extend(super::test::as_giong_dev_builds(&self.root, false, &[]));
             }
         }
         let cargo = crate::project::cargo().get_program().to_os_string();
@@ -348,13 +352,8 @@ impl Drop for Warm {
 /// to wait until it has been idle again ([`YIELD_FILE`]). Nothing when no
 /// runner warms.
 pub(crate) fn make_way(root: &Path) {
-    let dir = state::dir(root);
-    let Ok(text) = state::read_to_string(&dir.join("dev.json")) else {
-        return;
-    };
-    let warms = giong_json::parse(&text).is_ok_and(|v| v["warm"].is_object());
-    if warms {
-        let _ = state::create(&dir.join(YIELD_FILE));
+    if super::devctl::state_here(root).is_some_and(|v| v["warm"].is_object()) {
+        let _ = state::create(&state::dir(root).join(YIELD_FILE));
     }
 }
 

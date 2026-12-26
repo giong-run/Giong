@@ -789,8 +789,8 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
         }
     });
     // The file is written for 4 s and never settles before that: giong dev
-    // must say building while it is, within the poller's look (250 ms on
-    // macOS and Windows) plus however long a slow CI machine takes.
+    // must say building while it is, within the poller's look (250 ms at
+    // most on Windows) plus however long a slow CI machine takes.
     let mut v = status(&dir, port);
     while v["data"]["state"] != "building" && !writer.is_finished() {
         std::thread::sleep(Duration::from_millis(100));
@@ -804,6 +804,47 @@ fn status_says_building_from_the_moment_a_change_is_seen() {
     );
     assert_eq!(v["data"]["state"], "building", "{v:#}");
     wait_built(&dir, port, 2);
+}
+
+/// Linux and macOS tell giong dev of a save, elsewhere it looks at the
+/// files, and `GIONG_DEV_WATCH=poll` asks for that everywhere: the `watching`
+/// event says which, and a save is built either way.
+#[test]
+fn the_watching_event_says_how_a_save_is_seen() {
+    if !has_command("dev") || !toolchain("the_watching_event_says_how_a_save_is_seen") {
+        return;
+    }
+    let system = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "events"
+    } else {
+        "polling"
+    };
+    let dir = project("devctl-watch");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    for (asked, mode) in [(None, system), (Some("poll"), "polling")] {
+        let start = dev(&dir, &["--background"], port).env_remove("GIONG_DEV_WATCH");
+        let start = match asked {
+            Some(how) => start.env("GIONG_DEV_WATCH", how),
+            None => start,
+        };
+        start.run().expect_code(0);
+        wait_for("the watching event", Duration::from_secs(60), || {
+            events(&dir, "watching") == 1
+        });
+        dir.write("README.md", &format!("# Watched by {mode}\n"));
+        wait_built(&dir, port, 2);
+        let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        let watching = log
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .find(|v| v["event"] == "watching")
+            .expect("counted above");
+        assert_eq!(watching["watch"], mode, "{log}");
+        assert!(!log.contains("looking at the files every"), "{log}");
+        dev(&dir, &["stop"], port).run().expect_code(0);
+    }
 }
 
 /// A container runtime that runs nothing: `docker` for `giong db up` and
@@ -929,6 +970,101 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
     let out = with_docker(dev(&dir, &["stop"], port)).run();
     out.expect_code(0);
+}
+
+/// Outside a checkout the folders above may be anybody's, and whoever leaves
+/// a `.giong` in one can leave a Cargo.toml beside it: cargo then names that
+/// folder as the project, or as the workspace of the package. Its files would
+/// say what `giong dev stop` stops.
+#[cfg(unix)]
+#[test]
+fn a_project_above_with_a_strangers_giong_folder_is_refused() {
+    let name = "a_project_above_with_a_strangers_giong_folder_is_refused";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = TempDir::new("devctl-stranger");
+    dir.write(
+        "open/.giong/dev.json",
+        "{\"mcp_socket\": \"/nowhere/mcp.sock\"}\n",
+    );
+    dir.write(
+        "open/.giong/processes.json",
+        "{\"processes\": [{\"kind\": \"db\", \"name\": \"giong-mine-postgres-3fa2c1\", \
+         \"engine\": \"docker\"}]}\n",
+    );
+    if let Err(e) = std::os::unix::fs::chown(dir.join("open/.giong"), Some(65534), None) {
+        eprintln!("skipped: only root can give a folder away: {e}");
+        return;
+    }
+    std::fs::create_dir_all(dir.join("open/work")).unwrap();
+    let fake = dir.join("fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let run_in = |at: &str, words: &[&str]| {
+        giong(words.iter().copied())
+            .arg("--json")
+            .dir(dir.join(at))
+            .env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("GIONG_MCP")
+            .env_remove("LISTEN")
+            .timeout(Duration::from_secs(300))
+            .run()
+    };
+    let run = |words: &[&str]| run_in("open/work", words);
+    let refused_in = |at: &str, words: &[&str]| {
+        let out = run_in(at, words);
+        let error = &out.report("dev")["error"];
+        assert_eq!(error["code"], "GIONG-E5001", "{}", out.dump());
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(message.contains("another user"), "{}", out.dump());
+        let fix = error["fix"].as_str().unwrap_or("");
+        assert!(fix.contains("chmod o-w "), "{}", out.dump());
+        let calls = std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+        assert!(!calls.contains("stop "), "{calls}");
+    };
+    let refused = |words: &[&str]| refused_in("open/work", words);
+
+    dir.write("open/Cargo.toml", "[workspace]\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "status"]);
+    let out = run(&["routes"]);
+    let v = out.report("routes");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+
+    dir.write("open/Cargo.toml", "[workspace]\nmembers = [\"work\"]\n");
+    dir.write(
+        "open/work/Cargo.toml",
+        "[package]\nname = \"work\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("open/work/src/main.rs", "fn main() {}\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "--once"]);
+    let out = run(&["dev", "--background"]);
+    run(&["dev", "stop", "--all"]);
+    let v = out.report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5001", "{}", out.dump());
+
+    // A project that several users share has the .giong of the first of them:
+    // it counts for a command said in the root, unless everyone may write
+    // there. What the message says to do is what helps.
+    let open_to = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(dir.join("open"), mode).unwrap();
+    };
+    open_to(0o777);
+    refused_in("open", &["dev", "status"]);
+    refused_in("open", &["dev", "--once"]);
+    open_to(0o775);
+    let v = run_in("open", &["dev", "status"]).report("dev");
+    assert_eq!(v["data"]["running"], false, "{v:#}");
+    let v = run_in("open", &["dev", "wait"]).report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{v:#}");
+
+    // Without a .giong the workspace is one like any other.
+    std::fs::remove_dir_all(dir.join("open/.giong")).unwrap();
+    run(&["dev", "stop"]).expect_code(0);
 }
 
 /// A coding agent's git worktree inside the main checkout
@@ -2688,12 +2824,22 @@ fn main() {
 }
 "##;
 
+/// The answer to `GET path`, once the service has closed the connection.
+fn answer_of(port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
 /// A handler's error is a `500` whose cause only the service's log has:
 /// `giong dev status` right after the request holds it, with the request.
 ///
-/// "Right after" is counted, not timed: a runner that a busy machine holds
-/// back can miss some of the requests, but one that writes what it reads only at
-/// its next look at the files (every 250 ms) misses six of seven.
+/// It takes three things, each asked for in a way that a busy machine, which
+/// only ever makes something later, cannot fail: the runner writes an error as
+/// it reads it, `status` waits for the line, and so the two meet.
 #[test]
 fn status_has_the_cause_of_a_500_right_after_the_request() {
     if !has_command("dev") || !toolchain("status_has_the_cause_of_a_500_right_after_the_request") {
@@ -2712,30 +2858,68 @@ fn status_has_the_cause_of_a_500_right_after_the_request() {
         status(&dir, port)["data"]["recent_errors"],
         giong_json::json!([])
     );
-    let mut at_once = 0;
-    let mut last = giong_json::Value::Null;
+
+    // A runner that writes the errors only at its look at the files, every
+    // 250 ms, never writes two of them closer together than that.
+    let until = Instant::now() + Duration::from_secs(120);
+    let written = |path: &str| loop {
+        // The time and the text of one file: each write makes a new one.
+        let read = std::fs::File::open(dir.join(".giong/dev.json")).and_then(|mut f| {
+            let mut text = String::new();
+            f.read_to_string(&mut text)?;
+            Ok((f.metadata()?.modified()?, text))
+        });
+        match read {
+            Ok((at, text)) if text.contains(&format!("\"{path}\"")) => break at,
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+        assert!(Instant::now() < until, "{path} does not come to dev.json");
+    };
+    let mut before = None;
+    let mut closest = Duration::MAX;
     for n in 0..60 {
-        let path = format!("/broken/{n}");
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
-            .unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
+        let path = format!("/broken/a{n}");
+        let out = answer_of(port, &path);
         assert!(out.starts_with("HTTP/1.1 500"), "{out}");
-        last = status(&dir, port);
-        let errors = last["data"]["recent_errors"].as_array().unwrap();
-        at_once += usize::from(errors.iter().any(|e| e["path"] == path.as_str()));
-        if at_once == 20 {
+        let at = written(&path);
+        if let Some(gap) = before.and_then(|b| at.duration_since(b).ok()) {
+            closest = closest.min(gap);
+        }
+        before = Some(at);
+        if closest < Duration::from_millis(200) {
             break;
         }
     }
-    assert_eq!(
-        at_once, 20,
-        "status missed most requests that had just failed; the last one: {last:#}"
+    assert!(
+        closest < Duration::from_millis(200),
+        "the runner keeps an error for its next look at the files: {closest:?} at best"
+    );
+
+    let mut last = giong_json::Value::Null;
+    let mut shortest = Duration::MAX;
+    let at_once = (0..60).any(|n| {
+        let path = format!("/broken/b{n}");
+        let out = answer_of(port, &path);
+        assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+        let asked = Instant::now();
+        last = status(&dir, port);
+        shortest = shortest.min(asked.elapsed());
+        let errors = last["data"]["recent_errors"].as_array().unwrap();
+        errors.iter().any(|e| e["path"] == path.as_str())
+    });
+    assert!(
+        at_once,
+        "status missed 60 requests that had just failed; the last one: {last:#}"
+    );
+    // The line comes 12 ms after the answer, and the runner passes on what it
+    // read every 25 ms.
+    assert!(
+        shortest >= Duration::from_millis(12 + 25),
+        "status did not wait for the line: {shortest:?}"
     );
     let errors = last["data"]["recent_errors"].as_array().unwrap();
     assert!(errors.len() <= 5, "{last:#}");
-    let e = errors.last().expect("counted above");
+    let e = errors.last().expect("found above");
     assert_eq!(e["kind"], "error", "{last:#}");
     assert_eq!(e["message"], "no such column: nme", "{last:#}");
     assert_eq!(e["method"], "GET", "{last:#}");

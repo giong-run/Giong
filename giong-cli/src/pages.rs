@@ -5181,10 +5181,14 @@ Raised by the `giong` command (giong-cli): commands that work on a project (`dev
 
 There is no `Cargo.toml` in the current directory or any directory above it, so there is no project to work on.
 
+`giong dev` and its words also give it when cargo takes the directory for a part of a project whose `.giong` folder is another user's, as in `/tmp` when somebody left a `Cargo.toml` there. The files in `.giong` name the processes and the containers that `giong dev stop` stops, so giong takes them only from you, from root, or from the owner of the directory the command is said in. In the project's root itself it takes them from any user, unless everyone may write there: who may write in the root may change the project's build script too. This holds on Linux and macOS; on Windows giong does not look at the owner.
+
 ## How to fix it
 
 - Change to the project's directory and run the command again.
 - Start a project with `giong new <name>`.
+- When the message names another user's `.giong` and you share the project with that user: run the command in the project's root. If it fails there too, everyone may write in that directory: end that with `chmod o-w`, and share the project through a group.
+- When the message names another user's `.giong` and the project is not that user's: move it out of the directory the message names, or, when it is in a directory below that one, give its `Cargo.toml` a `[workspace]` table of its own.
 
 [All error codes](README.md)
 "#),
@@ -5516,10 +5520,13 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 
 Another `giong dev` is running for the same project: `.giong/dev.json` names its process, and that process is alive. Two would fight over the same port and the same build directory.
 
+`giong dev --background` reports the one that runs and succeeds, since that is what it was asked for. It is this error when the start asks for something else than what runs: another binary (`--bin`, or the directory of another package of the workspace), `--release`, another `--listen`, `--workers`, `--lan`, `--prod-like` or other service arguments. The message says which binary runs and where; nothing was started or stopped.
+
 ## How to fix it
 
 - Use the one that runs: it rebuilds and restarts on every save. `giong dev status` says where it serves and how its last build went; `giong dev logs` prints the service's output (all of it is in `.giong/dev.log`).
-- To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`.
+- To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`. When you asked for something else, the fix names both commands.
+- One `giong dev` serves one binary of a workspace, not two at once. Let it serve the one you work on.
 
 [All error codes](README.md)
 "#),

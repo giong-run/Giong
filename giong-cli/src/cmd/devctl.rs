@@ -23,12 +23,13 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use super::dev::{is_process, is_runner, is_service, unix_ms};
+use super::dev::{is_process, is_runner, is_service, listen_by_flag, pick_binary, unix_ms};
 use crate::args::Args;
 use crate::code::Code;
 use crate::procs;
 use crate::project::Project;
 use crate::report::{Failure, Finding, Report, Severity};
+use crate::service::served_above;
 use crate::state;
 
 /// Set in the environment of a runner that `--background` started.
@@ -247,39 +248,48 @@ pub fn read_state(root: &Path) -> Option<Value> {
     giong_json::parse(&text).ok()
 }
 
+/// [`read_state`] for the root that cargo names for the current directory;
+/// `None` when it is not [`crate::service::ours`].
+pub(crate) fn state_here(root: &Path) -> Option<Value> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::service::ours(root, &cwd)
+        .then(|| read_state(root))
+        .flatten()
+}
+
+/// The Cargo project around the current directory, for `giong dev` and its
+/// words, which stop the processes and the containers that its `.giong`
+/// names: refused when it is not [`crate::service::ours`].
+pub(crate) fn project_here() -> Result<Project, Failure> {
+    let project = Project::here()?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if crate::service::ours(&project.root, &cwd) {
+        return Ok(project);
+    }
+    let root = project.root.display();
+    Err(Failure::new(
+        Code::NOT_A_PROJECT,
+        format!("the project here is {root}, as cargo says, and its .giong is another user's"),
+        format!(
+            "in a project that you share with that user, run giong in {root} itself, where not \
+             everyone may write (chmod o-w {root}); else move yours out of {root}, or give it a \
+             [workspace] table in a Cargo.toml of its own"
+        ),
+    ))
+}
+
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
-/// Not above the checkout's own top: a git worktree is often kept inside the
-/// main checkout (`.claude/worktrees/<name>`), and `giong dev stop` in it must
-/// not stop the main one's runner, nor `giong dev wait` answer for it.
+/// Not above the checkout's own top ([`served_above`]): `giong dev stop` in a
+/// git worktree kept inside the main checkout must not stop the main one's
+/// runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Code::NOT_A_PROJECT,
-            format!("the current directory cannot be read: {e}"),
-            "run giong from inside a project",
-        )
-    })?;
-    if let Some(dir) = served_above(&cwd) {
-        return Ok(dir);
+    let served = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    match served {
+        Some(dir) => Ok(dir),
+        None => Ok(project_here()?.root),
     }
-    Ok(Project::at(&cwd)?.root)
-}
-
-/// The nearest directory at or above `start`, in the same checkout, where
-/// `giong dev` runs or ran.
-fn served_above(start: &Path) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        let state = dir.join(".giong");
-        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if crate::watch::checkout_top(dir) {
-            return None;
-        }
-    }
-    None
 }
 
 /// How long after its answer a request that failed is in `dev.json`:
@@ -426,6 +436,11 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
         "running": running,
         "pid": pid.filter(|_| running),
         "service_pid": service_pid,
+        // Which of the project's binaries it serves (null from the runner
+        // of a giong that did not say).
+        "package": if running { state["package"].clone() } else { Value::Null },
+        "bin": if running { state["bin"].clone() } else { Value::Null },
+        "release": if running { state["release"].clone() } else { Value::Null },
         "state": word,
         "urls": if running { json!(urls) } else { json!([]) },
         "addresses": if running { json!(addresses) } else { json!([]) },
@@ -1250,12 +1265,30 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
              to keep it running and rebuilding",
         ));
     }
-    let project = Project::here()?;
+    let project = project_here()?;
     let root = project.root.clone();
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);
     if now["running"] == true {
+        let state = read_state(&root).unwrap_or(Value::Null);
+        let missing = not_served(args, &project, &state)?;
+        if !missing.is_empty() {
+            report.push(serves_another(&state, &missing, argv));
+            return Ok(fill(report, &root));
+        }
         report.line("giong dev already runs for this project:".to_string());
+        // What only a start can turn on, and nothing it serves.
+        let later: Vec<&str> = ["warm", "ui", "ui-port", "grace", "ready-timeout"]
+            .into_iter()
+            .filter(|f| args.has(f) || args.value(f).is_some())
+            .filter(|f| *f != "warm" || !state["warm"].is_object())
+            .collect();
+        if !later.is_empty() {
+            report.line(format!(
+                "--{}: applied only at a start (giong dev stop, then start it again)",
+                later.join(", --")
+            ));
+        }
         return Ok(fill(report, &root));
     }
     let log_path = state::dir(&root).join("runner.log");
@@ -1432,6 +1465,108 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
         }
     }
     Ok(fill(report, &root))
+}
+
+/// What `giong dev --background` was asked to serve and the running one,
+/// whose `dev.json` is `state`, does not. Only what was asked for counts: a
+/// flag, or the package of the directory the command was run in. A plain
+/// `giong dev --background` in the project is met by whatever runs there.
+fn not_served(args: &Args, project: &Project, state: &Value) -> Result<Vec<String>, Failure> {
+    let mut missing = Vec::new();
+    // A runner of a giong that did not write what it serves.
+    if state["bin"].is_null() {
+        return Ok(missing);
+    }
+    match args.value("bin") {
+        Some(name) => {
+            let (package, bin, _) = pick_binary(project, Some(name))?;
+            if state["package"] != package || state["bin"] != bin {
+                missing.push(format!("the binary {bin}"));
+            }
+        }
+        // Several binaries and none named: nothing was asked for.
+        None => {
+            if let Ok((package, _, _)) = pick_binary(project, None) {
+                if state["package"] != package {
+                    missing.push(format!("{package}, the package of this directory"));
+                }
+            }
+        }
+    }
+    if args.has("release") && state["release"] != true {
+        missing.push("a release build (--release)".to_string());
+    }
+    if let Some(listen) = args.value("listen") {
+        let asked = listen_by_flag(listen, args.has("lan"))?;
+        let mut serves: Vec<&str> = state["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut wanted: Vec<&str> = asked.iter().map(String::as_str).collect();
+        crate::order::sort(&mut serves);
+        crate::order::sort(&mut wanted);
+        if serves != wanted {
+            missing.push(format!("the address {}", asked.join(", ")));
+        }
+    }
+    let asked = &state["asked"];
+    if let Some(n) = args.number::<u32>("workers")? {
+        let n = n.to_string();
+        if state["workers"] != n {
+            missing.push(format!("{n} workers"));
+        }
+    }
+    for flag in ["lan", "prod-like"] {
+        if args.has(flag) && asked[flag.replace('-', "_").as_str()] != true {
+            missing.push(format!("--{flag}"));
+        }
+    }
+    if !args.rest.is_empty() && asked["args"] != json!(args.rest) {
+        missing.push(format!("the service arguments {}", words(&args.rest)));
+    }
+    Ok(missing)
+}
+
+fn words(argv: &[String]) -> String {
+    let words: Vec<String> = argv.iter().map(|w| super::routes::shell_word(w)).collect();
+    words.join(" ")
+}
+
+/// A second start that asks for something else than what runs: one `giong
+/// dev` serves one binary of a project, so this one started nothing.
+fn serves_another(state: &Value, missing: &[String], argv: &[String]) -> Finding {
+    let (package, bin) = (&state["package"], &state["bin"]);
+    let mut runs = format!("the binary {}", bin.as_str().unwrap_or(""));
+    if let Some(package) = package.as_str().filter(|_| package != bin) {
+        runs = format!("{runs} of {package}");
+    }
+    if state["release"] == true {
+        runs = format!("{runs} (a release build)");
+    }
+    let addresses: Vec<String> = state["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(|a| format!("http://{a}")))
+        .collect();
+    if !addresses.is_empty() {
+        runs = format!("{runs} on {}", addresses.join(", "));
+    }
+    Finding::new(
+        Code::DEV_RUNNING,
+        Severity::Error,
+        format!(
+            "giong dev already runs here with {runs}, not with {}",
+            missing.join(", ")
+        ),
+    )
+    .detail("one giong dev runs for a project, or for a whole workspace: nothing new was started")
+    .fix(format!(
+        "to serve this instead: giong dev stop, then giong {}",
+        words(argv)
+    ))
 }
 
 /// The status of `root` into `report`, with how to follow and stop it.

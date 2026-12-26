@@ -9,8 +9,8 @@
 //! restart; `giong dev wait` asks when the runner started, to tell it from
 //! another process with the same pid, many times a second.
 //!
-//! With `noinherit`, `winproc`, `devsock` and `inotify`, one of the five
-//! modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
+//! With `noinherit`, `winproc`, `devsock`, `inotify` and `fsevents`, one of the
+//! six modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
 //! keeps it to them.
 #![allow(unsafe_code)]
 
@@ -112,6 +112,12 @@ fn signal(id: u32, group: bool, signal: libc::c_int) -> bool {
     };
     // SAFETY: kill(2) takes two numbers.
     unsafe { libc::kill(if group { -id } else { id }, signal) == 0 }
+}
+
+/// The user this process acts as.
+pub(crate) fn user() -> u32 {
+    // SAFETY: geteuid(2) takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// What macOS tells of a process of this user (or, to root, of anyone).

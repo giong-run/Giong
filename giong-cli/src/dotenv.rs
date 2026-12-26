@@ -9,7 +9,7 @@
 //! order mark is skipped. No variable expansion: a value is what is
 //! written.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One `KEY=value` with the line it came from.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -135,9 +135,81 @@ pub fn read(path: &Path) -> Option<(Vec<Var>, Vec<BadLine>)> {
     std::fs::read_to_string(path).ok().map(|t| parse(&t))
 }
 
+/// The folders whose `.env` and `.env.example` a service gets, the last one
+/// winning ([`merge`]): the workspace's root, then the package's own when
+/// that is another one.
+pub fn folders(root: &Path, package: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    if package != root {
+        out.push(package.to_path_buf());
+    }
+    out
+}
+
+/// The variables of several files as one, each key once. A later file wins
+/// over the ones before it, key by key, and within a file the last line
+/// does. An empty value is one still to fill in (`giong env init` writes
+/// them), so it hides no value of an earlier file.
+pub fn merge(files: impl IntoIterator<Item = Vec<Var>>) -> Vec<Var> {
+    let mut out: Vec<Var> = Vec::new();
+    for file in files {
+        for (i, var) in file.iter().enumerate() {
+            if file[i + 1..].iter().any(|later| later.key == var.key) {
+                continue;
+            }
+            match out.iter_mut().find(|v| v.key == var.key) {
+                Some(before) if var.value.is_empty() && !before.value.is_empty() => {}
+                Some(before) => *before = var.clone(),
+                None => out.push(var.clone()),
+            }
+        }
+    }
+    out
+}
+
+/// The variables of `name` (`.env` or `.env.example`) in `folders`
+/// ([`folders`]), as the service gets them.
+pub fn of_service(folders: &[PathBuf], name: &str) -> Vec<Var> {
+    merge(
+        folders
+            .iter()
+            .filter_map(|f| read(&f.join(name)))
+            .map(|(vars, _)| vars),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace's `.env` and a member's: the member's value wins key by
+    /// key, and a line left empty in it hides nothing.
+    #[test]
+    fn a_later_file_wins_key_by_key() {
+        let of = |text: &str| parse(text).0;
+        let merged = merge([
+            of("LISTEN=127.0.0.1:1\nDATABASE_URL=postgres://h/d\nROOT=yes\nTWICE=a\nTWICE=b\n"),
+            of("LISTEN=127.0.0.1:2\nDATABASE_URL=\nMEMBER=yes\nBLANK=\n"),
+        ]);
+        let got: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|v| (v.key.as_str(), v.value.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("LISTEN", "127.0.0.1:2"),
+                ("DATABASE_URL", "postgres://h/d"),
+                ("ROOT", "yes"),
+                ("TWICE", "b"),
+                ("MEMBER", "yes"),
+                ("BLANK", ""),
+            ]
+        );
+        let (ws, member) = (Path::new("/ws"), Path::new("/ws/crates/api"));
+        assert_eq!(folders(ws, member), [ws, member]);
+        assert_eq!(folders(ws, ws), [ws]);
+    }
 
     #[test]
     fn bom_tabs_and_values_over_several_lines() {
