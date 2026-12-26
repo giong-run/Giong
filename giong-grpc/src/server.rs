@@ -803,7 +803,9 @@ where
                 // every message since the last time in one piece.
                 let mut handed = false;
                 loop {
-                    if flush.is_none() {
+                    // `is_none` on it would borrow the send, which may hold a
+                    // borrow of itself.
+                    if flush.as_mut().as_pin_mut().is_none() {
                         let mut pending = shared.pending.borrow_mut();
                         if pending.is_empty() {
                             break;

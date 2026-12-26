@@ -74,8 +74,9 @@ const STALLED: Duration = Duration::from_millis(5);
 ///
 /// **With sentinels** ([`Config::sentinels`], the `sentinel` feature), each
 /// new connection goes to the primary the sentinels name, and the pool
-/// also listens to one sentinel at a time for failovers (`+switch-master`):
-/// when one is announced, the connections to the old primary take no new
+/// also listens to one sentinel at a time for failovers (`+switch-master`),
+/// and asks it where the primary is when it begins to: when that is another
+/// server, the connections to the old primary take no new
 /// command and close once the commands already on them are answered, so
 /// the next command goes to the new primary. Without this, the old
 /// primary, if still up, would take writes until the sentinels turn it
@@ -198,9 +199,13 @@ struct State {
     /// The task that closes idle and old connections is running.
     reaper: bool,
     reaper_waker: Option<Waker>,
-    /// Counts the failovers seen (with sentinels): connections opened
-    /// before the last one go to the old primary, and are left behind.
+    /// Counts how often the watch on the sentinels said where the primary
+    /// is: a connection opened before the last time goes to the old one,
+    /// and is left behind, unless it goes to `primary`.
     generation: u64,
+    /// Where the primary was the last time.
+    #[cfg(feature = "sentinel")]
+    primary: Option<(String, u16)>,
     /// The task that watches the sentinels for failovers is running.
     #[cfg(feature = "sentinel")]
     watcher: bool,
@@ -226,7 +231,8 @@ struct Member {
     /// Past its lifetime, or opened before a failover: takes no new shared
     /// command, and closes once free.
     retiring: bool,
-    /// The pool's `generation` when it was opened.
+    /// The pool's `generation` when it was opened, or the later one it was
+    /// found to be good for.
     generation: u64,
 }
 
@@ -364,15 +370,32 @@ impl State {
         returned
     }
 
-    /// A failover: the open connections go to the old primary. They take no
-    /// new command, and close once the commands on them are answered; those
-    /// taken close when they come back.
+    /// The sentinels say where the primary is, maybe after a failover. The
+    /// open connections that go elsewhere take no new command, and close
+    /// once the commands on them are answered; those taken close when they
+    /// come back.
     #[cfg(feature = "sentinel")]
-    fn failed_over(&mut self) {
+    fn primary_is(&mut self, at: (String, u16)) {
         self.generation += 1;
         for m in self.shared.iter_mut().chain(&mut self.draining) {
-            m.retiring = true;
+            if m.client.goes_to(&at) {
+                m.generation = self.generation;
+            } else {
+                m.retiring = true;
+            }
         }
+        self.primary = Some(at);
+    }
+
+    /// Whether `client`, opened in `generation`, goes to the primary as far
+    /// as the pool knows.
+    fn is_current(&self, client: &Client, generation: u64) -> bool {
+        #[cfg(feature = "sentinel")]
+        if self.primary.as_ref().is_some_and(|at| client.goes_to(at)) {
+            return true;
+        }
+        let _ = client;
+        generation == self.generation
     }
 
     /// Hands a connection no command is using to the task taking it.
@@ -671,16 +694,13 @@ impl Pool {
             st.watcher_waker = Some(waker.clone());
             !st.stopped
         };
-        let failed_over = move || {
+        let primary_is = move |at| {
             if let Some(state) = same.upgrade() {
-                state.borrow_mut().failed_over();
+                state.borrow_mut().primary_is(at);
             }
         };
-        giong::spawn(crate::sentinel::watch(
-            self.inner.config.clone(),
-            alive,
-            failed_over,
-        ));
+        let watch = crate::sentinel::watch(self.inner.config.clone(), alive, primary_is);
+        giong::spawn(watch);
     }
 
     /// The least busy shared connection, or a new one if every open one is
@@ -749,13 +769,14 @@ impl Pool {
                 let mut st = self.inner.state.borrow_mut();
                 // Opened to the primary of before a failover seen meanwhile:
                 // used for this command, then left behind.
-                let retiring = generation != st.generation;
+                let current = st.is_current(&c, generation);
+                let generation = if current { st.generation } else { generation };
                 st.shared.push(Member {
                     client: c.clone(),
                     lent: false,
                     used: Instant::now(),
                     expires: self.expiry(),
-                    retiring,
+                    retiring: !current,
                     generation,
                 });
                 c
@@ -1007,14 +1028,15 @@ impl Drop for PooledClient {
                     // Past its lifetime: closed (dropped) instead of going
                     // back.
                     st.recycled += 1;
-                } else if self.generation == st.generation {
+                } else if st.is_current(&client, self.generation) {
+                    let generation = st.generation;
                     st.shared.push(Member {
                         client: Rc::new(client),
                         lent: false,
                         used: now,
                         expires: self.expires,
                         retiring: false,
-                        generation: self.generation,
+                        generation,
                     });
                 }
             }

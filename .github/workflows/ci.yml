@@ -145,6 +145,8 @@ jobs:
       # A round with several test binaries at once names what fails and what hangs, in the
       # words the CI gate reads (scripts/side-by-side.py).
       - run: python3 scripts/test_side_by_side.py
+      # The gate runs every test binary and names what failed (scripts/preflight.sh).
+      - run: python3 scripts/test_preflight.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
       # scripts/ci-watch.py ends a step that hangs and reports it, passes
