@@ -17,3 +17,7 @@
   restarted on the old address and called that the new files.
 - **giong-cli**: `giong dev` builds incrementally when `CI` is set, as the shell of a coding agent
   may have it. Cargo 1.99 and later turn that off, so every save compiled the whole crate.
+- **giong-cli**: on Unix `giong dev status`, `logs`, `wait` and `stop` pass over a `.giong` folder
+  above the project that belongs neither to you nor to the owner of the directory you are in. A
+  project outside a git checkout, below a directory where others may write (`/tmp`), took the
+  `giong dev` they had put there for its own.

@@ -173,10 +173,30 @@ fn inside_giong(root: &Path, p: PathBuf) -> Option<PathBuf> {
 /// `giong dev` runs or ran. Not above the checkout's own top: a git worktree
 /// is often kept inside the main checkout (`.claude/worktrees/<name>`), and
 /// a command said there is not about the main one.
+///
+/// On Unix a `.giong` that belongs neither to the user nor to the owner of
+/// `start` is passed over. Without a checkout the way up ends at `/`, and who
+/// may write in a folder on it (`/tmp`) could put a `dev.json` of theirs there:
+/// `giong record replay` would send what it reads from the environment to
+/// their service.
 pub fn served_above(start: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let user = Some(crate::unixproc::user());
+    #[cfg(not(unix))]
+    let user = None;
+    served_above_for(user, start, &owner)
+}
+
+/// [`served_above`] for `user`, with `owner` to say whose a path is.
+fn served_above_for(
+    user: Option<u32>,
+    start: &Path,
+    owner: &dyn Fn(&Path) -> Option<u32>,
+) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let state = dir.join(".giong");
-        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+        let there = state.join("dev.json").is_file() || state.join("dev.log").is_file();
+        if there && [user, owner(start)].contains(&owner(&state)) {
             return Some(dir.to_path_buf());
         }
         if crate::watch::checkout_top(dir) {
@@ -184,6 +204,21 @@ pub fn served_above(start: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Whose `path` is, a link itself and not what it names. None where the
+/// standard library has no owners (Windows).
+fn owner(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// The directory whose `.giong` tells of the `giong dev` of the project
@@ -624,6 +659,50 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `.giong` that someone else put in a folder above the project is not
+    /// the project's.
+    #[test]
+    fn the_giong_folder_of_another_user_is_passed_over() {
+        let d = std::env::temp_dir().join(format!("giong-cli-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let start = d.join("ws/app");
+        std::fs::create_dir_all(&start).unwrap();
+        // The way up ends here.
+        std::fs::create_dir(d.join(".git")).unwrap();
+        for dir in [&d, &d.join("ws")] {
+            std::fs::create_dir(dir.join(".giong")).unwrap();
+            std::fs::write(dir.join(".giong/dev.json"), "{}").unwrap();
+        }
+        // Whose the project's directory is, whose the `.giong` of `ws` and
+        // whose the one above, and which one the user 1 is told of.
+        for (project, near, far, found) in [
+            (1, 1, 1, Some("ws")),
+            (1, 2, 1, Some("")),
+            (1, 2, 2, None),
+            (1, 0, 0, None),
+            // Said by root, or in a container: the runner of who owns the
+            // project.
+            (2, 2, 2, Some("ws")),
+            (2, 1, 2, Some("ws")),
+            (2, 3, 2, Some("")),
+        ] {
+            let owner = |path: &Path| {
+                Some(match path {
+                    p if p == start => project,
+                    p if p == d.join("ws/.giong") => near,
+                    p if p == d.join(".giong") => far,
+                    p => panic!("{}", p.display()),
+                })
+            };
+            let served = served_above_for(Some(1), &start, &owner);
+            let above = found.map(|dir| d.join(dir));
+            assert_eq!(served, above, "{project} {near} {far}");
+        }
+        // What this user made is this user's.
+        assert_eq!(served_above(&start), Some(d.join("ws")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// The fix names this release, not the one the feature came in.
     #[test]

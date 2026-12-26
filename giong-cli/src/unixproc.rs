@@ -114,6 +114,12 @@ fn signal(id: u32, group: bool, signal: libc::c_int) -> bool {
     unsafe { libc::kill(if group { -id } else { id }, signal) == 0 }
 }
 
+/// The user this process acts as.
+pub(crate) fn user() -> u32 {
+    // SAFETY: geteuid(2) takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// What macOS tells of a process of this user (or, to root, of anyone).
 #[cfg(target_os = "macos")]
 pub(crate) struct Info {
