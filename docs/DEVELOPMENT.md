@@ -93,8 +93,9 @@ nothing (release 1.4.1 lost three queue runs that way on 2026-11-23).
 What counts as outside the code (`scripts/ci-gate.py`, tested by
 `scripts/test_ci_gate.py`): a failed step whose name starts with `net: `, GitHub's own
 setup steps (checkout, toolchain, caches, artifacts), a runner GitHub lost, a job that
-ran out of time inside a `net: ` step. Everything else fails the gate at once: a test, a
-lint, a build, and a job that ran out of time anywhere else, since a hang is a bug. **A
+ran out of time inside a `net: ` step, and, once, a job that ran out of time while cargo still
+compiled, before its step ran a test: a slow machine. Everything else fails the gate at once: a
+test, a lint, a build, and a job that ran out of time anywhere else, since a hang is a bug. **A
 failing test is never rerun to pass**, with the one exception the project's rules make: a
 known flake, an open issue labelled `known-flake` with a fix on its way, is rerun once,
 and the run's summary names the issue. The gate opens the issue itself, with the evidence,
