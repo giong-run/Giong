@@ -1134,8 +1134,11 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
         params.use_authority_key_identifier_extension = true;
-        params.not_before = (now() - age).into();
-        params.not_after = (now() - age + 90 * DAY).into();
+        // One reading of the clock: two can fall into different seconds, and
+        // the life is a second longer then.
+        let issued = now() - age;
+        params.not_before = issued.into();
+        params.not_after = (issued + 90 * DAY).into();
         let certificate = params.self_signed(&key).unwrap();
         (key.serialize_pem() + &certificate.pem()).into_bytes()
     }
