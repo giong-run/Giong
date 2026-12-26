@@ -104,8 +104,17 @@ impl Drop for StopOnDrop<'_> {
 
 /// Whether `pid` runs. A zombie has ended: in a container whose init does
 /// not reap, a detached runner that exited stays one. X is one being reaped.
+/// `kill -0` takes one for alive, so macOS asks `ps`.
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return !state.is_empty() && !state.starts_with('Z');
+    }
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         let state = stat
             .rfind(')')
@@ -1780,6 +1789,67 @@ fn a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended() {
     assert!(answers(port));
 }
 
+/// `giong dev status` reads `dev.json`, then looks at the processes it names.
+/// A service that ended in between, for the next build or by itself, was one
+/// that "has stopped", without a reason, though the runner had written
+/// `building` by then, or was about to write why (#1220).
+#[cfg(unix)]
+#[test]
+fn status_never_takes_a_service_that_just_ended_for_one_that_has_stopped() {
+    let name = "status_never_takes_a_service_that_just_ended_for_one_that_has_stopped";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = project("devctl-just-ended");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let signal = |name: &str, pid: u64| {
+        let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+        assert!(sent.unwrap().success());
+    };
+    // What status says when the service ends while the runner cannot run, and
+    // `then` happens a moment after status began.
+    let ends_unseen = |then: &dyn Fn(u64)| {
+        let v = status(&dir, port);
+        let pid = |key: &str| v["data"][key].as_u64().unwrap();
+        let (runner, service) = (pid("pid"), pid("service_pid"));
+        signal("-STOP", runner);
+        signal("-KILL", service);
+        wait_for("the service to end", Duration::from_secs(10), || {
+            !alive(service as u32)
+        });
+        let told = std::thread::scope(|s| {
+            let told = s.spawn(|| status(&dir, port));
+            std::thread::sleep(Duration::from_millis(300));
+            then(runner);
+            told.join().unwrap()
+        });
+        signal("-CONT", runner);
+        told
+    };
+
+    // The runner sees it, and says why nothing serves.
+    let v = ends_unseen(&|runner| signal("-CONT", runner));
+    assert_eq!(v["data"]["state"], "failed", "{v:#}");
+    assert_eq!(v["data"]["failure"]["stage"], "exited", "{v:#}");
+    dir.write("src/main.rs", &service_saying("dev-again1"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+
+    // It was ended for the next build.
+    let state = dir.join(".giong/dev.json");
+    let v = ends_unseen(&|_| {
+        let doc = std::fs::read_to_string(&state).unwrap();
+        let mut doc = giong_json::parse(&doc).unwrap();
+        doc["build"]["state"] = giong_json::json!("building");
+        std::fs::write(dir.join(".giong/next"), doc.to_string()).unwrap();
+        std::fs::rename(dir.join(".giong/next"), &state).unwrap();
+    });
+    assert_eq!(v["data"]["state"], "building", "{v:#}");
+    assert_eq!(v["ok"], true, "{v:#}");
+}
+
 /// A build script that takes a minute when `target/slow` is there, and says
 /// which process it is.
 const SLOW_BUILD: &str = r#"fn main() {
@@ -1934,7 +2004,14 @@ fn a_build_that_writes_into_the_project_still_serves() {
     dev(&dir, &["--background"], port).run().expect_code(0);
     dir.write("src/main.rs", &service_saying("dev-gen-ok"));
     dev(&dir, &["wait"], port).run().expect_code(0);
-    assert_eq!(body_of(port).as_deref(), Some("dev-gen-ok"));
+    // What the build wrote is a change too, so one more start may come: this
+    // service is ended before the next one binds the port.
+    let mut body = None;
+    wait_for("an answer", Duration::from_secs(60), || {
+        body = body_of(port);
+        body.is_some()
+    });
+    assert_eq!(body.as_deref(), Some("dev-gen-ok"));
 }
 
 /// A build that takes longer than `--timeout` ends the wait with a coded
