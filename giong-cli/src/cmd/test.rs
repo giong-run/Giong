@@ -14,6 +14,7 @@ use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
+use crate::build;
 use crate::code::Code;
 use crate::dotenv;
 use crate::project::{cargo, cargo_missing, Project};
@@ -233,6 +234,28 @@ pub(crate) fn env_from_dotenv(settings: &[PathBuf]) -> (Vec<(String, String)>, V
         }
     }
     (env, build)
+}
+
+/// What cargo's environment gets so that the tests and the service of `giong
+/// dev` share what they compile ([`build::incremental_in_ci`]). `extra` is what
+/// cargo gets after its own words.
+pub(crate) fn as_giong_dev_builds(root: &Path, extra: &[String]) -> Option<(String, String)> {
+    if !shares_with_giong_dev(root, extra) {
+        return None;
+    }
+    let (key, value) = build::incremental_in_ci(root, build::FOR_TESTS)?;
+    Some((key.into(), value.into()))
+}
+
+/// Whether `giong dev` runs or ran in `root` and the tests are built in its
+/// profile. A CI job that builds once has nothing to share, and no use for
+/// the cache it would write.
+fn shares_with_giong_dev(root: &Path, extra: &[String]) -> bool {
+    let another_profile = |a: &String| a == "-r" || a == "--release" || a.starts_with("--profile");
+    let mut cargos = extra.iter().take_while(|a| *a != "--");
+    let dir = crate::state::dir(root);
+    let left = |file: &&str| dir.join(file).is_file();
+    !cargos.any(another_profile) && ["dev.json", "dev.log"].iter().any(left)
 }
 
 /// The unit tests build small projects with cargo while they run inside
@@ -552,7 +575,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
     };
-    let (env, build_settings) = env_from_dotenv(&project.settings_here());
+    let (mut env, build_settings) = env_from_dotenv(&project.settings_here());
     // A warm build of `giong dev --warm` that runs now makes way rather
     // than hold cargo's lock (src/cmd/warm.rs).
     super::warm::make_way(&project.root);
@@ -561,6 +584,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "dotenv",
         json!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
     );
+    env.extend(as_giong_dev_builds(&project.root, &args.rest));
     if !build_settings.is_empty() {
         r.push(
             Finding::new(
@@ -897,6 +921,27 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let (broken, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert!(broken.build_error.is_some(), "{broken:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_tests_beside_giong_dev_are_built_as_it_builds() {
+        let d = std::env::temp_dir().join(format!("giong-test-shares-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".giong")).unwrap();
+        let shares = |extra: &str| {
+            let extra: Vec<String> = extra.split_whitespace().map(String::from).collect();
+            shares_with_giong_dev(&d, &extra)
+        };
+        assert!(!shares(""), "giong dev never ran here");
+        for file in ["dev.json", "dev.log"] {
+            std::fs::write(d.join(".giong").join(file), "").unwrap();
+            assert!(shares("") && shares("-p api users -- --release"), "{file}");
+            for other in ["--release", "-p api -r", "--profile ci", "--profile=ci"] {
+                assert!(!shares(other), "{other}");
+            }
+            std::fs::remove_file(d.join(".giong").join(file)).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// A test that leaves a process running, which holds the output pipes
