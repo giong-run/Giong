@@ -6,9 +6,8 @@
 //! inside the receive buffer, and a packet to send is written into the send
 //! buffer (a GSO batch) and sealed there.
 
-use rustls::quic::{HeaderProtectionKey, PacketKey};
+use rustls::quic::{DirectionalKeys, HeaderProtectionKey, PacketKey};
 
-use super::keys::Pair;
 use super::varint;
 
 /// QUIC version 1 (RFC 9000).
@@ -494,6 +493,14 @@ pub fn long_header_len(kind: Kind, dcid: usize, scid: usize, token: usize, pn_le
     1 + 4 + 1 + dcid + 1 + scid + token_field + 2 + pn_len
 }
 
+/// One direction's header protection and packet key.
+pub type Pair<'a> = (&'a dyn HeaderProtectionKey, &'a dyn PacketKey);
+
+/// The two of `keys`.
+pub fn pair(keys: &DirectionalKeys) -> Pair<'_> {
+    (&*keys.header, &*keys.packet)
+}
+
 /// Encrypts the payload and adds header protection, in place. `packet`
 /// holds the header (ending with the packet number at `pn_offset`), the
 /// plaintext payload, and room for the tag at its end.
@@ -580,7 +587,6 @@ mod tests {
         assert!(!retry_is_valid(&odcid, &out[..n]));
     }
 
-    use crate::native::keys::pair;
     use rustls::quic::{Keys, Version};
     use rustls::Side;
 
