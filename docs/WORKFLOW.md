@@ -256,8 +256,8 @@ ms with four copies at once and 377 ms with 16: a limit too close even before, w
 made closer. To find others like it, all 193 test binaries then ran with 16 at once. The tests
 that held only on a machine with time to spare, in giong-http, giong-tls and giong, now have
 limits far from what they measure, or count instead of timing. It also led to a fault in
-`Server::serve_h3`, which can close a connection before the client has heard of the shutdown.
-It is being mended on its own.
+`Server::serve_h3`, which could close a connection before the client had heard of the shutdown.
+That is mended.
 
 In the six hours after it came to main, the eleven groups that passed took 12.3 to 13.1 hours
 of runners (median 12.9) and 34 to 67 minutes (median 48). Five others were thrown out: one by

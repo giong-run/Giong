@@ -1273,7 +1273,13 @@ impl Server {
     /// requests the client sent before it heard of it are taken for this
     /// long (at least a round trip, which adds at most 1 s on a slow path),
     /// and then the GOAWAY that names the first request refused. `0` sends
-    /// that GOAWAY at once, as before 1.6.
+    /// that GOAWAY at once, as before 1.6. The connection is closed once the
+    /// requests in progress are answered, and no sooner than ten round trips
+    /// and 50 ms after that GOAWAY (1 s at most), unless the client closes it
+    /// first: closed at once, it would not deliver it. The runtime's
+    /// `shutdown_grace` has to leave room for that. Where it ends first, the
+    /// client is not told that the connection is closed, and keeps it until
+    /// its idle timeout.
     pub fn shutdown_linger(mut self, linger: Duration) -> Self {
         self.cfg.shutdown_linger = crate::bounded(linger);
         self
