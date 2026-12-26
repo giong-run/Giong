@@ -329,6 +329,66 @@ fn the_service_is_found_through_giong_mcp_and_dev_json() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A workspace has one `.giong`, at its root, where `giong dev` runs. A
+/// command said in a member's directory finds the service through it, and
+/// stops at the edge of the checkout: a worktree inside another project is
+/// not that project.
+#[test]
+fn a_workspace_members_commands_find_the_service() {
+    let svc = service(None);
+    let ws = temp_dir("locate-member");
+    let member = ws.join("crates/api");
+    std::fs::create_dir_all(member.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join(".giong")).unwrap();
+    let write = |p: &str, text: &str| std::fs::write(ws.join(p), text).unwrap();
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/api\"]\n");
+    write(
+        "crates/api/Cargo.toml",
+        "[package]\nname = \"api\"\nversion = \"0.2.0\"\n",
+    );
+    let sock = svc.mcp.strip_prefix("unix:").unwrap();
+    write(
+        ".giong/dev.json",
+        &giong_json::json!({ "pid": 1, "mcp_socket": sock, "listen": ["127.0.0.1:3000"],
+                             "log": ".giong/dev.log" })
+        .to_string(),
+    );
+    write(
+        ".giong/dev.log",
+        "{\"event\":\"exchange\",\"method\":\"GET\",\"path\":\"/seen\",\"query\":null,\
+         \"route\":\"/seen\",\"status\":200,\"duration_us\":1,\
+         \"request\":{\"headers\":[],\"body\":\"\",\"body_len\":0,\"truncated\":false,\"streamed\":false},\
+         \"response\":{\"headers\":[],\"body\":\"\",\"body_len\":0,\"truncated\":false,\"streamed\":false}}\n",
+    );
+
+    for dir in [&ws, &member, &member.join("src")] {
+        let (status, r) = giong(dir, &["routes"], &[]);
+        assert_eq!(status, 0, "{r}");
+        assert_eq!(r["data"]["base_url"], "http://127.0.0.1:3000", "{r}");
+        let (status, r) = giong(dir, &["record", "list"], &[]);
+        assert_eq!(status, 0, "{r}");
+        assert_eq!(r["data"]["total"], 1, "{r}");
+    }
+    let (_, r) = giong(&member, &["top", "--once"], &[]);
+    assert_eq!(r["data"]["overview"]["runtime"]["workers"], 2, "{r}");
+    // Its name and version are the member's own.
+    let (status, r) = giong(&member, &["openapi"], &[]);
+    assert_eq!(status, 0, "{r}");
+    assert_eq!(r["data"]["document"]["info"]["title"], "api");
+
+    write("crates/api/.git", "gitdir: elsewhere\n");
+    for (args, code) in [
+        (&["routes"][..], "GIONG-E5057"),
+        (&["top", "--once"], "GIONG-E5057"),
+        (&["record", "list"], "GIONG-E5065"),
+    ] {
+        let (status, r) = giong(&member, args, &[]);
+        assert_eq!(status, 2, "{r}");
+        assert_eq!(r["error"]["code"], code, "{r}");
+    }
+    std::fs::remove_dir_all(&ws).unwrap();
+}
+
 #[test]
 fn no_service_and_a_dead_socket_are_coded_failures() {
     let dir = temp_dir("none");

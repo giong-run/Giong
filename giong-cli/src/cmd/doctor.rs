@@ -8,7 +8,7 @@
 //! against the newest one ([`giong_versions`]).
 
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use giong_json::json;
 
@@ -495,7 +495,7 @@ fn project_checks(p: &Project, r: &mut Report) {
             r.push(f);
         }
     }
-    env_checks(&p.root, r);
+    env_checks(&p.settings_here(), r);
     let bytes = dir_size(&p.target_dir);
     r.data("target_dir", json!(p.target_dir.display().to_string()));
     r.data("target_bytes", json!(bytes));
@@ -816,78 +816,94 @@ fn debug_set_elsewhere(root: &Path) -> bool {
     })
 }
 
-/// A `.env`-style file of the project, never read through a link: a cloned
-/// repository can commit `.env.example -> ~/.aws/credentials`, and the keys
-/// of what it names would reach the report. `None` when it does not exist,
-/// or is a link (said once in the report).
-fn env_file(
-    root: &Path,
+/// The files called `name` in `settings` ([`dotenv::folders`], the first is
+/// the project's root), each with its path from the root. Never read through
+/// a link: a cloned repository can commit `.env.example ->
+/// ~/.aws/credentials`, and the keys of what it names would reach the
+/// report. One that is a link is left out, which the report says.
+fn env_files(
+    settings: &[PathBuf],
     name: &str,
     r: &mut Report,
-) -> Option<(Vec<dotenv::Var>, Vec<dotenv::BadLine>)> {
-    match crate::state::read_to_string(&root.join(name)) {
-        Ok(text) => Some(dotenv::parse(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
+) -> Vec<(String, Vec<dotenv::Var>, Vec<dotenv::BadLine>)> {
+    let mut files = Vec::new();
+    for folder in settings {
+        let path = folder.join(name);
+        let shown = crate::report::portable(crate::watch::relative(&settings[0], &path));
+        match crate::state::read_to_string(&path) {
+            Ok(text) => {
+                let (vars, bad) = dotenv::parse(&text);
+                files.push((shown, vars, bad));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => r.push(
+                Finding::new(
+                    Code::ENV_MISSING,
+                    Severity::Warning,
+                    format!("{shown} is not read"),
+                )
+                .detail(e.to_string())
+                .fix(format!("make {shown} a plain file in the project")),
+            ),
+        }
+    }
+    files
+}
+
+fn env_checks(settings: &[PathBuf], r: &mut Report) {
+    let root = &settings[0];
+    let examples = env_files(settings, ".env.example", r);
+    if examples.is_empty() {
+        return;
+    }
+    let locals = env_files(settings, ".env", r);
+    for (shown, _, bad) in &locals {
+        for b in bad {
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Warning,
-                    format!("{name} is not read"),
+                    format!("{shown} line {} is not read: {}", b.line, b.why),
                 )
-                .detail(e.to_string())
-                .fix(format!("make {name} a plain file in the project")),
+                .fix("write it as KEY=value (values with spaces or # in double quotes)")
+                .at(shown, b.line, 1),
             );
-            None
         }
     }
-}
-
-fn env_checks(root: &Path, r: &mut Report) {
-    let Some((example, _)) = env_file(root, ".env.example", r) else {
-        return;
-    };
-    let (local, bad) = env_file(root, ".env", r).unwrap_or_default();
-    for b in bad {
-        r.push(
-            Finding::new(
-                Code::ENV_MISSING,
-                Severity::Warning,
-                format!(".env line {} is not read: {}", b.line, b.why),
-            )
-            .fix("write it as KEY=value (values with spaces or # in double quotes)")
-            .at(".env", b.line, 1),
-        );
-    }
+    let local = dotenv::merge(locals.into_iter().map(|(_, vars, _)| vars));
     let mut values = std::collections::HashMap::new();
     for v in &local {
         values.insert(v.key.clone(), v.value.clone());
     }
+    let example = dotenv::merge(examples.iter().map(|(_, vars, _)| vars.clone()));
     // A project fresh from giong new has no .env at all: one command writes it.
-    let no_env = !crate::state::exists(&root.join(".env"));
+    let no_env = !settings
+        .iter()
+        .any(|folder| crate::state::exists(&folder.join(".env")));
     for v in &example {
         let set = values.contains_key(&v.key) || std::env::var_os(&v.key).is_some();
         if !set {
+            let file = examples.iter().rev().find(|(_, vars, _)| vars.contains(v));
+            let shown = file.map_or(".env.example", |(shown, ..)| shown);
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Warning,
-                    format!("{} is in .env.example but not set", v.key),
+                    format!("{} is in {shown} but not set", v.key),
                 )
                 .detail("neither .env nor the environment sets it")
                 .fix(if no_env {
                     format!(
-                        "giong env init writes .env from .env.example; then check the value of \
-                         {} in it",
+                        "giong env init writes .env from {shown}; then check the value of {} in it",
                         v.key
                     )
                 } else {
                     format!(
-                        "copy the line for {} from .env.example into .env and fill it in",
+                        "copy the line for {} from {shown} into .env and fill it in",
                         v.key
                     )
                 })
-                .at(".env.example", v.line, 1),
+                .at(shown, v.line, 1),
             );
         }
     }
@@ -942,7 +958,7 @@ fn env_checks(root: &Path, r: &mut Report) {
 /// Whether this project's own `giong dev` runs and listens on `port`: the
 /// service's port is then taken by the service, as it should be.
 fn own_dev_serves(root: &Path, port: u16) -> bool {
-    let Some(state) = super::devctl::read_state(root) else {
+    let Some(state) = super::devctl::state_here(root) else {
         return false;
     };
     super::dev::is_runner(state["pid"].as_u64(), &state["pid_started"])
@@ -1051,7 +1067,7 @@ mod tests {
         std::fs::write(dir.join(".env.example"), "GIONG_TEST_UNSET_A=1\n").unwrap();
         let fix = || {
             let mut r = Report::new("doctor");
-            env_checks(&dir, &mut r);
+            env_checks(std::slice::from_ref(&dir), &mut r);
             assert_eq!(r.findings().len(), 1, "{:?}", r.findings());
             r.findings()[0].fix.clone()
         };
@@ -1120,7 +1136,7 @@ mod tests {
         };
         // Another process (this test) holds it.
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         let f = in_use(&r).expect("the port is taken");
         if cfg!(target_os = "linux") {
             let me = std::process::id();
@@ -1133,7 +1149,7 @@ mod tests {
                            "listen": [format!("127.0.0.1:{port}")]});
         std::fs::write(dir.join(".giong/dev.json"), state.to_string()).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         assert!(in_use(&r).is_some(), "{:?}", r.findings());
         // What a running one names: its own port is not taken by another.
         assert!(dev_listens_on(&state, port));
@@ -1147,12 +1163,12 @@ mod tests {
         // takes the next one.
         std::fs::write(dir.join(".git"), "gitdir: /w/.git/worktrees/a\n").unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         assert_eq!(in_use(&r), None);
         // Not for a port that only the service reads.
         std::fs::write(dir.join(".env"), format!("BIND=127.0.0.1:{port}\n")).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         assert!(in_use(&r).is_some(), "{:?}", r.findings());
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1265,6 +1281,36 @@ mod tests {
         assert_eq!(find_line(m, "sqlx"), (7, 1));
     }
 
+    /// In a workspace member the root's `.env` and the member's own count
+    /// together, and a finding names the file it is about.
+    #[test]
+    fn a_members_settings_are_the_workspaces_and_its_own() {
+        let d = std::env::temp_dir().join(format!("giong-doctor-member-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let member = d.join("crates/api");
+        std::fs::create_dir_all(&member).unwrap();
+        let example = "KEY_FROM_ROOT=\nKEY_FROM_MEMBER=\nKEY_FROM_NOWHERE=\n";
+        std::fs::write(member.join(".env.example"), example).unwrap();
+        std::fs::write(d.join(".env"), "KEY_FROM_ROOT=1\nno sign\n").unwrap();
+        std::fs::write(member.join(".env"), "KEY_FROM_MEMBER=1\n").unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(&dotenv::folders(&d, &member), &mut r);
+        let found: Vec<(&str, &str)> = r
+            .findings()
+            .iter()
+            .map(|f| (f.title.as_str(), f.place.as_ref().unwrap().file.as_str()))
+            .collect();
+        let missing = "KEY_FROM_NOWHERE is in crates/api/.env.example but not set";
+        assert_eq!(
+            found,
+            [
+                (".env line 2 is not read: no = in the line", ".env"),
+                (missing, "crates/api/.env.example"),
+            ]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A linked `.env.example` or `.env` is not read (it could name a file
     /// outside the project), and the report says so.
     #[cfg(unix)]
@@ -1276,7 +1322,7 @@ mod tests {
         std::fs::write(d.join("secret"), "aws_secret_access_key=abc\n").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("p/.env.example")).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&d.join("p"), &mut r);
+        env_checks(&[d.join("p")], &mut r);
         let titles: Vec<&str> = r.findings().iter().map(|f| f.title.as_str()).collect();
         assert_eq!(titles, [".env.example is not read"]);
 
@@ -1286,7 +1332,7 @@ mod tests {
         std::fs::write(d.join("secret"), "KEY_ONLY_IN_EXAMPLE=1\n").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("p/.env")).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&d.join("p"), &mut r);
+        env_checks(&[d.join("p")], &mut r);
         let titles: Vec<&str> = r.findings().iter().map(|f| f.title.as_str()).collect();
         assert_eq!(
             titles,

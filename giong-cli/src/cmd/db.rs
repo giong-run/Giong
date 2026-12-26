@@ -40,7 +40,7 @@ use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::dotenv;
-use crate::project::find_manifest_dir;
+use crate::project::{find_manifest_dir, settings_folders};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::sha256;
 use crate::state;
@@ -1105,8 +1105,19 @@ fn client_missing_for_service(root: &Path, engine: Engine, mut f: Failure) -> Fa
     f
 }
 
+/// The value of `key` in the `.env` of `folders`, the last one that has it
+/// winning, and the folder of the file it is from. Never read through a link.
+fn from_dotenv(folders: &[PathBuf], key: &str) -> Option<(String, PathBuf)> {
+    folders.iter().rev().find_map(|folder| {
+        let text = state::read_to_string(&folder.join(".env")).ok()?;
+        let vars = dotenv::merge([dotenv::parse(&text).0]);
+        let var = vars.into_iter().find(|v| v.key == key)?;
+        (!var.value.is_empty()).then(|| (var.value, folder.clone()))
+    })
+}
+
 /// The runner for an engine: the container giong started, else the URL in
-/// the environment or `.env`.
+/// the environment or `.env` (a workspace member's own, then the root's).
 fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
     let started = read_state(root);
     let sql_started: Vec<&Started> = started
@@ -1130,18 +1141,18 @@ fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
         return Ok(Runner::Container((*s).clone()));
     }
     let key = want.map_or("DATABASE_URL", Engine::env_key);
+    let here = |url: String| (url, root.to_path_buf());
     let url = std::env::var(key)
         .ok()
         .filter(|u| !u.is_empty())
+        .map(here)
+        .or_else(|| from_dotenv(&settings_folders(root), key))
         .or_else(|| {
-            state::read_to_string(&root.join(".env"))
-                .ok()
-                .map(|t| dotenv::parse(&t))
-                .and_then(|(vars, _)| vars.into_iter().find(|v| v.key == key).map(|v| v.value))
-                .filter(|u| !u.is_empty())
-        })
-        .or_else(|| default_sqlite_url(root).filter(|_| key == "DATABASE_URL"));
-    let Some(url) = url else {
+            default_sqlite_url(root)
+                .filter(|_| key == "DATABASE_URL")
+                .map(here)
+        });
+    let Some((url, folder)) = url else {
         return Err(Failure::new(
             Code::DB_URL,
             format!("no database to use: giong db up started none here and {key} is not set"),
@@ -1152,8 +1163,8 @@ fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
         if want.is_some_and(|w| w != Engine::Sqlite) {
             return Err(bad_url(&url));
         }
-        // Relative to the project, where giong dev starts the service.
-        let path = root.join(path);
+        // Relative to the folder whose .env names it.
+        let path = folder.join(path);
         return Ok(Runner::Local {
             engine: Engine::Sqlite,
             url: format!("sqlite:{}", path.display()),
@@ -3304,6 +3315,31 @@ mod tests {
         assert_eq!(text(db.clone()), "");
         assert!(!beside(&db, "-wal").exists() && !beside(&db, "-journal").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a workspace a member's own `.env` is asked first, and a value that
+    /// comes from the root's is said to be from there.
+    #[test]
+    fn a_members_database_is_its_own_or_the_workspaces() {
+        let root = std::env::temp_dir().join(format!("giongdb-member-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let member = root.join("crates/api");
+        std::fs::create_dir_all(&member).unwrap();
+        let folders = dotenv::folders(&root, &member);
+        let url = |key: &str| from_dotenv(&folders, key);
+        assert_eq!(url("DATABASE_URL"), None);
+        let all = "DATABASE_URL=sqlite:a.db\nDATABASE_URL=sqlite:b.db\nREDIS_URL=redis://h\n";
+        std::fs::write(root.join(".env"), all).unwrap();
+        std::fs::write(member.join(".env"), "DATABASE_URL=\n").unwrap();
+        // The last line of a file counts, as for the service.
+        let b = "sqlite:b.db".to_string();
+        assert_eq!(url("DATABASE_URL"), Some((b, root.clone())));
+        std::fs::write(member.join(".env"), "DATABASE_URL=sqlite:c.db\n").unwrap();
+        let c = "sqlite:c.db".to_string();
+        assert_eq!(url("DATABASE_URL"), Some((c, member.clone())));
+        let redis = "redis://h".to_string();
+        assert_eq!(url("REDIS_URL"), Some((redis, root.clone())));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A project on rusqlite alone has a database before `.env` exists:

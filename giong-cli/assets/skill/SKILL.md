@@ -178,7 +178,8 @@ One project folder, one runner, on this machine, like `npm run dev`:
 
 1. At the start, run `giong dev --background`. It builds, starts the service, waits until
    it serves, prints its address (`http://127.0.0.1:PORT`) and returns; if one already runs
-   for this project, it reports that one. A failed build says why (`GIONG-E5009`) and keeps
+   for this project, it reports that one, or fails with `GIONG-E5022` when you asked for
+   another binary or address than it serves. A failed build says why (`GIONG-E5009`) and keeps
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
    connection.
