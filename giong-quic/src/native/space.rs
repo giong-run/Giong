@@ -705,6 +705,11 @@ impl Spaces {
     pub fn drop_early(&mut self) {
         self.early = None;
     }
+
+    #[cfg(test)]
+    pub fn has_early(&self) -> bool {
+        self.early.is_some()
+    }
 }
 
 impl std::ops::Index<usize> for Spaces {

@@ -19,16 +19,26 @@ with this change's `bench/h3`. The order of the cases turned with every round.
 | giong-http, default engine | 35.6 KB | **33.2 KB** | -7% |
 | `h3` + quinn + Tokio | | 48.4 KB | |
 
-No case moved by more than 2.4% between rounds.
+The rounds of one case lie within 2.3% of each other (Gióng's engine after: 16,105 to 16,482
+bytes); those of every other case within 1.0%.
 
 ## CPU
 
-32 connections, 3,000 small requests each, server CPU per request, 8 rounds (`cpu.csv`),
-median: Gióng's engine 7.86 µs before and 7.69 after; the default engine 7.92 before and 8.83
-after; `h3` + quinn + Tokio 11.7. The rounds of one case differ by up to 40% on this machine, so
-the default engine was measured again alone, alternating, 30 rounds each
-(`cpu-quinn-engine.csv`): 8.09 µs before and 8.25 after, 2% apart with rounds from 6.9 to 10.3.
-Read as level.
+32 connections, 3,000 small requests each, server CPU per request in µs, with the lowest and the
+highest round:
+
+| Server | Rounds | Before | After | |
+|---|---:|---:|---:|---:|
+| giong-http, Gióng's QUIC engine (`cpu.csv`) | 8 | 7.86 (7.54 to 9.52) | 7.69 (6.49 to 8.47) | -2.1% |
+| giong-http, default engine (`cpu.csv`) | 8 | 7.92 (7.42 to 9.53) | 8.83 (7.56 to 10.91) | +11.5% |
+| the same alone, alternating (`cpu-quinn-engine.csv`) | 30 | 8.09 (6.86 to 9.94) | 8.25 (7.50 to 10.30) | +1.9% |
+| `h3` + quinn + Tokio (`cpu.csv`) | 8 | | 11.72 (11.19 to 12.23) | |
+
+The first 8 rounds of the default engine showed 11.5% more CPU after the change. The highest round
+of a case is up to 45% above its lowest on this machine, so that engine was measured again, 30
+rounds each: 1.9% more, and the later build used more in 17 of the 30 pairs. That is within the
+noise of this measurement, which cannot tell a difference of 2% from none; the instruction counts
+below, which are lower after the change, are why it is read as level.
 
 Instructions, which do not depend on the neighbours (callgrind, epoll, 20 connections, 201
 requests each less the same with 1, one run): default engine 38.9 to 38.3 thousand per request,

@@ -2,14 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
 use giong::time::{sleep, timeout, Instant};
-use giong_postgres::{Client, ErrorKind, Pool};
+use giong_postgres::{Client, ErrorKind, Pool, PooledClient};
 
-use crate::run;
+use crate::transaction::proxy;
+use crate::{run, start};
 
 #[test]
 fn shared_statements_spread_over_connections_up_to_the_maximum() {
@@ -37,6 +39,16 @@ fn shared_statements_spread_over_connections_up_to_the_maximum() {
         assert_eq!(stats.in_flight, 0);
         assert_eq!(stats.taken, 0);
     });
+}
+
+/// Waits until `happened`.
+async fn until(mut happened: impl FnMut() -> bool) {
+    let looks = async {
+        while !happened() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), looks).await.unwrap();
 }
 
 #[test]
@@ -99,6 +111,146 @@ fn a_waiting_task_gets_the_connection_when_it_is_returned() {
         assert_eq!(pool.stats().waiting, 1);
         drop(conn);
         assert_eq!(waiter.await.unwrap().unwrap(), 0);
+    });
+}
+
+/// A connection whose oldest request has waited longer is passed over, one
+/// that is being reset too. A busy machine can take that long between two
+/// lines of a test, which then says nothing.
+const STALLED: Duration = Duration::from_millis(5);
+
+/// One task needs one connection, however many are open: the one that came
+/// back last is lent next, though its session is still being reset, and
+/// shared statements use it too. The pool's own requests take no statement's
+/// room there, also when they roll a transaction back first.
+#[test]
+fn a_connection_that_came_back_is_the_next_to_be_used() {
+    run(|s| async move {
+        const PID: &str = "SELECT pg_backend_pid()";
+        for limit in [1, 2, 1024] {
+            let pool = Pool::new(s.local(), 3).max_pipeline(limit);
+            let mut open = Vec::new();
+            for _ in 0..3 {
+                open.push(pool.get().await.unwrap());
+            }
+            let mut last = 0;
+            // Since when it is being reset.
+            let mut reset = None;
+            for conn in open {
+                last = conn.query_one(PID, &[]).await.unwrap().get(0).unwrap();
+                reset = Some(Instant::now());
+            }
+            for turn in 0..20 {
+                let in_time =
+                    |reset: Option<Instant>| reset.map_or(true, |t| t.elapsed() < STALLED);
+                let told;
+                let pid: i32 = if turn % 3 == 2 {
+                    let row = pool.query_one(PID, &[]).await.unwrap();
+                    told = in_time(reset.take());
+                    row.get(0).unwrap()
+                } else {
+                    let mut conn = pool.get().await.unwrap();
+                    told = in_time(reset);
+                    let tx = conn.transaction().await.unwrap();
+                    let pid = tx.query_one(PID, &[]).await.unwrap().get(0).unwrap();
+                    tx.commit().await.unwrap();
+                    if turn % 2 == 0 {
+                        conn.batch_execute("BEGIN").await.unwrap();
+                    }
+                    reset = Some(Instant::now());
+                    pid
+                };
+                assert!(pid == last || !told, "limit {limit}, turn {turn}");
+                last = pid;
+            }
+            assert_eq!(pool.stats().opened, 3, "limit {limit}");
+        }
+    });
+}
+
+/// Nor does a pool open another connection because the only one it has is
+/// being reset, or keep a statement waiting for that: as many as the limit
+/// allows go behind the reset, however the task before left it.
+#[test]
+fn a_session_being_reset_is_not_a_full_connection() {
+    // What the task does, and how many requests of nobody's are on their way
+    // when the connection comes back.
+    let tasks = [
+        ("leaves a transaction open", 2),
+        ("drops a transaction", 2),
+        ("does nothing, right after another", 1),
+    ];
+    run(|s| async move {
+        // The pool's size, its limit, and how many statements come at once.
+        for (size, limit, statements) in [(3, 1, 1), (1, 1, 1), (1, 2, 2)] {
+            let pool = Pool::new(s.local(), size).max_pipeline(limit);
+            for (what, resets) in tasks.repeat(5) {
+                let why = format!("limit {limit}, the task {what}");
+                let mut conn = pool.get().await.unwrap();
+                let (opened, reset) = (pool.stats().opened, Instant::now());
+                match resets {
+                    1 => {
+                        conn.batch_execute("SELECT 1").await.unwrap();
+                        drop(conn);
+                        conn = pool.get().await.unwrap();
+                    }
+                    _ if what.starts_with("drops") => {
+                        let tx = conn.transaction().await.unwrap();
+                        tx.batch_execute("SELECT 1").await.unwrap();
+                    }
+                    _ => conn.batch_execute("BEGIN").await.unwrap(),
+                }
+                drop(conn);
+                assert_eq!(pool.stats().in_flight, resets, "{why}");
+                let mut now: Vec<_> = (0..statements)
+                    .map(|_| Box::pin(pool.batch_execute("SELECT 1")))
+                    .collect();
+                poll_fn(|cx| {
+                    for query in &mut now {
+                        assert!(query.as_mut().poll(cx).is_pending());
+                    }
+                    Poll::Ready(())
+                })
+                .await;
+                let stats = pool.stats();
+                let told = reset.elapsed() < STALLED;
+                for query in now {
+                    query.await.unwrap();
+                }
+                if told {
+                    assert_eq!((stats.waiting, stats.connecting), (0, 0), "{why}");
+                    assert_eq!(stats.in_flight, resets + statements, "{why}");
+                    assert_eq!(pool.stats().opened, opened, "{why}");
+                }
+                until(|| pool.stats().in_flight == 0).await;
+            }
+        }
+    });
+}
+
+/// Unless a statement still runs on it that its task gave up: a shared
+/// statement would wait for the end of that one, with others idle.
+#[test]
+fn a_shared_statement_does_not_wait_behind_one_that_was_given_up() {
+    run(|s| async move {
+        const PID: &str = "SELECT pg_backend_pid()";
+        let pool = Pool::new(s.local(), 2);
+        let (idle, conn) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let idle_pid: i32 = idle.query_one(PID, &[]).await.unwrap().get(0).unwrap();
+        drop(idle);
+        until(|| pool.stats().in_flight == 0).await;
+        {
+            let mut slow = std::pin::pin!(conn.batch_execute("SELECT pg_sleep(5)"));
+            std::future::poll_fn(|cx| {
+                assert!(slow.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        assert_eq!(conn.in_flight(), 1);
+        drop(conn);
+        let pid: i32 = pool.query_one(PID, &[]).await.unwrap().get(0).unwrap();
+        assert_eq!(pid, idle_pid);
     });
 }
 
@@ -330,13 +482,15 @@ fn a_connection_comes_back_from_get_with_a_clean_session() {
     run(|s| async move {
         s.psql(
             "DROP ROLE IF EXISTS pool_tenant; CREATE ROLE pool_tenant; \
-             DROP SCHEMA IF EXISTS pool_tenant_b CASCADE; CREATE SCHEMA pool_tenant_b",
+             DROP SCHEMA IF EXISTS pool_tenant_b CASCADE; CREATE SCHEMA pool_tenant_b; \
+             CREATE FUNCTION pool_tenant_b.pg_advisory_unlock_all() RETURNS void \
+             LANGUAGE sql AS ''",
         );
         let pool = Pool::new(s.local().param("search_path", "public"), 1);
         {
             let conn = pool.get().await.unwrap();
             conn.batch_execute(
-                "SET ROLE pool_tenant; SET search_path = pool_tenant_b; \
+                "SET ROLE pool_tenant; SET search_path = pool_tenant_b, pg_catalog; \
                  SET statement_timeout = 0; SET work_mem = '77MB'; \
                  CREATE TEMP TABLE pool_scratch (a int); LISTEN pool_jobs; \
                  PREPARE pool_mine AS SELECT 1; \
@@ -359,7 +513,8 @@ fn a_connection_comes_back_from_get_with_a_clean_session() {
                  (SELECT count(*) FROM pg_listening_channels()), \
                  (SELECT count(*) FROM pg_cursors WHERE name = 'pool_cursor'), \
                  (SELECT count(*) FROM pg_prepared_statements WHERE name = 'pool_mine'), \
-                 (SELECT count(*) FROM pg_class WHERE relname = 'pool_scratch')",
+                 (SELECT count(*) FROM pg_class WHERE relname = 'pool_scratch'), \
+                 current_setting('exit_on_error')",
                 &[],
             )
             .await
@@ -379,6 +534,8 @@ fn a_connection_comes_back_from_get_with_a_clean_session() {
         ] {
             assert_eq!(row.get::<i64>(i).unwrap(), 0, "{what} left behind");
         }
+        // Only an error of the reset ends the session.
+        assert_eq!(row.get::<&str>(9).unwrap(), "off");
         // The statement cache survived, apart from after DEALLOCATE ALL: the
         // pool's statements still run.
         for _ in 0..3 {
@@ -391,6 +548,264 @@ fn a_connection_comes_back_from_get_with_a_clean_session() {
             .await
             .unwrap();
         assert_eq!(pool.stats().opened, 1, "one connection all along");
+    });
+}
+
+/// Makes `table`, whose rows keep the tenant that the session belongs to.
+async fn table_of_tenants(other: &Client, table: &str) {
+    let columns = "n int, tenant text DEFAULT current_setting('app.tenant', true)";
+    let sql = format!("DROP TABLE IF EXISTS {table}; CREATE TABLE {table} ({columns})");
+    other.batch_execute(&sql).await.unwrap();
+}
+
+/// Leaves the only connection of `pool` in the session of a tenant, with a
+/// temporary table that `other` holds locked: the reset waits for it. Returns
+/// its server process, which is waiting then. `insert` is prepared there, so
+/// that it can go right behind the reset. The task that leaves the connection
+/// there runs `more` too.
+async fn held_up_reset(pool: &Pool, other: &Client, insert: &str, more: &str) -> i32 {
+    let conn = pool.get().await.unwrap();
+    conn.execute(insert, &[&0i32]).await.unwrap();
+    let sql = "SET app.tenant = 'another'; CREATE TEMP TABLE pool_held (a int)";
+    conn.batch_execute(sql).await.unwrap();
+    conn.batch_execute(more).await.unwrap();
+    let sql = "SELECT pg_backend_pid(), pg_my_temp_schema()::regnamespace::text";
+    let row = conn.query_one(sql, &[]).await.unwrap();
+    let (pid, schema): (i32, &str) = (row.get(0).unwrap(), row.get(1).unwrap());
+    let lock = format!("BEGIN; LOCK TABLE {schema}.pool_held IN ACCESS SHARE MODE");
+    other.batch_execute(&lock).await.unwrap();
+    drop(conn);
+    let sql = "SELECT count(*) = 1 FROM pg_locks WHERE pid = $1 AND NOT granted";
+    until_so(other, sql, pid).await;
+    pid
+}
+
+/// Waits until `sql` says yes about the server process `pid`.
+async fn until_so(other: &Client, sql: &str, pid: i32) {
+    let looks = async {
+        while !other
+            .query_one(sql, &[&pid])
+            .await
+            .unwrap()
+            .get::<bool>(0)
+            .unwrap()
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), looks).await.unwrap();
+}
+
+/// What is sent behind the reset of a session goes before its answer is
+/// there. If the reset fails, all of it is undone, and what came after it
+/// must not run in the session of the task before.
+#[test]
+fn nothing_runs_behind_a_reset_that_failed() {
+    run(|s| async move {
+        let other = Client::connect(&s.local()).await.unwrap();
+        table_of_tenants(&other, "pool_failed").await;
+        let insert = "INSERT INTO pool_failed (n) VALUES ($1)";
+        let pool = Pool::new(s.local(), 1);
+        // With an SQL-level PREPARE more is reset, the statement cache too:
+        // then only what is sent as a simple query could run.
+        for prepare in ["", "PREPARE pool_mine AS SELECT 1"] {
+            let pid = held_up_reset(&pool, &other, insert, prepare).await;
+            let mut one = Box::pin(pool.execute(insert, &[&1i32]));
+            let mut two = Box::pin(pool.batch_execute("INSERT INTO pool_failed VALUES (2)"));
+            start(&mut one).await;
+            start(&mut two).await;
+            let sql = "SELECT pg_cancel_backend($1)";
+            other.query_one(sql, &[&pid]).await.unwrap();
+            let errors = [one.await.unwrap_err(), two.await.unwrap_err()];
+            other.batch_execute("COMMIT").await.unwrap();
+            // Until the server has ended the session, with all it was sent.
+            let sql = "SELECT count(*) = 0 FROM pg_stat_activity WHERE pid = $1";
+            until_so(&other, sql, pid).await;
+            let sql = "SELECT count(*) FROM pool_failed WHERE n > 0";
+            let ran: i64 = other.query_one(sql, &[]).await.unwrap().get(0).unwrap();
+            assert_eq!(ran, 0, "in the other tenant's session");
+            for e in errors {
+                assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+                assert!(e.to_string().contains("nothing sent on it"), "{e}");
+                assert!(e.to_string().contains("user request"), "{e}");
+            }
+            // The next one gets a new connection.
+            assert_eq!(pool.execute(insert, &[&0i32]).await.unwrap(), 1);
+        }
+    });
+}
+
+/// A statement waits for the preparation of the same one that is on its way.
+/// Where the task before gave that up, its error is about the session of that
+/// task.
+#[test]
+fn a_preparation_that_the_task_before_gave_up_fails_nothing() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1);
+        let sql = "DROP TABLE IF EXISTS pool_prepared; CREATE TABLE pool_prepared (tx bool)";
+        pool.batch_execute(sql).await.unwrap();
+        for in_transaction in [false, true] {
+            let insert = &format!("INSERT INTO pool_prepared VALUES ({in_transaction})");
+            let conn = pool.get().await.unwrap();
+            let elsewhere = "SET search_path = pg_catalog";
+            conn.batch_execute(elsewhere).await.unwrap();
+            start(&mut Box::pin(conn.execute(insert, &[]))).await;
+            drop(conn);
+            if in_transaction {
+                let mut conn = pool.get().await.unwrap();
+                let tx = conn.transaction().await.unwrap();
+                assert_eq!(tx.execute(insert, &[]).await.unwrap(), 1);
+                tx.commit().await.unwrap();
+            } else {
+                assert_eq!(pool.execute(insert, &[]).await.unwrap(), 1);
+            }
+        }
+        let sql = "SELECT count(*) FROM pool_prepared";
+        let n: i64 = pool.query_one(sql, &[]).await.unwrap().get(0).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(pool.stats().opened, 1);
+    });
+}
+
+/// A cancel request can also come just before the reset has told the server to
+/// end the session at an error. Where a task has changed a setting, or may
+/// have, nothing runs under it even then: the reset runs all the same.
+#[test]
+fn a_reset_that_fails_at_its_start_runs_all_the_same() {
+    run(|s| async move {
+        let other = Client::connect(&s.local()).await.unwrap();
+        table_of_tenants(&other, "pool_guard").await;
+        let procedure = "CREATE OR REPLACE PROCEDURE pool_sets() LANGUAGE plpgsql AS
+                         $$ BEGIN SET app.tenant = 'another'; END $$";
+        other.batch_execute(procedure).await.unwrap();
+        let insert = "INSERT INTO pool_guard (n) VALUES ($1)";
+        let call = "SELECT set_config('app.tenant', $1, false)";
+        let changes = [
+            "SET",
+            "DO",
+            "CALL",
+            "set_config",
+            "prepared before",
+            "given up",
+            #[cfg(feature = "copy")]
+            "COPY",
+        ];
+        for (n, how) in (1i32..).zip(changes) {
+            let (config, wire) = proxy(s);
+            let pool = Pool::new(config, 1);
+            pool.execute(insert, &[&0i32]).await.unwrap();
+            if how == "prepared before" {
+                let conn = pool.get().await.unwrap();
+                conn.execute(call, &[&"another"]).await.unwrap();
+            }
+            let conn = pool.get().await.unwrap();
+            match how {
+                "SET" => conn
+                    .batch_execute("SET app.tenant = 'another'")
+                    .await
+                    .unwrap(),
+                "DO" => {
+                    let block = "DO $$ BEGIN SET app.tenant = 'another'; END $$";
+                    conn.batch_execute(block).await.unwrap()
+                }
+                "CALL" => conn.batch_execute("CALL pool_sets()").await.unwrap(),
+                "set_config" => {
+                    let call = call.replace("$1", "'another'");
+                    conn.batch_execute(&call).await.unwrap()
+                }
+                "given up" => {
+                    start(&mut Box::pin(
+                        conn.batch_execute("SET app.tenant = 'another'"),
+                    ))
+                    .await
+                }
+                #[cfg(feature = "copy")]
+                "COPY" => {
+                    let call = call.replace("$1", "'another'");
+                    let sql = format!("COPY ({call}) TO STDOUT");
+                    let mut copy = conn.copy_out(&sql).await.unwrap();
+                    while copy.chunk().await.unwrap().is_some() {}
+                }
+                _ => drop(conn.execute(call, &[&"another"]).await.unwrap()),
+            }
+            wire.break_reset.set(true);
+            drop(conn);
+            let inserted = pool.execute(insert, &[&n]).await;
+            assert!(!wire.break_reset.get(), "{how}: nothing failed");
+            let sql = "SELECT tenant FROM pool_guard WHERE n = $1";
+            let row = other.query_opt(sql, &[&n]).await.unwrap().expect(how);
+            assert_eq!(row.get::<Option<&str>>(0).unwrap(), Some(""), "{how}");
+            assert_eq!(inserted.expect(how), 1);
+            assert_eq!(pool.stats().opened, 1, "{how}");
+        }
+        // Where nothing says that a setting was changed, the error does not
+        // deny what may have happened.
+        let (config, wire) = proxy(s);
+        let pool = Pool::new(config, 1);
+        let conn = pool.get().await.unwrap();
+        conn.batch_execute("SELECT 1").await.unwrap();
+        wire.break_reset.set(true);
+        drop(conn);
+        let e = pool.execute(insert, &[&-1i32]).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+        assert!(e.to_string().contains("may have run"), "{e}");
+    });
+}
+
+/// Where that first request is what somebody stops, with the session, the
+/// reset failed as well: the statements behind it did not run, and it was not
+/// them that the server's error is about.
+#[test]
+fn a_reset_that_is_stopped_early_is_not_the_next_statements_error() {
+    run(|s| async move {
+        let other = Client::connect(&s.local()).await.unwrap();
+        table_of_tenants(&other, "pool_early").await;
+        let insert = "INSERT INTO pool_early (n) VALUES ($1)";
+        let (config, wire) = proxy(s);
+        let pool = Pool::new(config, 1);
+        let conn = pool.get().await.unwrap();
+        conn.batch_execute("SET app.tenant = 'another'")
+            .await
+            .unwrap();
+        wire.break_guard.set(true);
+        drop(conn);
+        let e = pool.execute(insert, &[&1i32]).await.unwrap_err();
+        assert!(!wire.break_guard.get(), "nothing failed");
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+        assert_eq!(e.server_code(), None, "{e}");
+        assert!(e.to_string().contains("nothing sent on it"), "{e}");
+        assert!(e.to_string().contains("division by zero"), "{e}");
+        assert_eq!(pool.execute(insert, &[&2i32]).await.unwrap(), 1);
+        let sql = "SELECT string_agg(n || coalesce(tenant, ''), ' ') FROM pool_early";
+        let row = other.query_one(sql, &[]).await.unwrap();
+        assert_eq!(row.get::<&str>(0).unwrap(), "2");
+    });
+}
+
+/// The statement timeout of the application is for its statements: what a
+/// task left behind may take longer to clean up.
+#[test]
+fn the_reset_of_a_session_has_a_timeout_of_its_own() {
+    run(|s| async move {
+        let other = Client::connect(&s.local()).await.unwrap();
+        table_of_tenants(&other, "pool_slow").await;
+        let insert = "INSERT INTO pool_slow (n) VALUES ($1)";
+        let limit = Duration::from_secs(1);
+        let pool = Pool::new(s.local().statement_timeout(Some(limit)), 1);
+        held_up_reset(&pool, &other, insert, "").await;
+        let mut behind = Box::pin(pool.execute(insert, &[&1i32]));
+        start(&mut behind).await;
+        sleep(limit + limit / 2).await;
+        other.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(behind.await.unwrap(), 1);
+        let sql = "SELECT tenant FROM pool_slow WHERE n = 1";
+        let row = other.query_one(sql, &[]).await.unwrap();
+        // A setting that a session has had is empty after its reset.
+        assert_eq!(row.get::<Option<&str>>(0).unwrap(), Some(""));
+        let sql = "SELECT current_setting('statement_timeout')";
+        let row = pool.query_one(sql, &[]).await.unwrap();
+        assert_eq!(row.get::<&str>(0).unwrap(), "1s");
+        assert_eq!(pool.stats().opened, 1);
     });
 }
 
@@ -852,6 +1267,80 @@ fn a_statement_past_the_pipeline_limit_is_not_sent() {
     });
 }
 
+/// Statements that were sent and given up take room until the server has
+/// answered them: what comes then uses another connection, though it was
+/// used longer ago, and waits in the pool when there is none.
+#[test]
+fn a_statement_that_was_given_up_takes_room_until_it_is_answered() {
+    run(|s| async move {
+        const PID: &str = "SELECT pg_backend_pid()";
+        for limit in [1, 2] {
+            let pool = Pool::new(s.local(), 2)
+                .max_pipeline(limit)
+                .wait_timeout(Duration::from_secs(60));
+            let (first, last) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+            let other: i32 = first.query_one(PID, &[]).await.unwrap().get(0).unwrap();
+            last.query_one(PID, &[]).await.unwrap();
+            drop(first);
+            sleep(Duration::from_millis(2)).await;
+            drop(last);
+
+            // Runs for as long as another session holds the lock.
+            let lock = format!("SELECT pg_advisory_xact_lock({})", 7100 + limit);
+            let locker = Client::connect(&s.local()).await.unwrap();
+            locker
+                .batch_execute(&format!("BEGIN; {lock}"))
+                .await
+                .unwrap();
+            for given_up in 0..2 * limit {
+                let mut query = std::pin::pin!(pool.batch_execute(&lock));
+                poll_fn(|cx| {
+                    assert!(query.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if (limit, given_up) == (1, 0) {
+                    // On the connection used last, which is full now.
+                    for _ in 0..3 {
+                        let row = pool.query_one(PID, &[]).await.unwrap();
+                        assert_eq!(row.get::<i32>(0).unwrap(), other);
+                    }
+                }
+            }
+            until(|| pool.stats().in_flight == 2 * limit).await;
+            // `get` takes a connection that may be free in a moment.
+            sleep(Duration::from_millis(10)).await;
+
+            // Nothing more is sent, neither for those who wait nor for one
+            // that gives up waiting.
+            let waiting: Vec<_> = (0..3)
+                .map(|_| {
+                    let pool = pool.clone();
+                    giong::spawn(async move { pool.query_one(PID, &[]).await.map(drop) })
+                })
+                .collect();
+            let take = giong::spawn({
+                let pool = pool.clone();
+                async move { pool.get().await.map(drop) }
+            });
+            until(|| pool.stats().waiting == 4).await;
+            let query = pool.query_one(PID, &[]);
+            assert!(timeout(Duration::from_millis(50), query).await.is_err());
+            let stats = pool.stats();
+            assert_eq!((stats.in_flight, stats.waiting), (2 * limit, 4));
+
+            // The answers free the connections. Nobody holds them, and the
+            // tasks that wait hear of it all the same.
+            drop(locker);
+            for t in waiting {
+                t.await.unwrap().unwrap();
+            }
+            take.await.unwrap().unwrap();
+            assert_eq!(pool.stats().timeouts, 0);
+        }
+    });
+}
+
 /// A task that was called for room and gives up before it takes it passes
 /// the call on: nothing else would, with no statement left to end.
 #[test]
@@ -877,6 +1366,135 @@ fn a_task_that_gives_up_when_called_calls_the_next() {
         drop(second);
         let third = timeout(Duration::from_secs(20), third).await;
         assert_eq!(third.expect("it was called").unwrap().unwrap(), 1);
+    });
+}
+
+/// Polls each future once, in order; none may be ready.
+async fn wait_in_turn(waiting: &mut [&mut Pending<'_>]) {
+    poll_fn(|cx| {
+        for f in waiting.iter_mut() {
+            assert!(f.as_mut().poll(cx).is_pending());
+        }
+        Poll::Ready(())
+    })
+    .await;
+}
+
+type Pending<'a> = Pin<Box<dyn Future<Output = Result<u64, giong_postgres::Error>> + 'a>>;
+
+fn select(pool: &Pool) -> Pending<'_> {
+    Box::pin(pool.execute("SELECT 1", &[]))
+}
+
+fn pause(pool: &Pool) -> Pending<'_> {
+    Box::pin(pool.execute("SELECT pg_sleep(0.3)", &[]))
+}
+
+/// Between a call for room and the look of the task that was called, the
+/// room is free, and another may look first: one that has not waited, or one
+/// woken for something else. It is not theirs.
+#[test]
+fn room_goes_to_the_task_that_was_called_for_it() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).max_pipeline(1);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        let (mut first, mut second, mut third) = (pause(&pool), select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut first, &mut second, &mut third]).await;
+        first.await.unwrap();
+        let mut newcomer = select(&pool);
+        wait_in_turn(&mut [&mut newcomer, &mut third]).await;
+        assert_eq!(pool.stats().in_flight, 0);
+        wait_in_turn(&mut [&mut second]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (1, 2));
+        for f in [second, third, newcomer] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
+    });
+}
+
+/// Statements whose tasks gave up still run on the server, so they count.
+/// When they are all answered there is room for several at once: as many are
+/// called, not one after the other.
+#[test]
+fn statements_given_up_take_room_until_they_are_answered() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).max_pipeline(4);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        pause(&pool).await.unwrap();
+        let mut given_up = [pause(&pool), pause(&pool), pause(&pool), pause(&pool)];
+        for f in &mut given_up {
+            wait_in_turn(&mut [f]).await;
+        }
+        drop(given_up);
+        let (mut a, mut b) = (select(&pool), select(&pool));
+        let (mut c, mut d) = (select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut a, &mut b, &mut c, &mut d]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (4, 4));
+        while pool.stats().in_flight > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        wait_in_turn(&mut [&mut a]).await;
+        // The last one looks before the two ahead of it.
+        wait_in_turn(&mut [&mut d]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (2, 2));
+        for f in [a, b, c, d] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
+    });
+}
+
+/// The answers to statements that were given up are announced to the task
+/// that has waited longest. When it gives up too, the next one takes over.
+#[test]
+fn the_next_task_waits_for_the_answers_nobody_wants() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1)
+            .max_pipeline(1)
+            .wait_timeout(Duration::from_secs(60));
+        // Prepared, so that the one given up has been sent.
+        pause(&pool).await.unwrap();
+        let (mut given_up, mut first) = (pause(&pool), select(&pool));
+        wait_in_turn(&mut [&mut given_up]).await;
+        drop(given_up);
+        wait_in_turn(&mut [&mut first]).await;
+        let next = giong::spawn({
+            let pool = pool.clone();
+            async move { pool.execute("SELECT 1", &[]).await }
+        });
+        while pool.stats().waiting < 2 {
+            giong::yield_now().await;
+        }
+        drop(first);
+        let next = timeout(Duration::from_secs(20), next).await;
+        assert_eq!(next.expect("it was called").unwrap().unwrap(), 1);
+    });
+}
+
+/// Room for a connection is room as well: while one task opens a connection
+/// the next opens another, if the pool may have two more.
+#[test]
+fn waiting_tasks_open_connections_side_by_side() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 3).max_pipeline(1);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        let mut busy = pause(&pool);
+        wait_in_turn(&mut [&mut busy]).await;
+        let leases = [pool.get().await.unwrap(), pool.get().await.unwrap()];
+        for lease in &leases {
+            // A broken connection does not come back.
+            let end = "SELECT pg_terminate_backend(pg_backend_pid())";
+            lease.execute(end, &[]).await.unwrap_err();
+        }
+        let (mut first, mut second) = (select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut first]).await;
+        drop(leases);
+        wait_in_turn(&mut [&mut second]).await;
+        assert_eq!(pool.stats().connecting, 0);
+        wait_in_turn(&mut [&mut first, &mut second]).await;
+        assert_eq!(pool.stats().connecting, 2);
+        for f in [first, second, busy] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
     });
 }
 
@@ -912,10 +1530,70 @@ fn a_connection_too_old_makes_way_for_a_waiting_task() {
     });
 }
 
+/// A connection that comes back calls as many of the waiting statements as it
+/// has room for. With a small limit thousands may wait, and if all of them
+/// looked each time, they would do little else.
+#[test]
+fn a_connection_that_comes_back_does_not_wake_all_who_wait() {
+    const N: usize = 1000;
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 2)
+            .max_pipeline(1)
+            .wait_timeout(Duration::from_secs(60));
+        let held = [pool.get().await.unwrap(), pool.get().await.unwrap()];
+        let polls = Rc::new(Cell::new(0));
+        let waiting: Vec<_> = (0..N)
+            .map(|_| {
+                let (pool, polls) = (pool.clone(), polls.clone());
+                giong::spawn(async move {
+                    let mut query = std::pin::pin!(pool.batch_execute("SELECT 1"));
+                    poll_fn(|cx| {
+                        polls.set(polls.get() + 1);
+                        query.as_mut().poll(cx)
+                    })
+                    .await
+                })
+            })
+            .collect();
+        until(|| pool.stats().waiting == N).await;
+        drop(held);
+        let mut returned = 0;
+        while pool.stats().waiting > 0 {
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute("SELECT 1").await.unwrap();
+            returned += 1;
+        }
+        for t in waiting {
+            t.await.unwrap().unwrap();
+        }
+        // It looks, is called, and gets its answer; now and then somebody
+        // else was faster.
+        let polls = polls.get();
+        assert!(polls < 10 * N, "{polls} polls, {returned} returned");
+    });
+}
+
 /// Tasks that give up at any moment, beside others and `get`, never leave
-/// one waiting for room that is there.
+/// one waiting for room that is there: whatever a connection from `get` comes
+/// back with, and when connections get too old.
 #[test]
 fn no_task_waits_for_room_that_is_there() {
+    // How a task uses the connection that it took.
+    async fn use_it(conn: &mut PooledClient, how: u64, busy: Duration) {
+        match how {
+            0 => sleep(busy).await,
+            1 => conn.batch_execute("BEGIN").await.unwrap(),
+            2 => {
+                let tx = conn.transaction().await.unwrap();
+                tx.execute("SELECT 1", &[]).await.unwrap();
+            }
+            3 => {
+                let slow = conn.batch_execute("SELECT pg_sleep(0.004)");
+                let _ = timeout(Duration::from_millis(1), slow).await;
+            }
+            _ => conn.batch_execute("SELECT 1").await.unwrap(),
+        }
+    }
     run(|s| async move {
         let mut x = 0x9E37_79B9_7F4A_7C15_u64;
         let mut below = move |n: u64| {
@@ -924,22 +1602,24 @@ fn no_task_waits_for_room_that_is_there() {
             x ^= x << 17;
             x % n
         };
-        for round in 0..30 {
+        for round in 0..60 {
+            let life = Duration::from_millis([30 * 60 * 1000, 40][round / 6 % 2]);
             let pool = Pool::new(s.local(), 1 + round % 3)
                 .max_pipeline(1 + round % 2)
+                .max_lifetime(life)
                 .wait_timeout(Duration::from_secs(20));
             let started = Instant::now();
             let tasks: Vec<_> = (0..40)
                 .map(|_| {
                     let (pool, start) = (pool.clone(), Duration::from_millis(below(6)));
                     let (kind, busy, limit) = (below(10), below(4), below(12));
+                    let how = below(5);
                     giong::spawn(async move {
                         sleep(start).await;
                         let work = async {
-                            if kind == 0 {
-                                let conn = pool.get().await?;
-                                sleep(Duration::from_millis(busy)).await;
-                                drop(conn);
+                            if kind % 3 == 0 {
+                                let mut conn = pool.get().await?;
+                                use_it(&mut conn, how, Duration::from_millis(busy)).await;
                             } else {
                                 let secs = busy as f64 / 1000.0;
                                 pool.query_one("SELECT pg_sleep($1)", &[&secs]).await?;
@@ -1473,16 +2153,22 @@ fn a_migration_locking_two_tables_is_not_rolled_back_by_a_batch() {
     }
 }
 
-/// A local port nothing listens on.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// A local port that refuses connections, bound to the socket returned with
+/// it. A port only let go would be handed to the next test that binds one,
+/// and its server would answer.
+fn closed_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = sock.local_addr().unwrap().as_socket().unwrap().port();
+    (sock, port)
 }
 
 #[test]
 fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
     run(|s| async move {
-        let port = closed_port();
+        let (_closed, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let calls = Rc::new(Cell::new(0u64));
         let end = Instant::now() + Duration::from_millis(300);
@@ -1519,7 +2205,7 @@ fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
 #[test]
 fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
     run(|s| async move {
-        let port = closed_port();
+        let (_closed, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let mut calls = 0u64;
         // Windows tries a refused connect twice more, half a second apart:
@@ -1535,12 +2221,11 @@ fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
         }
         // Each call used to make an attempt of its own. Pauses of 10 ms
         // doubling (less up to half) allow at most 8 in 400 ms (and fewer
-        // still on Windows, where each attempt also takes 2 s).
-        // Fewer calls fit on Windows, where each attempt takes 2 s.
-        let min_calls = if cfg!(windows) { 20 } else { 100 };
+        // still on Windows, where each attempt also takes 2 s). How many calls
+        // fit is up to the machine: a busy one had time for 49.
         let attempts = pool.stats().connect_errors;
         assert!(
-            (2..=8).contains(&attempts) && calls >= min_calls,
+            (2..=8).contains(&attempts) && calls >= 3 * attempts,
             "{attempts} connect attempts for {calls} calls"
         );
         // A pause ends: the next call tries again (and only one does).
