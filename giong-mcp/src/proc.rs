@@ -1,14 +1,13 @@
 //! The process as the system sees it: from `/proc/self` on Linux, from
 //! `proc_pidinfo` on macOS, from the process's own counters on Windows.
 
-#[cfg(target_os = "linux")]
-use std::fs;
-
 use giong_json::{json, Value};
 
+use crate::limits::Read;
+
 #[cfg(target_os = "linux")]
-pub(crate) fn process() -> Value {
-    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+pub(crate) fn process(read: Read) -> Value {
+    let status = read("/proc/self/status".as_ref()).unwrap_or_default();
     let field = |name: &str| -> Option<u64> {
         status
             .lines()
@@ -16,22 +15,19 @@ pub(crate) fn process() -> Value {
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|v| v.parse().ok())
     };
-    let open_fds = fs::read_dir("/proc/self/fd").map(|d| d.count()).ok();
-    let fd_limit = fs::read_to_string("/proc/self/limits")
-        .ok()
-        .and_then(|limits| {
-            limits
-                .lines()
-                .find(|l| l.starts_with("Max open files"))
-                .and_then(|l| l.split_whitespace().nth(3))
-                .and_then(|v| v.parse::<u64>().ok())
-        });
+    let fd_limit = read("/proc/self/limits".as_ref()).ok().and_then(|limits| {
+        limits
+            .lines()
+            .find(|l| l.starts_with("Max open files"))
+            .and_then(|l| l.split_whitespace().nth(3))
+            .and_then(|v| v.parse::<u64>().ok())
+    });
     json!({
         "pid": std::process::id(),
-        "uptime_s": uptime_secs(),
+        "uptime_s": uptime_secs(read),
         "rss_bytes": field("VmRSS:").map(|kb| kb * 1024),
         "threads": field("Threads:"),
-        "open_fds": open_fds,
+        "open_fds": giong::observe::open_fds(),
         "fd_limit": fd_limit,
     })
 }
@@ -39,12 +35,12 @@ pub(crate) fn process() -> Value {
 /// Seconds since the process started: its start time in clock ticks after
 /// boot (`/proc/self/stat`, field 22) against the time since boot.
 #[cfg(target_os = "linux")]
-fn uptime_secs() -> Option<f64> {
-    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+fn uptime_secs(read: Read) -> Option<f64> {
+    let stat = read("/proc/self/stat".as_ref()).ok()?;
     // The command name, field 2, is in parentheses and may contain spaces.
     let after = &stat[stat.rfind(')')? + 1..];
     let start_ticks: f64 = after.split_whitespace().nth(19)?.parse().ok()?;
-    let since_boot: f64 = fs::read_to_string("/proc/uptime")
+    let since_boot: f64 = read("/proc/uptime".as_ref())
         .ok()?
         .split_whitespace()
         .next()?
@@ -78,7 +74,7 @@ fn pidinfo<T>(flavor: libc::c_int) -> Option<T> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn process() -> Value {
+pub(crate) fn process(_: Read) -> Value {
     let task = pidinfo::<libc::proc_taskinfo>(libc::PROC_PIDTASKINFO);
     // The directory lists this process's descriptors, the one that reads
     // the directory among them, as on Linux.
@@ -121,7 +117,7 @@ fn uptime_secs() -> Option<f64> {
 /// threads and the rest), and `fd_limit` is `null`: Windows sets no limit a
 /// process can reach in practice (16 million handles).
 #[cfg(windows)]
-pub(crate) fn process() -> Value {
+pub(crate) fn process(_: Read) -> Value {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -218,7 +214,7 @@ fn uptime_secs() -> Option<f64> {
 mod tests {
     #[test]
     fn reads_this_process() {
-        let p = super::process();
+        let p = super::process(&giong::observe::read_file);
         assert_eq!(p["pid"], std::process::id());
         assert!(p["rss_bytes"].as_u64().unwrap() > 0);
         assert!(p["threads"].as_u64().unwrap() >= 1);

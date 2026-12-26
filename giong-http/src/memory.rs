@@ -25,7 +25,7 @@
 //! what it is then. The files are opened once, when the first server starts,
 //! and kept, so a sandbox sealed after that does not hide them; one sealed
 //! before keeps them open for a server that starts later
-//! ([`giong::observe::memory_file`]).
+//! ([`giong::observe::open_file`]).
 //!
 //! macOS has no cgroups: what is left there is what the machine has, its
 //! free and inactive pages (the kernel's `host_statistics64`), the figure
@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use giong::observe::memory_file;
+use giong::observe::open_file;
 
 /// The smallest default reserve.
 const MIN_RESERVE: u64 = 16 << 20;
@@ -159,7 +159,7 @@ impl Limits {
             loop {
                 let limits: Vec<LimitFile> = files
                     .iter()
-                    .filter_map(|name| memory_file(&dir.join(name)).ok())
+                    .filter_map(|name| open_file(&dir.join(name)).ok())
                     .map(|file| LimitFile {
                         file,
                         last: AtomicU64::new(NONE),
@@ -327,8 +327,8 @@ impl Usage {
         };
         Some(Self {
             at,
-            usage: memory_file(&level.dir.join(usage)).ok()?,
-            stat: memory_file(&level.dir.join("memory.stat")).ok(),
+            usage: open_file(&level.dir.join(usage)).ok()?,
+            stat: open_file(&level.dir.join("memory.stat")).ok(),
         })
     }
 }
@@ -398,7 +398,7 @@ impl Watch {
             limits,
             usage: Usage::open(limits, at),
             #[cfg(target_os = "linux")]
-            meminfo: memory_file(Path::new("/proc/meminfo")).ok(),
+            meminfo: open_file(Path::new("/proc/meminfo")).ok(),
             buf: Vec::with_capacity(8 * 1024),
         }
     }
@@ -637,13 +637,13 @@ mod win {
 /// The whole of a small `/proc` file.
 fn read_text(path: &str) -> Option<String> {
     let mut text = Vec::new();
-    read_all(&memory_file(Path::new(path)).ok()?, &mut text).ok()?;
+    read_all(&open_file(Path::new(path)).ok()?, &mut text).ok()?;
     String::from_utf8(text).ok()
 }
 
 /// The whole of a small file kept open (a cgroup or `/proc` file, which
 /// is generated on each read from offset 0). If workers share it (see
-/// [`memory_file`]), the last read, which finds the end, can get the end of a
+/// [`open_file`]), the last read, which finds the end, can get the end of a
 /// longer text made for another worker since: go by the first lines.
 fn read_all<'a>(file: &File, buf: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
     buf.clear();

@@ -112,7 +112,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{Code, Error};
@@ -399,9 +399,60 @@ fn sealed_lines() -> Vec<LayerReport> {
 }
 
 /// `true` once [`seal`] has run in this process.
-#[cfg(feature = "unstable-grants")]
-pub(crate) fn is_sealed() -> bool {
+fn is_sealed() -> bool {
     !SEALED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Set by the seal that takes away the right to open files, before it does:
+/// who is refused a file then always finds it set.
+static FILES_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// `true` once a [`seal`] with [`FileAccess::None`] has taken (or is about to
+/// take) away the right to open files, other than those of an effect
+/// manifest. For this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn cannot_open_files() -> bool {
+    FILES_CLOSED.load(Ordering::Acquire)
+}
+
+/// Whether a seal of `sandbox` takes away the right to open files.
+fn closes_files(sandbox: &Sandbox) -> bool {
+    cfg!(target_os = "linux")
+        && sandbox.mode != Mode::Audit
+        && baseline(sandbox) == FileAccess::None
+}
+
+/// What [`before_seal`] was given.
+type Asked = Vec<fn()>;
+
+/// `None` once a seal has called it.
+static BEFORE_SEAL: Mutex<Option<Asked>> = Mutex::new(Some(Asked::new()));
+
+/// Has [`seal`] call `f`, once, before it takes away the right to open files:
+/// for what is read from files only when it is needed, which can be after the
+/// seal. When it has called what it was given already, `f` is called here,
+/// where it may open files no more ([`cannot_open_files`]). `f` runs on a
+/// worker, so it must be quick; it must not panic nor call this function. For
+/// this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn before_seal(f: fn()) {
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(asked) = &mut *asked {
+        return asked.push(f);
+    }
+    drop(asked);
+    f();
+}
+
+/// Opens and reads what is asked for later, before a seal of `sandbox` takes
+/// away the right to. Two seals at once: neither goes on before it is done.
+fn keep_files(sandbox: &Sandbox) {
+    if !closes_files(sandbox) || is_sealed() {
+        return;
+    }
+    crate::observe::keep_files();
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    asked.take().into_iter().flatten().for_each(|f| f());
 }
 
 /// Seals the current runtime's process: applies the sandbox's last layers
@@ -422,11 +473,16 @@ pub(crate) fn is_sealed() -> bool {
 /// because LeakSanitizer attaches to the process with `ptrace`; run sealed
 /// processes with `ASAN_OPTIONS=detect_leaks=0`.
 ///
-/// What says how much memory is left (`/proc/meminfo` and the memory limits
-/// and use of the process's cgroups) is opened before the layers are applied
-/// and stays open for reading, so that a server started after the seal still
-/// refuses new connections when memory runs out (giong-http's
-/// `Server::min_free_memory`).
+/// With [`FileAccess::None`] the process can open no file from then on, so
+/// the seal first sees to what giong's crates read later:
+///
+/// * What says how much memory is left (`/proc/meminfo` and the memory limits
+///   and use of the process's cgroups) stays open for reading, so that a
+///   server started after the seal still refuses new connections when memory
+///   runs out (giong-http's `Server::min_free_memory`). So do the process's
+///   figures in [`metrics`](crate::metrics).
+/// * giong-mcp's figures and limits stay readable for a server started before
+///   the seal.
 ///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.
@@ -449,9 +505,9 @@ pub(crate) fn is_sealed() -> bool {
 /// Returns the current worker's [`report`], with the new layers.
 ///
 /// Cancel safe in that dropping the future leaves nothing half done that
-/// matters: the layers are applied at its first poll, whole or not at all,
-/// and stay; a dropped proof is simply not reported (the next call proves
-/// again).
+/// matters: the layers are applied in one step, whole or not at all, and
+/// stay. Dropped before that step, it leaves the process unsealed; dropped
+/// after, its proof is simply not reported (the next call proves again).
 ///
 /// ```no_run
 /// use giong::sandbox::{FileAccess, Network, Sandbox};
@@ -491,7 +547,7 @@ pub async fn seal() -> io::Result<Report> {
     if sandbox.network == Network::Connect {
         warm_resolvers().await;
     }
-    crate::observe::keep_files();
+    keep_files(&sandbox);
     seal_layers(&sandbox);
     let proof = prove(&sandbox).await;
     {
@@ -555,7 +611,14 @@ fn seal_layers(sandbox: &Sandbox) {
         return;
     }
     #[cfg(target_os = "linux")]
-    lines.extend(seal::apply(sandbox));
+    {
+        FILES_CLOSED.store(closes_files(sandbox), Ordering::Release);
+        lines.extend(seal::apply(sandbox));
+        // Neither layer, with Sandbox::best_effort: files stay open to it.
+        if lines.iter().all(|l| l.state != LayerState::Applied) {
+            FILES_CLOSED.store(false, Ordering::Release);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = sandbox;
