@@ -182,10 +182,8 @@ impl<J: Journal> Run<J> {
                 })
             })
             .await;
+        // The only error a step returns is that it failed.
         sent.map_err(|e| {
-            if e.code() != Code::DurableStep {
-                return e;
-            }
             Error::new(
                 Code::DurableRequest,
                 e.message(),
@@ -201,6 +199,26 @@ impl<J: Journal> Run<J> {
 mod tests {
     use super::*;
     use crate::value::sealed::Value;
+
+    #[test]
+    fn a_header_is_found_whatever_its_case_and_a_2xx_is_a_success() {
+        let mut r = HttpResponse {
+            status: 200,
+            headers: vec![("location".to_owned(), b"/a".to_vec())],
+            body: Vec::new(),
+        };
+        assert_eq!(r.header("Location"), Some("/a"));
+        for (status, success) in [(199, false), (200, true), (299, true), (300, false)] {
+            r.status = status;
+            assert_eq!(r.is_success(), success, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_may_answer_later_is_asked_again() {
+        let passing: Vec<u16> = (100..600).filter(|&s| is_passing(s)).collect();
+        assert_eq!(passing, [408, 425, 429, 500, 502, 503, 504]);
+    }
 
     #[test]
     fn responses_come_back_and_cut_ones_are_refused() {
@@ -219,5 +237,8 @@ mod tests {
             let e = HttpResponse::decode(&b[..cut]).unwrap_err();
             assert_eq!(e.code(), Code::DurableDecode, "{cut}");
         }
+        // Nor is a value of another type a response, whatever it holds.
+        b[0] = HTTP + 1;
+        HttpResponse::decode(&b).unwrap_err();
     }
 }
