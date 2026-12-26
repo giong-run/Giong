@@ -316,7 +316,7 @@ impl Warm {
                 );
                 words.push("--no-run".into());
                 env = super::test::env_from_dotenv(&self.settings).0;
-                env.extend(super::test::as_giong_dev_builds(&self.root, &[]));
+                env.extend(super::test::as_giong_dev_builds(&self.root, false, &[]));
             }
         }
         let cargo = crate::project::cargo().get_program().to_os_string();
