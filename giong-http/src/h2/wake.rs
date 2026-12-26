@@ -83,18 +83,29 @@ impl Wakers {
         queue.slots.shrink_to_fit();
     }
 
+    /// Moves the queued slots into `into`, each about to be polled.
+    ///
+    /// The flag is cleared with a swap, not a store: a waker on another
+    /// thread that still sees `true` leaves without queueing the slot and
+    /// relies on the coming poll to see what it published, which only
+    /// reading its `true` guarantees (as for a task's own flag in the
+    /// runtime, `RunFlag::begin_poll`).
+    fn unqueue(&self, queue: &mut Queue, into: &mut Vec<usize>) {
+        for &slot in &queue.slots {
+            if let Some((inner, _)) = self.slots.get(slot) {
+                inner.queued.swap(false, Ordering::AcqRel);
+            }
+        }
+        into.append(&mut queue.slots);
+    }
+
     /// Moves the woken slots into `into`, without registering anything.
     pub(crate) fn drain(&self, into: &mut Vec<usize>) -> bool {
         let mut queue = self.ready.lock();
         if queue.slots.is_empty() {
             return false;
         }
-        for &slot in &queue.slots {
-            if let Some((inner, _)) = self.slots.get(slot) {
-                inner.queued.store(false, Ordering::Release);
-            }
-        }
-        into.append(&mut queue.slots);
+        self.unqueue(&mut queue, into);
         true
     }
 
@@ -109,12 +120,7 @@ impl Wakers {
             }
             return false;
         }
-        for &slot in &queue.slots {
-            if let Some((inner, _)) = self.slots.get(slot) {
-                inner.queued.store(false, Ordering::Release);
-            }
-        }
-        into.append(&mut queue.slots);
+        self.unqueue(&mut queue, into);
         true
     }
 }

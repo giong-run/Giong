@@ -312,7 +312,7 @@ impl Future for Acquire<'_> {
             let list = lock(&sem.waiters);
             // Finished between the load and the lock: the lock orders us
             // after the side that finished it.
-            match this.node.state.load(Ordering::Acquire) {
+            let old = match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
                     this.queued = false;
                     return Poll::Ready(Ok(()));
@@ -323,8 +323,9 @@ impl Future for Acquire<'_> {
                 }
                 // SAFETY: still linked, and we hold the lock.
                 _ => unsafe { this.node.set_waker(cx.waker()) },
-            }
+            };
             drop(list);
+            drop(old);
             return Poll::Pending;
         }
         if this.need == 0 {

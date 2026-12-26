@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ends a long CI step before its job's time limit does, and says what hung.
 
-    scripts/ci-watch.py --job-minutes N [--margin SECONDS] -- CMD...
+    scripts/ci-watch.py --job-minutes N [--margin SECONDS] [--hung SECONDS] -- CMD...
 
 A job that GitHub cancels at `timeout-minutes` can lose its whole log: on
 2026-12-13 two merge-queue jobs (issue #911) were cancelled at their limit,
@@ -28,12 +28,22 @@ then kills the session, names what survived SIGKILL, and exits with 124. It
 never waits for a process it cannot kill and never leaves the step's output
 pipe to one: CMD writes into a pipe of this script's.
 
+A test that hangs does not wait for the limit. libtest says once that a test "has been
+running for over 60 seconds"; when after that nothing is printed for HUNG seconds (default
+900) while its binary runs, the step ends there, with the same report, and each test that
+hung is named on a line of its own, `ci-watch: hung test: NAME`, which scripts/ci-gate.py
+reads. On 2026-12-25 one such test held the merge queue for 41 minutes, with the other 96
+jobs done. In the 456 logs of six good queue runs the longest such silence was 389 s, a
+test of giong-flate under ThreadSanitizer. Silence alone says nothing: a build is silent
+for up to 29 minutes.
+
 Without `GIONG_JOB_STARTED` (a developer's machine) it runs CMD in its place
 and changes nothing.
 """
 
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +52,11 @@ import threading
 import time
 
 MARGIN = 180
+HUNG = 900
+# libtest's one line about a slow test. Under --quiet it follows the dots.
+SLOW_TEST = re.compile(rb"test (\S+)(?: - should panic)? has been running for over \d+ seconds")
+# What scripts/side-by-side.py says every minute while a binary runs: no sign of life.
+HEARTBEAT = b"side-by-side: still running: "
 # Programs whose threads say nothing about a hang: the tree names them.
 TOOLS = {
     "bash", "sh", "dash", "busybox", "cargo", "rustc", "rustdoc", "python3", "python",
@@ -267,11 +282,54 @@ def candidates(table, pids):
     return [pid for _, _, pid in sorted(found)[:MAX_PROCESSES]]
 
 
-def report(session, elapsed, left, command):
+class Progress:
+    """Reads the step's output for tests that hang."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.last = now()
+        self.slow = []  # announced as slow, by a test binary that has not ended
+        self.rest = b""  # a line that has not ended
+
+    def feed(self, data):
+        lines = (self.rest + data).split(b"\n")
+        self.rest = lines.pop()[-4096:]
+        # A dot comes without the end of its line.
+        alive = self.rest and not HEARTBEAT.startswith(self.rest[:len(HEARTBEAT)])
+        for line in lines:
+            m = SLOW_TEST.search(line)
+            name = m.group(1).decode("utf-8", "replace") if m else None
+            if line.startswith(HEARTBEAT) or name in self.slow:
+                continue
+            if name:
+                self.slow.append(name)
+            elif line.startswith(b"test result:"):
+                self.slow.clear()
+            alive = True
+        if alive:
+            self.last = self.now()
+
+    def silent(self):
+        """For how many seconds nothing came while a slow test runs; 0 without one."""
+        return self.now() - self.last if self.slow else 0
+
+    def hung(self, pids):
+        """The announced tests that still run: under --quiet nothing says that one ended.
+        libtest gives a test's thread its name, of which Linux keeps 15 characters."""
+        threads = set()
+        for pid in pids:
+            try:
+                for task in os.listdir(f"/proc/{pid}/task"):
+                    threads.add(read(f"/proc/{pid}/task/{task}/comm"))
+            except OSError:
+                pass
+        return [name for name in self.slow if name[:15] in threads] or list(self.slow)
+
+
+def report(session, elapsed, why, command):
     say()
     say("=" * 78)
-    say(f"ci-watch: `{command}` is still running after {elapsed // 60} min {elapsed % 60} s, "
-        f"{left} s before the job's time limit.")
+    say(f"ci-watch: `{command}` is still running after {elapsed // 60} min {elapsed % 60} s, {why}.")
     say("ci-watch: ending it here, so that this log is kept. What was running:")
     say("=" * 78)
     table = processes()
@@ -331,8 +389,9 @@ def end_session(session):
     return members()
 
 
-def watch(command, deadline):
+def watch(command, deadline, hung_after):
     began = time.monotonic()
+    progress = Progress()
     child = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     )
@@ -347,6 +406,7 @@ def watch(command, deadline):
                 return
             out.write(data)
             out.flush()
+            progress.feed(data)
 
     copier = threading.Thread(target=copy, daemon=True)
     copier.start()
@@ -370,15 +430,21 @@ def watch(command, deadline):
             copier.join(5)
             sys.stdout.flush()
             os._exit(status if status >= 0 else 128 - status)
-        if time.time() >= deadline:
+        silent = progress.silent()
+        if time.time() >= deadline or silent >= hung_after:
             break
 
     elapsed = int(time.monotonic() - began)
     left = int(deadline - time.time()) + MARGIN
+    hung = progress.hung(started_since(processes(), session, elapsed))
+    if silent >= hung_after:
+        why = f"{int(silent)} s after its last output, with a test that does not end"
+    else:
+        why = f"{left} s before the job's time limit"
     name = " ".join(" ".join(command).split())
     if len(name) > 200:
         name = name[:197] + "..."
-    report(session, elapsed, left, name)
+    report(session, elapsed, why, name)
     alive = end_session(session)
     if alive:
         say("ci-watch: these did not end at SIGKILL (stuck in the kernel, or not this user's):")
@@ -389,9 +455,11 @@ def watch(command, deadline):
     else:
         say("ci-watch: every process of the step ended when killed.")
     copier.join(2)
+    for test in hung:
+        say(f"ci-watch: hung test: {test}")
     if os.environ.get("GITHUB_ACTIONS"):
         say(f"::error title=step ended before the job's time limit::`{name}` was still running "
-            f"after {elapsed // 60} min; what was running is at the end of this step's log.")
+            f"after {elapsed // 60} min{', hung in ' + ', '.join(hung) if hung else ''}; what was running is at the end of this step's log.")
     sys.stdout.flush()
     os._exit(124)
 
@@ -402,10 +470,13 @@ def main(argv):
         return 0
     minutes = None
     margin = MARGIN
+    hung = HUNG
     args = argv[1:]
-    while len(args) >= 2 and args[0] in ("--job-minutes", "--margin"):
+    while len(args) >= 2 and args[0] in ("--job-minutes", "--margin", "--hung"):
         if args[0] == "--job-minutes":
             minutes = int(args[1])
+        elif args[0] == "--hung":
+            hung = int(args[1])
         else:
             margin = int(args[1])
         args = args[2:]
@@ -418,7 +489,7 @@ def main(argv):
     if not started:
         os.execvp(args[0], args)
     globals()["MARGIN"] = margin
-    watch(args, int(started) + 60 * minutes - margin)
+    watch(args, int(started) + 60 * minutes - margin, hung)
     return 0
 
 

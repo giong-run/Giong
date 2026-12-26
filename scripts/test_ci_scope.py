@@ -46,6 +46,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(self.plan([], event="merge_group"), "full")
         self.assertEqual(self.plan([], event="workflow_dispatch"), "full")
         self.assertEqual(self.plan([], event="push"), "full")
+        self.assertEqual(self.plan([], event="schedule"), "full")
 
     def test_verus_runs_for_a_proof_and_in_the_queue(self):
         on = lambda files, event="pull_request", draft=False: scope.runs_verus(

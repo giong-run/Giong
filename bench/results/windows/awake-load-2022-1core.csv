@@ -1,0 +1,1729 @@
+machine,cpu,workload,runtime,ops_per_s,cycles,kernel_ns,user_ns,p50_us,p99_us
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,84689,28745,10879,922,3045.5,3949.1
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,77163,31560,11134,1822,3284.1,4043.6
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,87766,27735,9965,1424,2869.8,3960.0
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,92123,26487,9325,1526,2769.5,3396.2
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,78289,31186,11768,997,3259.1,4304.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,70620,34571,11278,2875,3186.2,6178.2
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,66276,36201,11783,3064,3596.1,8066.8
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,44278,49908,15876,4586,5049.4,12393.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,138482,17627,5626,1592,1834.0,2106.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,122060,19995,7071,1116,2078.3,2363.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,132603,18308,6557,874,1840.4,2990.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,132091,18180,6168,1407,1857.2,2686.8
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,94123,25858,9425,1216,2703.9,3070.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130598,18620,5523,2142,1945.0,2261.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,116599,20849,6496,2084,2166.7,2598.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,69023,35274,8912,5596,3547.2,5723.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,75555,32145,11371,1654,205.6,417.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69147,35222,11295,3163,230.3,344.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,76324,31860,11258,1842,204.7,364.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,74025,32907,11395,2110,215.1,314.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74682,32688,12342,1046,211.1,304.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,58351,41739,13117,4015,268.5,409.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50553,48252,13907,5872,313.2,432.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43151,56480,17009,6152,367.5,750.6
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96847,25110,8547,1774,2613.1,3384.3
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,110523,22027,8053,989,2330.4,3207.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113000,21513,7189,1659,2248.2,2928.2
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,85705,28410,10203,1458,2960.3,4898.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,87024,28013,9873,1436,2909.0,3778.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75488,32318,10759,2483,3347.6,3934.1
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,52976,46050,12679,6487,4834.8,5835.7
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,102879,23650,8351,1366,2458.0,3652.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128709,18914,6240,1533,1966.7,2338.7
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142168,17178,5516,1561,1787.5,2031.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138739,17578,6186,1031,1829.4,2133.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98136,24831,9335,862,2568.9,3843.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130635,18657,6039,1618,1936.9,2359.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117590,20732,7315,1199,2158.8,2466.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,61300,36254,10778,4512,3375.1,13957.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141286,17267,6257,821,1798.2,2141.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71565,34115,10475,3492,222.3,307.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,75775,32025,11335,1855,206.1,375.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,72195,33614,11466,2380,214.6,531.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74055,32910,11810,1687,211.8,306.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,60958,39993,12809,3587,257.3,387.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50310,48447,13348,6519,313.8,438.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43153,56469,17009,6152,368.3,573.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,77762,31339,9237,3414,203.0,294.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103824,23500,8419,1052,2450.7,2950.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111176,21931,7726,1264,2284.7,3257.3
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,80233,30406,11097,1363,3116.8,5311.2
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89942,27070,9203,1910,2807.3,3696.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,66549,36026,12677,2113,3355.3,6707.6
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,52725,46213,13629,5333,4893.4,5914.6
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,105664,23083,8424,1034,2446.9,2945.3
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,97681,24973,8468,1758,2614.8,3148.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,140802,17333,6008,1102,1800.0,2060.5
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,137989,17647,6048,1210,1829.8,2215.8
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,96731,24900,9447,886,2549.9,3848.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130637,18649,5743,1914,1955.4,2240.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117737,20673,5577,2915,2155.6,2495.5
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74112,32477,9213,4075,3334.5,4122.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,139037,17421,5639,1566,1790.9,3317.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127516,19138,5916,1934,1976.4,2409.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,76668,31785,10596,2445,206.2,301.2
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,73933,32996,10982,2534,215.9,283.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74277,32815,11146,2313,211.3,306.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,57444,42486,10604,6798,276.3,375.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50585,48251,14513,5250,312.8,433.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43826,55710,14610,8196,362.9,560.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,77533,31471,7657,5239,204.0,283.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70844,34442,12128,1985,229.5,296.0
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112968,21581,6774,2074,2273.3,2850.1
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,78682,30945,12108,595,3424.8,4315.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89425,27264,10129,1048,2861.8,3473.6
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77681,31391,11865,1006,3273.4,3855.4
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,52854,46148,13301,5616,4872.3,5708.7
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,102481,23785,8382,1524,2481.4,2894.2
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,94576,25809,9085,1487,2622.6,5490.0
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104410,23253,7929,1646,2461.2,3047.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139212,17509,6062,1130,1825.2,2160.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98981,24601,8624,1189,2536.3,2958.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,131653,18490,5473,2122,1937.0,2234.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118236,20577,6134,2331,2138.4,2548.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75747,32167,9203,3994,3328.5,3768.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141707,17193,5957,1111,1790.4,2081.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127928,19049,6725,1140,1983.7,2251.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141155,17262,5634,1461,1797.6,2140.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,72358,33673,11442,2375,218.9,396.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74082,32890,11597,1898,212.3,480.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,56686,42950,12951,4684,278.0,408.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50413,48365,15803,4028,313.3,424.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43234,56402,17703,5419,366.7,566.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,76564,31790,9791,3060,204.7,341.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69137,35311,11072,3389,231.6,303.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77184,31564,11335,1619,204.6,301.1
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,86124,28272,10702,907,2967.2,3611.6
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,90305,26992,8991,2075,2811.1,3362.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76247,31988,10650,2458,3335.3,3925.8
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,48882,49817,15978,4474,5303.5,6249.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,105931,22991,7961,1474,2428.8,3119.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96175,25311,7792,2597,2625.2,3268.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103739,23485,8429,1204,2469.0,3113.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113760,21421,7689,1098,2228.6,2891.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,95961,25381,9065,1360,2546.4,4116.7
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,125833,19174,5686,2205,1981.9,2838.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118163,20633,6412,2057,2146.2,2464.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75231,32445,8997,4294,3351.7,3775.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142694,17113,5913,1102,1781.1,2039.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127638,19132,6927,908,1983.8,2250.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,139361,17511,5520,1666,1811.7,2351.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138330,17593,6517,724,1825.8,2169.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73104,33406,12390,1495,214.2,330.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,58771,41505,12491,4518,267.9,365.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,49712,49017,16650,3456,315.3,456.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43093,56605,15587,7612,368.3,565.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,77202,31518,10927,1821,203.9,335.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70924,34391,12554,1542,228.1,332.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,76803,31715,10979,2033,205.2,314.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,76700,31795,10793,2240,204.4,286.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,86878,27973,9708,1798,2893.3,3985.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76278,31930,11470,1639,3320.6,4036.3
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,49646,49105,15416,4719,5145.8,6564.4
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,104346,23352,8527,1047,2475.6,3030.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96579,25098,8731,1617,2626.8,3329.1
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104904,23205,8485,1042,2444.6,3554.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,108378,22487,7494,1729,2363.7,3126.0
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,83432,29260,11046,936,3051.8,4025.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,131512,18511,5435,2174,1930.1,2291.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118149,20626,6889,1571,2146.6,2451.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74510,32734,8794,4606,3366.4,3931.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,139850,17448,6124,1038,1812.5,2085.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,126722,19221,6443,1469,1990.7,2429.5
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,140775,17317,5435,1672,1797.0,2098.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139717,17472,5683,1473,1819.9,2053.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98415,24761,9110,1063,2556.9,3066.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,55023,44305,13910,4258,285.5,408.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50746,48116,16007,3386,312.3,413.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43643,55935,15035,7876,367.4,552.2
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,76771,31700,9560,3458,205.5,318.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69106,35290,11526,2938,230.9,315.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77340,31414,11308,1615,202.8,298.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,73379,33256,11493,2128,216.8,314.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74570,32748,11941,1466,209.8,313.3
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75996,32097,10070,3083,3318.9,4372.4
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,45431,53644,16849,5158,5781.4,6702.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,101299,24093,8631,1079,2518.7,3135.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,94130,25911,9454,1161,2683.4,3800.3
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104400,23358,7629,1945,2458.5,3065.0
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,110934,22003,6758,2253,2297.8,2878.1
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,85196,28666,10264,1466,3023.3,3937.1
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,87535,27841,9280,2142,2873.9,3905.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,113463,21131,6609,2073,2165.5,3894.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,73841,33034,8462,5077,3400.3,3947.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141380,17220,5624,1458,1792.1,2087.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,125658,19163,6698,1155,1978.3,2609.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,139835,17370,5709,1453,1797.1,2974.8
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,136727,17719,5715,1510,1822.4,2800.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,97031,24917,8068,2241,2552.4,3451.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130742,18649,5835,1830,1932.7,2384.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50866,47988,14429,5219,310.4,440.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43389,56249,13318,9719,363.9,570.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,78201,31151,8987,3794,201.6,294.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70904,34369,11895,2203,226.6,298.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,78955,30884,9296,3165,200.0,268.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,76820,31776,10975,2032,205.3,288.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75143,32473,11432,1871,206.5,342.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,57596,42310,13015,4338,266.6,685.4
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,52585,46368,12474,6534,4835.9,6312.4
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,102771,23718,8057,1672,2480.4,2925.0
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96492,25266,8257,2105,2616.5,3302.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,105325,23180,7852,1630,2418.4,2971.7
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,109388,22284,7852,1285,2318.4,3100.4
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,79470,30466,11401,1179,3155.9,4248.5
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,90435,26933,9324,1727,2815.8,3521.1
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77404,31439,11097,1816,3249.4,4238.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75996,32087,9226,3903,3310.1,3830.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141395,17264,5411,1665,1788.4,2216.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128963,18927,6070,1686,1967.1,2220.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141965,17199,5920,1123,1784.0,2092.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139241,17532,5683,1578,1817.7,2105.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98756,24715,9059,1040,2553.9,2985.6
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,128857,18867,5907,1853,1953.9,2816.4
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117593,20664,6598,1903,2146.5,3932.3
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,43768,55695,14272,8563,364.3,566.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,78658,30947,11119,1588,200.2,306.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69415,34935,12602,1800,228.3,372.1
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77941,31181,9418,3406,199.9,397.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77491,31474,10685,2218,203.5,300.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75502,32282,11792,1448,207.8,307.7
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,57822,42072,14316,2971,271.6,425.6
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50778,47966,15992,3690,310.4,438.9
+1,AMD EPYC 7763 64-Core Processor,json-256,giong,102859,23631,8199,1518,2478.5,3123.7
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96571,25272,8246,2102,2644.8,3213.4
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103368,23584,7856,1813,2465.5,2931.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111726,21805,7691,1258,2259.9,3030.8
+1,AMD EPYC 7763 64-Core Processor,json-256,tokio,85968,28350,10354,1272,2980.8,4425.8
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http,87905,27698,9417,1955,2867.1,4063.2
+1,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76899,31638,10968,2031,3283.3,4422.9
+1,AMD EPYC 7763 64-Core Processor,json-256,axum,48761,49744,14738,5767,5189.7,8724.8
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142232,17143,5673,1369,1782.6,2000.2
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127621,19074,6485,1365,1980.8,2310.9
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141699,17189,5530,1536,1786.1,2048.8
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138819,17531,5867,1338,1817.0,2128.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98152,24854,9288,1032,2553.5,3163.0
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,108410,21338,7020,1785,1931.2,5250.1
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,61600,35117,9793,5238,3682.8,20739.3
+1,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,32888,54140,13339,8893,5952.4,45932.8
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong,31781,59926,20156,4424,348.0,2672.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,47752,43770,15047,3271,224.5,2020.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77734,31174,11053,1809,199.8,375.9
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,76184,31944,10458,2666,206.2,317.5
+1,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75392,32312,12225,1036,207.3,307.0
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,58912,41316,12994,3978,265.4,422.2
+1,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50753,48014,13845,5846,310.3,444.4
+1,AMD EPYC 7763 64-Core Processor,up-16k,axum,44171,55217,16267,6365,360.0,549.7
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,144292,16880,5411,1515,1751.0,3131.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,123703,19723,6438,1641,2057.8,3148.6
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,146462,16634,4691,2132,1705.9,2607.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,153900,15818,5175,1319,1647.6,2406.7
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,95587,25560,9315,1144,2662.7,3805.7
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,129466,18854,6272,1447,1964.4,2704.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,100284,24286,7318,2647,2476.9,4210.6
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,60914,40048,12566,3847,4220.6,5406.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,161841,15081,5044,1101,1536.9,2312.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,156795,15567,5826,555,1626.5,1819.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,176982,13792,4407,1247,1438.5,1773.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,170305,14321,4782,1091,1489.1,1678.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,110307,21853,7366,1578,2251.8,3112.0
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,144061,16926,5358,1576,1601.7,2603.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,143647,16984,4612,2357,1765.6,2025.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,85009,28700,6886,5008,2946.1,3441.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,107274,22746,6406,2912,147.3,202.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,98767,24695,8696,1423,159.2,232.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,107432,22620,6689,2617,146.6,217.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,104403,23337,7927,1645,151.5,234.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,87569,27853,10345,1070,176.7,288.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,74408,32807,9658,3779,213.5,296.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,68257,35741,11439,3203,230.0,336.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52250,46713,13156,5980,304.9,455.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,145708,16753,6323,536,1746.6,2520.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,121785,20019,6668,1539,2100.1,2556.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,123068,19848,6725,1396,2100.3,2496.1
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,104519,23295,8517,1046,2415.7,3637.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,141125,17251,6198,885,1744.7,3926.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,99030,24493,8359,1735,2202.8,5212.0
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,65499,37205,9775,5484,3925.9,4741.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,120039,20331,7028,1432,2111.6,2469.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,160146,15246,5256,997,1589.4,1776.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,178516,13609,3474,2132,1410.8,1879.7
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,170602,14292,4289,1544,1486.7,1695.7
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,118134,20672,7000,1474,2147.3,2386.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,159982,15256,4504,1746,1582.3,1834.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,144229,16907,4988,1956,1761.7,2016.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,88437,27616,6703,4586,2849.9,3156.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,179066,13638,4790,798,1414.9,1698.7
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,99699,24491,8458,1566,157.1,207.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,106817,22811,6872,2485,147.5,216.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,105118,23208,6835,2675,152.1,199.7
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,86799,28041,10076,1439,176.3,365.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,76040,32061,9037,3902,205.1,318.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,70033,34850,10261,4015,223.3,327.5
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52810,46239,11834,7100,300.2,452.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106831,22820,6433,2924,148.1,199.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,116716,20899,6960,1606,2081.3,5069.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,147388,16543,5404,1378,1768.6,2698.1
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,103624,23553,8439,1206,2393.0,3987.0
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,144780,16866,4960,1941,1752.8,2578.8
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,116146,21002,7260,1344,2189.5,2881.1
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,65781,37139,10212,4987,3913.2,4718.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,121810,20040,5385,2693,2091.4,2461.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,149024,16381,4820,1886,1704.4,2255.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,180884,13492,3930,1604,1410.3,1628.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,170275,14333,4638,1242,1494.4,1750.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,117702,20742,7645,863,2153.8,2401.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,154225,15675,4168,2130,1594.6,2865.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,140256,17161,4891,2140,1758.1,3218.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,88676,27507,8103,3171,2829.0,3346.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,180507,13510,4052,1489,1410.4,1601.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,160010,15230,5086,1181,1588.1,1795.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,105949,22957,6340,3096,148.8,234.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,103561,23570,7991,1659,153.1,202.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,88814,27469,10552,703,175.9,260.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,71141,34239,9662,4392,220.6,341.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,66366,36579,11060,4000,240.5,369.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,51811,47082,12659,6631,305.6,466.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106046,22971,6332,3092,149.6,212.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,97281,25092,8832,1445,168.9,223.0
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,136015,17931,6086,1263,2182.3,2476.9
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,106688,22899,8197,1317,2379.7,3439.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,145569,16768,5578,1287,1734.7,2545.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,113631,21472,6323,2474,2191.1,4408.5
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,61811,39409,10868,5560,4021.6,6404.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,122327,19958,5995,2168,2092.8,2444.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,147118,16592,6263,531,1729.0,2542.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,121063,20166,6452,1807,2096.0,2499.0
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,170982,14278,4735,1119,1489.8,1681.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,118080,20667,7716,632,2147.6,2508.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,158815,15356,4699,1598,1596.7,1876.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,145122,16808,4525,2365,1750.7,1964.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,87866,27790,7241,4138,2871.2,3259.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,180299,13527,3566,1990,1410.4,1590.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,157194,15523,5255,1106,1584.2,2378.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,180564,13527,4196,1346,1412.2,1577.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,101251,24099,6634,3240,155.9,222.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,88179,27693,9389,1949,178.7,259.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,73286,33222,11298,2345,206.5,575.3
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,68582,35564,11386,3188,227.5,367.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52585,46412,13962,5050,303.8,459.7
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106612,22885,8789,586,148.1,210.5
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,94236,25875,8454,2155,169.6,234.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,107060,22731,7148,2188,147.7,217.0
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,104402,23341,8228,1346,2416.3,3507.0
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,145396,16758,5261,1610,1732.7,2603.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,117435,20761,6915,1596,2169.5,2756.5
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,66010,36938,11119,4022,3893.7,4801.8
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,121276,20110,7082,1159,2104.6,2476.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,147513,16537,5717,1059,1727.1,2375.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,122407,19915,7016,1148,2099.8,2428.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,120003,20333,6117,2082,2166.8,2475.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,117093,20793,6405,2135,2154.1,2539.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,160202,15228,4497,1744,1586.0,1826.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,141595,16942,5154,1718,1748.0,2370.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,87268,27924,7935,3510,2878.2,3442.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,179736,13558,5017,557,1413.4,1670.2
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,160455,15194,4637,1605,1585.9,1792.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,179507,13576,4594,984,1417.3,1664.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,169192,14363,4283,1628,1494.6,1781.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,87271,27936,11097,358,178.7,267.3
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,70029,34815,10261,4015,227.6,342.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,71334,34176,9197,4818,219.5,350.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52928,46086,10921,7970,299.8,455.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106679,22839,7320,1903,148.1,237.5
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,90788,26894,8603,2409,175.0,221.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,107298,22685,6696,2620,147.6,228.7
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,105306,23146,7267,2225,148.6,207.6
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,144573,16860,5293,1620,1758.2,2630.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,116789,20880,6551,2006,2177.7,2811.4
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,66019,36926,10882,4258,3897.4,5231.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,122055,19972,6654,1535,2082.9,2499.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,145183,16788,5162,1721,1750.0,2542.0
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,121812,20054,6411,1795,2098.0,2402.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,141340,17275,5524,1547,1970.3,2381.5
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,106420,22946,7189,2201,2386.2,3529.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,160787,15171,4667,1556,1578.9,1863.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,144243,16919,4657,2279,1763.2,2014.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,89196,27372,7881,3328,2830.0,3199.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,177664,13715,4654,980,1420.9,1627.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,159348,15305,5193,1093,1595.4,1808.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,179872,13551,3518,2045,1408.7,1640.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,171153,14264,4961,895,1488.9,1666.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,117475,20768,7667,852,2157.0,2557.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,73540,33188,8284,5310,214.3,293.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,65981,36926,10415,4734,223.4,640.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52282,46713,11651,7468,306.4,467.7
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106204,22911,7058,2353,148.7,231.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,96949,25139,8053,2255,169.2,243.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,106632,22849,6884,2490,148.8,216.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,104731,23275,7754,1789,149.6,232.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,88199,27618,10097,1240,176.2,274.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,115783,21061,7688,944,2198.5,2913.9
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,65252,37403,11489,3830,3946.5,4961.9
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,120762,20189,7241,1034,2103.8,2463.0
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,148268,16455,5582,1159,1721.0,2472.6
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,120708,20235,6466,1940,2115.9,2423.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,128830,18955,7031,727,2110.0,2418.6
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,106694,22881,7757,1610,2373.7,3427.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,145976,16692,5349,1498,1736.5,2577.7
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,144763,16844,4969,1948,1755.2,2003.0
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,85907,28018,6981,4475,2848.3,3907.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,180683,13514,4494,1043,1407.2,1714.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,159473,15275,4773,1503,1588.2,1952.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,179499,13557,4325,1224,1409.0,1680.7
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,169780,14309,4159,1733,1489.2,1712.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,117156,20790,7402,1129,2152.2,2525.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,160500,15211,4652,1582,1582.1,1846.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,70310,34725,13108,1111,220.9,347.4
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52333,46683,11642,7463,303.7,453.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,105256,23133,6381,2820,149.4,231.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,91046,26807,8919,2058,175.3,231.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,106372,22926,6607,2790,149.1,216.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,103195,23640,7417,2119,153.3,207.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,87779,27776,9074,2313,178.2,265.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,70092,34760,8913,5348,224.8,322.8
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,64861,37641,10835,4575,3982.6,4877.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,121554,20079,6682,1542,2102.7,2395.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,145852,16707,5247,1606,1737.2,2472.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,120908,20145,6459,1808,2095.5,2707.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,119127,20474,7474,918,2183.8,2515.7
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,106719,22886,8489,878,2385.7,3524.8
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,146211,16699,4699,2136,1735.5,2477.1
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,116342,20975,7386,1209,2184.9,2932.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,87420,27927,7610,3805,2877.2,3258.5
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,179501,13574,4840,738,1416.3,1696.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,159960,15247,4603,1657,1589.4,1787.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,180233,13549,4342,1206,1414.9,1569.1
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,170066,14353,4633,1247,1493.9,1694.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,117696,20747,7387,1127,2154.8,2399.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,158975,15358,4467,1823,1600.2,2006.4
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,144889,16835,5549,1363,1753.0,1996.0
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52217,46710,12261,6878,307.3,595.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,106808,22798,6728,2633,147.4,231.3
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,92530,26323,8778,2026,171.2,256.6
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,105800,23033,6496,2953,149.5,209.8
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,105009,23244,6990,2528,151.2,207.3
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,89094,27404,9815,1402,176.0,256.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,74961,32551,8753,4793,208.3,311.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,68174,35808,9622,5040,231.4,327.6
+2,AMD EPYC 7763 64-Core Processor,json-256,giong,121461,20109,6296,1799,2103.2,2357.8
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-base,144715,16801,5612,1295,1733.9,2600.6
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,121300,20112,6567,1674,2097.5,2449.3
+2,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,158009,15424,5634,692,1502.6,2339.1
+2,AMD EPYC 7763 64-Core Processor,json-256,tokio,105069,23255,8326,1189,2388.5,3535.4
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http,145206,16808,5593,1291,1756.9,2612.2
+2,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,114875,21228,6661,2039,2208.8,3122.0
+2,AMD EPYC 7763 64-Core Processor,json-256,axum,65635,37209,9756,5473,3931.7,4873.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,176882,13654,4689,889,1407.6,1923.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,159727,15284,5532,738,1591.0,2446.0
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,179391,13567,4348,1231,1413.3,1690.9
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,171354,14226,4441,1393,1482.9,1658.6
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,116963,20848,7584,979,2160.1,2443.0
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,158732,15317,4232,2069,1590.5,1913.3
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,144711,16828,5493,1424,1752.2,2032.8
+2,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,88243,27620,8148,3169,2847.3,3257.2
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong,105959,22999,7222,2211,149.4,218.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,96154,25356,7633,2761,168.8,242.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,106058,22970,7216,2209,149.7,221.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,105086,23230,7282,2229,146.5,206.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,tokio,88871,27477,10369,879,176.3,255.1
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,74707,32616,9825,3554,207.0,314.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,69683,34999,11879,2466,221.6,387.9
+2,AMD EPYC 7763 64-Core Processor,up-16k,axum,52227,46739,11067,8076,305.4,452.5
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,87381,27925,9651,1787,2940.5,3653.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,78704,30961,10917,1786,3238.4,3860.3
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,94151,25921,9454,1161,2720.3,3245.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,90968,26767,10130,858,2779.1,3755.7
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,74578,32734,12563,838,3235.4,5602.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,77541,31393,10676,2216,3206.2,7358.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,70901,34412,11899,2203,3590.9,4052.6
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,51300,47566,14003,5479,5023.7,5915.6
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,138349,17645,6083,1154,1839.5,2051.8
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,115118,21198,6895,1788,2058.2,3081.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,138245,17595,5793,1448,1824.8,2182.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,130685,18676,6199,1465,1945.6,2200.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,93860,25985,9592,1083,2701.8,3025.2
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,125972,19383,7181,824,2024.1,2302.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,106039,22802,7612,1799,2161.2,3421.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75119,32406,9282,4028,3362.6,3829.7
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,80815,30138,10436,1933,194.7,281.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70762,34479,11479,2649,223.7,384.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77104,31593,9923,3038,204.7,279.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,79438,30729,10420,2163,196.0,321.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74983,32552,11042,2292,208.8,305.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,69007,35235,9959,4527,222.6,482.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53362,45397,11706,6731,290.3,581.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,44795,54523,14295,8019,357.2,525.6
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,102725,23720,8209,1520,2474.5,3025.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,101832,23972,7668,2147,2463.5,4423.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113257,21447,7310,1379,2227.8,2937.5
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,87144,28008,9500,1972,2947.6,3805.9
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,92004,26517,8828,2207,2777.9,3388.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77148,31592,11134,1822,3283.9,3944.5
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,54246,44941,12956,5470,4727.8,5601.3
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,106088,23013,6626,2651,2434.1,2889.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129816,18808,6036,1565,1955.5,2165.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141914,17206,6218,829,1791.7,2033.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,137999,17649,5827,1431,1827.8,2210.2
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99704,24446,9155,872,2539.5,2900.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,125739,19100,5729,2105,1972.5,2601.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117969,20642,7210,1265,2150.1,2427.2
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,77126,31591,9334,3660,3269.1,3754.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141593,17237,6063,1011,1799.1,1998.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71560,34113,10913,3056,220.0,302.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80173,30379,11104,1169,195.0,325.7
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,74461,32772,12379,1049,214.1,297.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75921,32183,11727,1440,205.9,301.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,69465,35054,10341,4047,224.0,353.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53655,45436,13388,5239,294.7,412.9
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,43902,55569,16012,6761,362.3,549.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,81493,29891,10734,1533,193.2,279.6
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,101337,24040,8477,1387,2506.4,2909.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111076,21948,8297,703,2276.4,2887.4
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,88143,27647,10276,1063,2902.9,3736.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,80750,30228,10447,1935,2778.1,5405.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,73450,33015,9995,3615,3306.3,8130.8
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,52599,46330,13959,5049,4754.2,9952.5
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,109024,22276,8167,1003,2286.7,5818.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,97112,25093,8846,1447,2603.6,3149.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142117,17132,5778,1156,1781.8,2074.4
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138958,17538,6023,1183,1823.6,2169.2
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99093,24557,8844,1160,2534.6,3268.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130431,18677,6465,1205,1952.8,2297.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117696,20681,6497,1999,2154.9,2493.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75083,32489,9831,3482,3315.0,4668.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140180,17377,5512,1633,1789.5,2629.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128647,18932,6337,1445,1964.6,2291.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,79573,30630,9616,2748,198.0,277.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,79784,30526,10181,2349,196.0,294.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75218,32439,11213,1869,205.9,349.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,66981,36378,10258,4663,234.3,356.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,54028,45145,13005,5491,293.0,416.7
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,43891,55576,16371,6406,363.1,542.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,81370,29991,7679,4607,194.0,266.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72147,33827,9525,4113,219.3,280.1
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113356,21506,7302,1516,2249.2,2948.9
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,87113,27981,10397,1076,2934.6,3579.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,90972,26790,9271,1717,2798.1,3476.6
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75495,32243,10552,2690,3331.5,4154.6
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,54515,44743,14328,4012,4719.0,5475.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,103454,23553,7846,1962,2461.8,2867.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,98019,24865,8605,1594,2590.7,3061.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104027,23455,8258,1351,2447.1,2926.8
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139269,17521,5520,1666,1823.2,2080.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98581,24688,9103,1045,2525.4,3099.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,128051,19056,5425,2374,1990.7,2312.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,114050,21039,7347,1418,2167.0,3548.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,76607,31771,9772,3257,3284.7,3897.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,138638,17566,5525,1700,1796.5,2862.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128863,18924,6658,1110,1968.0,2254.8
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141635,17225,5217,1878,1792.6,2182.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,78751,30952,10908,1785,198.0,315.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75433,32340,11804,1450,208.0,312.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,68716,35438,11818,2954,230.3,364.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53286,45707,14947,3517,296.1,424.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,44301,55030,13397,9166,360.1,546.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,80343,30366,9137,3305,195.8,273.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70617,34525,10835,3317,220.5,444.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,76813,31693,11184,1830,205.3,311.3
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,85340,28557,10798,915,3004.7,3789.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,91480,26652,8707,2219,2787.5,3496.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75344,32350,11192,2073,3362.1,3987.8
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,49146,49464,15259,4768,5154.9,8885.1
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,106076,23022,7068,2356,2436.9,2924.5
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96842,25190,8708,1613,2625.1,3298.1
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,101811,23977,7361,2454,2493.5,3080.1
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112574,21687,6381,2497,2254.1,2938.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99068,24595,9101,1011,2539.0,2908.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127739,19049,6595,1230,1981.8,2361.4
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117430,20732,7166,1359,2158.4,2489.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,76746,31731,10766,2257,3278.6,3749.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140003,17421,5699,1451,1805.2,2211.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128987,18911,6368,1403,1966.5,2217.6
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141349,17214,5385,1584,1786.0,2130.8
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138604,17577,5967,1256,1828.9,2067.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74657,32704,11509,1883,209.9,320.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,68740,35467,11133,3408,228.0,354.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51525,46950,12431,6973,297.3,670.9
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,43934,55497,16350,6398,362.2,555.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,81333,29963,9411,2689,193.6,291.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70688,34541,10824,3313,224.5,303.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,78019,31155,9010,3404,201.9,306.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77297,31525,9900,3031,203.0,328.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89586,27192,8719,2441,2818.8,4230.7
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75223,32435,11211,2076,3376.8,4010.0
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,53106,45997,12942,5883,4851.7,5762.1
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,103868,23502,7968,1654,2455.4,2919.0
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,95836,25397,8801,1630,2643.3,3227.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,101362,24030,8785,1079,2503.7,3000.0
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112830,21621,7197,1661,2254.1,2971.3
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,86237,28312,10142,1449,2979.8,3837.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127576,19022,5763,2075,1987.2,2465.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117727,20661,6379,2126,2147.7,2540.4
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74369,32443,8752,4527,3280.9,5904.2
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141606,17201,6144,922,1789.1,2090.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129855,18765,6819,894,1952.2,2257.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141956,17180,6340,704,1789.9,2067.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139959,17436,6547,604,1814.5,2039.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99656,24431,9105,926,2517.1,2993.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,63992,38087,12447,3173,247.2,367.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52272,46631,13746,5379,299.8,426.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,44123,55296,19471,3186,362.7,540.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,80384,30269,10493,1943,195.0,297.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71413,34142,11589,2405,222.3,311.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,81348,30002,9025,3264,193.8,264.7
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,79494,30679,10019,2554,198.2,287.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74950,32496,12293,1042,207.3,330.9
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77165,31578,11741,1215,3278.0,3906.1
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,54263,44942,14107,4319,4730.4,5537.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,109181,22279,7576,1572,2324.5,3206.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96083,25325,8615,1788,2581.8,5760.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104478,23379,7919,1494,2439.7,2777.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113881,21427,7544,1234,2245.0,2815.9
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,87663,27867,9445,1960,2925.0,3821.0
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89304,27277,9794,1399,2817.8,3922.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,116551,20920,5967,2610,2177.5,2531.4
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,77652,31427,9050,3821,3257.0,3646.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142035,17189,6124,817,1795.0,1967.5
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129359,18869,6950,785,1961.1,2247.6
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142984,17072,5394,1598,1778.9,1982.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139606,17492,5879,1283,1822.3,2023.8
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99681,24491,7639,2396,2533.7,2847.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,129303,18859,5701,2012,1946.3,2471.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53237,45873,15254,3520,295.9,427.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,44460,54959,14405,8081,359.8,692.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,80480,30323,10091,2329,195.6,276.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70414,34649,12423,1775,225.0,305.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80570,30277,11050,1357,195.5,273.2
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,80475,30336,9705,2718,194.8,268.1
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75343,32359,10985,2073,206.5,317.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,66712,36577,8896,6087,236.6,335.7
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,54644,44686,12865,5432,4732.7,5496.6
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,104266,23408,7639,1947,2450.7,2975.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,100048,24364,7493,2498,2553.0,3081.3
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103913,23484,8268,1203,2455.7,2942.3
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111692,21855,6991,1958,2243.0,4124.1
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,88055,27723,9936,1419,2917.9,3672.9
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,93130,26230,8719,2012,2738.6,3293.6
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76648,31802,10190,2853,3310.5,4344.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74932,32553,9240,4087,3268.4,4925.4
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140280,17266,5690,1448,1787.9,2847.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127186,18847,6242,1503,1957.1,3538.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142613,17122,5419,1534,1785.6,1977.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,140316,17402,5244,1888,1815.8,2001.3
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99932,24386,8846,1179,2525.6,2894.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,128857,18867,6509,1256,1957.3,2451.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118051,20632,6858,1621,2148.1,2408.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,44450,54892,15113,7381,358.5,534.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,80594,30206,9495,2519,195.6,276.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70993,34369,11441,2640,222.3,289.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80865,30176,8304,4055,194.6,262.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,79482,30714,9826,2751,198.2,267.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75329,32396,11816,1451,207.8,305.7
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,66576,36565,10085,4925,236.9,369.4
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53235,45855,13498,5282,296.8,419.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong,104156,23416,7789,1797,2444.0,2948.8
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-base,98133,24882,9708,477,2599.8,3114.4
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103907,23454,7216,2405,2466.4,3074.3
+3,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113497,21511,7019,1789,2246.8,2743.7
+3,AMD EPYC 7763 64-Core Processor,json-256,tokio,87911,27739,10128,1244,2908.7,3499.9
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http,92475,26387,8104,2701,2754.9,3290.2
+3,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76392,31901,10224,2863,3315.2,4300.5
+3,AMD EPYC 7763 64-Core Processor,json-256,axum,54498,44789,13181,5158,4719.3,5522.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141755,17186,5605,1453,1790.4,2080.6
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129665,18825,6170,1542,1958.0,2202.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141881,17194,5544,1512,1790.4,2177.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139058,17550,6376,823,1827.3,2034.7
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,100016,24410,9119,882,2521.6,2843.0
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,131597,18552,5435,2174,1944.3,2226.9
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117310,20773,7144,1379,2148.1,2751.1
+3,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,76288,31958,7859,5239,3289.2,4139.9
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong,75171,32420,10594,2701,195.4,593.8
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69486,34995,11687,2697,228.5,488.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,81311,29992,9985,2112,193.6,276.0
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,78471,31062,9555,3185,200.9,308.3
+3,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75391,32332,11808,1450,207.3,312.9
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,68032,35736,10791,3903,231.9,381.6
+3,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53896,45145,13328,4926,293.0,434.5
+3,AMD EPYC 7763 64-Core Processor,up-16k,axum,43834,55613,16036,6771,364.1,539.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,98408,26344,8889,1429,2484.6,4217.5
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,98617,26183,9183,950,2552.3,4434.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,109550,23674,7558,1569,2348.3,2750.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,107855,24024,7240,2027,2369.5,2753.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,92742,27904,10607,168,2734.9,3861.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,104682,24755,8357,1194,2432.6,2839.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,96577,26831,9054,1293,2646.6,2982.1
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,71155,36416,9002,5050,3599.9,4340.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,155659,16645,5032,1398,1637.4,1791.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,144500,17912,5832,1087,1761.5,2179.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,158295,16372,4945,1374,1614.7,1792.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,153979,16827,5236,1260,1656.8,2033.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,112439,23010,7621,1292,2255.5,2503.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,152377,16973,4977,1596,1666.4,1950.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,137096,18720,5833,1458,1831.7,2271.6
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,90910,28518,8023,2989,2777.3,3075.5
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,95286,27066,8689,1803,163.3,324.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,93956,27581,7315,3325,167.2,207.5
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97708,26464,8792,1439,162.2,251.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,96361,26834,8755,1621,164.5,243.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,94526,27425,8756,1983,166.1,239.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,84336,30707,8890,2963,187.3,241.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73108,35361,11112,2564,217.6,280.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66237,39125,10849,4245,239.3,343.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106695,24258,7611,1756,2380.8,2866.1
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,121021,21421,6710,1548,2098.8,2503.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115540,22431,7570,1081,2212.1,2527.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,102091,25395,9025,765,2496.4,3107.0
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,111660,23201,7691,1258,2286.6,2689.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,104009,24916,7357,2252,2449.2,2829.0
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,72815,35618,10941,2789,3533.5,4154.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,122037,21248,6782,1408,2083.7,2464.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,148789,17379,4742,1992,1686.0,2316.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,163613,15846,5408,709,1557.9,1744.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157397,16465,5259,1107,1619.2,1776.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,116338,22233,7474,1121,2168.0,2489.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,152203,16999,5299,1276,1668.5,1864.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139467,18537,5798,1370,1820.8,2103.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,91363,28311,7669,3287,2757.3,3139.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,163386,15839,5139,992,1556.2,1721.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,96002,26976,8459,1952,165.9,209.7
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,96633,26797,8565,1778,164.1,211.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,95407,27094,8511,1964,165.0,272.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,94948,27296,8882,1645,165.0,238.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,82525,31396,8330,3786,191.8,261.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73021,35498,10694,2994,217.7,295.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,64083,39709,9994,5119,238.4,492.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97564,26510,7204,3042,160.0,240.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,118973,21647,7219,1050,2100.1,3588.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115140,22518,7053,1628,2213.8,2492.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103537,25022,8299,1358,2466.6,2957.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,113644,22800,7286,1512,2250.7,2767.0
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,105050,24667,7286,2230,2425.1,2774.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,74740,34707,10451,2926,3432.9,4077.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,121919,21224,7301,897,2085.8,2524.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,108653,23825,8196,1006,2347.8,2642.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,162752,15897,5017,1115,1560.5,1813.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157210,16485,5523,843,1623.4,1767.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117343,22080,7765,636,2155.5,2505.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,152206,17012,5713,857,1671.6,1901.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139852,18525,5725,1431,1821.7,1990.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,92736,27877,7961,2810,2698.7,3583.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,162580,15921,5371,780,1565.4,1810.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,147461,17359,5430,1357,1693.5,2405.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97248,26622,8513,1767,163.3,209.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,97531,26582,8325,1921,163.4,221.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,94739,27348,9397,1154,164.9,243.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,84161,30756,9836,2041,188.3,261.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73352,35315,10435,3195,216.8,282.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65585,39478,12145,3096,241.0,353.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97502,26553,8011,2243,163.3,191.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,93372,27709,9705,1004,167.7,228.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115910,22367,7949,674,2202.4,2547.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,104648,24765,8357,1194,2427.1,2976.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,113340,22865,6751,2067,2255.9,2702.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,103529,25002,7846,1811,2454.5,2947.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,75750,34194,9485,3712,3377.8,3930.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,122054,21239,7038,1152,2082.2,2465.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,107078,24144,8459,875,2376.4,2717.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,121037,21363,7097,1161,2100.5,2484.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,156792,16509,5648,729,1622.7,2298.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117473,22056,7442,1080,2158.5,2391.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,153569,16853,5750,754,1658.6,1951.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139400,18565,6135,1040,1823.8,2023.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93707,27627,6653,4023,2693.7,3051.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,161657,15983,5046,1151,1569.8,1870.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,149877,17271,5635,1051,1700.5,1879.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,161982,15943,4999,1182,1566.5,1789.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,94312,27141,8945,1656,164.0,409.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95489,27093,8995,1472,163.6,240.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,84437,30646,9248,2589,187.0,249.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73481,35234,9351,4251,217.0,289.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65862,39343,11149,4032,240.7,353.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97630,26490,8960,1440,162.6,217.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,93670,27643,8838,1834,167.4,236.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,96292,26760,7949,2271,162.2,329.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103256,25084,7714,1966,2469.0,3048.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110453,23429,7497,1556,2271.7,3707.1
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,103151,25085,8936,757,2439.8,4849.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,74320,34899,10715,2731,3445.8,4080.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,120928,21438,7363,904,2108.6,2465.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106582,24326,8499,879,2392.9,2672.0
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,120022,21572,7158,1171,2113.8,2496.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114138,22650,7937,821,2224.5,2572.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117198,22064,7653,878,2153.8,2448.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,144450,17854,5356,1516,1665.4,2408.8
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139447,18550,5697,1477,1821.4,2084.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93593,27645,7755,2947,2694.2,3018.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,161886,15957,5177,999,1568.3,1844.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,147693,17286,5111,1573,1697.4,1942.6
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,161764,15956,5625,563,1565.9,2028.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157146,16468,5381,987,1618.9,1809.5
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95540,27123,9157,1308,164.2,235.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,83893,30858,8749,3351,189.4,263.2
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73290,35320,10230,3197,217.0,289.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,64743,39940,10372,5066,239.7,402.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97338,26519,8022,2246,162.2,226.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,92906,27889,8741,2017,168.5,222.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97180,26621,8195,2089,162.8,214.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,95783,27023,8154,2283,164.8,218.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,113613,22781,7698,1100,2248.8,2702.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,103650,24980,7837,1808,2466.6,2802.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,66924,38684,12837,2101,3831.0,4222.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,121568,21330,6939,1285,2100.6,2473.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106588,24294,8353,1026,2389.5,2849.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,121071,21389,7097,1161,2101.4,2515.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112845,22953,8027,830,2249.7,2571.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,102862,25172,8199,1518,2470.8,3646.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,152987,16908,5328,1215,1663.0,1887.8
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139738,18507,5854,1301,1816.5,2049.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93561,27642,8413,2295,2694.1,3029.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,162209,15951,5455,715,1565.1,1758.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,149912,17251,5328,1356,1695.8,1970.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,161767,15987,5219,973,1571.7,1731.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,156939,16508,5284,1093,1622.6,1890.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117031,22094,7677,896,2158.6,2451.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,82783,31207,9436,2642,189.8,330.2
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,72635,35649,10752,3010,218.1,293.2
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65601,39474,12146,3096,241.5,353.2
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97754,26436,8950,1279,162.7,216.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94542,27380,9585,1157,166.8,239.7
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98234,26370,7790,2226,161.9,193.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,94459,27316,9919,661,164.3,323.9
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95874,27032,7985,2444,163.7,236.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,104936,24696,7890,1638,2434.9,2736.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,74484,34775,10277,3146,3451.0,4054.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,120768,21444,6595,1681,2110.4,2486.1
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,107092,24174,8605,729,2379.3,2706.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,119219,21685,7073,1310,2128.9,2559.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112073,23099,7804,1115,2273.8,2606.5
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103271,25063,8471,1210,2461.3,3041.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,112477,23016,7777,1111,2269.1,2692.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,133004,19447,6081,1437,1829.7,2519.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93556,27656,7911,2792,2693.5,3053.7
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,162737,15923,4815,1248,1568.8,1710.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,150351,17232,5785,868,1692.9,1897.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,162535,15939,5606,543,1563.3,1751.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157453,16457,5255,1106,1616.7,1792.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117953,21960,7544,914,2146.5,2630.6
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,153017,16922,4778,1755,1661.3,1894.7
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73107,35404,10467,3204,216.6,307.9
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65872,39326,11856,3320,240.3,351.2
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97116,26618,8686,1609,163.1,222.5
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94215,27464,9282,1326,167.4,235.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97473,26555,8492,1762,162.9,209.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,96299,26861,8433,1946,164.6,237.5
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95096,27236,8868,1642,164.6,238.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,83953,30858,8560,3349,188.3,246.5
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,74849,34609,10642,2713,3430.4,4071.9
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,122805,21090,7121,1017,2073.3,2447.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,108618,23849,7764,1438,2351.1,2665.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,121392,21352,6689,1544,2101.0,2497.6
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114879,22546,7069,1631,2211.0,2623.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,101593,25502,9224,615,2459.9,3872.7
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,112705,22963,7759,1108,2257.5,3219.5
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,105928,24456,7224,2211,2408.1,2776.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,92766,27884,7881,2895,2716.4,3892.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,162419,15957,5166,997,1569.7,1710.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,150031,17251,5727,954,1694.8,1909.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,162917,15906,4918,1229,1561.3,1807.5
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157962,16397,5090,1161,1613.0,1802.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117582,21988,7757,763,2144.7,2636.8
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,153506,16877,5148,1379,1659.8,1837.8
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,139884,18513,5655,1494,1817.9,2051.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65514,39589,11922,3338,242.1,352.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,98040,26417,7963,2230,162.1,194.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95282,27199,8852,1639,166.4,200.6
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98227,26326,8267,1908,161.4,228.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,96553,26844,7928,2427,165.1,201.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,93688,27609,9337,1334,165.0,297.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,83204,31124,9198,2628,190.9,235.1
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,72699,35611,11172,2578,218.5,284.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong,120377,21499,7654,649,2106.2,2610.4
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106560,24333,8206,1172,2399.8,2683.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,121142,21392,7219,1031,2098.9,2507.2
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112706,22997,7621,1247,2266.1,2545.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103235,25106,8622,1059,2473.4,3041.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110516,23405,7629,1413,2299.4,2776.8
+4,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,105187,24618,8465,1040,2427.3,2789.3
+4,AMD EPYC 9V74 80-Core Processor,json-256,axum,65247,39640,12686,2633,3881.4,4506.4
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,163816,15798,4872,1240,1552.3,1790.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,149859,17273,5522,1163,1697.2,1934.8
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,163592,15813,5446,657,1555.1,1757.3
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157283,16413,5198,1165,1615.5,2334.0
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117541,22040,7406,1111,2152.8,2439.1
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,153256,16882,5957,567,1661.3,2526.2
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138982,18563,6230,950,1817.3,2339.9
+4,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93903,27593,6877,3751,2683.7,3009.3
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong,98066,26370,7803,2389,161.8,209.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95006,27239,8713,1808,166.5,232.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97571,26452,8966,1281,161.5,224.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,97848,26490,8778,1436,162.9,204.4
+4,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95772,27075,8972,1468,163.5,236.8
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,83736,30927,8579,3357,189.5,250.0
+4,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73168,35402,9819,3842,217.4,272.9
+4,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65887,39350,9955,5215,240.0,356.5
+5,not printed,json-256,giong,84457,27189,10727,1110,3043.0,4112.0
+5,not printed,json-256,giong-base,83425,27474,10110,1872,3065.4,3753.6
+5,not printed,json-256,giong+asks-every-1,94310,24322,9607,994,2710.4,3334.5
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,94531,24271,8920,1652,2706.9,3450.3
+5,not printed,json-256,tokio,73962,30911,12038,1478,3384.5,4574.4
+5,not printed,json-256,giong-http,89798,25532,9390,1739,2839.5,3398.5
+5,not printed,json-256,giong-http-base,82535,27754,10977,1136,3068.1,3846.0
+5,not printed,json-256,axum,59249,38709,13446,3427,4286.2,5058.0
+5,not printed,json-256-spin,giong,119407,19177,7745,615,2145.1,2661.4
+5,not printed,json-256-spin,giong-base,112483,20399,8000,903,2261.6,2512.1
+5,not printed,json-256-spin,giong+asks-every-1,122750,18680,7105,1048,2070.9,2347.2
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,115189,19655,8432,252,2137.2,2973.5
+5,not printed,json-256-spin,tokio,86352,26560,10046,1674,2939.8,3369.1
+5,not printed,json-256-spin,giong-http,116291,19692,6903,1695,2177.2,2533.3
+5,not printed,json-256-spin,giong-http-base,108701,21083,7629,1578,2337.0,2669.2
+5,not printed,json-256-spin,axum,71319,32179,10695,3319,3551.9,4114.7
+5,not printed,up-16k,giong,66500,34394,12681,2348,236.2,339.5
+5,not printed,up-16k,giong-base,65637,34894,12848,2379,238.7,341.3
+5,not printed,up-16k,giong+asks-every-1,67291,34045,11840,3018,235.0,319.5
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,67752,33830,13142,1614,233.0,339.9
+5,not printed,up-16k,tokio,64927,35353,13229,2165,242.6,343.3
+5,not printed,up-16k,giong-http,61263,37350,13512,2804,252.8,474.6
+5,not printed,up-16k,giong-http-base,55352,41405,14955,3104,287.1,374.0
+5,not printed,up-16k,axum,52383,43782,13116,5962,301.5,477.3
+5,not printed,json-256,giong-base,89823,25480,9042,2087,2826.7,3584.5
+5,not printed,json-256,giong+asks-every-1,104786,21845,8496,1043,2410.2,3139.8
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,100700,22556,8531,1396,2468.5,4324.4
+5,not printed,json-256,tokio,76399,29977,11246,1840,3271.6,4939.5
+5,not printed,json-256,giong-http,91595,24847,9377,1534,2739.1,3597.7
+5,not printed,json-256,giong-http-base,81636,28037,11097,1148,3115.4,3792.4
+5,not printed,json-256,axum,56173,40774,13625,4171,4403.8,6292.8
+5,not printed,json-256,giong,103374,22081,8309,1360,2420.0,3407.2
+5,not printed,json-256-spin,giong-base,112940,20224,8481,385,2232.2,2847.3
+5,not printed,json-256-spin,giong+asks-every-1,120689,18955,7553,731,2096.3,2642.1
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,118329,19296,7466,995,2132.6,2469.4
+5,not printed,json-256-spin,tokio,87018,26329,10412,1077,2906.5,3340.8
+5,not printed,json-256-spin,giong-http,116720,19621,7669,895,2168.1,2525.6
+5,not printed,json-256-spin,giong-http-base,108311,21119,8040,1206,2337.3,2684.4
+5,not printed,json-256-spin,axum,73464,31190,8770,4833,3439.2,3958.3
+5,not printed,json-256-spin,giong,119829,19092,7508,848,2107.8,2436.0
+5,not printed,up-16k,giong-base,64080,35443,13650,1706,239.5,468.8
+5,not printed,up-16k,giong+asks-every-1,68366,33514,11880,2742,231.2,315.7
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,68098,33627,13532,1147,232.1,356.0
+5,not printed,up-16k,tokio,66417,34526,14583,470,235.8,339.3
+5,not printed,up-16k,giong-http,62981,36394,11654,4215,251.4,331.3
+5,not printed,up-16k,giong-http-base,60340,37989,13463,3107,255.2,374.1
+5,not printed,up-16k,axum,52872,43428,13590,5318,298.3,437.5
+5,not printed,up-16k,giong,67727,33786,13148,1615,234.1,325.2
+5,not printed,json-256,giong+asks-every-1,103245,22190,8471,1210,2466.3,3219.9
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,102616,22330,9132,609,2483.4,3155.2
+5,not printed,json-256,tokio,55032,41653,17033,1136,4607.4,5415.3
+5,not printed,json-256,giong-http,85838,26534,10188,1455,2715.0,5040.4
+5,not printed,json-256,giong-http-base,81650,28061,10523,1722,3115.1,3665.2
+5,not printed,json-256,axum,59750,38346,13070,3659,4212.0,6310.0
+5,not printed,json-256,giong,104922,21807,8783,744,2404.6,3220.6
+5,not printed,json-256,giong-base,89821,25513,10607,522,2833.9,3563.1
+5,not printed,json-256-spin,giong+asks-every-1,120239,18842,7013,1189,2071.5,2854.1
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,118823,19268,7945,482,2129.2,2513.5
+5,not printed,json-256-spin,tokio,88380,25734,9842,1469,2842.3,4133.3
+5,not printed,json-256-spin,giong-http,115556,19818,7390,1274,2167.0,2689.5
+5,not printed,json-256-spin,giong-http-base,109274,20921,7020,2080,2316.1,2963.4
+5,not printed,json-256-spin,axum,72697,31375,8597,5158,3455.7,4860.4
+5,not printed,json-256-spin,giong,119138,19207,7282,1111,2102.5,2839.6
+5,not printed,json-256-spin,giong-base,113961,20057,8274,509,2217.8,2580.9
+5,not printed,up-16k,giong+asks-every-1,67566,33917,12482,2311,234.5,339.4
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,68441,33463,13692,913,231.2,331.6
+5,not printed,up-16k,tokio,65152,35189,13427,1918,241.4,340.6
+5,not printed,up-16k,giong-http,63117,36293,13608,2227,251.3,356.6
+5,not printed,up-16k,giong-http-base,54634,41965,14578,3716,287.1,421.6
+5,not printed,up-16k,axum,52510,43619,14578,4463,299.3,489.9
+5,not printed,up-16k,giong,68207,33529,12367,2290,230.0,340.9
+5,not printed,up-16k,giong-base,64214,35567,13619,1946,237.8,507.7
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,103615,22113,8892,754,2439.9,3123.1
+5,not printed,json-256,tokio,74969,30569,12707,625,3346.3,5061.2
+5,not printed,json-256,giong-http,93402,24525,8863,1839,2729.7,3387.6
+5,not printed,json-256,giong-http-base,81374,28206,9981,2303,3123.8,3750.7
+5,not printed,json-256,axum,61672,37164,11397,4812,4134.5,5510.9
+5,not printed,json-256,giong,105683,21717,7980,1478,2408.5,3737.1
+5,not printed,json-256,giong-base,87380,26210,10009,1430,2913.9,3585.1
+5,not printed,json-256,giong+asks-every-1,105012,21870,8475,1189,2428.6,3154.6
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,119875,19103,7225,1121,2117.6,2435.9
+5,not printed,json-256-spin,tokio,88043,25991,9759,1597,2854.3,3830.6
+5,not printed,json-256-spin,giong-http,118291,19396,6399,2053,2144.7,2473.5
+5,not printed,json-256-spin,giong-http-base,108530,21110,7800,1430,2333.7,2693.9
+5,not printed,json-256-spin,axum,72715,31484,10981,2745,3458.6,4609.9
+5,not printed,json-256-spin,giong,119489,18892,7061,1077,2079.4,2872.8
+5,not printed,json-256-spin,giong-base,114401,20060,7732,1014,2223.1,2468.7
+5,not printed,json-256-spin,giong+asks-every-1,120084,18968,7003,1328,2090.9,2808.6
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,66902,34260,12842,1868,233.0,350.1
+5,not printed,up-16k,tokio,66655,34385,14060,937,235.7,336.3
+5,not printed,up-16k,giong-http,64030,35797,11707,3902,249.2,380.7
+5,not printed,up-16k,giong-http-base,60490,37814,13424,3098,256.1,407.8
+5,not printed,up-16k,axum,52864,43414,13590,5318,298.4,442.0
+5,not printed,up-16k,giong,67771,33638,11291,3226,232.1,321.4
+5,not printed,up-16k,giong-base,65836,34812,13282,1660,236.9,335.7
+5,not printed,up-16k,giong+asks-every-1,67851,33725,12431,2302,231.1,364.8
+5,not printed,json-256,tokio,54977,41641,17033,1419,4618.6,5547.2
+5,not printed,json-256,giong-http,93278,24585,8707,2009,2739.2,3419.9
+5,not printed,json-256,giong-http-base,82392,27786,10804,1327,3089.7,3652.4
+5,not printed,json-256,axum,60140,38060,14545,2078,4221.7,6148.6
+5,not printed,json-256,giong,105909,21653,7519,1917,2379.4,3092.7
+5,not printed,json-256,giong-base,88416,25981,10953,353,2890.6,4486.3
+5,not printed,json-256,giong+asks-every-1,104799,21879,8347,1192,2422.4,3107.4
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,103534,22170,8752,905,2430.0,3269.8
+5,not printed,json-256-spin,tokio,89086,25753,9264,1942,2849.7,3281.5
+5,not printed,json-256-spin,giong-http,115371,19872,7781,893,2175.1,2731.9
+5,not printed,json-256-spin,giong-http-base,108487,21092,7569,1651,2324.1,3031.0
+5,not printed,json-256-spin,axum,72545,31620,9688,4091,3490.5,3989.3
+5,not printed,json-256-spin,giong,122183,18795,7132,951,2082.0,2286.1
+5,not printed,json-256-spin,giong-base,115137,19928,8164,638,2208.0,2483.4
+5,not printed,json-256-spin,giong+asks-every-1,122204,18766,7125,1069,2071.7,2438.5
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,118934,19290,7324,1099,2120.1,2603.5
+5,not printed,up-16k,tokio,65519,35039,13827,1430,240.4,336.2
+5,not printed,up-16k,giong-http,64446,35587,11389,4119,248.3,338.0
+5,not printed,up-16k,giong-http-base,60171,38036,13237,3374,262.7,385.3
+5,not printed,up-16k,axum,50906,44818,12579,7057,299.0,562.2
+5,not printed,up-16k,giong,67487,33947,12268,2546,234.3,313.7
+5,not printed,up-16k,giong-base,65405,35004,14091,1194,237.5,413.6
+5,not printed,up-16k,giong+asks-every-1,67314,34049,11604,3249,234.2,327.6
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,68965,33263,11774,2491,230.6,286.3
+5,not printed,json-256,giong-http,93402,24530,8194,2508,2730.3,3346.4
+5,not printed,json-256,giong-http-base,76655,29905,11616,1223,3112.6,4951.3
+5,not printed,json-256,axum,56181,40838,14459,3337,4340.9,6331.4
+5,not printed,json-256,giong,107828,21256,7385,1882,2348.0,3014.8
+5,not printed,json-256,giong-base,91218,25088,10101,856,2813.0,3434.9
+5,not printed,json-256,giong+asks-every-1,105028,21815,8624,892,2407.1,3084.6
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,103619,22071,8590,1055,2446.5,3713.1
+5,not printed,json-256,tokio,78956,29018,10684,1978,3188.0,4080.1
+5,not printed,json-256-spin,giong-http,117012,19595,7543,1006,2158.1,2604.9
+5,not printed,json-256-spin,giong-http-base,108597,21026,7212,2003,2323.1,2963.9
+5,not printed,json-256-spin,axum,73511,31209,9545,4222,3453.0,3993.7
+5,not printed,json-256-spin,giong,121958,18807,7488,713,2084.0,2394.3
+5,not printed,json-256-spin,giong-base,115163,19930,7888,776,2211.5,2447.7
+5,not printed,json-256-spin,giong+asks-every-1,122500,18747,6700,1462,2074.1,2414.2
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,119616,19191,7130,1229,2136.5,2357.0
+5,not printed,json-256-spin,tokio,87441,26241,9741,1674,2854.2,3818.5
+5,not printed,up-16k,giong-http,64604,35514,11607,3869,246.5,465.4
+5,not printed,up-16k,giong-http-base,60335,38025,13202,3365,263.5,360.1
+5,not printed,up-16k,axum,53064,43284,12950,5886,297.1,438.0
+5,not printed,up-16k,giong,68220,33616,12363,2289,231.2,299.3
+5,not printed,up-16k,giong-base,66259,34619,14382,707,237.3,316.1
+5,not printed,up-16k,giong+asks-every-1,67601,33931,12015,2773,234.2,299.5
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,68532,33412,12989,1595,230.8,315.8
+5,not printed,up-16k,tokio,65617,35014,13568,1666,240.1,334.1
+5,not printed,json-256,giong-http-base,82371,27834,9857,2275,3072.9,3710.6
+5,not printed,json-256,axum,55917,41050,15084,2793,4446.6,6046.5
+5,not printed,json-256,giong,107856,21290,7819,1448,2359.8,2982.4
+5,not printed,json-256,giong-base,89032,25780,9296,1929,2864.8,3539.6
+5,not printed,json-256,giong+asks-every-1,104171,22027,8698,900,2429.4,3413.5
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,102613,22364,8067,1826,2439.8,3258.0
+5,not printed,json-256,tokio,56034,40984,15328,2508,4527.2,5282.4
+5,not printed,json-256,giong-http,96353,23809,8430,1945,2654.9,3421.4
+5,not printed,json-256-spin,giong-http-base,108754,21049,7638,1580,2326.5,2818.7
+5,not printed,json-256-spin,axum,73689,31080,10225,3339,3441.1,4143.1
+5,not printed,json-256-spin,giong,122436,18751,7222,947,2079.4,2314.4
+5,not printed,json-256-spin,giong-base,114608,20010,7739,999,2218.3,2501.8
+5,not printed,json-256-spin,giong+asks-every-1,122627,18726,6995,1166,2076.0,2282.7
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,120811,19008,7215,1065,2106.7,2327.7
+5,not printed,json-256-spin,tokio,88306,25881,10622,697,2857.6,3462.0
+5,not printed,json-256-spin,giong-http,118176,19413,7138,1331,2145.6,2454.9
+5,not printed,up-16k,giong-http-base,55658,41166,15151,2806,285.3,457.1
+5,not printed,up-16k,axum,53487,42889,14308,4380,295.5,432.3
+5,not printed,up-16k,giong,68775,33369,12038,2498,230.1,292.2
+5,not printed,up-16k,giong-base,66634,34455,13363,1641,236.8,298.1
+5,not printed,up-16k,giong+asks-every-1,68730,33307,11818,2727,229.7,300.8
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,69286,33123,12850,1578,230.1,328.9
+5,not printed,up-16k,tokio,65769,34882,13059,2137,238.2,340.3
+5,not printed,up-16k,giong-http,63689,35850,12749,2942,248.5,337.8
+5,not printed,json-256,axum,62946,36504,12902,2977,4068.1,5521.4
+5,not printed,json-256,giong,108615,21146,8339,863,2329.8,3084.6
+5,not printed,json-256,giong-base,89950,25510,9377,1910,2839.5,3569.9
+5,not printed,json-256,giong+asks-every-1,105818,21675,8266,1181,2392.4,3041.0
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,105186,21824,8168,1337,2412.5,3068.0
+5,not printed,json-256,tokio,55024,41741,16749,1419,4564.8,5848.0
+5,not printed,json-256,giong-http,93928,24328,9147,1330,2693.8,3568.5
+5,not printed,json-256,giong-http-base,82270,27882,11201,949,3079.0,3812.1
+5,not printed,json-256-spin,axum,73361,31262,10208,3403,3415.0,4316.1
+5,not printed,json-256-spin,giong,120236,19074,6628,1687,2090.6,2815.3
+5,not printed,json-256-spin,giong-base,114046,20115,7080,1709,2224.3,2699.6
+5,not printed,json-256-spin,giong+asks-every-1,121192,18948,7674,590,2073.8,2618.5
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,120578,19037,7724,585,2111.6,2412.6
+5,not printed,json-256-spin,tokio,87651,26165,10198,1200,2870.1,3760.5
+5,not printed,json-256-spin,giong-http,117115,19545,7324,1221,2160.5,2492.0
+5,not printed,json-256-spin,giong-http-base,109730,20897,7434,1695,2310.9,2611.3
+5,not printed,up-16k,axum,52634,43577,15131,3857,300.1,448.4
+5,not printed,up-16k,giong,67852,33818,10590,3914,232.6,299.0
+5,not printed,up-16k,giong-base,65993,34800,13018,2130,236.9,370.8
+5,not printed,up-16k,giong+asks-every-1,67698,33885,11075,3692,233.3,302.8
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,68916,33271,12694,1813,231.0,290.0
+5,not printed,up-16k,tokio,66787,34365,12397,2573,235.6,337.6
+5,not printed,up-16k,giong-http,63609,36007,11540,4174,248.4,446.5
+5,not printed,up-16k,giong-http-base,60748,37753,11828,4628,253.6,355.1
+5,not printed,json-256,giong,105794,21697,7971,1476,2398.5,3144.7
+5,not printed,json-256,giong-base,90836,25278,9112,1891,2796.1,3524.7
+5,not printed,json-256,giong+asks-every-1,107727,21313,7974,1305,2344.4,3099.8
+5,not printed,json-256,giong+asks-every-1+lent-at-most-0,105559,21757,8730,740,2416.6,2987.5
+5,not printed,json-256,tokio,60920,37631,14618,1795,4413.8,5165.5
+5,not printed,json-256,giong-http,92634,24702,9273,1517,2715.4,3728.5
+5,not printed,json-256,giong-http-base,81627,28045,11097,1148,3112.2,3762.9
+5,not printed,json-256,axum,54762,41836,14546,3708,4755.2,6203.2
+5,not printed,json-256-spin,giong,119493,19165,7522,617,2093.3,2642.1
+5,not printed,json-256-spin,giong-base,114258,20084,7512,1252,2233.0,2504.6
+5,not printed,json-256-spin,giong+asks-every-1,122503,18739,7075,1079,2074.2,2526.3
+5,not printed,json-256-spin,giong+asks-every-1+lent-at-most-0,120225,19054,7733,595,2110.5,2386.2
+5,not printed,json-256-spin,tokio,88783,25695,9914,1184,2832.1,4389.9
+5,not printed,json-256-spin,giong-http,115840,19565,7367,1143,2150.4,3112.6
+5,not printed,json-256-spin,giong-http-base,108799,21027,7681,1509,2320.5,2867.4
+5,not printed,json-256-spin,axum,71700,31914,11181,2933,3494.0,4393.1
+5,not printed,up-16k,giong,67578,33924,12714,2080,234.0,311.9
+5,not printed,up-16k,giong-base,66686,34394,13115,1874,236.7,344.5
+5,not printed,up-16k,giong+asks-every-1,67887,33722,12654,2071,231.7,353.9
+5,not printed,up-16k,giong+asks-every-1+lent-at-most-0,66420,34483,12931,2116,230.2,433.6
+5,not printed,up-16k,tokio,66612,34436,13129,1876,235.5,340.7
+5,not printed,up-16k,giong-http,64802,35363,12053,3375,244.2,338.3
+5,not printed,up-16k,giong-http-base,59473,38543,11554,5252,265.1,389.2
+5,not printed,up-16k,axum,52577,43436,13964,5051,296.5,508.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,89268,27322,9968,1224,2874.9,3710.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,78807,30980,10503,2180,3159.9,9952.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,87260,27935,9844,1611,2906.5,3579.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,88150,27671,9922,1417,2881.1,3696.3
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,77176,31614,11134,1822,3311.4,4342.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,64375,37886,13105,2427,3259.6,6810.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,65005,37486,13216,2163,3896.6,4550.2
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,41201,59243,17818,6445,6192.6,6864.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,135345,17967,5113,2285,1860.6,2246.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,122201,19926,6025,2169,2067.2,2474.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,135943,17941,5975,1387,1857.0,2130.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,127570,19075,6030,1820,1960.5,3022.3
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,91487,26578,9195,1427,2748.6,4045.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127821,19075,5807,2015,1989.7,2313.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,113898,21344,6874,1782,2193.5,3895.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,70309,34582,10031,4164,3482.6,5648.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,78671,30925,11318,1390,200.8,310.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71315,34212,12043,1971,222.8,297.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,79883,30458,9774,2737,197.1,339.0
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,73540,33134,10407,3186,215.7,334.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,70127,34636,13138,1113,218.2,458.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,56276,43234,14710,3053,280.9,443.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51434,47386,14877,4554,306.7,440.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43700,55741,14656,8221,363.1,564.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,97247,24761,9477,642,2581.3,3340.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103168,23569,9076,605,2456.6,3203.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111709,21845,6991,1958,2276.7,2916.4
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,82517,29564,10977,1136,3097.1,3938.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,90051,27104,9190,1907,2825.3,3448.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75095,32464,10190,3119,3368.3,4050.2
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,51706,47186,14503,4834,4970.0,6273.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,98793,24611,8222,1897,2458.6,5300.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,127507,19083,6143,1706,1981.9,2456.1
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141154,17245,5738,1356,1795.4,2093.7
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,133298,18262,6181,1324,1882.2,2291.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,96860,25195,8572,1773,2606.7,3022.7
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,126071,19350,6246,1588,2017.1,2407.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,116564,20914,7069,1515,2170.4,2509.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74610,32685,8375,5025,3329.9,5225.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140533,17348,5366,1754,1807.9,2151.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71983,33893,9979,3905,221.4,292.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80602,30236,9301,3100,195.2,294.0
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,65257,35153,10772,3351,206.7,687.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73874,32991,12264,1269,211.7,332.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,63128,38623,11380,4453,249.0,358.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53176,45641,12337,6462,293.6,430.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43127,56337,17746,5070,364.0,804.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,78028,31206,10810,2002,200.6,336.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104159,23433,8098,1500,2436.3,2907.9
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114372,21358,7510,1229,2234.1,2924.6
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,85104,28582,10280,1469,3010.5,3862.9
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89169,27374,9983,1226,2846.7,3445.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,66528,36651,12207,2817,3391.5,6482.5
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,50422,48317,14562,5267,5106.6,6437.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,106201,22938,8089,1324,2400.5,3067.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,99016,24623,8043,2050,2557.4,3132.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142013,17199,5736,1308,1787.7,2000.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,135910,17964,6301,1068,1863.9,2148.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98575,24731,9719,442,2559.3,3262.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,124403,19468,5302,2592,2008.7,3036.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,115016,20927,5926,2765,2164.9,2785.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75588,32285,8500,4702,3333.7,3799.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,139783,17428,5903,1265,1809.0,3257.3
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129459,18863,6501,1238,1965.6,2191.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80108,30468,9749,2730,198.2,264.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,72774,33501,11373,2360,217.1,310.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,72880,33512,12215,1500,215.3,315.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,56656,43070,13236,4136,277.4,411.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52636,46400,14837,4154,302.7,425.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43487,56127,17237,5746,363.4,567.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,79668,30576,9604,2940,198.1,275.8
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71954,33906,11504,2388,220.2,287.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,109792,22246,8536,569,2341.7,2940.3
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,86481,28202,9571,1986,2937.7,3696.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,89440,27235,10129,1048,2827.7,3673.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77277,31510,10711,2223,3269.4,4032.1
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,52454,46473,14291,4764,4893.1,5765.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,103140,23616,7421,2272,2460.8,3023.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,92778,26254,8924,1852,2603.1,6192.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103856,23476,8719,902,2450.9,2915.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138141,17647,5952,1299,1841.1,2072.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98083,24778,8751,1458,2549.6,3146.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,129912,18735,6568,1132,1960.3,2318.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117195,20780,6656,1884,2157.9,2476.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75174,32420,9213,4075,3347.9,3890.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140394,17347,6012,1121,1804.5,2139.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,125992,18995,6455,1383,1972.9,2440.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141592,17208,5744,1334,1790.0,2041.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,76056,32111,10474,2670,206.5,290.4
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73311,33314,12358,1278,214.3,315.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,57220,42638,12826,4366,275.6,386.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51583,47324,14840,4543,309.0,394.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,44094,55384,14523,8147,362.5,542.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,76882,31482,9753,3251,199.4,532.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,67118,36298,12337,2560,216.7,745.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,78836,30921,9112,3566,200.9,302.4
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,82544,29591,10977,1136,3123.9,3877.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,91469,26685,9219,1707,2772.3,3612.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,77678,31402,11262,1609,3262.5,3848.7
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,52090,46869,13197,5999,4919.3,6048.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,103140,23666,8481,1212,2457.1,2904.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,100302,24323,8252,1713,2550.5,3117.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,106587,22895,7767,1612,2419.6,3057.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115242,21194,6910,1761,2213.7,8114.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98743,24715,7336,2788,2557.6,2911.2
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,129217,18896,6283,1459,1975.2,2332.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,116082,20955,6810,1670,2151.4,3343.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,76234,32033,9483,3621,3312.0,3709.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141509,17254,5685,1396,1789.4,2097.1
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,130309,18729,6684,986,1924.8,2356.1
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142124,17182,5285,1658,1792.2,2024.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139567,17497,6554,614,1825.1,2030.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,72797,33505,12442,1287,215.7,332.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,61262,39787,11727,4334,260.4,389.0
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,53578,45483,14867,3498,294.2,419.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43986,55440,16335,6392,361.5,625.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,80491,30274,8928,3494,195.9,294.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72395,33631,12513,1294,218.8,335.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,79712,30548,9991,2155,198.3,276.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77922,31308,10423,2205,200.8,265.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,86992,28024,9155,2334,2908.0,3801.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76647,31794,11005,2038,3304.4,3873.6
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,53094,45914,13825,5000,4852.1,5776.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,106985,22781,8761,584,2400.3,5031.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,99004,24656,8517,1577,2572.1,3201.9
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104862,23261,7890,1786,2433.5,2934.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113483,21481,7844,963,2252.4,2979.4
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,84311,28923,10003,1852,3012.7,3867.7
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,125941,19308,6074,1869,2006.1,2444.1
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117512,20714,7334,1119,2153.2,2484.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75031,32466,9404,3903,3357.2,3847.1
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141604,17206,6239,832,1792.0,2086.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128828,18939,6442,1333,1972.5,2231.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,141506,17234,5539,1539,1793.1,2086.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,137590,17735,6009,1265,1850.1,2124.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,97581,24958,9199,1022,2571.7,3192.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,59818,40751,8356,8356,265.3,378.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52694,46271,13341,5633,298.7,430.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43174,56569,17726,5426,367.7,562.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,78586,31051,9736,2980,199.7,297.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70945,34356,11448,2642,219.1,539.6
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80867,30149,10429,1738,195.7,265.0
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77555,31445,7852,5033,202.1,270.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73644,33134,10818,2757,212.6,306.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,75621,32200,11980,1239,3335.9,3990.5
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,51553,47280,14539,4846,4926.2,7476.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,105451,23105,7407,2074,2436.9,2990.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,97722,24934,8628,1598,2602.0,3099.9
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,102212,23839,8708,1222,2468.9,3160.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,112352,21446,8203,556,2232.3,3147.8
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,85716,28484,9839,1822,3012.9,3772.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,88693,27489,9688,1585,2851.7,3559.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118468,20594,6996,1447,2143.9,2466.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74710,32539,8152,5226,3331.1,4493.3
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140920,17306,5687,1422,1801.9,2124.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129401,18814,5941,1794,1946.1,2364.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,140903,17283,6176,926,1794.6,2094.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138606,17590,5818,1375,1830.8,2080.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98916,24660,8823,1302,2554.2,2901.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127794,19052,6586,1136,1989.7,2410.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51721,47121,12379,6944,307.9,421.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43946,55581,17061,5687,363.2,551.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,79744,30520,10966,1567,198.5,284.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,73877,33022,10570,2960,216.7,302.1
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,80073,30387,10531,1950,197.1,324.4
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,75490,32289,10968,2276,208.3,308.8
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73410,33198,12344,1277,213.4,315.8
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,61347,39749,11968,4329,255.2,416.7
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,53343,45789,11124,7318,4825.5,5640.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,103982,23443,8709,901,2457.5,2911.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,98415,24596,9048,1111,2573.1,3305.5
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,105031,23216,7434,2082,2431.8,3021.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,111191,21955,7164,1826,2381.5,2932.1
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,86623,28170,11179,361,2961.8,3609.4
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,91338,26728,10258,684,2790.9,3326.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,76400,31922,12064,1022,3326.8,3865.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75831,32172,10187,2986,3322.2,3848.3
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,141278,17284,5813,1268,1794.8,2068.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,129176,18893,6203,1551,1973.7,2311.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142676,17105,5890,1117,1783.3,1989.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,138256,17639,6022,1225,1837.6,2111.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98314,24804,8922,1133,2565.5,2918.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127126,19147,6646,1218,2004.5,2530.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118124,20628,6993,1472,2143.0,2486.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43844,55733,13180,9618,365.8,550.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,78729,30968,10118,2579,201.4,266.8
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72795,33490,11585,2145,218.7,327.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,78804,30883,9512,3171,199.7,312.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77702,31389,10857,2011,202.6,293.2
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73137,33344,11959,1708,215.2,311.4
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,57383,42427,12796,4628,273.5,434.0
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52134,46732,14383,4794,300.6,431.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong,103151,23608,7876,1817,2454.6,2952.6
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-base,93383,26142,9699,1003,2559.1,7554.3
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,102763,23754,8665,1064,2476.6,2890.7
+6,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,113984,21411,7261,1507,2246.2,2861.0
+6,AMD EPYC 7763 64-Core Processor,json-256,tokio,86752,28142,10803,720,2966.5,3725.2
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http,90309,27002,7954,3112,2809.2,3391.1
+6,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78684,31027,9130,3573,3242.6,3796.7
+6,AMD EPYC 7763 64-Core Processor,json-256,axum,51825,47103,13262,6028,4971.8,5891.0
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140674,17351,5944,1168,1797.9,2837.6
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128324,18938,7127,679,1957.8,2482.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,137139,17789,6227,1074,1793.7,3207.9
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,137422,17722,6547,739,1842.0,2293.3
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98604,24707,9266,882,2547.8,2914.5
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,84320,25669,7673,2790,1995.9,10225.4
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,117326,20732,6239,2288,2149.4,3037.8
+6,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75628,32214,8644,4586,3328.5,3828.8
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong,79733,30543,9600,2939,198.8,297.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,73453,33172,11697,1914,216.5,313.3
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,77746,31095,9843,3013,199.4,436.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,77661,31382,9455,3420,201.6,388.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74238,32841,11359,2104,211.4,311.9
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,55895,43593,13691,4191,282.1,421.5
+6,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52177,46753,14073,5390,301.8,428.7
+6,AMD EPYC 7763 64-Core Processor,up-16k,axum,43819,55643,17827,4992,363.1,567.0
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,91333,26674,9745,1197,2794.7,3755.9
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,80239,30345,11292,1168,3152.3,3803.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,96709,25243,8558,1776,2635.7,3682.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,97889,24936,8617,1596,2608.9,3240.8
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,72799,33180,12443,1073,3192.8,7156.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,85343,28580,8236,3477,2982.4,3901.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,69982,34863,12943,1339,3642.6,4103.7
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,50033,48774,14673,5307,5162.8,6470.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140037,17422,5783,1367,1813.8,2096.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,121174,20087,7652,607,2041.2,3126.6
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,140624,17331,5905,1222,1784.1,2536.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,139894,17399,6134,1022,1812.1,2171.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,94522,25785,9068,1535,2664.8,3398.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130596,18684,5776,1888,1942.8,2940.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119531,20410,6578,1771,2112.1,2461.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,72742,33526,9209,4514,3457.8,4644.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82096,29711,10653,1522,191.5,285.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72520,33654,11848,1939,219.5,344.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82223,29655,9498,2659,191.5,277.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,74523,32646,11949,1467,194.9,563.3
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74336,32818,11977,1471,211.0,325.0
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,64098,38050,11697,3899,245.1,371.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50810,48048,14449,5226,308.7,514.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,43915,55603,15648,7113,363.2,549.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,97746,24992,7669,2556,2606.7,3273.9
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103404,23596,8158,1511,2439.9,2992.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,110146,22091,7372,1701,2341.5,2988.2
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,87537,27893,10351,1071,2929.9,3413.4
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,93530,26078,7181,3507,2711.9,3608.0
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,79191,30801,11438,1183,3208.4,3796.6
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,45295,53416,18621,3448,5407.0,10231.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,103501,23542,7997,1660,2455.0,2875.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,130372,18693,6634,995,1912.2,2845.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142529,17109,6232,791,1781.2,2117.3
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,140832,17331,5728,1383,1801.2,2052.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,96972,24857,9553,758,2538.6,3893.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,127050,19158,6703,1176,1941.7,3089.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,118802,20498,6940,1487,2123.8,2485.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74706,32621,9057,4323,3361.3,3889.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142067,17175,5818,1225,1762.6,2447.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72458,33616,11210,2587,218.6,336.0
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82193,29629,7790,4180,192.2,276.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,80147,30404,11108,1364,195.1,310.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74668,32640,12135,1255,210.1,310.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,62900,38748,10182,5712,250.5,351.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,50812,47941,13832,5840,310.0,414.3
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,44324,55085,15507,7048,358.0,549.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82527,29524,9650,2460,191.1,269.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,98535,24603,9036,1110,2456.8,5365.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,98014,24859,9243,956,2572.3,3096.7
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,86874,28061,10427,1079,2942.9,3774.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,93535,26058,9184,1503,2705.8,5340.6
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78183,31147,9790,2997,3231.9,4074.3
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,48377,50461,14855,5813,5209.2,7826.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,104019,23473,8248,1350,2457.1,2866.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,96221,25347,8603,1786,2548.6,6001.2
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142057,17176,6176,823,1778.7,2246.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,140966,17245,5666,1339,1790.3,2014.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,98418,24802,9021,1018,2547.6,2935.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,131697,18495,5834,1761,1923.4,2440.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119033,20483,6488,1802,2129.4,2517.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74756,32631,8606,4918,3354.2,3948.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,143056,17057,5818,1183,1772.8,2060.6
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,130151,18747,6054,1541,1948.8,2196.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82644,29504,9262,2835,191.5,264.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,79258,30767,10049,2168,198.8,266.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74819,32614,11274,2088,209.9,450.5
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,63802,38231,10528,5142,248.1,381.3
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51402,47445,13067,6382,307.4,412.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,44078,55406,14174,8504,360.6,561.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,79331,30690,10042,2560,191.8,459.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71776,33939,12187,1741,220.6,311.8
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,117048,20826,6937,1601,2181.5,3027.6
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,87257,27991,10023,1432,2910.4,3867.4
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,95427,25573,8673,1800,2660.3,3243.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,79456,30685,11008,1573,3169.8,4123.6
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,52712,46342,13925,5037,4907.1,5696.4
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,102741,23732,8209,1520,2454.6,3084.8
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,100045,24393,7961,2029,2552.3,3081.1
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103903,23490,7066,2556,2444.7,2807.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,142137,17163,5095,1951,1788.4,2397.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99313,24578,9058,1006,2536.8,2887.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,117100,20579,6273,2133,1951.8,3654.2
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119161,20473,6054,2348,2131.0,2757.2
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75015,32526,9049,4436,3340.0,3974.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142951,17063,5687,1320,1771.6,2080.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,131725,18528,6318,1285,1934.3,2482.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,143234,17031,5494,1498,1769.5,2069.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,81551,29749,9768,2490,191.5,292.5
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,73863,33073,12052,1480,208.3,422.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,63800,38175,12977,2693,246.4,389.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51093,47784,13759,5809,309.0,396.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,44166,55252,15914,6719,360.2,561.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,81130,30048,11554,770,191.2,409.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,73859,33046,11633,1904,215.8,314.2
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82567,29501,9838,2270,190.5,275.0
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,84690,28828,10695,1106,3040.4,3804.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,94017,25959,8138,2491,2714.6,3266.9
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,79452,30695,10418,2162,3186.9,3828.3
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,50149,48649,14947,4982,5213.2,5978.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,105963,23020,7804,1620,2410.0,2943.9
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,100559,24265,8697,1242,2522.2,3015.6
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,103636,23534,7987,1658,2447.0,2910.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,116633,20929,7629,937,2157.7,4468.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99395,24555,9357,720,2537.7,2857.3
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,129838,18784,6002,1699,1961.5,2313.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119136,20422,6749,1658,2121.8,2468.6
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75861,32179,10751,2428,3328.4,3723.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,143144,17052,5739,1264,1767.7,2040.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,132676,18389,5771,1776,1899.5,2144.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,139380,17305,5818,1247,1770.8,2637.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,141438,17241,5125,1947,1790.9,2160.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74071,32922,12866,633,211.2,323.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,62879,38810,14160,1739,249.8,385.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51096,47726,17122,2446,308.5,420.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,44351,55057,14794,7749,359.6,543.3
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82689,29478,10386,1700,190.7,268.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,70194,34770,11569,2670,224.9,324.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82598,29485,9831,2269,190.6,288.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,80498,30300,9314,3105,194.6,294.6
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,94532,25788,8755,1817,2687.4,3514.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78036,31218,10406,2401,3239.7,3940.4
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,54123,45046,12120,6349,4762.8,6348.8
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,103490,23547,7545,1962,2456.8,2901.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,102358,23855,8392,1373,2490.6,3003.0
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,105452,23142,7703,1778,2408.3,2889.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,116949,20839,7613,935,2164.6,2821.5
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,88038,27752,9581,1774,2916.9,4756.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,129332,18845,5916,1820,1936.3,2667.3
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,106512,22905,7740,1629,2126.2,4099.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75533,32292,9390,3826,3333.1,3862.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,143594,16964,5823,1144,1765.8,2094.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,128618,18968,6032,1755,1940.3,3316.6
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,143044,17068,5499,1500,1775.6,1992.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,141315,17268,6160,924,1800.3,2157.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99129,24615,9042,1055,2538.3,2870.2
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,62914,38745,11422,4469,251.2,355.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,52041,46813,15303,3901,304.8,419.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,44329,55090,14802,7753,358.1,535.3
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82165,29667,9124,3041,191.7,270.4
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,71162,34297,12069,1975,223.3,290.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82394,29583,9099,2844,191.7,254.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,81365,29985,9600,2688,193.0,417.1
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75225,32454,10796,2491,209.1,302.0
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78188,31071,9790,2997,3190.7,6120.6
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,52841,46174,12414,6503,4853.7,5973.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,104410,23347,7929,1646,2440.8,2819.8
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,99898,24392,8909,1250,2551.3,3213.6
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,102614,23714,8219,1522,2462.6,3078.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,98898,24668,8528,1579,2573.2,2892.1
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,88024,27710,10113,1242,2904.5,3563.8
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,94574,25701,8590,1982,2686.2,3277.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119456,20370,6674,1699,2121.7,2414.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74259,32751,10668,2798,3373.2,4027.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,142724,17088,5717,1204,1779.2,2721.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,132723,18353,5882,1665,1897.6,2207.3
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,143597,17005,5568,1392,1768.1,2044.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,141121,17289,5787,1286,1794.6,2069.0
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99380,24558,9510,568,2533.6,2845.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,128038,18837,6153,1538,1939.0,2724.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51085,47708,13149,6422,308.1,480.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,43728,55855,16428,6428,365.0,547.0
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,80114,30371,9748,2924,190.8,422.4
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,66550,36657,11265,3755,238.0,310.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,83077,29352,8458,3571,190.4,420.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,78298,31152,11966,798,200.0,305.0
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74445,32800,10703,2728,209.7,318.2
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,63520,38414,11067,4673,248.8,338.4
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,53601,45481,13693,4953,4800.0,5587.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,104113,23394,8098,1500,2448.8,3031.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,100813,24185,9140,775,2529.2,3091.5
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,105236,23203,7416,1928,2410.5,2817.9
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,110815,22030,7612,1410,2282.0,3763.1
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,83921,28893,11165,744,3001.5,4305.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,94951,25664,8884,1645,2683.5,3197.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78564,31009,8947,3777,3211.4,4111.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,74859,32587,9240,4264,3362.8,5732.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,143291,17015,5654,1313,1771.0,2035.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,132670,18398,6023,1506,1909.0,2127.9
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,144080,16941,5855,1092,1761.8,2030.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,142208,17163,6207,828,1788.3,2011.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99814,24434,8865,1163,2532.1,3035.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,130550,18676,6131,1561,1949.2,2254.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,119728,20354,6682,1671,2114.2,2464.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,43719,55823,15719,7145,364.1,553.6
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82671,29508,9070,3023,190.7,267.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,69968,34883,11384,2902,229.2,310.4
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,82618,29462,9831,2269,189.8,471.5
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,82058,29748,8946,3236,191.3,257.4
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,74710,32685,11290,2091,210.0,306.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,62320,39174,11026,5012,252.3,358.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,49788,48939,13178,6903,309.1,687.1
+7,AMD EPYC 7763 64-Core Processor,json-256,giong,100589,24221,8066,1706,2461.0,4785.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-base,102078,23908,8413,1377,2490.8,3002.6
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1,104547,23345,7769,1793,2438.2,2889.3
+7,AMD EPYC 7763 64-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115759,21094,7958,809,2176.2,5459.5
+7,AMD EPYC 7763 64-Core Processor,json-256,tokio,87529,27906,9816,1606,2931.2,3972.2
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http,95460,25553,8509,1964,2635.8,4297.7
+7,AMD EPYC 7763 64-Core Processor,json-256,giong-http-base,78184,31206,11188,1598,3230.2,3973.0
+7,AMD EPYC 7763 64-Core Processor,json-256,axum,52066,46895,13797,5399,4940.0,5924.1
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong,140898,17291,5430,1671,1776.2,2455.2
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-base,134132,18192,5725,1728,1894.0,2144.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1,142478,17119,5493,1526,1772.2,2225.5
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,141031,17293,5471,1609,1802.7,2094.3
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,tokio,99158,24492,9324,717,2533.1,3255.7
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http,131861,18503,5452,2120,1936.2,2249.4
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,giong-http-base,116665,20667,6954,1614,2127.0,3895.8
+7,AMD EPYC 7763 64-Core Processor,json-256-spin,axum,75548,32228,9912,3304,3321.3,4187.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong,82222,29662,9496,2659,191.3,268.5
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-base,72615,33549,12047,1721,219.4,365.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1,73495,33138,11474,2125,193.5,631.9
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,81488,29959,9392,2875,192.3,262.8
+7,AMD EPYC 7763 64-Core Processor,up-16k,tokio,75478,32369,12417,828,208.7,309.7
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http,61920,39388,11605,4541,254.0,379.2
+7,AMD EPYC 7763 64-Core Processor,up-16k,giong-http-base,51483,47405,14261,5158,306.9,385.5
+7,AMD EPYC 7763 64-Core Processor,up-16k,axum,43925,55582,15642,7110,362.1,552.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,102493,25246,8534,1219,2432.0,4272.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,96479,26821,9066,1295,2491.4,4459.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,110537,23440,7629,1413,2286.0,2872.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,105589,24565,8582,888,2402.9,2802.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,79217,32744,11832,789,3287.8,3747.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,103655,25007,8138,1507,2466.5,2984.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,95824,27023,8964,1467,2653.5,3158.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,69624,37221,11444,2917,3691.0,4408.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,155081,16707,5893,561,1643.1,1799.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,144724,17883,6205,712,1765.8,2022.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,156792,16530,5165,1221,1619.6,1910.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,152433,16996,5808,762,1672.5,1836.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,108965,23563,7410,1752,2296.8,2913.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,147779,17489,4001,2770,1717.8,1975.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,134916,19162,5503,1909,1882.4,2334.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,91675,28244,9023,2043,2768.6,3090.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,97221,26635,8356,1928,162.2,215.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94289,27453,8281,2319,167.3,213.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,99770,25956,7826,2191,159.7,191.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,97942,26468,8769,1435,160.4,251.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,93630,27654,9340,1334,164.0,332.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,81693,31659,8219,4014,192.5,282.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,67463,38415,11808,3010,214.7,408.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66214,38901,9674,5427,238.3,346.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,107113,24193,8167,1167,2378.3,2684.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,118877,21745,7621,788,2125.9,2843.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,116932,22168,7479,1068,2175.5,2504.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103361,25081,8460,1209,2450.1,2942.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110575,23313,7488,1554,2266.4,3771.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,108777,23792,7755,1436,2341.9,2849.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,74705,34643,10869,2508,3432.7,4224.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,120631,21463,6731,1553,2101.6,2618.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,149328,17343,5174,1437,1706.5,1942.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,158687,16303,5311,990,1581.9,2147.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,157351,16453,5830,538,1619.7,1846.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,117296,22088,7561,976,2160.2,2423.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,151871,17041,6000,590,1680.2,1876.1
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138600,18669,5737,1487,1835.0,2156.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93529,27705,7708,2989,2704.9,3029.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,161625,16015,5116,1077,1575.5,1794.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94455,27372,9427,1158,167.3,239.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,99100,26091,8037,2049,160.0,217.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,99325,26053,7863,2202,158.5,234.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,93423,27652,9699,1003,163.6,308.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,84290,30590,9079,2779,186.6,254.9
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,74660,34647,10250,3138,211.5,296.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66580,38945,11260,3988,238.9,451.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,95297,27166,9344,1147,162.0,344.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,120794,21444,7241,1034,2102.6,2554.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,115651,22358,7697,945,2185.2,3043.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,104133,24906,8098,1500,2446.2,3009.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,112101,23114,7664,1254,2274.6,2737.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,108871,23784,7602,1578,2337.5,2764.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,72697,35654,10961,2794,3523.8,4137.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,117810,21857,7025,1458,2095.6,3944.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106195,24412,7648,1765,2399.7,2692.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,160495,16091,5154,995,1572.2,2131.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,155820,16601,4935,1490,1627.2,1904.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,116804,22145,7060,1480,2164.6,2451.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,150728,17162,5762,879,1687.1,2428.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138669,18640,5985,1135,1824.2,2141.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,93484,27682,6670,4033,2695.4,3008.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,161651,15999,5315,886,1572.1,1802.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,148058,17442,5463,1291,1712.5,2105.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,99992,25867,9060,937,159.8,212.9
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,100448,25760,8396,1555,157.2,207.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,96456,26847,9069,1296,162.1,236.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,84037,30784,8551,3346,186.3,261.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,75620,34241,10948,2272,209.3,294.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65474,39545,11927,3339,238.6,504.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,98628,26235,7917,2217,161.0,193.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95037,27244,8709,1643,166.9,233.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,117225,22114,7196,1333,2176.8,2561.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103373,25038,8611,1058,2461.0,3006.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,100198,25851,8107,1871,2304.7,4330.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,110042,23477,7097,1987,2311.5,2863.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,73328,35338,8521,5113,3513.8,4184.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,123594,20972,6697,1390,2057.3,2506.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106728,24288,8197,1171,2386.7,2735.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,122709,21126,7255,891,2070.0,2557.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,156828,16519,5288,1094,1622.4,1833.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,116210,22288,6708,1917,2169.8,2573.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,151152,17129,5277,1319,1684.9,1901.0
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138186,18723,5280,1967,1838.0,2063.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,89741,28529,7750,3391,2700.2,4083.1
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,160498,16141,5421,813,1583.2,1865.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,139863,18189,6059,980,1707.4,3868.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,160039,16155,4692,1564,1581.0,2256.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,99001,26159,7728,2366,159.8,216.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,92949,27884,9577,1176,168.3,247.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,80853,32021,9852,2511,195.9,265.9
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,72787,35604,10942,2789,216.0,287.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66650,38874,8904,6093,237.3,342.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,96769,26729,8876,1291,163.7,213.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95715,27067,8974,1468,166.2,207.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,92081,28122,8819,1866,173.0,213.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,104912,24721,7890,1638,2427.9,3757.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,109145,23722,7585,1574,2333.4,2817.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,108880,23788,7889,1291,2329.8,2919.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,65914,39250,10903,4267,3967.3,4773.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,121298,21356,7340,901,2090.0,2654.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,108240,23934,7359,1876,2352.7,2707.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,123461,20965,7463,632,2056.8,2586.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114901,22501,7612,1087,2205.4,2786.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,115445,22399,7436,1239,2193.5,2488.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,149476,17310,5373,1320,1695.4,1941.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,137870,18755,5623,1636,1840.4,2622.0
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,92045,28102,9278,1590,2734.3,3307.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,162085,15981,5280,895,1569.0,1784.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,148185,17480,5673,1076,1715.9,1917.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,160359,16081,5303,930,1574.1,1939.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,154837,16722,5813,656,1618.6,2229.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95446,27132,8673,1800,164.0,238.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,82999,31187,9784,2258,189.8,272.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73348,35299,10859,2768,215.9,293.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65977,39258,11361,3787,239.7,354.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,94166,27450,8790,1824,167.7,246.9
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94529,27418,8920,1652,167.4,208.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,97700,26445,8953,1439,161.2,220.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,98947,26146,8051,2052,158.8,230.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110552,23420,7771,1272,2290.2,2871.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,104540,24701,8517,896,2370.1,4643.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,70500,36772,11077,3102,3659.9,4521.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,123872,20906,7188,883,2057.0,2571.2
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106861,24245,7017,2339,2385.1,2772.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,120507,21507,6738,1555,2107.5,2601.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114152,22660,7527,1232,2207.1,2825.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,101334,25529,8785,1079,2508.8,3052.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,149379,17307,5734,972,1699.2,1936.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138018,18728,5544,1599,1840.0,2112.1
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,90960,28430,8407,2587,2777.3,3139.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,161404,16004,4832,1276,1570.2,1925.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,148182,17452,6184,571,1712.5,1955.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,160841,16110,5238,1065,1581.4,2075.3
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,156073,16587,5562,848,1625.7,1861.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,116664,22218,7402,1169,2164.5,2495.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,81386,31794,9594,2686,193.2,289.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73911,34958,9511,4016,214.7,292.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66504,38942,11743,3288,237.9,347.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,92496,27992,9116,1688,169.9,208.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95922,26997,9118,1303,166.4,208.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98761,26219,8063,2055,160.3,197.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,98607,26203,7444,2693,158.4,264.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95810,27040,9131,1304,163.0,238.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,108096,23928,7801,1445,2354.1,2813.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,75105,34483,10606,2703,3403.3,4161.9
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,122309,21155,7406,766,2060.7,2677.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,106611,24246,8060,1319,2385.2,2935.0
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,117684,21995,7430,1061,2093.8,3602.1
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,114649,22554,8038,681,2212.4,2607.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,101103,25648,8653,1236,2523.8,3198.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110050,23522,7665,1419,2301.7,2963.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,138014,18762,5883,1366,1837.3,2114.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,91612,28256,7337,3590,2753.2,3993.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,160633,16087,5869,361,1578.3,1820.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,148318,17440,5662,1093,1710.7,1948.2
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,161626,16023,4933,1256,1572.5,1774.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,153783,16784,4996,1508,1625.1,2304.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,116257,22279,7999,615,2172.8,2462.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,147229,17585,5316,1477,1704.7,2466.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,74742,34672,10241,3135,211.0,282.9
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66481,38997,9163,5874,238.6,345.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,98983,26163,7733,2367,159.6,204.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,95221,27196,8364,2132,166.7,207.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98934,26114,7737,2368,159.8,226.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,100078,25835,8271,1717,157.2,205.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95413,27156,9168,1146,163.9,235.8
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,80832,32018,9663,2512,196.3,252.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,72670,35607,9671,4083,3507.9,5291.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,122059,21165,6782,1408,2071.9,2687.5
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,107362,24127,7711,1600,2384.4,2791.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,120764,21472,6854,1552,2104.0,2594.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,116429,22232,6841,1744,2177.8,2610.2
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,101611,25457,8456,1384,2491.9,3078.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,111339,23267,6735,2245,2280.0,2852.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,108635,23810,8052,1294,2340.4,2793.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,90920,28443,8268,2756,2769.0,3186.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,158614,16289,5376,834,1576.5,2167.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,146293,17700,5617,1204,1710.9,2350.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,160019,16193,5256,997,1585.7,2005.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,155952,16616,5818,592,1626.6,1896.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,115877,22317,7911,730,2176.5,2653.7
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,149490,17281,5290,1397,1694.7,1924.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,137355,18811,6185,1085,1839.1,2185.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,66562,38866,10796,4224,237.3,350.1
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,90208,28695,8482,2423,168.6,378.7
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,91934,28098,8833,2038,166.2,423.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98314,26318,8578,1589,161.4,205.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,99530,26031,8162,1883,157.4,220.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,94885,27273,9219,1317,163.5,263.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,82914,31215,9041,3014,188.6,254.5
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,73981,35006,9292,4223,215.7,273.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong,123077,21039,7106,1015,2061.5,2547.8
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-base,105812,24478,7823,1624,2401.0,2760.6
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1,122555,21122,7136,1019,2074.0,2580.7
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong+asks-every-1+lent-at-most-0,116927,22135,7212,1336,2177.3,2526.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,tokio,103494,25021,8601,1056,2454.6,2901.4
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http,110302,23451,8072,991,2287.9,2857.2
+8,AMD EPYC 9V74 80-Core Processor,json-256,giong-http-base,104518,24791,7471,2092,2413.6,3128.3
+8,AMD EPYC 9V74 80-Core Processor,json-256,axum,71526,36242,9390,4586,3600.5,4426.5
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong,158951,16205,5452,832,1584.8,2196.9
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-base,147602,17522,5425,1356,1715.5,2006.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1,159708,16189,5177,1090,1589.4,1834.8
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong+asks-every-1+lent-at-most-0,155444,16640,5155,1197,1633.8,1831.0
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,tokio,115855,22265,7504,1126,2168.9,2625.4
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http,149070,17346,5638,1074,1699.5,1992.6
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,giong-http-base,137778,18779,5767,1495,1843.6,2883.1
+8,AMD EPYC 9V74 80-Core Processor,json-256-spin,axum,91950,28148,7097,3785,2749.5,3142.4
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong,98711,26217,7752,2373,158.8,240.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-base,94773,27331,7747,2802,167.0,231.6
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1,98473,26167,8722,1269,159.2,228.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong+asks-every-1+lent-at-most-0,98850,26186,8531,1580,157.6,275.2
+8,AMD EPYC 9V74 80-Core Processor,up-16k,tokio,95156,27192,9682,821,164.3,240.0
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http,81403,31804,9976,2302,193.7,261.3
+8,AMD EPYC 9V74 80-Core Processor,up-16k,giong-http-base,74535,34751,11106,2305,210.4,309.5
+8,AMD EPYC 9V74 80-Core Processor,up-16k,axum,65361,39609,10039,5259,239.8,399.3

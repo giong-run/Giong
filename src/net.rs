@@ -88,8 +88,7 @@ use crate::op::Op;
 use crate::runtime::{self, Worker};
 #[cfg(windows)]
 use crate::sys::fd::{AsRawFd, FromRawFd, IntoRawFd};
-pub(crate) use seats::Owed;
-use seats::{Seat, Seats};
+pub(crate) use seats::{Owed, Seat, Seats};
 
 /// The most buffers one `sendmsg` takes (`IOV_MAX` on Linux); a vectored
 /// write with more sends them in several calls.
@@ -322,6 +321,9 @@ pub(crate) mod nobufs {
 /// of the worker whose driver it belongs to.
 pub(crate) struct MultiSlot {
     kind: MultiKind,
+    /// Its place among the tasks that wait for a pool buffer, once it has
+    /// waited (see `BufPool::wait`).
+    waits_at: Cell<u32>,
     key: Cell<Option<(usize, usize)>>,
 }
 
@@ -329,6 +331,7 @@ impl MultiSlot {
     pub(crate) fn new(kind: MultiKind) -> Self {
         Self {
             kind,
+            waits_at: Cell::new(0),
             key: Cell::new(None),
         }
     }
@@ -358,7 +361,10 @@ impl MultiSlot {
         if let Some((key, uid)) = self.key.take() {
             if uid == w.shared.uid {
                 match w.driver.try_borrow_mut() {
-                    Ok(mut driver) => driver.drop_multi(key),
+                    Ok(mut driver) => {
+                        driver.drop_multi(key);
+                        driver.pool().stop_waiting(key, self.waits_at.get());
+                    }
                     Err(_) => w.defer_drop_multi(key),
                 }
             }
@@ -548,7 +554,7 @@ pub(crate) fn close_socket(sock: &mut ManuallyDrop<Socket>, slot: &MultiSlot) {
 pub(crate) struct Accepted {
     pub(crate) sock: Socket,
     /// The accept made it non-blocking (`accept4` with `SOCK_NONBLOCK`, the
-    /// epoll driver's), so the worker that takes it need not (see
+    /// epoll driver's, or `sys::accept` on macOS), so the worker that takes it need not (see
     /// `Driver::nonblocking_known`). It travels with the socket: a balanced
     /// listener may hand the socket to another worker.
     pub(crate) nonblocking: bool,
@@ -567,24 +573,24 @@ impl Accepted {
 
 /// Whether the sockets giong makes for the current worker are made
 /// non-blocking where they are made (see `Driver::nonblocking_sockets`).
-/// Never outside Linux, where the old paths stay.
+/// Never on Windows, where the old paths stay.
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     return runtime::nonblocking_sockets();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     false
 }
 
 /// A new socket, non-blocking from the start if `nonblocking` (see
-/// [`nonblocking_sockets`]; Linux only, ignored elsewhere).
+/// [`nonblocking_sockets`]; ignored on Windows).
 pub(crate) fn new_socket(
     domain: Domain,
     ty: Type,
     protocol: Option<Protocol>,
     nonblocking: bool,
 ) -> io::Result<Socket> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if nonblocking {
         return Socket::new_nonblocking(domain, ty, protocol);
     }
@@ -595,7 +601,7 @@ pub(crate) fn new_socket(
 /// Tells the current worker's driver that `sock`, which a stream or
 /// datagram socket of this worker now owns, is non-blocking already (see
 /// `Driver::nonblocking_known`).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn nonblocking_known(sock: &Socket) {
     let fd = sock.as_raw_fd();
     runtime::try_with_worker(|w| {
@@ -692,9 +698,9 @@ impl ListenSocket {
                         return Poll::Ready(Ok(Accepted {
                             // SAFETY: a fresh descriptor returned by accept.
                             sock: unsafe { Socket::from_raw_fd(res as crate::sys::RawSock) },
-                            #[cfg(target_os = "linux")]
+                            #[cfg(unix)]
                             nonblocking: driver.nonblocking_sockets(),
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(windows)]
                             nonblocking: false,
                         }));
                     }
@@ -852,6 +858,11 @@ impl Drop for SendInFlight<'_> {
 
 impl StreamSocket {
     pub(crate) fn new(sock: Socket) -> Self {
+        Self::with_mode(sock, false)
+    }
+
+    /// A stream for `sock`, which is non-blocking already if `known`.
+    fn with_mode(sock: Socket, known: bool) -> Self {
         // macOS waits in a send to a full socket even with `MSG_DONTWAIT`
         // (the flag only keeps a receive from waiting there), so a stream is
         // non-blocking from the start: a send made outside the driver, as
@@ -862,9 +873,9 @@ impl StreamSocket {
         // non-blocking, and an accepted socket meets the driver only at its
         // first operation, which may come after such a send.
         #[cfg(any(target_os = "macos", windows))]
-        let nonblocking = sock.set_nonblocking(true).is_ok();
+        let nonblocking = known || sock.set_nonblocking(true).is_ok();
         #[cfg(target_os = "linux")]
-        let nonblocking = false;
+        let nonblocking = known;
         Self {
             sock: ManuallyDrop::new(sock),
             recv: MultiSlot::new(MultiKind::Recv),
@@ -893,11 +904,9 @@ impl StreamSocket {
     /// A stream for `sock`, which was made non-blocking where it was made
     /// (see [`nonblocking_sockets`]): the driver is told, and sets no mode.
     fn nonblocking(sock: Socket) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         nonblocking_known(&sock);
-        let stream = Self::new(sock);
-        stream.nonblocking.set(true);
-        stream
+        Self::with_mode(sock, true)
     }
 
     /// A Unix socket: the kernel cannot send from it without a copy, and its
@@ -1043,8 +1052,7 @@ impl StreamSocket {
         // driver. The epoll driver registered the descriptor for the
         // attempt; closed behind its back, the number would stay marked as
         // registered, and the next socket to get it would never be woken.
-        let stream = Self::new(sock);
-        stream.nonblocking.set(nonblocking);
+        let stream = Self::with_mode(sock, nonblocking);
         // SAFETY: the operation's only pointer is to the address in its
         // `KernelBox`.
         let (res, _, _addr) = unsafe { Op::new(io, addr) }.await;
@@ -1200,7 +1208,7 @@ impl StreamSocket {
                             true => RecvKind::StreamOnce,
                             false => RecvKind::Stream,
                         };
-                        if !wait_for_pool(&mut driver, cx, kind) {
+                        if !wait_for_pool(&mut driver, cx, kind, key, &self.recv) {
                             return Poll::Pending;
                         }
                         let fd = self.sock.as_raw_fd();
@@ -1312,13 +1320,15 @@ impl StreamSocket {
     /// For [`recv_into`](Self::recv_into): what the pooled receive holds, in
     /// order, then `Empty` once it is stopped and holds nothing. The readiness
     /// drivers (epoll, kqueue) receive only when asked, so they never hold
-    /// anything.
+    /// anything; on Windows a receive may wait with a pool buffer.
     fn poll_stop_recv(&self, cx: &mut Context<'_>) -> Poll<Stopped> {
         runtime::with_worker(|w| {
             let key = self.recv.key(w);
             let mut driver = w.driver.borrow_mut();
             if driver.kind() != crate::DriverKind::IoUring {
-                return Poll::Ready(Stopped::Empty);
+                return driver
+                    .stop_recv(key, cx.waker())
+                    .map(|data| data.map_or(Stopped::Empty, Stopped::Data));
             }
             driver.stop_bundle(key);
             match driver.poll_multi(key, cx.waker()) {
@@ -1915,23 +1925,37 @@ impl Drop for StreamSocket {
 }
 
 /// Makes sure the kernel has a pool buffer to receive into before a receive
-/// of `kind` is armed. Returns `false` if the caller has to wait for one
-/// (its waker is registered with the pool). On io_uring a stream receive of
-/// one buffer never waits here: the driver arms it without a buffer and
-/// submits it when one is free (`Uring::defer_recv`).
-pub(crate) fn wait_for_pool(driver: &mut Driver, cx: &mut Context<'_>, kind: RecvKind) -> bool {
-    if !driver.ensure_recv_buffer(kind) {
-        // The pool is exhausted. Reclaim buffers that hold unread data of
-        // other sockets ...
-        driver.evacuate();
+/// of `kind` is armed. Returns `false` if the caller has to wait for one: its
+/// waker is then registered with the pool, for operation `key` of `slot`. On
+/// io_uring a stream receive of one buffer never waits here: the driver arms
+/// it without a buffer and submits it when one is free (`Uring::defer_recv`).
+pub(crate) fn wait_for_pool(
+    driver: &mut Driver,
+    cx: &mut Context<'_>,
+    kind: RecvKind,
+    key: usize,
+    slot: &MultiSlot,
+) -> bool {
+    if driver.ensure_recv_buffer(kind) {
+        return true;
     }
-    if !driver.ensure_recv_buffer(kind) {
-        // ... and if user code holds all the rest, wait for one to come back
-        // instead of spinning on ENOBUFS.
-        driver.pool().wait(cx.waker());
-        return false;
+    // The pool is exhausted. Reclaim buffers that hold unread data of
+    // other sockets ...
+    let unread = driver.evacuate();
+    if driver.ensure_recv_buffer(kind) {
+        return true;
     }
-    true
+    // ... and if user code holds all the rest, wait for one to come back
+    // instead of spinning on ENOBUFS.
+    driver.pool().wait(key, &slot.waits_at, cx.waker());
+    if unread {
+        // Data that came in this turn is left alone until the next one, and
+        // if its readers never take it, no buffer comes back and no
+        // completion need come either: ask again then. A turn that brings
+        // no new data leaves none behind, so this ends.
+        cx.waker().wake_by_ref();
+    }
+    false
 }
 
 // -------------------------------------------------------------------- listener

@@ -252,10 +252,12 @@ fn session_seed() -> (u8, Vec<Vec<u8>>) {
         .concat(),
         // Running the UPDATE.
         [message(b'2', b""), done("UPDATE 3"), ready(b'I')].concat(),
-        // The transaction: BEGIN, the cached UPDATE, which fails, and the
-        // ROLLBACK sent when the transaction is dropped.
-        [done("BEGIN"), ready(b'T')].concat(),
+        // The transaction: BEGIN with the cached UPDATE, which fails, and
+        // the ROLLBACK sent when the transaction is dropped.
         [
+            message(b'1', b""),
+            message(b'2', b""),
+            done("BEGIN"),
             message(b'2', b""),
             message(
                 b'E',
@@ -317,6 +319,55 @@ fn the_session_seed_is_a_conversation_that_works() {
         }
     }
     assert_eq!(split_answers(&join_answers(&answers)), answers);
+}
+
+/// The transactions of [`session`] with `COPY_DROPPED`: two requests at
+/// once behind `BEGIN`, then a `BEGIN` answered before the first statement.
+fn transactions_seed() -> (u8, Vec<Vec<u8>>) {
+    let (_, seed) = session_seed();
+    let begun = [message(b'1', b""), message(b'2', b""), done("BEGIN")].concat();
+    let updated = [message(b'2', b""), done("UPDATE 3"), ready(b'T')].concat();
+    let answers = vec![
+        seed[0].clone(),
+        seed[1].clone(),
+        seed[2].clone(),
+        seed[4].clone(),
+        seed[5].clone(),
+        [begun.clone(), updated.clone()].concat(),
+        [done("SELECT 1"), ready(b'T')].concat(),
+        [done("ROLLBACK"), ready(b'I')].concat(),
+        // The `Flush` after the second BEGIN, then the `Sync` the client
+        // sends when it has the answer and no statement.
+        begun,
+        ready(b'T'),
+        updated,
+        [done("COMMIT"), ready(b'I')].concat(),
+    ];
+    (flags::TRANSACTION | flags::COPY_DROPPED, answers)
+}
+
+#[test]
+fn the_transactions_seed_is_a_conversation_that_works() {
+    let (flags, answers) = transactions_seed();
+    let patience = std::time::Duration::from_secs(4);
+    let outcomes = giong::block_on(session_with(flags, answers, patience));
+    assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+}
+
+#[test]
+fn transactions_settle_whatever_the_server_answers() {
+    let mut rng = Rng(0xC2B2_AE3D_27D4_EB4F);
+    let (seed_flags, answers) = transactions_seed();
+    let seed = join_answers(&answers);
+    giong::block_on(async {
+        for _ in 0..300 {
+            let mut input = seed.clone();
+            mutate(&mut rng, &mut input);
+            let flags = seed_flags | (rng.next() as u8 & !(flags::STREAM | flags::COPY));
+            session(flags, split_answers(&input)).await;
+        }
+    });
 }
 
 /// What a real server answers to [`session`] with the `COPY` flag: the

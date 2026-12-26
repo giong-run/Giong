@@ -616,6 +616,11 @@ thead th { border-bottom: 1px solid var(--rule-2); font-weight: 600; }
 .prose .table-scroll table { min-width: 34rem; font-size: 0.9063rem; }
 /* A name breaks only where nothing else gives: the table scrolls before its columns squeeze. */
 .prose td > code { overflow-wrap: break-word; }
+/* Two columns fit a phone: there they wrap, long names in the second one too. Beside a long
+   name in the first, the second keeps a readable width and the table scrolls. */
+.prose .table-scroll table:not(:has(tr > :nth-child(3))) { min-width: 0; }
+.prose table:not(:has(tr > :nth-child(3))) td + td { min-width: 11rem; }
+.prose table:not(:has(tr > :nth-child(3))) td + td > code { overflow-wrap: anywhere; }
 .prose hr { border: 0; border-top: 1px solid var(--rule); margin-block: 2.5rem; }
 .prose img { display: inline-block; vertical-align: middle; }
 .prose .exit { padding: 0.9rem 1.1rem; background: var(--alt); }

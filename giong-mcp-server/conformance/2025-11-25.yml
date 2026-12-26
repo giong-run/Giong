@@ -1,0 +1,28 @@
+# What the suite asks for MCP 2025-11-25 that giong-mcp-server does not
+# answer. An entry whose scenario passes fails the run: take it out.
+server:
+  # Prompts, resources and completion.
+  - completion-complete
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  # Requests from the server to the client while a call runs, which need a
+  # session; MCP 2026-07-28 took them out.
+  - logging-set-level
+  - tools-call-with-logging
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  # It asks for a session id, which a server may leave out.
+  - server-sse-multiple-streams

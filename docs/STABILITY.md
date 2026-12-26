@@ -7,7 +7,10 @@ the parts that have to move (the Rust version, the Linux kernel, the crates gion
 on) move without breaking it.
 
 `scripts/semver.sh` (cargo-semver-checks, run on every change before it merges) enforces the
-Rust API part; the rest is kept by review.
+Rust API part; the rest is kept by review. It checks every feature not named `unstable-*`,
+the default features alone, and the two `unstable-*` features that this page promises:
+giong's `unstable-udp-offload` (all of it, not only what giong-quic uses) and giong-http's
+`unstable-http3`.
 
 ## What the promise covers
 

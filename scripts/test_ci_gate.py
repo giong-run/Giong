@@ -106,6 +106,27 @@ class Decisions(unittest.TestCase):
             [job("test", conclusion="cancelled", cancelled="Run scripts/check.sh test")],
             annotations={"test": ["The job has exceeded the maximum execution time of 60m0s"]})[2][0][2])
 
+    def test_a_machine_too_slow_to_finish_compiling_reruns_once(self):
+        # Runs of #1153 on 2026-12-26: 28 minutes in, no test had started.
+        name = "windows / crates (windows-2025)"
+        slow = job(name, conclusion="cancelled", cancelled="Run if [ -n")
+        limit = {name: ["The job has exceeded the maximum execution time of 45m0s",
+                        "The operation was canceled."]}
+        t = "2026-12-26T00:09:30.6929192Z "
+        head = (f"{t}##[group]Run cargo test -p before\n{t}running 3 tests\n{t}##[group]Run if [ -n\n"
+                f"{t}##[endgroup]\n{t}\x1b[1m\x1b[92m   Compiling\x1b[0m giong-mysql v1.6.38 (D:\\a)\r\n")
+        end = f"{t}##[error]The operation was canceled.\n{t}##[group]Run post\n"
+        def verdict(log, attempt=1):
+            return decide([slow, ALL_CHECKS], attempt=attempt, annotations=limit, logs={name: log})[0]
+        self.assertEqual(verdict(head + end), "rerun")
+        self.assertEqual(verdict(head + end, attempt=2), "fail")
+        # A test under way may be one that hangs, and a silent step says nothing.
+        for started in ("     Running tests\\net.rs (target\\net.exe)", "running 12 tests", "running 1 test",
+                        "..test late has been running for over 60 seconds"):
+            self.assertEqual(verdict(f"{head}{t}{started}\n{end}"), "fail", started)
+        self.assertEqual(verdict(f"{t}##[group]Run scripts/check.sh test\n{end}"), "fail")
+        self.assertEqual(verdict(""), "fail")
+
     def test_a_lost_runner_reruns(self):
         verdict, _, _ = decide(
             [job("kernels (6.1.155)", cancelled="Run scripts/kernels.sh 6.1.155"), ALL_CHECKS],
@@ -163,6 +184,13 @@ class KnownFlakes(unittest.TestCase):
         self.assertEqual(gate.failed_tests(log), ["driver::uring::tests::a_read_that_waited"])
         self.assertEqual(gate.failed_tests("test pool::late - should panic ... FAILED\ntest a ... ok\n"),
                          ["pool::late"])
+
+    def test_a_test_that_hung_is_a_failed_test(self):
+        # What scripts/ci-watch.py writes when it ends such a step.
+        log = ("2026-12-25T17:14:27.0Z ...test a::late has been running for over 60 seconds\n"
+               "2026-12-25T17:29:27.0Z ci-watch: hung test: a::late\n")
+        self.assertEqual(gate.failed_tests(log), ["a::late"])
+        self.assertIn("did not end", gate.excerpt(log, "a::late"))
 
     def test_a_kernels_job_keeps_what_the_failed_test_printed(self):
         guest = ("[    1.234567] a line of the kernel\n"

@@ -19,6 +19,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 scripts/msrv.sh                     # the minimum Rust versions (1.80, 1.85 for giong-quic), libraries only; CI runs the same
 
 scripts/check.sh test        # release build, every test 5 times (doctests once); ROUNDS=1 for one pass
+TEST_JOBS=4 scripts/check.sh test   # the same, four test binaries at once, as in the merge queue
 scripts/check.sh fallback    # the same on the ring setups of kernels older than 6.1, then on epoll
 scripts/check.sh epoll       # the tests on the epoll driver only
 scripts/check.sh seccomp     # io_uring blocked as in Docker (scripts/no-io-uring.py): giong picks epoll
@@ -42,8 +43,9 @@ scripts/instr.py check       # instructions per operation and heap per idle conn
 
 What runs when is in [WORKFLOW.md](../WORKFLOW.md#ci-tiers). In the merge queue
 CI runs, beside lint, MSRV and the tests, `semver` (`scripts/semver.sh`: `cargo-semver-checks` against the last
-release, so no breaking change lands between releases; what the 1.x promise covers, and the
-rules for growing the API without breaking it, are in `docs/STABILITY.md`), `instr` (`scripts/instr.py`:
+release, so no breaking change lands between releases; what the 1.x promise covers, which
+features the check looks at, and the rules for growing the API without breaking it, are in
+`docs/STABILITY.md`), `instr` (`scripts/instr.py`:
 instructions per operation on the hot paths, counted by callgrind, and heap per idle
 connection, both within 1% of `bench/instr/baseline.csv`; a change meant to move them
 commits the new baseline the job prints, see `bench/instr/README.md`), `kani` (the proofs

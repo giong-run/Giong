@@ -212,7 +212,7 @@ the ring with io_uring; on blocking threads with epoll.
 |---|---|---|---|---|---|---|
 | Socket activation | Take listeners from systemd (`LISTEN_FDS`) | CORE | Standard deploys, restart without dropped SYNs | Parity | 2 days | 1.1 |
 | Listener handoff | New binary receives listeners from the old one over a Unix socket; old drains | CORE primitive (fd passing, `from_std`, drain) + LIB (the protocol) | Deploys drop nothing; small machines cannot run blue/green | Parity (Envoy hot restart, Cloudflare tableflip, nginx) | 1-2 weeks | 1.3-1.4 |
-| Live connection handoff | Idle keep-alive connections (and kTLS sessions, whose keys sit in the kernel) handed over too | CORE + LIB | No reconnect storm after a deploy | **Breakthrough**: nobody does it for TLS connections in production | 3-4 weeks after listener handoff | 1.6+ |
+| Live connection handoff | Idle keep-alive connections (and kTLS sessions, whose keys sit in the kernel) handed over too | CORE + LIB | No reconnect storm after a deploy | Rare: MOSN has moved established connections, TLS included, since 2020 (corrected 2026-12-25; this row first said nobody does) | 3-4 weeks after listener handoff | 1.6+ |
 | Health and readiness states | Runtime-level state (starting, ready, draining) exposed for probes | CORE (tiny) + LIB | Kubernetes integration | Parity | 2 days | 1.1 |
 
 ### 2.10 Memory

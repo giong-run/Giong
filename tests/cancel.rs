@@ -974,6 +974,61 @@ fn a_dropped_open_closes_the_descriptor_it_produced() {
 
 #[cfg(unix)]
 #[test]
+fn a_dropped_whole_file_read_or_write_leaves_no_descriptor_open() {
+    // On kqueue `fs::read` and `fs::write` are one job on a blocking thread.
+    // It closes the file itself, unless there is more to do than a job does:
+    // then its result is the open file, for the future to go on with. When
+    // the future is gone by then, the driver has to close it.
+    let dir = std::env::temp_dir().join(format!("giong-cancel-whole-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    // More than a job reads.
+    let large = dir.join("large");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(4 << 20)
+        .unwrap();
+    // A pipe has no offsets to write at. Open at both ends, it holds up
+    // nobody who opens it.
+    let fifo = dir.join("fifo");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let ends = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    giong::block_on(async {
+        for round in 0..200 {
+            let mut read = Box::pin(giong::fs::read(&large));
+            let mut write = Box::pin(giong::fs::write(&fifo, vec![7u8; 16]));
+            // Submitted, then dropped: in flight, as when a timeout fires.
+            assert!(poll_once(read.as_mut()).await.is_pending());
+            assert!(poll_once(write.as_mut()).await.is_pending());
+            if round % 2 == 1 {
+                // Completed but never collected.
+                sleep(Duration::from_millis(2)).await;
+            }
+            drop((read, write));
+        }
+        // Let every job finish and its descriptor be closed.
+        let open = || (open_fds(&large), open_fds(&fifo));
+        for _ in 0..200 {
+            if open() == (0, 1) && giong::observe::worker_stats().tracked_ops == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(open(), (0, 1), "descriptors left open");
+        assert_eq!(giong::observe::worker_stats().tracked_ops, 0);
+    });
+    drop(ends);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_dropped_close_still_closes_on_the_epoll_driver() {
     // The system's readiness driver: kqueue on macOS works the same way.
     #[cfg(target_os = "linux")]

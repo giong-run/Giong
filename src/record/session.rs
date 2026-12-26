@@ -424,7 +424,7 @@ pub(crate) fn io_kind(io: &Io) -> (u8, i64) {
         Io::UnlinkAt { .. } => (18, -1),
         Io::MkDirAt { .. } => (19, -1),
         Io::RenameAt { .. } => (20, -1),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", giong_libkqueue))]
         Io::Blocking { .. } => (21, -1),
         #[cfg(windows)]
         Io::SendFile { fd, .. } => (22, fd_num(fd)),

@@ -4,6 +4,7 @@
 // Some tests and their helpers are Unix-only for now.
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
+use std::future::Future;
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
@@ -187,6 +188,162 @@ fn large_files_survive_byte_for_byte() {
     });
 }
 
+/// Whole reads and writes around the size where the kqueue driver stops
+/// doing a file in one job and goes on read by read.
+#[test]
+fn whole_files_of_every_size_survive() {
+    let dir = TempDir::new("sizes");
+    let path = dir.0.join("file");
+    giong::block_on(async {
+        // Miri is slow, and runs no kqueue: any size does there.
+        const EDGE: usize = if cfg!(miri) { 1 << 14 } else { 1 << 20 };
+        for len in [
+            0,
+            1,
+            4095,
+            4096,
+            4097,
+            EDGE - 1,
+            EDGE,
+            EDGE + 1,
+            3 * EDGE + 7,
+        ] {
+            let data = payload(len, len as u64);
+            fs::write(&path, data.clone()).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == data, "written: {len}");
+            assert!(fs::read(&path).await.unwrap() == data, "read: {len}");
+        }
+        // Emptied, not written over.
+        fs::write(&path, "short").await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"short");
+        let missing = fs::read(dir.0.join("none")).await.unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        let nowhere = fs::write(dir.0.join("no/file"), "x").await.unwrap_err();
+        assert_eq!(nowhere.kind(), ErrorKind::NotFound);
+        // Miri stops at a read from a directory.
+        if !cfg!(miri) {
+            let directory = fs::read(&dir.0).await.unwrap_err();
+            assert!(directory.raw_os_error().is_some(), "{directory}");
+        }
+    });
+}
+
+/// A named pipe has no offsets and no length: read whole it gives what
+/// comes until its writer has gone, and it can be written whole.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no mkfifo")]
+fn a_named_pipe_is_read_and_written_whole() {
+    let dir = TempDir::new("fifo");
+    let path = dir.0.join("fifo");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let data = payload(300_000, 7);
+    let (from, sent) = (path.clone(), data.clone());
+    let writer = std::thread::spawn(move || std::fs::write(from, sent).unwrap());
+    let read = giong::block_on(timeout(Duration::from_secs(20), fs::read(&path)));
+    assert!(read.expect("read to the end").unwrap() == data);
+    writer.join().unwrap();
+
+    let from = path.clone();
+    let reader = std::thread::spawn(move || std::fs::read(from).unwrap());
+    let written = giong::block_on(timeout(
+        Duration::from_secs(20),
+        fs::write(&path, data.clone()),
+    ));
+    written.expect("written to the end").unwrap();
+    assert!(reader.join().unwrap() == data);
+}
+
+/// A reader that waits on a named pipe gets what comes late, a wait given up
+/// takes nothing, and it learns that the last writer has gone.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no mkfifo")]
+fn a_reader_waiting_on_a_named_pipe_gets_late_bytes_and_the_end() {
+    let dir = TempDir::new("late");
+    let path = dir.0.join("fifo");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let from = path.clone();
+    let (go, told) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(from).unwrap();
+        pipe.write_all(b"one").unwrap();
+        for late in ["two", "three", ""] {
+            told.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            pipe.write_all(late.as_bytes()).unwrap();
+        }
+    });
+    giong::block_on(async {
+        let pipe = File::open(&path).await.unwrap();
+        for expected in ["one", "two", "three", ""] {
+            let read = timeout(
+                Duration::from_secs(20),
+                pipe.read_at(Vec::with_capacity(64), 0),
+            );
+            let (res, buf) = read.await.expect("an answer");
+            assert_eq!(res.unwrap(), expected.len());
+            assert_eq!(buf, expected.as_bytes());
+            if !expected.is_empty() {
+                let nothing = pipe.read_at(Vec::with_capacity(64), 0);
+                assert!(timeout(Duration::from_millis(10), nothing).await.is_err());
+            }
+            // The writer is gone after the last one.
+            let _ = go.send(());
+        }
+    });
+    writer.join().unwrap();
+}
+
+/// A read with more room than one system call takes (macOS refuses more
+/// than 2 GiB) reads what is there.
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[test]
+fn a_read_into_a_buffer_of_more_than_two_gibibytes_reads_what_is_there() {
+    let dir = TempDir::new("room");
+    let path = dir.0.join("file");
+    std::fs::write(&path, "abc").unwrap();
+    giong::block_on(async {
+        let mut buf = Vec::new();
+        // Address space only: the pages are never touched.
+        if buf.try_reserve_exact(3 << 30).is_err() {
+            return;
+        }
+        let file = File::open(&path).await.unwrap();
+        let (res, buf) = file.read_at(buf, 0).await;
+        assert_eq!((res.unwrap(), &buf[..]), (3, &b"abc"[..]));
+    });
+}
+
+/// Whole reads given up at any point leave no descriptor behind.
+#[test]
+#[cfg_attr(miri, ignore = "counts descriptors in /proc, where Miri's do not show")]
+fn whole_reads_given_up_release_their_descriptors() {
+    let dir = TempDir::new("given-up");
+    let (small, large) = (dir.0.join("small"), dir.0.join("large"));
+    std::fs::write(&small, payload(100, 1)).unwrap();
+    std::fs::write(&large, payload(2 << 20, 2)).unwrap();
+    giong::block_on(async {
+        for i in 0..200 {
+            let path = if i % 2 == 0 { &small } else { &large };
+            let _ = timeout(Duration::from_micros(i % 50 * 10), fs::read(path)).await;
+        }
+        // The jobs still running report before a read that starts now.
+        for path in [&small, &large] {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while open_fds(path) != 0 {
+                assert!(Instant::now() < deadline, "{path:?} is still open");
+                giong::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+}
+
 #[test]
 fn reads_and_writes_name_their_offset() {
     let dir = TempDir::new("offsets");
@@ -229,6 +386,80 @@ fn reads_and_writes_name_their_offset() {
         file.sync_all().await.unwrap();
         file.close().await.unwrap();
     });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "minutes long under Miri")]
+fn whole_files_of_every_size_are_read_and_written() {
+    let dir = TempDir::new("whole-sizes");
+    giong::block_on(async {
+        let root = fs::Root::new(dir.path(".")).await.unwrap();
+        // On both sides of a page and of 1 MiB, where Windows reads a file
+        // in another way.
+        for len in [
+            0,
+            1,
+            4095,
+            4096,
+            65_537,
+            (1 << 20) - 1,
+            1 << 20,
+            (1 << 20) + 1,
+            3 << 20,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = dir.path("sized");
+            std::fs::write(&path, &data).unwrap();
+            assert!(fs::read(&path).await.unwrap() == data, "{len} bytes");
+            assert!(root.read("sized").await.unwrap() == data, "{len} bytes");
+            // Over a longer file, which is emptied first.
+            std::fs::write(&path, vec![7; len + 10]).unwrap();
+            fs::write(&path, data.clone()).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == data, "{len} bytes");
+        }
+        // Nothing keeps the file open.
+        std::fs::remove_file(dir.path("sized")).unwrap();
+        let missing = fs::read(dir.path("sized")).await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        let no_dir = fs::write(dir.path("missing/file"), "x").await.unwrap_err();
+        assert_eq!(no_dir.kind(), std::io::ErrorKind::NotFound);
+    });
+}
+
+/// The buffer of a dropped `fs::write` stays alive until nothing reads it,
+/// and the file is closed.
+#[test]
+fn whole_file_writes_can_be_dropped() {
+    let dir = TempDir::new("whole-dropped");
+    giong::block_on(async {
+        for i in 0..100u32 {
+            let path = dir.path(&format!("f{}", i % 8));
+            let mut write = Box::pin(fs::write(path, vec![b'x'; 100_000]));
+            std::future::poll_fn(|cx| {
+                for _ in 0..i % 3 {
+                    if write.as_mut().poll(cx).is_ready() {
+                        break;
+                    }
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(write);
+            if i % 5 == 0 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        // The driver has waited for them all once later ones are done.
+        for i in 0..8 {
+            let path = dir.path(&format!("f{i}"));
+            fs::write(&path, "whole").await.unwrap();
+        }
+    });
+    for i in 0..8 {
+        let data = std::fs::read(dir.path(&format!("f{i}"))).unwrap();
+        assert!(data.iter().all(|b| b"xwhole".contains(b)), "file {i}");
+        std::fs::remove_file(dir.path(&format!("f{i}"))).unwrap();
+    }
 }
 
 #[test]

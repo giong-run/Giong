@@ -1,0 +1,15 @@
+driver,row,main,after
+io_uring,http1,6228.2,6228.0
+io_uring,http1-stream,20766.9,20307.1
+io_uring,https-events,6391.5,6385.5
+io_uring,http1-events,3076.3,3074.2
+io_uring,h2,24415.0,24439.9
+io_uring,https,23421.2,23409.2
+io_uring,web,8700.4,8698.5
+epoll,http1,6801.2,6801.9
+epoll,http1-stream,15956.5,15902.9
+epoll,https-events,6675.4,6671.3
+epoll,http1-events,3362.9,3358.7
+epoll,h2,25048.3,25065.7
+epoll,https,24042.9,24043.3
+epoll,web,9271.6,9271.0

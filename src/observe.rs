@@ -90,10 +90,10 @@ pub use hang::Hang;
 pub(crate) use hang::{
     Guard as HangGuard, Reports as HangReports, MAX_AFTER as HANG_MAX, MIN_AFTER as HANG_MIN,
 };
+pub(crate) use memory::{keep_files, State as MemoryState, Watcher as MemoryWatcher};
 #[doc(hidden)]
-pub use memory::MemoryGauge;
+pub use memory::{memory_file, MemoryGauge};
 pub use memory::{Memory, MemoryStage};
-pub(crate) use memory::{State as MemoryState, Watcher as MemoryWatcher};
 pub use panic_hook::install_panic_hook;
 
 /// Where a task was spawned: a file, a line and a column.

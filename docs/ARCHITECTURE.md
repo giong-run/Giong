@@ -87,9 +87,10 @@ The other systems have one driver each, chosen by default (`DriverKind` is
   port.
 - **I/O completion ports on Windows** (`DriverKind::Iocp`, `GIONG_DRIVER=iocp`): operations
   complete the way they do on io_uring, so buffers are handed over and handed back the same
-  way. Multishot accept is `AcceptEx` into a socket made ahead; an idle connection waits
-  with a zero-byte receive and holds no buffer; a dropped operation is cancelled with
-  `CancelIoEx` and its buffer kept until the kernel lets go of it. Windows has no
+  way. Multishot accept is `AcceptEx` into a socket made ahead; a busy connection receives
+  straight into a pool buffer; an idle one gives its buffer up within two seconds and
+  waits with a zero-byte receive; a dropped operation is cancelled with `CancelIoEx` and
+  its buffer kept until the kernel lets go of it. Windows has no
   `SO_REUSEPORT`, so the workers of an address share one socket: connections are handed to
   them in turn, datagrams by a hash of the sender's address.
 
@@ -101,12 +102,12 @@ The other systems have one driver each, chosen by default (`DriverKind` is
 | Receiving | multishot, kernel-provided buffers | one submission per read, caller's buffer | direct `recv`, io_uring to wait |
 | Accepting | multishot | one submission per accept | one submission per accept |
 | Buffer API | ownership passing | ownership passing | borrowed (`AsyncRead` / `AsyncWrite`) |
-| Timeout around a read | loses no data | needs the separate `cancelable_*` API | not checked |
+| Timeout around a read | `recv()` loses no data; `read(buf)` can | needs the separate `cancelable_*` API | not checked |
 | Ring defaults | `DEFER_TASKRUN` on | no flags; pass your own builder | not checked |
 | Busy-poll option | yes | no | yes |
 | Multi-core | built-in builder with graceful draining and signals | `#[monoio::main(threads = N)]` | executor pools placed by CPU topology |
 | Scheduling | FIFO; on request short polls first, a slot for the task just woken, new work on the least busy worker | FIFO | weighted queues with latency classes |
-| I/O | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, Direct I/O files |
+| I/O | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files | TCP, UDP, Unix sockets, files (Direct I/O and buffered) |
 | Ecosystem | its own HTTP/1.1, HTTP/2 and HTTP/3 server and client, WebSocket, gRPC, web framework, TLS for both sides (kernel TLS, post-quantum key exchange), DNS, JSON, gzip, PostgreSQL, MySQL and Redis clients, locks and channels, metrics; Tokio's I/O traits for crates such as h2 | TLS, HTTP, codecs, Tokio compatibility layer | channels, semaphores, rate control |
 
-Monoio is the mature choice and runs in production at ByteDance; if you need Tokio-compatible crates today, use it. Glommio is built for storage engines: Direct I/O and priority scheduling are its strengths, not HTTP. giong's case is the receive path (multishot with provided buffers, cancel safe without a second API), good defaults, the latency dial, its own crates for a whole service instead of a compatibility layer, and an API with one way to do each thing. It is younger than both, and one service runs on it so far. How the three measure against each other is in [the benchmark lab](BENCHMARKS.md#benchmark-lab).
+Monoio is the mature choice and runs in production at ByteDance; if you need Tokio-compatible crates today, use it. Glommio is built for storage engines: Direct I/O and priority scheduling are its strengths, not HTTP. giong's case is the receive path (multishot with provided buffers, cancel safe with `recv()`), good defaults, the latency dial, its own crates for a whole service instead of a compatibility layer, and an API with one way to do each thing. It is younger than both, and one service runs on it so far. How the three measure against each other is in [the benchmark lab](BENCHMARKS.md#benchmark-lab).

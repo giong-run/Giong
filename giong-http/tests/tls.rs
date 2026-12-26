@@ -58,6 +58,20 @@ impl TestServer {
         H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Response> + 'static,
     {
+        Self::start_on(1, server, handler, handshake_timeout)
+    }
+
+    /// A server with `workers` workers, each serving the same port.
+    fn start_on<H, Fut>(
+        workers: usize,
+        server: Server,
+        handler: H,
+        handshake_timeout: Duration,
+    ) -> Self
+    where
+        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Response> + 'static,
+    {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let acceptor = TlsAcceptor::with_certificates(
             &Certificates::from_pem(
@@ -74,24 +88,34 @@ impl TestServer {
             .unwrap();
 
         let rt = giong::Builder::new()
-            .workers(1)
+            .workers(workers)
             .shutdown_grace(Duration::from_secs(20))
             .build()
             .unwrap();
         let handle = rt.handle();
         let (tx, rx) = mpsc::channel();
+        // The first worker chooses the port.
+        let addr = Arc::new(std::sync::OnceLock::new());
         let thread = std::thread::spawn(move || {
             rt.run(move |_| {
                 let (tx, server, handler) = (tx.clone(), server.clone(), handler.clone());
-                let acceptor = acceptor.clone();
+                let (acceptor, addr) = (acceptor.clone(), addr.clone());
                 async move {
-                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                    tx.send(listener.local_addr().unwrap()).unwrap();
+                    let mut listener = None;
+                    let addr = *addr.get_or_init(|| {
+                        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+                        listener.insert(first).local_addr().unwrap()
+                    });
+                    let listener = listener.unwrap_or_else(|| TcpListener::bind(addr).unwrap());
+                    tx.send(addr).unwrap();
                     server.serve_tls(listener, acceptor, handler).await;
                 }
             })
             .unwrap();
         });
+        for _ in 1..workers {
+            rx.recv().unwrap();
+        }
         Self {
             addr: rx.recv().unwrap(),
             handle,
@@ -601,6 +625,58 @@ fn idle_tls_connections_park_and_serve_their_next_request() {
     last.expect_closed();
 }
 
+/// A response whose producer is quiet, past `park_idle_after` too, leaves the
+/// worker asleep. The next piece, the end of the body and a request sent
+/// before the stream began come through all the same.
+#[test]
+fn a_quiet_event_stream_over_tls_goes_on() {
+    let (say, heard) = mpsc::channel::<giong::sync::oneshot::Sender<()>>();
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(20)),
+        move |req: Request| {
+            let say = say.clone();
+            async move {
+                if req.path() != "/events" {
+                    return echo(req).await;
+                }
+                let (tx, body) = giong_http::Body::channel();
+                drop(giong::spawn(async move {
+                    for event in ["one", "two", "three"] {
+                        tx.send(format!("data: {event}\n\n")).await.unwrap();
+                        let (go, going) = giong::sync::oneshot::channel();
+                        say.send(go).unwrap();
+                        let _ = going.await;
+                    }
+                }));
+                Response::new(200).body(body)
+            }
+        },
+    );
+    let mut c = server.client();
+    c.send("GET /events HTTP/1.1\r\nHost: t\r\n\r\nGET /after HTTP/1.1\r\nHost: t\r\n\r\n");
+    let until = |c: &mut Client, end: &str| {
+        while !String::from_utf8_lossy(&c.buf).contains(end) {
+            assert!(c.fill(), "closed before {end:?}");
+        }
+    };
+    for (event, quiet) in [("one", 300), ("two", 0), ("three", 300)] {
+        until(&mut c, &format!("data: {event}\n\n\r\n"));
+        let go = heard.recv_timeout(Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(quiet));
+        let ticks = || server.handle.pulse(0).ticks;
+        let before = ticks();
+        std::thread::sleep(Duration::from_millis(quiet));
+        let polled = ticks() - before;
+        assert!(polled <= 10, "{polled} turns of the event loop while quiet");
+        let _ = go.send(());
+    }
+    until(&mut c, "0\r\n\r\n");
+    let end = String::from_utf8_lossy(&c.buf).find("0\r\n\r\n").unwrap();
+    c.buf.drain(..end + 5);
+    // Sent before the stream began, and kept while it went on.
+    assert!(c.reply().text().contains("/after"));
+}
+
 /// A parked TLS connection is revived by socket readiness alone: half a
 /// record that arrives while it is parked is kept in the TLS stream while it
 /// parks again, and with the rest of the record and a second one makes a
@@ -939,4 +1015,55 @@ fn parked_http2_connections_over_tls_go_on_where_they_were() {
     server.stop();
     let (_, goaway) = next(&mut c, 7);
     assert_eq!(goaway, [0, 0, 0, 7, 0, 0, 0, 0]);
+}
+
+/// `Server::spread_connections` over TLS: the worker with all the load gives
+/// connections away, each closed with a `close_notify`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_worker_gives_connections_away_over_tls() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    async fn worker(_: Request) -> Response {
+        sleep(Duration::from_millis(20)).await;
+        Response::text(format!("{}", giong::worker_id()))
+    }
+    let spreading = Server::new().spread_connections(true);
+    let server = TestServer::start_on(2, spreading, worker, Duration::from_secs(30));
+    // Whether worker 1 answers, and whether the connection closes.
+    let ask = |client: &mut Client| {
+        client.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        let reply = client.reply();
+        (
+            reply.text() == "1",
+            reply.header("connection") == Some("close"),
+        )
+    };
+    let mut clients = Vec::new();
+    while clients.len() < 20 {
+        let mut client = server.client();
+        if ask(&mut client) == (false, false) {
+            clients.push(client);
+        }
+    }
+    let moved = AtomicUsize::new(0);
+    let from = Instant::now();
+    std::thread::scope(|scope| {
+        for mut client in clients {
+            let (server, moved) = (&server, &moved);
+            scope.spawn(move || {
+                let mut new = false;
+                while moved.load(SeqCst) < 3 && from.elapsed() < Duration::from_secs(60) {
+                    let (on_1, closes) = ask(&mut client);
+                    moved.fetch_add(usize::from(new && on_1), SeqCst);
+                    new = closes;
+                    if closes {
+                        client.expect_closed();
+                        client = server.client();
+                    }
+                }
+            });
+        }
+    });
+    assert!(moved.load(SeqCst) >= 3);
 }
