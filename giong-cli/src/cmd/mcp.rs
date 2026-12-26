@@ -737,8 +737,9 @@ pub fn tools(writes: bool) -> Vec<Value> {
         "name": "dev_status",
         "title": "giong dev status",
         "description": "What a running giong dev serves: its pid, the service's pid and addresses, \
-            the last build (state, errors, first error) and the log file, as .giong/dev.json \
-            keeps them. The dev tool with action \"status\" says the same with findings.",
+            the last build, why nothing serves (failure), the last panics and 5xx with their \
+            cause (recent_errors) and the log file, as .giong/dev.json keeps them. The dev tool \
+            with action \"status\" says the same with findings.",
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": DIR}
         }, "additionalProperties": false},
@@ -1062,6 +1063,7 @@ fn dev_status(dir: Option<PathBuf>) -> Value {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
     let root = crate::project::find_manifest_dir(&dir).unwrap_or(dir);
+    super::devctl::let_the_log_arrive(&root);
     let doc = match crate::state::read_to_string(&crate::state::dir(&root).join("dev.json"))
         .ok()
         .and_then(|t| giong_json::parse(&t).ok())

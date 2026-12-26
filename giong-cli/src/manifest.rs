@@ -455,6 +455,30 @@ pub fn scan(text: &str) -> Vec<Dep> {
     deps
 }
 
+/// Whether the text of a Cargo.toml has a panic abort in one of its profiles.
+pub fn panics_abort(text: &str) -> bool {
+    let mut table = String::new();
+    text.lines().any(|line| {
+        let line = line[..content_end(line)].trim();
+        if line.starts_with('[') {
+            table = line.trim_matches(|c| c == '[' || c == ']').to_string();
+            return false;
+        }
+        let Some((key, value)) = key_value(line) else {
+            return false;
+        };
+        let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let key = bare(&format!("{table}.{key}"));
+        let value = bare(&line[value]);
+        key.trim_start_matches('.').starts_with("profile")
+            && if key.ends_with(".panic") {
+                value.trim_matches(['"', '\'']) == "abort"
+            } else {
+                value.contains("panic=\"abort\"") || value.contains("panic='abort'")
+            }
+    })
+}
+
 /// One version to change in a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -482,6 +506,26 @@ mod tests {
 
     fn v(s: &str) -> Version {
         crate::host::parse_version(s).unwrap()
+    }
+
+    #[test]
+    fn a_profile_that_aborts_is_found() {
+        for text in [
+            "[profile.dev]\npanic = \"abort\"\n",
+            "[profile.release]\nlto = true\npanic = 'abort' # smaller\n",
+            "profile.dev.panic = \"abort\"\n",
+            "[profile]\ndev = { panic = \"abort\" }\n",
+        ] {
+            assert!(panics_abort(text), "{text}");
+        }
+        for text in [
+            "",
+            "[profile.dev]\npanic = \"unwind\"\n",
+            "[profile.dev]\n# panic = \"abort\"\n",
+            "[package.metadata.x]\npanic = \"abort\"\n",
+        ] {
+            assert!(!panics_abort(text), "{text}");
+        }
     }
 
     #[test]

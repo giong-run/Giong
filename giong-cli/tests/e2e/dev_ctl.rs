@@ -104,8 +104,17 @@ impl Drop for StopOnDrop<'_> {
 
 /// Whether `pid` runs. A zombie has ended: in a container whose init does
 /// not reap, a detached runner that exited stays one. X is one being reaped.
+/// `kill -0` takes one for alive, so macOS asks `ps`.
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return !state.is_empty() && !state.starts_with('Z');
+    }
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         let state = stat
             .rfind(')')
@@ -341,9 +350,77 @@ fn background_with_a_broken_build_returns_the_error() {
     );
 }
 
+/// The compiler's text is long: `giong dev --once` prints it where the build
+/// ran, and its report names the errors without it. The JSON has it.
+#[test]
+fn once_prints_the_compilers_text_once() {
+    if !has_command("dev") || !toolchain("once_prints_the_compilers_text_once") {
+        return;
+    }
+    let dir = project("devctl-once-broken");
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    let port = free_port();
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(1);
+    let both = format!("{}{}", out.stderr, out.stdout);
+    assert_eq!(both.matches("let x: u32").count(), 1, "{}", out.dump());
+    assert!(
+        out.stdout.contains("src/main.rs:1:26: error GIONG-E5009: "),
+        "{}",
+        out.dump()
+    );
+    let out = dev(&dir, &["--once"], port).run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    assert!(
+        v["findings"][0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("let x: u32")),
+        "{v:#}"
+    );
+
+    // cargo that failed with nothing from the compiler: what it said is on
+    // the terminal too, once.
+    dir.write("src/main.rs", "fn main() {}\n");
+    dir.write("build.rs", "fn main() { panic!(\"no protoc here\"); }\n");
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(1);
+    assert_eq!(
+        out.stderr.matches("no protoc here").count(),
+        1,
+        "{}",
+        out.dump()
+    );
+    assert!(!out.stdout.contains("no protoc here"), "{}", out.dump());
+    assert!(out.stdout.contains("GIONG-E5002"), "{}", out.dump());
+}
+
 /// `giong dev status --json` of the project: its data and findings.
 fn status(dir: &TempDir, port: u16) -> giong_json::Value {
     dev(dir, &["status"], port).run().report("dev")
+}
+
+/// `giong dev status` as a person reads it.
+fn status_text(dir: &TempDir, port: u16) -> String {
+    giong(["dev", "status"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env("E2E_PORT", port.to_string())
+        .run()
+        .stdout
 }
 
 /// Waits until the state is `failed` with a failure of `stage`, and says
@@ -419,6 +496,23 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
         "{v:#}"
     );
     assert!(failure["stopped_pid"].is_u64(), "{v:#}");
+    // The compiler's own text, as giong check has it, and each error's place.
+    let detail = failure["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.starts_with("error[E0308]: mismatched types") && detail.contains("let x: u32"),
+        "{v:#}"
+    );
+    assert!(!detail.contains('\u{1b}'), "{v:#}");
+    let error = &failure["errors"][0];
+    assert_eq!(error["code"], "E0308", "{v:#}");
+    assert_eq!(error["file"], "src/main.rs", "{v:#}");
+    assert_eq!(error["line"], 1, "{v:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("src/main.rs:1:") && text.contains("let x: u32") && text.contains("  Fix: "),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{v:#}");
     // The place of the first error, in the fields giong check uses.
     assert_eq!(v["findings"][0]["file"], "src/main.rs", "{v:#}");
@@ -1165,19 +1259,27 @@ fn a_start_without_an_address_counts_from_when_main_began() {
     let port = free_port();
     let out = dev(&dir, &["--background"], port).run();
     assert_eq!(out.code(), 0, "{}", out.dump());
-    let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
-    let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
-    let ready = runner
-        .lines()
-        .filter_map(|l| giong_json::parse(l).ok())
-        .filter(|v| v["event"] == "ready")
-        .filter_map(|v| v["time"].as_u64())
-        .next_back();
-    let began = service
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("main began at "))
-        .filter_map(|ms| ms.parse::<u64>().ok())
-        .next_back();
+    // On a busy machine `--background` can be back before the program has
+    // written its line: the start counted without it then.
+    let (mut runner, mut service) = (String::new(), String::new());
+    let (mut ready, mut began) = (None, None);
+    let since = Instant::now();
+    while (ready.is_none() || began.is_none()) && since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+        runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+        ready = runner
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .filter(|v| v["event"] == "ready")
+            .filter_map(|v| v["time"].as_u64())
+            .next_back();
+        began = service
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|ms| ms.parse::<u64>().ok())
+            .next_back();
+    }
     let (Some(ready), Some(began)) = (ready, began) else {
         panic!(
             "the logs do not say when the start counted and when main began:\n{}\nthe \
@@ -1438,6 +1540,488 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
 }
 
+/// A service that takes giong dev's sockets as giong does (the protocol is in
+/// the runtime's `src/net/inherit.rs`) and then goes on for two minutes after
+/// it was asked to end: a request or a stream that a client keeps open.
+#[cfg(unix)]
+const HOLDS_A_REQUEST: &str = r#"use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+extern "C" {
+    fn signal(signal: i32, handler: usize) -> usize;
+}
+static STOPPING: AtomicBool = AtomicBool::new(false);
+fn main() {
+    let ignore = 1;
+    unsafe { signal(15, ignore) };
+    let fd = |key: &str| -> i32 {
+        let v = std::env::var(key).unwrap();
+        v.split('=').next().unwrap().parse().unwrap()
+    };
+    let l = unsafe { std::net::TcpListener::from_raw_fd(fd("GIONG_DEV_LISTEN")) };
+    let mut ready = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd("GIONG_DEV_READY")) };
+    l.set_nonblocking(true).unwrap();
+    ready.write_all(b"\n").unwrap();
+    std::thread::spawn(move || {
+        let mut byte = [0u8];
+        if ready.read(&mut byte).unwrap_or(0) == 1 {
+            STOPPING.store(true, Ordering::SeqCst);
+            let _ = ready.write_all(b"d");
+            std::thread::sleep(Duration::from_secs(120));
+        }
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(5));
+        if STOPPING.load(Ordering::SeqCst) {
+            continue;
+        }
+        let Ok((mut s, _)) = l.accept() else { continue };
+        let _ = s.set_nonblocking(false);
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// A project of [`HOLDS_A_REQUEST`], with a giong that takes sockets.
+#[cfg(unix)]
+fn project_holding_a_request(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    new_package(
+        &dir,
+        "devctl",
+        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
+    );
+    dir.write(
+        "fakegiong/Cargo.toml",
+        "[package]\nname = \"giong\"\nversion = \"1.6.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("fakegiong/src/lib.rs", "");
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    dir
+}
+
+/// A save that does not compile is told at once, though the build that served
+/// still finishes a request: `giong dev wait` used to stall for as long as
+/// that request, up to `--grace`, and `giong dev status` said `building`.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
+    if !has_command("dev")
+        || !toolchain("a_failed_build_is_told_while_the_old_one_still_finishes_a_request")
+    {
+        return;
+    }
+    let dir = project_holding_a_request("devctl-open-request");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background", "--grace", "600"], port)
+        .run()
+        .expect_code(0);
+    assert!(answers(port));
+    let old = status(&dir, port)["data"]["service_pid"].as_u64().unwrap() as u32;
+
+    dir.write(
+        "src/main.rs",
+        &format!("{HOLDS_A_REQUEST}\nconst BROKEN: u32 = \"no\";\n"),
+    );
+    let out = dev(&dir, &["wait"], port).run();
+    let v = out.report("dev");
+    assert!(alive(old), "the old build had ended: {}", out.dump());
+    assert_eq!(out.code(), 1, "{}", out.dump());
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+
+    // Only Linux closes a port that another process still holds: there a
+    // client is refused at once.
+    if cfg!(target_os = "linux") {
+        let client = TcpStream::connect(("127.0.0.1", port));
+        assert_eq!(
+            client.map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::ConnectionRefused)
+        );
+    }
+    // A second save that does not compile lets the old build finish too.
+    dir.write(
+        "src/main.rs",
+        &format!("{HOLDS_A_REQUEST}\nconst BROKEN: u32 = \"not yet\";\n"),
+    );
+    dev(&dir, &["wait"], port).run().expect_code(1);
+    assert!(alive(old), "the old build was ended by the second save");
+    // The next good one serves, without waiting for the old one.
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(alive(old), "the old build had ended");
+    assert!(answers(port));
+    // Neither ends before its requests do, and `giong dev stop` would wait.
+    let new = status(&dir, port)["data"]["service_pid"].clone();
+    let _ = Command::new("kill")
+        .args(["-KILL", &old.to_string(), &new.to_string()])
+        .status();
+}
+
+/// `SIGTERM` to the runner alone, as an editor or a script that started it
+/// sends: the service ends with it. Nobody told it, unless it was one built
+/// with giong on Linux, and it kept the port.
+#[cfg(unix)]
+#[test]
+fn a_runner_told_to_end_takes_its_service_along() {
+    if !has_command("dev") || !toolchain("a_runner_told_to_end_takes_its_service_along") {
+        return;
+    }
+    let dir = project("devctl-sigterm");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let v = status(&dir, port);
+    let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+    let (runner, service) = (pid("pid"), pid("service_pid"));
+    let told = Command::new("kill").arg(runner.to_string()).status();
+    assert!(told.unwrap().success());
+    wait_for("both to end", Duration::from_secs(30), || {
+        !alive(runner) && !alive(service)
+    });
+    assert!(!answers(port));
+}
+
+/// A runner ends at once at Ctrl-C or a signal of its own, its service a
+/// moment later, or never when nobody told it. Started again right away,
+/// `giong dev` was refused its port by the service it had just stopped.
+#[cfg(unix)]
+#[test]
+fn a_new_runner_waits_for_the_service_of_the_one_before() {
+    if !has_command("dev") || !toolchain("a_new_runner_waits_for_the_service_of_the_one_before") {
+        return;
+    }
+    let dir = project("devctl-left-over");
+    // It would end at a line that no runner reads any more.
+    let served = "println!(\"dev-ctl served a request\");";
+    assert!(SERVICE.contains(served));
+    dir.write("src/main.rs", &SERVICE.replace(served, ""));
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let start = || {
+        dev(&dir, &["--background"], port).run().expect_code(0);
+    };
+    let pids = || {
+        let v = status(&dir, port);
+        let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+        (pid("pid"), pid("service_pid"))
+    };
+    start();
+    let (runner, service) = pids();
+    let killed = Command::new("kill")
+        .args(["-KILL", &runner.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    wait_for("the runner to end", Duration::from_secs(10), || {
+        !alive(runner)
+    });
+    // No giong service: nothing told it that its runner died.
+    assert!(alive(service));
+    start();
+    assert!(
+        !alive(service),
+        "the service of the first runner still runs"
+    );
+    assert!(answers(port));
+
+    // A pid that is another program's by now is let be.
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let mut other = Command::new("sleep").arg("300").spawn().unwrap();
+    let sleep = std::fs::canonicalize("/bin/sleep").unwrap_or_else(|_| "/bin/sleep".into());
+    for exe in [sleep, dir.join("target/debug/devctl")] {
+        dir.write(
+            ".giong/dev.json",
+            &giong_json::json!({
+                "pid": runner, "pid_started": "1", "exe": exe.display().to_string(),
+                "service_pid": other.id(), "service_started": started(other.id()),
+            })
+            .to_string(),
+        );
+        start();
+        dev(&dir, &["stop"], port).run().expect_code(0);
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "giong dev ended a program that is not its service ({})",
+            exe.display()
+        );
+    }
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// The same for a build that was stopped before its runner ended, because the
+/// next one failed, and is still at a request: off Linux it holds the port.
+#[cfg(unix)]
+#[test]
+fn a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended() {
+    if !has_command("dev")
+        || !toolchain("a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended")
+    {
+        return;
+    }
+    let dir = project_holding_a_request("devctl-left-stopped");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let start = || {
+        dev(&dir, &["--background", "--grace", "1"], port)
+            .run()
+            .expect_code(0);
+    };
+    dev(&dir, &["--background", "--grace", "600"], port)
+        .run()
+        .expect_code(0);
+    let v = status(&dir, port);
+    let pid = |key: &str| v["data"][key].as_u64().unwrap() as u32;
+    let (runner, old) = (pid("pid"), pid("service_pid"));
+    dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    dev(&dir, &["wait"], port).run().expect_code(1);
+    let killed = Command::new("kill")
+        .args(["-KILL", &runner.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    wait_for("the runner to end", Duration::from_secs(10), || {
+        !alive(runner)
+    });
+    assert!(alive(old), "it ignores SIGTERM");
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    start();
+    assert!(!alive(old), "the stopped build still runs");
+    assert!(answers(port));
+}
+
+/// `giong dev status` reads `dev.json`, then looks at the processes it names.
+/// A service that ended in between, for the next build or by itself, was one
+/// that "has stopped", without a reason, though the runner had written
+/// `building` by then, or was about to write why (#1220).
+#[cfg(unix)]
+#[test]
+fn status_never_takes_a_service_that_just_ended_for_one_that_has_stopped() {
+    let name = "status_never_takes_a_service_that_just_ended_for_one_that_has_stopped";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = project("devctl-just-ended");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let signal = |name: &str, pid: u64| {
+        let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+        assert!(sent.unwrap().success());
+    };
+    // What status says when the service ends while the runner cannot run, and
+    // `then` happens a moment after status began.
+    let ends_unseen = |then: &dyn Fn(u64)| {
+        let v = status(&dir, port);
+        let pid = |key: &str| v["data"][key].as_u64().unwrap();
+        let (runner, service) = (pid("pid"), pid("service_pid"));
+        signal("-STOP", runner);
+        signal("-KILL", service);
+        wait_for("the service to end", Duration::from_secs(10), || {
+            !alive(service as u32)
+        });
+        let told = std::thread::scope(|s| {
+            let told = s.spawn(|| status(&dir, port));
+            std::thread::sleep(Duration::from_millis(300));
+            then(runner);
+            told.join().unwrap()
+        });
+        signal("-CONT", runner);
+        told
+    };
+
+    // The runner sees it, and says why nothing serves.
+    let v = ends_unseen(&|runner| signal("-CONT", runner));
+    assert_eq!(v["data"]["state"], "failed", "{v:#}");
+    assert_eq!(v["data"]["failure"]["stage"], "exited", "{v:#}");
+    dir.write("src/main.rs", &service_saying("dev-again1"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+
+    // It was ended for the next build.
+    let state = dir.join(".giong/dev.json");
+    let v = ends_unseen(&|_| {
+        let doc = std::fs::read_to_string(&state).unwrap();
+        let mut doc = giong_json::parse(&doc).unwrap();
+        doc["build"]["state"] = giong_json::json!("building");
+        std::fs::write(dir.join(".giong/next"), doc.to_string()).unwrap();
+        std::fs::rename(dir.join(".giong/next"), &state).unwrap();
+    });
+    assert_eq!(v["data"]["state"], "building", "{v:#}");
+    assert_eq!(v["ok"], true, "{v:#}");
+}
+
+/// A build script that takes a minute when `target/slow` is there, and says
+/// which process it is.
+const SLOW_BUILD: &str = r#"fn main() {
+    println!("cargo::rerun-if-changed=src/main.rs");
+    if std::fs::remove_file("target/slow").is_ok() {
+        std::fs::write("target/pid", std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+"#;
+
+/// A save while the build of the save before it still runs: that build is
+/// stopped, with all it started, and the newest files are built at once.
+#[test]
+fn a_newer_save_ends_the_build_of_the_older_one() {
+    if !has_command("dev") || !toolchain("a_newer_save_ends_the_build_of_the_older_one") {
+        return;
+    }
+    let dir = project("devctl-newer-save");
+    dir.write("build.rs", SLOW_BUILD);
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    assert_eq!(events(&dir, "built"), 1);
+
+    dir.write("target/slow", "");
+    dir.write("src/main.rs", &service_saying("dev-older-"));
+    let marker = dir.join("target/pid");
+    let mut script = None;
+    wait_for("the slow build", Duration::from_secs(240), || {
+        script = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|p| p.parse::<u32>().ok());
+        script.is_some()
+    });
+    dir.write("src/main.rs", &service_saying("dev-newer-"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-newer-"));
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert_eq!(events(&dir, "built"), 2, "the older save was built: {log}");
+    #[cfg(unix)]
+    assert!(!alive(script.unwrap()), "its build script still runs");
+}
+
+/// Saves at the moments that matter, made by a cargo that stands in for the
+/// real one: `during` is run before the build and `after` once the program
+/// is linked, each once, and `log` has a line for the start of each build and
+/// one for the end of each that was not given up before that. `after` comes
+/// last: the runner may see that save before this cargo has ended.
+#[cfg(unix)]
+#[test]
+fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
+    if !has_command("dev")
+        || !toolchain("what_is_saved_while_a_build_runs_is_in_the_one_that_serves")
+    {
+        return;
+    }
+    let dir = project("devctl-saved-during");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let steps = TempDir::new("devctl-saved-during-steps");
+    let fake = fake_tool(
+        &steps.join("bin"),
+        "cargo",
+        r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
+step() { [ -e "$STEPS/$1" ] && mv "$STEPS/$1" "$STEPS/ran" && . "$STEPS/ran"; }
+echo start >> "$STEPS/log"
+step during
+"$REAL_CARGO" "$@"
+code=$?
+echo end >> "$STEPS/log"
+step after
+exit $code"#,
+        "",
+    );
+    let run = |words: &[&str]| {
+        dev(&dir, words, port)
+            .env("CARGO", &fake)
+            .env("REAL_CARGO", &real)
+            .env("STEPS", steps.path())
+            .timeout(Duration::from_secs(120))
+            .run()
+    };
+    let builds = || {
+        let log = std::fs::read_to_string(steps.join("log")).unwrap_or_default();
+        let _ = std::fs::remove_file(steps.join("log"));
+        log.lines().collect::<Vec<_>>().join(" ")
+    };
+    run(&["--background"]).expect_code(0);
+    assert_eq!(builds(), "start end");
+    let built = events(&dir, "built");
+
+    // The program is linked when the save comes, and never started.
+    steps.write("next.rs", &service_saying("dev-saved2"));
+    steps.write("after", "cp \"$STEPS/next.rs\" src/main.rs");
+    dir.write("src/main.rs", &service_saying("dev-saved1"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved2"));
+    assert_eq!(builds(), "start end start end");
+    assert_eq!(events(&dir, "built"), built + 1, "the older save served");
+
+    // `.env` alone needs no build, but this one was given up for it.
+    steps.write("during", "echo SAID=1 > .env; sleep 60");
+    dir.write("src/main.rs", &service_saying("dev-saved3"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved3"));
+    assert_eq!(builds(), "start start end");
+
+    // A build that may be one of the dependencies' is left to end: given up,
+    // it would start over.
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    steps.write("next.rs", &service_saying("dev-saved4"));
+    steps.write(
+        "during",
+        "cp \"$STEPS/next.rs\" src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"",
+    );
+    dir.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[package.metadata.test]\nn = 1\n"),
+    );
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-saved4"));
+    let log = builds();
+    assert!(log.starts_with("start slept end"), "given up: {log}");
+}
+
+/// A build script that writes into the project looks like a save during every
+/// build: the builds given up for it are counted, and the service serves.
+#[test]
+fn a_build_that_writes_into_the_project_still_serves() {
+    if !has_command("dev") || !toolchain("a_build_that_writes_into_the_project_still_serves") {
+        return;
+    }
+    let dir = project("devctl-generated");
+    dir.write(
+        "build.rs",
+        r#"fn main() {
+    println!("cargo::rerun-if-changed=src/main.rs");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    std::fs::write("generated.txt", now.as_nanos().to_string()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+"#,
+    );
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    dir.write("src/main.rs", &service_saying("dev-gen-ok"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    // What the build wrote is a change too, so one more start may come: this
+    // service is ended before the next one binds the port.
+    let mut body = None;
+    wait_for("an answer", Duration::from_secs(60), || {
+        body = body_of(port);
+        body.is_some()
+    });
+    assert_eq!(body.as_deref(), Some("dev-gen-ok"));
+}
+
 /// A build that takes longer than `--timeout` ends the wait with a coded
 /// error that says what giong dev is doing; the runner goes on.
 #[test]
@@ -1506,6 +2090,9 @@ fn main() {
             let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
+        if buf[..n].starts_with(b"GET /leave") {
+            std::process::exit(3);
+        }
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
     }
 }
@@ -1573,6 +2160,222 @@ fn status_names_recent_panics_and_the_builds_warnings() {
     let v = status(&dir, port);
     assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
     assert_eq!(v["data"]["warnings"]["count"], 0, "{v:#}");
+}
+
+/// SERVICE that answers `/broken/...` with a `500` and writes giong-web's log
+/// line for it 12 ms later: giong-web's log writer waits 10 ms for more lines
+/// before it writes.
+const BROKEN: &str = r##"use std::io::{Read, Write};
+fn main() {
+    let port = std::env::var("E2E_PORT").expect("E2E_PORT");
+    let l = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    println!("dev-ctl service listening on {port}");
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let path = head.split(' ').nth(1).unwrap_or("").to_string();
+        if path.starts_with("/broken/") {
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            println!(r#"{{"level":"error","event":"request","method":"GET","path":"{path}","route":"/broken/{{id}}","status":500,"error":{{"code":"GIONG-E1210","detail":"the cause is in its log","cause":"no such column: nme"}}}}"#);
+            continue;
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"##;
+
+/// A handler's error is a `500` whose cause only the service's log has:
+/// `giong dev status` right after the request holds it, with the request.
+///
+/// "Right after" is counted, not timed: a runner that a busy machine holds
+/// back can miss some of the requests, but one that writes what it reads only at
+/// its next look at the files (every 250 ms) misses six of seven.
+#[test]
+fn status_has_the_cause_of_a_500_right_after_the_request() {
+    if !has_command("dev") || !toolchain("status_has_the_cause_of_a_500_right_after_the_request") {
+        return;
+    }
+    let dir = project("devctl-broken-handler");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", BROKEN);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    assert_eq!(
+        status(&dir, port)["data"]["recent_errors"],
+        giong_json::json!([])
+    );
+    let mut at_once = 0;
+    let mut last = giong_json::Value::Null;
+    for n in 0..60 {
+        let path = format!("/broken/{n}");
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+        last = status(&dir, port);
+        let errors = last["data"]["recent_errors"].as_array().unwrap();
+        at_once += usize::from(errors.iter().any(|e| e["path"] == path.as_str()));
+        if at_once == 20 {
+            break;
+        }
+    }
+    assert_eq!(
+        at_once, 20,
+        "status missed most requests that had just failed; the last one: {last:#}"
+    );
+    let errors = last["data"]["recent_errors"].as_array().unwrap();
+    assert!(errors.len() <= 5, "{last:#}");
+    let e = errors.last().expect("counted above");
+    assert_eq!(e["kind"], "error", "{last:#}");
+    assert_eq!(e["message"], "no such column: nme", "{last:#}");
+    assert_eq!(e["method"], "GET", "{last:#}");
+    assert_eq!(e["route"], "/broken/{id}", "{last:#}");
+    assert_eq!(e["status"], 500, "{last:#}");
+    assert_eq!(e["code"], "GIONG-E1210", "{last:#}");
+    assert!(e["at"].is_u64(), "{last:#}");
+    // Each request once.
+    let mut paths: Vec<&str> = errors.iter().filter_map(|e| e["path"].as_str()).collect();
+    paths.dedup();
+    assert_eq!(paths.len(), errors.len(), "{last:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("Answered 500: GET /broken/") && text.contains("no such column: nme"),
+        "{text}"
+    );
+}
+
+/// A service that stops as it starts, on an error of giong with a code of its
+/// own, gives that code, message and fix, not "the service stopped"; and the
+/// errors with it are its own, not the panics of a build that is gone. The
+/// MCP tools say the same.
+#[test]
+fn a_failed_start_gives_giongs_code_and_only_its_own_errors() {
+    if !has_command("dev") || !toolchain("a_failed_start_gives_giongs_code_and_only_its_own_errors")
+    {
+        return;
+    }
+    let dir = project("devctl-coded");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_for("the service to answer", Duration::from_secs(240), || {
+        answers(port)
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    wait_for("the panic in status", Duration::from_secs(10), || {
+        status(&dir, port)["data"]["recent_errors"][0]["message"] == "no user 7"
+    });
+
+    // The panic was caught, so it is not why the service stops later.
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /leave HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    wait_failed(&dir, port, "exited");
+    let v = status(&dir, port);
+    let failure = &v["data"]["failure"];
+    assert_eq!(
+        failure["title"], "the service stopped with status 3",
+        "{v:#}"
+    );
+    assert_eq!(failure["file"], giong_json::Value::Null, "{v:#}");
+
+    // As a service of giong new does when an applied migration was edited,
+    // in the colours some loggers print to a pipe too. What it prints on
+    // stdout comes through another pipe, so it can be read last.
+    dir.write(
+        "src/main.rs",
+        r#"fn main() {
+    eprintln!("devctl: applied migrations/0001_init.sql");
+    eprintln!("\u{1b}[31mdevctl: GIONG-E5043: migrations/0001_init.sql changed after it was applied: undo the change\u{1b}[0m");
+    println!("devctl: bye");
+    std::process::exit(1);
+}
+"#,
+    );
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(1);
+    let v = out.report("dev");
+    let failure = &v["data"]["failure"];
+    assert_eq!(failure["code"], "GIONG-E5043", "{v:#}");
+    assert_eq!(failure["stage"], "start", "{v:#}");
+    assert_eq!(
+        failure["title"],
+        "the service stopped with status 1: migrations/0001_init.sql changed after it was \
+         applied: undo the change",
+        "{v:#}"
+    );
+    assert!(
+        failure["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("giong db new <name>")),
+        "{v:#}"
+    );
+    assert!(
+        failure["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("GIONG-E5043") && !d.contains('\u{1b}')),
+        "{v:#}"
+    );
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5043", "{v:#}");
+    assert_eq!(v["data"]["recent_errors"], giong_json::json!([]), "{v:#}");
+    let text = status_text(&dir, port);
+    assert!(
+        text.contains("error GIONG-E5043: ") && !text.contains("no user 7"),
+        "{text}"
+    );
+
+    let call = |id: u64, tool: &str, arguments: giong_json::Value| {
+        giong_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                           "params": {"name": tool, "arguments": arguments}})
+        .to_string()
+    };
+    let calls = [
+        call(1, "dev", giong_json::json!({"action": "status"})),
+        call(2, "dev_status", giong_json::json!({})),
+    ];
+    let out = giong(["mcp"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .stdin((calls.join("\n") + "\n").into_bytes())
+        .run();
+    for (id, at) in [(1, ["data", "failure"]), (2, ["dev", "failure"])] {
+        let answer = out
+            .stdout
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("no answer to {id}\n{}", out.dump()));
+        let failure = &answer["result"]["structuredContent"][at[0]][at[1]];
+        assert_eq!(failure["code"], "GIONG-E5043", "{answer:#}");
+        assert_eq!(failure["fix"], v["data"]["failure"]["fix"], "{answer:#}");
+    }
+
+    // A panic at start-up is among the errors: it is that build's.
+    dir.write("src/main.rs", "fn main() { panic!(\"no config\"); }\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(1);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["failure"]["code"], "GIONG-E5017", "{v:#}");
+    let errors = v["data"]["recent_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{v:#}");
+    assert_eq!(errors[0]["message"], "no config", "{v:#}");
+    assert_eq!(errors[0]["kind"], "panic", "{v:#}");
 }
 
 /// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines

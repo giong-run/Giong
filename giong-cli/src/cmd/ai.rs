@@ -251,7 +251,8 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      4. `giong dev status --json` says whether it is building, starting, serving or failed\n   \
      (`state`) and its `urls`; when it failed, `failure` says why: `code`, `title`, the\n   \
      compiler's errors or the service's last lines in `detail`, and `fix`. A request that\n   \
-     answered `500`: `recent_errors` holds the last panics, with the route and `file`:`line`.\n   \
+     answered `500`: `recent_errors` holds the last panics and `5xx`, with the route and the\n   \
+     cause, which the response leaves out.\n   \
      `giong dev logs --lines 100` shows the service's output and requests.\n\
      5. `giong dev stop` when you are done. `giong dev status --all` lists every project on this\n   \
      machine.\n\n\

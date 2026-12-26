@@ -166,8 +166,6 @@ fn every_template_writes_a_project_cargo_reads_and_doctor_accepts() {
     }
 }
 
-/// Whatever name is asked for, `giong new` either refuses it with a code and
-/// writes nothing, or writes a project cargo reads. Never half a project.
 /// The imports of a template are in order for one name and not for the
 /// next, and so are its line breaks: a new project must pass the format step
 /// of its own CI under every name.
@@ -252,6 +250,8 @@ fn a_copied_or_moved_project_embeds_its_own_migrations() {
     assert!(!list.contains("include_str!"), "{list}");
 }
 
+/// Whatever name is asked for, `giong new` either refuses it with a code and
+/// writes nothing, or writes a project cargo reads. Never half a project.
 #[test]
 fn odd_names_are_refused_or_give_a_valid_package() {
     // It reads the project with cargo.

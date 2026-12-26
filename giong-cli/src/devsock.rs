@@ -5,7 +5,7 @@
 //! (`IPV6_V6ONLY` must be set before the bind) nor make a descriptor
 //! inheritable, so these are the few system calls for both.
 //!
-//! With `noinherit`, `winproc` and `inotify`, one of the four modules of
+//! With `noinherit`, `winproc`, `inotify` and `unixproc`, one of the five modules of
 //! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
 #![allow(unsafe_code)]
 
@@ -105,6 +105,16 @@ pub(crate) fn listen_on(addr: SocketAddr) -> io::Result<OwnedFd> {
     Ok(sock)
 }
 
+/// Closes the port of a listening socket for every process that holds it:
+/// connections that wait in its queue are reset, a new one is refused, and
+/// the address can be bound again. False where the system cannot do that
+/// (only Linux can), and a holder other than this process keeps the port.
+pub(crate) fn close_port(sock: BorrowedFd<'_>) -> bool {
+    // SAFETY: no pointers; `sock` is open for the borrow.
+    cfg!(target_os = "linux")
+        && check(unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) }).is_ok()
+}
+
 /// Lets a child started from now on inherit `fd` (`on`), or not.
 pub(crate) fn set_inheritable(fd: BorrowedFd<'_>, on: bool) -> io::Result<()> {
     let flags = if on { 0 } else { libc::FD_CLOEXEC };
@@ -135,5 +145,43 @@ mod tests {
             let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, 0);
         }
+    }
+
+    /// Nothing keeps the port for this test once it is closed: another
+    /// program may be given it before the test asks again. Not ten times.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closed_port_refuses_although_another_descriptor_holds_the_socket() {
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            match closed_and_bound_again() {
+                Ok(()) => return,
+                Err(e) => seen.push(e),
+            }
+        }
+        panic!("ten ports, and none was free again: {seen:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn closed_and_bound_again() -> io::Result<()> {
+        let sock = listen_on("127.0.0.1:0".parse().unwrap()).unwrap();
+        // As a service that still finishes its requests holds it.
+        let _held = sock.try_clone().unwrap();
+        let addr = std::net::TcpListener::from(sock.try_clone().unwrap())
+            .local_addr()
+            .unwrap();
+        let _waiting = std::net::TcpStream::connect(addr).unwrap();
+        assert!(listen_on(addr).is_err(), "the port is taken");
+        assert!(close_port(sock.as_fd()));
+        drop(sock);
+        match std::net::TcpStream::connect(addr) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::other("still taken")),
+        }
+        let again = std::net::TcpListener::from(listen_on(addr)?);
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        again.accept().unwrap();
+        Ok(())
     }
 }
