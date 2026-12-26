@@ -476,6 +476,23 @@ impl ClientBuilder {
     /// that has no body, such as a 204 or the answer to a HEAD request: read
     /// it to its end to let the body finish.
     ///
+    /// A server may answer before it has read the request's body. The rest of
+    /// one held in memory ([`RequestBuilder::body`]) goes out while the
+    /// answer is read, and the answer ends once the body is out:
+    /// [`send`](RequestBuilder::send) returns then, as does the
+    /// [`chunk`](StreamingResponse::chunk) that gives `None`, both within
+    /// the request's timeout. The rest of a streamed one goes on in the
+    /// background once the answer was read to its end, also with the
+    /// response and the client dropped (not past the end of the runtime).
+    ///
+    /// A server that has answered whole and then takes nothing of the body
+    /// for five seconds does not get the rest, and [`RequestBody::send`]
+    /// fails: unread, it would hold up the connection's other requests.
+    /// While the connection is busy, with the body itself on a slow link or
+    /// with other requests, that takes up to a minute. The time starts when
+    /// the response is read to its end, for a streamed body when it is
+    /// dropped after that.
+    ///
     /// `quic` carries the TLS settings, which must offer the ALPN protocol
     /// `h3` (`giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])`
     /// trusts the machine's certificate authorities), and the transport's: its idle timeout is what closes an unused
@@ -1526,22 +1543,21 @@ impl Client {
             let body = source.take().map(|s| Rc::new(h3::BodySource::new(s)));
             let response = async {
                 let Some(body) = &body else {
-                    let mut stream = conn.send(&req).await?;
-                    stream.response().await?;
-                    return Ok(stream);
+                    return conn.send(&req).await;
                 };
                 // The response's head is awaited while the body is sent.
                 conn.send_streamed(&req, body).await
             };
             let answered = response.await;
             // Whether the request can be sent again: always without a
-            // streamed body, with one only if nothing was taken from it.
+            // streamed body, with one only if nothing was taken from it. One
+            // that was answered goes on sending its body, begun or not.
             let resend = match &body {
-                None => true,
-                Some(body) => {
+                Some(body) if answered.is_err() => {
                     *source = body.unused();
                     source.is_some()
                 }
+                _ => true,
             };
             match answered {
                 // 425 Too Early: the server will take the request once the
@@ -2715,7 +2731,7 @@ impl RequestBuilder {
     /// Makes the body one that is written piece by piece, with the
     /// [`RequestBody`] returned: for uploads that should not be held whole,
     /// and for exchanges where requests and responses alternate on one
-    /// HTTP/2 stream (gRPC streaming).
+    /// HTTP/2 or HTTP/3 stream (gRPC streaming).
     ///
     /// The request is sent by [`send_streaming`](Self::send_streaming) (or
     /// [`send`](Self::send)), and the body is written while that future is
@@ -2743,21 +2759,19 @@ impl RequestBuilder {
     /// # }
     /// ```
     ///
-    /// Over HTTP/2 the response can arrive while the body is still being
-    /// written (full duplex): `send_streaming` returns when the head of the
-    /// response does, whether or not the body has ended. Over HTTP/1.1 the
-    /// body goes out with `Transfer-Encoding: chunked` and the response is
-    /// read once the body has ended. HTTP/3 requests carry bodies held in
-    /// memory: a client that learned of HTTP/3 from `Alt-Svc` sends this
-    /// request over HTTP/1.1 or HTTP/2, and one with
-    /// `ClientBuilder::http3_prior_knowledge` refuses it
-    /// ([`ErrorKind::Request`]).
+    /// Over HTTP/2 and HTTP/3 the response can arrive while the body is
+    /// still being written (full duplex): `send_streaming` returns when the
+    /// head of the response does, whether or not the body has ended. Over
+    /// HTTP/1.1 the body goes out with `Transfer-Encoding: chunked` and the
+    /// response is read once the body has ended.
     ///
     /// What differs from a body held in memory, because it cannot be sent
     /// twice: redirects are not followed (the 3xx response is returned),
     /// and a request the server did not process is sent again only if no
     /// piece had been taken yet. Dropping the request, or its response,
-    /// makes [`RequestBody::send`] fail.
+    /// makes [`RequestBody::send`] fail; over HTTP/3 the body goes on after
+    /// a response that was read to its end, for as long as the server takes
+    /// it (see `ClientBuilder::http3_prior_knowledge`).
     ///
     /// A request has one body: after [`body`](Self::body) or
     /// [`json`](Self::json), or a second time, this is an error, which
@@ -2850,6 +2864,11 @@ impl RequestBuilder {
     /// keeps arriving can take as long as it needs, and one that stops is
     /// noticed.
     ///
+    /// Over HTTP/3 the response may come before the server has read the
+    /// request's body, and dropping it cancels what is left of that: read
+    /// the response to its end, also one without a body, for the server to
+    /// get all of the request's.
+    ///
     /// Not cancel safe, like [`send`](Self::send).
     pub async fn send_streaming(self) -> Result<StreamingResponse, Error> {
         if let Some(e) = self.error {
@@ -2897,9 +2916,9 @@ pub struct RequestBody {
 impl RequestBody {
     /// Sends one piece of the body, after waiting until the connection has
     /// taken the previous one: one piece in flight, so a slow server slows
-    /// the producer down instead of filling memory. Over HTTP/2 each piece
-    /// goes out as DATA frames within the server's flow-control windows.
-    /// Empty pieces are skipped.
+    /// the producer down instead of filling memory. Over HTTP/2 and HTTP/3
+    /// each piece goes out as DATA frames within the server's flow-control
+    /// windows. Empty pieces are skipped.
     ///
     /// Cancel safe: if the future is dropped before it returns, the piece
     /// was not sent.
@@ -2916,8 +2935,8 @@ impl RequestBody {
     }
 
     /// Ends the body, then sends `trailers` after it: in a last HEADERS
-    /// frame over HTTP/2, after the last chunk over HTTP/1.1. Empty
-    /// trailers end the body as dropping the sender does.
+    /// frame over HTTP/2 and HTTP/3, after the last chunk over HTTP/1.1.
+    /// Empty trailers end the body as dropping the sender does.
     ///
     /// # Errors
     ///
@@ -2928,10 +2947,10 @@ impl RequestBody {
             .map_err(|_| body_closed())
     }
 
-    /// Cancels the request: over HTTP/2 the stream is reset
-    /// (`RST_STREAM`, `CANCEL`), over HTTP/1.1 the connection closes
-    /// without the end of the body. The server sees an incomplete request,
-    /// and the response fails with [`ErrorKind::Closed`].
+    /// Cancels the request: over HTTP/2 and HTTP/3 the stream is reset
+    /// (`CANCEL`, `H3_REQUEST_CANCELLED`), over HTTP/1.1 the connection
+    /// closes without the end of the body. The server sees an incomplete
+    /// request, and the response fails with [`ErrorKind::Closed`].
     pub fn abort(self) {
         self.sender.abort();
     }
