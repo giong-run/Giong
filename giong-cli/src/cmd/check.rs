@@ -1,6 +1,8 @@
 //! `giong check`: everything wrong with the project, in one report — the
 //! compiler's errors and warnings, clippy's lints when clippy is installed,
-//! and giong's own checks of the source ([`crate::lint`]).
+//! whether the code is formatted ([`crate::format`]), the dependencies that
+//! need Tokio ([`super::doctor::tokio_findings`]) and giong's own checks of
+//! the source ([`crate::lint`]).
 //!
 //! Machine-applicable suggestions become edits that `giong fix` applies.
 //! While `giong dev` runs, its last build is reported too.
@@ -13,6 +15,7 @@ use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::build;
 use crate::code::Code;
+use crate::format;
 use crate::host;
 use crate::lint;
 use crate::project::Project;
@@ -25,9 +28,10 @@ pub const COMMAND: Command = Command {
             Runs cargo clippy (or cargo check without clippy, or with --no-clippy) on every \
             target of the project, and giong's checks of the source: blocking calls in async \
             code (GIONG-E5006), listeners bound to a host name (GIONG-E5007), RefCell borrows \
-            held across an .await (GIONG-E5008). Fixes that can be applied as they are come as \
-            edits (giong fix applies them). Arguments after -- go to cargo, such as \
-            -- --features x.",
+            held across an .await (GIONG-E5008), dependencies that need the Tokio runtime \
+            (GIONG-E5004). It also says when cargo fmt --check would fail (GIONG-E5078), once \
+            for the whole project. Fixes that can be applied as they are come as edits (giong \
+            fix applies them). Arguments after -- go to cargo, such as -- --features x.",
     flags: &[Flag {
         name: "no-clippy",
         kind: Kind::Switch,
@@ -44,15 +48,33 @@ fn run(args: &Args) -> Result<Report, Failure> {
     // warm build that runs now makes way rather than hold cargo's lock.
     super::warm::make_way(&project.root);
     let mut r = Report::new("check");
-    let (cargo_findings, took) = cargo_findings(
-        &project,
-        if clippy { "clippy" } else { "check" },
-        &args.rest,
-    )?;
-    let source = source_findings(&project);
+    // The formatting is looked at while cargo builds: it takes a fraction of
+    // a second, and the report comes no later for it.
+    let (built, unformatted) = std::thread::scope(|s| {
+        // In the packages that cargo is given, or a file of another one would
+        // pass here and fail in CI.
+        let fmt = s.spawn(|| format::check(&project, &cargo_args_with(&args.rest)));
+        let built = cargo_findings(
+            &project,
+            if clippy { "clippy" } else { "check" },
+            &args.rest,
+        );
+        (built, fmt.join().ok().flatten())
+    });
+    let (cargo_findings, took) = built?;
+    let mut source = source_findings(&project);
+    source.extend(super::doctor::tokio_findings(&project));
     let cargo_findings = drop_covered(cargo_findings, &source);
     let compiler = cargo_findings.len();
-    for f in cargo_findings.into_iter().chain(source.iter().cloned()) {
+    for f in cargo_findings
+        .into_iter()
+        .chain(source.iter().cloned())
+        .chain(
+            unformatted
+                .as_ref()
+                .and_then(|u| u.finding(format::asked_by(&project.root))),
+        )
+    {
         r.push(f);
     }
     r.data(
@@ -66,6 +88,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
     r.data("took_ms", json!(took.as_millis() as u64));
     r.data("compiler_findings", json!(compiler));
     r.data("giong_findings", json!(source.len()));
+    // Null when cargo fmt could not say (rustfmt is not installed).
+    r.data(
+        "unformatted",
+        json!(unformatted.as_ref().map(format::Unformatted::all)),
+    );
     if let Some(dev) = dev_build(&project.root) {
         r.data("dev", dev);
     }
@@ -77,11 +104,16 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let others = r.findings().len() - errors;
     r.line(if r.findings().is_empty() {
         format!(
-            "No problems found ({}, giong's checks).",
+            "No problems found ({}, {}giong's checks).",
             if clippy {
                 "cargo clippy"
             } else {
                 "cargo check"
+            },
+            if unformatted.is_some() {
+                "cargo fmt, "
+            } else {
+                ""
             }
         )
     } else {

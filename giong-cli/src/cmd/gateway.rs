@@ -100,7 +100,8 @@ fn run_serve(args: &Args) -> Result<Report, Failure> {
         return Err(Failure::new(
             Code::USAGE,
             "giong serve needs a model",
-            "give a .gguf file, a Hugging Face id (Qwen/Qwen3-0.6B-GGUF) or an Ollama name (qwen3:8b)",
+            "give a .gguf file, a Hugging Face id (Qwen/Qwen3-0.6B-GGUF) or an Ollama name \
+             (qwen3:8b); to run the service of this project instead: giong dev",
         ));
     };
     let mut argv = vec!["serve".to_string(), model.clone()];

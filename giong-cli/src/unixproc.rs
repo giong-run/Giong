@@ -1,7 +1,8 @@
 //! Signals to a process or its group and, on macOS, when a process started,
 //! asked of the system itself (Unix).
 //!
-//! Also passes the signal that ends `giong dev` on to its service.
+//! Also passes the signal that ends `giong dev` on to its service, and takes
+//! the lock by which SQLite keeps programs apart ([`lock_sqlite`]).
 //!
 //! The standard library has none of it. A `kill` or a `ps` started for each
 //! question costs some milliseconds, and `giong dev` asks them at every
@@ -76,6 +77,32 @@ extern "C" fn pass_on(signal: libc::c_int) {
     }
     // SAFETY: raise(3) takes a number, and may be called here.
     unsafe { libc::raise(signal) };
+}
+
+/// Takes the lock under which SQLite changes a database (`EXCLUSIVE`) on
+/// `db`, an open database file. False while another process reads or writes it,
+/// or has it open in WAL mode. Held until this process closes the file, by this
+/// descriptor or by any other one: open it nowhere else meanwhile.
+pub(crate) fn lock_sqlite(db: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: all-zero is a valid `flock`.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // PENDING_BYTE, RESERVED_BYTE and the 510 shared ones after them (os.h of
+    // SQLite). All at once: one of them alone would tell a reader that a
+    // journal left by a crash is a writer's at work.
+    lock.l_start = 0x4000_0000;
+    lock.l_len = 512;
+    // SAFETY: `db` is open for the borrow, and the call only reads `lock`.
+    if unsafe { libc::fcntl(db.as_raw_fd(), libc::F_SETLK, &lock) } != -1 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EACCES | libc::EAGAIN) => Ok(false),
+        _ => Err(e),
+    }
 }
 
 fn signal(id: u32, group: bool, signal: libc::c_int) -> bool {
