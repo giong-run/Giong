@@ -1,0 +1,64 @@
+# path --sender A --rival B, 24 seeds, B starting 137 ms x seed after A;
+# A_B: the part A got (mean, standard error), what each got, datagrams of each dropped,
+# and of both (mean, standard error).
+# before: the engine when this part of the work began; after: with the changes of this section.
+## --rtt-ms 50 --mbit 100 --queue-ms 50 --loss 0.03 --size 4194304 --warm-s 3 --receiver quinn
+quinn_quinn share 0.508 ±0.005  1.60 / 1.54 Mbit/s sum 3.14 dropped 90 / 85
+before_quinn share 0.480 ±0.005  1.45 / 1.57 Mbit/s sum 3.03 dropped 90 / 88
+quinn_before share 0.521 ±0.006  1.59 / 1.46 Mbit/s sum 3.05 dropped 92 / 81
+before_before share 0.492 ±0.007  1.44 / 1.50 Mbit/s sum 2.94 dropped 93 / 86
+after_quinn share 0.511 ±0.004  1.60 / 1.53 Mbit/s sum 3.13 dropped 89 / 84 sum 173 ±3
+quinn_after share 0.516 ±0.005  1.61 / 1.50 Mbit/s sum 3.11 dropped 91 / 83 sum 175 ±3
+after_after share 0.517 ±0.006  1.60 / 1.50 Mbit/s sum 3.11 dropped 91 / 83 sum 174 ±3
+## --rtt-ms 50 --mbit 100 --queue-ms 50 --loss 0.05 --size 3145728 --warm-s 3 --receiver quinn
+quinn_quinn share 0.496 ±0.005  1.18 / 1.20 Mbit/s sum 2.38 dropped 118 / 110
+before_quinn share 0.465 ±0.004  1.03 / 1.18 Mbit/s sum 2.21 dropped 113 / 117
+quinn_before share 0.540 ±0.006  1.19 / 1.01 Mbit/s sum 2.20 dropped 120 / 97
+before_before share 0.504 ±0.006  1.03 / 1.01 Mbit/s sum 2.04 dropped 118 / 110
+after_quinn share 0.485 ±0.005  1.12 / 1.19 Mbit/s sum 2.32 dropped 116 / 113 sum 228 ±4
+quinn_after share 0.516 ±0.006  1.20 / 1.12 Mbit/s sum 2.32 dropped 117 / 104 sum 222 ±4
+after_after share 0.499 ±0.005  1.11 / 1.11 Mbit/s sum 2.22 dropped 118 / 110 sum 227 ±4
+## --rtt-ms 50 --mbit 20 --queue-ms 5 --size 25165824 --warm-s 5 --receiver quinn
+quinn_quinn share 0.518 ±0.022  9.71 / 9.03 Mbit/s sum 18.74 dropped 114 / 29
+before_quinn share 0.522 ±0.012  9.69 / 8.87 Mbit/s sum 18.56 dropped 85 / 26
+quinn_before share 0.493 ±0.014  9.11 / 9.37 Mbit/s sum 18.48 dropped 116 / 31
+before_before share 0.517 ±0.015  9.45 / 8.83 Mbit/s sum 18.28 dropped 87 / 25
+after_quinn share 0.536 ±0.015  9.88 / 8.55 Mbit/s sum 18.44 dropped 84 / 25 sum 109 ±5
+quinn_after share 0.496 ±0.012  9.18 / 9.32 Mbit/s sum 18.50 dropped 113 / 25 sum 138 ±5
+after_after share 0.509 ±0.012  9.33 / 9.01 Mbit/s sum 18.34 dropped 78 / 30 sum 108 ±8
+## --rtt-ms 50 --mbit 20 --queue-ms 50 --size 25165824 --warm-s 5 --receiver quinn
+quinn_quinn share 0.546 ±0.029  10.68 / 8.87 Mbit/s sum 19.55 dropped 273 / 21
+before_quinn share 0.689 ±0.016  13.45 / 6.08 Mbit/s sum 19.53 dropped 131 / 16
+quinn_before share 0.538 ±0.016  10.52 / 9.02 Mbit/s sum 19.53 dropped 270 / 23
+before_before share 0.630 ±0.017  12.30 / 7.23 Mbit/s sum 19.53 dropped 133 / 18
+after_quinn share 0.678 ±0.020  13.24 / 6.30 Mbit/s sum 19.53 dropped 132 / 16 sum 148 ±3
+quinn_after share 0.513 ±0.026  10.03 / 9.51 Mbit/s sum 19.53 dropped 271 / 21 sum 292 ±3
+after_after share 0.655 ±0.012  12.81 / 6.73 Mbit/s sum 19.54 dropped 132 / 17 sum 149 ±3
+## --rtt-ms 20 --mbit 5 --queue-ms 20 --size 12582912 --warm-s 5 --receiver quinn
+quinn_quinn share 0.492 ±0.006  2.40 / 2.48 Mbit/s sum 4.88 dropped 223 / 193
+before_quinn share 0.514 ±0.011  2.51 / 2.37 Mbit/s sum 4.88 dropped 208 / 204
+quinn_before share 0.525 ±0.011  2.57 / 2.32 Mbit/s sum 4.88 dropped 228 / 182
+before_before share 0.493 ±0.005  2.41 / 2.47 Mbit/s sum 4.88 dropped 211 / 180
+after_quinn share 0.492 ±0.021  2.40 / 2.48 Mbit/s sum 4.88 dropped 214 / 186 sum 400 ±5
+quinn_after share 0.534 ±0.008  2.61 / 2.27 Mbit/s sum 4.88 dropped 201 / 191 sum 393 ±9
+after_after share 0.490 ±0.011  2.39 / 2.49 Mbit/s sum 4.88 dropped 220 / 191 sum 412 ±4
+## --rtt-ms 20 --mbit 5 --queue-ms 20 --size 12582912 --warm-s 5 --receiver native (before or after as the native sender; both are given for quinn_quinn)
+quinn_quinn to before share 0.496 ±0.004 dropped 215 / 192 sum 408 ±8
+quinn_quinn to after share 0.487 ±0.005  2.38 / 2.50 Mbit/s sum 4.88 dropped 232 / 193 sum 424 ±6
+quinn_before share 0.540 ±0.010  2.64 / 2.25 Mbit/s sum 4.88 dropped 218 / 177 sum 395 ±7
+before_before share 0.500 ±0.004  2.44 / 2.44 Mbit/s sum 4.88 dropped 190 / 181 sum 371 ±3
+before_quinn share 0.500 ±0.009  2.44 / 2.44 Mbit/s sum 4.88 dropped 195 / 196 sum 391 ±5
+after_quinn share 0.511 ±0.005  2.49 / 2.39 Mbit/s sum 4.88 dropped 207 / 191 sum 398 ±6
+quinn_after share 0.458 ±0.002  2.24 / 2.64 Mbit/s sum 4.88 dropped 261 / 220 sum 481 ±3
+after_after share 0.496 ±0.015  2.42 / 2.46 Mbit/s sum 4.88 dropped 191 / 176 sum 367 ±5
+# The two sets below: 2026-12-25 18:20 UTC, the engine as it is now (now), order and columns as above.
+## --rtt-ms 50 --mbit 20 --queue-ms 50 --reorder 0.001 --reorder-pkts 20 --size 25165824 --warm-s 5 --receiver quinn
+quinn_quinn share 0.504 ±0.012  8.93 / 8.79 Mbit/s sum 17.72 dropped 243 / 72
+now_quinn share 0.776 ±0.011  15.17 / 4.39 Mbit/s sum 19.56 dropped 137 / 14
+quinn_now share 0.268 ±0.012  5.23 / 14.30 Mbit/s sum 19.53 dropped 230 / 46
+now_now share 0.632 ±0.014  12.35 / 7.19 Mbit/s sum 19.53 dropped 137 / 19
+## --rtt-ms 50 --mbit 20 --queue-ms 5 --reorder 0.001 --reorder-pkts 20 --size 25165824 --warm-s 5 --receiver quinn
+quinn_quinn share 0.483 ±0.014  8.02 / 8.57 Mbit/s sum 16.59 dropped 97 / 20
+now_quinn share 0.628 ±0.011  11.36 / 6.73 Mbit/s sum 18.08 dropped 95 / 26
+quinn_now share 0.366 ±0.014  6.67 / 11.56 Mbit/s sum 18.22 dropped 108 / 41
+now_now share 0.530 ±0.015  9.64 / 8.53 Mbit/s sum 18.17 dropped 91 / 28

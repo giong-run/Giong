@@ -1,0 +1,36 @@
+# GIONG_QUIC_ENGINE=native GIONG_SOAK_SECS=6900 cargo test --release -p giong-http -p giong-quic --all-features --test h3_soak -- --ignored --nocapture
+# 2026-12-25, 4 vCPU, Linux 6.18, Rust 1.100, while other builds and tests ran beside it: the engine as it is here.
+
+# io_uring
+    1 s: 116 connections, 407 requests, 0 unexpected, rss 75248 KiB, 59 fds
+  600 s: 74473 connections, 335190 requests, 0 unexpected, rss 75428 KiB, 55 fds
+ 1200 s: 151661 connections, 680413 requests, 0 unexpected, rss 76452 KiB, 59 fds
+ 1800 s: 238824 connections, 1073510 requests, 0 unexpected, rss 73636 KiB, 58 fds
+ 2400 s: 317757 connections, 1427468 requests, 0 unexpected, rss 73636 KiB, 55 fds
+ 3000 s: 403451 connections, 1814752 requests, 0 unexpected, rss 74660 KiB, 44 fds
+ 3600 s: 485247 connections, 2181817 requests, 0 unexpected, rss 75556 KiB, 58 fds
+ 4200 s: 571933 connections, 2572479 requests, 0 unexpected, rss 74660 KiB, 60 fds
+ 4800 s: 647210 connections, 2911415 requests, 0 unexpected, rss 73636 KiB, 56 fds
+ 5400 s: 735305 connections, 3308448 requests, 0 unexpected, rss 73636 KiB, 59 fds
+ 6000 s: 824329 connections, 3708982 requests, 0 unexpected, rss 75664 KiB, 58 fds
+ 6600 s: 922012 connections, 4146763 requests, 0 unexpected, rss 74532 KiB, 60 fds
+ 6900 s: 970522 connections, 4365203 requests, 0 unexpected, rss 77624 KiB, 40 fds
+done: 970522 connections, 4365234 requests (365198 with a body on a resumed connection, 1454636 given up), 0 unexpected; rss 79720 KiB after warm-up, 77624 KiB at the end; fds 53 then 3
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6902.18s
+
+# epoll (GIONG_DRIVER=epoll)
+    1 s: 164 connections, 638 requests, 0 unexpected, rss 65888 KiB, 63 fds
+  600 s: 94091 connections, 422926 requests, 0 unexpected, rss 64796 KiB, 56 fds
+ 1200 s: 187488 connections, 842074 requests, 0 unexpected, rss 68132 KiB, 57 fds
+ 1800 s: 270051 connections, 1213995 requests, 0 unexpected, rss 72692 KiB, 55 fds
+ 2400 s: 342259 connections, 1538032 requests, 0 unexpected, rss 70096 KiB, 58 fds
+ 3000 s: 414935 connections, 1866177 requests, 0 unexpected, rss 65540 KiB, 57 fds
+ 3600 s: 499864 connections, 2247837 requests, 0 unexpected, rss 63900 KiB, 50 fds
+ 4200 s: 582804 connections, 2621586 requests, 0 unexpected, rss 65228 KiB, 59 fds
+ 4800 s: 665029 connections, 2991900 requests, 0 unexpected, rss 66336 KiB, 64 fds
+ 5400 s: 749177 connections, 3370076 requests, 0 unexpected, rss 67996 KiB, 58 fds
+ 6000 s: 841332 connections, 3785357 requests, 0 unexpected, rss 65948 KiB, 69 fds
+ 6600 s: 923121 connections, 4151723 requests, 0 unexpected, rss 66716 KiB, 59 fds
+ 6900 s: 963815 connections, 4334798 requests, 0 unexpected, rss 71716 KiB, 48 fds
+done: 963815 connections, 4334873 requests (362681 with a body on a resumed connection, 1444527 given up), 0 unexpected; rss 66844 KiB after warm-up, 64796 KiB at the end; fds 59 then 4
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6902.25s
