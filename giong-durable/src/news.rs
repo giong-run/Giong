@@ -72,8 +72,12 @@ static WAITING: [Shard; SHARDS] = [const { Shard(Mutex::new(BTreeMap::new())) };
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Where one waiting task is told its news.
-#[derive(Default)]
-struct Seat(Mutex<Told>);
+struct Seat {
+    told: Mutex<Told>,
+    /// The thread that the task waits on (see [`hears_all`]).
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
+}
 
 #[derive(Default)]
 struct Told {
@@ -96,6 +100,20 @@ fn shard(workflow: WorkflowId) -> &'static Mutex<Seats> {
     &WAITING[(h >> (64 - SHARDS.trailing_zeros())) as usize].0
 }
 
+/// Whether `seat` hears what is told to all waiting tasks.
+#[cfg(not(test))]
+fn hears_all(_: &Seat) -> bool {
+    true
+}
+
+/// In the tests of this crate only what its own thread tells: each test has
+/// its engines on one, and the end of an engine would wake what waits in
+/// another test, where news that got lost would then not be missed.
+#[cfg(test)]
+fn hears_all(seat: &Seat) -> bool {
+    seat.thread == std::thread::current().id()
+}
+
 /// Tells the tasks of this process, on any worker, that wait for news of
 /// `workflow` (all of them for `None`) to look in their journals again.
 ///
@@ -104,7 +122,7 @@ pub(crate) fn tell(workflow: Option<WorkflowId>) {
     // The wakers are called once the lock is released: waking may take
     // other locks, and wake a task that comes back here.
     let mark = |seat: &Arc<Seat>| {
-        let mut told = lock(&seat.0);
+        let mut told = lock(&seat.told);
         told.news = true;
         told.waker.take()
     };
@@ -118,7 +136,11 @@ pub(crate) fn tell(workflow: Option<WorkflowId>) {
         }
         None => {
             for shard in &WAITING {
-                let wakers: Vec<Waker> = lock(&shard.0).values().filter_map(mark).collect();
+                let wakers: Vec<Waker> = lock(&shard.0)
+                    .values()
+                    .filter(|seat| hears_all(seat))
+                    .filter_map(mark)
+                    .collect();
                 wakers.into_iter().for_each(Waker::wake);
             }
         }
@@ -138,14 +160,18 @@ impl News {
     /// Registers for news of `workflow`, before looking in the journal.
     pub(crate) fn of(workflow: WorkflowId) -> News {
         let key = (workflow, NEXT.fetch_add(1, Ordering::Relaxed));
-        let seat = Arc::new(Seat::default());
+        let seat = Arc::new(Seat {
+            told: Mutex::default(),
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+        });
         lock(shard(workflow)).insert(key, seat.clone());
         News { key, seat }
     }
 
     /// Forgets the news told so far: the look that follows sees all of it.
     pub(crate) fn clear(&self) {
-        lock(&self.seat.0).news = false;
+        lock(&self.seat.told).news = false;
     }
 
     /// Waits for news told since the last [`clear`](Self::clear).
@@ -156,7 +182,7 @@ impl News {
     }
 
     fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut told = lock(&self.seat.0);
+        let mut told = lock(&self.seat.told);
         if told.news {
             return Poll::Ready(());
         }
@@ -220,6 +246,19 @@ mod tests {
         tell(None);
         assert_eq!(poll(&one, &count), Poll::Ready(()));
         assert_eq!(poll(&other, &count), Poll::Ready(()));
+    }
+
+    /// A wait may move to another task, or be polled by another waker.
+    #[test]
+    fn the_waker_that_polled_last_is_woken() {
+        let [first, last] = [(); 2].map(|()| Arc::new(Count(AtomicUsize::new(0))));
+        let id = u64::MAX - 4;
+        let news = News::of(id);
+        assert_eq!(poll(&news, &first), Poll::Pending);
+        assert_eq!(poll(&news, &last), Poll::Pending);
+        tell(Some(id));
+        let woken = [first, last].map(|count| count.0.load(Ordering::SeqCst));
+        assert_eq!(woken, [0, 1]);
     }
 
     #[test]

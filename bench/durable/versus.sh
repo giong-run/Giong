@@ -4,8 +4,9 @@
 # systems in another order, so that what drifts on the machine does not fall
 # on the same one each time. Needs: pg.sh started; the two built (run.sh).
 # Env: BEFORE (the older durable-bench; left out if empty), BEFORE_JOURNALS (as
-# "plain:tx"), ROUNDS (5), SECS (8), WARMUP (2), CONCS ("1 8 64"), NSTEPS ("0 5"),
-# STEPS ("plain tx"), OURS ("pg file none"), BUILD, PORT (5433), PGDIR (pg.sh's).
+# "plain:tx"), ROUNDS (5), FROM (1; the round to begin with, for a comparison made
+# in pieces), SECS (8), WARMUP (2), CONCS ("1 8 64"), NSTEPS ("0 5"), STEPS ("plain
+# tx"), OURS ("pg file none"), BUILD, PORT (5433), PGDIR (pg.sh's).
 # The journals on files go into directories of their own under $BUILD/data: older
 # builds of durable-bench empty the one they are given.
 set -uo pipefail
@@ -27,7 +28,7 @@ systems=()
 [ "${DBOS:-1}" = 1 ] && systems+=(dbos)
 for j in $OURS; do systems+=("$j"); done
 [ -n "$BEFORE" ] && systems+=(before)
-for r in $(seq "$ROUNDS"); do
+for r in $(seq "${FROM:-1}" "$ROUNDS"); do
   for steps in $STEPS; do
     for n in $NSTEPS; do
       for c in $CONCS; do
