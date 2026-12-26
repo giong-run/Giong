@@ -418,22 +418,36 @@ pub(crate) struct TrailerBlock {
     pub(crate) error: Option<&'static str>,
     pub(crate) fields: Trailers,
     size: usize,
-    /// `None`: checked, not kept.
-    limit: Option<usize>,
+    /// The largest list of fields taken.
+    limit: usize,
+    /// Kept, and refused past `limit`; or only checked, and not even that
+    /// past `limit`.
+    keep: bool,
 }
 
 impl TrailerBlock {
-    pub(crate) fn new(limit: Option<usize>) -> Self {
+    pub(crate) fn new(limit: usize, keep: bool) -> Self {
         Self {
             error: None,
             fields: Trailers::new(),
             size: 0,
             limit,
+            keep,
         }
     }
 
     pub(crate) fn field(&mut self, name: &[u8], value: &[u8]) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.size > self.limit {
+            return;
+        }
+        // The size first: a block of 16 KiB can name a field of 4 KiB in the
+        // dynamic table 16 thousand times, and reading each through would
+        // take 64 MiB of work.
+        self.size += name.len() + value.len() + 32;
+        if self.size > self.limit {
+            if self.keep {
+                self.error = Some("trailers larger than the limit for a header list");
+            }
             return;
         }
         if name.starts_with(b":") {
@@ -444,13 +458,7 @@ impl TrailerBlock {
             self.error = Some("an invalid field in trailers");
             return;
         }
-        let Some(limit) = self.limit else {
-            return;
-        };
-        self.size += name.len() + value.len() + 32;
-        if self.size > limit {
-            self.error = Some("trailers larger than the limit for a header list");
-        } else if !self.fields.received(name, value) {
+        if self.keep && !self.fields.received(name, value) {
             self.error = Some("an invalid field in trailers");
         }
     }
@@ -474,6 +482,29 @@ mod tests {
             Built::Status(s) => panic!("status {s}"),
             Built::Malformed(why) => panic!("malformed: {why}"),
         }
+    }
+
+    /// A block of trailers that nobody keeps is not read through past the
+    /// limit: the invalid field there goes unseen. Within the limit it is
+    /// seen, and trailers that are kept end at the limit.
+    #[test]
+    fn trailers_past_the_limit_are_not_read_through() {
+        let trailers = |keep, before| {
+            let mut t = TrailerBlock::new(1000, keep);
+            for _ in 0..before {
+                t.field(b"x-a", &[b'v'; 65]);
+            }
+            t.field(b"x-b", b"\0");
+            t.error
+        };
+        let invalid = Some("an invalid field in trailers");
+        assert_eq!(trailers(false, 9), invalid);
+        assert_eq!(trailers(true, 9), invalid);
+        assert_eq!(trailers(false, 10), None);
+        assert_eq!(
+            trailers(true, 10),
+            Some("trailers larger than the limit for a header list")
+        );
     }
 
     const BASE: [(&str, &str); 4] = [

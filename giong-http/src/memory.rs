@@ -18,6 +18,15 @@
 //! a worker reads them at most every 50 ms while far from the reserve, and
 //! on every accept once it is near it.
 //!
+//! The cgroup's limit can change under a running process (a Kubernetes pod
+//! resized in place, `docker update --memory`), so it is read again as well,
+//! at most every 50 ms in the whole process ([`Limits`]), and the default
+//! reserve and the default budget for requests (`budget::auto_limit`) go by
+//! what it is then. The files are opened once, when the first server starts,
+//! and kept, so a sandbox sealed after that does not hide them; one sealed
+//! before keeps them open for a server that starts later
+//! ([`giong::observe::memory_file`]).
+//!
 //! macOS has no cgroups: what is left there is what the machine has, its
 //! free and inactive pages (the kernel's `host_statistics64`), the figure
 //! `vm_stat` prints and monitoring tools call "available".
@@ -28,15 +37,18 @@
 //! caps memory), that limit minus what the process or the job has committed.
 
 use std::cell::RefCell;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use giong::observe::memory_file;
 
 /// The smallest default reserve.
 const MIN_RESERVE: u64 = 16 << 20;
@@ -44,101 +56,235 @@ const MIN_RESERVE: u64 = 16 << 20;
 /// The largest default reserve.
 const MAX_RESERVE: u64 = 256 << 20;
 
-/// The cgroup that bounds the process's memory: the one with the smallest
-/// limit along its path.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Cgroup {
-    /// Its limit, in bytes.
-    pub(crate) limit: u64,
-    /// Its directory.
+/// `Server::min_free_memory` when it was not set: the reserve is
+/// [`reserve_for`] the memory limit as it is now.
+pub(crate) const AUTO: u64 = u64::MAX;
+
+/// How often the limits are read again.
+const LIMITS_EVERY: Duration = Duration::from_millis(50);
+
+/// No limit, where a limit is stored as a number.
+const NONE: u64 = u64::MAX;
+
+/// The memory limits of the cgroups on the process's path, for all its
+/// workers: the smallest one bounds the process.
+#[derive(Debug)]
+pub(crate) struct Limits {
+    /// The process's own cgroup first, the hierarchy's root last.
+    levels: Vec<Level>,
+    /// The smallest limit when they were last read, or [`NONE`].
+    least: AtomicU64,
+    /// When to read them again, in nanoseconds since `start`.
+    next: AtomicU64,
+    start: Instant,
+}
+
+/// A cgroup that can limit its processes' memory, whether it does or not.
+#[derive(Debug)]
+struct Level {
     dir: PathBuf,
     /// cgroup v2 (`memory.current`, `memory.stat`), or v1
     /// (`memory.usage_in_bytes`, `memory.stat` with `total_` names).
     v2: bool,
+    /// `memory.max` and `memory.high`, or `memory.limit_in_bytes`, kept
+    /// open.
+    limits: Vec<LimitFile>,
 }
 
-/// The process's cgroup memory limit, found once. `None` without one.
-pub(crate) fn cgroup() -> Option<&'static Cgroup> {
-    static CGROUP: OnceLock<Option<Cgroup>> = OnceLock::new();
-    CGROUP
-        .get_or_init(|| {
-            let own = fs::read_to_string("/proc/self/cgroup").ok()?;
-            cgroup_in(Path::new("/sys/fs/cgroup"), &own)
-        })
-        .as_ref()
+/// A file that holds a limit, and the limit it last held ([`NONE`] for
+/// `max`): what counts while it cannot be read.
+#[derive(Debug)]
+struct LimitFile {
+    file: File,
+    last: AtomicU64,
 }
 
-/// The cgroup that bounds a process whose `/proc/self/cgroup` reads `own`,
-/// with the cgroup file systems mounted at `root`: cgroup v2's `memory.max`
-/// (or `memory.high`, if lower), or v1's `memory.limit_in_bytes` under
-/// `root/memory`. In a container the path in `own` may not exist (it names
-/// the host's cgroup) and the container's own cgroup is the mount's root:
-/// every directory from the path up to the root is read, and the smallest
-/// limit wins.
-pub(crate) fn cgroup_in(root: &Path, own: &str) -> Option<Cgroup> {
-    let mut found: Option<Cgroup> = None;
-    for line in own.lines() {
-        let mut fields = line.splitn(3, ':');
-        let (Some(_), Some(controllers), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let (base, files, v2): (PathBuf, &[&str], bool) = if controllers.is_empty() {
-            (root.to_path_buf(), &["memory.max", "memory.high"], true)
-        } else if controllers.split(',').any(|c| c == "memory") {
-            (root.join("memory"), &["memory.limit_in_bytes"], false)
-        } else {
-            continue;
-        };
-        let mut dir: PathBuf = base.join(path.trim_start_matches('/'));
-        loop {
-            for file in files {
-                if let Some(limit) = read_limit(&dir.join(file)) {
-                    if found.as_ref().map_or(true, |f| limit < f.limit) {
-                        found = Some(Cgroup {
-                            limit,
-                            dir: dir.clone(),
-                            v2,
-                        });
-                    }
-                }
-            }
-            if dir == base || !dir.pop() || !dir.starts_with(&base) {
-                break;
-            }
+impl LimitFile {
+    fn read(&self) {
+        let mut buf = [0; 32];
+        #[cfg(unix)]
+        let read = self.file.read_at(&mut buf, 0);
+        #[cfg(windows)]
+        let read = self.file.seek_read(&mut buf, 0);
+        if let Some(limit) = read.ok().and_then(|n| parse_limit(&buf[..n])) {
+            self.last.store(limit, Ordering::Relaxed);
         }
     }
-    found
 }
 
-/// A limit file: a number of bytes, or `max` (v2) or a number near
-/// `i64::MAX` (v1) for none.
-fn read_limit(file: &Path) -> Option<u64> {
-    let text = fs::read_to_string(file).ok()?;
-    let limit: u64 = text.trim().parse().ok()?;
-    (limit < 1 << 60).then_some(limit)
+/// What a limit file says: a number of bytes, or `max` (v2) or a number near
+/// `i64::MAX` (v1) for [`NONE`]. `None` if it is neither.
+fn parse_limit(text: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(text).ok()?.trim();
+    if text == "max" {
+        return Some(NONE);
+    }
+    let limit: u64 = text.parse().ok()?;
+    Some(if limit < 1 << 60 { limit } else { NONE })
 }
 
-/// The reserve when `Server::min_free_memory` was not set: a tenth of the
-/// cgroup's limit, or of the machine's memory without one, but at least 16
-/// MiB and at most 256 MiB, and never more than a quarter of the memory.
-pub(crate) fn auto_reserve() -> u64 {
-    static AUTO: OnceLock<u64> = OnceLock::new();
-    *AUTO.get_or_init(|| {
-        let total = match cgroup() {
-            Some(cgroup) => Some(cgroup.limit),
-            #[cfg(target_os = "linux")]
-            None => fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|text| field(&text, "MemTotal:").map(|kib| kib * 1024)),
-            #[cfg(target_os = "macos")]
-            None => mac::total(),
-            #[cfg(windows)]
-            None => win::total(),
+impl Limits {
+    /// The limits of this process, their files opened by the first call.
+    fn get() -> &'static Self {
+        static LIMITS: OnceLock<Limits> = OnceLock::new();
+        LIMITS.get_or_init(|| {
+            let own = read_text("/proc/self/cgroup").unwrap_or_default();
+            Self::open(Path::new("/sys/fs/cgroup"), &own)
+        })
+    }
+
+    /// The limits of a process whose `/proc/self/cgroup` reads `own`, with
+    /// the cgroup file systems mounted at `root`: cgroup v2's `memory.max`
+    /// and `memory.high`, or v1's `memory.limit_in_bytes` under
+    /// `root/memory`. In a container the path in `own` may not exist (it
+    /// names the host's cgroup) and the container's own cgroup is the
+    /// mount's root: every directory from the path up to the root counts.
+    pub(crate) fn open(root: &Path, own: &str) -> Self {
+        let mut levels = Vec::new();
+        for line in own.lines() {
+            let mut fields = line.splitn(3, ':');
+            let (Some(_), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let (base, files, v2): (PathBuf, &[&str], bool) = if controllers.is_empty() {
+                (root.to_path_buf(), &["memory.max", "memory.high"], true)
+            } else if controllers.split(',').any(|c| c == "memory") {
+                (root.join("memory"), &["memory.limit_in_bytes"], false)
+            } else {
+                continue;
+            };
+            let mut dir: PathBuf = base.join(path.trim_start_matches('/'));
+            loop {
+                let limits: Vec<LimitFile> = files
+                    .iter()
+                    .filter_map(|name| memory_file(&dir.join(name)).ok())
+                    .map(|file| LimitFile {
+                        file,
+                        last: AtomicU64::new(NONE),
+                    })
+                    .collect();
+                if !limits.is_empty() {
+                    levels.push(Level {
+                        dir: dir.clone(),
+                        v2,
+                        limits,
+                    });
+                }
+                if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                    break;
+                }
+            }
+        }
+        let limits = Self {
+            levels,
+            least: AtomicU64::new(NONE),
+            next: AtomicU64::new(LIMITS_EVERY.as_nanos() as u64),
+            start: Instant::now(),
         };
-        total.map_or(MIN_RESERVE, reserve_for)
-    })
+        limits.read();
+        limits
+    }
+
+    /// Reads the limits again if that was [`LIMITS_EVERY`] ago by `now`. One
+    /// thread does, and the others go by what was read before.
+    fn follow(&self, now: Instant) {
+        let now = now.saturating_duration_since(self.start).as_nanos() as u64;
+        let next = self.next.load(Ordering::Relaxed);
+        if now >= next
+            && self
+                .next
+                .compare_exchange(
+                    next,
+                    now + LIMITS_EVERY.as_nanos() as u64,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.read();
+        }
+    }
+
+    fn read(&self) {
+        let files = self.levels.iter().flat_map(|level| &level.limits);
+        files.for_each(LimitFile::read);
+        let least = self.bound().map_or(NONE, |(limit, _)| limit);
+        self.least.store(least, Ordering::Relaxed);
+    }
+
+    /// The smallest limit when they were last read, if there is one.
+    pub(crate) fn least(&self) -> Option<u64> {
+        Some(self.least.load(Ordering::Relaxed)).filter(|&limit| limit != NONE)
+    }
+
+    /// The smallest limit when they were last read, and the place in
+    /// `levels` of the cgroup that sets it (the innermost of equals).
+    fn bound(&self) -> Option<(u64, usize)> {
+        let limits = self.levels.iter().enumerate().flat_map(|(at, level)| {
+            let files = level.limits.iter();
+            files.map(move |file| (file.last.load(Ordering::Relaxed), at))
+        });
+        limits.min().filter(|&(limit, _)| limit != NONE)
+    }
+}
+
+/// Opens what [`low`] with this `reserve` and [`limit`] read, unless that was
+/// done: a server calls it as it starts, since a sandbox sealed later
+/// ([`giong::sandbox::seal`]) can refuse to open files, and has only one
+/// descriptor of each for all workers to share.
+pub(crate) fn open(reserve: u64) {
+    let limits = Limits::get();
+    if reserve != 0 {
+        // The machine's memory is read here too.
+        auto_reserve(None);
+        let _ = WATCH.try_with(|watch| {
+            watch
+                .borrow_mut()
+                .get_or_insert_with(|| Watch::open(limits));
+        });
+    }
+}
+
+/// The process's cgroup memory limit as it was last read: a relaxed load.
+/// `None` without one.
+pub(crate) fn limit() -> Option<u64> {
+    Limits::get().least()
+}
+
+/// Reads the limit again for [`limit`] if the last reading is
+/// [`LIMITS_EVERY`] old.
+pub(crate) fn follow_limit() {
+    Limits::get().follow(Instant::now());
+}
+
+/// The reserve when `Server::min_free_memory` was not set, with the
+/// cgroup's `limit` as it is now: a tenth of it, or of the machine's memory
+/// without one, but at least 16 MiB and at most 256 MiB, and never more than
+/// a quarter of the memory.
+fn auto_reserve(limit: Option<u64>) -> u64 {
+    static MACHINE: OnceLock<Option<u64>> = OnceLock::new();
+    limit
+        .or_else(|| *MACHINE.get_or_init(machine_total))
+        .map_or(MIN_RESERVE, reserve_for)
+}
+
+/// The machine's memory (on Windows the job object's limit, if lower).
+fn machine_total() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = read_text("/proc/meminfo")?;
+        field(&text, "MemTotal:").map(|kib| kib * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::total()
+    }
+    #[cfg(windows)]
+    {
+        win::total()
+    }
 }
 
 fn reserve_for(total: u64) -> u64 {
@@ -151,12 +297,40 @@ struct Watch {
     next: Instant,
     /// Less than the reserve was left when they were last read.
     low: bool,
-    /// The files, kept open.
-    usage: Option<File>,
-    stat: Option<File>,
+    /// The reserve that went by.
+    reserve: u64,
+    limits: &'static Limits,
+    /// The files that say what the cgroup that bounds the process uses.
+    usage: Option<Usage>,
     #[cfg(target_os = "linux")]
     meminfo: Option<File>,
     buf: Vec<u8>,
+}
+
+/// The files that say what a cgroup uses. Kept open, by each worker for
+/// itself: the kernel reads a file for one thread at a time. (A server
+/// started in a sealed sandbox shares them between its workers.)
+struct Usage {
+    /// The cgroup's place in [`Limits::levels`].
+    at: usize,
+    usage: File,
+    stat: Option<File>,
+}
+
+impl Usage {
+    fn open(limits: &Limits, at: usize) -> Option<Self> {
+        let level = limits.levels.get(at)?;
+        let usage = if level.v2 {
+            "memory.current"
+        } else {
+            "memory.usage_in_bytes"
+        };
+        Some(Self {
+            at,
+            usage: memory_file(&level.dir.join(usage)).ok()?,
+            stat: memory_file(&level.dir.join("memory.stat")).ok(),
+        })
+    }
 }
 
 thread_local! {
@@ -164,7 +338,7 @@ thread_local! {
 }
 
 /// Whether less than `reserve` bytes of memory are left to the process, as
-/// last read on this worker. `0` is never.
+/// last read on this worker. `0` is never; [`AUTO`] goes by the limit.
 pub(crate) fn low(reserve: u64) -> bool {
     if reserve == 0 {
         return false;
@@ -172,17 +346,30 @@ pub(crate) fn low(reserve: u64) -> bool {
     WATCH
         .try_with(|watch| {
             let mut watch = watch.borrow_mut();
-            let watch = watch.get_or_insert_with(Watch::open);
+            let watch = watch.get_or_insert_with(|| Watch::open(Limits::get()));
             let now = Instant::now();
             if now < watch.next {
                 return watch.low;
             }
+            watch.limits.follow(now);
+            let reserve = match reserve {
+                AUTO => auto_reserve(watch.limits.least()),
+                bytes => bytes,
+            };
             let free = watch.free(reserve);
             watch.low = free.is_some_and(|free| free < reserve);
+            watch.reserve = reserve;
             watch.next = now + recheck_after(free, reserve);
             watch.low
         })
         .unwrap_or(false)
+}
+
+/// The reserve [`low`] last went by on this worker.
+pub(crate) fn last_reserve() -> u64 {
+    WATCH
+        .try_with(|watch| watch.borrow().as_ref().map_or(0, |watch| watch.reserve))
+        .unwrap_or(0)
 }
 
 /// How long the last reading holds: 50 ms while more than four times the
@@ -200,28 +387,18 @@ fn recheck_after(free: Option<u64>, reserve: u64) -> Duration {
 }
 
 impl Watch {
-    fn open() -> Self {
-        let (usage, stat) = match cgroup() {
-            Some(cgroup) => {
-                let usage = if cgroup.v2 {
-                    "memory.current"
-                } else {
-                    "memory.usage_in_bytes"
-                };
-                (
-                    File::open(cgroup.dir.join(usage)).ok(),
-                    File::open(cgroup.dir.join("memory.stat")).ok(),
-                )
-            }
-            None => (None, None),
-        };
+    fn open(limits: &'static Limits) -> Self {
+        // Without a limit, the process's own cgroup: where one set later is
+        // most likely to be.
+        let at = limits.bound().map_or(0, |(_, at)| at);
         Self {
             next: Instant::now(),
             low: false,
-            usage,
-            stat,
+            reserve: 0,
+            limits,
+            usage: Usage::open(limits, at),
             #[cfg(target_os = "linux")]
-            meminfo: File::open("/proc/meminfo").ok(),
+            meminfo: memory_file(Path::new("/proc/meminfo")).ok(),
             buf: Vec::with_capacity(8 * 1024),
         }
     }
@@ -238,26 +415,33 @@ impl Watch {
     }
 
     fn cgroup_free(&mut self, reserve: u64) -> Option<u64> {
-        let cgroup = cgroup()?;
-        let usage = read_all(self.usage.as_ref()?, &mut self.buf).ok()?;
-        let usage: u64 = std::str::from_utf8(usage).ok()?.trim().parse().ok()?;
+        let (limit, at) = self.limits.bound()?;
+        if self.usage.as_ref().map_or(true, |usage| usage.at != at) {
+            // Another cgroup of the path bounds the process now. If a
+            // sandbox keeps its files from being opened, the use of the one
+            // before says more than nothing.
+            if let Some(usage) = Usage::open(self.limits, at) {
+                self.usage = Some(usage);
+            }
+        }
+        let files = self.usage.as_ref()?;
+        let usage = read_all(&files.usage, &mut self.buf).ok()?;
+        let usage = std::str::from_utf8(usage).ok()?.lines().next()?;
+        let usage: u64 = usage.trim().parse().ok()?;
         // Far from the limit even counting the page cache: no need to read
         // what of it the kernel could reclaim.
-        if cgroup.limit.saturating_sub(usage) / 2 >= reserve {
-            return Some(cgroup.limit.saturating_sub(usage));
+        if limit.saturating_sub(usage) / 2 >= reserve {
+            return Some(limit.saturating_sub(usage));
         }
-        let reclaimable = match self.stat.as_ref() {
+        let reclaimable = match files.stat.as_ref() {
             Some(stat) => {
                 let text = read_all(stat, &mut self.buf).ok()?;
-                reclaimable(std::str::from_utf8(text).ok()?, cgroup.v2)
+                let v2 = self.limits.levels[files.at].v2;
+                reclaimable(std::str::from_utf8(text).ok()?, v2)
             }
             None => 0,
         };
-        Some(
-            cgroup
-                .limit
-                .saturating_sub(usage.saturating_sub(reclaimable)),
-        )
+        Some(limit.saturating_sub(usage.saturating_sub(reclaimable)))
     }
 
     #[cfg(target_os = "macos")]
@@ -450,8 +634,17 @@ mod win {
     }
 }
 
+/// The whole of a small `/proc` file.
+fn read_text(path: &str) -> Option<String> {
+    let mut text = Vec::new();
+    read_all(&memory_file(Path::new(path)).ok()?, &mut text).ok()?;
+    String::from_utf8(text).ok()
+}
+
 /// The whole of a small file kept open (a cgroup or `/proc` file, which
-/// is generated on each read from offset 0).
+/// is generated on each read from offset 0). If workers share it (see
+/// [`memory_file`]), the last read, which finds the end, can get the end of a
+/// longer text made for another worker since: go by the first lines.
 fn read_all<'a>(file: &File, buf: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
     buf.clear();
     loop {
@@ -504,7 +697,10 @@ fn field(meminfo: &str, name: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn the_reserve_is_a_tenth_between_16_and_256_mib() {
@@ -547,35 +743,304 @@ mod tests {
         assert!(!low(1));
     }
 
+    /// A directory for a test that stands in for `/sys/fs/cgroup`, removed
+    /// when dropped.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("giong-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            Self(root)
+        }
+
+        /// Writes `text` to `file` of the cgroup `dir`.
+        fn write(&self, dir: &str, file: &str, text: &str) {
+            let dir = self.0.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        }
+
+        /// The limits of a process in `own`. A [`Watch`] keeps them for good,
+        /// as it does the process's, so they stay reachable from here: no
+        /// leak for LeakSanitizer to report.
+        fn limits(&self, own: &str) -> &'static Limits {
+            static KEPT: Mutex<Vec<&'static Limits>> = Mutex::new(Vec::new());
+            let limits: &'static Limits = Box::leak(Box::new(Limits::open(&self.0, own)));
+            KEPT.lock().unwrap().push(limits);
+            limits
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn the_cgroup_is_the_one_with_the_smallest_limit() {
-        let root = std::env::temp_dir().join(format!("giong-memcg-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let service = root.join("system.slice/app.service");
-        fs::create_dir_all(&service).unwrap();
-        fs::write(root.join("system.slice/memory.max"), "1073741824\n").unwrap();
-        fs::write(service.join("memory.max"), "max\n").unwrap();
-        fs::write(service.join("memory.high"), "536870912\n").unwrap();
-        assert_eq!(
-            cgroup_in(&root, "0::/system.slice/app.service\n"),
-            Some(Cgroup {
-                limit: 512 << 20,
-                dir: service.clone(),
-                v2: true
+        let root = Root::new("memcg");
+        root.write("system.slice", "memory.max", "1073741824\n");
+        root.write("system.slice/app.service", "memory.max", "max\n");
+        root.write("system.slice/app.service", "memory.high", "536870912\n");
+        let limits = root.limits("0::/system.slice/app.service\n");
+        assert_eq!(limits.bound(), Some((512 << 20, 0)));
+        assert!(limits.levels[0].v2);
+        root.write("memory/docker/abc", "memory.limit_in_bytes", "67108864\n");
+        let limits = root.limits("4:memory:/docker/abc\n");
+        assert_eq!(limits.bound(), Some((64 << 20, 0)));
+        assert!(!limits.levels[0].v2);
+        assert_eq!(limits.least(), Some(64 << 20));
+        assert_eq!(root.limits("4:cpu:/docker/abc\n").least(), None);
+    }
+
+    /// The limits are read again once the last reading is old enough, and
+    /// not before.
+    #[test]
+    fn a_limit_that_changes_is_followed() {
+        let root = Root::new("memcg-follow");
+        let limit = |text: &str| root.write("app", "memory.max", text);
+        limit("536870912\n");
+        root.write("", "memory.max", "max\n");
+        let limits = root.limits("0::/app\n");
+        assert_eq!(limits.least(), Some(512 << 20));
+        // Lowered: a Kubernetes pod resized in place, `docker update`.
+        limit("268435456\n");
+        limits.follow(limits.start);
+        assert_eq!(limits.least(), Some(512 << 20), "read a moment ago");
+        let mut now = limits.start;
+        let mut later = || {
+            now += LIMITS_EVERY;
+            limits.follow(now);
+            limits.bound()
+        };
+        assert_eq!(later(), Some((256 << 20, 0)));
+        // Raised.
+        limit("1073741824\n");
+        assert_eq!(later(), Some((1 << 30, 0)));
+        // Not a limit: the last one counts, never none.
+        limit("");
+        assert_eq!(later(), Some((1 << 30, 0)));
+        // A smaller one on the parent, then only that one, then none.
+        root.write("", "memory.max", "134217728\n");
+        assert_eq!(later(), Some((128 << 20, 1)));
+        limit("max\n");
+        assert_eq!(later(), Some((128 << 20, 1)));
+        root.write("", "memory.max", "max\n");
+        assert_eq!(later(), None);
+        assert_eq!(limits.least(), None);
+        // And the first one set on a process that started without.
+        limit("67108864\n");
+        assert_eq!(later(), Some((64 << 20, 0)));
+        assert_eq!(limits.least(), Some(64 << 20));
+    }
+
+    /// What is left goes by the limit now, with what the cgroup that sets
+    /// it uses.
+    #[test]
+    fn what_is_left_follows_the_limit() {
+        let root = Root::new("memcg-left");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("pod/app", "memory.max", &mib(512));
+        root.write("pod/app", "memory.current", &mib(200));
+        root.write("pod/app", "memory.stat", "file 10485760\nshmem 0\n");
+        root.write("pod", "memory.max", "max");
+        root.write("pod", "memory.current", &mib(300));
+        let limits = root.limits("0::/pod/app\n");
+        let mut watch = Watch::open(limits);
+        assert_eq!(watch.cgroup_free(16 << 20), Some(312 << 20));
+        root.write("pod/app", "memory.max", &mib(256));
+        limits.read();
+        assert_eq!(watch.cgroup_free(16 << 20), Some(56 << 20));
+        // Near the reserve the page cache counts as left.
+        assert_eq!(watch.cgroup_free(50 << 20), Some(66 << 20));
+        // The parent's limit is the smaller, and what the parent uses counts.
+        root.write("pod/app", "memory.max", "max");
+        root.write("pod", "memory.max", &mib(400));
+        limits.read();
+        assert_eq!(watch.cgroup_free(16 << 20), Some(100 << 20));
+        root.write("pod", "memory.max", "max");
+        limits.read();
+        assert_eq!(watch.cgroup_free(16 << 20), None);
+    }
+
+    /// Every kind of limit file is read again, not only `memory.max`.
+    #[test]
+    fn every_kind_of_limit_is_followed() {
+        for (own, dir, file) in [
+            ("0::/app\n", "app", "memory.max"),
+            ("0::/app\n", "app", "memory.high"),
+            ("4:memory:/app\n", "memory/app", "memory.limit_in_bytes"),
+        ] {
+            let root = Root::new("memcg-kinds");
+            root.write(dir, "memory.max", "max\n");
+            root.write(dir, file, "536870912\n");
+            let limits = root.limits(own);
+            root.write(dir, file, "268435456\n");
+            limits.follow(limits.start + LIMITS_EVERY);
+            assert_eq!(limits.least(), Some(256 << 20), "{file}");
+        }
+    }
+
+    /// However many accepts and workers ask, the files are read once in
+    /// [`LIMITS_EVERY`].
+    #[test]
+    fn the_limits_are_read_once_for_all_who_ask() {
+        let root = Root::new("memcg-once");
+        root.write("app", "memory.max", "536870912\n");
+        let limits = root.limits("0::/app\n");
+        let read = limits.start + LIMITS_EVERY;
+        limits.follow(read);
+        root.write("app", "memory.max", "268435456\n");
+        limits.follow(read + LIMITS_EVERY - Duration::from_nanos(1));
+        assert_eq!(limits.least(), Some(512 << 20), "read a moment ago");
+        limits.follow(read + LIMITS_EVERY);
+        assert_eq!(limits.least(), Some(256 << 20));
+    }
+
+    /// What an accept asks: the default reserve goes by the limit now, a
+    /// reserve that was set stays as set, and both by what is left now.
+    #[test]
+    fn an_accept_goes_by_the_limit_now() {
+        let root = Root::new("memcg-low");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("app", "memory.max", &mib(256));
+        root.write("app", "memory.current", &mib(120));
+        let limits = root.limits("0::/app\n");
+        WATCH.with(|watch| *watch.borrow_mut() = Some(Watch::open(limits)));
+        // As if the last readings were old.
+        let low_later = |reserve| {
+            limits.next.store(0, Ordering::Relaxed);
+            WATCH.with(|watch| watch.borrow_mut().as_mut().unwrap().next = Instant::now());
+            (low(reserve), last_reserve())
+        };
+        assert_eq!(low_later(AUTO), (false, (256 << 20) / 10));
+        // Lowered: 8 MiB are left.
+        root.write("app", "memory.max", &mib(128));
+        assert_eq!(low_later(10 << 20), (true, 10 << 20));
+        assert_eq!(low_later(1 << 20), (false, 1 << 20));
+        assert_eq!(low_later(AUTO), (true, 16 << 20));
+        // Raised again.
+        root.write("app", "memory.max", &mib(256));
+        assert_eq!(low_later(AUTO), (false, (256 << 20) / 10));
+        WATCH.with(|watch| *watch.borrow_mut() = None);
+    }
+
+    /// A sandbox sealed after the start hides every file not open by then:
+    /// the use read before still counts against the limit now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limit_is_kept_to_when_no_more_files_open() {
+        let root = Root::new("memcg-sealed");
+        let mib = |n: u64| (n << 20).to_string();
+        root.write("pod/app", "memory.max", "max");
+        root.write("pod/app", "memory.current", &mib(200));
+        root.write("pod", "memory.max", "max");
+        let limits = root.limits("0::/pod/app\n");
+        let mut watch = Watch::open(limits);
+        assert_eq!(watch.cgroup_free(16 << 20), None);
+        fs::remove_file(root.0.join("pod/app/memory.current")).unwrap();
+        // The first limit there is, on the process's own cgroup.
+        root.write("pod/app", "memory.max", &mib(256));
+        limits.read();
+        assert_eq!(watch.cgroup_free(16 << 20), Some(56 << 20));
+        // A smaller one on the parent, whose use was never opened.
+        root.write("pod", "memory.max", &mib(210));
+        limits.read();
+        assert_eq!(watch.cgroup_free(16 << 20), Some(10 << 20));
+    }
+
+    /// `giong::sandbox::seal` keeps every file open that a server opens, for
+    /// one that starts after it. A sealed process stays sealed, so the test
+    /// runs itself again in a child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seal_keeps_the_files_a_server_opens() {
+        use std::os::unix::fs::MetadataExt;
+
+        use giong::sandbox::{self, Sandbox};
+        const CHILD: &str = "GIONG_HTTP_TEST_SEALED_FILES_CHILD";
+        const NAME: &str = "memory::tests::a_seal_keeps_the_files_a_server_opens";
+        if std::env::var_os(CHILD).is_none() {
+            // LeakSanitizer attaches with ptrace, which a seal refuses.
+            let asan = std::env::var("ASAN_OPTIONS").unwrap_or_default();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("ASAN_OPTIONS", format!("{asan} detect_leaks=0"))
+                .env_remove("GIONG_SANDBOX")
+                .output()
+                .unwrap();
+            let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && ran, "{err}");
+            return;
+        }
+        // The files of each cgroup that open, by inode.
+        let open = |limits: &'static Limits| {
+            let ino = |file: &File| file.metadata().unwrap().ino();
+            let levels = limits.levels.iter().enumerate().map(|(at, level)| {
+                let usage = Usage::open(limits, at);
+                let usage = usage.map(|files| (ino(&files.usage), files.stat.as_ref().map(ino)));
+                let limits: Vec<_> = level.limits.iter().map(|limit| ino(&limit.file)).collect();
+                (level.dir.clone(), limits, usage)
+            });
+            let machine = Watch::open(limits).machine_free().is_some();
+            (levels.collect::<Vec<_>>(), machine, machine_total())
+        };
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let limits = Limits::open(Path::new("/sys/fs/cgroup"), &own);
+        let before = open(Box::leak(Box::new(limits)));
+        giong::Builder::new()
+            .sandbox(Sandbox::best_effort())
+            .block_on(async {
+                sandbox::seal().await.unwrap();
+                File::open("/proc/meminfo").unwrap_err();
+                // Twice, for two workers.
+                for _ in 0..2 {
+                    assert_eq!(open(Limits::get()), before);
+                }
             })
-        );
-        let v1 = root.join("memory/docker/abc");
-        fs::create_dir_all(&v1).unwrap();
-        fs::write(v1.join("memory.limit_in_bytes"), "67108864\n").unwrap();
-        assert_eq!(
-            cgroup_in(&root, "4:memory:/docker/abc\n"),
-            Some(Cgroup {
-                limit: 64 << 20,
-                dir: v1,
-                v2: false
-            })
-        );
-        let _ = fs::remove_dir_all(&root);
+            .unwrap();
+        assert!(before.1 && before.2.is_some(), "{before:?}");
+    }
+
+    /// A server opens what its accepts read as it starts, unless it has no
+    /// reserve.
+    #[test]
+    fn a_server_with_a_reserve_opens_its_files_at_the_start() {
+        let opened = || WATCH.with(|watch| watch.borrow_mut().take().is_some());
+        opened();
+        open(0);
+        assert!(!opened());
+        open(AUTO);
+        assert!(opened());
+    }
+
+    /// Requests on connections that stay open bring no accept: a worker that
+    /// refuses one, or holds many of their bytes, has the limit read again
+    /// itself.
+    #[test]
+    fn requests_without_an_accept_follow_the_limit() {
+        let next = &Limits::get().next;
+        next.store(0, Ordering::Relaxed);
+        crate::budget::note_refused(1);
+        assert_ne!(next.load(Ordering::Relaxed), 0);
+        let mut held = crate::budget::Charge::none();
+        assert!(held.grow_to(1 << 20, u64::MAX));
+        next.store(0, Ordering::Relaxed);
+        crate::budget::auto_limit(1);
+        assert_ne!(next.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_reserve_goes_by_the_limit_now() {
+        assert_eq!(auto_reserve(Some(512 << 20)), (512 << 20) / 10);
+        assert_eq!(auto_reserve(Some(128 << 20)), 16 << 20);
+        // Without a limit, by the machine's memory.
+        let machine = auto_reserve(None);
+        assert!((8 << 20..=MAX_RESERVE).contains(&machine), "{machine}");
     }
 
     /// Reading this process's own files works, and twice from one open file
@@ -589,7 +1054,7 @@ mod tests {
         let second = read_all(&file, &mut buf).unwrap().to_vec();
         assert!(field(std::str::from_utf8(&first).unwrap(), "MemTotal:").is_some());
         assert_eq!(first.len(), second.len());
-        let mut watch = Watch::open();
+        let mut watch = Watch::open(Limits::get());
         assert!(watch.free(MIN_RESERVE).is_some_and(|free| free > 0));
     }
 
@@ -602,8 +1067,8 @@ mod tests {
         let available = mac::available().unwrap();
         assert!(total >= 1 << 30, "{total}");
         assert!(available > 0 && available < total, "{available} of {total}");
-        let mut watch = Watch::open();
+        let mut watch = Watch::open(Limits::get());
         assert!(watch.free(MIN_RESERVE).is_some());
-        assert!(auto_reserve() >= MIN_RESERVE);
+        assert!(auto_reserve(None) >= MIN_RESERVE);
     }
 }

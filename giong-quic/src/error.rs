@@ -2,6 +2,7 @@
 //! error code (`GIONG-E36xx`) with what happened and how to fix it.
 
 use std::io;
+use std::net::SocketAddr;
 
 use giong::error::{Code, Error};
 
@@ -19,6 +20,21 @@ pub(crate) fn connect(e: impl std::fmt::Display) -> io::Error {
         format!("the QUIC connection could not be set up: {e}"),
         "check that the server listens on that address over UDP, that its certificate is valid \
          for the server name, and that both sides offer a common ALPN protocol."
+            .to_string(),
+    )
+}
+
+/// The error of a client endpoint bound to `local`, whose socket cannot
+/// send to `to`.
+pub(crate) fn other_family(local: SocketAddr, to: SocketAddr) -> io::Error {
+    raise(
+        Code::QuicConnect,
+        format!(
+            "the QUIC connection could not be set up: the endpoint is bound to {local}, which \
+             cannot reach {to}"
+        ),
+        "bind the client endpoint to an address of the server's family: 0.0.0.0:0 for an IPv4 \
+         server, [::]:0 for an IPv6 one (which reaches IPv4 servers too, except on Windows)."
             .to_string(),
     )
 }
@@ -111,6 +127,18 @@ pub(crate) fn lost_because(why: Why, e: impl std::fmt::Display) -> io::Error {
         Code::QuicConnectionLost,
         format!("the QUIC connection was lost: {e}"),
         fix.to_string(),
+    )
+}
+
+/// What is asked of a sending half that was finished or reset, or is gone.
+/// Not that the connection was lost, which the code stands for otherwise.
+pub(crate) fn stream_closed() -> io::Error {
+    raise(
+        Code::QuicConnectionLost,
+        "the stream is closed: it was finished or reset".to_string(),
+        "write before SendStream::finish or reset, and open another stream for more. The \
+         connection and its other streams go on."
+            .to_string(),
     )
 }
 

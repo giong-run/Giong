@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WATCH = str(ROOT / "scripts" / "ci-watch.py")
 
 
-def watch(shell, seconds_left=None, margin=0):
+def watch(shell, seconds_left=None, margin=0, options=()):
     """Runs `shell` under the watch: (exit status, output, seconds it took).
 
     seconds_left: how long before the bound; None for a machine that records
@@ -30,7 +30,8 @@ def watch(shell, seconds_left=None, margin=0):
         env["GIONG_JOB_STARTED"] = str(int(time.time()) - 600 + seconds_left + margin)
     began = time.monotonic()
     done = subprocess.run(
-        [sys.executable, WATCH, "--job-minutes", "10", "--margin", str(margin), "--", "bash", "-c", shell],
+        [sys.executable, WATCH, "--job-minutes", "10", "--margin", str(margin), *options,
+         "--", "bash", "-c", shell],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
         timeout=120, check=False,
     )
@@ -110,6 +111,51 @@ class Bound(unittest.TestCase):
         # Started since the step began, so it is in the tree all the same.
         self.assertIn("sleep 303", out)
         subprocess.run(["pkill", "-f", "^sleep 303$"], check=False)
+
+
+class Hung(unittest.TestCase):
+    """libtest announced a slow test and nothing came after it: the end, long before the limit."""
+
+    SLOW = "echo '...test a::late has been running for over 60 seconds'; "
+
+    def test_a_test_that_hangs_ends_the_step_and_is_named(self):
+        status, out, took = watch(self.SLOW + "sleep 304", seconds_left=300, options=("--hung", "2"))
+        self.assertEqual(status, 124)
+        self.assertLess(took, 60)
+        self.assertIn("after its last output, with a test that does not end", out)
+        self.assertRegex(out, r"\n +\d+ +S\S* +\d+s +sleep 304\n")
+        self.assertIn("\nci-watch: hung test: a::late\n", out)
+
+    def test_silence_without_a_slow_test_is_no_hang(self):
+        # A build says nothing for half an hour.
+        for before in ("echo quiet; ", self.SLOW + "echo 'test result: ok. 3 passed'; "):
+            status, out, _ = watch(before + "sleep 5; echo built", seconds_left=300, options=("--hung", "2"))
+            self.assertEqual(status, 0, out)
+            self.assertIn("built", out)
+
+    def test_a_slow_test_beside_others_that_end_is_no_hang(self):
+        # Under --quiet each test that ends is a dot, without the end of a line.
+        status, out, _ = watch(self.SLOW + "for i in 1 2 3 4 5 6; do sleep 1; printf .; done",
+                               seconds_left=300, options=("--hung", "3"))
+        self.assertEqual(status, 0, out)
+
+    def test_what_side_by_side_repeats_every_minute_is_no_sign_of_life(self):
+        again = "echo 'side-by-side: still running: a/b (60 s)'; echo 'test a::late has been running for over 60 seconds'"
+        status, out, took = watch(f"while sleep 0.5; do {again}; done", seconds_left=300, options=("--hung", "3"))
+        self.assertEqual(status, 124)
+        self.assertLess(took, 60)
+        self.assertEqual(out.count("ci-watch: hung test: a::late\n"), 1, out)
+
+    def test_only_the_test_that_still_runs_is_named(self):
+        # Threads carry the first 15 characters of a test's name; here a process does.
+        if subprocess.run(["perl", "-e", "1"], check=False).returncode != 0:
+            self.skipTest("no perl")
+        ended = "echo 'test b::done has been running for over 60 seconds'; "
+        status, out, _ = watch(self.SLOW + ended + "perl -e '$0 = \"a::late\"; sleep 305'",
+                               seconds_left=300, options=("--hung", "2"))
+        self.assertEqual(status, 124)
+        self.assertIn("ci-watch: hung test: a::late\n", out)
+        self.assertNotIn("hung test: b::done", out)
 
 
 class Workflows(unittest.TestCase):

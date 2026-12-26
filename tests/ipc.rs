@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -476,6 +477,15 @@ fn a_killed_process_is_reported_with_its_code() {
 /// Does the client side of the handshake by hand and returns the socket and
 /// the mapping, so that a test can break the rules.
 fn raw_client(path: &SockPath, capacity: usize) -> (StdUnixStream, *mut u8, [RawFd; 4]) {
+    raw_client_with(path, capacity, libc::EFD_NONBLOCK)
+}
+
+/// [`raw_client`] with eventfds made with `flags`.
+fn raw_client_with(
+    path: &SockPath,
+    capacity: usize,
+    flags: i32,
+) -> (StdUnixStream, *mut u8, [RawFd; 4]) {
     let sock = StdUnixStream::connect(&path.0).unwrap();
     let len = 4096 + 2 * capacity;
     // SAFETY: plain system calls with valid arguments.
@@ -506,7 +516,7 @@ fn raw_client(path: &SockPath, capacity: usize) -> (StdUnixStream, *mut u8, [Raw
         data[8..12].copy_from_slice(&1u32.to_le_bytes());
         data[12..16].copy_from_slice(&(capacity as u32).to_le_bytes());
         std::ptr::copy_nonoverlapping(data.as_ptr(), base, 16);
-        let efds = [0; 4].map(|_| libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK));
+        let efds = [0; 4].map(|_| libc::eventfd(0, libc::EFD_CLOEXEC | flags));
         let fds = [mem, efds[0], efds[1], efds[2], efds[3]];
         let mut iov = libc::iovec {
             iov_base: data.as_mut_ptr().cast(),
@@ -556,6 +566,44 @@ fn a_peer_that_breaks_the_ring_is_reported_not_followed() {
         assert_eq!(code(&err), Some(Code::IpcCorrupted), "{err}");
         client.join().unwrap();
     });
+}
+
+/// A write to a full eventfd waits unless the eventfd is non-blocking: a
+/// client that hands over blocking ones, full, must not stop the worker
+/// that wakes it.
+#[test]
+fn a_peer_with_full_blocking_eventfds_does_not_stop_the_worker() {
+    let path = SockPath::new();
+    let (done, ended) = std::sync::mpsc::channel();
+    let p = SockPath(path.0.clone());
+    std::thread::spawn(move || {
+        giong::block_on(async {
+            let listener = IpcListener::bind(&p.0, 4096).unwrap();
+            let client = SockPath(p.0.clone());
+            let client = std::thread::spawn(move || {
+                let (sock, _base, efds) = raw_client_with(&client, 4096, 0);
+                for fd in efds {
+                    let full = u64::MAX - 1;
+                    // SAFETY: writes 8 bytes from a live u64.
+                    let n = unsafe { libc::write(fd, (&full as *const u64).cast(), 8) };
+                    assert_eq!(n, 8);
+                }
+                let mut b = [0u8; 1];
+                std::io::Read::read_exact(&mut &sock, &mut b).unwrap();
+                (client, sock, efds)
+            });
+            let (tx, rx) = listener.accept().await.unwrap();
+            let held = client.join().unwrap();
+            // Each half wakes the other side when it goes.
+            drop(tx);
+            drop(rx);
+            drop(held);
+        });
+        let _ = done.send(());
+    });
+    ended
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the worker waits in a write to the peer's eventfd");
 }
 
 #[test]
@@ -624,6 +672,178 @@ fn a_client_that_sends_no_handshake_does_not_hold_up_the_next() {
                 }
             };
             assert_eq!(timeout(Duration::from_secs(10), closed).await.unwrap(), 0);
+        }
+    });
+}
+
+/// Several tasks may wait in `accept` of one listener. A handshake that is
+/// done goes to one that still waits, not to nobody because the task that
+/// looked at it last has given up.
+#[test]
+fn an_accept_given_up_leaves_the_channel_to_the_others() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let waits = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        // A client whose handshake is under way: connected, nothing sent.
+        let slow = StdUnixStream::connect(&path.0).unwrap();
+        let mut given_up = Box::pin(listener.accept());
+        // Until the connection is accepted and its handshake waits.
+        for _ in 0..50 {
+            sleep(Duration::from_millis(1)).await;
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(given_up.as_mut().poll(cx).is_pending())
+            });
+            assert!(polled.await);
+        }
+        drop(given_up);
+        // Its handshake ends now (it sends nonsense), which ends one accept.
+        std::io::Write::write_all(&mut &slow, b"nonsense").unwrap();
+        let err = timeout(Duration::from_secs(4), waits)
+            .await
+            .expect("the handshake ended and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
+/// Waits until the listener at `path` has taken `n` connections out of its
+/// backlog (the kernel shows those as connected, 03, and one that still
+/// waits as connecting, 02).
+async fn accepted(path: &SockPath, n: usize) {
+    let path = path.0.to_str().unwrap();
+    let taken = async {
+        loop {
+            let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+            let connected = |l: &&str| l.ends_with(path) && l.split(' ').any(|f| f == "03");
+            if sockets.lines().filter(connected).count() == n {
+                return;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(4), taken)
+        .await
+        .expect("the connection was not accepted");
+}
+
+/// An accept takes connections while handshakes of others are under way. The
+/// one that a new connection wakes is the one that looks for it, whoever
+/// took the ones before, and whoever has given up since.
+#[test]
+fn an_accept_given_up_leaves_the_next_connection_to_the_others() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let first = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        giong::yield_now().await;
+        let other = giong::spawn({
+            let listener = listener.clone();
+            async move { listener.accept().await.map(drop) }
+        });
+        giong::yield_now().await;
+        // Two clients that say nothing: accepted, their handshakes wait.
+        let _silent = StdUnixStream::connect(&path.0).unwrap();
+        accepted(&path, 1).await;
+        let _silent_too = StdUnixStream::connect(&path.0).unwrap();
+        accepted(&path, 2).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        // The next one's handshake ends at once (it sends nonsense).
+        let next = StdUnixStream::connect(&path.0).unwrap();
+        std::io::Write::write_all(&mut &next, b"nonsense").unwrap();
+        // Well before the 5 seconds the silent ones are given.
+        let err = timeout(Duration::from_secs(4), other)
+            .await
+            .expect("a client connected and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
+/// While 64 handshakes are under way no accept looks for a connection. Each
+/// that was woken for one meanwhile looks again when there is room, not only
+/// the first: it may be the one that is left.
+#[test]
+fn accepts_that_found_no_room_for_a_handshake_look_again() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let mut accepts = std::collections::VecDeque::new();
+        for _ in 0..4 {
+            let listener = listener.clone();
+            accepts.push_back(giong::spawn(
+                async move { listener.accept().await.map(drop) },
+            ));
+            giong::yield_now().await;
+        }
+        // Clients that say nothing, as many as there are handshakes at once,
+        // and one more: that one waits in the backlog.
+        let mut silent = Vec::new();
+        for n in 1..=64 {
+            silent.push(StdUnixStream::connect(&path.0).unwrap());
+            accepted(&path, n).await;
+        }
+        silent.push(StdUnixStream::connect(&path.0).unwrap());
+        sleep(Duration::from_millis(5)).await;
+        // One goes, which ends an accept; the one in the backlog takes its
+        // place. Then another goes: now there is room.
+        for left in [64, 63] {
+            drop(silent.remove(0));
+            let ended = timeout(Duration::from_secs(4), accepts.pop_front().unwrap()).await;
+            assert!(ended.unwrap().unwrap().is_err());
+            accepted(&path, left).await;
+        }
+        for _ in 0..4 {
+            giong::yield_now().await;
+        }
+        let given_up = accepts.pop_front().unwrap();
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        let next = StdUnixStream::connect(&path.0).unwrap();
+        std::io::Write::write_all(&mut &next, b"nonsense").unwrap();
+        let err = timeout(Duration::from_secs(4), accepts.pop_front().unwrap())
+            .await
+            .expect("a client connected and nobody was told")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code(&err), Some(Code::IpcHandshake), "{err}");
+    });
+}
+
+/// The same with two handshakes that end together: each ends one accept.
+#[test]
+fn handshakes_that_end_together_end_an_accept_each() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let accepts: Vec<_> = (0..8)
+            .map(|_| {
+                let listener = listener.clone();
+                giong::spawn(async move { listener.accept().await.map(drop) })
+            })
+            .collect();
+        let clients: Vec<_> = (0..8)
+            .map(|_| StdUnixStream::connect(&path.0).unwrap())
+            .collect();
+        sleep(Duration::from_millis(50)).await;
+        for mut c in &clients {
+            std::io::Write::write_all(&mut c, b"nonsense").unwrap();
+        }
+        for accept in accepts {
+            timeout(Duration::from_secs(4), accept)
+                .await
+                .expect("a handshake ended and nobody was told")
+                .unwrap()
+                .unwrap_err();
         }
     });
 }
@@ -801,4 +1021,71 @@ fn a_wait_cut_by_a_scope_deadline_leaves_the_channel_usable() {
             .expect("a message");
         assert_eq!(&*msg, b"later");
     });
+}
+
+/// How many mappings of an IPC channel this process has.
+fn channel_mappings() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    maps.lines().filter(|l| l.contains("giong-ipc")).count()
+}
+
+/// The child half of the next test, alone in its process: the limit on open
+/// files is the whole process's.
+#[test]
+#[ignore = "run by a_connect_out_of_descriptors_unmaps_its_memory in a child process"]
+fn child_connects_out_of_descriptors() {
+    if std::env::var_os("GIONG_IPC_NO_DESCRIPTORS").is_none() {
+        return;
+    }
+    let path = SockPath::new();
+    giong::block_on(async {
+        let _listener = IpcListener::bind(&path.0, 4096).unwrap();
+        // Room for the socket and the memory, and for some of the eventfds.
+        for spare in 0..8u64 {
+            // SAFETY: opens a descriptor, whose number is the lowest free
+            // one, and closes it.
+            let next = unsafe {
+                let fd = libc::dup(0);
+                libc::close(fd);
+                fd as u64
+            };
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: valid pointers to a `rlimit`.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+                let low = libc::rlimit {
+                    rlim_cur: next + spare,
+                    ..lim
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &low), 0);
+            }
+            let res = timeout(Duration::from_millis(100), ipc::connect(&path.0, 4096)).await;
+            // SAFETY: as above.
+            unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0) };
+            println!("{spare} spare descriptors: {res:?}");
+            drop(res);
+            assert_eq!(channel_mappings(), 0, "with {spare} spare descriptors");
+        }
+    });
+}
+
+#[test]
+fn a_connect_out_of_descriptors_unmaps_its_memory() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_connects_out_of_descriptors",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("GIONG_IPC_NO_DESCRIPTORS", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    // The case it is about came up: the eventfds, not the socket, failed.
+    assert!(text.contains("code: 24"), "{text}");
 }

@@ -1212,15 +1212,14 @@ fn shutdown_finishes_accepted_requests_and_rejects_later_ones() {
 #[test]
 fn shutdown_in_two_steps_takes_the_requests_already_on_their_way() {
     run(|| async {
-        // Shorter than what is left of the request in progress (/sleep, 200
-        // ms), which keeps the connection open after the second GOAWAY.
-        let linger = Duration::from_millis(100);
+        // Time for the request below to reach a server on a crowded machine.
+        let linger = Duration::from_millis(500);
         let client = connect_to(Server::new().shutdown_linger(linger)).await;
         let mut control = ControlStream::accept(&client.conn).await;
-        // A request in progress when the shutdown is asked for.
+        // A request in progress when the shutdown is asked for. It ends when
+        // the client ends its body, and keeps the connection open until then.
         let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
-        send.write_all(&get("/sleep")).await.unwrap();
-        send.finish().unwrap();
+        send.write_all(&post("/upload", &[])).await.unwrap();
         giong::time::sleep(Duration::from_millis(50)).await;
         let asked = Instant::now();
         giong::handle().shutdown();
@@ -1236,8 +1235,10 @@ fn shutdown_in_two_steps_takes_the_requests_already_on_their_way() {
         assert!(asked.elapsed() >= linger, "{:?}", asked.elapsed());
         let error = roundtrip(&client, get("/")).await.expect_err("a reset");
         assert!(text(&error).contains("code 267"), "{error}");
+        send.write_all(&data(&[1, 2, 3])).await.unwrap();
+        send.finish().unwrap();
         let reply = parse(&recv.read_to_end(1 << 20).await.unwrap());
-        assert_eq!((reply.status(), &reply.body[..]), (200, &b"slept"[..]));
+        assert_eq!((reply.status(), &reply.body[..]), (200, &b"3 6"[..]));
         let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
     });

@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use giong_json::{json, Value};
 
 use super::dev::{
-    anothers_runner, is_runner, is_service, listen_by_flag, pick_binary, runs_here, unix_ms,
+    anothers_runner, is_process, is_runner, is_service, listen_by_flag, pick_binary, runs_here,
+    unix_ms,
 };
 use super::echo::Echo;
 use crate::args::Args;
@@ -311,8 +312,8 @@ const LOG_DELAY: Duration = Duration::from_millis(50);
 /// now, when the service serves: `curl` and then `giong dev status` is how a
 /// `500` is looked into, and nothing says that a log line is on its way.
 /// (`--all`, which lists projects, does not wait.) Whether the runner lives
-/// is not asked: macOS and Windows run programs to answer that, and only one
-/// that was killed leaves a `dev.json` that says it serves.
+/// is not asked: only one that was killed leaves a `dev.json` that says it
+/// serves.
 pub(crate) fn let_the_log_arrive(root: &Path) {
     let state = read_state(root).unwrap_or(Value::Null);
     if state["service_pid"].is_u64() {
@@ -365,19 +366,49 @@ fn held_in(overview: &Value) -> Option<Finding> {
     Some(first)
 }
 
+/// How long the runner gets to write what became of a service that ended.
+/// It looks every 250 ms ([`crate::watch::POLL`]), and reads the last output
+/// first.
+const END_WRITTEN: Duration = Duration::from_secs(3);
+
+/// `dev.json`, whether its runner runs, and the pid of its service when that
+/// runs too. A pid counts only while it is still the process `dev.json`
+/// names: a killed runner leaves the file behind, and its pids get reused.
+///
+/// The file is read before the processes are looked at, and a service may end
+/// in between. The runner writes `building` before it ends one for the next
+/// build, and why when one ended by itself, so a file that says "serves"
+/// about a service that is gone is an old one: it is read again (#1220).
+fn state_and_processes(root: &Path) -> (Value, bool, Option<u64>) {
+    let until = Instant::now() + END_WRITTEN;
+    loop {
+        let state = read_state(root).unwrap_or(Value::Null);
+        if anothers_runner(root, &state).is_some() {
+            // Of another user's service the system may say nothing.
+            let service = state["service_pid"].as_u64();
+            return (state, true, service);
+        }
+        let runner = state["pid"].as_u64();
+        let running = is_runner(runner, &state["pid_started"]);
+        let named = state["service_pid"].as_u64().filter(|_| running);
+        let when = &state["service_started"];
+        let service = named.filter(|p| is_service(Some(*p), when, runner.unwrap_or(0)));
+        // Not for one that runs and cannot be taken for the runner's (under a
+        // debugger on macOS, which becomes its parent).
+        let gone = named.is_some() && when.is_string() && !is_process(named, when);
+        let says_serves = state["build"]["state"] != "building" && state["starting"] != true;
+        if !(gone && says_serves) || Instant::now() > until {
+            return (state, running, service);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// What runs for `root`: the fields of `giong dev status`, and findings when
 /// its runner runs but does not serve.
 pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
-    let state = read_state(root).unwrap_or(Value::Null);
+    let (state, running, service_pid) = state_and_processes(root);
     let pid = state["pid"].as_u64();
-    // A pid counts only while it is still the process dev.json names: a
-    // killed runner leaves the file behind, and its pids get reused.
-    let anothers = anothers_runner(root, &state).is_some();
-    let running = anothers || is_runner(pid, &state["pid_started"]);
-    let service_pid = state["service_pid"].as_u64().filter(|p| {
-        // Of another user's service the system may say nothing.
-        anothers || (running && is_service(Some(*p), &state["service_started"], pid.unwrap_or(0)))
-    });
     let addresses: Vec<String> = state["addresses"]
         .as_array()
         .or_else(|| state["listen"].as_array())
@@ -883,7 +914,7 @@ fn ask_and_wait(args: &Args, asks: &Asks) -> Result<Report, Failure> {
         let answered = state[asks.answered].as_u64().is_some_and(|at| at >= asked);
         if settled && answered && (taken || asks.word == "wait") {
             // Read anew, so another build or start may have begun since (a
-            // save, a second `giong dev restart`): then that is waited for.
+            // save, a second `giong dev restart`), or the runner ended.
             let status = project_status(&root);
             if matches!(status.0["state"].as_str(), Some("serving" | "failed")) {
                 break status;
@@ -1877,26 +1908,7 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
     #[cfg(windows)]
     {
         let pid = *listeners(port).first()?;
-        let out = Process::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok();
-        let name = out
-            .and_then(|o| {
-                let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                // "giong.exe","1234","Console","1","10,000 K"
-                let first = text
-                    .lines()
-                    .next()?
-                    .split("\",\"")
-                    .next()?
-                    .trim_matches('"')
-                    .to_string();
-                (!first.is_empty() && !first.starts_with("INFO:")).then_some(first)
-            })
-            .unwrap_or_default();
+        let name = crate::winproc::program_name(u64::from(pid)).unwrap_or_default();
         Some((pid, name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

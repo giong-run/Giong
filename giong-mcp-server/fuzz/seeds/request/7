@@ -1,0 +1,11 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: anything
+Mcp-Param-Name: =?base64?w6k=?=
+Mcp-Param-Count: 3
+Content-Length: 348
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"anything","arguments":{"name":"é","count":3,"kinds":["Plain",{"One":true},{"Pair":["x",-1]},{"Named":{"of":"y"}}],"inner":{"name":"b"},"by_key":{"-4":1.5},"any":[null]}}}

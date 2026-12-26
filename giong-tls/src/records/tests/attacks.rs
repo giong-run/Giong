@@ -72,19 +72,37 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// The CPU time this thread has used: the clock on the wall also counts the
+/// time a busy machine gave to others, or stood still.
+#[cfg(unix)]
+fn ran() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock's ID is a constant of the platform, and `t` is this
+    // function's to write.
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(r, 0, "a thread knows its CPU time");
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[cfg(not(unix))]
+fn ran() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 /// Where a measurement starts: the heap this thread holds now.
 struct Mark {
     live: i64,
-    start: std::time::Instant,
+    start: Duration,
 }
 
 fn mark() -> Mark {
     let live = LIVE.with(Cell::get);
     PEAK.with(|p| p.set(live));
-    Mark {
-        live,
-        start: std::time::Instant::now(),
-    }
+    Mark { live, start: ran() }
 }
 
 impl Mark {
@@ -93,7 +111,7 @@ impl Mark {
     /// three times again off Linux).
     fn within(&self, bytes: i64, optimised: Duration, what: &str) {
         let peak = PEAK.with(Cell::get) - self.live;
-        let took = self.start.elapsed();
+        let took = ran() - self.start;
         eprintln!("attack cost: {what}: heap {peak} B, time {took:?}");
         assert!(peak <= bytes, "{what}: held {peak} bytes, bound {bytes}");
         if cfg!(any(giong_tsan, giong_asan)) {
