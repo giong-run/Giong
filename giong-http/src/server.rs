@@ -1453,10 +1453,12 @@ impl Server {
     /// A worker counts as full after two tenths of a second in which its
     /// handlers that wait were more than twice those of the worker with the
     /// fewest (among those with time to spare), and 4 more; or in which it
-    /// hardly ever slept, and the same was true of its tasks that are ready
-    /// to run. Only workers that serve the same address in this process are
-    /// compared, each by the connections that its present call of `serve`
-    /// accepted. Nothing is closed while one of them is held up in a task or
+    /// hardly ever slept, and its tasks that are ready to run, those that
+    /// have nothing to do with a connection included, were more than twice
+    /// those of the worker with the fewest, and 4 more. Only workers that
+    /// serve the same address in this process are compared, and a handler
+    /// counts if the present call of `serve` accepted its connection.
+    /// Nothing is closed while one of the workers is held up in a task or
     /// has [`max_connections`](Self::max_connections) open, idle ones
     /// included, or while memory is low. Requests that wait much longer than
     /// the others (long polls) do not drive the others away. giong-mcp's

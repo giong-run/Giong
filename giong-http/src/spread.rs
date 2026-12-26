@@ -35,8 +35,14 @@
 //!
 //! How many tasks are ready is a number that rises and falls with every turn
 //! of a worker, and a worker that looks at it does so in the middle of a
-//! turn. So each worker takes its own average, and the others read that
-//! instead of the number: averages taken in the same way can be compared.
+//! turn. So each worker takes its own average, and the others go by that:
+//! averages taken in the same way can be compared. But it takes one only when
+//! it answers requests. It may have had nothing to do then, and compute all
+//! the time since, or compute only between its answers. So the average of a
+//! worker without time to spare (the same [`SPARE`]th) counts as no less than
+//! the tasks that were ready when the window began and when it ended. Those
+//! two numbers are less exact, but all they can do is keep connections from
+//! being closed.
 //!
 //! While it is full, one answer in [`ANSWERS_PER_CLOSE`] closes its
 //! connection, at most one every [`CLOSE_EVERY`]: a new connection costs a
@@ -69,8 +75,11 @@
 //!   client may have to use up those it keeps before it opens one that
 //!   another worker can get.)
 //!
-//! What a worker shares are a count, an average and a flag, written by it
-//! alone and read by the others. Nothing waits for another worker.
+//! What a worker shares are a count, an average with its time, and a flag,
+//! written by it alone and read by the others. Twice in a window they also
+//! read its pulse. ([`giong::Handle::pulse`] can wait for a worker that lost
+//! its CPU on the way to sleep, 20 ms at most. Nothing else here waits for
+//! another worker.)
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -173,16 +182,18 @@ struct Peer {
     member: Arc<Member>,
     /// Its `waiting` at each look, added up.
     waiting: u64,
-    /// How long it had slept in all when the window began, and how many
-    /// tasks it had polled.
+    /// When the window began: its tasks that were ready to run, how long it
+    /// had slept in all, and how many tasks it had polled.
+    ready: usize,
     slept: Duration,
     polls: u64,
 }
 
 impl Peer {
-    /// How long the worker slept in a window that was `long`; `None` if it
-    /// takes no connections: those it gets wait.
-    fn slept(&self, long: Duration) -> Option<Duration> {
+    /// How long the worker slept in a window that was `long`, and how many
+    /// tasks were ready to run when it began and when it ended, on average;
+    /// `None` if it takes no connections: those it gets wait.
+    fn did(&self, long: Duration) -> Option<(Duration, u64)> {
         let pulse = self.member.handle.pulse(self.member.worker);
         // In one task all the time, or busy-polling with nothing to do
         // (`giong::Builder::spin_before_park`).
@@ -190,8 +201,12 @@ impl Peer {
         if self.member.at_limit.load(Relaxed) || same && pulse.polling.is_some() {
             return None;
         }
-        let slept = pulse.idle.saturating_sub(self.slept).min(long);
-        Some(if same { long } else { slept })
+        let slept = if same && pulse.runnable == 0 {
+            long
+        } else {
+            pulse.idle.saturating_sub(self.slept).min(long)
+        };
+        Some((slept, (self.ready + pulse.runnable) as u64 / 2))
     }
 }
 
@@ -445,6 +460,7 @@ impl Spread {
                 .map(|member| Peer {
                     member: member.clone(),
                     waiting: 0,
+                    ready: 0,
                     slept: Duration::ZERO,
                     polls: 0,
                 })
@@ -474,7 +490,7 @@ impl Spread {
         let mut least_waiting = NOWHERE;
         let mut least_ready = NOWHERE;
         for peer in &window.peers {
-            let Some(slept) = peer.slept(long) else {
+            let Some((slept, ready)) = peer.did(long) else {
                 // It still gets its part of the new connections.
                 (least_waiting, least_ready) = (NOWHERE, NOWHERE);
                 break;
@@ -485,7 +501,8 @@ impl Spread {
             }
             let at = peer.member.ready_at.load(Relaxed);
             if at != 0 && clock.saturating_sub(at) <= millis(FRESH) {
-                least_ready = least_ready.min(peer.member.ready.load(Relaxed));
+                let average = peer.member.ready.load(Relaxed);
+                least_ready = least_ready.min(if spare { average } else { average.max(ready) });
             } else if spare {
                 least_ready = 0;
             }
@@ -555,6 +572,7 @@ impl Window {
         for peer in &mut self.peers {
             let pulse = peer.member.handle.pulse(peer.member.worker);
             peer.waiting = 0;
+            peer.ready = pulse.runnable;
             peer.slept = pulse.idle;
             peer.polls = pulse.polls;
         }
@@ -819,6 +837,56 @@ mod tests {
             other.leave();
             spread.look(Instant::now());
             assert!(spread.window.borrow().peers.is_empty());
+        });
+    }
+
+    /// What a worker said of its ready tasks when it last answered counts for
+    /// as long as it has time to spare, whatever it does in between. Once it
+    /// computes all the time, what the others see counts.
+    #[test]
+    fn a_worker_without_time_has_what_is_seen_of_it() {
+        with_another("a worker that computes", |spread, other| async move {
+            let peer = spread.window.borrow().peers[0].member.clone();
+            let look = |ready| {
+                // It has just answered, and had nothing else to do then.
+                let clock = millis(spread.group.since.elapsed());
+                peer.ready.store(1, Relaxed);
+                peer.ready_at.store(clock, Relaxed);
+                if let Some(ready) = ready {
+                    spread.window.borrow_mut().peers[0].ready = ready;
+                }
+                spread.look(Instant::now());
+                spread.seen.get().least_ready
+            };
+            // A window that begins once it sleeps.
+            while peer.handle.pulse(peer.worker).state != WorkerState::Parked {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            giong::time::sleep(WINDOW).await;
+            look(None);
+            giong::time::sleep(WINDOW).await;
+            assert_eq!(look(Some(100)), 1);
+
+            for _ in 0..30 {
+                drop(peer.handle.spawn_on(peer.worker, || async {
+                    loop {
+                        let from = Instant::now();
+                        while from.elapsed() < Duration::from_micros(100) {
+                            std::hint::spin_loop();
+                        }
+                        giong::yield_now().await;
+                    }
+                }));
+            }
+            while peer.handle.pulse(peer.worker).runnable < 30 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            // The window in which it began to compute.
+            giong::time::sleep(WINDOW).await;
+            look(None);
+            giong::time::sleep(WINDOW).await;
+            assert!(look(None) >= 30, "{:?}", spread.seen.get());
+            other.leave();
         });
     }
 

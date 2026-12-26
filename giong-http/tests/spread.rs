@@ -77,6 +77,7 @@ impl Handler for App {
 #[derive(Clone, Copy, Debug, Default)]
 struct Part {
     waiting: u64,
+    ready: u64,
     full: bool,
     closed: u64,
 }
@@ -208,6 +209,7 @@ impl TestServer {
             let stat = |name| part.stats.iter().find(|(n, _)| *n == name).unwrap().1;
             Some(Part {
                 waiting: stat("waiting"),
+                ready: stat("ready"),
                 full: stat("full") == 1,
                 closed: stat("connections_closed"),
             })
@@ -504,16 +506,31 @@ fn long_polls_do_not_drive_short_requests_away() {
     }
 }
 
-/// The other worker has no handlers that wait, and no time either: it
-/// computes all the time.
+/// The other worker has no requests, and no time either: it computes all
+/// the time, since a moment ago. Until then it answered one client, and what
+/// it says of itself since its last answer is that it has next to nothing to
+/// do.
 #[test]
 fn nothing_goes_to_a_worker_without_time() {
     for kind in drivers() {
-        let server = TestServer::spreading(kind);
-        let clients = server.on_worker(1, 40, open);
-        server.compute_on(0, NEVER);
-        let result = drive(&server, clients, "/wait/20", Duration::from_secs(2));
-        assert_eq!(result, ([0, 40, 0], 0), "{kind:?}");
+        for path in ["/wait/20", "/spin/1"] {
+            let server = TestServer::spreading(kind);
+            let clients = server.on_worker(1, 40, open);
+            let mut other = server.on_worker(0, 1, open).remove(0);
+            let sent = Instant::now();
+            // (Its first average is there after a tenth of a second.)
+            while server.parts()[0].unwrap().ready == 0 {
+                assert!(sent.elapsed() < NEVER, "{kind:?}: no average");
+                assert_eq!(ask(&mut other, "/"), (0, false));
+            }
+            server.compute_on(0, NEVER);
+            while server.handle.pulse(0).runnable < 30 {
+                assert!(sent.elapsed() < NEVER, "{kind:?}: does not compute");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let result = drive(&server, clients, path, Duration::from_secs(2));
+            assert_eq!(result, ([0, 40, 0], 0), "{kind:?}, {path}");
+        }
     }
 }
 
@@ -528,7 +545,18 @@ fn nothing_is_closed_while_a_worker_takes_no_connections() {
         let clients = server.on_worker(0, 40, open);
         let mut held_up = server.on_worker(2, 1, open).remove(0);
         send(&mut held_up, "/spin/2500");
-        std::thread::sleep(Duration::from_millis(50));
+        // (No other task there computes for 5 ms.)
+        let sent = Instant::now();
+        let mut seen = server.handle.pulse(2);
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = server.handle.pulse(2);
+            if now.polling.is_some() && now.polls == seen.polls {
+                break;
+            }
+            assert!(sent.elapsed() < NEVER, "{kind:?}: not held up");
+            seen = now;
+        }
         let result = drive(&server, clients, "/wait/20", Duration::from_secs(1));
         assert_eq!(result, ([40, 0, 0], 0), "{kind:?}, held up");
 
