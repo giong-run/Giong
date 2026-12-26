@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use giong::time::{sleep, timeout};
 use giong_postgres::{Client, ErrorKind};
 
-use crate::run;
 use crate::server::Server;
+use crate::{all, run, start};
 
 async fn connect(s: &Server) -> Client {
     Client::connect(&s.local()).await.unwrap()
@@ -681,6 +681,92 @@ fn a_connection_the_server_ends_reports_why() {
     });
 }
 
+/// A statement may get the error that ends the session: those sent behind it
+/// have no answer, and say why too.
+#[test]
+fn statements_behind_the_end_of_a_session_say_why() {
+    run(|s| async move {
+        let client = connect(s).await;
+        client
+            .batch_execute("SET exit_on_error = on")
+            .await
+            .unwrap();
+        let [first, second] = crate::all([
+            client.batch_execute("SELECT 1 / 0"),
+            client.batch_execute("SELECT 1"),
+        ])
+        .await
+        .map(Result::unwrap_err);
+        assert_eq!(first.kind(), ErrorKind::Db, "{first}");
+        let later = client.batch_execute("SELECT 1").await.unwrap_err();
+        for e in [second, later] {
+            assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+            assert_eq!(e.server_code(), Some("22012"), "{e}");
+            assert_eq!(e.db(), first.db(), "{e}");
+        }
+    });
+}
+
+/// What the server said last waits to be read when the next statements can
+/// not even be written: they say why too.
+#[test]
+fn statements_that_cannot_be_written_say_why() {
+    run(|s| async move {
+        let client = connect(s).await;
+        let sql = "SELECT pg_backend_pid()";
+        let pid: i32 = client.query_one(sql, &[]).await.unwrap().get(0).unwrap();
+        // No task runs between these two, so nothing was read yet.
+        s.psql(&format!("SELECT pg_terminate_backend({pid}, 10000)"));
+        let [first, second] = crate::all([
+            client.batch_execute("SELECT 1"),
+            client.batch_execute("SELECT 1"),
+        ])
+        .await
+        .map(Result::unwrap_err);
+        for e in [first, second] {
+            assert_eq!(e.server_code(), Some("57P01"), "{e}");
+        }
+        assert!(client.is_closed());
+    });
+}
+
+/// But the client does not wait for a server that says nothing more. On Linux
+/// only: another kernel may take what is written to a peer that reads no more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_that_takes_no_more_is_closed() {
+    let dir = std::env::temp_dir().join(format!("giong_pg_deaf_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join(".s.PGSQL.5432")).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut len = [0; 4];
+        conn.read_exact(&mut len).unwrap();
+        let mut login = vec![0; u32::from_be_bytes(len) as usize - 4];
+        conn.read_exact(&mut login).unwrap();
+        // From here on what the client writes is refused, and nothing ends
+        // what it reads.
+        conn.shutdown(std::net::Shutdown::Read).unwrap();
+        // Authenticated, and ready.
+        conn.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+        conn
+    });
+    let config = giong_postgres::Config::new()
+        .host(dir.to_str().unwrap())
+        .user("u")
+        .database("d");
+    giong::block_on(async move {
+        let client = Client::connect(&config).await.unwrap();
+        let _held = server.join().unwrap();
+        let asked = timeout(Duration::from_secs(20), client.batch_execute("SELECT 1"));
+        let e = asked.await.expect("it waits for ever").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+        assert!(e.to_string().contains("writing to the server"), "{e}");
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn unsupported_copy_fails_clearly() {
     run(|s| async move {
@@ -869,6 +955,35 @@ fn a_statement_given_up_inside_a_transaction_stops_the_commit() {
         drop(answered);
         tx.commit().await.unwrap();
         assert_eq!(count(&other, "given_up").await, 2);
+    });
+}
+
+/// A statement waits for the preparation of the same one that is on its way.
+#[test]
+fn the_error_of_a_preparation_stays_in_its_transaction() {
+    run(|s| async move {
+        let mut client = connect(s).await;
+        table(&client, "prepared_twice", "id int").await;
+        let insert = "INSERT INTO prepared_twice VALUES (1)";
+        let tx = client.transaction().await.unwrap();
+        let elsewhere = "SET LOCAL search_path = pg_catalog";
+        tx.batch_execute(elsewhere).await.unwrap();
+        start(&mut Box::pin(tx.execute(insert, &[]))).await;
+        drop(tx);
+        // What failed there is no error of the next transaction, which could
+        // be committed after it.
+        let tx = client.transaction().await.unwrap();
+        assert_eq!(tx.execute(insert, &[]).await.unwrap(), 1);
+        tx.commit().await.unwrap();
+        assert_eq!(count(&client, "prepared_twice").await, 1);
+        // In one transaction it is the error of all that waited.
+        let tx = client.transaction().await.unwrap();
+        let missing = "INSERT INTO prepared_nowhere VALUES (1)";
+        for result in all([tx.execute(missing, &[]), tx.execute(missing, &[])]).await {
+            assert_eq!(result.unwrap_err().server_code(), Some("42P01"));
+        }
+        let e = tx.commit().await.unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
     });
 }
 
