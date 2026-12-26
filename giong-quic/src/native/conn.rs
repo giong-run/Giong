@@ -4732,8 +4732,31 @@ mod tests {
         // Initial and Handshake keys are gone on both sides.
         for c in [&p.client, &p.server] {
             assert!(c.keys[0].is_none() && c.keys[1].is_none() && c.keys[2].is_some());
+            // And so is the memory of those packet number spaces.
+            assert!(!c.spaces.has_early());
         }
         assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+    }
+
+    /// How long an ACK was held back is told in the unit announced for it
+    /// (RFC 9000, section 19.3), so the peer does not take it for the path's.
+    #[test]
+    fn a_delayed_ack_does_not_lengthen_the_measured_round_trip() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        // The whole delay counts, also past what the server announced.
+        p.client.peer_params.as_mut().unwrap().max_ack_delay = 1000;
+        p.client.rtt.smoothed = Duration::ZERO;
+        let id = p.client.open(Dir::Uni).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"one packet")));
+        p.run(|_, _| {});
+        // The path itself takes no time here, and the ACK timer 25 ms.
+        assert!(p.client.rtt.latest >= Duration::from_millis(25));
+        assert!(
+            p.client.rtt.smoothed < Duration::from_micros(10),
+            "{:?}",
+            p.client.rtt.smoothed
+        );
     }
 
     /// 3 MiB up and back on one stream: three times the stream window, so
