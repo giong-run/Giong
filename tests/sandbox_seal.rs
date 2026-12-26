@@ -390,9 +390,11 @@ fn case_metrics() {
             let closed = registry.encode();
             let closed = process(&closed)["process_open_fds"];
             assert_eq!(closed, sealed["process_open_fds"] - 200.0);
-            // The figures are read again, not remembered.
+            // The figures are read again, not remembered. A buffer that nothing
+            // looks at is one the compiler may leave out.
             let mut heap = vec![0u8; 64 << 20];
             heap.iter_mut().step_by(4096).for_each(|b| *b = 1);
+            std::hint::black_box(&mut heap);
             let grown = registry.encode();
             let grown = process(&grown)["process_resident_memory_bytes"];
             let sealed = sealed["process_resident_memory_bytes"];
