@@ -455,16 +455,17 @@ fn case_read_only_no_network() {
                 .network(Network::None),
         )
         .block_on(async {
+            giong::sandbox::before_seal(|| panic!("nothing needs to be read before"));
+            let open = giong::observe::open_fds().map(|n| n + 3);
             let (a, b) = connected_pair().await;
             // Another process's, such as the system's log.
             let log = std::os::unix::net::UnixDatagram::bind(dir.join("log")).unwrap();
             log.set_nonblocking(true).unwrap();
-            giong::sandbox::before_seal(|| panic!("nothing needs to be read before"));
-            let open = giong::observe::open_fds();
             let report = giong::sandbox::seal().await.unwrap();
             check_sealed(&report);
             assert!(!giong::sandbox::cannot_open_files());
-            assert!(giong::observe::open_fds() <= open, "no file is kept");
+            // The pair and the log, and no file that is kept.
+            assert!(giong::observe::open_fds() <= open);
             assert_eq!(report.network, Network::None);
             exec_is_refused();
             assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"hello");
