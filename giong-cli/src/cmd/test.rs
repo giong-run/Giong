@@ -238,24 +238,46 @@ pub(crate) fn env_from_dotenv(settings: &[PathBuf]) -> (Vec<(String, String)>, V
 
 /// What cargo's environment gets so that the tests and the service of `giong
 /// dev` share what they compile ([`build::incremental_in_ci`]). `extra` is what
-/// cargo gets after its own words.
-pub(crate) fn as_giong_dev_builds(root: &Path, extra: &[String]) -> Option<(String, String)> {
-    if !shares_with_giong_dev(root, extra) {
+/// cargo gets after its own words ([`cargo_words`]).
+pub(crate) fn as_giong_dev_builds(
+    root: &Path,
+    nextest: bool,
+    extra: &[String],
+) -> Option<(String, String)> {
+    if !giong_dev_was_here(root) || changes_the_build(nextest, extra) {
         return None;
     }
     let (key, value) = build::incremental_in_ci(root, build::FOR_TESTS)?;
     Some((key.into(), value.into()))
 }
 
-/// Whether `giong dev` runs or ran in `root` and the tests are built in its
-/// profile. A CI job that builds once has nothing to share, and no use for
-/// the cache it would write.
-fn shares_with_giong_dev(root: &Path, extra: &[String]) -> bool {
-    let another_profile = |a: &String| a == "-r" || a == "--release" || a.starts_with("--profile");
-    let mut cargos = extra.iter().take_while(|a| *a != "--");
+/// Whether `giong dev` runs or ran in `root`. A CI job that builds once has
+/// nothing to share with it, and no use for the cache it would write.
+fn giong_dev_was_here(root: &Path) -> bool {
     let dir = crate::state::dir(root);
     let left = |file: &&str| dir.join(file).is_file();
-    !cargos.any(another_profile) && ["dev.json", "dev.log"].iter().any(left)
+    ["dev.json", "dev.log"].iter().any(left)
+}
+
+/// Whether the arguments for cargo ask for another profile than that of `giong
+/// dev`, or set something of cargo's configuration, which may be the cache.
+fn changes_the_build(nextest: bool, extra: &[String]) -> bool {
+    // To nextest `--profile` names a profile of its own.
+    let profile = ["--profile", "--cargo-profile"][usize::from(nextest)];
+    let asks = |arg: &String| match arg.strip_prefix('-') {
+        Some(long) if long.starts_with('-') => {
+            let name = arg.split('=').next().unwrap_or_default();
+            [profile, "--release", "--config"].contains(&name)
+        }
+        // `-r`, also joined with others: `-qr`. The rest of one that takes a
+        // value is that value: `-prest`.
+        Some(short) => short
+            .chars()
+            .take_while(|c| !"pjFCZPE".contains(*c))
+            .any(|c| c == 'r'),
+        None => false,
+    };
+    extra.iter().take_while(|arg| *arg != "--").any(asks)
 }
 
 /// The unit tests build small projects with cargo while they run inside
@@ -584,7 +606,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "dotenv",
         json!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
     );
-    env.extend(as_giong_dev_builds(&project.root, &args.rest));
+    env.extend(as_giong_dev_builds(&project.root, nextest, &args.rest));
     if !build_settings.is_empty() {
         r.push(
             Finding::new(
@@ -924,24 +946,47 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     }
 
     #[test]
-    fn only_tests_beside_giong_dev_are_built_as_it_builds() {
-        let d = std::env::temp_dir().join(format!("giong-test-shares-{}", std::process::id()));
+    fn giong_dev_was_where_it_left_a_file() {
+        let d = std::env::temp_dir().join(format!("giong-test-beside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".giong")).unwrap();
-        let shares = |extra: &str| {
-            let extra: Vec<String> = extra.split_whitespace().map(String::from).collect();
-            shares_with_giong_dev(&d, &extra)
-        };
-        assert!(!shares(""), "giong dev never ran here");
+        assert!(!giong_dev_was_here(&d));
         for file in ["dev.json", "dev.log"] {
             std::fs::write(d.join(".giong").join(file), "").unwrap();
-            assert!(shares("") && shares("-p api users -- --release"), "{file}");
-            for other in ["--release", "-p api -r", "--profile ci", "--profile=ci"] {
-                assert!(!shares(other), "{other}");
-            }
+            assert!(giong_dev_was_here(&d), "{file}");
             std::fs::remove_file(d.join(".giong").join(file)).unwrap();
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn tests_in_another_profile_are_not_built_as_giong_dev_builds() {
+        let changes = |nextest: bool, extra: &str| {
+            let extra: Vec<String> = extra.split_whitespace().map(String::from).collect();
+            changes_the_build(nextest, &extra)
+        };
+        for extra in ["", "-p api users -- --release", "-prest -q", "-F rt -jr"] {
+            assert!(!changes(false, extra) && !changes(true, extra), "{extra}");
+        }
+        for extra in [
+            "--release",
+            "-p api -r",
+            "-qr",
+            "--config profile.test.incremental=false",
+            "--config=build.incremental=false users",
+        ] {
+            assert!(changes(false, extra) && changes(true, extra), "{extra}");
+        }
+        for (extra, of_nextest) in [
+            ("--profile ci", false),
+            ("--profile=ci", false),
+            ("--cargo-profile release", true),
+            ("--cargo-profile=release", true),
+        ] {
+            assert!(changes(of_nextest, extra), "{extra}");
+            assert!(!changes(!of_nextest, extra), "{extra}");
+        }
+        assert!(!changes(true, "-P release"));
     }
 
     /// A test that leaves a process running, which holds the output pipes
