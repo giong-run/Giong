@@ -1618,6 +1618,7 @@ impl StreamSocket {
         let fd = self.sock.as_raw_fd();
         let (mut offset, mut left) = (offset, len);
         let mut since_yield = 0;
+        let mut waited = false;
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         let mut backoff: Option<nobufs::Backoff> = None;
         while left > 0 {
@@ -1631,6 +1632,9 @@ impl StreamSocket {
                     #[cfg(any(target_os = "macos", giong_inject_enobufs))]
                     {
                         backoff = None;
+                    }
+                    if std::mem::take(&mut waited) {
+                        runtime::with_worker(|w| w.driver.borrow_mut().count_sent_late(fd));
                     }
                     let n = n as u64;
                     offset += n;
@@ -1678,6 +1682,7 @@ impl StreamSocket {
                             if res < 0 {
                                 return Err(os_err(res));
                             }
+                            waited = true;
                         }
                         _ => return Err(err),
                     }
@@ -2068,18 +2073,14 @@ impl TcpListener {
             let (sock, held) = share::bind(share::Proto::Tcp, addr, true, || {
                 Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
             })?;
-            let listener = Self {
+            Ok(Self {
                 inner: ListenSocket::new(sock),
                 balance: None,
                 held,
                 lent: Cell::new(false),
                 #[cfg(windows)]
                 spread: None,
-            };
-            // A failure from here on drops `listener`, which gives the
-            // port up.
-            listener.inner.socket().listen(4096)?;
-            Ok(listener)
+            })
         };
         #[cfg(unix)]
         return bind();
@@ -2659,6 +2660,20 @@ impl TcpStream {
     #[cfg(target_os = "linux")]
     pub fn recv_now(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.inner.recv_now(buf)
+    }
+
+    /// A count that moves (and wraps around) whenever a write that found the
+    /// socket full sends something later: also when it is polled again
+    /// before the system reports the socket writable, which some do only
+    /// once megabytes have gone. `None` where the system does the sending
+    /// itself (io_uring, Windows), or before the stream's first operation.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for the write timeout of `giong-http`.
+    #[doc(hidden)]
+    pub fn sent_late(&self) -> Option<u8> {
+        let fd = self.inner.socket().as_raw_fd();
+        runtime::try_with_worker(|w| w.driver.try_borrow().ok()?.sent_late(fd)).flatten()
     }
 
     /// Closes a stream whose descriptor is one of several for its socket (a

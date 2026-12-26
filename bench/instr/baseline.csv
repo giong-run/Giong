@@ -603,8 +603,9 @@
 # measured after 200 ms, before it parks: the connection's task borrows its
 # configuration instead of a copy of it. idle-h2-tls waits 2.5 s now, as
 # idle-https does, and measures parked connections. Its resident set does
-# not fall in this program (TLS sessions lie between the freed tasks);
-# in a server of its own it does (3.70 -> 1.82 KiB, same directory).
+# not fall: the 2,000 connections all come before the first parks, and what
+# stays of each lies between the freed tasks. It falls when they come over
+# some seconds, here from 4,000 on (bench/results/h2-park/README.md).
 #   idle-h2 heap: io_uring 2278.0 -> 2127.1 (-6.6%)
 #                 epoll 2238.1 -> 2077.6 (-7.2%)
 #   idle-h2-tls heap: io_uring 3241.9 -> 1047.9 (-67.7%)

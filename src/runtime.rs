@@ -3559,6 +3559,7 @@ impl Runtime {
         let mut spawn_err = None;
         #[cfg(test)]
         let panic_on_start = self.builder.panic_on_start;
+        let given = crate::sandbox::given_to_threads();
         for index in 0..n {
             // A replay runs the recorded worker only.
             #[cfg(feature = "unstable-record")]
@@ -3577,6 +3578,7 @@ impl Runtime {
                     if panic_on_start == Some(index) {
                         panic!("worker {index} failed to start (test)");
                     }
+                    crate::sandbox::note_given(given);
                     if let Some(cpu) = cpu {
                         pin_to_cpu(cpu);
                     }

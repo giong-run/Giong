@@ -31,7 +31,13 @@
 //!   only Unix, IPv4 and IPv6 sockets of the stream, datagram and
 //!   sequenced-packet types. The type is masked with `SOCK_TYPE_MASK` here
 //!   first: the flags `SOCK_NONBLOCK` and `SOCK_CLOEXEC` share the word, the
-//!   mistake of CVE-2026-99803 in the kernel's own io_uring socket filters.
+//!   mistake of CVE-2026-99803 in the kernel's own io_uring socket filters;
+//! - pairs of sockets (`socketpair`) by the same rule. With
+//!   [`Network::None`](super::Network::None) a pair of Unix streams (or of
+//!   sequenced packets) can still be made: it leads nowhere but to its other
+//!   end. One of datagrams cannot, since `sendto` on it takes the address of
+//!   any other Unix datagram socket of the machine; `SOCK_RAW` is the second
+//!   name of that type.
 //!
 //! The program first checks the architecture (anything but the native one,
 //! such as 32-bit `int 0x80` calls on x86-64, is refused) and refuses x32
@@ -85,6 +91,7 @@ pub(crate) struct Calls {
     pub(crate) openat2: u32,
     pub(crate) creat: Option<u32>,
     pub(crate) socket: u32,
+    pub(crate) socketpair: u32,
     pub(crate) connect: u32,
     pub(crate) bind: u32,
     pub(crate) listen: u32,
@@ -113,6 +120,7 @@ pub(crate) const X86_64: Calls = Calls {
     openat2: 437,
     creat: Some(85),
     socket: 41,
+    socketpair: 53,
     connect: 42,
     bind: 49,
     listen: 50,
@@ -210,6 +218,7 @@ pub(crate) const AARCH64: Calls = Calls {
     openat2: 437,
     creat: None,
     socket: 198,
+    socketpair: 199,
     connect: 203,
     bind: 200,
     listen: 201,
@@ -414,6 +423,7 @@ pub(crate) fn program(calls: &Calls, policy: Policy) -> Vec<Insn> {
     let check_open = a.label();
     let check_openat = a.label();
     let check_socket = a.label();
+    let check_pair = a.label();
 
     a.ld(DATA_ARCH);
     a.jump(JEQ_K, calls.audit_arch, To::Next, To::Label(deny));
@@ -464,6 +474,9 @@ pub(crate) fn program(calls: &Calls, policy: Policy) -> Vec<Insn> {
     }
     if policy.network == Network::Connect {
         a.jump(JEQ_K, calls.socket, To::Label(check_socket), To::Next);
+        a.jump(JEQ_K, calls.socketpair, To::Label(check_socket), To::Next);
+    } else {
+        a.jump(JEQ_K, calls.socketpair, To::Label(check_pair), To::Next);
     }
     a.ret(SECCOMP_RET_ALLOW);
 
@@ -517,6 +530,19 @@ pub(crate) fn program(calls: &Calls, policy: Policy) -> Vec<Insn> {
             To::Label(deny),
         );
         a.bind(sock_ok);
+        a.ret(SECCOMP_RET_ALLOW);
+    } else {
+        // Two Unix sockets that can send to each other and to nobody else.
+        a.bind(check_pair);
+        a.ld(data_arg(0));
+        a.jump(JEQ_K, libc::AF_UNIX as u32, To::Next, To::Label(deny));
+        a.ld(data_arg(1));
+        a.and(SOCK_TYPE_MASK);
+        let pair_ok = a.label();
+        let (stream, packets) = (libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32);
+        a.jump(JEQ_K, stream, To::Label(pair_ok), To::Next);
+        a.jump(JEQ_K, packets, To::Label(pair_ok), To::Label(deny));
+        a.bind(pair_ok);
         a.ret(SECCOMP_RET_ALLOW);
     }
 
@@ -744,6 +770,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// A pair of datagram sockets is a socket like any other: `sendto` on it
+    /// takes an address.
+    #[test]
+    fn a_pair_of_sockets_is_no_way_around_the_network() {
+        use libc::{c_int, AF_INET, AF_TIPC, AF_UNIX, SOCK_CLOEXEC, SOCK_NONBLOCK};
+        use libc::{SOCK_DGRAM, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_STREAM};
+        for calls in [X86_64, AARCH64] {
+            let refused = |network, family: c_int, ty: c_int| {
+                let p = program(&calls, policy(FileAccess::ReadWrite, network, false));
+                let args = [family as u64, ty as u64, 0, 0, 0, 0];
+                match run(&p, calls.audit_arch, calls.socketpair, args) {
+                    EPERM => true,
+                    SECCOMP_RET_ALLOW => false,
+                    other => panic!("{other:#x}"),
+                }
+            };
+            let flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+            for (family, ty, none, connect) in [
+                (AF_UNIX, SOCK_STREAM | flags, false, false),
+                (AF_UNIX, SOCK_SEQPACKET, false, false),
+                (AF_UNIX, SOCK_DGRAM | flags, true, false),
+                (AF_UNIX, SOCK_RAW | flags, true, true),
+                (AF_TIPC, SOCK_RDM, true, true),
+                (AF_TIPC, SOCK_SEQPACKET, true, true),
+                (AF_INET, SOCK_DGRAM, true, false),
+            ] {
+                assert_eq!(refused(Network::None, family, ty), none, "{family} {ty}");
+                assert_eq!(
+                    refused(Network::Connect, family, ty),
+                    connect,
+                    "{family} {ty}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn audit_mode_logs_instead_of_refusing() {
         let mut pol = policy(FileAccess::None, Network::None, false);
@@ -761,6 +823,7 @@ pub(crate) mod tests {
         assert_eq!(c.openat, libc::SYS_openat as u32);
         assert_eq!(c.openat2, libc::SYS_openat2 as u32);
         assert_eq!(c.socket, libc::SYS_socket as u32);
+        assert_eq!(c.socketpair, libc::SYS_socketpair as u32);
         assert_eq!(c.clone, libc::SYS_clone as u32);
         assert_eq!(c.clone3, libc::SYS_clone3 as u32);
         for (nr, sys) in [

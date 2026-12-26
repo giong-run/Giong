@@ -69,6 +69,10 @@ fn child() {
         "unsealed" => case_unsealed(),
         #[cfg(feature = "unstable-grants")]
         "connect_filter" => case_connect_filter(),
+        #[cfg(feature = "unstable-grants")]
+        "later_manifest" => case_later_manifest(false),
+        #[cfg(feature = "unstable-grants")]
+        "later_manifest_that_writes" => case_later_manifest(true),
         other => panic!("unknown case {other}"),
     }
 }
@@ -243,6 +247,8 @@ fn case_none() {
                 assert_eq!(fd, -1);
                 assert_eq!(*libc::__errno_location(), libc::EPERM);
             }
+            assert_eq!(no_pair(libc::AF_UNIX, libc::SOCK_DGRAM), None);
+            assert_eq!(no_pair(libc::AF_TIPC, libc::SOCK_RDM), Some(libc::EPERM));
             round_trip(&a, &b).await;
             let (c, d) = connected_pair().await;
             round_trip(&d, &c).await;
@@ -254,6 +260,21 @@ fn case_none() {
             assert_eq!(state(&again, Layer::SelfProof), LayerState::Applied);
         })
         .unwrap();
+}
+
+/// The error of `socketpair(2)`; `None` when it made one, which is closed.
+fn no_pair(family: libc::c_int, ty: libc::c_int) -> Option<i32> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` has room for the two descriptors, which are closed.
+    unsafe {
+        if libc::socketpair(family, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) != 0 {
+            return Some(*libc::__errno_location());
+        }
+        for fd in fds {
+            libc::close(fd);
+        }
+    }
+    None
 }
 
 fn case_no_network() {
@@ -269,6 +290,8 @@ fn case_no_network() {
 
 fn case_read_only_no_network() {
     let dir = std::env::temp_dir().join(format!("giong-seal-ro-{}", std::process::id()));
+    // Sealed, a run cannot clear up, and process numbers come round again.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"hello").unwrap();
     giong::Builder::new()
@@ -279,6 +302,9 @@ fn case_read_only_no_network() {
         )
         .block_on(async {
             let (a, b) = connected_pair().await;
+            // Another process's, such as the system's log.
+            let log = std::os::unix::net::UnixDatagram::bind(dir.join("log")).unwrap();
+            log.set_nonblocking(true).unwrap();
             let report = giong::sandbox::seal().await.unwrap();
             check_sealed(&report);
             assert_eq!(report.network, Network::None);
@@ -296,6 +322,19 @@ fn case_read_only_no_network() {
             assert!(refused(&e), "{e}");
             let e = std::net::TcpStream::connect(a.local_addr().unwrap()).unwrap_err();
             assert!(refused(&e), "{e}");
+            // Nor by way of a pair: what a datagram socket of one sends goes
+            // to any address.
+            let sent = std::os::unix::net::UnixDatagram::pair()
+                .and_then(|(one, _)| one.send_to(b"out", dir.join("log")));
+            assert!(log.recv(&mut [0; 8]).is_err(), "a datagram got out");
+            assert!(refused(&sent.unwrap_err()));
+            assert_eq!(no_pair(libc::AF_UNIX, libc::SOCK_RAW), Some(libc::EPERM));
+            // One of streams leads nowhere else, and still works.
+            let (mut one, mut other) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::io::Write::write_all(&mut one, b"ping").unwrap();
+            let mut got = [0; 4];
+            std::io::Read::read_exact(&mut other, &mut got).unwrap();
+            assert_eq!(&got, b"ping");
         })
         .unwrap();
 }
@@ -709,12 +748,12 @@ fn case_connect_filter() {
             let line = report.layer(Layer::ConnectFilters).unwrap().clone();
             let filtered = line.state == LayerState::Applied;
             let kernel = kernel_version();
-            if giong::driver_kind() == giong::DriverKind::IoUring
-                && expect_complete()
-                && kernel >= (7, 2, 11)
-            {
+            let io_uring = giong::driver_kind() == giong::DriverKind::IoUring;
+            if io_uring && expect_complete() && kernel >= (7, 2, 11) {
                 assert!(filtered, "{report:?}");
             }
+            // An epoll worker connects with connect(2).
+            assert!(io_uring || !filtered, "{report:?}");
             if kernel < (7, 2, 11) {
                 assert_ne!(line.state, LayerState::Applied, "{report:?}");
             }
@@ -755,6 +794,63 @@ fn case_connect_filter() {
         })
         .unwrap();
     drop((allowed, other));
+}
+
+/// Runtimes without a manifest, then one with: the filter that the manifest
+/// needs is on the thread's new rings too, not only on the worker's own.
+#[cfg(feature = "unstable-grants")]
+fn case_later_manifest(writes: bool) {
+    use giong::grant::{Access, Grant};
+    let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (allowed, other) = (bind(), bind());
+    let (a, o) = (allowed.local_addr().unwrap(), other.local_addr().unwrap());
+    let state = || {
+        let report = giong::sandbox::report().unwrap();
+        report.layer(Layer::ConnectFilters).unwrap().state
+    };
+    for _ in 0..2 {
+        let state = giong::Builder::new()
+            .sandbox(Sandbox::best_effort())
+            .block_on(async { state() })
+            .unwrap();
+        assert_eq!(state, LayerState::NotNeeded);
+    }
+    let mut manifest = Grant::builder("service").connect_net("127.0.0.1/32", Some(a.port()));
+    if writes {
+        // More than the runtimes before it had: the thread cannot have it.
+        manifest = manifest.files(std::env::temp_dir(), Access::ReadWrite);
+    }
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .effects(manifest.build().unwrap())
+        .block_on(async move {
+            if state() != LayerState::Applied {
+                eprintln!("note: no connect filter here");
+                return;
+            }
+            // A runtime of the same thread's child, with a ring of its own.
+            let connect = |to| {
+                std::thread::spawn(move || {
+                    giong::block_on(async move {
+                        let stream = giong::net::TcpStream::connect(to).await;
+                        stream.map(drop).map_err(|e| e.raw_os_error())
+                    })
+                })
+                .join()
+                .unwrap()
+            };
+            assert_eq!(connect(a), Ok(()));
+            assert_eq!(connect(o), Err(Some(libc::EACCES)));
+        })
+        .unwrap();
+    drop((allowed, other));
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_that_comes_later_holds_on_new_rings_too() {
+    run_case("later_manifest", &[]);
+    run_case("later_manifest_that_writes", &[]);
 }
 
 #[test]

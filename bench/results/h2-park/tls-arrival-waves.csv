@@ -1,0 +1,13 @@
+round,conns_per_wave,build,driver,open1_s,open2_s,rss_wave1_bytes_per_conn,rss_wave2_bytes_per_conn
+1,2000,before,io_uring,1.2,1.0,4420,4012
+1,2000,after,io_uring,1.4,0.7,3772,2950
+1,2000,before,epoll,1.6,0.9,4391,3967
+1,2000,after,epoll,1.1,1.7,4833,2665
+2,2000,after,io_uring,1.8,1.7,4172,2484
+2,2000,before,epoll,1.2,1.6,4542,3704
+2,2000,after,epoll,1.2,1.4,4725,2769
+2,2000,before,io_uring,1.0,1.0,4626,4005
+3,2000,before,epoll,1.1,1.6,4518,3738
+3,2000,after,epoll,1.0,1.2,4848,2786
+3,2000,before,io_uring,0.9,1.4,4788,3928
+3,2000,after,io_uring,1.0,1.5,4745,2668

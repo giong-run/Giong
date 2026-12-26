@@ -48,7 +48,8 @@
 //!   response body as it is produced ([`Body::channel`], [`BodySender`]),
 //!   with backpressure both ways. Over HTTP/2 a handler can do both at
 //!   once on one stream (full duplex): it answers with a streamed body and
-//!   goes on reading the request's.
+//!   goes on reading the request's. [`BodySender::send_shared`] sends one
+//!   allocation to many streams.
 //! * Trailer fields ([`Trailers`]) after a streamed body, over HTTP/2 and
 //!   chunked HTTP/1.1: a response ends with them through
 //!   [`BodySender::send_trailers`], and a request's are read with

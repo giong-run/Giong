@@ -572,8 +572,8 @@ Raised by the runtime when it starts (`Runtime::run`, `Builder::block_on`) with 
 
 `Sandbox::require()` asks for every layer of the sandbox, and this kernel or platform lacks at least one, so the runtime did not start: no task ran. The message names each missing layer and what the kernel said. The layers (see the `giong::sandbox` module documentation):
 
-- **`RingRestrictions`**: each worker's io_uring ring is limited to the operations giong submits (`IORING_REGISTER_RESTRICTIONS`, every kernel giong's io_uring driver runs on). Missing only if the kernel refused the registration, which no known kernel does. A worker on the epoll driver has no ring and does not need it.
-- **`TaskRestrictions`**: every ring a covered thread creates later is limited the same way. Needs Linux 7.0 (per-task io_uring restrictions). Without it, a compromised process could create a ring of its own that is not restricted, so `require` refuses to start.
+- **`RingRestrictions`**: each worker's io_uring ring is limited to the operations giong submits (`IORING_REGISTER_RESTRICTIONS`, every kernel giong's io_uring driver runs on). Missing only if the kernel refused the registration, which no known kernel does, or if the process was started by one that was restricted already and the kernel refused the filters that narrow its rings (see `TaskRestrictions`). A worker on the epoll driver has no ring and does not need it.
+- **`TaskRestrictions`**: every ring a covered thread creates later is limited the same way. Needs Linux 7.0 (per-task io_uring restrictions). Without it, a compromised process could create a ring of its own that is not restricted, so `require` refuses to start. A process started by one that was restricted already keeps those restrictions and cannot replace them: filters then narrow them to this sandbox, on its new rings and on its workers', which needs `CONFIG_IO_URING_BPF` as below.
 - **`OpenFilters`**: for `FileAccess::ReadOnly` only, classic BPF filters refuse opens for writing in the kernel. Needs Linux 7.0 built with `CONFIG_IO_URING_BPF` (Ubuntu's and Fedora's kernels are).
 - On macOS and Windows there is no io_uring, so no layer can be applied.
 
@@ -1337,7 +1337,7 @@ Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(S
 
 ## What happened
 
-`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
 
 None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
 
@@ -3327,12 +3327,13 @@ Raised by giong-postgres, any statement. In code: `giong::error::Code::PostgresC
 
 ## What happened
 
-The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error.
+The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error. And it closes a connection whose session could not be reset when it came back from `Pool::get`: the statements sent behind the reset fail with this error. If the message says that nothing sent after the reset ran, none of them did. If it says that the reset had not begun yet, they may have run in the session of the task before: with its temporary tables and session locks, and with what a function set there. Its role and its other settings (a tenant, say) are taken back by a request of their own ahead of the reset: only if that one was stopped as well were they still in force.
 
 ## How to fix it
 
 - Open a new connection; a `Pool` does this by itself on the next `get`.
 - If it happens often, look for server-side timeouts (`idle_session_timeout`, a proxy's idle timeout) and the server log.
+- If the message says that a session could not be reset, look at the server's error in it: somebody cancelled the reset, or a task left more temporary tables than the server could drop in 30 s or had locks for. A reset that had not begun yet was stopped by a cancel request that came just then, or by a statement timeout of a millisecond or so, from `Config::statement_timeout` or set by the task.
 - If the message says a transaction was left open, run transactions on a connection of the task's own: `Pool::get`, then `transaction()`.
 
 [All error codes](README.md)
@@ -5049,13 +5050,13 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 "#),
     (4500, r#"# GIONG-E4500: invalid MCP server declaration
 
-Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Mcp::prompt`, `Mcp::resource`, `Mcp::template`, `Tool::new` and the like, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
 
 ## What happened
 
-The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+The program declares something that no client could use: two tools or prompts of one name or two resources at one URI, a name with characters MCP does not allow, a URI without a scheme, a template whose variables are not the fields its handler reads, an argument type without named fields, a list or a struct as an argument of a prompt, which arrives as a text, a question to the user (`Call::ask`) whose answer no form can hold, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool, prompt or resource and the argument, and the panic names the line.
 
-It is a panic because it is a bug in the program, found the first time the program starts.
+It is a panic because it is a bug in the program, found the first time the program starts. The one about `Call::ask` comes when the handler asks: the call fails with [GIONG-E4502](E4502.md), and the log has this message.
 
 ## How to fix it
 
@@ -5068,25 +5069,26 @@ It is a panic because it is a bug in the program, found the first time the progr
 "#),
     (4501, r#"# GIONG-E4501: the arguments do not fit
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`; for a prompt as the error -32602; for a URI that fits a template and whose parts cannot be read, inside "resource not found". The handler did not run. In code: `giong::error::Code::McpServerArguments`.
 
 ## What happened
 
-A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+A model called a tool, or a person used a prompt, with an argument that is missing, that it does not have, or that is of another type. The text says which one, and the name it probably meant.
 
-Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+Arguments are read strictly: a name that is not there is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
 
 ## How to fix it
 
 - The model usually calls again, rightly, by itself.
 - If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- A prompt's arguments are texts: `"12"` is read as a number and `"true"` as a boolean where the handler's type has one.
 - If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
 
 [All error codes](README.md)
 "#),
     (4502, r#"# GIONG-E4502: the call failed
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`, and as the error -32603 for a prompt or a resource. In code: `giong::error::Code::McpServerFailed`.
 
 ## What happened
 
@@ -5098,10 +5100,12 @@ The server writes the cause on its standard error, as one JSON line:
 {"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
 ```
 
+`tool` is `prompt` or `resource` when it was one of those.
+
 ## How to fix it
 
 - Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
-- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both. For what does not exist there is `Error::not_found`.
 
 [All error codes](README.md)
 "#),
@@ -5111,13 +5115,13 @@ Answered by giong-mcp-server to the client, as a tool result with `isError`. In 
 
 ## What happened
 
-The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. With `Tool::output_schema` alone, any `Output::json` of an object will do. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
 
 ## How to fix it
 
 - Answer with `Output::json(&value)` where `value` is a `T`.
 - If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
-- If the answer has no fixed form, leave out `Tool::returns`.
+- If the answer has no fixed form, leave out `Tool::returns` and `Tool::output_schema`.
 
 [All error codes](README.md)
 "#),
@@ -5133,6 +5137,26 @@ The answer to a request was larger than 4 MiB, as JSON. It was not sent: a clien
 
 - Give the tool arguments that ask for less: a limit, a page, a filter.
 - For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
+    (4505, r#"# GIONG-E4505: the state of the call cannot be used
+
+Answered by giong-mcp-server to the client, as the JSON-RPC error -32602. The handler did not run. In code: `giong::error::Code::McpServerState`.
+
+## What happened
+
+A handler asked the user something (`Call::ask`). MCP keeps no session for that: the client holds what the call has so far in `requestState`, signed by the server, and sends it back with the answer. This one was refused, and the message says why:
+
+- **not signed by this server**: another process signed it, or a server of another name in this one, or somebody changed it. Without `Mcp::state_key` each process has a key of its own, so a call that began before a restart, or that a load balancer sent to another machine, comes back with a signature this process does not know.
+- **belongs to another call**: the tool, the arguments or the caller are not those of the call that asked.
+- **too old**: the answer came more than ten minutes after the question.
+
+## How to fix it
+
+- With several processes or machines, or when answers should outlive a deploy, give all of them the same key: `Mcp::state_key` with 32 random bytes from the service's secrets (`openssl rand -hex 32` makes them, as hex).
+- When it belongs to another call, let the client send the arguments again as they were. A service that hands over a `Caller` must give one person the same id each time.
+- The client can always start over: the call without `requestState` asks again.
 
 [All error codes](README.md)
 "#),
@@ -5370,7 +5394,10 @@ Another process listens on the port the service is configured to use, so the ser
 
 - Stop the other process, or use another port. `giong dev` names the process that listens there when the system says (Linux, macOS, Windows); otherwise `ss -ltnp` on Linux, `lsof -i :PORT` on macOS or `netstat -ano` on Windows shows which one.
 - When the process is `giong dev` itself, it holds the port for the service and hands the socket down: the service must bind exactly `LISTEN` with `giong::net::TcpListener` (giong 1.5 or later, which giong-web's `serve` uses), not `std::net::TcpListener` or another runtime's listener.
-- When it is a `giong dev` of another project, or of another git worktree of this one, the message names its directory. Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
+- When it is a `giong dev` of another project, the message names its directory. (In a git worktree made with `git worktree add`, `giong dev` takes the next free port by itself when `LISTEN` comes from `.env` or `.env.example`, and `giong doctor` says nothing of the one in use.) Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
+- When the port in `LISTEN` is free, it is another one that the service binds, such as one for its metrics. `giong dev` gives a git worktree another `LISTEN` only: give each worktree a value of its own for the other port too.
+- When the message says "Permission denied", no process has the port: this user may not listen on it, as on one below 1024 without root. Set a `LISTEN` with a higher port in `.env`.
+- On Windows, "forbidden by its access permissions" (`os error 10013`) means that another process has the port on every address, or that Windows keeps it for itself: `netsh interface ipv4 show excludedportrange protocol=tcp` lists those.
 
 [All error codes](README.md)
 "#),
@@ -5399,7 +5426,8 @@ Raised by the `giong` command (giong-cli): `giong doctor` and `giong dev`. In JS
 
 ## How to fix it
 
-- Copy the line from `.env.example` into `.env` and fill in the value.
+- Without a `.env`: `giong env init` writes it from `.env.example`; then check its values.
+- With one: copy the line from `.env.example` into `.env` and fill in the value.
 - Never commit `.env`: it holds secrets. `.env.example` holds the names and safe examples.
 
 [All error codes](README.md)
@@ -5675,11 +5703,12 @@ Raised by the `giong` command (giong-cli): `giong new`, `giong ai init` and `gio
 
 ## What happened
 
-A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. The same code names a bug in giong-cli's own templates, which the message then says.
+A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. `giong db reset` says it when the SQLite file cannot be moved aside, and nothing was changed: a program is using it (in WAL mode, or on Windows, as long as it has it open), or there is no room for the copy. The same code names a bug in giong-cli's own templates, which the message then says.
 
 ## How to fix it
 
 - Check that you may write to the directory and that the disk has space, then run the command again.
+- For `giong db reset`, stop what has the file open: a service started by hand, a database viewer, a `sqlite3` shell. `giong dev` stops its own service for the reset; with `--once`, or if that takes too long, `giong dev stop` first and `giong dev` after it.
 - If the message says the templates have a bug, report it at https://github.com/giong-run/Giong/issues with the command you ran.
 
 [All error codes](README.md)
@@ -5821,12 +5850,12 @@ Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSO
 
 ## What happened
 
-`giong db` found no database to use: `giong db up` started none in this project and `DATABASE_URL` (or `REDIS_URL`) is set neither in the environment nor in `.env`, or it is set to something that is not a `postgres://`, `mysql://` or `redis://` URL.
+`giong db` found no database to use: `giong db up` started none in this project and `DATABASE_URL` (or `REDIS_URL`) is set neither in the environment nor in `.env`, or it is set to something that is not a `postgres://`, `mysql://`, `sqlite:` or `redis://` URL. `giong db reset` also says it when a `sqlite:` URL names a file that is not a SQLite database, which it leaves alone.
 
 ## How to fix it
 
 - Run `giong db up`, which writes the URL into `.env`.
-- Or set `DATABASE_URL=postgres://user:password@host:5432/db` (or `mysql://...:3306/db`).
+- Or set `DATABASE_URL=postgres://user:password@host:5432/db` (or `mysql://...:3306/db`, or `sqlite:data/app.db`).
 
 [All error codes](README.md)
 "#),
@@ -5841,7 +5870,7 @@ A file in `migrations/` was edited after it was applied: its SHA-256 checksum di
 ## How to fix it
 
 - Undo the edit (`git checkout migrations/<file>`) and put the new SQL in a new migration: `giong db new <name>`.
-- In development, `giong db reset --yes` drops the database giong started and applies every migration from the start.
+- In development, `giong db reset --yes` drops the database giong started, or moves the project's SQLite file aside, and every migration is applied from the start. A `giong dev` that runs here starts the service again by itself.
 
 [All error codes](README.md)
 "#),
@@ -5881,7 +5910,7 @@ Raised by the `giong` command (giong-cli): `giong db` migrate, status and reset.
 
 ## What happened
 
-`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not. For SQLite it needs the `sqlite3` shell.
+`giong db` runs SQL through the database's own client. For a database `giong db up` started it uses the client inside the container; for any other `DATABASE_URL` it needs `psql` or `mysql` installed here, and it is not. For SQLite it needs the `sqlite3` shell, except for `giong db reset`, which moves the file aside itself: there this code only says that the files of `migrations/` were not applied to the new one, in a project whose service does not apply them.
 
 ## How to fix it
 
@@ -5903,7 +5932,7 @@ Raised by the `giong` command (giong-cli): `giong db` migrate and status. In JSO
 ## How to fix it
 
 - Switch to the branch that has it, or restore the file.
-- In development, `giong db reset --yes` starts the database over from the files you have.
+- In development, `giong db reset --yes` starts the database over from the files you have (a SQLite file is moved aside, not deleted).
 
 [All error codes](README.md)
 "#),
@@ -5913,11 +5942,12 @@ Raised by the `giong` command (giong-cli): `giong db` reset. In JSON output: `"c
 
 ## What happened
 
-`giong db reset` drops and recreates the database, so it acts only on a database `giong db up` started in this project (listed in `.giong/db.json`), never on one given by `DATABASE_URL`, which could be shared or in production.
+`giong db reset` drops and recreates the database, so it acts only on a database `giong db up` started in this project (listed in `.giong/db.json`), never on one given by `DATABASE_URL`, which could be shared or in production. For SQLite it moves the file aside, and only one inside the project.
 
 ## How to fix it
 
 - Start the development database with `giong db up` and reset that.
+- SQLite: point `DATABASE_URL` at a file in the project, such as `sqlite:data/app.db`.
 - To empty another database, do it yourself with its own tools, deliberately.
 
 [All error codes](README.md)
@@ -6098,12 +6128,12 @@ Raised by the `giong` command (giong-cli): `giong bench`. In JSON output: `"code
 
 ## What happened
 
-`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time, or the service exited during a round. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
+`giong bench` could not measure the service: the URL is not a plain `http://` URL, its host does not resolve, nothing answers there, the service it started did not listen on the address in `LISTEN` in time or answers no HTTP/1.1 request, or the service exited during a round. A project without giong-web in which no source file reads `LISTEN`, such as a queue of jobs, is refused before it is built, unless it depends by path on a crate outside the workspace, which may read it, or `--path` names a path it answers. The message names which, with the last lines of the service's log (`.giong/bench/service.log`).
 
 ## How to fix it
 
 - Give a URL like `http://127.0.0.1:8080/`. HTTPS is not measured: start the service without `TLS_CERT` and `TLS_KEY` for the benchmark.
-- When `giong bench` starts the service, the service must listen on the address in `LISTEN` (services made by `giong new` do). Otherwise start it yourself and give its URL: `giong bench http://127.0.0.1:8080/`.
+- When `giong bench` starts the service, the service must listen on the address in `LISTEN` (services made by `giong new` do). Otherwise start it yourself and give its URL: `giong bench http://127.0.0.1:8080/`. One that listens there although no source file of the project says so is measured with `--path`: `giong bench --path /health`.
 - If the service exited, read `.giong/bench/service.log`: a missing `DATABASE_URL` (`giong env check`) or a panic is the usual cause.
 
 [All error codes](README.md)
@@ -6144,11 +6174,12 @@ Raised by the `giong` command (giong-cli): `giong bench`. In JSON output: `"code
 
 ## What happened
 
-Some requests got no answer (the connection was refused, reset or timed out) or got an error status (4xx or 5xx). Their count is in the report; latencies of answered requests are still reported, but a service that fails fast looks faster than it is. More than 1% failed is an error; fewer is a warning. When every answer has an error status (a 404 for a path the service has no route for), `giong bench` stops after the probe or the first round instead of measuring the same error through every round.
+Some requests got no answer (the connection was refused, reset or timed out) or got an error status (4xx or 5xx). Their count is in the report; latencies of answered requests are still reported, but a service that fails fast looks faster than it is. More than 1% failed is an error; fewer is a warning. Before any load, `giong bench` sends the request by itself, and stops when the service refuses it five times in a row (a 404 for a path it has no route for): the load would measure how fast it says no. Without a URL or `--path` it measures `/health`, or `/` where that does not answer with success (2xx). When neither does, this code says so, and a route that nobody named gets no request, because it may call somebody else's service. It names the GET routes to choose from with `--path` where the service's giong-mcp lists them (not on Windows).
 
 ## How to fix it
 
-- Check the path and method: `giong bench --path /health` for a route that exists, `--method POST --data '{...}'` for one that needs a body.
+- Check the path and method: `giong bench --path /health` for a route that exists (`giong routes` lists them), `--method POST --data '{...}'` for one that needs a body.
+- `giong bench` cannot call a gRPC service, which answers 415 to its requests: use a gRPC load generator, such as ghz. A project that serves with giong-grpc and has no giong-web is refused before it is built, unless `--path` names a path that answers plain HTTP.
 - Read the service's log (`.giong/bench/service.log` when `giong bench` started it): a pool too small for `--conns`, a database that is not up, or a timeout shorter than the service's work (`--timeout`).
 
 [All error codes](README.md)
@@ -6384,6 +6415,42 @@ An image reference is `[registry/]name[:tag]`: the name in lower case (letters, 
 
 [All error codes](README.md)
 "#),
+    (5077, r#"# GIONG-E5077: the service measured is a debug build
+
+Raised by the `giong` command (giong-cli): `giong bench <url>`. In JSON output: `"code": "GIONG-E5077"`.
+
+## What happened
+
+The URL is that of a service `giong dev` runs, and `giong dev` runs debug builds, because they compile faster. A debug build answers fewer requests than the release build that will serve in production, and how many fewer depends on the service: it is compiled without optimisation. The numbers are still reported, and compare with nothing but another debug build.
+
+## How to fix it
+
+- `giong bench` without a URL, in the project: it builds the service in release mode, starts it by itself and measures that.
+- Or restart the runner with `giong dev --release` and measure the URL again.
+
+[All error codes](README.md)
+"#),
+    (5078, r#"# GIONG-E5078: files are not formatted as cargo fmt writes them
+
+Raised by the `giong` command (giong-cli): `giong check`, `giong fix`. In JSON output: `"code": "GIONG-E5078"`.
+
+## What happened
+
+`cargo fmt --check` would fail: some files differ from what rustfmt writes. The CI workflow that `giong new` writes begins with that command, so the change would be refused there although it compiles. There is one finding for the whole project, with the first files' names; the JSON output has all of them under `unformatted`.
+
+It is a warning, so `giong check` still exits with 0. A project in which more than ten files and more than half of all differ is written in a style of its own, or for another rustfmt than the one here: a stable one leaves out the options in `rustfmt.toml` that need nightly. `giong fix` does not format such a project, whichever of its packages are chosen, and says so with this code. The finding of `giong check` is only a remark then, unless the project's CI, a hook or a Makefile runs `cargo fmt --check` or `rustfmt --check`.
+
+Nothing is said when rustfmt is not installed (`rustup component add rustfmt`).
+
+## How to fix it
+
+- `cargo fmt`, or `giong fix`, which formats the code after its other fixes (`giong fix --dry-run` shows what would change).
+- When most of the project differs, only `cargo fmt` formats it, best in a commit of its own. Where the CI checks the formatting, use the toolchain and the options of that check.
+- When a file outside the project differs (a module with `#[path]` can name one), only `cargo fmt` formats: `giong fix` writes nothing outside the project.
+- To keep a style of your own, put `disable_all_formatting = true` in `rustfmt.toml`: neither `giong check` nor `cargo fmt` looks at the code then. Remove `cargo fmt --check` from the CI if it is there.
+
+[All error codes](README.md)
+"#),
     (5080, r#"# GIONG-E5080: the project has changes that are not committed
 
 Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code": "GIONG-E5080"`.
@@ -6407,10 +6474,13 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 `giong fix` builds the project with `cargo clippy` (or `cargo check`) to read the compiler's and clippy's machine-applicable suggestions, and the build failed: usually because the code does not compile. The suggestions of a build that fails are guesses (an error's suggestion can turn every `//!` into `//`), so nothing was changed, the fixes of giong's own checks included. When a round of fixes made code that compiled fail to build, those fixes were taken back.
 
+As a warning, it says that the fixes were applied and the code was not formatted: `cargo fmt` could not write a file, or would also write one outside the project (a module with `#[path]` can name one), where `giong fix` writes nothing.
+
 ## How to fix it
 
 - Run `giong check` to see the first error, fix it by hand, then run `giong fix` again.
 - The message carries the first line cargo printed.
+- For the warning, run `cargo fmt` yourself: it says why it fails, and formats the files outside the project too.
 
 [All error codes](README.md)
 "#),

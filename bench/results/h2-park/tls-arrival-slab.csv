@@ -1,0 +1,25 @@
+round,driver,conns,own_pages_for,open_s,rss_open_bytes_per_conn,rss_parked_bytes_per_conn
+1,io_uring,2000,none,1.8,4790,4743
+1,io_uring,2000,protocol name,0.8,4719,4635
+1,io_uring,2000,record state,1.4,4723,4178
+1,io_uring,2000,both,0.8,4735,2535
+1,epoll,2000,none,0.8,4686,4970
+1,epoll,2000,protocol name,0.7,4714,5014
+1,epoll,2000,record state,1.2,4620,4737
+1,epoll,2000,both,0.8,4628,2431
+2,io_uring,2000,none,1.0,4737,4727
+2,io_uring,2000,protocol name,0.8,4745,4663
+2,io_uring,2000,record state,0.9,4721,4229
+2,io_uring,2000,both,0.7,4768,2505
+2,epoll,2000,none,0.8,4674,4940
+2,epoll,2000,protocol name,0.8,4624,4956
+2,epoll,2000,record state,0.8,4659,4647
+2,epoll,2000,both,0.8,4600,2533
+3,io_uring,2000,none,0.9,4780,4794
+3,io_uring,2000,protocol name,0.7,4745,4674
+3,io_uring,2000,record state,0.8,4723,4270
+3,io_uring,2000,both,0.8,4671,2396
+3,epoll,2000,none,0.8,4706,4946
+3,epoll,2000,protocol name,0.7,4643,4962
+3,epoll,2000,record state,1.6,4588,4569
+3,epoll,2000,both,0.8,4645,2597

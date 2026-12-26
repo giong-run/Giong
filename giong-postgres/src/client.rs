@@ -12,6 +12,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::connect::{self, ReadBuf, Startup, Stream};
@@ -63,6 +64,8 @@ pub(crate) struct Statement {
     /// It failed in a batch because it writes (`25006`): it is sent on its
     /// own from then on.
     writes: Cell<bool>,
+    /// It calls `set_config`.
+    sets: bool,
 }
 
 impl Drop for Statement {
@@ -97,6 +100,47 @@ fn abandoned() -> Error {
     )
 }
 
+/// The error for a statement that went out in one request with an earlier
+/// one of its transaction that failed: the server skipped it, where it would
+/// have refused it with this SQLSTATE in a request of its own.
+#[cold]
+#[inline(never)]
+fn skipped() -> Error {
+    Error::with_sqlstate(
+        "25P02",
+        "a statement sent just before this one failed, and with it the transaction, so the \
+         server skipped this one. Drop the transaction (which rolls it back) and run it again \
+         from the start",
+    )
+}
+
+/// Why the pool's reset of a session ([`RESET`], or [`GUARD`] ahead of it)
+/// closed its connection, with everything sent behind it.
+#[cold]
+#[inline(never)]
+fn reset_failed(e: &Error) -> Error {
+    let ran = match e.db() {
+        // `exit_on_error`: the session ended with the error.
+        Some(db) if db.severity() != "ERROR" => "nothing sent on it after that ran",
+        _ => {
+            "it had not begun yet, so what was sent on it after that may have run in the \
+             session of the task before"
+        }
+    };
+    // The server's words alone: a note on `Config::statement_timeout` would be
+    // wrong, since the reset has a limit of its own.
+    let why = e.db().map_or_else(|| e.what(), ToString::to_string);
+    Error::closed(format!(
+        "resetting the session of a connection that went back to the pool failed, so it was \
+         closed rather than reused, and {ran}: {why}"
+    ))
+}
+
+/// The error of a connection that the server closed, and said why.
+fn server_closed(db: DbError) -> Error {
+    Error::with_db(ErrorKind::Closed, "the server closed the connection", db)
+}
+
 /// Why a shared connection was closed under its statements.
 const LEFT_OPEN: &str = "a statement sent through the pool's shared methods (Pool::batch_execute) \
      left a transaction open on a connection other tasks share, so the connection was closed and \
@@ -106,11 +150,39 @@ const LEFT_OPEN: &str = "a statement sent through the pool's shared methods (Poo
 /// What a pool sends when a connection taken with `get()` comes back, so
 /// that the next task finds a clean session: `DISCARD ALL` without
 /// `DEALLOCATE ALL` (which would also drop the statement cache) and without
-/// `DISCARD PLANS` (plans are not session state). `RESET ALL` returns the
-/// settings sent when connecting (`statement_timeout`, `Config::param`) to
-/// those values, not to the server's defaults.
-const RESET: &str = "SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; UNLISTEN *; \
-     SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+/// `DISCARD PLANS` (plans are not session state).
+///
+/// Statements are sent behind it before its answer is there, and an error
+/// would undo all of it, so an error in it ends the session
+/// (`exit_on_error`): the server then runs nothing that comes after it. That
+/// comes first, since what stops this one setting, a few microseconds long,
+/// is an error like others (see [`GUARD`]). The reset has a statement timeout
+/// of its own: what the last task left behind can take longer to drop than a
+/// statement of the application may run. [`RESET_ALL`] follows, in the same
+/// request.
+const RESET: &str = "SET exit_on_error = on; SET statement_timeout = '30s'; \
+     SET SESSION AUTHORIZATION DEFAULT; CLOSE ALL; UNLISTEN *; \
+     SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
+/// Goes ahead of [`RESET`], in a request of its own, when the task has changed
+/// a setting: its role and its settings go back. A cancel request that comes
+/// just as the server begins, or a statement timeout of a millisecond that
+/// the task left, stops this one only, and the reset still runs; otherwise
+/// the reset would be undone, and what is sent behind it would run with the
+/// role and the settings of the task before.
+///
+/// It leaves nothing set: behind PgBouncer in transaction mode, the next
+/// request may go to another server process, and somebody else's to this one.
+const GUARD: &str = "SET exit_on_error = on; SET SESSION AUTHORIZATION DEFAULT; RESET ALL";
+
+/// The end of the pool's reset: the settings go back to what was sent when
+/// connecting (`statement_timeout`, `Config::param`), not to the server's
+/// defaults. Last, because it takes back the two settings of [`RESET`] too.
+const RESET_ALL: &str = "RESET ALL";
+
+/// How long the server has to say why it takes no more, which it has mostly
+/// said before.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// The prefix of the names of the statements this crate prepares, chosen to
 /// stay clear of names an application would give its own.
@@ -135,6 +207,8 @@ struct Conn {
     /// Requests sent since the connection opened: a pool compares the count
     /// before and after lending it, to know whether it was used.
     requests: Cell<u64>,
+    /// `requests` when the last [`roll_back`](Client::roll_back) was sent.
+    rolled_back: Cell<u64>,
     /// How many `ReadyForQuery` the server has sent (for [`Gather`]).
     answered: Cell<u64>,
     /// While a pool lends the connection to one task: the flag its cancel
@@ -147,8 +221,22 @@ struct Conn {
     /// A statement ran SQL-level `PREPARE`, whose prepared statement outlives
     /// the task that made it.
     user_prepared: Cell<bool>,
+    /// A statement changed a setting since the last reset, with `SET` or by
+    /// calling `set_config`, or may have, as a `DO` or a `CALL`: the pool then
+    /// takes more care that no statement of another task runs under it
+    /// ([`GUARD`]).
+    has_set: Cell<bool>,
     /// The state of the [`Transaction`] open on this connection.
     tx: Cell<Tx>,
+    /// How many transactions have begun: the number of the newest one.
+    tx_number: Cell<u64>,
+    /// Why the server ended the session, when it said so in the answer to a
+    /// request (a `FATAL` error): what was sent behind that one has no other
+    /// answer.
+    ended: Cell<Option<Error>>,
+    /// Why nothing can be written any more, until the reader is done
+    /// ([`unwritable`](Self::unwritable)).
+    unwritten: Cell<Option<Error>>,
     /// The notifications received, kept for a `Listener`;
     /// `None` on other connections, which throw them away.
     #[cfg(feature = "listen")]
@@ -172,8 +260,8 @@ enum Tx {
     None,
     /// `BEGIN` was sent and is not answered yet ([`State::begin`]). If it
     /// fails, the server runs what comes after the next `Sync` outside the
-    /// transaction, and keeps it: so one request may share the `Sync` that
-    /// ends `BEGIN`, and nothing else is sent until the answer comes.
+    /// transaction, and keeps it: so only what shares the `Sync` that ends
+    /// `BEGIN` is sent until the answer comes.
     Opening,
     Open,
     /// `BEGIN` failed ([`State::refused`]): no transaction is open, so
@@ -205,9 +293,12 @@ struct State {
     /// the batch it grew into.
     batch: Option<OpenBatch>,
     /// How many slots of `queue` are a batch's guard or end, or a `BEGIN`
-    /// with a request behind it: the rest are answered with a
-    /// `ReadyForQuery` each.
+    /// or a statement with others behind it that end with the same `Sync`:
+    /// the rest are answered with a `ReadyForQuery` each.
     extra: usize,
+    /// How many of those are statements with others behind them
+    /// ([`Role::First`]).
+    firsts: usize,
     /// The `BEGIN` of the newest [`Transaction`], until it is answered.
     begin: Option<Rc<Slot>>,
     /// Where the `Flush` after `BEGIN` starts in `out`, until it is written
@@ -231,6 +322,9 @@ struct OpenBatch {
     start: usize,
     /// How many statements it holds.
     members: usize,
+    /// It is not a batch of reads, but the statements that go out with the
+    /// `BEGIN` of their transaction (see [`Conn::enqueue_beside`]).
+    tx: bool,
 }
 
 /// The most statements in one batch.
@@ -316,17 +410,35 @@ struct Slot {
     kind: Kind,
     /// Sent while the connection was shared.
     shared: bool,
-    /// The pool's session reset: if it fails, the session is in an unknown
-    /// state, so the connection is closed rather than reused.
-    close_on_error: bool,
+    purpose: Purpose,
     /// A statement of an open transaction: giving it up before its answer
     /// marks the transaction [`Tx::Abandoned`].
-    in_tx: Option<Weak<Conn>>,
+    in_tx: Option<InTx>,
     /// Its part in a batch, or in the start of a transaction: it ends with
     /// its own `CommandComplete` or error, or (the batch's end) with the
     /// `ReadyForQuery`.
     batch: Cell<Role>,
     inner: RefCell<SlotInner>,
+}
+
+/// What a request is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Purpose {
+    /// A task's own ends.
+    Task,
+    /// To guard the pool's reset of a session ([`GUARD`]).
+    Guard,
+    /// The pool's reset of a session: if it fails, the session is in an
+    /// unknown state, so the connection is closed rather than reused.
+    Reset,
+}
+
+/// The transaction that a request was sent in.
+struct InTx {
+    conn: Weak<Conn>,
+    /// Which one ([`Conn::tx_number`]): a `CopyOut` may be dropped after its
+    /// transaction, when the next one is open.
+    number: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -343,6 +455,9 @@ enum Role {
     /// `Sync` that ends both: the transaction's first statement, or a
     /// `Sync` sent on its own ([`Conn::sync_begin`]).
     Begin,
+    /// A statement between a `BEGIN` and the last one that ends with the
+    /// same `Sync`: it ends with its own answer.
+    First,
 }
 
 enum Kind {
@@ -430,11 +545,11 @@ enum Response {
 }
 
 impl Slot {
-    fn new(kind: Kind, shared: bool, close_on_error: bool, in_tx: Option<Weak<Conn>>) -> Rc<Self> {
+    fn new(kind: Kind, shared: bool, purpose: Purpose, in_tx: Option<InTx>) -> Rc<Self> {
         Rc::new(Slot {
             kind,
             shared,
-            close_on_error,
+            purpose,
             in_tx,
             batch: Cell::new(Role::Alone),
             inner: RefCell::default(),
@@ -494,7 +609,8 @@ impl Drop for Wait {
 #[cold]
 #[inline(never)]
 fn abandon_tx(slot: &Slot) {
-    if let Some(conn) = slot.in_tx.as_ref().and_then(Weak::upgrade) {
+    let Some(tx) = &slot.in_tx else { return };
+    if let Some(conn) = tx.conn.upgrade().filter(|c| c.tx_number.get() == tx.number) {
         conn.abandon_tx();
     }
 }
@@ -595,11 +711,16 @@ impl Client {
             shared: Cell::new(false),
             idle_wakers: RefCell::new(Vec::new()),
             requests: Cell::new(0),
+            rolled_back: Cell::new(0),
             answered: Cell::new(0),
             lease: RefCell::new(None),
             retire: Cell::new(false),
             user_prepared: Cell::new(false),
+            has_set: Cell::new(false),
             tx: Cell::new(Tx::None),
+            tx_number: Cell::new(0),
+            ended: Cell::new(None),
+            unwritten: Cell::new(None),
             #[cfg(feature = "listen")]
             inbox: RefCell::new(None),
             #[cfg(feature = "copy")]
@@ -613,6 +734,7 @@ impl Client {
                 writer: None,
                 queue: VecDeque::new(),
                 extra: 0,
+                firsts: 0,
                 begin: None,
                 flush_at: None,
                 refused: None,
@@ -655,8 +777,7 @@ impl Client {
     ///
     /// Not cancel safe: if the future is dropped, the statement may still run
     /// on the server, and what it changes stays; the connection stays usable.
-    /// Inside a [`Transaction`], a later [`commit`](Transaction::commit)
-    /// commits it.
+    /// A [`Transaction`] can then no longer be committed (see there).
     pub async fn query(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
         let (set, _) = self.run(sql, params, false, Store::global()).await?;
         Ok(set.into_rows())
@@ -789,6 +910,7 @@ impl Client {
     /// on the server, and what they change stays.
     pub async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        self.conn.look_for_set_config(sql);
         let unsent = Unsent(&self.conn);
         self.conn.begun().await;
         unsent.over();
@@ -806,11 +928,13 @@ impl Client {
     ///
     /// `BEGIN` is sent at once, so `now()` in the transaction is the time of
     /// this call, but its answer is not waited for: the first statement
-    /// travels right behind it, which saves a round trip. If `BEGIN` fails
-    /// (the connection was lost, or a cancel request stopped it), the first
-    /// statement does not run and fails with that error, as do every later
-    /// one and [`commit`](Transaction::commit). This call itself fails only
-    /// when the connection is already known to be closed.
+    /// travels right behind it, which saves a round trip. Statements sent at
+    /// the same moment as the first one go with it, if they were prepared
+    /// before. If `BEGIN` fails (the connection was lost, or a cancel request
+    /// stopped it), the first statement does not run and fails with that
+    /// error, as do every later one and [`commit`](Transaction::commit). This
+    /// call itself fails only when the connection is already known to be
+    /// closed.
     ///
     /// ```no_run
     /// # async fn f(client: &mut giong_postgres::Client) -> Result<(), giong_postgres::Error> {
@@ -869,10 +993,12 @@ impl Client {
         self.conn.stream.idle();
     }
 
-    /// How many requests have been sent and not answered yet.
+    /// How many requests have been sent and not answered yet: statements,
+    /// for the most part. Those that go out together count one by one; the
+    /// `BEGIN` of a [`Transaction`] counts until its first statement is sent.
     pub fn in_flight(&self) -> usize {
         let st = self.conn.state.borrow();
-        st.queue.len() - st.extra + st.held.len()
+        st.queue.len() - st.extra + st.firsts + st.held.len()
     }
 
     /// How long the oldest unanswered request has been waiting for its
@@ -936,27 +1062,38 @@ impl Client {
         self.conn.retire.get()
     }
 
-    /// Queues the pool's session reset ([`RESET`]), and `DEALLOCATE ALL` if a
-    /// statement ran SQL-level `PREPARE` (the statement cache is emptied with
-    /// it). Nobody waits for the result; if it fails, the connection is
-    /// closed.
-    pub(crate) fn reset_session(&self) {
+    /// Queues the pool's session reset ([`RESET`]), behind [`GUARD`] if a
+    /// setting was changed, and with `DEALLOCATE ALL` if a statement ran
+    /// SQL-level `PREPARE` (the statement cache is emptied with it). Nobody
+    /// waits for the result; if it fails, the connection is closed, and what
+    /// was sent behind it does not run, but for an error in the first
+    /// microseconds.
+    ///
+    /// `given_up`: a statement of the task's is not answered yet, and has not
+    /// said what it was.
+    pub(crate) fn reset_session(&self, given_up: bool) {
         // The pool rolled back what was open: a `Transaction` that was
         // leaked instead of dropped ends here.
         self.conn.tx.set(Tx::None);
-        let deallocate = self.conn.user_prepared.replace(false);
-        let sql = if deallocate {
+        if self.conn.has_set.replace(false) || given_up {
+            if let Ok(slot) = self.conn.enqueue_with(Kind::Simple, Purpose::Guard, |out| {
+                protocol::query(out, GUARD)
+            }) {
+                slot.inner.borrow_mut().abandoned = true;
+            }
+        }
+        let deallocate = if self.conn.user_prepared.replace(false) {
             let mut st = self.conn.state.borrow_mut();
             st.cache.clear();
             st.read_only_prepared = false;
-            format!("{RESET}; DEALLOCATE ALL")
+            "; DEALLOCATE ALL"
         } else {
-            RESET.to_owned()
+            ""
         };
-        if let Ok(slot) = self
-            .conn
-            .enqueue_with(Kind::Simple, true, |out| protocol::query(out, &sql))
-        {
+        let sql = format!("{RESET}{deallocate}; {RESET_ALL}");
+        if let Ok(slot) = self.conn.enqueue_with(Kind::Simple, Purpose::Reset, |out| {
+            protocol::query(out, &sql)
+        }) {
             slot.inner.borrow_mut().abandoned = true;
         }
     }
@@ -970,7 +1107,14 @@ impl Client {
             .enqueue(Kind::Simple, |out| protocol::query(out, "ROLLBACK"))
         {
             slot.inner.borrow_mut().abandoned = true;
+            self.conn.rolled_back.set(self.conn.requests.get());
         }
+    }
+
+    /// Whether a [`roll_back`](Self::roll_back) is the last request sent.
+    pub(crate) fn is_rolled_back(&self) -> bool {
+        let at = self.conn.rolled_back.get();
+        at > 0 && at == self.conn.requests.get()
     }
 
     #[cfg_attr(not(feature = "allocator-api"), allow(unused_variables))]
@@ -1039,9 +1183,6 @@ impl Client {
                 params.len()
             )));
         }
-        if self.conn.waits_for_begin() {
-            self.conn.begin_answered().await;
-        }
         let cached = stmt.conn.is_none();
         let encode = |out: &mut Vec<u8>| {
             protocol::bind(
@@ -1058,6 +1199,12 @@ impl Client {
             protocol::execute(out)
         };
         let kind = Kind::Execute { stmt: stmt.clone() };
+        if self.conn.waits_for_begin() {
+            if cached && self.conn.goes_beside(sql) {
+                return self.conn.enqueue_beside(kind, encode);
+            }
+            self.conn.begin_answered().await;
+        }
         let slot = if batch
             && cached
             && !stmt.writes.get()
@@ -1130,18 +1277,21 @@ impl Conn {
         kind: Kind,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<Rc<Slot>, Error> {
-        self.enqueue_with(kind, false, encode)
+        self.enqueue_with(kind, Purpose::Task, encode)
     }
 
     /// The link a request sent in the open transaction keeps, or the error
     /// if the transaction can no longer be committed, or never began.
     #[cold]
     #[inline(never)]
-    fn in_tx(&self, st: &State) -> Result<Weak<Conn>, Error> {
+    fn in_tx(&self, st: &State) -> Result<InTx, Error> {
         match (self.tx.get(), &st.refused) {
             (Tx::Abandoned, _) => Err(abandoned()),
             (Tx::Refused, Some(e)) => Err(e.clone()),
-            _ => Ok(self.weak.clone()),
+            _ => Ok(InTx {
+                conn: self.weak.clone(),
+                number: self.tx_number.get(),
+            }),
         }
     }
 
@@ -1167,6 +1317,7 @@ impl Conn {
         st.begin = Some(slot);
         st.refused = None;
         self.tx.set(Tx::Opening);
+        self.tx_number.set(self.tx_number.get() + 1);
         Ok(())
     }
 
@@ -1178,7 +1329,7 @@ impl Conn {
         st.take_flush();
         protocol::sync(&mut st.out);
         st.extra += 1; // The BEGIN: the slot queued here has the answer.
-        let sync = Slot::new(Kind::Simple, false, false, None);
+        let sync = Slot::new(Kind::Simple, false, Purpose::Task, None);
         sync.inner.borrow_mut().abandoned = true;
         st.queue.push_back(sync);
         if let Some(w) = st.writer.take() {
@@ -1223,7 +1374,7 @@ impl Conn {
     fn enqueue_with(
         &self,
         kind: Kind,
-        close_on_error: bool,
+        purpose: Purpose,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<Rc<Slot>, Error> {
         let mut st = self.state.borrow_mut();
@@ -1261,8 +1412,15 @@ impl Conn {
         }
         if joins_begin {
             st.extra += 1; // The BEGIN: this request has the answer of both.
+            if matches!(kind, Kind::Execute { .. }) {
+                st.batch = Some(OpenBatch {
+                    start,
+                    members: 1,
+                    tx: true,
+                });
+            }
         }
-        let slot = Slot::new(kind, self.shared.get(), close_on_error, in_tx);
+        let slot = Slot::new(kind, self.shared.get(), purpose, in_tx);
         self.requests.set(self.requests.get() + 1);
         if st.queue.is_empty() {
             self.head_since.set(Some(giong::time::Instant::now()));
@@ -1290,7 +1448,8 @@ impl Conn {
         if let Some(e) = &st.broken {
             return Err(e.clone());
         }
-        let joins = st.batch.as_ref().is_some_and(|b| b.members < BATCH_MAX);
+        let joins = |b: &OpenBatch| !b.tx && b.members < BATCH_MAX;
+        let joins = st.batch.as_ref().is_some_and(joins);
         if !joins {
             let start = st.out.len();
             if let Err(e) = encode(&mut st.out) {
@@ -1298,8 +1457,12 @@ impl Conn {
                 return Err(e);
             }
             protocol::sync(&mut st.out);
-            st.batch = Some(OpenBatch { start, members: 1 });
-            return Ok(self.queue_slot(&mut st, Slot::new(kind, true, false, None)));
+            st.batch = Some(OpenBatch {
+                start,
+                members: 1,
+                tx: false,
+            });
+            return Ok(self.queue_slot(&mut st, Slot::new(kind, true, Purpose::Task, None)));
         }
         // Encoded apart first: a value that cannot be encoded leaves the
         // batch as it was.
@@ -1318,7 +1481,7 @@ impl Conn {
             st.out.splice(start..start, guard);
             let first = st.queue.pop_back().expect("the batch's first statement");
             first.batch.set(Role::Member);
-            let guard = Slot::new(Kind::Simple, true, false, None);
+            let guard = Slot::new(Kind::Simple, true, Purpose::Task, None);
             guard.batch.set(Role::Guard);
             st.extra += 2; // The guard, and the end queued below.
             guard.inner.borrow_mut().abandoned = true;
@@ -1331,14 +1494,71 @@ impl Conn {
         st.batch.as_mut().expect("joins").members += 1;
         st.out.extend_from_slice(&messages);
         protocol::sync(&mut st.out);
-        let slot = Slot::new(kind, true, false, None);
+        let slot = Slot::new(kind, true, Purpose::Task, None);
         slot.batch.set(Role::Member);
         st.queue.push_back(slot.clone());
-        let end = Slot::new(Kind::Simple, true, false, None);
+        let end = Slot::new(Kind::Simple, true, Purpose::Task, None);
         end.batch.set(Role::End);
         end.inner.borrow_mut().abandoned = true;
         self.queue_slot(&mut st, end);
         Ok(slot)
+    }
+
+    /// Whether a statement of a transaction may go in the request that
+    /// carries its `BEGIN` and first statement, instead of waiting for the
+    /// answer: that request is not written yet, and nothing is overtaken
+    /// that waits.
+    ///
+    /// If a statement before it in the request fails, the server skips it.
+    /// In a request of its own it would be refused then, unless it takes the
+    /// transaction back to a savepoint: those go in requests of their own.
+    /// And after a first statement that ended the transaction by hand, the
+    /// request would be one transaction up to its `Sync`: a later failure
+    /// would undo what had its answer already.
+    #[cold]
+    #[inline(never)]
+    fn goes_beside(&self, sql: &str) -> bool {
+        let st = self.state.borrow();
+        let room = |b: &OpenBatch| b.tx && b.members < BATCH_MAX;
+        let nobody_waits = |b: &Rc<Slot>| b.inner.borrow().wakers.first.is_none();
+        // What joined is no such statement: only the first can be.
+        let ended = |s: &Rc<Slot>| match &s.kind {
+            Kind::Execute { stmt } => crate::pool::ends_transaction(&stmt.sql),
+            _ => false,
+        };
+        st.batch.as_ref().is_some_and(room)
+            && st.begin.as_ref().is_some_and(nobody_waits)
+            && !crate::pool::controls_transaction(sql)
+            && !st.queue.back().is_some_and(ended)
+    }
+
+    /// Adds a statement to the request that carries its transaction's
+    /// `BEGIN` ([`goes_beside`](Self::goes_beside)): if `BEGIN` fails, the
+    /// server skips it too.
+    #[cold]
+    #[inline(never)]
+    fn enqueue_beside(
+        &self,
+        kind: Kind,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+    ) -> Result<Rc<Slot>, Error> {
+        let mut st = self.state.borrow_mut();
+        let in_tx = self.in_tx(&st)?;
+        let mut messages = Vec::new();
+        encode(&mut messages)?;
+        let sync_at = st.out.len() - SYNC_LEN;
+        st.out.truncate(sync_at);
+        // The answers so far are not held back until this one is there.
+        protocol::flush(&mut st.out);
+        st.out.extend_from_slice(&messages);
+        protocol::sync(&mut st.out);
+        st.batch.as_mut().expect("it has room").members += 1;
+        let before = st.queue.back().expect("the statement before it");
+        before.batch.set(Role::First);
+        st.extra += 1;
+        st.firsts += 1;
+        let slot = Slot::new(kind, self.shared.get(), Purpose::Task, Some(in_tx));
+        Ok(self.queue_slot(&mut st, slot))
     }
 
     /// Queues `slot` behind the requests in flight and wakes the writer.
@@ -1399,12 +1619,17 @@ impl Conn {
                 }
                 return self.prepare(sql).await;
             };
+            let same_tx = self.tx.get() != Tx::None
+                && matches!(&slot.in_tx, Some(tx) if tx.number == self.tx_number.get());
             match (Wait { slot }).await {
                 Ok(Response::Statement(stmt)) => return Ok(stmt),
                 Ok(_) => unreachable!("a prepare slot ends with a statement"),
-                // The task that sent this prepare tries another name (see
-                // `prepare`); look in the cache again.
-                Err(e) if again && e.server_code() == Some("42P05") => again = false,
+                // Look in the cache again: the task that sent this prepare
+                // tries another name (see `prepare`), or the error is about
+                // the session as it was then, in a transaction that is over
+                // or before the pool's reset. Passed on in a transaction, it
+                // would not stop the commit: the server knows of no error.
+                Err(_) if again && !same_tx => again = false,
                 Err(e) => return Err(e),
             }
         }
@@ -1470,6 +1695,7 @@ impl Conn {
                 w.wake();
             }
             st.extra = 0;
+            st.firsts = 0;
             st.begin = None;
             st.flush_at = None;
             st.read_only_prepared = false;
@@ -1494,6 +1720,42 @@ impl Conn {
             w.wake();
         }
         self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// [`fail`](Self::fail) for a connection that cannot be read or written
+    /// any more: with the server's reason instead of `err`, if it gave one.
+    fn gone(&self, err: Error) {
+        self.fail(self.ended.take().unwrap_or(err));
+    }
+
+    /// Ends a connection that takes no more, for the reason `err`: most
+    /// often the server ended the session, and what it said last waits to be
+    /// read. So the reader ends it, when it has read all, unless that takes
+    /// longer than [`LAST_WORDS`].
+    async fn unwritable(&self, err: Error) {
+        self.unwritten.set(Some(err));
+        self.stream.shutdown(Shutdown::Write);
+        let over = poll_fn(|cx| {
+            let mut st = self.state.borrow_mut();
+            if st.broken.is_some() {
+                return Poll::Ready(());
+            }
+            st.writer = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        if giong::time::timeout(LAST_WORDS, over).await.is_err() {
+            if let Some(err) = self.unwritten.take() {
+                self.gone(err);
+            }
+        }
+    }
+
+    /// Looks whether `sql`, sent as a simple query, calls `set_config`: only
+    /// for a pool, which asks when the connection comes back to it.
+    fn look_for_set_config(&self, sql: &str) {
+        if self.lease.borrow().is_some() && crate::pool::calls_set_config(sql) {
+            self.has_set.set(true);
+        }
     }
 
     fn wake_idle(&self) {
@@ -1581,8 +1843,7 @@ impl Conn {
     }
 
     /// Requests sent (or queued to be) that the server has not answered,
-    /// not counting a batch's guard and end, nor a `BEGIN` with a request
-    /// behind it.
+    /// not counting those in [`State::extra`].
     #[inline]
     fn owed(&self) -> usize {
         let st = self.state.borrow();
@@ -1621,23 +1882,20 @@ impl Conn {
                 // A FATAL error outside any request: the server is closing
                 // the connection (an administrator's command, a shutdown).
                 let db = DbError::parse(fields)?;
-                return Err(Error::with_db(
-                    ErrorKind::Closed,
-                    "the server closed the connection",
-                    db,
-                ));
+                return Err(server_closed(db));
             }
             _ => {}
         }
         let slot = loop {
             let slot = self.front()?;
-            if slot.batch.get() != Role::Alone
-                && matches!(
+            let role = slot.batch.get();
+            if role != Role::Alone
+                && (matches!(
                     msg,
                     Backend::CommandComplete(_)
                         | Backend::ErrorResponse(_)
                         | Backend::ReadyForQuery(_)
-                )
+                ) || role == Role::First && matches!(msg, Backend::EmptyQueryResponse))
             {
                 if self.handle_batched(slot, &msg)? {
                     // A skipped statement's slot is done; the message is
@@ -1678,15 +1936,19 @@ impl Conn {
                 }
                 _ => {}
             },
-            Backend::CommandComplete(tag) => {
-                if tag == "PREPARE" {
-                    self.user_prepared.set(true);
-                }
-                inner.tag = Some(Tag::of(tag));
-            }
+            Backend::CommandComplete(tag) => self.command_complete(&mut inner, tag, slot.purpose),
             Backend::ErrorResponse(fields) => {
                 if inner.error.is_none() {
                     inner.error = Some(self.db_error(fields, true)?);
+                }
+                if let Some(e) = inner.error.as_ref().filter(|e| match slot.purpose {
+                    Purpose::Task => false,
+                    // The reset follows, unless the session ended.
+                    Purpose::Guard => e.db().is_some_and(|db| db.severity() != "ERROR"),
+                    Purpose::Reset => true,
+                }) {
+                    // The session ended with it: no `ReadyForQuery` comes.
+                    return Err(reset_failed(e));
                 }
             }
             #[cfg(not(feature = "copy"))]
@@ -1719,13 +1981,12 @@ impl Conn {
                 if left_open {
                     inner.error = Some(Error::closed(LEFT_OPEN));
                 }
-                let reset_failed = match &inner.error {
-                    Some(e) if slot.close_on_error => Some(Error::closed(format!(
-                        "resetting the session of a connection that went back to the pool \
-                         failed, so it was closed rather than reused: {e}"
-                    ))),
-                    _ => None,
-                };
+                // An error too large to read, which was skipped.
+                let failed = inner
+                    .error
+                    .as_ref()
+                    .filter(|_| slot.purpose == Purpose::Reset);
+                let failed = failed.map(reset_failed);
                 inner.status = status;
                 drop(inner);
                 let idle = {
@@ -1742,7 +2003,7 @@ impl Conn {
                     // Closing the connection makes the server roll back.
                     return Err(Error::closed(LEFT_OPEN));
                 }
-                if let Some(e) = reset_failed {
+                if let Some(e) = failed {
                     return Err(e);
                 }
                 if idle {
@@ -1759,11 +2020,25 @@ impl Conn {
         Ok(())
     }
 
+    fn command_complete(&self, inner: &mut SlotInner, tag: &str, purpose: Purpose) {
+        match tag {
+            "PREPARE" => self.user_prepared.set(true),
+            // Not the pool's own. The code of a block or a procedure may have
+            // a `SET` in it, which the server does not tell.
+            "SET" | "DO" | "CALL" if purpose == Purpose::Task => self.has_set.set(true),
+            _ => {}
+        }
+        inner.tag = Some(Tag::of(tag));
+    }
+
     /// The request's error from an `ErrorResponse`.
     fn db_error(&self, fields: &[u8], may_retire: bool) -> Result<Error, Error> {
         let db = DbError::parse(fields)?;
         if may_retire && db.code() == "25006" && self.on_standby() {
             self.retire.set(true);
+        }
+        if matches!(db.severity(), "FATAL" | "PANIC") {
+            self.ended.set(Some(server_closed(db.clone())));
         }
         // Only a note: the message is translated on servers whose
         // lc_messages is not English, and then there is none.
@@ -1787,8 +2062,10 @@ impl Conn {
     ///
     /// Returns whether the message is still to be handled, by the next slot.
     fn handle_batched(&self, slot: Rc<Slot>, msg: &Backend<'_>) -> Result<bool, Error> {
-        if slot.batch.get() == Role::Begin {
-            return self.handle_begin(&slot, msg);
+        match slot.batch.get() {
+            Role::Begin => return self.handle_begin(&slot, msg),
+            Role::First => return self.handle_first(&slot, msg),
+            _ => {}
         }
         let mut inner = slot.inner.borrow_mut();
         match *msg {
@@ -1935,8 +2212,55 @@ impl Conn {
         Ok(!handled)
     }
 
+    /// The end of a statement that went out with its transaction's `BEGIN`
+    /// and has others behind it. Returns whether the message is still to be
+    /// handled, by the next slot.
+    fn handle_first(&self, slot: &Rc<Slot>, msg: &Backend<'_>) -> Result<bool, Error> {
+        let mut inner = slot.inner.borrow_mut();
+        // What the next one fails with: the server skips it if this failed.
+        let mut next_error = None;
+        match *msg {
+            Backend::CommandComplete(tag) => self.command_complete(&mut inner, tag, slot.purpose),
+            Backend::ErrorResponse(fields) => {
+                let e = self.db_error(fields, true)?;
+                let ends = e.db().is_some_and(|db| db.severity() != "ERROR");
+                inner.error.get_or_insert(e);
+                if ends {
+                    // The connection closes, which ends them all.
+                    return Ok(false);
+                }
+                next_error = Some(skipped());
+            }
+            // It was skipped itself, and has the error (or its own was too
+            // large to read).
+            Backend::ReadyForQuery(_) => match &inner.error {
+                Some(e) => next_error = Some(e.clone()),
+                None => return Err(Error::protocol("the server did not answer a statement")),
+            },
+            // There was no statement to run.
+            _ => {}
+        }
+        // In an open transaction, or in one that has failed.
+        inner.status = if next_error.is_some() { b'E' } else { b'T' };
+        drop(inner);
+        let mut st = self.state.borrow_mut();
+        st.queue.pop_front();
+        st.extra -= 1;
+        st.firsts -= 1;
+        self.head_since.set(Some(giong::time::Instant::now()));
+        if let (Some(e), Some(next)) = (next_error, st.queue.front()) {
+            next.inner.borrow_mut().error = Some(e);
+        }
+        drop(st);
+        self.complete(slot);
+        Ok(matches!(msg, Backend::ReadyForQuery(_)))
+    }
+
     /// Works out a finished request's outcome and wakes whoever waits.
     fn complete(&self, slot: &Rc<Slot>) {
+        if matches!(&slot.kind, Kind::Execute { stmt } if stmt.sets) {
+            self.has_set.set(true);
+        }
         let mut inner = slot.inner.borrow_mut();
         let error = inner.error.take();
         let outcome = match &slot.kind {
@@ -1952,6 +2276,7 @@ impl Conn {
                             conn: (!*cached).then(|| self.weak.clone()),
                             closed: Cell::new(false),
                             writes: Cell::new(false),
+                            sets: crate::pool::calls_set_config(sql),
                         })),
                         None => Err(Error::protocol("the server did not describe the statement")),
                     },
@@ -2275,7 +2600,7 @@ async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
     let gather_answers = conn.config.gather_answers;
     let err = loop {
         if let Err(e) = conn.process(&mut buf) {
-            break e;
+            return conn.fail(e);
         }
         if gather_answers {
             gathering.judge(conn.answered.get());
@@ -2305,7 +2630,8 @@ async fn read_loop(conn: Rc<Conn>, mut buf: ReadBuf) {
             Err(e) => break Error::io(ErrorKind::Closed, "reading from the server failed", e),
         }
     };
-    conn.fail(err);
+    // What the writer met came first.
+    conn.gone(conn.unwritten.take().unwrap_or(err));
 }
 
 async fn write_loop(conn: Rc<Conn>) {
@@ -2342,12 +2668,8 @@ async fn write_loop(conn: Rc<Conn>) {
         let Some(data) = next else { break };
         let (written, mut data) = conn.stream.write_all(data).await;
         if let Err(e) = written {
-            conn.fail(Error::io(
-                ErrorKind::Closed,
-                "writing to the server failed",
-                e,
-            ));
-            return;
+            let e = Error::io(ErrorKind::Closed, "writing to the server failed", e);
+            return Box::pin(conn.unwritable(e)).await;
         }
         data.clear();
         spare = data;

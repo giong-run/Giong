@@ -126,6 +126,14 @@ fn git_folder(dir: &Path) -> Option<PathBuf> {
     Some(text.strip_prefix("gitdir:")?.trim().into())
 }
 
+/// Whether `dir` is in a checkout made with `git worktree add`, at its top or
+/// below.
+pub fn in_linked_worktree(dir: &Path) -> bool {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .is_some_and(linked_worktree)
+}
+
 /// Whether a file is not watched: an editor's swap or backup file, a SQLite
 /// database, or a path git ignores (but `.env`).
 fn skips_file(name: &str, rel: Option<&Path>, ignore: &Ignore) -> bool {
@@ -324,7 +332,7 @@ impl Ignore {
 
 /// Matches `text` against a gitignore glob: `*` and `?` stop at `/`, `**`
 /// as a whole component crosses any number of them.
-fn glob(p: &[u8], t: &[u8]) -> bool {
+pub(crate) fn glob(p: &[u8], t: &[u8]) -> bool {
     match p.first() {
         None => t.is_empty(),
         Some(b'*') if p.get(1) == Some(&b'*') => {

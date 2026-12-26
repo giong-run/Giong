@@ -4,7 +4,7 @@
 //! connection settles every statement without panicking or hanging.
 
 use std::future::{poll_fn, Future};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
@@ -157,9 +157,9 @@ pub(crate) mod flags {
     /// A fourth statement whose future is dropped while it is being prepared.
     pub const DROPPED: u8 = 8;
     /// A transaction: `BEGIN`, a statement, `COMMIT`. With [`COPY_DROPPED`]:
-    /// one whose first two requests are sent at once, given up, and one whose
-    /// `BEGIN` is answered before its first statement, ended by
-    /// `commit_after`.
+    /// one whose first two statements and a simple query are sent at once,
+    /// given up, and one whose `BEGIN` is answered before its first
+    /// statement, ended by `commit_after`.
     pub const TRANSACTION: u8 = 16;
     /// `COPY ... FROM STDIN` of more than its buffer holds, then
     /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
@@ -310,7 +310,7 @@ pub(crate) async fn session_with(
         }
         if flags & flags::RESET != 0 {
             client.begin_lease();
-            client.reset_session();
+            client.reset_session(true);
             client.end_lease();
             outcomes.push(client.query_one("SELECT 1", &[]).await.map(|_| ()));
         }
@@ -344,29 +344,30 @@ pub(crate) async fn session_with(
 async fn transactions(client: &mut Client) -> Result<(), Error> {
     let tx = client.transaction().await?;
     {
-        let mut first = pin!(tx.execute("UPDATE t SET a = 1", &[]));
-        let mut second = pin!(tx.batch_execute("SELECT 1"));
-        let (mut one, mut two) = (None, None);
+        let update = || async { tx.execute("UPDATE t SET a = 1", &[]).await.map(|_| ()) };
+        let mut first = pin!(update());
+        let mut second = pin!(update());
+        let mut third = pin!(tx.batch_execute("SELECT 1"));
+        let mut done = [None, None, None];
         poll_fn(|cx| {
-            if one.is_none() {
-                if let Poll::Ready(r) = first.as_mut().poll(cx) {
-                    one = Some(r);
+            let all: [Pin<&mut dyn Future<Output = _>>; 3] =
+                [first.as_mut(), second.as_mut(), third.as_mut()];
+            for (future, done) in all.into_iter().zip(&mut done) {
+                if done.is_none() {
+                    if let Poll::Ready(r) = future.poll(cx) {
+                        *done = Some(r);
+                    }
                 }
             }
-            if two.is_none() {
-                if let Poll::Ready(r) = second.as_mut().poll(cx) {
-                    two = Some(r);
-                }
-            }
-            if one.is_some() && two.is_some() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+            match done.iter().all(Option::is_some) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
             }
         })
         .await;
-        one.expect("polled until ready")?;
-        two.expect("polled until ready")?;
+        for result in done {
+            result.expect("polled until ready")?;
+        }
     }
     drop(tx);
     let tx = client.transaction().await?;

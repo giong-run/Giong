@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::schema::{self, Direction};
 use crate::text::base64;
-use crate::{de, Error};
+use crate::{de, Contents, Error};
 
 /// What a model reads about a tool before it calls it: its name, what it is
 /// for, and what its arguments mean.
@@ -35,6 +35,7 @@ pub struct Tool {
     headers: Vec<(String, String)>,
     hints: Map,
     given: Option<Value>,
+    given_output: Option<Value>,
     returns: Option<Returns>,
 }
 
@@ -78,13 +79,7 @@ impl Tool {
     /// With `GIONG-E4500` if the name is not 1 to 128 of `A-Z a-z 0-9 _ - .`.
     #[track_caller]
     pub fn new(name: &str, description: &str) -> Self {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
-        if name.is_empty() || name.len() > 128 || !name.bytes().all(allowed) {
-            invalid(
-                format!("{name:?} is not a tool name"),
-                "use 1 to 128 of A-Z a-z 0-9 _ - .",
-            );
-        }
+        check_name("tool", name);
         Self {
             name: name.to_owned(),
             title: None,
@@ -93,6 +88,7 @@ impl Tool {
             headers: Vec::new(),
             hints: Map::new(),
             given: None,
+            given_output: None,
             returns: None,
         }
     }
@@ -151,6 +147,18 @@ impl Tool {
         self
     }
 
+    /// The JSON Schema of the answers, in place of the one made from the type
+    /// given to [`returns`](Self::returns): for what a type does not tell (a
+    /// `description`, a `minimum`), or for answers that have no type.
+    ///
+    /// The tool answers with [`Output::json`] of an object. That is checked
+    /// (`GIONG-E4503`), and so is the type given to `returns`, if there is
+    /// one; whether the answer fits the schema is not.
+    pub fn output_schema(mut self, schema: Value) -> Self {
+        self.given_output = Some(schema);
+        self
+    }
+
     /// The tool changes nothing: clients may call it without asking the
     /// user.
     pub fn read_only(self) -> Self {
@@ -167,6 +175,13 @@ impl Tool {
     /// once does: clients may call again when an answer is lost.
     pub fn idempotent(self) -> Self {
         self.hint("idempotentHint", true)
+    }
+
+    /// Whether the tool reaches things outside the service that it does not
+    /// know beforehand, such as the web, which clients assume. One that looks
+    /// into its own database does not.
+    pub fn open_world(self, open: bool) -> Self {
+        self.hint("openWorldHint", open)
     }
 
     fn hint(mut self, name: &str, is: bool) -> Self {
@@ -198,16 +213,12 @@ impl Tool {
                  flattened or has a tag inside, write the schema with Tool::input_schema.",
             );
         }
-        for (arg, meaning) in &self.args {
-            match field(&mut schema, arg) {
-                Some(at) => at["description"] = meaning.as_str().into(),
-                None => no_such_argument(name, arg, &schema),
-            }
-        }
+        let whose = format!("the tool {name}");
+        describe(&whose, &mut schema, &self.args);
         for (arg, header) in &self.headers {
             match field(&mut schema, arg) {
                 Some(at) => at["x-mcp-header"] = header.as_str().into(),
-                None => no_such_argument(name, arg, &schema),
+                None => no_such_argument(&whose, arg, &schema),
             }
         }
         let headers = arg_headers(name, &schema);
@@ -231,28 +242,98 @@ impl Tool {
         if !self.hints.is_empty() {
             listed["annotations"] = Value::Object(self.hints);
         }
-        if let Some(returns) = &self.returns {
-            if returns.schema["properties"].is_null() {
+        let mut returns = self.returns;
+        if let Some(schema) = self.given_output {
+            if schema["type"] != "object" {
                 invalid(
-                    format!(
-                        "the tool {name} returns something that is not a struct with named fields"
-                    ),
-                    "put the value in a field of a struct.",
+                    format!("the output schema of the tool {name} describes no object"),
+                    "MCP sends objects: put the value in a field, and say \"type\": \"object\".",
                 );
             }
+            let check = returns.map_or(an_object as fn(&_) -> _, |r| r.check);
+            returns = Some(Returns { schema, check });
+        } else if returns
+            .as_ref()
+            .is_some_and(|r| r.schema["properties"].is_null())
+        {
+            invalid(
+                format!("the tool {name} returns something that is not a struct with named fields"),
+                "put the value in a field of a struct.",
+            );
+        }
+        if let Some(returns) = &returns {
             listed["outputSchema"] = returns.schema.clone();
         }
         Declared {
             name: self.name,
             listed,
             headers,
-            returns: self.returns,
+            returns,
+        }
+    }
+}
+
+fn an_object(value: &Value) -> Result<(), de::Error> {
+    match value {
+        Value::Object(_) => Ok(()),
+        _ => Err(serde::de::Error::custom("it is no object")),
+    }
+}
+
+#[track_caller]
+pub(crate) fn check_name(kind: &str, name: &str) {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+    if name.is_empty() || name.len() > 128 || !name.bytes().all(allowed) {
+        invalid(
+            format!("{name:?} is not a {kind} name"),
+            "use 1 to 128 of A-Z a-z 0-9 _ - .",
+        );
+    }
+}
+
+/// Writes what each argument means into the schema of `whose` arguments.
+#[track_caller]
+pub(crate) fn describe(whose: &str, schema: &mut Value, args: &[(String, String)]) {
+    for (arg, meaning) in args {
+        match field(schema, arg) {
+            Some(at) => at["description"] = meaning.as_str().into(),
+            None => no_such_argument(whose, arg, schema),
+        }
+    }
+}
+
+/// The texts in a list of them.
+pub(crate) fn names(list: &Value) -> Vec<&str> {
+    let list = list.as_array().into_iter().flatten();
+    list.filter_map(Value::as_str).collect()
+}
+
+/// Checks that each argument of `whose`, with this schema, can be read from
+/// a text.
+#[track_caller]
+pub(crate) fn texts_only(whose: &str, schema: &Value) {
+    const FIX: &str = "take a struct whose fields are texts, numbers, booleans or enums of \
+                       plain names, or () for nothing.";
+    if schema["type"] == "null" {
+        return;
+    }
+    let fields = schema["properties"].as_object();
+    let Some(fields) = fields.filter(|_| schema["additionalProperties"] == false) else {
+        invalid(format!("what {whose} takes has no names"), FIX);
+    };
+    for (name, field) in fields {
+        // One serde says nothing about gets the text.
+        let kind = field.get("type").and_then(Value::as_str);
+        let text = matches!(kind, Some("string" | "integer" | "number" | "boolean"));
+        if !text && field.as_object().is_some_and(|f| !f.is_empty()) {
+            let what = format!("{name}, of {whose}, cannot be read from a text");
+            invalid(what, FIX);
         }
     }
 }
 
 #[track_caller]
-fn no_such_argument(tool: &str, arg: &str, schema: &Value) -> ! {
+fn no_such_argument(whose: &str, arg: &str, schema: &Value) -> ! {
     let known: Vec<&str> = schema["properties"]
         .as_object()
         .into_iter()
@@ -265,7 +346,7 @@ fn no_such_argument(tool: &str, arg: &str, schema: &Value) -> ! {
         known.join(", ")
     };
     invalid(
-        format!("the tool {tool} has no argument {arg}; it has {known}"),
+        format!("{whose} has no argument {arg}; it has {known}"),
         "use the name clients send, after serde's rename.",
     )
 }
@@ -361,7 +442,8 @@ impl Output {
     /// A value: as it is for programs (`structuredContent`), and as JSON
     /// text for the model.
     ///
-    /// Tell clients its fields with [`Tool::returns`].
+    /// Tell clients its fields with [`Tool::returns`] or
+    /// [`Tool::output_schema`].
     ///
     /// # Errors
     ///
@@ -384,6 +466,19 @@ impl Output {
     /// Sound, such as `audio/wav`.
     pub fn audio(bytes: &[u8], mime: &str) -> Self {
         Self::one(json!({ "type": "audio", "data": base64(bytes), "mimeType": mime }))
+    }
+
+    /// What a resource holds, whole, for a client that need not read it by
+    /// itself: `uri` is the resource's own, whether or not this server has
+    /// it.
+    pub fn embed(uri: &str, contents: Contents) -> Self {
+        Self::one(json!({ "type": "resource", "resource": contents.at(uri, None) }))
+    }
+
+    /// The URI of a resource, called `name`, for the client to read if it
+    /// wants to.
+    pub fn link(uri: &str, name: &str) -> Self {
+        Self::one(json!({ "type": "resource_link", "uri": uri, "name": name }))
     }
 
     /// This, followed by `more`. The value for programs is this one's, or

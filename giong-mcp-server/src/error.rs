@@ -1,15 +1,17 @@
-//! The error a tool returns.
+//! The error a handler returns.
 
 use std::fmt;
 
-/// Why a tool failed, and who is told.
+use giong_json::Value;
+
+/// Why a handler failed, and who is told.
 ///
 /// [`Error::new`] is for the model: it reads the code and the detail, and
 /// can call again with other arguments. Say what is wrong and what would
 /// work.
 ///
 /// Any other error becomes an `Error` through `?`, and is for whoever runs
-/// the server: the model reads only that the call failed (`GIONG-E4502`),
+/// the server: the client reads only that the call failed (`GIONG-E4502`),
 /// and the cause goes to standard error as a JSON line, since it may name
 /// hosts, files or queries that are nobody's business outside.
 ///
@@ -34,8 +36,24 @@ pub struct Error(pub(crate) Kind);
 pub(crate) enum Kind {
     /// The model reads it.
     Shown { code: String, detail: String },
+    /// There is no such thing.
+    NotFound(String),
     /// Only the log has it.
     Hidden(String),
+    /// No failure: the result that asks the client for an answer
+    /// ([`Call::ask`](crate::Call::ask)).
+    Asks(Question),
+    /// The client cannot be asked.
+    NoForms,
+}
+
+pub(crate) struct Question(pub(crate) Value);
+
+impl fmt::Debug for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // It holds the answers so far, and a handler may log its errors.
+        f.write_str("..")
+    }
 }
 
 impl Error {
@@ -48,6 +66,14 @@ impl Error {
             code: code.into(),
             detail: detail.into(),
         })
+    }
+
+    /// What was asked for does not exist: `what` says so to the client.
+    ///
+    /// For a resource it is the error MCP has for one that is not there. A
+    /// tool's model reads it as `not_found: what`.
+    pub fn not_found(what: impl Into<String>) -> Self {
+        Self(Kind::NotFound(what.into()))
     }
 }
 
@@ -74,8 +100,8 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
     match said {
-        Some(said) => format!("the tool panicked: {said}"),
-        None => "the tool panicked".to_owned(),
+        Some(said) => format!("it panicked: {said}"),
+        None => "it panicked".to_owned(),
     }
 }
 
@@ -83,7 +109,10 @@ impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Kind::Shown { code, detail } => write!(f, "{code}: {detail}"),
+            Kind::NotFound(what) => write!(f, "not_found: {what}"),
             Kind::Hidden(why) => f.write_str(why),
+            Kind::Asks(_) => f.write_str("the user has to answer first"),
+            Kind::NoForms => f.write_str("the client cannot ask its user"),
         }
     }
 }
@@ -91,6 +120,12 @@ impl fmt::Display for Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_in_a_log_has_no_answers() {
+        let error = Error(Kind::Asks(Question("the state".into())));
+        assert_eq!(format!("{error:?}"), "Error(Asks(..))");
+    }
 
     #[test]
     fn the_whole_chain_of_causes_once() {

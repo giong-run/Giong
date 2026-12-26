@@ -1,7 +1,8 @@
 //! # giong-mcp-server
 //!
 //! Write [MCP](https://modelcontextprotocol.io) servers on the [giong]
-//! runtime: a tool that AI agents call is one `async fn`.
+//! runtime: a tool that AI agents call is one `async fn`, and so is a prompt
+//! ([`Mcp::prompt`]) or a resource ([`Mcp::resource`], [`Mcp::template`]).
 //!
 //! ```
 //! use giong_mcp_server::{App, Call, Error, Mcp, Output, Tool};
@@ -72,15 +73,21 @@
 //! [`Mcp::tool`].
 //!
 //! A model that calls wrongly is told how to call rightly: `unknown argument
-//! `dya`: did you mean `days`?`. What goes wrong inside a tool is told to the
-//! log, and to the model only when the tool says so ([`Error`]).
+//! `dya`: did you mean `days`?`. What goes wrong inside a handler is told to
+//! the log, and to the client only when the handler says so ([`Error`]).
+//!
+//! # Asking the user
+//!
+//! [`Call::ask`] puts a question to the user in the middle of a call, and
+//! [`Call::once`] keeps work before it from being done twice.
 //!
 //! # Versions of MCP
 //!
 //! 2026-07-28, which keeps nothing between two requests, so any worker or
 //! machine may answer any of them; and 2025-11-25, 2025-06-18 and
-//! 2025-03-26, whose clients still begin with a handshake. Tools behave the
-//! same for all of them.
+//! 2025-03-26, whose clients still begin with a handshake. Handlers
+//! behave the same for all of them; only [`Call::ask`] and [`Updates`] need
+//! the newest.
 //!
 //! # Tests
 //!
@@ -106,6 +113,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod ask;
 mod de;
 mod error;
 /// The entry point for the fuzz target in `giong-mcp-server/fuzz`, built only
@@ -116,13 +124,22 @@ mod error;
 pub mod fuzzing;
 mod http;
 mod log;
+mod prompt;
 mod protocol;
+mod resource;
 mod schema;
+mod seal;
 mod server;
+mod sha256;
 mod stdio;
 mod text;
 mod tool;
+mod updates;
 
+pub use ask::Answer;
 pub use error::Error;
+pub use prompt::{Messages, Prompt};
+pub use resource::{Contents, Resource, Template};
 pub use server::{App, Call, Caller, Mcp};
 pub use tool::{Output, Tool};
+pub use updates::Updates;

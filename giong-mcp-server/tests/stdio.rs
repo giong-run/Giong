@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use giong::sync::Notify;
 use giong_json::{json, Value};
-use giong_mcp_server::{App, Call, Mcp, Output, Tool};
+use giong_mcp_server::{App, Call, Contents, Mcp, Output, Resource, Tool, Updates};
 
 /// What the tools that wait share.
 #[derive(Default)]
@@ -16,6 +16,7 @@ struct State {
     waiting: Cell<u32>,
     dropped: Cell<u32>,
     go: Notify,
+    updates: Updates,
 }
 
 struct Waiting(Call<Rc<State>>);
@@ -28,6 +29,7 @@ impl Drop for Waiting {
 }
 
 fn app() -> App<Rc<State>> {
+    let state = Rc::<State>::default();
     Mcp::new("stdio", "1.0.0")
         .tool(
             Tool::new("wait", "Waits for go"),
@@ -80,7 +82,18 @@ fn app() -> App<Rc<State>> {
         .tool(Tool::new("fails", "Fails"), |_, _: ()| async {
             Err(std::io::Error::other("the \"database\" is away").into())
         })
-        .build(Rc::default())
+        .tool(
+            Tool::new("change", "Changes a:b"),
+            |call: Call<Rc<State>>, _: ()| async move {
+                call.state().updates.resource("a:b");
+                Ok(Output::text(""))
+            },
+        )
+        .resource(Resource::new("a:b", "b"), |_| async {
+            Ok(Contents::text(""))
+        })
+        .updates(&state.updates)
+        .build(state)
 }
 
 struct Client {
@@ -113,6 +126,19 @@ impl Client {
         let params = json!({ "name": tool, "_meta": { "progressToken": id } });
         let message =
             json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
+        self.send(&message.to_string());
+    }
+
+    fn listen(&mut self, id: &str, uris: Value) {
+        let params = json!({
+            "notifications": { "resourceSubscriptions": uris },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        });
+        let method = "subscriptions/listen";
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         self.send(&message.to_string());
     }
 
@@ -207,7 +233,40 @@ fn calls_side_by_side() {
     client.end();
 }
 
+/// A client listens beside its calls, until it cancels or leaves.
+fn news_of_a_resource() {
+    let mut client = Client::start();
+    for id in ["one", "two"] {
+        client.listen(id, json!(["a:b"]));
+        let acknowledged = client.next();
+        let heard = &acknowledged["params"]["notifications"];
+        assert_eq!(*heard, json!({ "resourceSubscriptions": ["a:b"] }));
+    }
+    client.send(
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"one"}}"#,
+    );
+    client.call(1, "change");
+    let mut both = [client.next(), client.next()];
+    both.sort_by_key(|message| message.get("id").is_some());
+    assert_eq!(both[0]["method"], "notifications/resources/updated");
+    let whose = &both[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"];
+    assert_eq!(whose, "two");
+    assert_eq!(both[1]["id"], 1);
+    // It does not hold the server up when the input has ended.
+    let start = std::time::Instant::now();
+    assert_eq!(client.end().0, "");
+    assert!(start.elapsed() < std::time::Duration::from_secs(9));
+}
+
 fn what_runs_when_the_input_ends_is_answered() {
+    // One that listens for nothing ends by itself too.
+    for _ in 0..8 {
+        let mut client = Client::start();
+        client.listen("x", json!([]));
+        let (rest, _) = client.end();
+        assert_eq!(rest.lines().count(), 2, "{rest}");
+    }
+
     let mut client = Client::start();
     client.call(1, "wait");
     client.next();
@@ -277,9 +336,10 @@ fn main() -> std::io::Result<()> {
     if std::env::args().any(|a| a == "--server") {
         return giong::block_on(async { app().serve_stdio().await });
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         ("both_kinds_of_clients", both_kinds_of_clients),
         ("calls_side_by_side", calls_side_by_side),
+        ("news_of_a_resource", news_of_a_resource),
         (
             "what_runs_when_the_input_ends_is_answered",
             what_runs_when_the_input_ends_is_answered,

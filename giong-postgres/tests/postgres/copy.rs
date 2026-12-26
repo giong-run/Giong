@@ -374,6 +374,28 @@ fn statements_pipelined_behind_copy_out_get_their_own_answers() {
     });
 }
 
+/// A `CopyOut` borrows nothing, so it can be dropped after its transaction,
+/// in the middle of the next one: that one gave nothing up.
+#[test]
+fn a_copy_out_of_an_ended_transaction_does_not_stop_the_next() {
+    run(|s| async move {
+        let mut client = connect(s).await;
+        client.execute("SELECT 2", &[]).await.unwrap();
+        let sql = "COPY (SELECT repeat('x', 100) FROM generate_series(1, 100000)) TO STDOUT";
+        let tx = client.transaction().await.unwrap();
+        let mut old = tx.copy_out(sql).await.unwrap();
+        assert!(old.chunk().await.unwrap().is_some());
+        drop(tx);
+        let tx = client.transaction().await.unwrap();
+        drop(old);
+        assert_eq!(tx.execute("SELECT 2", &[]).await.unwrap(), 1);
+        // One of its own does stop it.
+        drop(tx.copy_out(sql).await.unwrap());
+        let e = tx.commit().await.unwrap_err();
+        assert!(e.to_string().contains("given up"), "{e}");
+    });
+}
+
 #[test]
 fn dropping_copy_out_throws_the_rest_away() {
     run(|s| async move {

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use giong::time::{turn_clock, Alarm};
 
 use super::conn::Stream as Socket;
-use crate::body::{Next, StreamBody};
+use crate::body::{Next, Piece, StreamBody};
 use crate::h2::frame::{self, Head, Reason, PREFACE};
 use crate::h2::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use crate::parse::{is_field_value, is_token_str};
@@ -503,7 +503,7 @@ impl Drop for Stream {
 struct StreamState {
     /// The request body (the current piece of a streamed one), and how
     /// much of it is sent.
-    body: Vec<u8>,
+    body: Piece,
     sent: usize,
     /// Where the next pieces of a streamed request body come from, until
     /// it ends.
@@ -795,7 +795,7 @@ impl State {
         self.streams.insert(
             id,
             StreamState {
-                body: body.to_vec(),
+                body: Piece::Owned(body.to_vec()),
                 sent: 0,
                 source,
                 pulled: false,
@@ -1006,7 +1006,7 @@ impl State {
             }
         }
         s.reset = true;
-        s.body = Vec::new();
+        s.body = Piece::default();
         if s.pulled {
             // Dropped, which tells its sender. One nothing was taken from
             // stays until the stream is given up, to be sent again.
@@ -1056,13 +1056,13 @@ impl State {
             s.send_window -= n as i64;
             self.send_window -= n as i64;
             if end {
-                s.body = Vec::new();
+                s.body = Piece::default();
                 s.sent = 0;
                 s.request_done = true;
                 s.queued = false;
             } else if n == left {
                 // The piece is out: the next one comes from the source.
-                s.body = Vec::new();
+                s.body = Piece::default();
                 s.sent = 0;
                 s.queued = false;
                 if !s.waiting {
@@ -1313,7 +1313,7 @@ impl State {
         if !s.request_done {
             // The server answered before the whole request was sent: stop
             // sending it (RFC 9113, section 8.1).
-            s.body = Vec::new();
+            s.body = Piece::default();
             s.source = None;
             s.request_done = true;
             s.reset = true;
@@ -1543,7 +1543,7 @@ impl State {
         s.reset = true;
         if s.ended && code == Reason::NoError as u32 {
             // The response is whole; the server only stops the request.
-            s.body = Vec::new();
+            s.body = Piece::default();
             s.request_done = true;
             if s.queued {
                 s.queued = false;

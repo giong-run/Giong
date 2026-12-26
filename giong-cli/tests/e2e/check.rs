@@ -51,12 +51,11 @@ fn project(tag: &str, main: &str) -> TempDir {
 }
 
 fn check(dir: &Path, extra: &[&str]) -> (Out, Value) {
-    let mut run = giong(["check"]);
+    let mut run = giong(["check", "--json"]);
     for a in extra {
         run = run.arg(*a);
     }
     let out = run
-        .arg("--json")
         .dir(dir)
         .env("CARGO_TERM_COLOR", "never")
         .timeout(std::time::Duration::from_secs(300))
@@ -246,4 +245,155 @@ fn a_half_typed_file_does_not_panic() {
     let (out, v) = check(dir.path(), &["--no-clippy"]);
     assert!(!out.stderr.contains("panicked"), "{}", out.dump());
     assert_eq!(v["ok"], false, "{}", out.dump());
+}
+
+/// The first step of the CI that `giong new` writes is `cargo fmt --check`,
+/// and `giong check` said "No problems found" for code it refuses. One
+/// warning for the project, whatever the number of files, and only while
+/// `cargo fmt` would change something.
+#[test]
+fn code_that_cargo_fmt_refuses_is_one_warning_for_the_project() {
+    let test = "code_that_cargo_fmt_refuses_is_one_warning_for_the_project";
+    if !crate::harness::toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = project(
+        "check-fmt",
+        "mod a;\nmod b;\nfn main() { a::a( ); b::b( ) }\n",
+    );
+    dir.write("src/a.rs", "pub fn a() {  }\n");
+    dir.write("src/b.rs", "pub fn b() {  }\n");
+    let (out, v) = check(dir.path(), &[]);
+    out.expect_code(0);
+    let found: Vec<&Value> = findings(&v)
+        .iter()
+        .filter(|f| f["code"] == "GIONG-E5078")
+        .collect();
+    assert_eq!(found.len(), 1, "{}", out.dump());
+    assert_eq!(found[0]["severity"], "warning");
+    let detail = found[0]["detail"].as_str().unwrap();
+    assert_eq!(detail, "src/a.rs, src/b.rs, src/main.rs", "{found:#?}");
+    assert_eq!(
+        v["data"]["unformatted"],
+        giong_json::json!(["src/a.rs", "src/b.rs", "src/main.rs"])
+    );
+
+    // A project that rustfmt is told to leave alone is not meant to be
+    // formatted.
+    dir.write("rustfmt.toml", "disable_all_formatting = true\n");
+    let (out, v) = check(dir.path(), &[]);
+    assert!(findings(&v).is_empty(), "{}", out.dump());
+    std::fs::remove_file(dir.join("rustfmt.toml")).unwrap();
+
+    let fmt = std::process::Command::new("cargo")
+        .arg("fmt")
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(fmt.success());
+    let (out, v) = check(dir.path(), &[]);
+    assert!(findings(&v).is_empty(), "{}", out.dump());
+    assert_eq!(v["data"]["unformatted"], giong_json::json!([]));
+}
+
+/// `giong check` has cargo look at the whole workspace, whatever package the
+/// arguments name, and the formatting is looked at in the same packages: it
+/// said "No problems found" beside a file that the CI refuses. An `--exclude`
+/// that matches nothing leaves nothing out, as cargo takes it.
+#[test]
+fn the_formatting_is_checked_in_the_packages_that_cargo_checks() {
+    let test = "the_formatting_is_checked_in_the_packages_that_cargo_checks";
+    if !crate::harness::toolchain(test) || !has_rustfmt(test) {
+        return;
+    }
+    let dir = TempDir::new("check-fmt-chosen");
+    dir.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"api\", \"legacy\"]\nresolver = \"2\"\n",
+    );
+    for (name, source) in [("api", "pub fn a() {}\n"), ("legacy", "pub fn l() {  }\n")] {
+        dir.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        dir.write(&format!("{name}/src/lib.rs"), source);
+    }
+    let legacy = giong_json::json!(["legacy/src/lib.rs"]);
+    for (args, unformatted) in [
+        (&["--", "--manifest-path", "api/Cargo.toml"][..], &legacy),
+        (&["--", "-p", "api"], &legacy),
+        (&["--", "--exclude", "gone"], &legacy),
+        (&["--", "--exclude", "legacy"], &giong_json::json!([])),
+    ] {
+        let (out, v) = check(dir.path(), args);
+        out.expect_code(0);
+        assert_eq!(&v["data"]["unformatted"], unformatted, "{args:?}: {v:#}");
+    }
+}
+
+/// Without rustfmt there is nothing to compare with, and nothing to say.
+#[test]
+fn without_rustfmt_nothing_is_said_about_the_formatting() {
+    let test = "without_rustfmt_nothing_is_said_about_the_formatting";
+    if !crate::harness::toolchain(test) {
+        return;
+    }
+    let dir = project("check-no-fmt", "fn main() {  }\n");
+    let tools = TempDir::new("check-no-fmt-tools");
+    // What rustup's cargo answers when the component is not installed.
+    let cargo = fake_tool(
+        tools.path(),
+        "cargo",
+        "if [ \"$1\" = fmt ]; then echo \"error: 'cargo-fmt' is not installed\" >&2; exit 1; fi\n\
+         exec cargo \"$@\"",
+        "if \"%1\"==\"fmt\" (echo error: 'cargo-fmt' is not installed 1>&2 & exit /b 1)\r\n\
+         cargo.exe %*",
+    );
+    let out = giong(["check", "--json"])
+        .dir(dir.path())
+        .env("CARGO", cargo)
+        .timeout(std::time::Duration::from_secs(300))
+        .run();
+    let v = out.report("check");
+    out.expect_code(0);
+    assert!(findings(&v).is_empty(), "{}", out.dump());
+    assert!(v["data"]["unformatted"].is_null(), "{}", out.dump());
+}
+
+/// The guide and the page of GIONG-E5004 say that `giong check` reports the
+/// crates that need Tokio, and only `giong doctor` did: a service with
+/// reqwest passed the check and panicked at its first request.
+#[test]
+fn a_crate_that_needs_tokio_is_reported_where_it_is_written() {
+    if !crate::harness::toolchain("a_crate_that_needs_tokio_is_reported_where_it_is_written") {
+        return;
+    }
+    // A crate of the same name from a directory, so the test runs offline.
+    let dir = TempDir::new("check-tokio");
+    new_package(
+        &dir,
+        "chk",
+        "\n[dependencies]\nreqwest = { path = \"reqwest\" }\n",
+    );
+    dir.write(
+        "reqwest/Cargo.toml",
+        "[package]\nname = \"reqwest\"\nversion = \"0.12.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("reqwest/src/lib.rs", "");
+    let (out, v) = check(dir.path(), &["--no-clippy"]);
+    let found: Vec<&Value> = findings(&v)
+        .iter()
+        .filter(|f| f["code"] == "GIONG-E5004")
+        .collect();
+    assert_eq!(found.len(), 1, "{}", out.dump());
+    assert_eq!(found[0]["severity"], "warning");
+    assert_eq!(found[0]["file"], "Cargo.toml");
+    let line = found[0]["line"].as_u64().unwrap() as usize;
+    let text = dir.read("Cargo.toml");
+    let at = text.lines().nth(line - 1).unwrap();
+    assert!(at.starts_with("reqwest = "), "line {line}: {at}");
+    // The same finding as doctor's, word for word.
+    let doctor = giong(["doctor", "--json"]).dir(dir.path()).run();
+    let d = doctor.report("doctor");
+    assert!(findings(&d).contains(found[0]), "{}", doctor.dump());
 }

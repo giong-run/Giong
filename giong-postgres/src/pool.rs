@@ -1,6 +1,7 @@
 //! A pool of connections for one worker thread.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::ops::{Deref, DerefMut};
@@ -76,13 +77,26 @@ const MAX_PIPELINE: usize = 1024;
 /// connection when the pool has room for two. The connection comes back when
 /// the [`PooledClient`] is dropped, and its session is reset before anything
 /// else runs on it: a transaction left open is rolled back, and if anything
-/// was sent on it, `SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL;
-/// UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD
-/// SEQUENCES` follows (plus `DEALLOCATE ALL` after an SQL-level `PREPARE`).
+/// was sent on it, `SET SESSION AUTHORIZATION DEFAULT; CLOSE ALL; UNLISTEN *;
+/// SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES; RESET
+/// ALL` follows (plus `DEALLOCATE ALL` after an SQL-level `PREPARE`).
 /// Settings given to [`Config`] survive the reset; settings made with `SET`
 /// do not. These requests are pipelined in front of the next statement, so
-/// nobody waits a round trip for them; if they fail, the connection is closed
-/// instead of reused.
+/// nobody waits a round trip for them. If the reset fails (an administrator
+/// cancelled it, or it took longer than the 30 s that it has, whatever
+/// [`Config::statement_timeout`] is), the server ends the session instead of
+/// running what comes after it: those statements fail with
+/// [`ErrorKind::Closed`], and the pool opens a new connection. Only an error
+/// in the reset's first microseconds does not end the session: a cancel
+/// request that comes just then, or a statement timeout of a millisecond that
+/// the task left. The statements sent behind it fail with the same kind, but
+/// may have run in the session of the task before, and the error says so. If
+/// the task has changed a setting (with `SET`, or `set_config` in the text of
+/// a statement) or may have (with `DO` or `CALL`), its role and settings are
+/// reset in a request of their own first: then it takes two such errors in a
+/// row for another task's statement to run under them. Only a setting that a
+/// function made, called without `set_config` in the statement's text, goes
+/// unseen: there one such error is enough.
 ///
 /// **Transactions and session changes never run on the shared
 /// connections**, since the statements of other tasks would run inside them
@@ -102,10 +116,13 @@ const MAX_PIPELINE: usize = 1024;
 ///
 /// Connections the server closed, or that broke, are left behind as soon as
 /// that is noticed, which is when it happens: each connection is read
-/// continuously. A connection unused for the [idle
-/// timeout](Self::idle_timeout) is closed, and so is one older than the
-/// [maximum lifetime](Self::max_lifetime) or whose server refused a write
-/// because it is a standby (after a failover), once no statement uses it.
+/// continuously. Of the free connections the one that was used last is used
+/// next, behind the reset of its session if that is still on its way: after a
+/// task that made hundreds of temporary tables that can take a good part of a
+/// second. A connection unused for the [idle timeout](Self::idle_timeout) is
+/// closed, and so is one older than the [maximum
+/// lifetime](Self::max_lifetime) or whose server refused a write because it
+/// is a standby (after a failover), once no statement uses it.
 #[derive(Clone)]
 pub struct Pool {
     inner: Rc<Inner>,
@@ -246,7 +263,16 @@ struct Member {
     client: Rc<Client>,
     /// Kept free for a task waiting in `get`: shared statements do not use it.
     draining: bool,
-    /// When it was last lent or came back.
+    /// The requests that reset its session when it came back from a task:
+    /// how many, and how many the connection had been sent with them. They
+    /// are mostly done before the next statement reaches the server, which
+    /// is sent behind them; after a task that made hundreds of temporary
+    /// tables the statement waits until they are dropped.
+    reset: (u64, u64),
+    /// When it was last lent or came back. Of the connections that are free
+    /// the last one used is used next: its server process has what it needs
+    /// in its caches, and those that a quiet time has no use for get old
+    /// enough to be closed.
     used: Instant,
     /// When it is to be closed, however busy it is.
     expires: Instant,
@@ -258,6 +284,21 @@ impl Member {
         Rc::strong_count(&self.client) == 1
     }
 
+    /// The requests in flight but for those that reset its session, which the
+    /// pool sent and nobody waits for.
+    fn statements(&self) -> usize {
+        let in_flight = self.client.in_flight();
+        let answered = self.client.requests().saturating_sub(in_flight as u64);
+        let (reset, sent) = self.reset;
+        in_flight.saturating_sub(sent.saturating_sub(answered).min(reset) as usize)
+    }
+
+    /// The server has more to do on it than to reset a session: the statement
+    /// of somebody who stopped waiting, for one, which can take any time.
+    fn is_answering(&self) -> bool {
+        self.statements() > 0
+    }
+
     /// To be closed once free: too old, or its server is a standby.
     fn is_retiring(&self, now: Instant) -> bool {
         now >= self.expires || self.client.should_retire()
@@ -267,13 +308,14 @@ impl Member {
     ///
     /// The tasks holding the connection count, not only the requests sent:
     /// tasks waiting for a statement to be prepared have sent nothing yet.
-    /// Abandoned requests count too, though nobody holds them.
+    /// Abandoned requests count too, though nobody holds them; those that
+    /// reset the session do not.
     fn free_room(&self, now: Instant, max_pipeline: usize) -> usize {
         if self.draining || self.is_retiring(now) {
             return 0;
         }
         let users = Rc::strong_count(&self.client) - 1;
-        max_pipeline.saturating_sub(users.max(self.client.in_flight()))
+        max_pipeline.saturating_sub(users.max(self.statements()))
     }
 
     /// Busy only with requests whose tasks stopped waiting (a timeout
@@ -423,7 +465,7 @@ impl State {
     /// Marks as many shared connections draining as tasks wait in `get`,
     /// leaving at least one to the statement methods when the pool has room
     /// for two.
-    fn rebalance(&mut self, max: usize) {
+    fn rebalance(&mut self, now: Instant, max: usize) {
         let target = match self.queue.len() {
             0 => 0,
             n if max == 1 => n.min(self.shared.len()),
@@ -449,7 +491,8 @@ impl State {
                 m.draining = false;
                 draining -= 1;
             }
-            self.wake_all();
+            self.call_shared(now, max);
+            self.wake_gets();
         }
     }
 
@@ -552,7 +595,7 @@ impl Drop for Ticket<'_> {
         if let Some(id) = self.id.take() {
             let mut st = self.pool.inner.state.borrow_mut();
             st.remove_ticket(id);
-            st.rebalance(self.pool.inner.max_size);
+            st.rebalance(Instant::now(), self.pool.inner.max_size);
             // The next one in the queue may go now.
             st.wake_gets();
             drop(st);
@@ -865,7 +908,8 @@ impl Pool {
                 if turn {
                     // A connection nobody else holds, busy at most with
                     // requests whose tasks stopped waiting (and only
-                    // briefly), draining ones first.
+                    // briefly), draining ones first; of several, the one
+                    // that was used last (see `Member::used`).
                     let free = st
                         .shared
                         .iter()
@@ -876,7 +920,7 @@ impl Pool {
                                 && (m.client.in_flight() == 0
                                     || m.client.waiting_for(now) <= STALLED)
                         })
-                        .min_by_key(|(_, m)| (m.client.in_flight() > 0, !m.draining))
+                        .min_by_key(|(_, m)| (m.is_answering(), !m.draining, Reverse(m.used)))
                         .map(|(i, _)| i);
                     let decision = if let Some(i) = free {
                         let m = st.shared.swap_remove(i);
@@ -884,7 +928,7 @@ impl Pool {
                         let Ok(client) = Rc::try_unwrap(m.client) else {
                             unreachable!("checked: nobody else holds it")
                         };
-                        Some(Decision::Ready((client, m.expires)))
+                        Some(Decision::Ready((client, m.expires, m.reset)))
                     } else if st.room(max) {
                         st.connecting += 1;
                         Some(Decision::Connect)
@@ -895,7 +939,7 @@ impl Pool {
                         if let Some(id) = ticket.id.take() {
                             st.remove_ticket(id);
                         }
-                        st.rebalance(max);
+                        st.rebalance(now, max);
                         // The next in the queue may find a connection too.
                         st.wake_gets();
                         return decision;
@@ -907,15 +951,15 @@ impl Pool {
                     st.queue.push_back(id);
                     ticket.id.set(Some(id));
                 }
-                st.rebalance(max);
+                st.rebalance(now, max);
                 Decision::Wait
             })
             .await?;
-        let (client, expires) = match taken {
+        let (client, expires, reset) = match taken {
             Ok(taken) => taken,
             Err(new) => {
                 self.inner.state.borrow_mut().taken += 1;
-                (new, self.expiry())
+                (new, self.expiry(), (0, 0))
             }
         };
         client.set_shared(false);
@@ -924,6 +968,7 @@ impl Pool {
             requests: client.requests(),
             client: Some(client),
             expires,
+            reset,
             pool: self.clone(),
         })
     }
@@ -972,7 +1017,10 @@ impl Pool {
                     .filter(|(_, m)| {
                         m.free_room(now, limit) > 0 && m.client.waiting_for(now) <= STALLED
                     })
-                    .min_by_key(|(_, m)| Rc::strong_count(&m.client))
+                    .min_by_key(|(_, m)| {
+                        let users = Rc::strong_count(&m.client);
+                        (users, m.is_answering(), Reverse(m.used))
+                    })
                     .map(|(i, m)| (i, m.is_free()));
                 let pick = match best {
                     Some((i, free)) if free || !room => Some(i),
@@ -1009,6 +1057,7 @@ impl Pool {
                 let member = Member {
                     client: c.clone(),
                     draining: false,
+                    reset: (0, 0),
                     used: Instant::now(),
                     expires: self.expiry(),
                 };
@@ -1293,10 +1342,14 @@ fn is_select(sql: &str) -> bool {
     sql.get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case("select"))
         && !sql[6..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        && !sql
-            .as_bytes()
-            .windows(10)
-            .any(|w| w.eq_ignore_ascii_case(b"set_config"))
+        && !calls_set_config(sql)
+}
+
+/// Whether `set_config` is anywhere in `sql`, quoted or commented too.
+pub(crate) fn calls_set_config(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(10)
+        .any(|w| w.eq_ignore_ascii_case(b"set_config"))
 }
 
 /// Refuses, before anything is sent, a statement that must not run on a
@@ -1382,6 +1435,40 @@ fn refuse_on_shared(sql: &str, batch: bool) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Whether `sql` begins, ends or names a point in a transaction (`BEGIN`,
+/// `COMMIT`, `ROLLBACK TO`, `SAVEPOINT` and the like).
+pub(crate) fn controls_transaction(sql: &str) -> bool {
+    let mut statements = Statements {
+        sql,
+        i: 0,
+        first_only: true,
+    };
+    statements.next().is_some_and(|words| {
+        matches!(
+            words.lead,
+            Lead::Transaction | Lead::CommitOrRollback | Lead::Prepare
+        )
+    })
+}
+
+/// Whether the transaction that `sql` runs in may be over after it
+/// (`COMMIT`, `END`, `ROLLBACK`, `PREPARE TRANSACTION` and the like). A
+/// `ROLLBACK TO` counts too.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let mut statements = Statements {
+        sql,
+        i: 0,
+        first_only: true,
+    };
+    statements.next().is_some_and(|words| match words.lead {
+        Lead::CommitOrRollback | Lead::Prepare => true,
+        Lead::Transaction => ["END", "ABORT"]
+            .iter()
+            .any(|w| words.get(0).eq_ignore_ascii_case(w)),
+        _ => false,
+    })
 }
 
 /// Whether `sql` is one `COPY ... FROM STDIN` (`Some(true)`) or one
@@ -1672,6 +1759,8 @@ pub struct PooledClient {
     expires: Instant,
     /// The connection's request count when it was taken.
     requests: u64,
+    /// [`Member::reset`] when it was taken.
+    reset: (u64, u64),
 }
 
 impl PooledClient {
@@ -1713,26 +1802,40 @@ impl Drop for PooledClient {
             st.recycled += 1;
         }
         if !client.is_closed() && !retire {
-            let used = client.requests() != self.requests;
-            // A statement still on its way (its future was dropped, by a
-            // timeout say) may be a BEGIN: the last answer cannot tell.
-            // Queued ahead of anything a shared statement sends next.
-            if client.in_flight() > 0 || client.in_transaction() {
-                client.roll_back();
-            }
-            if used {
-                client.reset_session();
+            // Queued ahead of anything a shared statement sends next, and
+            // nothing if the task sent nothing: what is on its way then is
+            // the reset after the task before.
+            let mut reset = self.reset;
+            let mut sent = client.requests();
+            if sent != self.requests {
+                let rolled_back = client.is_rolled_back();
+                // A statement still on its way (its future was dropped, by a
+                // timeout say) may be a BEGIN: the last answer cannot tell.
+                let given_up = client.in_flight() > usize::from(rolled_back);
+                if rolled_back {
+                    // By a `Transaction` that was dropped last.
+                    sent -= 1;
+                } else if given_up || client.in_transaction() {
+                    client.roll_back();
+                }
+                client.reset_session(given_up);
+                let sent_now = client.requests();
+                reset = (sent_now - sent, sent_now);
             }
             client.set_shared(true);
             st.shared.push(Member {
                 client: Rc::new(client),
                 draining: false,
+                reset,
                 used: now,
                 expires: self.expires,
             });
-            st.rebalance(self.pool.inner.max_size);
+            st.rebalance(now, self.pool.inner.max_size);
         }
-        st.wake_all();
+        // Not all that wait: they may be thousands, with a small limit, and a
+        // connection may come back as often.
+        st.call_shared(now, self.pool.inner.max_size);
+        st.wake_gets();
         drop(st);
         self.pool.flush_wakes();
     }

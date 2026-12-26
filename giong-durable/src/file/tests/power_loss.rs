@@ -194,7 +194,7 @@ async fn run(
                 j.gc.backend().rewrite().await.unwrap();
             }
         } else {
-            let mut ops = Vec::new();
+            let (mut ops, mut whole) = (Vec::new(), Vec::new());
             let mut touched = Vec::new();
             // A message is consumed in a later batch than it was stored in.
             let stored = next_message;
@@ -255,11 +255,21 @@ async fn run(
                         touched.push(s.run);
                         model.start(&s);
                         next_workflow += 1;
-                        ops.push(Op::Start(s));
+                        if rng.chance(50) {
+                            // It took no step: its end goes with its start.
+                            let r = finish(1, &value(rng));
+                            model.record(s.run, r.clone());
+                            let j = j.clone();
+                            whole.push(giong::spawn(async move {
+                                j.start_and_finish(s, r).await.unwrap();
+                            }));
+                        } else {
+                            ops.push(Op::Start(s));
+                        }
                     }
                 }
             }
-            let n = ops.len();
+            let n = ops.len() + whole.len();
             let syncs = |j: &FileJournal| {
                 let syncs = |e: &&Event| matches!(e, Event::Sync(_));
                 trace(j).iter().filter(syncs).count()
@@ -267,6 +277,9 @@ async fn run(
             let before = syncs(&j);
             for answer in batch(&j, ops).await {
                 answer.unwrap();
+            }
+            for one in whole {
+                one.await.unwrap();
             }
             assert!(n == 0 || syncs(&j) > before);
         }

@@ -2,12 +2,15 @@
 //! giong-grpc's server, on one giong worker.
 
 mod common;
+#[path = "../../giong-http/tests/support/refused.rs"]
+mod refused;
 
 use std::time::{Duration, Instant};
 
 use common::*;
 use giong::time::sleep;
 use giong_grpc::{CallOptions, Channel, Code, Metadata, Server};
+use refused::refused_addr;
 
 fn channel(base: &str) -> Channel {
     Channel::new(base).unwrap()
@@ -570,11 +573,8 @@ fn unknown_services_methods_and_dead_servers_have_their_statuses() {
             .contains("/grpc.testing.TestService/EmptyCall"));
 
         // Nothing listens.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let client = TestServiceClient::new(channel(&format!("http://127.0.0.1:{port}")));
+        let (_refusing, closed) = refused_addr();
+        let client = TestServiceClient::new(channel(&format!("http://{closed}")));
         let status = client
             .empty_call(&Empty::default(), CallOptions::new())
             .await

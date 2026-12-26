@@ -170,6 +170,7 @@ impl Client {
     /// data is copied, and the connection stays usable.
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, Error> {
         check(sql, Direction::In)?;
+        self.conn.look_for_set_config(sql);
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         let unsent = Unsent(&self.conn);
         self.conn.begun().await;
@@ -234,6 +235,7 @@ impl Client {
     /// its output is read and thrown away, and the connection stays usable.
     pub async fn copy_out(&self, sql: &str) -> Result<CopyOut, Error> {
         check(sql, Direction::Out)?;
+        self.conn.look_for_set_config(sql);
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         let unsent = Unsent(&self.conn);
         self.conn.begun().await;

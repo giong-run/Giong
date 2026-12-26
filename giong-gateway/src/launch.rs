@@ -73,6 +73,13 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// engine that does not listen yet, or answers 503 while it loads, costs
 /// the engine next to nothing.
 const START_POLL: Duration = Duration::from_millis(50);
+/// How long a start waits for its port, which a program listens on, and how
+/// often it looks. An engine that has just exited may be that program still:
+/// the kernel takes an io_uring down after the process that had it is gone,
+/// and the listener with it (7 to 14 ms later on an idle machine). So a request
+/// that came while an engine stopped was refused.
+const PORT_LET_GO: Duration = Duration::from_secs(1);
+const PORT_POLL: Duration = Duration::from_millis(5);
 /// The pause before an engine that failed to start, or exited, is started
 /// again: 1 second, doubling up to 30.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -513,42 +520,25 @@ impl Launcher {
         for o in others.iter().filter_map(Weak::upgrade) {
             o.stop_and_wait().await;
         }
-        if let Some(port) = port_taken(&self.url) {
-            return self.failed(self.error(
-                ErrorKind::EngineLaunchFailed,
-                format!(
-                    "could not be started: another program listens on its port {port}, \
-                     and would answer in its place"
-                ),
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        let spawned = match self.helper.get() {
-            Some((helper, i)) => giong_tls::sibling::LaunchedChild::spawn(helper.clone(), *i)
-                .await
-                .map(Proc::Remote),
-            None => EngineChild::spawn(&self.launch.program, &self.args, &self.env).map(Proc::Own),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let spawned =
-            EngineChild::spawn(&self.launch.program, &self.args, &self.env).map(Proc::Own);
-        let mut child = match spawned {
-            Ok(c) => c,
-            // The launch helper's look at the port, as `port_taken` above.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                return self.failed(self.error(
+        let give_up = Instant::now() + PORT_LET_GO;
+        let mut child = loop {
+            let e = match self.spawn().await {
+                Ok(child) => break child,
+                Err(e) => e,
+            };
+            let (kind, why) = match e.kind() {
+                std::io::ErrorKind::AddrInUse if Instant::now() < give_up => {
+                    giong::time::sleep(PORT_POLL).await;
+                    continue;
+                }
+                std::io::ErrorKind::AddrInUse => (
                     ErrorKind::EngineLaunchFailed,
-                    format!("could not be started: {e}, and would answer in its place"),
-                ));
-            }
-            Err(e) => {
-                let kind = if e.kind() == std::io::ErrorKind::NotFound {
-                    ErrorKind::EngineNotFound
-                } else {
-                    ErrorKind::EngineLaunchFailed
-                };
-                return self.failed(self.error(kind, format!("could not be started: {e}")));
-            }
+                    ", and would answer in its place",
+                ),
+                std::io::ErrorKind::NotFound => (ErrorKind::EngineNotFound, ""),
+                _ => (ErrorKind::EngineLaunchFailed, ""),
+            };
+            return self.failed(self.error(kind, format!("could not be started: {e}{why}")));
         };
         // Its health URL, until it answers, it exits, or time is up.
         let deadline = Instant::now() + self.launch.start_timeout;
@@ -638,6 +628,23 @@ impl Launcher {
         }
         child.stop().await;
         self.stopped(None);
+    }
+
+    /// Starts its process. `AddrInUse` when a program listens on its port:
+    /// the gateway looks, and so does the launch helper where there is one.
+    async fn spawn(&self) -> std::io::Result<Proc> {
+        if let Some(port) = port_taken(&self.url) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("another program listens on its port {port}"),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((helper, i)) = self.helper.get() {
+            let child = giong_tls::sibling::LaunchedChild::spawn(helper.clone(), *i);
+            return child.await.map(Proc::Remote);
+        }
+        EngineChild::spawn(&self.launch.program, &self.args, &self.env).map(Proc::Own)
     }
 
     /// The start failed, or the engine exited: it is started again by a

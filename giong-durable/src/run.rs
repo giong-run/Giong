@@ -38,7 +38,7 @@ use crate::{Code, Error, Failure, Retry, Value};
 /// [`Durable::stuck`](crate::Durable::stuck).
 pub struct Run<J: Journal> {
     pub(crate) engine: Rc<Engine<J>>,
-    live: Rc<Live>,
+    pub(crate) live: Rc<Live>,
     pub(crate) start: Start,
     /// The place of the next step.
     pub(crate) next: u32,
@@ -47,8 +47,9 @@ pub struct Run<J: Journal> {
     pub(crate) unstarted: bool,
     /// The message that the open step received: consumed with its record.
     takes: Option<u64>,
-    /// The step that began and has not ended.
-    open: Option<String>,
+    /// The step that began and has not ended, by the name it is recorded
+    /// under.
+    open: Option<Rc<str>>,
     /// How often each name (by its hash) was used by the steps that have a
     /// key.
     used: BTreeMap<u32, u32>,
@@ -70,6 +71,31 @@ impl<J: Journal> fmt::Debug for Run<J> {
 /// The name of the step that records a version.
 pub(crate) fn version_step(change: &str) -> String {
     format!("version {change}")
+}
+
+/// `{run:032x}-{hash:08x}-{n}`. Each step that runs makes one, and as a format
+/// string it was a fifth of what a plain step costs the client.
+fn step_key(run: u128, hash: u32, n: u32) -> String {
+    let mut digits = [b'-'; 42];
+    let (of_run, of_hash) = digits.split_at_mut(33);
+    hex(&run.to_be_bytes(), of_run);
+    hex(&hash.to_be_bytes(), of_hash);
+    let mut key = String::with_capacity(digits.len() + 10);
+    key.push_str(std::str::from_utf8(&digits).expect("hex digits are ASCII"));
+    match n {
+        0..10 => key.push(char::from(b'0' + n as u8)),
+        _ => key.push_str(&n.to_string()),
+    }
+    key
+}
+
+/// Writes `bytes` to the beginning of `digits`.
+fn hex(bytes: &[u8], digits: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (byte, two) in bytes.iter().zip(digits.chunks_exact_mut(2)) {
+        two[0] = HEX[usize::from(byte >> 4)];
+        two[1] = HEX[usize::from(byte & 15)];
+    }
 }
 
 impl<J: Journal> Run<J> {
@@ -118,13 +144,16 @@ impl<J: Journal> Run<J> {
         let hash = name_hash(name);
         let n = self.used.entry(hash).or_default();
         *n += 1;
-        format!("{:032x}-{hash:08x}-{n}", self.start.run)
+        step_key(self.start.run, hash, *n)
     }
 
     /// Ends this execution with `e`: the engine drops the workflow's code
     /// where it is.
     pub(crate) async fn broke<T>(&mut self, e: Error) -> T {
         self.live.broken.borrow_mut().get_or_insert(e);
+        // Code that waits for something else at the same time may go on until
+        // it waits again: it begins no other step.
+        self.open.get_or_insert_default();
         std::future::pending().await
     }
 
@@ -192,7 +221,7 @@ impl<J: Journal> Run<J> {
     /// dropping the future leaves the step open.
     pub(crate) async fn begin(&mut self, name: &str) {
         self.engine.may_begin().await;
-        self.open = Some(name.to_owned());
+        self.open = Some(step_name(name).into());
     }
 
     /// The step's record is in the journal.
@@ -202,8 +231,9 @@ impl<J: Journal> Run<J> {
     }
 
     /// Records how the open step ended.
-    async fn record(&mut self, name: &str, outcome: &Outcome) {
+    async fn record(&mut self, outcome: &Outcome) {
         self.ensure_started().await;
+        let name = self.open.clone().expect("only an open step is recorded");
         let takes = self.takes.take();
         // What the step did is done: it does not happen again because its
         // record cannot be written now (the disk is full, say). The record
@@ -214,7 +244,7 @@ impl<J: Journal> Run<J> {
             let record = Record {
                 seq: self.next,
                 kind: Kind::Step,
-                name: step_name(name).into(),
+                name: name.clone(),
                 data: outcome.encode(),
                 takes,
             };
@@ -257,7 +287,7 @@ impl<J: Journal> Run<J> {
         let engine = self.engine.clone();
         let _busy = engine.busy();
         let data = self.unbroken(encoded(&value)).await;
-        self.record(name, &Outcome::Done(data)).await;
+        self.record(&Outcome::Done(data)).await;
         value
     }
 
@@ -344,7 +374,7 @@ impl<J: Journal> Run<J> {
             let failure = match body(&key, last).await {
                 Ok(value) => {
                     let data = self.unbroken(encoded(&value)).await;
-                    self.record(name, &Outcome::Done(data)).await;
+                    self.record(&Outcome::Done(data)).await;
                     return Ok(value);
                 }
                 Err(failure) => failure,
@@ -389,7 +419,7 @@ impl<J: Journal> Run<J> {
         }
         let seq = self.next;
         let outcome = Outcome::Failed(message);
-        self.record(name, &outcome).await;
+        self.record(&outcome).await;
         let Outcome::Failed(message) = outcome else {
             unreachable!("made above")
         };
@@ -661,10 +691,6 @@ impl<J: Journal> Run<J> {
         self.engine.may_begin().await;
         let engine = self.engine.clone();
         let _busy = engine.busy();
-        if self.unstarted {
-            engine.journal.start(self.start.clone()).await?;
-            self.now_started();
-        }
         let finish = Record {
             seq: self.next,
             kind: Kind::Finish,
@@ -672,7 +698,35 @@ impl<J: Journal> Run<J> {
             data: outcome.encode(),
             takes: None,
         };
-        engine.journal.append(&self.start, finish).await?;
+        if self.unstarted {
+            // Nobody was told that it started, and it did nothing yet.
+            let start = self.start.clone();
+            engine.journal.start_and_finish(start, finish).await?;
+            self.now_started();
+        } else {
+            engine.journal.append(&self.start, finish).await?;
+        }
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step that was under way when new code was deployed asks its service
+    /// under the same key: this form is for good.
+    #[test]
+    fn a_steps_key_has_one_form() {
+        let mut rng = crate::tests::random(7);
+        for i in 0..2000u32 {
+            let run = u128::from(rng(u64::MAX)) << 64 | u128::from(rng(u64::MAX));
+            let (run, hash) = (run >> rng(128), rng(u64::MAX) as u32 >> rng(32));
+            let n = if i < 200 { i } else { rng(u64::MAX) as u32 };
+            let key = step_key(run, hash, n);
+            assert_eq!(key, format!("{run:032x}-{hash:08x}-{n}"));
+        }
+        let longest = step_key(u128::MAX, u32::MAX, u32::MAX);
+        assert_eq!(longest.len(), longest.capacity());
     }
 }

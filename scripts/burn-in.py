@@ -63,21 +63,20 @@ Exit status: 0 when no test that counts failed, 1 when one did, 2 when it could 
 Linux only. Standard library only.
 """
 import argparse
-import ctypes
-import fcntl
 import json
 import os
 import random
 import re
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+import own_network
 
 ROOT = Path(__file__).resolve().parent.parent
 # The order they run in: what finds most first (docs/workflow/data/v3/burn-in.md).
@@ -296,25 +295,6 @@ def build(wanted, release):
 # ---------------------------------------------------------------- run
 
 
-def own_network():
-    """Moves this process into a network of its own with few ports. Raises OSError where
-    that is not allowed (Ubuntu needs kernel.apparmor_restrict_unprivileged_userns=0)."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    uid, gid = os.getuid(), os.getgid()
-    newuser, newnet = 0x10000000, 0x40000000
-    if libc.unshare(newnet if uid == 0 else newuser | newnet):
-        raise OSError(ctypes.get_errno(), "unshare")
-    if uid:
-        # The same user inside: PostgreSQL refuses to run as root.
-        Path("/proc/self/setgroups").write_text("deny")
-        Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1")
-        Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        # SIOCSIFFLAGS, IFF_UP | IFF_RUNNING: the loopback interface starts down.
-        fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", 0x41))
-    Path("/proc/sys/net/ipv4/ip_local_port_range").write_text("%d %d" % PORTS)
-
-
 def squat():
     """Holds a quarter of the ports, each for a few milliseconds, until it is killed."""
     held = []
@@ -332,8 +312,10 @@ def squat():
 
 
 def in_few_ports(cmd):
-    """What `burn-in.py --in-few-ports CMD...` does: runs it in such a network."""
-    own_network()
+    """What `burn-in.py --in-few-ports CMD...` does: runs it in a network of its own
+    (scripts/own_network.py) with few ports."""
+    own_network.enter()
+    Path("/proc/sys/net/ipv4/ip_local_port_range").write_text("%d %d" % PORTS)
     other = os.fork()
     if other == 0:
         squat()

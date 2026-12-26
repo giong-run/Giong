@@ -351,7 +351,7 @@ impl<'a> de::MapAccess<'a> for OneEntry<'a> {
         if std::mem::replace(&mut self.done, true) {
             return Ok(None);
         }
-        seed.deserialize(crate::de::Key(self.name)).map(Some)
+        seed.deserialize(crate::de::Text::new(self.name)).map(Some)
     }
 
     fn next_value_seed<T: DeserializeSeed<'a>>(&mut self, seed: T) -> Result<T::Value, Error> {

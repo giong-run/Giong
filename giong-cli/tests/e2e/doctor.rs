@@ -406,6 +406,41 @@ fn env_example_keys_missing_from_env_are_listed() {
     assert!(missing[0].contains("REDIS_URL"), "{missing:?}");
 }
 
+/// In a git worktree giong dev goes on from the port that `.env` names, but not
+/// from one that the environment names too (direnv loads `.env` into it): the
+/// port in use is then a problem as anywhere.
+#[test]
+fn a_port_in_use_in_a_worktree_is_told_when_giong_dev_keeps_to_it() {
+    if !crate::harness::toolchain("a_port_in_use_in_a_worktree_is_told_when_giong_dev_keeps_to_it")
+    {
+        return;
+    }
+    let dir = TempDir::new("doctor-worktree-port");
+    new_package(&dir, "porty", "");
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = held.local_addr().unwrap().to_string();
+    dir.write(".env.example", "LISTEN=127.0.0.1:8080\n");
+    dir.write(".env", &format!("LISTEN={address}\n"));
+    dir.write(".git", "gitdir: /repo/.git/worktrees/a\n");
+    for (listen, told) in [
+        (None, false),
+        (Some(""), false),
+        (Some(&*address), true),
+        // An address of its own is the one that giong dev takes.
+        (Some("127.0.0.1:0"), false),
+    ] {
+        let mut run = giong(["doctor", "--json"])
+            .dir(dir.path())
+            .env_remove("LISTEN");
+        if let Some(listen) = listen {
+            run = run.env("LISTEN", listen);
+        }
+        let v = run.run().report("doctor");
+        let says = codes(&v).iter().any(|c| c == "GIONG-E5014");
+        assert_eq!(says, told, "LISTEN={listen:?}: {v:#}");
+    }
+}
+
 /// A project whose Cargo.toml cargo cannot read is the first thing an agent
 /// needs to hear about; doctor must not report "everything is here".
 #[test]

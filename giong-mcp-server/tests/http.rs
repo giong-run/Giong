@@ -2,18 +2,20 @@
 //! everything in each request (2026-07-28) and those that begin with a
 //! handshake.
 
+mod common;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use giong::net::TcpListener;
 use giong_http::client::Client;
-use giong_http::{Request, Response, Server};
+use giong_http::Server;
 use giong_json::{json, Value};
 use giong_mcp_server::{App, Call, Caller, Error, Mcp, Output, Tool};
 use serde::{Deserialize, Serialize};
 
-const NEW: &str = "2026-07-28";
+use common::{ask, body, events, http, new, old, read, refused, NEW};
 
 #[derive(Deserialize)]
 struct Add {
@@ -96,74 +98,54 @@ fn app() -> App<State> {
     mcp().build(State::default())
 }
 
-/// One HTTP request, with these headers beside its length.
-fn http(method: &str, headers: &[(&str, &str)], body: &str) -> Request {
-    let mut head = format!("{method} /mcp HTTP/1.1\r\n");
-    if !headers.iter().any(|h| h.0 == "Host") {
-        head += "Host: localhost\r\n";
-    }
-    if !headers.iter().any(|h| h.0 == "Content-Type") {
-        head += "Content-Type: application/json\r\n";
-    }
-    for (name, value) in headers.iter().filter(|h| !h.1.is_empty()) {
-        head += &format!("{name}: {value}\r\n");
-    }
-    let length = body.len();
-    Request::from_bytes(format!("{head}Content-Length: {length}\r\n\r\n{body}").as_bytes()).unwrap()
-}
-
-/// The status and the JSON of the answer.
-async fn ask(app: &App<State>, request: Request) -> (u16, Value) {
-    read(app.handle(request).await)
-}
-
-fn read(mut response: Response) -> (u16, Value) {
-    let status = response.status();
-    let body = response.take_body();
-    let body = match body.as_bytes() {
-        b"" => Value::Null,
-        body => giong_json::parse_bytes(body).unwrap(),
-    };
-    (status, body)
-}
-
-/// A request in the way of 2025: no version in its body.
-fn old(method: &str, params: Value) -> Request {
-    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    http(
-        "POST",
-        &[("MCP-Protocol-Version", "2025-11-25")],
-        &message.to_string(),
-    )
-}
-
-/// The body of a request of 2026-07-28.
-fn body(method: &str, mut params: Value) -> Value {
-    if params["_meta"].is_null() {
-        params["_meta"] = json!({});
-    }
-    params["_meta"]["io.modelcontextprotocol/protocolVersion"] = NEW.into();
-    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
-    json!({ "jsonrpc": "2.0", "id": "x", "method": method, "params": params })
-}
-
-/// A whole request of 2026-07-28; `more` headers replace or join its own,
-/// and an empty one takes its header away.
-fn new(method: &str, params: Value, more: &[(&str, &str)]) -> Request {
-    let body = body(method, params);
-    let name = body["params"]["name"].as_str().unwrap_or("").to_owned();
-    let mut headers = vec![
-        ("MCP-Protocol-Version", NEW),
-        ("Mcp-Method", method),
-        ("Mcp-Name", &name),
-    ];
-    headers.retain(|h| !more.iter().any(|m| m.0 == h.0));
-    headers.extend(more);
-    http("POST", &headers, &body.to_string())
-}
-
 fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
+}
+
+/// What no type tells, said by hand.
+#[test]
+fn a_title_an_output_schema_and_a_closed_world() {
+    giong::block_on(async {
+        let schema = json!({
+            "type": "object",
+            "properties": { "sum": { "type": ["integer", "null"], "description": "a and b" } },
+        });
+        let tool = |name| Tool::new(name, "").output_schema(schema.clone());
+        let app = Mcp::new("t", "0")
+            .title("Sums")
+            .tool(tool("free").open_world(false), |_, _: ()| async {
+                Output::json(&json!({ "sum": null }))
+            })
+            .tool(tool("typed").returns::<Sum>(), |_, _: ()| async {
+                Output::json(&json!({ "sum": null }))
+            })
+            .tool(tool("list"), |_, _: ()| async { Output::json(&[1, 2]) })
+            .tool(tool("words"), |_, _: ()| async { Ok(Output::text("3")) })
+            .build(());
+        let (_, answer) = ask(&app, new("server/discover", json!({}), &[])).await;
+        let meta = &answer["result"]["_meta"];
+        let info = &meta["io.modelcontextprotocol/serverInfo"];
+        assert_eq!(
+            *info,
+            json!({ "name": "t", "version": "0", "title": "Sums" })
+        );
+        let (_, answer) = ask(&app, new("tools/list", json!({}), &[])).await;
+        let tools = &answer["result"]["tools"];
+        assert_eq!(tools[0]["outputSchema"], schema);
+        assert_eq!(tools[0]["annotations"], json!({ "openWorldHint": false }));
+        assert_eq!(tools[1]["outputSchema"], schema);
+        for (name, wrong) in [
+            ("free", false),
+            ("typed", true),
+            ("list", true),
+            ("words", true),
+        ] {
+            let (_, answer) = ask(&app, new("tools/call", json!({ "name": name }), &[])).await;
+            let result = &answer["result"];
+            assert_eq!(result["isError"], wrong, "{name}: {answer}");
+            assert_eq!(text(result).starts_with("GIONG-E4503"), wrong, "{answer}");
+        }
+    });
 }
 
 #[test]
@@ -262,13 +244,23 @@ fn listening() {
     giong::block_on(async {
         let app = app();
         let params = json!({ "notifications": { "toolsListChanged": true } });
-        let mut response = app.handle(new("subscriptions/listen", params, &[])).await;
-        assert_eq!(
-            response.get_header("content-type"),
-            Some("text/event-stream")
-        );
-        let body = response.take_body();
-        let events = events(body.as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = {
+            let app = app.clone();
+            giong::spawn(async move { Server::new().serve(listener, app).await })
+        };
+        let response = Client::new()
+            .post(&url)
+            .json(body("subscriptions/listen", params).to_string())
+            .header("MCP-Protocol-Version", NEW)
+            .header("Mcp-Method", "subscriptions/listen")
+            .send()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(response.header("content-type"), Some("text/event-stream"));
+        let events = events(response.body());
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0]["method"],
@@ -285,15 +277,6 @@ fn listening() {
         let (status, answer) = ask(&app, new("subscriptions/listen", json!({}), &[])).await;
         assert_eq!((status, &answer["error"]["code"]), (200, &json!(-32602)));
     });
-}
-
-fn events(body: &[u8]) -> Vec<Value> {
-    std::str::from_utf8(body)
-        .unwrap()
-        .split_terminator("\n\n")
-        .filter(|event| *event != ":")
-        .map(|event| giong_json::parse(event.strip_prefix("data: ").unwrap()).unwrap())
-        .collect()
 }
 
 #[test]
@@ -855,11 +838,6 @@ fn progress_from_other_tasks() {
     });
 }
 
-fn refused(declare: impl FnOnce() + std::panic::UnwindSafe) -> String {
-    let payload = std::panic::catch_unwind(declare).expect_err("declared");
-    *payload.downcast::<String>().unwrap()
-}
-
 /// What cannot be served is refused while the server is built.
 #[test]
 fn declarations_that_cannot_be() {
@@ -878,7 +856,7 @@ fn declarations_that_cannot_be() {
         let _ = Mcp::<()>::new("t", "0").tool(tool, |_, _: Tags| text());
     }
     let tool = || Tool::new("t", "");
-    let cases: [(String, &str); 11] = [
+    let cases: [(String, &str); 12] = [
         (refused(|| drop(Tool::new("a b", ""))), "is not a tool name"),
         (
             refused(|| {
@@ -914,6 +892,10 @@ fn declarations_that_cannot_be() {
             "is not a header name",
         ),
         (refused(|| add(tool().returns::<u8>())), "not a struct"),
+        (
+            refused(|| add(tool().output_schema(json!({ "type": "array" })))),
+            "describes no object",
+        ),
         (
             refused(|| drop(Mcp::<()>::new("t", "0").allow_host("http://a"))),
             "is not a host",

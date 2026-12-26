@@ -11,13 +11,14 @@ Windows), and its own crates for a whole service with no Tokio
 underneath. The API is strict and stays on major version 1: one way to do each thing,
 coded errors that say how to fix them, releases that only add.
 
-The `references/` folder next to this file (in the zip from
-`https://giong.run/skills/giong.zip`) holds the README of every crate, the best practices,
-the deployment notes and the error code index of the release this skill was built from.
-Read the one for the crate you are using before writing code against it; without the
-folder, read `https://giong.run/docs/<crate>.md`. The
-API reference is on docs.rs (`https://docs.rs/<crate>`); the index for models is
-`https://giong.run/llms.txt`.
+Read the README of the crate you are using before writing code against it. Once a project
+was built, the one of the exact version it uses is on disk, beside the crate's source:
+`ls ~/.cargo/registry/src/*/giong*/README.md` (`$CARGO_HOME` instead of `~/.cargo` when it is
+set). The `references/` folder next to this file, when there is one (the zip from
+`https://giong.run/skills/giong.zip` has it), holds the same READMEs, the best practices, the
+deployment notes and the error code index. With neither, read
+`https://giong.run/docs/<crate>.md`. The API reference is on docs.rs
+(`https://docs.rs/<crate>`); the index for models is `https://giong.run/llms.txt`.
 
 ## Rules that are easy to get wrong
 
@@ -48,18 +49,24 @@ API reference is on docs.rs (`https://docs.rs/<crate>`); the index for models is
    `giong::time::timeout(duration, fut)`.
 8. **Errors**: every giong error starts with a code (`GIONG-E0102: ... Fix: ...`) and links to
    its page. Match on `giong::error::code(&err)`, never on the message. When you meet a code,
-   read its page (`references/errors.md`, or
+   read its page (`giong explain <CODE>`, `references/errors.md`, or
    `https://github.com/giong-run/Giong/blob/main/docs/errors/<CODE>.md`) and apply its fix.
 9. **Database pools**: `pool.query(..)`, `query_one`, `execute` for standalone statements
    (they pipeline across tasks). Transactions, `SET`, `LISTEN`, temporary tables and `USE`
    are refused on the pool: run them on `let mut conn = pool.get().await?;`, which comes back
    with its session reset. Redis: `pool.take()` for `WATCH` and blocking commands.
+   Writes that belong together go in one transaction, or an error between them leaves half:
+   `let tx = conn.transaction().await?;`, every statement on `tx`, then `tx.commit().await?`
+   (dropped without it, all is rolled back). For a list of rows send one statement, not one per
+   row: a join, or in PostgreSQL `WHERE id = ANY($1)` with `&ids`.
 10. **giong-web handlers** are `async fn(Req<S>) -> Result<Response, Error>`. Use `?`: a giong
     error becomes the right status (an unreachable database is a `503`), anything else a
     `500` whose cause is logged, never sent. `req.param::<T>("id")?`, `req.query::<T>()?`,
     `req.json::<T>()?`, `json(200, &value)`, `Error::not_found("code", msg)`.
 11. **Shutdown**: `shutdown_on_signals(true)` and `shutdown_grace(Duration)` on the builder;
     `giong::until_shutdown(fut)` around waits in your own accept loops.
+12. **A request can arrive twice.** A client that gets no answer sends the same request again,
+    also after the service crashed and restarted; the result must be as if it had been sent once.
 
 ## Which crate for which job
 
@@ -163,7 +170,7 @@ the cause and the fix.
 `giong new` writes a project that builds and passes its tests: the service, an end to end
 test, migrations, `.env.example`, a Dockerfile, a CI workflow and fast dev builds. Extend it
 rather than starting from an empty `main.rs`. `giong fix` applies only fixes that need no
-judgement (the compiler's, clippy's, and `giong check`'s own); what is left needs a decision.
+judgement (the compiler's, clippy's, `giong check`'s own, `cargo fmt`'s); the rest needs a decision.
 
 ## Local development
 
@@ -186,8 +193,9 @@ One project folder, one runner, on this machine, like `npm run dev`:
    machine.
 
 Do not run the service with `cargo run`, `cargo build --release`, Docker or a second
-terminal. One `giong dev` per checkout: in a git worktree, start its own on a free port
-(`giong dev --background --listen 127.0.0.1:PORT`) and leave the runners you did not start.
+terminal. One `giong dev` per checkout: in a git worktree, start its own and leave the
+runners you did not start. It takes the next free port when the project's is in use, and
+prints it.
 
 ## Testing
 
@@ -227,5 +235,6 @@ Log `giong::driver_choice()` at start-up to see which driver each worker got and
 
 1. Nothing blocks a worker. 2. Every wait has a deadline. 3. No `RefCell` borrow across an
 `.await`. 4. Pools, clients and routers are per worker. 5. Errors matched by code. 6.
-Transactions on `pool.get()`. 7. No Tokio-runtime crate on a worker. 8. Tests pass with
-`GIONG_DRIVER=epoll` too. 9. `giong check --json` reports nothing new.
+Transactions on `pool.get()`, and several writes for one request are one transaction. 7.
+No Tokio-runtime crate on a worker. 8. Tests pass with `GIONG_DRIVER=epoll` too. 9. `giong
+check --json` reports nothing new.

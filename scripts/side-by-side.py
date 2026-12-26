@@ -13,6 +13,11 @@ script as its runner (`target.<triple>.runner`), which only notes the command, t
 directory and the environment cargo gives each binary. Then they run as cargo would have
 run them, `--jobs` at a time, the ones that took longest in the last round first.
 
+On Linux each runs in a network of its own (scripts/own_network.py), so that a port one of
+them found free is not another one's a moment later: three of the first eight queue runs that
+failed with binaries side by side failed over such a port. Those of ON_THE_MACHINE stay on
+the machine's network.
+
 What a reader of the log relies on (scripts/ci-gate.py is one):
 
   - What a binary prints appears in one piece, under its name, when it ends.
@@ -37,9 +42,13 @@ import threading
 import time
 from pathlib import Path
 
+import own_network
+
 ROOT = Path(__file__).resolve().parent.parent
 # After how many seconds a binary that still runs is named, and how often again.
 SLOW = float(os.environ.get("SIDE_BY_SIDE_SLOW", 60))
+# What talks to containers through ports that Docker opens on the machine.
+ON_THE_MACHINE = {"giong-cli/db", "giong-cli/image"}
 SLOW_TEST = re.compile(r"test \S+(?: - should panic)? has been running for over \d+ seconds")
 
 
@@ -76,10 +85,26 @@ def name_of(command):
     return f"{os.path.basename(command['cwd'])}/{target}"
 
 
+def in_own_network(argv):
+    """What `side-by-side.py --in-own-network CMD...` does: becomes CMD, in such a network."""
+    own_network.enter()
+    os.execvp(argv[0], argv)
+
+
+IN_OWN_NETWORK = [sys.executable, os.path.abspath(__file__), "--in-own-network"]
+
+
+def no_own_network():
+    """Why this machine gives a program no network of its own, or None when it does."""
+    probe = subprocess.run([*IN_OWN_NETWORK, "true"], capture_output=True, text=True)
+    return (probe.stderr.strip().splitlines() or ["?"])[-1] if probe.returncode else None
+
+
 class Round:
-    def __init__(self, todo, jobs, out=sys.stdout):
+    def __init__(self, todo, jobs, own_networks=False, out=sys.stdout):
         self.todo = list(todo)
         self.jobs = jobs
+        self.own_networks = own_networks
         self.out = out
         # Reentrant: the handler of SIGTERM runs on the main thread, which may hold it.
         self.lock = threading.RLock()
@@ -107,9 +132,10 @@ class Round:
                 name = name_of(command)
                 file = tempfile.TemporaryFile()
                 start = time.monotonic()
+                own = self.own_networks and name not in ON_THE_MACHINE
                 try:
                     process = subprocess.Popen(
-                        command["argv"], cwd=command["cwd"], env=command["env"],
+                        [*(IN_OWN_NETWORK if own else []), *command["argv"]], cwd=command["cwd"], env=command["env"],
                         stdin=subprocess.DEVNULL, stdout=file, stderr=subprocess.STDOUT)
                 except OSError as e:
                     self.failed.append(f"{name} (did not start: {e})")
@@ -166,12 +192,21 @@ def main():
     if sys.argv[1:2] == ["--record"]:
         record(sys.argv[2], sys.argv[3:])
         return 0
+    if sys.argv[1:2] == ["--in-own-network"]:
+        in_own_network(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--jobs", type=int, required=True, help="how many binaries at once")
     parser.add_argument("cargo", nargs="+", help="after --: the arguments of `cargo test`")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs is at least 1")
+
+    why = no_own_network()
+    if why:
+        # CI would go back to failing over ports now and then, and nobody would see why.
+        if os.environ.get("CI"):
+            sys.exit(f"side-by-side: this machine gives the test binaries no network of their own ({why})")
+        print(f"side-by-side: the test binaries share this machine's ports ({why})", flush=True)
 
     todo = commands(args.cargo)
     # How long each took the last time, so that the longest do not start last.
@@ -183,7 +218,7 @@ def main():
     todo.sort(key=lambda c: -times.get(name_of(c), 0))
 
     total = len(todo)
-    this = Round(todo, args.jobs)
+    this = Round(todo, args.jobs, own_networks=not why)
     signal.signal(signal.SIGTERM, this.stopped)
     start = time.monotonic()
     status = this.run()

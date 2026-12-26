@@ -1,0 +1,9 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: resources/read
+Mcp-Name: f://7-Two/a/b%20c.md
+Content-Length: 203
+
+{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"uri":"f://7-Two/a/b%20c.md"}}

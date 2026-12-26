@@ -7,12 +7,16 @@
 //! `.env`, which `giong dev` uses to keep a laptop cool, is ignored), started
 //! on a free loopback port through `LISTEN`, with giong-mcp off. A URL
 //! instead measures a service that is already running.
+//!
+//! Before any load, one request shows that the path is right; without one
+//! named, it is `/health` or `/`, whichever answers ([`choose_path`]).
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Value};
@@ -24,6 +28,7 @@ use crate::dotenv;
 use crate::loadgen::{self, Outcome, Plan, Request, MAX_CONNS};
 use crate::project::{cargo, cargo_missing, find_manifest_dir, first_error, Project};
 use crate::report::{Failure, Finding, Report, Severity};
+use crate::service::{Endpoint, Service};
 
 pub const COMMAND: Cmd = Cmd {
     name: "bench",
@@ -31,7 +36,8 @@ pub const COMMAND: Cmd = Cmd {
     usage: "giong bench [<url>] [--rate <n>|auto|max] [--conns 50] [--duration 10] [--warmup 2]\n\
             giong bench --against <git ref> [--rounds 5] [--max-regression <percent>]\n\n\
             Without a URL, builds the project in release mode, starts it on a free port \
-            (LISTEN), and measures it; with --against, also builds <ref> in a git worktree and \
+            (LISTEN), and measures /health, or / where that does not answer (--path names another); \
+            with --against, also builds <ref> in a git worktree and \
             alternates the two builds round by round, so a slower machine affects both. \
             Latency counts from when each request was due, so a stall is charged for every \
             request that waited behind it. --rate auto (the default) first finds the most \
@@ -76,7 +82,7 @@ pub const COMMAND: Cmd = Cmd {
         Flag {
             name: "path",
             kind: Kind::Value,
-            help: "the path to request, or a weighted mix: /users@9,/health@1 (default: the URL's path, else /)",
+            help: "the path to request, or a weighted mix: /users@9,/health@1 (default: the URL's path; of the project's own service /health, else /)",
         },
         Flag {
             name: "method",
@@ -235,17 +241,29 @@ fn resolve(authority: &str) -> Result<SocketAddr, Failure> {
     } else {
         authority.to_string()
     };
-    with_port
+    let addrs: Vec<SocketAddr> = with_port
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-        .ok_or_else(|| {
-            Failure::new(
-                Code::BENCH_TARGET,
-                format!("{authority} does not resolve to an address"),
-                "check the host name in the URL",
-            )
-        })
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    one_that_accepts(&addrs).ok_or_else(|| {
+        Failure::new(
+            Code::BENCH_TARGET,
+            format!("{authority} does not resolve to an address"),
+            "check the host name in the URL",
+        )
+    })
+}
+
+/// The first of `addrs` that takes a connection, else the first. A name can
+/// stand for several addresses while the service listens on one of them:
+/// `localhost` is `::1` before `127.0.0.1` on macOS.
+fn one_that_accepts(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    let accepts = |a: &&SocketAddr| TcpStream::connect_timeout(a, Duration::from_secs(1)).is_ok();
+    let first = addrs.first().copied();
+    if addrs.len() < 2 {
+        return first;
+    }
+    addrs.iter().find(accepts).copied().or(first)
 }
 
 /// What one round measures.
@@ -295,7 +313,26 @@ impl Drop for Running {
     }
 }
 
+/// The ports looked at for the service.
+const PORTS: std::ops::Range<u16> = 12_000..20_000;
+
+/// A port of 127.0.0.1 for the service to bind a moment later. Below the ones
+/// the system gives out for port 0 and for each connection made from here:
+/// one of those could take this port first, and the service then ended with
+/// "Address already in use". One of those only where nothing below is free.
 fn free_port() -> Result<u16, Failure> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let end = PORTS.end.min(given_out_from());
+    let span = u32::from(end.saturating_sub(PORTS.start));
+    // Two runs at once begin at different places.
+    let from = std::process::id().wrapping_mul(7919);
+    for _ in 0..span.min(500) {
+        let n = from.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+        let port = PORTS.start + n as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
@@ -306,6 +343,15 @@ fn free_port() -> Result<u16, Failure> {
                 "check that 127.0.0.1 can be bound",
             )
         })
+}
+
+/// The first port that the system gives out by itself.
+fn given_out_from() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        // macOS and Windows; no fewer on Linux where the file cannot be read.
+        .unwrap_or(32_768)
 }
 
 /// The last lines of the service's log, for a failure message.
@@ -427,6 +473,75 @@ fn start(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// What to do about a service that speaks gRPC alone.
+const GRPC_FIX: &str = "giong bench cannot call a gRPC service: measure it with a gRPC load \
+                        generator, such as ghz";
+
+/// Refuses a project that has nothing to measure before a release build of it
+/// is waited for: a service that speaks gRPC alone, or one that listens
+/// nowhere, such as a queue of jobs. Only where the project itself says so;
+/// one that is not told apart here fails once it runs, as it always did.
+fn takes_http(project: &Project) -> Result<(), Failure> {
+    let dependencies = || {
+        project
+            .packages()
+            .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+            .filter(|d| d["kind"].is_null())
+    };
+    let uses = |krate: &str| dependencies().any(|d| d["name"] == krate);
+    if uses("giong-web") {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = project
+        .packages()
+        .filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent())
+        .map(Path::to_path_buf)
+        .collect();
+    let sources: Vec<String> = crate::lint::source_files(&dirs)
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect();
+    if uses("giong-grpc") && sources.iter().any(|text| serves_grpc(text)) {
+        return Err(Failure::new(
+            Code::BENCH_ERRORS,
+            "this project serves gRPC with giong-grpc, which takes no plain HTTP request",
+            format!("{GRPC_FIX}; if it answers plain HTTP too, name the path with --path"),
+        ));
+    }
+    // giong bench gives the service its address in LISTEN. A crate outside the
+    // workspace may be what reads it: then the project does not say so.
+    let listens = |text: &String| text.contains("LISTEN") || text.contains("listen");
+    let outside = |d: &Value| {
+        let path = d["path"].as_str().map(Path::new);
+        path.is_some_and(|path| !dirs.iter().any(|dir| dir == path))
+    };
+    if !sources.iter().any(listens) && !dependencies().any(outside) {
+        return Err(Failure::new(
+            Code::BENCH_TARGET,
+            "nothing in this project listens for requests: no source file reads LISTEN, the \
+             address giong bench gives the service",
+            "giong bench measures a service that answers HTTP requests. If this one does, name a \
+             path it answers with --path, or start it and give its URL: giong bench \
+             http://127.0.0.1:8080/",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a source file names giong-grpc's server: `giong_grpc::Server`, or
+/// `Server` in the braces of a `use giong_grpc::{..}`. One that only calls
+/// other services does not.
+fn serves_grpc(text: &str) -> bool {
+    let is_server = |name: &str| {
+        let rest = name.trim_start().strip_prefix("Server");
+        rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    text.split("giong_grpc::").skip(1).any(|rest| {
+        let list = rest.strip_prefix('{').and_then(|r| r.split('}').next());
+        list.map_or_else(|| is_server(rest), |names| names.split(',').any(is_server))
+    })
 }
 
 /// Builds the package around `dir` in release mode and returns its binary.
@@ -912,9 +1027,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
         }
         None => (None, None),
     };
-    let mix = match args.value("path") {
-        Some(p) => parse_mix(p)?,
-        None => vec![(url_path.unwrap_or_else(|| "/".into()), 1)],
+    // `None`: a path of the project's own service, looked for once it runs.
+    let mut mix = match (args.value("path"), url_path) {
+        (Some(p), _) => Some(parse_mix(p)?),
+        (None, path) => path.map(|p| vec![(p, 1)]),
     };
     let data = args.value("data").unwrap_or("");
     let method = args
@@ -957,27 +1073,18 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
     let mut r = Report::new("bench");
     let root = find_manifest_dir(&std::env::current_dir().unwrap_or_default());
-    let host_for = |authority: &str| authority.to_string();
-    let make_load = |authority: &str| {
-        let order = cycle(&mix);
-        Load {
-            requests: order
-                .iter()
-                .map(|&i| {
-                    Request::new(
-                        &method,
-                        &mix[i].0,
-                        &host_for(authority),
-                        &headers,
-                        data.as_bytes(),
-                    )
-                })
-                .collect(),
-            conns,
-            warmup,
-            duration,
-            timeout,
-        }
+    let request = |path: &str, authority: &str| {
+        Request::new(&method, path, authority, &headers, data.as_bytes())
+    };
+    let make_load = |mix: &[(String, u32)], authority: &str| Load {
+        requests: cycle(mix)
+            .iter()
+            .map(|&i| request(&mix[i].0, authority))
+            .collect(),
+        conns,
+        warmup,
+        duration,
+        timeout,
     };
 
     let mut rounds: Vec<Round> = Vec::new();
@@ -991,7 +1098,23 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let mut csv_dir: Option<PathBuf> = None;
 
     if let Some((addr, authority)) = &url_target {
-        let load = make_load(authority);
+        let mix = mix.unwrap_or_default();
+        r.data("path", json!(mix_text(&mix)));
+        first_answers(
+            &mix,
+            |path| request(path, authority),
+            *addr,
+            timeout,
+            &method,
+            "the service",
+            "",
+        )?;
+        if let Some((project, exe)) = super::devctl::served_at(*addr) {
+            if exe.parent().and_then(Path::file_name) == Some("debug".as_ref()) {
+                r.push(debug_build(&project));
+            }
+        }
+        let load = make_load(&mix, authority);
         if rate == Rate::Auto {
             progress(talk, "finding the most the service answers (3 s)");
             let p = probe(&load, *addr)?;
@@ -1040,6 +1163,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
     })?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
     let project = Project::at(&cwd)?;
+    // --path says that the service answers there, whatever it looks like.
+    if args.value("path").is_none() {
+        takes_http(&project)?;
+    }
     let bench_dir = crate::state::ensure_sub(&root, &["bench"]).map_err(|e| {
         Failure::new(
             Code::BENCH_TARGET,
@@ -1110,14 +1237,66 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
     let env = service_env(&root, args.value("workers"));
     notes.extend(env.2.iter().cloned());
-    let load = make_load("127.0.0.1");
+
+    // The first build, once it has answered a first request: the probe or the
+    // first round goes on with it instead of starting it again.
+    let mut ready: Option<Running> = None;
+    let chosen = mix.is_none();
+    if chosen {
+        let (path, running) = if matches!(method.as_str(), "GET" | "HEAD") {
+            let (path, running) =
+                choose_path(&builds[0], &env, &log, &root, &method, timeout, |path| {
+                    request(path, "127.0.0.1")
+                })?;
+            (path, Some(running))
+        } else {
+            // A request that changes something is not tried on one path after
+            // the other.
+            ("/".to_string(), None)
+        };
+        ready = running;
+        notes.push(format!(
+            "measured {path}, because no path was given (--path chooses another)"
+        ));
+        mix = Some(vec![(path, 1)]);
+    }
+    let mix = mix.unwrap_or_default();
+    r.data("path", json!(mix_text(&mix)));
+    r.data("path_chosen", json!(chosen));
+    // Every build answers before any load: a path only one of them has would
+    // else be found out after the first round of the other.
+    for b in &builds {
+        // One that runs already is the first build ([`choose_path`]).
+        let running = match ready.take() {
+            Some(running) => running,
+            None => start(b, &env, &log, &format!("first request {}", b.label))?,
+        };
+        first_answers(
+            &mix,
+            |path| request(path, "127.0.0.1"),
+            running.addr,
+            timeout,
+            &method,
+            &b.label,
+            ", and read .giong/bench/service.log",
+        )?;
+        // Two builds never run at once: a second address of the service (its
+        // metrics, say) can be bound by one only.
+        if builds.len() == 1 {
+            ready = Some(running);
+        }
+    }
+    let load = make_load(&mix, "127.0.0.1");
 
     if rate == Rate::Auto {
         progress(
             talk,
             &format!("finding the most {} answers (3 s)", builds[0].label),
         );
-        let running = start(&builds[0], &env, &log, "probe")?;
+        let running = match ready.take() {
+            Some(running) => running,
+            None => start(&builds[0], &env, &log, "probe")?,
+        };
         let p = probe(&load, running.addr)?;
         drop(running);
         probe_rps = Some(p);
@@ -1131,7 +1310,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
         };
         for b in order {
             progress(talk, &format!("round {i}/{rounds_n}: {}", b.label));
-            let mut running = start(b, &env, &log, &format!("round {i} {}", b.label))?;
+            let mut running = match ready.take() {
+                Some(running) => running,
+                None => start(b, &env, &log, &format!("round {i} {}", b.label))?,
+            };
             let outcome = loadgen::run(&load.plan(running.addr, fixed));
             if let Ok(Some(status)) = running.child.try_wait() {
                 return Err(Failure::new(
@@ -1171,6 +1353,224 @@ fn run(args: &Args) -> Result<Report, Failure> {
         max_regression,
     )?;
     Ok(r)
+}
+
+/// The mix as `--path` takes it.
+fn mix_text(mix: &[(String, u32)]) -> String {
+    mix.iter()
+        .map(|(path, weight)| match weight {
+            1 => path.clone(),
+            w => format!("{path}@{w}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The warning about a service that `giong dev` runs as a debug build.
+fn debug_build(project: &Path) -> Finding {
+    Finding::new(
+        Code::BENCH_DEBUG_BUILD,
+        Severity::Warning,
+        "these are the numbers of a debug build",
+    )
+    .detail(format!(
+        "giong dev runs the service of {} as a debug build, which compiles fast and answers \
+         fewer requests than the release build that production runs",
+        project.display()
+    ))
+    .fix(
+        "giong bench without a URL, in that project, builds the release and measures it; or \
+         restart with giong dev --release",
+    )
+}
+
+/// How often a first request is tried again while every answer is an error:
+/// a service that fails now and then is measured, with its failures counted.
+const FIRST_TRIES: usize = 5;
+
+/// How long the first request may take when the path was given: a service
+/// that does not answer at all is found by the probe or the rounds, which
+/// say how many requests failed.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// Sends each path of the mix once, before any load, and stops when all of
+/// them answer with an error status (4xx, 5xx): the load would measure how
+/// fast the service refuses.
+fn first_answers(
+    mix: &[(String, u32)],
+    request: impl Fn(&str) -> Request,
+    addr: SocketAddr,
+    timeout: Duration,
+    method: &str,
+    who: &str,
+    log: &str,
+) -> Result<(), Failure> {
+    let mut seen = Vec::new();
+    for _ in 0..FIRST_TRIES {
+        seen.clear();
+        for (path, _) in mix {
+            match loadgen::once(addr, &request(path), timeout.min(FIRST_WAIT)) {
+                Ok(status) if status >= 400 => {
+                    seen.push(format!("{method} {path} answered {status}"));
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+    Err(Failure::new(
+        Code::BENCH_ERRORS,
+        format!(
+            "{who} refuses the request to measure: {}; no load was sent",
+            seen.join(", ")
+        ),
+        format!(
+            "give --path a route the service answers, such as --path /health (giong routes \
+             lists them), with --method, --data and --header if it needs them{log}"
+        ),
+    ))
+}
+
+/// How long the service may take to say its routes after it listens.
+const ROUTES_WAIT: Duration = Duration::from_secs(3);
+
+/// How many routes a refusal names.
+const ROUTES_SHOWN: usize = 10;
+
+/// The path to measure when nobody named one: `/health` (every project from
+/// `giong new` has it), else `/`, whichever answers with 2xx, and the service
+/// it was found on. No other route is asked: one that nobody named may call
+/// somebody else's service, and the load would go there. The refusal names
+/// them instead, to choose from.
+fn choose_path(
+    build: &Build,
+    env: &(Vec<(String, String)>, Vec<&'static str>, Vec<String>),
+    log: &Path,
+    root: &Path,
+    method: &str,
+    timeout: Duration,
+    request: impl Fn(&str) -> Request,
+) -> Result<(String, Running), Failure> {
+    let mut seen = Vec::new();
+    let mut statuses: Vec<u16> = Vec::new();
+    let running = start(build, env, log, "looking for a path")?;
+    for path in ["/health", "/"] {
+        match loadgen::once(running.addr, &request(path), timeout) {
+            Ok(200..=299) => return Ok((path.to_string(), running)),
+            Ok(status) => {
+                statuses.push(status);
+                seen.push(format!("{path} {status}"));
+            }
+            Err(why) => seen.push(format!("{path} {why}")),
+        }
+    }
+    drop(running);
+    if statuses.is_empty() {
+        return Err(Failure::new(
+            Code::BENCH_TARGET,
+            format!(
+                "the service answers no plain HTTP/1.1 request: {}{}",
+                seen.join(", "),
+                log_tail(log)
+            ),
+            "giong bench measures HTTP/1.1 without TLS: start the service without TLS_CERT and \
+             TLS_KEY for the benchmark, and read .giong/bench/service.log",
+        ));
+    }
+    // What a giong-grpc service answers to a request that is not gRPC.
+    if statuses.iter().all(|s| *s == 415) {
+        return Err(Failure::new(
+            Code::BENCH_ERRORS,
+            format!(
+                "the service takes no plain HTTP request: {}",
+                seen.join(", ")
+            ),
+            GRPC_FIX,
+        ));
+    }
+    let mut fix = "name the path to measure with --path (and --method, --data, --header if the \
+                   request needs them)"
+        .to_string();
+    let paths = other_paths(build, env, log, root);
+    if paths.is_empty() {
+        fix.push_str(
+            "; giong routes lists those of a running service with giong-mcp, and \
+             .giong/bench/service.log has what this one wrote",
+        );
+    } else {
+        let shown = paths[..paths.len().min(ROUTES_SHOWN)].join(", ");
+        let _ = write!(fix, ". The GET routes of the service: {shown}");
+        let more = paths.len().saturating_sub(ROUTES_SHOWN);
+        if more > 0 {
+            let _ = write!(fix, " and {more} more (giong routes lists them)");
+        }
+    }
+    Err(Failure::new(
+        Code::BENCH_ERRORS,
+        format!(
+            "no path to measure was given, and neither /health nor / answers {method} with 2xx: {}",
+            seen.join(", ")
+        ),
+        fix,
+    ))
+}
+
+/// The GET routes of the service besides `/health` and `/`, as `--path` takes
+/// them; none when it does not say. They come from its giong-mcp, which the
+/// measured rounds run without, so the service is started once more for them,
+/// with a Unix socket of its own to ask on: none on Windows.
+fn other_paths(
+    build: &Build,
+    env: &(Vec<(String, String)>, Vec<&'static str>, Vec<String>),
+    log: &Path,
+    root: &Path,
+) -> Vec<String> {
+    let socket = super::dev::mcp_socket(&root.join(".giong"), 0);
+    let _ = std::fs::remove_file(&socket);
+    let mut env = env.clone();
+    env.0.retain(|(k, _)| !k.starts_with("GIONG_MCP"));
+    env.0
+        .push(("GIONG_MCP".into(), format!("unix:{}", socket.display())));
+    let routes = match start(build, &env, log, "reading the routes") {
+        Ok(_running) => routes(&socket),
+        Err(_) => Vec::new(),
+    };
+    let _ = std::fs::remove_file(&socket);
+    if let Some(dir) = socket.parent().filter(|d| !d.starts_with(root)) {
+        let _ = std::fs::remove_dir(dir);
+    }
+    let mut paths: Vec<String> = routes
+        .iter()
+        .filter(|r| r.method == "GET" && !matches!(r.pattern.as_str(), "/" | "/health"))
+        .map(|r| super::routes::sample_path(&r.pattern))
+        .collect();
+    crate::order::sort(&mut paths);
+    paths.dedup();
+    paths
+}
+
+/// The routes the service's giong-mcp lists, once it listens; none when the
+/// service has no giong-mcp or serves no giong-web app.
+fn routes(socket: &Path) -> Vec<super::routes::Route> {
+    let service = Service {
+        endpoint: Endpoint::Unix(socket.to_path_buf()),
+        token: None,
+        found_in: "giong bench".into(),
+    };
+    let deadline = Instant::now() + ROUTES_WAIT;
+    loop {
+        match service
+            .call("routes", json!({}))
+            .and_then(|a| super::routes::parse(&a))
+        {
+            Ok(apps) if apps.iter().any(|(_, routes)| !routes.is_empty()) => {
+                return apps.into_iter().flat_map(|(_, routes)| routes).collect();
+            }
+            // It answers, without a routes tool.
+            Err(f) if f.code != Code::MCP_UNREACHABLE => return Vec::new(),
+            _ if Instant::now() > deadline => return Vec::new(),
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// The most the service answers: 1 s of warm-up, 2 s measured, as fast as it
@@ -1432,6 +1832,47 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port that the system gives out by itself could be another program's
+    /// before the service binds it.
+    #[test]
+    fn a_service_gets_a_port_that_nobody_is_given() {
+        let (one, two) = (free_port().unwrap(), free_port().unwrap());
+        assert_ne!(one, two);
+        for port in [one, two] {
+            // (All of them are given out on a machine set up that way.)
+            assert!(port < given_out_from() || given_out_from() <= PORTS.start);
+            assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{port}");
+        }
+    }
+
+    #[test]
+    fn a_grpc_server_is_told_from_a_client() {
+        for (text, serves) in [
+            ("use giong_grpc::Server;", true),
+            ("use giong_grpc::{Code,\n    Server, Sink};", true),
+            ("let s = giong_grpc::Server::new();", true),
+            ("use giong_grpc::{Channel, Code};\nstruct Server;", false),
+            ("use giong_grpc::ServerThing;", false),
+            ("use giong_grpc::Channel; // }", false),
+            ("use giong_web::Server;", false),
+        ] {
+            assert_eq!(serves_grpc(text), serves, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_address_of_a_name_that_takes_no_connection_is_passed_over() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        // The same port, where nothing listens.
+        let closed = SocketAddr::from(([127, 0, 0, 2], open.port()));
+        assert_eq!(one_that_accepts(&[closed, open]), Some(open));
+        assert_eq!(one_that_accepts(&[open, closed]), Some(open));
+        assert_eq!(one_that_accepts(&[closed, closed]), Some(closed));
+        assert_eq!(one_that_accepts(&[closed]), Some(closed));
+        assert_eq!(one_that_accepts(&[]), None);
+    }
 
     #[test]
     fn a_service_that_only_answers_errors_stops_the_benchmark() {

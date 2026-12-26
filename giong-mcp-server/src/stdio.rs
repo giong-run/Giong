@@ -15,7 +15,9 @@ use giong::sync::{mpsc, oneshot};
 use giong::JoinHandle;
 use giong_json::Value;
 
-use crate::protocol::{self, answer_text, Era, Message, Refusal, INVALID_REQUEST, PARSE_ERROR};
+use crate::protocol::{
+    self, answer_text, Ask, Era, Message, Refusal, INVALID_REQUEST, PARSE_ERROR,
+};
 use crate::server::{until, Notify, Origin};
 use crate::{log, App};
 
@@ -32,7 +34,7 @@ impl<S: 'static> App<S> {
     /// and output, until the input ends.
     ///
     /// Nothing else may write to standard output meanwhile: `println!` in a
-    /// tool breaks the protocol. Standard error is free, for logs.
+    /// handler breaks the protocol. Standard error is free, for logs.
     ///
     /// Calls run side by side, up to 256 at once. One that its client
     /// cancels is dropped. After the input has ended, those still running
@@ -110,7 +112,7 @@ impl<S: 'static> App<S> {
             Ok(Message::Notification { method, params }) => {
                 if method == "notifications/cancelled" {
                     if let Some(id) = params.get("requestId") {
-                        calls.cancel(id);
+                        calls.cancel(|running| running.id == *id);
                     }
                 }
                 return Ok(());
@@ -122,15 +124,11 @@ impl<S: 'static> App<S> {
             Ok(era) => era,
             Err(refusal) => return output.send(refusal.message(Some(id), Era::Stateless)).await,
         };
-        if era == Era::Stateless && method == "subscriptions/listen" {
-            return match self.0.listen(&id, &params) {
-                Ok(listened) => {
-                    output.send(listened.acknowledged).await?;
-                    output.line(answer_text(id, era, Ok(listened.result))).await
-                }
-                Err(refusal) => output.send(refusal.message(Some(id), era)).await,
-            };
-        }
+        let ask = match self.0.ask(era, method, params) {
+            Ok(ask) => ask,
+            Err(refusal) => return output.send(refusal.message(Some(id), era)).await,
+        };
+        let listens = matches!(&ask, Ask::News(uris) if !uris.is_empty());
         if calls.count() >= MAX_CALLS {
             let why = format!("{MAX_CALLS} calls are running: wait for one to end");
             let refusal = Refusal::new(200, INVALID_REQUEST, why);
@@ -158,41 +156,50 @@ impl<S: 'static> App<S> {
                     caller: None,
                     notify: Some(notify),
                 };
-                let answer = app.0.answer(era, &method, params, origin).await;
+                let answer = app.0.answer(&id, era, ask, origin).await;
                 drop(open);
                 let _ = to_client.line(answer_text(id, era, answer)).await;
             }
         });
-        calls.0.push((id, call));
+        calls.0.push(Running { id, call, listens });
         Ok(())
     }
 }
 
 /// The calls being answered. Dropped with the server, it drops them.
 #[derive(Default)]
-struct Calls(Vec<(Value, JoinHandle<()>)>);
+struct Calls(Vec<Running>);
+
+struct Running {
+    id: Value,
+    call: JoinHandle<()>,
+    /// It ends only when it is told to.
+    listens: bool,
+}
 
 impl Calls {
     /// How many are running.
     fn count(&mut self) -> usize {
-        self.0.retain(|(_, call)| !call.is_finished());
+        self.0.retain(|running| !running.call.is_finished());
         self.0.len()
     }
 
-    fn cancel(&mut self, id: &Value) {
-        self.0.retain(|(i, call)| {
-            let cancelled = i == id;
+    fn cancel(&mut self, which: impl Fn(&Running) -> bool) {
+        self.0.retain(|running| {
+            let cancelled = which(running);
             if cancelled {
-                call.abort();
+                running.call.abort();
             }
             !cancelled
         });
     }
 
+    /// Waits for those that end by themselves.
     async fn finish(&mut self) {
-        while let Some((_, call)) = self.0.last_mut() {
-            // A panic outside a tool: nothing is left to say to its client.
-            let _ = call.await;
+        self.cancel(|running| running.listens);
+        while let Some(running) = self.0.last_mut() {
+            // A panic outside a handler: nothing is left to say to its client.
+            let _ = (&mut running.call).await;
             self.0.pop();
         }
     }
@@ -200,8 +207,8 @@ impl Calls {
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        for (_, call) in &self.0 {
-            call.abort();
+        for running in &self.0 {
+            running.call.abort();
         }
     }
 }
@@ -354,5 +361,58 @@ mod tests {
         }
         let expected = ["one\r", &long, "too long", "two", "last"];
         assert!(lines == expected, "{} lines", lines.len());
+    }
+
+    /// A change is heard from the moment the client may know that it
+    /// listens: here it comes while that is being written.
+    #[test]
+    fn news_right_after_a_client_listens() {
+        /// One line, and the end once `Changing` is told of the change.
+        struct Input(io::Cursor<Vec<u8>>, threads::Receiver<()>);
+        impl io::Read for Input {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                let read = self.0.read(into)?;
+                if read == 0 {
+                    let heard = self.1.recv_timeout(Duration::from_secs(30));
+                    heard.map_err(|_| io::ErrorKind::TimedOut)?;
+                }
+                Ok(read)
+            }
+        }
+        struct Changing(crate::Updates, threads::Sender<()>);
+        impl Write for Changing {
+            fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+                let said = |what: &[u8]| line.windows(what.len()).any(|w| w == what);
+                if said(b"subscriptions/acknowledged") {
+                    self.0.resource("a:b");
+                } else if said(b"resources/updated") {
+                    let _ = self.1.send(());
+                }
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{{"_meta":{{"{}":"{}","{}":{{}}}},"notifications":{{"resourceSubscriptions":["a:b"]}}}}}}"#,
+            protocol::META_VERSION,
+            protocol::STATELESS,
+            protocol::META_CAPABILITIES,
+        );
+        line.push('\n');
+        let updates = crate::Updates::new();
+        let (heard, end) = threads::channel();
+        let input = io::BufReader::new(Input(io::Cursor::new(line.into_bytes()), end));
+        giong::block_on(async {
+            let app = crate::Mcp::new("t", "0")
+                .resource(crate::Resource::new("a:b", ""), |_| async {
+                    Ok(crate::Contents::text(""))
+                })
+                .updates(&updates)
+                .build(());
+            let output = Changing(updates.clone(), heard);
+            app.serve_lines(input, output).await.unwrap();
+        });
     }
 }

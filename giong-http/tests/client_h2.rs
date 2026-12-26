@@ -15,6 +15,10 @@ use giong_http::client::{Client, ErrorKind};
 use giong_http::{Request, Response, Server, Version};
 use giong_tls::{ktls_stats, Certificates, Ktls, TlsAcceptor, TlsConnector};
 
+use refused::refused_addr;
+
+#[path = "support/refused.rs"]
+mod refused;
 #[cfg(target_os = "linux")]
 #[path = "support/slow_reader.rs"]
 mod slow_reader;
@@ -1499,19 +1503,13 @@ fn preconnect_reports_a_bad_url_and_a_server_that_is_not_there() {
         let client = Client::new();
         let e = client.preconnect("ftp://example.com/").await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Request, "{e}");
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let (_refusing, closed) = refused_addr();
         let e = client
-            .preconnect(&format!("http://127.0.0.1:{port}"))
+            .preconnect(&format!("http://{closed}"))
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Connect, "{e}");
-        assert_eq!(
-            client.connections(&format!("http://127.0.0.1:{port}")),
-            (0, 0)
-        );
+        assert_eq!(client.connections(&format!("http://{closed}")), (0, 0));
     });
 }
 

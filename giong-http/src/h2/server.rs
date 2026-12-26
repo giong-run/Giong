@@ -75,7 +75,7 @@ use super::frame::{self, Head, Reason, PREFACE};
 use super::hpack::{Decoder, Encoder, Index, Known, TABLE_SIZE};
 use super::request::{Builder, Built, TrailerBlock};
 use super::wake::Wakers;
-use crate::body::{Failure, Next, Pipe, RateClock, StreamBody};
+use crate::body::{Failure, Next, Piece, Pipe, RateClock, StreamBody};
 use crate::budget::{self, Charge};
 use crate::heap::HeapFuture;
 use crate::park::Reserved;
@@ -295,7 +295,7 @@ enum Send {
     /// A body written as it is produced: the current piece, sent from `at`.
     Stream {
         body: StreamBody,
-        piece: Vec<u8>,
+        piece: Piece,
         at: usize,
     },
     /// A file's range, read a piece at a time: the piece read last, sent
@@ -370,9 +370,8 @@ impl Stream {
     fn sendable(&self) -> bool {
         match &self.send {
             Send::Bytes { body, at } => *at < body.len() && self.send_window > 0,
-            Send::Stream { piece, at, .. } | Send::File { piece, at, .. } => {
-                *at < piece.len() && self.send_window > 0
-            }
+            Send::Stream { piece, at, .. } => *at < piece.len() && self.send_window > 0,
+            Send::File { piece, at, .. } => *at < piece.len() && self.send_window > 0,
             Send::End(_) => true,
             Send::Waiting | Send::Done => false,
         }
@@ -381,24 +380,25 @@ impl Stream {
     fn has_data(&self) -> bool {
         match &self.send {
             Send::Bytes { body, at } => *at < body.len(),
-            Send::Stream { piece, at, .. } | Send::File { piece, at, .. } => *at < piece.len(),
+            Send::Stream { piece, at, .. } => *at < piece.len(),
+            Send::File { piece, at, .. } => *at < piece.len(),
             _ => false,
         }
     }
 
     /// Bytes of the response held in memory and not sent yet: what counts
     /// against the connection's budget for responses. A `&'static` body
-    /// costs nothing.
+    /// costs nothing. A shared piece counts in full, since nothing says who
+    /// else holds it.
     fn unsent(&self) -> u64 {
         match &self.send {
             Send::Bytes {
                 body: Body::Owned(bytes),
                 at,
             } => (bytes.len() - *at) as u64,
+            Send::Stream { piece, at, .. } => (piece.len() - *at) as u64,
             // A file's piece is taken out while the next one is read.
-            Send::Stream { piece, at, .. } | Send::File { piece, at, .. } => {
-                piece.len().saturating_sub(*at) as u64
-            }
+            Send::File { piece, at, .. } => piece.len().saturating_sub(*at) as u64,
             _ => 0,
         }
     }
@@ -2007,7 +2007,7 @@ impl<'a> Session<'a> {
         st.send = match body {
             Body::Stream(body) => Send::Stream {
                 body,
-                piece: Vec::new(),
+                piece: Piece::default(),
                 at: 0,
             },
             Body::File(file) => Send::File {
@@ -2086,50 +2086,56 @@ impl<'a> Session<'a> {
                 st.deadline = None;
             }
         }
-        let unsent_before = st.unsent();
-        if let Send::Stream { body, piece, at } = &mut st.send {
-            if *at >= piece.len() {
-                match body.poll_next(&waker) {
-                    Poll::Ready(Next::Piece(next)) => {
-                        *piece = next;
-                        *at = 0;
+        // Only these two take more to send here.
+        let mut unsent = (0, 0);
+        if matches!(st.send, Send::Stream { .. } | Send::File { .. }) {
+            unsent.0 = st.unsent();
+            if let Send::Stream { body, piece, at } = &mut st.send {
+                if *at >= piece.len() {
+                    match body.poll_next(&waker) {
+                        Poll::Ready(Next::Piece(next)) => {
+                            *piece = next;
+                            *at = 0;
+                        }
+                        Poll::Ready(Next::End(fields)) => {
+                            trailers = fields;
+                            ended = true;
+                        }
+                        Poll::Ready(Next::Aborted) => aborted = true,
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Next::End(fields)) => {
-                        trailers = fields;
-                        ended = true;
+                } else if let Piece::Owned(piece) = piece {
+                    // A small piece that has not left yet: the next small one
+                    // goes into the same DATA frame.
+                    if *at == 0 && piece.len() < DATA_FRAME {
+                        body.take_small(piece, DATA_FRAME - piece.len());
                     }
-                    Poll::Ready(Next::Aborted) => aborted = true,
-                    Poll::Pending => {}
-                }
-            } else if *at == 0 && piece.len() < DATA_FRAME {
-                // A small piece that has not left yet: the next small one
-                // goes into the same DATA frame.
-                body.take_small(piece, DATA_FRAME - piece.len());
-            }
-        }
-        if let Send::File {
-            file,
-            next,
-            left,
-            piece,
-            at,
-            reading,
-        } = &mut st.send
-        {
-            if *at >= piece.len() {
-                match poll_file(file, next, left, piece, reading, &waker) {
-                    Poll::Ready(Ok(true)) => *at = 0,
-                    Poll::Ready(Ok(false)) => ended = true,
-                    Poll::Ready(Err(_)) => aborted = true,
-                    Poll::Pending => {}
                 }
             }
+            if let Send::File {
+                file,
+                next,
+                left,
+                piece,
+                at,
+                reading,
+            } = &mut st.send
+            {
+                if *at >= piece.len() {
+                    match poll_file(file, next, left, piece, reading, &waker) {
+                        Poll::Ready(Ok(true)) => *at = 0,
+                        Poll::Ready(Ok(false)) => ended = true,
+                        Poll::Ready(Err(_)) => aborted = true,
+                        Poll::Pending => {}
+                    }
+                }
+            }
+            if ended {
+                st.send = Send::End(trailers);
+            }
+            unsent.1 = st.unsent();
         }
-        if ended {
-            st.send = Send::End(trailers);
-        }
-        let unsent_after = st.unsent();
-        self.unsent = self.unsent + unsent_after - unsent_before;
+        self.unsent = self.unsent + unsent.1 - unsent.0;
         self.held -= released;
         if released > 0 {
             self.grant_due = true;
@@ -2313,7 +2319,22 @@ impl<'a> Session<'a> {
                         sent = n;
                     }
                 }
-                Send::Stream { piece, at, .. } | Send::File { piece, at, .. } => {
+                Send::Stream { piece, at, .. } => {
+                    let n = (piece.len() - *at).min(limit);
+                    if n > 0 {
+                        frame::write_head(&mut self.out, n, frame::DATA, 0, id);
+                        self.out.extend_from_slice(&piece[*at..*at + n]);
+                        *at += n;
+                        sent = n;
+                    }
+                    if *at == piece.len() {
+                        // Let go now, not when the next piece comes: a quiet
+                        // stream would keep the last event, shared or not.
+                        *piece = Piece::default();
+                        *at = 0;
+                    }
+                }
+                Send::File { piece, at, .. } => {
                     let n = (piece.len() - *at).min(limit);
                     if n > 0 {
                         frame::write_head(&mut self.out, n, frame::DATA, 0, id);

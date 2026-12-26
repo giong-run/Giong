@@ -187,6 +187,7 @@ pub struct Listener {
     closed: Option<Error>,
     /// Attempts to open a connection that failed in a row.
     failures: u32,
+    auto_reconnect: bool,
 }
 
 impl Listener {
@@ -201,7 +202,16 @@ impl Listener {
             channels,
             closed: None,
             failures: 0,
+            auto_reconnect: true,
         })
+    }
+
+    /// Controls whether [`recv`](Self::recv) opens a new connection after a
+    /// disconnect. Enabled by default. Disable this to manage retries in the
+    /// caller. A closed listener keeps returning the disconnect error until
+    /// it is replaced or automatic reconnect is enabled again.
+    pub fn set_auto_reconnect(&mut self, enabled: bool) {
+        self.auto_reconnect = enabled;
     }
 
     /// The next notification sent to one of the channels listened to, in
@@ -215,7 +225,8 @@ impl Listener {
     /// waited than the listener keeps (see [Memory](Self#memory)). Read the
     /// state the notifications report on again, then call `recv` again. Any
     /// other error comes from opening a new connection, and the next call
-    /// tries again.
+    /// tries again. If [automatic reconnect is disabled](Self::set_auto_reconnect),
+    /// the disconnect error is returned instead of opening a new connection.
     ///
     /// Cancel safe: if the future is dropped, no notification is lost; the
     /// next call returns it. A connection being opened is closed, and the
@@ -243,6 +254,13 @@ impl Listener {
                     self.closed = Some(e);
                 }
             }
+        }
+        if !self.auto_reconnect {
+            return Err(self
+                .closed
+                .as_ref()
+                .expect("closed listener has an error")
+                .clone());
         }
         self.reopen().await
     }

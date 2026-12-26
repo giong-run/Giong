@@ -987,6 +987,500 @@ fn a_worktree_inside_the_project_is_a_project_of_its_own() {
     assert!(answers(port), "the main checkout stopped serving");
 }
 
+/// Two worktrees of one repository name the same port in the files they
+/// share: the second is served on the next free one, and its service told so.
+/// An address of its own is kept, and refused when it is in use.
+#[test]
+fn a_worktree_is_served_on_a_free_port() {
+    if !has_command("dev") || !toolchain("a_worktree_is_served_on_a_free_port") {
+        return;
+    }
+    let main = project("devctl-port-main");
+    let _stop = StopOnDrop(&main);
+    // The ones after it are looked for by giong dev, not by another test.
+    let port = free_ports(8);
+    known_address(&main, port);
+    let home = main.join("target/home");
+    let at = |dir: &TempDir, words: &[&str], port: u16| {
+        dev(dir, words, port).env("GIONG_HOME", &home).run()
+    };
+    at(&main, &["--background"], port).expect_code(0);
+    assert!(answers(port));
+
+    let tree = project("devctl-port-tree");
+    let _stop_tree = StopOnDrop(&tree);
+    tree.write("src/main.rs", &service_by_listen());
+    known_address(&tree, port);
+    // An address of the command line or the environment is meant for this
+    // one; so is the example's while this is no worktree.
+    let address = format!("127.0.0.1:{port}");
+    let start = || dev(&tree, &["--background"], port).env("GIONG_HOME", &home);
+    let worktree = || linked_worktree(&tree, "tree");
+    for (from, run) in [
+        ("--listen", start().arg("--listen").arg(&address)),
+        ("LISTEN", start().env("LISTEN", &address)),
+        ("no worktree", start()),
+    ] {
+        worktree();
+        if from == "no worktree" {
+            tree.write(".git", "gitdir: ../.git/modules/tree\n");
+        }
+        let out = run.run();
+        assert_ne!(out.code(), 0, "{from}: {}", out.dump());
+        assert!(out.stdout.contains("GIONG-E5014"), "{from}: {}", out.dump());
+        at(&tree, &["stop"], port);
+    }
+
+    worktree();
+    // As a person reads it: the JSON has the address in its data.
+    let out = giong(["dev", "--background"])
+        .dir(tree.path())
+        .env("GIONG_HOME", &home)
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(0);
+    let v = status(&tree, port);
+    let served = v["data"]["addresses"][0].as_str().unwrap_or("").to_string();
+    let other: u16 = served.rsplit(':').next().unwrap().parse().unwrap();
+    assert!((port + 1..=port + 50).contains(&other), "{v:#}");
+    assert!(answers(other) && answers(port));
+    // It says why, and who has the port the files name.
+    let holder = format!("giong dev of {}", main.path().display());
+    let notes = port_notes(&tree);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains(&served) && notes[0].contains(&holder));
+    assert_eq!(out.stdout.matches(&*notes[0]).count(), 1, "{}", out.dump());
+}
+
+/// [`SERVICE`] on the address that giong dev gives it.
+fn service_by_listen() -> String {
+    let text = SERVICE
+        .replace("\"E2E_PORT\").expect(\"E2E_PORT\")", "\"LISTEN\").unwrap()")
+        .replace("(\"127.0.0.1\", port.parse::<u16>().unwrap())", "&*port");
+    assert!(text.contains("bind(&*port)") && text.contains("\"LISTEN\""));
+    text
+}
+
+/// Makes `dir` what `git worktree add` leaves.
+fn linked_worktree(dir: &TempDir, name: &str) {
+    dir.write(".git", &format!("gitdir: /repo/.git/worktrees/{name}\n"));
+}
+
+/// What the background runner said of a port other than the files' one.
+fn port_notes(dir: &TempDir) -> Vec<String> {
+    dir.read(".giong/runner.log")
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == "note" && v["wanted"].is_string())
+        .map(|v| v["message"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A service that binds once the services of three worktrees have started, so
+/// that each runner chose its port before any of them had one: by itself, or
+/// with the socket of giong dev as giong takes it. Where `target/late` is, it
+/// binds a second after another one answers at its address.
+const MEETS: &str = r#"use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+fn main() {
+    let address = std::env::var("LISTEN").unwrap();
+    let meet = std::path::PathBuf::from(std::env::var("E2E_MEET").unwrap());
+    std::fs::write(meet.join(std::process::id().to_string()), "").unwrap();
+    let start = Instant::now();
+    while std::fs::read_dir(&meet).unwrap().count() < 3 && start.elapsed().as_secs() < 60 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if std::fs::remove_file("target/late").is_ok() {
+        let (start, to) = (Instant::now(), address.parse().unwrap());
+        while start.elapsed().as_secs() < 120 {
+            if TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok() {
+                std::thread::sleep(Duration::from_secs(1));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    let (inherited, _ready) = {
+        use std::os::fd::FromRawFd;
+        let fd = |key: &str| -> Option<i32> {
+            std::env::var(key).ok()?.split('=').next()?.parse().ok()
+        };
+        let mut ready = fd("GIONG_DEV_READY")
+            .map(|fd| unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) });
+        if let Some(ready) = &mut ready {
+            ready.write_all(b"\n").unwrap();
+        }
+        let l = fd("GIONG_DEV_LISTEN").map(|fd| unsafe { TcpListener::from_raw_fd(fd) });
+        (l, ready)
+    };
+    #[cfg(not(unix))]
+    let inherited: Option<TcpListener> = None;
+    let l = inherited.unwrap_or_else(|| TcpListener::bind(&address).unwrap());
+    let name = std::env::var("E2E_NAME").unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{name}");
+    }
+}
+"#;
+
+/// `giong dev` started in three worktrees at the same moment finds the same
+/// port free three times: each is served on one of its own all the same, and
+/// says which, once.
+#[test]
+fn worktrees_started_at_once_get_a_port_each() {
+    if !has_command("dev") || !toolchain("worktrees_started_at_once_get_a_port_each") {
+        return;
+    }
+    // The service binds by itself; off Windows also with a giong that takes
+    // the sockets of giong dev.
+    for shares in [false, true] {
+        if shares && cfg!(windows) {
+            continue;
+        }
+        let port = free_ports(8);
+        let home = TempDir::new("devctl-at-once-home");
+        let meet = TempDir::new("devctl-at-once-meet");
+        let trees: Vec<TempDir> = (0..3)
+            .map(|n| {
+                let dir = if shares {
+                    project_with_giong("devctl-at-once")
+                } else {
+                    project("devctl-at-once")
+                };
+                dir.write("src/main.rs", MEETS);
+                known_address(&dir, port);
+                linked_worktree(&dir, &format!("t{n}"));
+                dir
+            })
+            .collect();
+        trees[0].write("target/late", "");
+        let _stop: Vec<StopOnDrop> = trees.iter().map(StopOnDrop).collect();
+        let outs: Vec<Out> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..3)
+                .map(|n| {
+                    // All three have to be built before the first one binds.
+                    let run = giong(["dev", "--background", "--ready-timeout", "240"])
+                        .dir(trees[n].path())
+                        .env("GIONG_HOME", home.path())
+                        .env("E2E_MEET", meet.path())
+                        .env("E2E_NAME", format!("tree {n}"))
+                        .env_remove("LISTEN")
+                        .env_remove("CARGO_TARGET_DIR")
+                        .timeout(Duration::from_secs(300));
+                    s.spawn(move || run.run())
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let mut ports = Vec::new();
+        for (n, (tree, out)) in trees.iter().zip(&outs).enumerate() {
+            let log = tree.read(".giong/runner.log");
+            assert_eq!(out.code(), 0, "tree {n}: {}\n{log}", out.dump());
+            let v = status(tree, port);
+            let served = v["data"]["addresses"][0].as_str().unwrap().to_string();
+            let own: u16 = served.rsplit(':').next().unwrap().parse().unwrap();
+            assert_eq!(body_of(own), Some(format!("tree {n}")), "{v:#}\n{log}");
+            // The port it went on from is no start that failed.
+            assert_eq!(v["data"]["restarts"], 0, "{v:#}\n{log}");
+            let notes = port_notes(tree);
+            assert_eq!(notes.len(), usize::from(own != port), "{notes:?}\n{log}");
+            for note in &notes {
+                assert!(note.contains(&served), "{served}: {notes:?}");
+                assert_eq!(out.stdout.matches(&**note).count(), 1, "{}", out.dump());
+            }
+            ports.push(own);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 3, "{ports:?}");
+    }
+}
+
+/// Nothing serves while the code does not compile, and the port is free for
+/// another program: a worktree goes on to the next one then too.
+#[test]
+fn a_worktree_that_lost_its_port_takes_the_next() {
+    if !has_command("dev") || !toolchain("a_worktree_that_lost_its_port_takes_the_next") {
+        return;
+    }
+    // Only Linux closes the port of sockets that giong dev hands down.
+    for shares in [false, true] {
+        if shares && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let dir = if shares {
+            project_with_giong("devctl-lost-port")
+        } else {
+            project("devctl-lost-port")
+        };
+        let _stop = StopOnDrop(&dir);
+        let port = free_ports(8);
+        dir.write("src/main.rs", MEETS);
+        known_address(&dir, port);
+        linked_worktree(&dir, "lost");
+        // Nobody to meet.
+        for n in 0..3 {
+            dir.write(&format!("target/meet/{n}"), "");
+        }
+        let at = |words: &[&str]| {
+            dev(&dir, words, port)
+                .env("GIONG_HOME", dir.join("target/home"))
+                .env("E2E_MEET", dir.join("target/meet"))
+                .env("E2E_NAME", "lost")
+                .run()
+        };
+        at(&["--background"]).expect_code(0);
+        assert_eq!(body_of(port).as_deref(), Some("lost"));
+        assert_eq!(port_notes(&dir), [""; 0]);
+
+        dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+        at(&["wait"]).expect_code(1);
+        let mut other = None;
+        wait_for("the port to be free", Duration::from_secs(30), || {
+            other = TcpListener::bind(("127.0.0.1", port)).ok();
+            other.is_some()
+        });
+        dir.write("src/main.rs", MEETS);
+        let out = at(&["wait"]);
+        out.expect_code(0);
+        let v = out.report("dev");
+        let served = v["data"]["addresses"][0].as_str().unwrap().to_string();
+        let own: u16 = served.rsplit(':').next().unwrap().parse().unwrap();
+        assert_ne!(own, port);
+        assert_eq!(body_of(own).as_deref(), Some("lost"), "{}", out.dump());
+        let notes = port_notes(&dir);
+        assert!(notes.len() == 1 && notes[0].contains(&served), "{notes:?}");
+    }
+}
+
+/// What the service says of its own bind counts, whatever a look at the port
+/// finds: the program that had it may have ended since, and Windows lets a
+/// plain bind succeed where giong's is refused. It is another port of the
+/// service when the next one is refused too: that ends the search.
+#[test]
+fn a_port_refused_to_the_service_is_gone_on_from() {
+    if !has_command("dev") || !toolchain("a_port_refused_to_the_service_is_gone_on_from") {
+        return;
+    }
+    let dir = project("devctl-refused-port");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(8);
+    // `target/refused` names the address that somebody has for a moment, and
+    // `target/second` is there when the service binds a second port too.
+    let binds = r#"
+    let mut starts = std::fs::OpenOptions::new().create(true).append(true)
+        .open("target/starts").unwrap();
+    writeln!(starts, "{port}").unwrap();
+    if std::fs::read_to_string("target/refused").is_ok_and(|a| a == port) {
+        eprintln!("cannot listen: Address already in use (os error 98)");
+        std::process::exit(1);
+    }
+    let second = std::env::var("E2E_PORT").unwrap();
+    let _second = std::path::Path::new("target/second").exists()
+        .then(|| std::net::TcpListener::bind(format!("127.0.0.1:{second}")).unwrap());
+    let l = "#;
+    let service = service_by_listen().replacen("\n    let l = ", binds, 1);
+    assert!(service.contains("target/second"));
+    dir.write("src/main.rs", &service);
+    dir.write("target/refused", &format!("127.0.0.1:{port}"));
+    known_address(&dir, port);
+    linked_worktree(&dir, "refused");
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_port = second.local_addr().unwrap().port();
+    let at = |words: &[&str]| {
+        dev(&dir, words, second_port)
+            .env("GIONG_HOME", dir.join("target/home"))
+            .run()
+    };
+    let starts = || -> Vec<String> {
+        let all = dir.read("target/starts");
+        all.lines().map(String::from).collect()
+    };
+    at(&["--background"]).expect_code(0);
+    let addresses = || status(&dir, port)["data"]["addresses"].clone();
+    let served = addresses();
+    let own = served[0].as_str().unwrap().to_string();
+    assert_eq!(starts(), [format!("127.0.0.1:{port}"), own.clone()]);
+    assert_ne!(own, format!("127.0.0.1:{port}"));
+    assert!(answers(own.rsplit(':').next().unwrap().parse().unwrap()));
+    let notes = port_notes(&dir);
+    assert!(notes.len() == 1 && notes[0].contains(&own), "{notes:?}");
+
+    dir.write("target/second", "");
+    let changed = service.replace("listening on", "listens on");
+    assert_ne!(changed, service);
+    dir.write("src/main.rs", &changed);
+    let out = at(&["wait"]);
+    out.expect_code(1);
+    assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
+    let tried = starts().split_off(2);
+    assert!(tried.len() == 2 && tried[0] == own, "{tried:?}");
+    // The next save starts on the address it had.
+    assert_eq!(addresses(), served);
+    drop(second);
+    std::fs::remove_file(dir.join("target/second")).unwrap();
+    dir.write("src/main.rs", &service);
+    at(&["wait"]).expect_code(0);
+    assert_eq!(addresses(), served);
+    assert_eq!(port_notes(&dir), notes);
+}
+
+/// While a service gets ready to bind its port, another giong dev's may take
+/// it and answer there. That is no sign of one's own, whether or not one has
+/// served before: a worktree goes on to the next port, and the main checkout
+/// is told that its port is in use.
+#[test]
+fn another_giong_devs_service_is_not_taken_for_the_own_one() {
+    if !has_command("dev") || !toolchain("another_giong_devs_service_is_not_taken_for_the_own_one")
+    {
+        return;
+    }
+    let home = TempDir::new("devctl-answers-home");
+    let port = free_ports(8);
+    let of = |tag: &str, code: &str| {
+        let dir = project(tag);
+        dir.write("src/main.rs", code);
+        known_address(&dir, port);
+        // Nobody to meet.
+        for n in 0..3 {
+            dir.write(&format!("target/meet/{n}"), "");
+        }
+        dir
+    };
+    let run = |dir: &TempDir, words: &[&str]| {
+        dev(dir, words, port)
+            .env("GIONG_HOME", home.path())
+            .env("E2E_MEET", dir.join("target/meet"))
+            .env("E2E_NAME", "own")
+    };
+    let start = ["--background", "--ready-timeout", "240"];
+    let other = of("devctl-answers-other", &service_by_listen());
+    linked_worktree(&other, "other");
+    let _stop_other = StopOnDrop(&other);
+    // The other one takes the port once the service that is `late` waits for
+    // somebody to answer there.
+    let other_takes_the_port = |dir: &TempDir| {
+        wait_for("the service to start", Duration::from_secs(200), || {
+            !dir.join("target/late").exists()
+        });
+        run(&other, &["--background"]).run().expect_code(0);
+        assert!(answers(port));
+    };
+
+    let tree = of("devctl-answers-tree", MEETS);
+    linked_worktree(&tree, "tree");
+    let _stop_tree = StopOnDrop(&tree);
+    run(&tree, &start).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("own"));
+    tree.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
+    run(&tree, &["wait"]).run().expect_code(1);
+    wait_for("the port to be free", Duration::from_secs(30), || {
+        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    });
+    tree.write("target/late", "");
+    tree.write("src/main.rs", MEETS);
+    other_takes_the_port(&tree);
+    let out = run(&tree, &["wait"]).run();
+    out.expect_code(0);
+    let v = out.report("dev");
+    let served = v["data"]["addresses"][0].as_str().unwrap().to_string();
+    let own: u16 = served.rsplit(':').next().unwrap().parse().unwrap();
+    assert_ne!(own, port, "{v:#}\n{}", tree.read(".giong/runner.log"));
+    assert_eq!(body_of(own).as_deref(), Some("own"));
+
+    dev(&other, &["stop"], port).run().expect_code(0);
+    let main = of("devctl-answers-main", MEETS);
+    let _stop_main = StopOnDrop(&main);
+    main.write("target/late", "");
+    let out = std::thread::scope(|s| {
+        let first = run(&main, &start);
+        let first = s.spawn(move || first.run());
+        other_takes_the_port(&main);
+        first.join().unwrap()
+    });
+    assert_ne!(out.code(), 0, "{}", out.dump());
+    assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
+
+    // The same port of the other IP version is another address: the service
+    // counts as started there at once, not after --ready-timeout.
+    if TcpListener::bind(("::1", port)).is_err() {
+        eprintln!("no IPv6 here: the same port of ::1 is not tried");
+        return;
+    }
+    let six = of("devctl-answers-six", MEETS);
+    let _stop_six = StopOnDrop(&six);
+    six.write(".env", &format!("LISTEN=[::1]:{port}\n"));
+    let out = run(&six, &start).run();
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+}
+
+/// A worktree's runner that was killed left its service behind: the next one
+/// waits for the port that service had, not for the one the files name, which
+/// the main checkout goes on holding.
+#[cfg(unix)]
+#[test]
+fn a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port() {
+    if !has_command("dev")
+        || !toolchain("a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port")
+    {
+        return;
+    }
+    let port = free_ports(8);
+    let _main = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let dir = project("devctl-left-worktree");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", &service_by_listen());
+    known_address(&dir, port);
+    linked_worktree(&dir, "left");
+    // Where the project does not watch: a runner adds itself there, and one
+    // killed as it starts a service again leaves no word of that service.
+    let home = dir.join("target/home");
+    let start = || {
+        let run = dev(&dir, &["--background"], port).env("GIONG_HOME", &home);
+        run.run().expect_code(0);
+        status(&dir, port)["data"].clone()
+    };
+    let mut now = start();
+    // Nobody told the service to end, so it gets a second to do it by itself
+    // and then a signal. The wait for the port was another second, always: a
+    // slow machine may take as long, but not each time.
+    let quick = (0..5).any(|_| {
+        let runner = now["pid"].as_u64().unwrap() as u32;
+        let killed = Command::new("kill")
+            .args(["-KILL", &runner.to_string()])
+            .status();
+        assert!(killed.unwrap().success());
+        wait_for("the runner to end", Duration::from_secs(10), || {
+            !alive(runner)
+        });
+        let next = start();
+        assert_eq!(next["addresses"], now["addresses"]);
+        now = next;
+        let log = dir.read(".giong/runner.log");
+        let events: Vec<giong_json::Value> = log
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .collect();
+        let waits = events
+            .iter()
+            .position(|v| {
+                v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("still finishing"))
+            })
+            .unwrap_or_else(|| panic!("no service was left behind: {log}"));
+        let at = |n: usize| events[n]["time"].as_u64().unwrap();
+        at(waits + 1) - at(waits) < 2000
+    });
+    assert!(quick, "{}", dir.read(".giong/runner.log"));
+}
+
 /// A project deleted while `giong dev` runs, as an agent's worktree is once
 /// its work is merged: the runner stops the service, gives the port back and
 /// leaves, since no `giong dev stop` can name it any more. Unix only: Windows
@@ -1585,9 +2079,16 @@ fn main() {
 }
 "#;
 
-/// A project of [`HOLDS_A_REQUEST`], with a giong that takes sockets.
+/// A project of [`HOLDS_A_REQUEST`].
 #[cfg(unix)]
 fn project_holding_a_request(tag: &str) -> TempDir {
+    let dir = project_with_giong(tag);
+    dir.write("src/main.rs", HOLDS_A_REQUEST);
+    dir
+}
+
+/// A project with a giong that takes sockets.
+fn project_with_giong(tag: &str) -> TempDir {
     let dir = TempDir::new(tag);
     new_package(
         &dir,
@@ -1599,7 +2100,6 @@ fn project_holding_a_request(tag: &str) -> TempDir {
         "[package]\nname = \"giong\"\nversion = \"1.6.0\"\nedition = \"2021\"\n",
     );
     dir.write("fakegiong/src/lib.rs", "");
-    dir.write("src/main.rs", HOLDS_A_REQUEST);
     std::fs::create_dir_all(dir.join("home")).unwrap();
     dir
 }
@@ -2497,4 +2997,348 @@ fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
     assert!(status.success(), "{status:?}");
     assert_eq!(doc["command"], "dev", "{doc:#}");
     reader.join().unwrap();
+}
+
+/// The numbers of a debug build are not those of the service: `giong bench
+/// <url>` of a service that `giong dev` runs says so, and of its release
+/// build it does not.
+#[test]
+fn a_benchmark_of_the_debug_build_says_so() {
+    if !toolchain("a_benchmark_of_the_debug_build_says_so") {
+        return;
+    }
+    let dir = project("devctl-bench");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let bench_at = |from: &std::path::Path, port: u16| {
+        let out = giong(["bench", "--rate", "20", "--conns", "1", "--warmup", "0"])
+            .arg("--duration")
+            .arg("0.2")
+            .arg(format!("http://localhost:{port}/"))
+            .arg("--json")
+            .dir(from)
+            .env("GIONG_HOME", dir.join("home"))
+            .run();
+        let v = out.report("bench");
+        out.expect_code(0);
+        let findings = v["findings"].as_array().unwrap().clone();
+        findings.into_iter().find(|f| f["code"] == "GIONG-E5077")
+    };
+    let bench = |from: &std::path::Path| bench_at(from, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let found = bench(dir.path()).expect("a warning about the debug build");
+    assert_eq!(found["severity"], "warning");
+    assert!(found["fix"].as_str().unwrap().contains("giong bench"));
+    // The same from another folder: the runner is found by its address.
+    let elsewhere = TempDir::new("devctl-bench-elsewhere");
+    assert!(bench(elsewhere.path()).is_some());
+
+    // What a runner that was killed left behind says nothing of the program
+    // that has its port now.
+    let mut left = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = other.local_addr().unwrap();
+    left["pid_started"] = giong_json::json!("1");
+    left["addresses"] = giong_json::json!([address.to_string()]);
+    dir.write(".giong/dev.json", &left.to_string());
+    std::thread::spawn(move || {
+        for mut s in other.incoming().flatten() {
+            std::thread::spawn(move || {
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                while s.read(&mut [0u8; 1024]).is_ok_and(|n| n > 0) {
+                    let _ = s.write_all(answer);
+                }
+            });
+        }
+    });
+    assert_eq!(bench_at(dir.path(), address.port()), None);
+
+    dev(&dir, &["--background", "--release"], port)
+        .run()
+        .expect_code(0);
+    assert_eq!(bench(dir.path()), None);
+}
+
+/// A service that starts only on a database that `giong db` prepared: it
+/// needs the folder of the file, and refuses a file that says `old`.
+const NEEDS_DATABASE: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let text = std::fs::read_to_string("data/devctl.db").unwrap_or_default();
+    if !std::path::Path::new("data").is_dir() || text.ends_with("old") {
+        eprintln!("the database is not ready");
+        std::process::exit(1);
+    }
+    std::fs::write("data/devctl.db", "SQLite format 3\0new").unwrap();
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// `giong db <words>` in the project, which ends with `code`.
+fn db_in(dir: &TempDir, words: &[&str], code: i32) -> giong_json::Value {
+    let mut run = giong(["db"]);
+    for w in words {
+        run = run.arg(*w);
+    }
+    let out = run
+        .arg("--json")
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("DATABASE_URL")
+        .run();
+    let v = out.report("db");
+    out.expect_code(code);
+    v
+}
+
+/// What serves once the runner has taken every request made so far.
+fn served_by(dir: &TempDir, port: u16) -> u64 {
+    let out = dev(dir, &["wait"], port).run();
+    out.report("dev");
+    out.expect_code(0);
+    assert!(answers(port), "{}", out.dump());
+    status(dir, port)["data"]["service_pid"].as_u64().unwrap()
+}
+
+/// The service failed to start for want of its database: `giong db up` or
+/// `giong db reset` prepared it, and giong dev still waited for a save of a
+/// source file that had nothing wrong. It starts again now, and a service
+/// that serves is started again on another file only when it has to be.
+#[test]
+fn giong_db_starts_the_service_that_failed_without_its_database() {
+    if !toolchain("giong_db_starts_the_service_that_failed_without_its_database") {
+        return;
+    }
+    let dir = project("devctl-db");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write("src/main.rs", NEEDS_DATABASE);
+    dir.write(
+        ".env",
+        &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/devctl.db\n"),
+    );
+    let db = |words: &[&str]| db_in(&dir, words, 0);
+    let served = || served_by(&dir, port);
+
+    dev(&dir, &["--background"], port).run().expect_code(1);
+    wait_failed(&dir, port, "start");
+    let v = db(&["up", "--engine", "sqlite"]);
+    let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}\n{log}");
+    let first = served();
+    // Nothing waits for the database any more: up leaves the service alone.
+    let v = db(&["up", "--engine", "sqlite"]);
+    assert_eq!(v["data"]["restart_asked"], false, "{v:#}");
+    assert_eq!(served(), first);
+
+    // A reset gives it another file, so the service that serves goes over
+    // to it.
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    assert!(v["data"]["moved"]["to"].is_string(), "{v:#}");
+    let second = served();
+    assert_ne!(second, first);
+    assert_eq!(dir.read("data/devctl.db"), "SQLite format 3\0new");
+
+    // The case of a changed migration: the service refuses its file, and
+    // the reset alone brings it back.
+    dir.write("data/devctl.db", "SQLite format 3\0old");
+    dir.write(".env", &(dir.read(".env") + "TOUCHED=1\n"));
+    wait_failed(&dir, port, "start");
+    let builds = events(&dir, "build");
+    let v = db(&["reset", "--yes"]);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    served();
+    assert_eq!(events(&dir, "build"), builds, "it was built again");
+}
+
+/// A service that has its SQLite file open in WAL mode, as far as another
+/// program can tell: SQLite holds a shared lock on it then, idle or not.
+const HOLDS_DATABASE: &str = r#"use std::io::{Read, Write};
+#[cfg(unix)]
+fn share(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // F_SETLK with F_RDLCK for 510 bytes, as `struct flock` is laid out.
+    let (set, lock) = if cfg!(target_os = "linux") {
+        (6, [0i64, 0x4000_0002, 510, 0])
+    } else {
+        (8, [0x4000_0002i64, 510, 1 << 32, 0])
+    };
+    assert_ne!(unsafe { fcntl(file.as_raw_fd(), set, lock.as_ptr()) }, -1);
+}
+// An open file is enough.
+#[cfg(not(unix))]
+fn share(_: &std::fs::File) {}
+
+fn main() {
+    std::fs::create_dir_all("data").unwrap();
+    let mut db = std::fs::File::options().read(true).append(true).create(true).open("data/devctl.db").unwrap();
+    share(&db);
+    if db.metadata().unwrap().len() == 0 {
+        write!(db, "SQLite format 3\0{}", std::process::id()).unwrap();
+    }
+    let l = std::net::TcpListener::bind(std::env::var("LISTEN").unwrap()).unwrap();
+    for mut s in l.incoming().flatten() {
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndev-ctl-ok");
+    }
+}
+"#;
+
+/// SQLite gives a database to nobody while a service has it open: giong dev
+/// stops its service for a reset, and starts it once on the emptied database.
+/// It does so too when the reset is refused, since another program has the file
+/// open.
+#[test]
+fn a_service_lets_go_of_its_database_for_a_reset() {
+    if !toolchain("a_service_lets_go_of_its_database_for_a_reset") {
+        return;
+    }
+    let dir = project("devctl-letgo");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write("src/main.rs", HOLDS_DATABASE);
+    dir.write(
+        ".env",
+        &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/devctl.db\n"),
+    );
+    let request = dir.join(".giong/let-go");
+    // Left by a reset that was killed: no process has this number.
+    let nobody = u32::MAX.to_string();
+    dir.write(".giong/let-go", &nobody);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let first = served_by(&dir, port);
+    dir.write(".giong/let-go", &nobody);
+    wait_for("the request to go", Duration::from_secs(60), || {
+        !request.exists()
+    });
+    assert_eq!(served_by(&dir, port), first);
+
+    let v = db_in(&dir, &["reset", "--yes"], 0);
+    assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
+    let kept = std::fs::read(dir.join(v["data"]["moved"]["to"].as_str().unwrap())).unwrap();
+    assert_eq!(kept, format!("SQLite format 3\0{first}").as_bytes());
+    let second = served_by(&dir, port);
+    assert_ne!(second, first);
+    // What the new service wrote, or the tables of the `sqlite3` shell where
+    // there is one.
+    let database = || std::fs::read(dir.join("data/devctl.db")).unwrap();
+    let new = database();
+    assert_ne!(new, kept);
+    assert!(!request.exists());
+    assert_eq!(status(&dir, port)["data"]["restarts"], 1);
+
+    struct ByHand(std::process::Child);
+    impl Drop for ByHand {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let exe = format!("target/debug/devctl{}", std::env::consts::EXE_SUFFIX);
+    let other = free_port();
+    let _by_hand = ByHand(
+        std::process::Command::new(dir.join(exe))
+            .current_dir(dir.path())
+            .env("LISTEN", format!("127.0.0.1:{other}"))
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the other service", Duration::from_secs(60), || {
+        answers(other)
+    });
+    let v = db_in(&dir, &["reset", "--yes"], 2);
+    assert_eq!(v["error"]["code"], "GIONG-E5033", "{v:#}");
+    assert_ne!(served_by(&dir, port), second);
+    assert_eq!(database(), new);
+    assert!(!request.exists());
+}
+
+/// `giong dev --once` runs its service one time: a reset neither waits for it to
+/// let go of the database nor says that it starts again.
+#[test]
+fn a_reset_asks_nothing_of_a_runner_with_once() {
+    if !toolchain("a_reset_asks_nothing_of_a_runner_with_once") {
+        return;
+    }
+    let dir = project("devctl-once-db");
+    let port = free_port();
+    dir.write("src/main.rs", HOLDS_DATABASE);
+    let database = |name: &str| {
+        dir.write(
+            ".env",
+            &format!("LISTEN=127.0.0.1:{port}\nDATABASE_URL=sqlite:data/{name}.db\n"),
+        );
+    };
+    database("devctl");
+    std::thread::scope(|s| {
+        s.spawn(|| dev(&dir, &["--once"], port).run());
+        // Dropped before the scope waits for the thread, whatever fails here.
+        let _stop = StopOnDrop(&dir);
+        wait_for("the service", Duration::from_secs(300), || answers(port));
+
+        // Nobody takes this request: a reset that asks puts its own in its place.
+        let nobody = u32::MAX.to_string();
+        dir.write(".giong/let-go", &nobody);
+        let v = db_in(&dir, &["reset", "--yes"], 2);
+        assert_eq!(v["error"]["code"], "GIONG-E5033", "{v:#}");
+        assert!(dir.join(".giong/let-go").exists(), "it asked");
+
+        // A database that nothing has open is emptied, and nothing is started.
+        dir.write("data/other.db", "SQLite format 3\0rows");
+        database("other");
+        let v = db_in(&dir, &["reset", "--yes"], 0);
+        assert!(v["data"]["moved"]["to"].is_string(), "{v:#}");
+        assert_eq!(v["data"]["restart_asked"], false, "{v:#}");
+    });
+}
+
+/// A repository can hold a folder, or a link, with the name of a request to
+/// the runner: that is none, and it is there at every look. The service was
+/// started again for ever, or never served.
+#[test]
+fn a_folder_named_as_a_request_asks_nothing() {
+    if !has_command("dev") || !toolchain("a_folder_named_as_a_request_asks_nothing") {
+        return;
+    }
+    let dir = project("devctl-requests");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    for name in ["stop", "restart", "wait"] {
+        dir.write(&format!(".giong/{name}/kept"), "");
+    }
+    // Where the project does not watch: a runner adds itself there.
+    dev(&dir, &["--background"], port)
+        .env("GIONG_HOME", dir.join("target/home"))
+        .run()
+        .expect_code(0);
+    // The runner has looked for requests again and again by the time it has
+    // seen this save.
+    dir.write("src/main.rs", &service_saying("dev-ctl-v2"));
+    let v = wait_built(&dir, port, 2);
+    assert_eq!(body_of(port).as_deref(), Some("dev-ctl-v2"));
+    let log = dir.read(".giong/runner.log");
+    assert_eq!(v["data"]["restarts"], 1, "{v:#}\n{log}");
+    assert!(!log.contains("giong db changed"), "{log}");
+    let state = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
+    assert!(state["synced_at"].is_null(), "{state:#}");
+    // It cannot be asked, so it is told at once.
+    let out = dev(&dir, &["stop"], port).run();
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(30), "{:?}", out.elapsed);
+    assert_eq!(status(&dir, port)["data"]["running"], false);
+    // It says what is in the way, for the next one to be asked.
+    let v = out.report("dev");
+    let folder = dir.join(".giong").join("stop");
+    let fix = format!("remove {}", folder.display());
+    assert_eq!(v["findings"][0]["fix"], fix, "{v:#}");
 }

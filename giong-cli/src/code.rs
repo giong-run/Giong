@@ -5,13 +5,13 @@
 //! | Codes | Owner (thread) | Commands |
 //! |---|---|---|
 //! | E5000-E5029 | A | the command itself, `doctor`, `check`, `explain`, `clean`, `mcp`, `dev`, `sandbox` |
-//! | E5030-E5039, E5080-E5089 | B | `new`, `ai`, `fix` |
+//! | E5030-E5039, E5078, E5080-E5088 | B | `new`, `ai`, `fix` (E5078 is also `check`'s) |
 //! | E5040-E5049 | C | `db`, config |
 //! | E5050-E5054 | D | `routes`, `openapi`, dashboard |
 //! | E5055-E5059 | C | `top`, the giong-mcp client (`service.rs`) |
-//! | E5060-E5064 | C | `bench` |
+//! | E5060-E5064, E5077 | C | `bench` |
 //! | E5065-E5069 | D | recording |
-//! | E5070-E5079 | C | `image` |
+//! | E5070-E5076, E5079 | C | `image` |
 //! | E5090-E5098 | | `upgrade`, the release checks of `doctor` |
 //! | E5099 | gateway | `gateway`, `serve` (their own errors are giong-gateway's, E4400-E4449) |
 //!
@@ -120,6 +120,8 @@ codes! {
     IMAGE_LOAD = 5074, "ImageLoad", "the image could not be loaded into Docker or Podman";
     IMAGE_PUSH = 5075, "ImagePush", "the image could not be pushed to the registry";
     IMAGE_TAG = 5076, "ImageTag", "the image name or tag is not valid";
+    BENCH_DEBUG_BUILD = 5077, "BenchDebugBuild", "the service measured is a debug build";
+    NOT_FORMATTED = 5078, "NotFormatted", "files are not formatted as cargo fmt writes them";
     FIX_DIRTY = 5080, "FixDirty", "the project has changes that are not committed";
     FIX_FAILED = 5081, "FixFailed", "cargo could not apply its fixes";
     FIX_CONFLICT = 5082, "FixConflict", "a fix no longer matches the code";

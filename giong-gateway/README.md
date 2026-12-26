@@ -90,7 +90,8 @@ comes and it is not running, and stopped again after `idle_ttl` without requests
   `engine_model`, else the model's name) are filled in the arguments and the `env` values.
 - Before each start the gateway checks that nothing listens on the engine's loopback port:
   another program there would answer the health URL and read the prompts, so the start
-  fails instead (`GIONG-E4412`). An engine that exits while its health URL answers fails
+  fails instead (`GIONG-E4412`). It waits up to a second for the port first, since the kernel
+  may keep it for some milliseconds after the engine before has exited. An engine that exits while its health URL answers fails
   too.
 - The requests that start it wait for its health URL to answer (asked every 50 ms), up to `start_timeout`
   (5 minutes by default), instead of the queue's `max_wait`; then it gets them like any

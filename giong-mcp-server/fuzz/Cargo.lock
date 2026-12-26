@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "giong-mcp-server"
-version = "1.6.37"
+version = "1.6.38"
 dependencies = [
  "giong",
  "giong-http",

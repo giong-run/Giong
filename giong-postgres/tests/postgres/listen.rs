@@ -172,6 +172,27 @@ fn channel_names_postgres_would_change_are_refused_before_sending() {
 }
 
 #[test]
+fn manual_reconnect_returns_the_disconnect_and_can_resume_auto_reconnect() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1);
+        let mut listener = pool.listen("manual_reopen").await.unwrap();
+        listener.set_auto_reconnect(false);
+        terminate_listeners(s, "manual_reopen");
+        let disconnected = timeout(WAIT, listener.recv()).await.unwrap().unwrap_err();
+        assert_ne!(disconnected.kind(), ErrorKind::NotificationsMissed);
+        let still_closed = timeout(WAIT, listener.recv()).await.unwrap().unwrap_err();
+        assert_eq!(disconnected.kind(), still_closed.kind());
+
+        listener.set_auto_reconnect(true);
+        let reopened = timeout(WAIT, listener.recv()).await.unwrap().unwrap_err();
+        assert_eq!(reopened.kind(), ErrorKind::NotificationsMissed);
+        let sender = Client::connect(&s.local()).await.unwrap();
+        notify(&sender, "manual_reopen", "after").await;
+        assert_eq!(next(&mut listener).await.payload(), "after");
+    });
+}
+
+#[test]
 fn a_closed_connection_is_opened_again_and_reported_as_missed() {
     run(|s| async move {
         let pool = Pool::new(s.local(), 1);
