@@ -146,9 +146,9 @@ fn entry(pid: u64) -> Option<ProcessEntry> {
 mod tests {
     #[test]
     fn a_child_has_this_process_as_its_parent() {
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1"])
-            // The ping outlives the cmd: nothing may wait for its output.
+        // Not from a shell, which would leave it behind when it is killed.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -160,9 +160,14 @@ mod tests {
         let _ = child.wait();
         assert_eq!(parent, Some(u64::from(std::process::id())));
         let name = name.unwrap_or_default();
-        assert!(name.eq_ignore_ascii_case("cmd.exe"), "{name}");
-        // It has ended, though `child` holds a handle to it still.
-        assert_eq!(super::program_name(pid), None);
+        assert!(name.eq_ignore_ascii_case("ping.exe"), "{name}");
+        // It has ended, though `child` holds a handle to it still. The system
+        // lists it until its last thread is gone, a moment after `wait`.
+        let since = std::time::Instant::now();
+        while super::program_name(pid).is_some() {
+            assert!(since.elapsed().as_secs() < 30, "still listed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(super::parent(u64::from(u32::MAX - 3)), None);
     }
 }
