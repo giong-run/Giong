@@ -312,7 +312,9 @@ pub(crate) async fn recv<B: IoBufMut>(
         return (Err(os_err(res)), buf);
     }
     let got = incoming.take_fds();
-    if incoming.flags() & libc::MSG_CTRUNC != 0 {
+    // Without room for descriptors the kernel closes any that came and sets
+    // the flag too: the caller asked for the bytes only, and has them.
+    if fds && incoming.flags() & libc::MSG_CTRUNC != 0 {
         drop(got);
         return (Err(truncated()), buf);
     }

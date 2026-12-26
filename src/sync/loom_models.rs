@@ -318,3 +318,26 @@ fn a_bounded_sender_dropped_on_another_thread_ends_an_armed_wait() {
         t.join().unwrap();
     });
 }
+
+/// Two senders in line, and the first gives up while the receiver makes
+/// room on another thread: whether it was granted the slot or had left by
+/// then, the second one gets it.
+#[test]
+fn a_bounded_send_dropped_while_it_is_served_passes_its_slot_on() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::bounded(1);
+        tx.try_send(0).unwrap();
+        let mut first = Box::pin(tx.send(1));
+        assert!(poll_once(first.as_mut()).is_pending());
+        let mut second = Box::pin(tx.send(2));
+        assert!(poll_once(second.as_mut()).is_pending());
+        let t = thread::spawn(move || {
+            assert_eq!(rx.try_recv(), Ok(0));
+            rx
+        });
+        drop(first);
+        block_on(second).unwrap();
+        let mut rx = t.join().unwrap();
+        assert_eq!(rx.try_recv(), Ok(2));
+    });
+}

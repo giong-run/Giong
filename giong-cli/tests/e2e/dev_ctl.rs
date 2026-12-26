@@ -104,14 +104,23 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// Whether `pid` runs. A zombie has ended: in a container whose init does
-/// not reap, a detached runner that exited stays one.
+/// not reap, a detached runner that exited stays one. X is one being reaped.
+/// `kill -0` takes one for alive, so macOS asks `ps`.
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return !state.is_empty() && !state.starts_with('Z');
+    }
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         let state = stat
             .rfind(')')
             .and_then(|i| stat[i + 1..].split_whitespace().next());
-        if state == Some("Z") {
+        if matches!(state, Some("Z" | "X")) {
             return false;
         }
     }
@@ -2023,19 +2032,27 @@ fn a_start_without_an_address_counts_from_when_main_began() {
     let port = free_port();
     let out = dev(&dir, &["--background"], port).run();
     assert_eq!(out.code(), 0, "{}", out.dump());
-    let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
-    let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
-    let ready = runner
-        .lines()
-        .filter_map(|l| giong_json::parse(l).ok())
-        .filter(|v| v["event"] == "ready")
-        .filter_map(|v| v["time"].as_u64())
-        .next_back();
-    let began = service
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("main began at "))
-        .filter_map(|ms| ms.parse::<u64>().ok())
-        .next_back();
+    // On a busy machine `--background` can be back before the program has
+    // written its line: the start counted without it then.
+    let (mut runner, mut service) = (String::new(), String::new());
+    let (mut ready, mut began) = (None, None);
+    let since = Instant::now();
+    while (ready.is_none() || began.is_none()) && since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+        runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+        ready = runner
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .filter(|v| v["event"] == "ready")
+            .filter_map(|v| v["time"].as_u64())
+            .next_back();
+        began = service
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|ms| ms.parse::<u64>().ok())
+            .next_back();
+    }
     let (Some(ready), Some(began)) = (ready, began) else {
         panic!(
             "the logs do not say when the start counted and when main began:\n{}\nthe \
@@ -2585,6 +2602,67 @@ fn a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended() {
     assert!(answers(port));
 }
 
+/// `giong dev status` reads `dev.json`, then looks at the processes it names.
+/// A service that ended in between, for the next build or by itself, was one
+/// that "has stopped", without a reason, though the runner had written
+/// `building` by then, or was about to write why (#1220).
+#[cfg(unix)]
+#[test]
+fn status_never_takes_a_service_that_just_ended_for_one_that_has_stopped() {
+    let name = "status_never_takes_a_service_that_just_ended_for_one_that_has_stopped";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = project("devctl-just-ended");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let signal = |name: &str, pid: u64| {
+        let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+        assert!(sent.unwrap().success());
+    };
+    // What status says when the service ends while the runner cannot run, and
+    // `then` happens a moment after status began.
+    let ends_unseen = |then: &dyn Fn(u64)| {
+        let v = status(&dir, port);
+        let pid = |key: &str| v["data"][key].as_u64().unwrap();
+        let (runner, service) = (pid("pid"), pid("service_pid"));
+        signal("-STOP", runner);
+        signal("-KILL", service);
+        wait_for("the service to end", Duration::from_secs(10), || {
+            !alive(service as u32)
+        });
+        let told = std::thread::scope(|s| {
+            let told = s.spawn(|| status(&dir, port));
+            std::thread::sleep(Duration::from_millis(300));
+            then(runner);
+            told.join().unwrap()
+        });
+        signal("-CONT", runner);
+        told
+    };
+
+    // The runner sees it, and says why nothing serves.
+    let v = ends_unseen(&|runner| signal("-CONT", runner));
+    assert_eq!(v["data"]["state"], "failed", "{v:#}");
+    assert_eq!(v["data"]["failure"]["stage"], "exited", "{v:#}");
+    dir.write("src/main.rs", &service_saying("dev-again1"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+
+    // It was ended for the next build.
+    let state = dir.join(".giong/dev.json");
+    let v = ends_unseen(&|_| {
+        let doc = std::fs::read_to_string(&state).unwrap();
+        let mut doc = giong_json::parse(&doc).unwrap();
+        doc["build"]["state"] = giong_json::json!("building");
+        std::fs::write(dir.join(".giong/next"), doc.to_string()).unwrap();
+        std::fs::rename(dir.join(".giong/next"), &state).unwrap();
+    });
+    assert_eq!(v["data"]["state"], "building", "{v:#}");
+    assert_eq!(v["ok"], true, "{v:#}");
+}
+
 /// A build script that takes a minute when `target/slow` is there, and says
 /// which process it is.
 const SLOW_BUILD: &str = r#"fn main() {
@@ -2633,8 +2711,10 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
 
 /// Saves at the moments that matter, made by a cargo that stands in for the
 /// real one: `during` is run before the build and `after` once the program
-/// is linked and before cargo says so, each once, and `log` has a line for the start of each build and
-/// one for the end of each that was not given up.
+/// is linked and before cargo says so, each once, and `log` has a line for the
+/// start of each build and one for the end of each that was not given up
+/// before that. `after` comes last: the runner may see that save before this
+/// cargo has ended.
 #[cfg(unix)]
 #[test]
 fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
@@ -2658,8 +2738,8 @@ echo start >> "$STEPS/log"
 step during
 out=$("$REAL_CARGO" "$@")
 code=$?
-step after
 echo end >> "$STEPS/log"
+step after
 printf '%s\n' "$out"
 exit $code"#,
         "",
@@ -2804,7 +2884,14 @@ fn a_build_that_writes_into_the_project_still_serves() {
     dev(&dir, &["--background"], port).run().expect_code(0);
     dir.write("src/main.rs", &service_saying("dev-gen-ok"));
     dev(&dir, &["wait"], port).run().expect_code(0);
-    assert_eq!(body_of(port).as_deref(), Some("dev-gen-ok"));
+    // What the build wrote is a change too, so one more start may come: this
+    // service is ended before the next one binds the port.
+    let mut body = None;
+    wait_for("an answer", Duration::from_secs(60), || {
+        body = body_of(port);
+        body.is_some()
+    });
+    assert_eq!(body.as_deref(), Some("dev-gen-ok"));
 }
 
 /// A build that takes longer than `--timeout` ends the wait with a coded

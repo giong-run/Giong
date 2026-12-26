@@ -7,16 +7,23 @@ compiled when off). Public API approved on 2026-12-03: `Server::handoff_path`,
 
 ## The gap
 
-Every server that restarts without dropping connections today passes only its *listening*
-sockets to the new process: nginx and HAProxy reloads, Envoy's hot restart, Cloudflare's
-ecdysis (Rust, February 2026), systemd socket activation. Established keep-alive connections
-stay with the old process until it exits, and their clients then connect again: a TCP
-handshake, a TLS handshake, a cold start in the new process, all at once for every client.
-With post-quantum key exchange each TLS handshake costs more (measured in giong: +20.5%
+Most servers that restart without refusing connections pass only their *listening* sockets
+to the new process: nginx and HAProxy reloads, Envoy's hot restart, Cloudflare's ecdysis
+(Rust, February 2026), systemd socket activation. Established keep-alive connections stay
+with the old process until it exits, and their clients then connect again: a TCP handshake, a
+TLS handshake, a cold start in the new process, all at once for every client. With
+post-quantum key exchange each TLS handshake costs more (measured in giong: +20.5%
 instructions per handshake, ClientHello 228 to 1,450 bytes), so a deploy of a service with
 100k keep-alive clients causes a 100k-handshake storm.
 
-They cannot do more because the TLS state lives inside OpenSSL or BoringSSL objects. giong
+One that does more is MOSN, a proxy written in Go: its
+[smooth upgrade](https://mosn.github.io/en/docs/concept/smooth-upgrade), described in January
+2020, passes established connections too, with their TLS keys, sequence numbers and buffered
+data, also while requests are in progress on them. It was made for multiplexed protocols such
+as Dubbo and SOFARPC, which have no frame that asks a client to connect again. What follows
+moves idle HTTP/1.1 connections, and does it in a library.
+
+A server whose TLS state lives inside OpenSSL or BoringSSL objects cannot write it out. giong
 owns the TLS 1.3 record layer after rustls' handshake (`giong-tls/src/records.rs`), so a
 connection's state is about a hundred bytes it can write out.
 
@@ -44,6 +51,22 @@ connection's state is about a hundred bytes it can write out.
    new process gives each connection a slot of its accept loop and serves it as a connection
    revived from parking: the next request is read from the bytes that came along, then from
    the socket.
+
+The new process deals the connections it receives round its accept loops, one at a time.
+The kernel gives a hand-over stream to whichever accept loop waits for one, often the same
+for the streams of all the old workers; when the loop that read a stream also kept its
+connections, all of them ended on one worker after a deploy or two and stayed there (64
+connections, 4 workers: 64, 0, 0, 0), however many deploys followed. Now the loop that reads
+a batch sends each other loop of the same path and kind its share, and acknowledges the
+batch once all of them run. The old process and the wire format have no part in it, so it
+works with an old process of any build, and with more or fewer workers than that had. Only
+loops that serve when the batch arrives take part: stop the old process once every worker of
+the new one serves. The share of a loop that has ended, is at `Server::max_connections`, or
+whose worker is held up for a second, is dealt to the others.
+
+The price is the message to each worker: 4,000 idle HTTP connections handed to 4 workers
+(4 vCPU cloud VM, io_uring, median of 5 deploys) cost the new process 7.4 µs of CPU time each
+instead of 6.3 to 6.4, and the old process ended as soon as before (106 ms after SIGTERM).
 
 The listening socket itself is shared the usual way (systemd socket activation, or a
 supervisor that passes it on), so no connection attempt is refused either.

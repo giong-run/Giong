@@ -120,6 +120,12 @@ Against serde_json 1.0.154 with `preserve_order` (as giong-cli uses it) and
 | twitter (0.6 MB, text) | 498 vs 330 MB/s, **1.51x** | 2382 vs 1738 MB/s, 1.37x | 1.4 vs 2.6 MB, 1.9x less |
 | a JSON-RPC call parsed and answered | 1353 vs 1733 ns, 1.28x | | |
 
+canada is almost all floats: giong-json keeps them as text in a `Value` and copies them
+back, serde_json parses and formats each one. The typed table below, where both convert, is
+the fair comparison for floats. Both tables are timed with an allocator that counts, which
+adds atomic operations to each allocation and free; serde_json makes 3% to 34% more
+allocations when it parses these documents into a value, so it pays a little more for that.
+
 Typed, through serde, into the structs serde-rs/json-benchmark defines (`giong_json::serde`
 against `serde_json::from_str` and `to_vec`):
 

@@ -153,6 +153,13 @@ impl App {
                 }
                 Response::text("released")
             }
+            "/spin" => {
+                // Woken again each time it is polled.
+                while !state.released.load(Ordering::SeqCst) {
+                    giong::yield_now().await;
+                }
+                Response::text("spun")
+            }
             "/sleep" => {
                 sleep(Duration::from_millis(query_number(&req, "ms") as u64)).await;
                 Response::text("slept")
@@ -214,6 +221,17 @@ impl App {
                     }
                 }
                 Response::text(format!("read {total}"))
+            }
+            "/quiet" => {
+                // An event stream with nothing to say.
+                let (tx, body) = Body::channel();
+                let state = state.clone();
+                drop(giong::spawn(async move {
+                    state.record("quiet");
+                    tx.closed().await;
+                    state.record("hung up");
+                }));
+                Response::new(200).body(body)
             }
             "/stream" => {
                 let (tx, body) = Body::channel();
@@ -824,6 +842,44 @@ fn trailers_past_the_head_limit_matter_only_where_they_are_kept() {
     );
     // The connection goes on.
     assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+}
+
+/// The end of a body takes no window: it does not wait behind the data of
+/// another stream for the connection's.
+#[test]
+fn a_body_ends_while_the_connection_window_is_used_up() {
+    let server = TestServer::start(Server::new());
+    let mut c = server.client_with(&[(frame::INITIAL_WINDOW_SIZE, 1 << 20)]);
+    c.auto_window = false;
+    let big = c.get("/bytes?n=100000");
+    while c.conn_window > 0 {
+        c.frame().expect("DATA");
+    }
+    let empty = c.get("/stream?n=0");
+    let reply = c.reply(empty).unwrap();
+    assert_eq!((reply.status, reply.body.len()), (200, 0));
+    c.send(frame::WINDOW_UPDATE, 0, 0, &(1u32 << 20).to_be_bytes());
+    c.conn_window += 1 << 20;
+    assert_eq!(c.reply(big).unwrap().body, pattern(100_000));
+}
+
+/// A handler that is woken again each time it is polled (one that computes
+/// in slices, with `yield_now` between them) holds up neither the frames
+/// received nor the answers of the other streams.
+#[test]
+fn a_handler_that_never_rests_does_not_hold_up_the_others() {
+    let mut server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let spins = c.get("/spin");
+    assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+    // Nor a shutdown: the client hears of it at once.
+    server.handle.shutdown();
+    while c.goaway.is_none() {
+        c.frame().expect("a GOAWAY");
+    }
+    server.state.released.store(true, Ordering::SeqCst);
+    assert_eq!(c.reply(spins).unwrap().text(), "spun");
+    server.stop();
 }
 
 #[test]
@@ -1616,6 +1672,30 @@ fn after_the_client_closes_answers_its_window_holds_back_are_reset() {
     assert_eq!(c.reply(id).unwrap().body, pattern(5000));
 }
 
+/// A client that closes its side may still read; one that is gone does not,
+/// and the producer of a quiet response hears of it.
+#[test]
+fn a_quiet_response_ends_when_its_client_is_gone() {
+    let server = TestServer::start(Server::new().write_timeout(Duration::from_millis(100)));
+    let mut gone = server.client();
+    gone.get("/quiet");
+    wait_until("the response", || server.state.logged("quiet"));
+    // Read to the last byte, so that closing sends an end and no reset.
+    while gone.replies.is_empty() {
+        gone.frame().expect("the head");
+    }
+    let mut stays = server.client();
+    let id = stays.open("GET", "/wait?stays", &[], true);
+    stays.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(gone);
+    wait_until("the producer to hear of it", || {
+        server.state.logged("hung up")
+    });
+    // The other one still gets its answer.
+    server.state.released.store(true, Ordering::SeqCst);
+    assert_eq!(stays.reply(id).unwrap().text(), "released");
+}
+
 #[test]
 fn a_client_that_stops_reading_loses_its_stream() {
     let server = TestServer::start(Server::new().write_timeout(Duration::from_millis(200)));
@@ -1934,6 +2014,20 @@ fn parking_server() -> Server {
     Server::new().park_idle_after(Duration::from_millis(20))
 }
 
+/// A client may wait before its first bytes for longer than a connection
+/// stays unparked: what it then sends is still its connection's first.
+#[test]
+fn a_connection_that_parked_before_its_first_bytes_may_speak_http2() {
+    let server = TestServer::start(parking_server());
+    let base = server.tasks();
+    let mut c = Client::connect(server.addr);
+    // Accepted (an answer on a later connection says so), and then parked.
+    drop(server.client());
+    server.all_parked(base);
+    c.handshake(&[]);
+    assert_eq!(c.request("GET", "/", &[], b"").text(), "hello");
+}
+
 /// The header tables of both sides, the windows, the client's address and
 /// settings, and the last stream are after a park as they were before it.
 #[test]
@@ -2078,6 +2172,40 @@ fn a_parked_connection_answers_pings_and_ends_at_its_idle_timeout() {
         }
     }
     panic!("the idle timeout counts from the last PING, or the machine was too slow for every try");
+}
+
+/// A connection that parks again after a PING ends at its own idle timeout,
+/// not with the one that parked meanwhile: its deadline is before the one
+/// the parked connections' alarm was set for.
+#[test]
+fn a_parked_connection_that_pings_ends_before_one_that_came_later() {
+    let idle = Duration::from_secs(1);
+    let server = TestServer::start(parking_server().idle_timeout(idle));
+    let base = server.tasks();
+    let mut ping = Vec::new();
+    frame::write_ping(&mut ping, false, b"12345678");
+    // Until the machine is quick enough for a try to show it.
+    for _ in 0..20 {
+        let mut first = server.client();
+        assert_eq!(first.request("GET", "/", &[], b"").status, 200);
+        std::thread::sleep(idle / 2);
+        let mut later = server.client();
+        let start = Instant::now();
+        assert_eq!(later.request("GET", "/", &[], b"").status, 200);
+        server.all_parked(base);
+        // (Not in time: the connection may have closed under the PING.)
+        let ponged =
+            first.try_write(&ping) && first.frame().is_some_and(|f| f.head.kind == frame::PING);
+        first.goaway();
+        let ended = start.elapsed();
+        later.goaway();
+        assert!(start.elapsed() >= idle);
+        server.all_parked(base);
+        if ponged && ended < idle {
+            return;
+        }
+    }
+    panic!("it waited for the later one's idle timeout, or the machine was too slow for every try");
 }
 
 #[test]

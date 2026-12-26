@@ -1,0 +1,37 @@
+# rustc 1.100.0 (0ef1bc386 2026-11-09), 4 CPUs, 2026-12-25
+a dev clean=12.442571532 touch=.379220098 edit=.661275907 target_MB=302 bin_bytes=36431496
+a fastdev clean=12.272791167 touch=.327727023 edit=.506972385 target_MB=236 bin_bytes=16536000
+a release clean=17.960621765 bin_bytes=2727896 target_MB=145
+a release edit=3.028089448
+a small clean=15.061089530 bin_bytes=1385376
+a release-stripped bin_bytes=1861376
+g dev clean=9.947289659 touch=.279278762 edit=.593663400 target_MB=210 bin_bytes=37202016
+g fastdev clean=7.828460177 touch=.242529130 edit=.444624906 target_MB=144 bin_bytes=16433200
+g release clean=16.357762946 bin_bytes=2624648 target_MB=71
+g release edit=2.844001132
+g small clean=12.651479381 bin_bytes=1424128
+g release-stripped bin_bytes=1958488
+a dev clean=11.743428222 touch=.368244195 edit=.614141316 target_MB=302 bin_bytes=36431496
+a fastdev clean=10.924090743 touch=.312053600 edit=.433381785 target_MB=236 bin_bytes=16536000
+a release clean=16.647559433 bin_bytes=2727896 target_MB=145
+a release edit=2.736069682
+a small clean=13.502715580 bin_bytes=1385376
+a release-stripped bin_bytes=1861376
+g dev clean=8.179760589 touch=.278715917 edit=.535990851 target_MB=210 bin_bytes=37202016
+g fastdev clean=8.751277597 touch=.262131352 edit=.417420487 target_MB=144 bin_bytes=16433200
+g release clean=16.165257116 bin_bytes=2624648 target_MB=71
+g release edit=2.989751030
+g small clean=13.798236108 bin_bytes=1424128
+g release-stripped bin_bytes=1958488
+a dev clean=12.606204790 touch=.372101727 edit=.669797963 target_MB=302 bin_bytes=36431496
+a fastdev clean=11.959471016 touch=.342851832 edit=.533504082 target_MB=236 bin_bytes=16536000
+a release clean=19.827808327 bin_bytes=2727896 target_MB=145
+a release edit=2.970143664
+a small clean=14.951756775 bin_bytes=1385376
+a release-stripped bin_bytes=1861376
+g dev clean=8.750118784 touch=.307190132 edit=.629883755 target_MB=210 bin_bytes=37202016
+g fastdev clean=8.145557584 touch=.258218357 edit=.458790417 target_MB=144 bin_bytes=16433200
+g release clean=16.591761873 bin_bytes=2624648 target_MB=71
+g release edit=2.682663873
+g small clean=13.045526778 bin_bytes=1424128
+g release-stripped bin_bytes=1958488

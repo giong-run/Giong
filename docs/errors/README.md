@@ -21,9 +21,9 @@ fn on_error(err: &std::io::Error) {
 }
 ```
 
-giong-http, giong-web, giong-tls, giong-postgres, giong-mysql, giong-redis, giong-mcp and
-giong-compat use the same codes. A code is never reused or renumbered, and its page stays
-when it is no longer raised.
+giong-http, giong-web, giong-tls, giong-postgres, giong-mysql, giong-redis, giong-mcp,
+giong-mcp-server and giong-compat use the same codes. A code is never reused or
+renumbered, and its page stays when it is no longer raised.
 
 ## The runtime
 
@@ -141,10 +141,16 @@ when it is no longer raised.
 | [GIONG-E0700](E0700.md) | `DurableJournal` | the durable journal could not be written or read |
 | [GIONG-E0701](E0701.md) | `DurableDivergence` | the workflow took another path than its journal |
 | [GIONG-E0702](E0702.md) | `DurableDecode` | a recorded step value does not decode |
-| [GIONG-E0703](E0703.md) | `DurableStep` | a transactional step failed and was rolled back |
+| [GIONG-E0703](E0703.md) | `DurableStep` | a step failed after its last attempt |
 | [GIONG-E0705](E0705.md) | `DurableAlreadyStarted` | the workflow was already started |
 | [GIONG-E0706](E0706.md) | `DurableConflict` | another execution of the workflow recorded this step |
-| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step failed before it had a response |
+| [GIONG-E0707](E0707.md) | `DurableRequest` | a request step got no response |
+| [GIONG-E0708](E0708.md) | `DurableWorkflowFailed` | the workflow failed |
+| [GIONG-E0709](E0709.md) | `DurableNotRunning` | no running workflow has that id |
+| [GIONG-E0710](E0710.md) | `DurableUnknownWorkflow` | no workflow is registered under that name |
+| [GIONG-E0711](E0711.md) | `DurableConfig` | a workflow's name or id, or a topic, is not valid |
+| [GIONG-E0712](E0712.md) | `DurableClosed` | the durable engine was shut down |
+| [GIONG-E0713](E0713.md) | `DurablePanicked` | a workflow panicked |
 
 ## giong-http
 
@@ -221,6 +227,16 @@ when it is no longer raised.
 | [GIONG-E1303](E1303.md) | `McpBind` | the MCP server cannot listen on its address |
 | [GIONG-E1304](E1304.md) | `McpNoToken` | the MCP server needs a token on TCP |
 | [GIONG-E1305](E1305.md) | `McpBadToken` | invalid token for the MCP server |
+
+## giong-mcp-server
+
+| Code | `Code::` | Meaning |
+|---|---|---|
+| [GIONG-E4500](E4500.md) | `McpServerInvalid` | invalid MCP server declaration |
+| [GIONG-E4501](E4501.md) | `McpServerArguments` | the arguments do not fit |
+| [GIONG-E4502](E4502.md) | `McpServerFailed` | the call failed |
+| [GIONG-E4503](E4503.md) | `McpServerOutput` | the tool's answer is not what it declares |
+| [GIONG-E4504](E4504.md) | `McpServerAnswerTooLarge` | the MCP answer is too large |
 
 ## giong-compat
 

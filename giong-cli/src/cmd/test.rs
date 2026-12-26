@@ -962,11 +962,12 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // The process the test left was stopped with the run's group.
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         let alive = || {
-            // A stopped process nobody has reaped yet is not running.
+            // A stopped process nobody has reaped yet is not running, nor is
+            // one being reaped right now: after Z it is X for a moment.
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
                 return !stat
                     .rsplit_once(") ")
-                    .is_some_and(|(_, rest)| rest.starts_with('Z'));
+                    .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X']));
             }
             std::process::Command::new("kill")
                 .args(["-0", pid.trim()])

@@ -69,14 +69,14 @@ use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::driver::Io;
 use crate::error::{raise, Code};
 use crate::executor::{JoinError, JoinHandle};
 use crate::kbox::KernelBox;
-use crate::net::{UnixListener, UnixStream};
+use crate::net::{Seat, Seats, UnixListener, UnixStream};
 use crate::op::Op;
 use crate::runtime;
 use ring::{Corrupt, Dir, Push, Ring, ASLEEP, AWAKE, CONSUMER_CLOSED, PRODUCER_CLOSED};
@@ -331,7 +331,7 @@ impl Watch {
     }
 
     /// Ready when the peer is gone (or broke the protocol by writing).
-    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<()> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.gone {
             return Poll::Ready(());
         }
@@ -936,8 +936,9 @@ pub async fn connect<P: AsRef<Path>>(path: P, capacity: usize) -> io::Result<(Se
             libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
         ))?;
     }
-    let base = map(mem.0, len)?;
     let efds = [eventfd()?, eventfd()?, eventfd()?, eventfd()?];
+    // After everything that can fail: `Shared` unmaps it.
+    let base = map(mem.0, len)?;
     let shared = Shared {
         base,
         len,
@@ -1027,6 +1028,28 @@ pub struct IpcListener {
     /// own, so that a process that connects and sends nothing holds up no
     /// other.
     handshakes: RefCell<Vec<Handshake>>,
+    /// The `accept` futures that wait for a handshake to end. Handshakes
+    /// are not one future's: whichever polls takes one that is done, so
+    /// they wake the one that has waited longest, and it passes on what it
+    /// leaves.
+    acceptors: Seats,
+    /// The tasks of the `accept` futures that looked while
+    /// [`MAX_HANDSHAKES`] were under way, and so not for a connection. The
+    /// socket may have woken them for one, and counts on none of them until
+    /// they do: all of them look again once there is room.
+    no_room: RefCell<Vec<Waker>>,
+}
+
+/// One `accept` future's place among those that wait.
+struct Acceptor<'a> {
+    acceptors: &'a Seats,
+    seat: Seat,
+}
+
+impl Drop for Acceptor<'_> {
+    fn drop(&mut self) {
+        self.acceptors.given_up(&mut self.seat, false);
+    }
 }
 
 impl IpcListener {
@@ -1045,6 +1068,8 @@ impl IpcListener {
             inner: UnixListener::bind(path)?,
             max_capacity,
             handshakes: RefCell::new(Vec::new()),
+            acceptors: Seats::listed(),
+            no_room: RefCell::new(Vec::new()),
         })
     }
 
@@ -1080,16 +1105,31 @@ impl IpcListener {
     /// handshakes under way, and those processes fail with `GIONG-E0093`.
     pub async fn accept(&self) -> io::Result<(Sender, Receiver)> {
         let mut incoming = Box::pin(self.inner.accept());
-        poll_fn(|cx| loop {
+        // A handshake that is done, or a wait for one and for the next
+        // connection. The handshakes wake whichever `accept` has waited
+        // longest. The socket wakes this one's task itself: it keeps a line
+        // of its own for those that wait for a connection, in another order
+        // (who takes one goes to its back), and it counts on the one it
+        // calls to look.
+        let mut next = |cx: &mut Context<'_>| loop {
             {
+                let one = &mut Context::from_waker(self.acceptors.waker());
                 let mut handshakes = self.handshakes.borrow_mut();
                 for i in 0..handshakes.len() {
-                    if let Poll::Ready(out) = Pin::new(&mut handshakes[i]).poll(cx) {
+                    if let Poll::Ready(out) = Pin::new(&mut handshakes[i]).poll(one) {
                         handshakes.remove(i);
+                        drop(handshakes);
+                        for waker in self.no_room.take() {
+                            waker.wake();
+                        }
                         return Poll::Ready(out.unwrap_or_else(|e| Err(lost_handshake(e))));
                     }
                 }
                 if handshakes.len() >= MAX_HANDSHAKES {
+                    let mut no_room = self.no_room.borrow_mut();
+                    if !no_room.iter().any(|w| w.will_wake(cx.waker())) {
+                        no_room.push(cx.waker().clone());
+                    }
                     return Poll::Pending;
                 }
             }
@@ -1107,6 +1147,20 @@ impl IpcListener {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
+        };
+        let mut place = Acceptor {
+            acceptors: &self.acceptors,
+            seat: Seat::none(),
+        };
+        poll_fn(|cx| {
+            self.acceptors.look();
+            let poll = next(cx);
+            if poll.is_ready() {
+                self.acceptors.served(&mut place.seat);
+            } else {
+                self.acceptors.sit(&mut place.seat, cx.waker());
+            }
+            poll
         })
         .await
     }
@@ -1202,6 +1256,12 @@ async fn handshake(control: UnixStream, max_capacity: usize) -> io::Result<(Send
     {
         let _ = answer(&control, REFUSED_INVALID).await;
         return Err(handshake_failed(why));
+    }
+    for fd in &efds {
+        // A write to a full eventfd would stop this worker (`wake`) if the
+        // client had made it a blocking one. The access mode stays.
+        // SAFETY: plain system call on a descriptor we own.
+        last_os_error(unsafe { libc::fcntl(fd.0, libc::F_SETFL, libc::O_NONBLOCK) })?;
     }
     let base = map(mem.0, len)?;
     drop(mem);

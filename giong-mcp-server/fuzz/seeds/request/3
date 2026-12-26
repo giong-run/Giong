@@ -1,0 +1,6 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Content-Length: 233
+
+{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"anything","arguments":{"name":"é","n":3,"kinds":["Plain",{"One":true},{"Pair":["x",-1]},{"Named":{"of":"y"}}],"inner":{"name":"b"},"by_key":{"-4":1.5},"any":[null]}}}

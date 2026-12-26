@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarizes results/raw.jsonl into results/summary.md.
+"""Summarizes results/raw.jsonl into results/summary.md, or argument 1 into 2.
 
 For each (system, journal, steps, nsteps, conc) it takes the median over the
 rounds of throughput, p50/p99 latency and CPU per workflow. Then, per step:
@@ -39,11 +39,12 @@ for key, rs in groups.items():
 
 LABEL = {
     ("giong", "none"): "giong, no journal",
-    ("giong", "sqlite"): "giong-durable, SQLite (A)",
-    ("giong", "pg"): "giong-durable, PostgreSQL (B)",
-    ("giong", "pg-fold"): "giong-durable, PostgreSQL, start and finish folded (B')",
-    ("giong", "pg-notify"): "giong-durable, PostgreSQL (B), notifying finishes",
-    ("giong", "pg-fold-notify"): "giong-durable, PostgreSQL (B'), notifying finishes",
+    ("giong", "file"): "giong-durable, file",
+    ("giong", "pg"): "giong-durable, PostgreSQL",
+    ("giong", "pg-notify"): "giong-durable, PostgreSQL, notifying other processes",
+    ("before", "pg"): "the prototype, PostgreSQL",
+    ("before", "pg-fold"): "the prototype, start and finish in the steps' transactions",
+    ("dbos-rs", "dbos-0.7.0"): "DBOS 0.7.0 (Rust)",
     ("restate", "restate-1.8.1"): "Restate 1.8.1 (TS SDK)",
     ("dbos-ts", "dbos-sdk-5.7.0"): "DBOS 5.7.0 (TypeScript)",
     ("dbos", "dbos-3.7.0"): "DBOS 3.7.0 (Python)",
@@ -86,7 +87,7 @@ for steps in ("plain", "tx"):
         w("\n### giong-durable against the same work with no journal (5 steps, whole workflow)\n")
         w("| Journal | conc | added p50 ms | added CPU ms | throughput vs no journal |")
         w("|---|---:|---:|---:|---:|")
-        for j in ("sqlite", "pg", "pg-fold"):
+        for j in ("file", "pg"):
             for c in concs:
                 a, b = agg.get(("giong", j, steps, 5, c)), agg.get(("giong", "none", steps, 5, c))
                 if not (a and b):
