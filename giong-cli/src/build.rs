@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use giong_json::Value;
 
 use crate::code::Code;
-use crate::leash::{kill_tree, leashed, let_go, Priority};
+use crate::leash::{kill_family, kill_tree, leashed, let_go, Priority};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
 use crate::watch;
@@ -21,6 +21,9 @@ use crate::watch;
 pub struct Outcome {
     pub ok: bool,
     pub findings: Vec<Finding>,
+    /// How many of `findings` are errors of the compiler: the first ones. One
+    /// mistake in a macro can make 100,000, too many to count for each.
+    errors: usize,
     /// Rendered diagnostics, for people, errors first.
     pub rendered: Vec<String>,
     /// Executables built (path, target name).
@@ -42,8 +45,8 @@ pub struct Outcome {
     /// runs any more.
     pub finished: Option<bool>,
     /// The wait for cargo to exit, when the outcome was given before that
-    /// ([`run_unless`], [`run_for_service`]). Cargo holds its lock on the
-    /// build directory for a part of it.
+    /// ([`run_for_service`]). Cargo holds its lock on the build directory for a
+    /// part of it.
     pub leaving: Option<std::thread::JoinHandle<()>>,
     /// How many crates were compiled so far, not those that were fresh.
     pub compiled: usize,
@@ -137,64 +140,23 @@ fn only_ci_says_so(
 /// same to the `giong check` it runs ahead.
 pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 
-/// How often [`run_unless`] asks whether to give the build up.
+/// How often [`run_for_service`] asks whether to give the build up.
 const ASK_EVERY: Duration = Duration::from_millis(25);
 
 /// Called with what cargo says while it runs: each line of its standard
 /// error, and its progress bar each time it is drawn.
 pub type Said = Box<dyn FnMut(&str) + Send>;
 
-/// `cargo <subcommand> --message-format=json <args>` in `dir`.
+/// `cargo <subcommand> --message-format=json <args>` in `dir`, up to its exit.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, &[], |_| false, None, &mut |_| {})
-}
-
-/// [`run`] with variables added to cargo's environment, for a build whose
-/// binary is started next: the outcome is given as soon as cargo says that
-/// the build is done ([`leave`]). `tell` is called again and again until then,
-/// at least every [`ASK_EVERY`], with how many crates cargo has compiled: the
-/// first build of a project can take minutes, and cargo prints nothing to a
-/// pipe. With `said`, it is asked for its progress bar there.
-pub fn run_for_service(
-    dir: &Path,
-    subcommand: &str,
-    args: &[String],
-    env: &[(&str, &str)],
-    said: Option<Said>,
-    tell: &mut dyn FnMut(usize),
-) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, env, told, said, tell)
-}
-
-/// `cargo <subcommand>` up to its exit, or up to the first message after
-/// which `enough` holds.
-fn run_until(
-    dir: &Path,
-    subcommand: &str,
-    args: &[String],
-    env: &[(&str, &str)],
-    enough: fn(&Outcome) -> bool,
-    said: Option<Said>,
-    tell: &mut dyn FnMut(usize),
-) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
-    set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
+    set_up(&mut cmd, dir, subcommand, args, &[], false);
     let mut child = cmd.spawn().map_err(cargo_missing)?;
-    let err_thread = read_stderr(&mut child, said);
+    let err_thread = read_stderr(&mut child, None);
     let mut out = Outcome::default();
-    let lines = stdout_lines(&mut child);
-    loop {
-        match lines.recv_timeout(ASK_EVERY) {
-            Ok(line) => message(&line, dir, &mut out),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        if enough(&out) {
-            leave(&mut out, child, start);
-            return Ok(out);
-        }
-        tell(out.compiled);
+    for line in lossy_lines(child.stdout.take().expect("piped")) {
+        message(&line, dir, &mut out);
     }
     let status = child.wait().map_err(cargo_missing)?;
     finish(&mut out, status, err_thread, start);
@@ -216,25 +178,42 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
     read
 }
 
-/// [`run_for_service`], but given up, with every process cargo started, as
-/// soon as `give_up` says so ([`Outcome::given_up`]). It is asked every
-/// [`ASK_EVERY`].
-pub fn run_unless(
+/// [`run`] with variables added to cargo's environment, for a build whose
+/// binary is started next: the outcome is given as soon as cargo says that
+/// the build is done ([`leave`]).
+///
+/// `give_up` is asked every [`ASK_EVERY`] until then, with how many crates
+/// cargo has compiled: the first build of a project can take minutes, and
+/// cargo prints nothing to a pipe. When it says so the build ends, with every
+/// process cargo started ([`Outcome::given_up`]). With `said`, cargo is asked
+/// for its progress bar there.
+///
+/// `asks`: cargo may have to ask for something at the terminal, such as the
+/// password of a git server. It is then not on a leash ([`leashed`]), whose
+/// group may not read there.
+pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
     said: Option<Said>,
-    give_up: &mut dyn FnMut() -> bool,
+    asks: bool,
+    give_up: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let program = cargo().get_program().to_os_string();
-    let mut cmd = leashed(&program, Priority::Normal);
-    set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        // No `sh` to hold the leash.
-        Err(_) => return run_for_service(dir, subcommand, args, env, said, &mut |_| {}),
+    let bar = said.is_some();
+    let begin = |mut cmd: Command| {
+        set_up(&mut cmd, dir, subcommand, args, env, bar);
+        cmd.spawn()
+    };
+    let on_leash = match asks {
+        true => None,
+        // Nor without a `sh` to hold the leash.
+        false => begin(leashed(cargo().get_program(), Priority::Normal)).ok(),
+    };
+    let (mut child, end): (Child, fn(&mut Child)) = match on_leash {
+        Some(child) => (child, kill_tree),
+        None => (begin(cargo()).map_err(cargo_missing)?, kill_family),
     };
     let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
@@ -252,8 +231,8 @@ pub fn run_unless(
             return Ok(out);
         }
         if asked.elapsed() >= ASK_EVERY {
-            if give_up() {
-                kill_tree(&mut child);
+            if give_up(out.compiled) {
+                end(&mut child);
                 out.over();
                 out.given_up = true;
                 return Ok(out);
@@ -599,10 +578,8 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
                 // Errors first, in the order they came; `rendered` stays
                 // parallel to `findings`.
                 let at = if finding.severity == Severity::Error {
-                    out.findings
-                        .iter()
-                        .take_while(|f| f.severity == Severity::Error)
-                        .count()
+                    out.errors += 1;
+                    out.errors - 1
                 } else {
                     out.findings.len()
                 };

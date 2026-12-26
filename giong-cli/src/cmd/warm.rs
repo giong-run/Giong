@@ -357,65 +357,11 @@ pub(crate) fn make_way(root: &Path) {
     }
 }
 
-/// Every process under `root`, by parent: from `/proc` on Linux, from
-/// `ps` elsewhere.
-#[cfg(all(test, unix))]
-fn descendants(root: u32) -> Vec<u32> {
-    let pairs = parents();
-    let mut out = Vec::new();
-    let mut queue = vec![root];
-    while let Some(p) = queue.pop() {
-        for &(pid, ppid) in &pairs {
-            if ppid == p && pid != root && !out.contains(&pid) {
-                out.push(pid);
-                queue.push(pid);
-            }
-        }
-    }
-    out
-}
-
-/// (pid, parent pid) of every process.
-#[cfg(all(test, target_os = "linux"))]
-fn parents() -> Vec<(u32, u32)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // After the command name, which may hold spaces and ')': the
-            // state, then the parent.
-            let rest = &stat[stat.rfind(')')? + 1..];
-            let ppid = rest.split_whitespace().nth(1)?.parse().ok()?;
-            Some((pid, ppid))
-        })
-        .collect()
-}
-
-#[cfg(all(test, unix, not(target_os = "linux")))]
-fn parents() -> Vec<(u32, u32)> {
-    let Ok(out) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "ppid="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::leash::descendants;
 
     fn after(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)

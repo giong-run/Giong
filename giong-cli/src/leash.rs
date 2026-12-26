@@ -115,6 +115,82 @@ pub(crate) fn kill_tree(child: &mut Child) {
     }
 }
 
+/// [`kill_tree`] for a `child` in the runner's own group, where it can ask for
+/// a password at the terminal: the group may hold more than the runner, such
+/// as another program of the script that started it, so each process under
+/// `child` is killed by itself. One that is started between the look and the
+/// signal is missed; it ends when its work does.
+pub(crate) fn kill_family(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let family = descendants(child.id());
+        // First the one that starts the others.
+        let _ = child.kill();
+        for pid in family {
+            crate::unixproc::kill(pid);
+        }
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    kill_tree(child);
+}
+
+/// Every process under `root`, by parent: from `/proc` on Linux, from
+/// `ps` elsewhere.
+#[cfg(unix)]
+pub(crate) fn descendants(root: u32) -> Vec<u32> {
+    let pairs = parents();
+    let mut out = Vec::new();
+    let mut queue = vec![root];
+    while let Some(p) = queue.pop() {
+        for &(pid, ppid) in &pairs {
+            if ppid == p && pid != root && !out.contains(&pid) {
+                out.push(pid);
+                queue.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// (pid, parent pid) of every process.
+#[cfg(target_os = "linux")]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // After the command name, which may hold spaces and ')': the
+            // state, then the parent.
+            let rest = &stat[stat.rfind(')')? + 1..];
+            let ppid = rest.split_whitespace().nth(1)?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(out) = Process::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

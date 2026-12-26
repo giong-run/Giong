@@ -2173,51 +2173,39 @@ impl Dev {
         let progress = Progress::start(&self.screen);
         let said = progress.as_ref().map(Progress::listener);
         let keys = self.keys.as_ref();
-        let ran = match watcher {
-            Some(w) if may => {
-                // `giong dev stop` and the key `q` end it as a save does.
-                let stop = state::dir(root).join(STOP_FILE);
-                let mut give_up = || {
-                    self.write_state_if_asked();
-                    keys.is_some_and(Keys::quit) || state::asked(&stop) || w.saved_since(false)
-                };
-                let mut ran =
-                    build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
-                if let Ok(o) = &mut ran {
-                    o.given_up = o.given_up || w.saved_since(true);
+        // A build of the dependencies may have to fetch them, and cargo then
+        // asks for a password at the terminal, where nothing else may read.
+        let asks = !may && !self.background && has_terminal();
+        keys.filter(|_| !may).inspect(|k| k.pause(true));
+        // `giong dev stop` and the key `q` end any build, a save only one of
+        // the project's own code.
+        let stop = state::dir(root).join(STOP_FILE);
+        let mut watcher = watcher;
+        let began = Instant::now();
+        let mut told = 0;
+        // The progress line says as much already.
+        let quiet = may || said.is_some();
+        let mut give_up = |compiled: usize| {
+            self.write_state_if_asked();
+            // Also when the build goes on: a save that is taken back before
+            // it ends is one that it may have read.
+            let saved = watcher.as_deref_mut().is_some_and(|w| w.saved_since(false));
+            if !quiet {
+                if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                    self.say("building", message, json!({"compiled": compiled}));
                 }
-                ran
             }
-            mut watcher => {
-                // This cargo has the terminal, and may ask for a password
-                // there to fetch a dependency.
-                keys.inspect(|k| k.pause(true));
-                let began = Instant::now();
-                let mut told = 0;
-                // The progress line says as much already.
-                let quiet = said.is_some();
-                let mut tell = |compiled: usize| {
-                    self.write_state_if_asked();
-                    // A save that is taken back before the build ends is one
-                    // that the build may have read.
-                    if let Some(w) = watcher.as_deref_mut() {
-                        w.saved_since(false);
-                    }
-                    if quiet {
-                        return;
-                    }
-                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
-                        self.say("building", message, json!({"compiled": compiled}));
-                    }
-                };
-                let ran = build::run_for_service(root, "build", &cargo_args, env, said, &mut tell);
-                keys.inspect(|k| k.pause(false));
-                // The last writes of its scripts too, before what the files
-                // held is forgotten ([`Watcher::build_over`]).
-                watcher.map(|w| w.saved_since(true));
-                ran
-            }
+            (may && saved) || keys.is_some_and(Keys::quit) || state::asked(&stop)
         };
+        let mut ran =
+            build::run_for_service(root, "build", &cargo_args, env, said, asks, &mut give_up);
+        keys.filter(|_| !may).inspect(|k| k.pause(false));
+        // The last writes of its scripts too, before what the files held is
+        // forgotten ([`Watcher::build_over`]).
+        let saved = watcher.is_some_and(|w| w.saved_since(true));
+        if let Ok(o) = &mut ran {
+            o.given_up |= may && saved;
+        }
         drop(progress);
         let outcome = match ran {
             Ok(mut o) => {
@@ -4570,6 +4558,12 @@ fn another_giong_devs(addrs: &[SocketAddr], service: u32) -> bool {
 /// Whether something listens on `addr`, or held it a moment ago.
 fn in_use(addr: SocketAddr) -> bool {
     std::net::TcpListener::bind(addr).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Whether a program can ask a person for something at the terminal this
+/// process was started from. Not known on Windows.
+fn has_terminal() -> bool {
+    cfg!(not(unix)) || File::open("/dev/tty").is_ok()
 }
 
 /// Names the process of the service that is told to end when `giong dev` is

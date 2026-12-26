@@ -20,6 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dev_ctl::{alive, wait_for};
 use crate::harness::*;
 
 /// Logs each request as giong-web's `Logger` does, after a line that is no
@@ -46,9 +47,12 @@ fn main() {
 }
 "##;
 
-/// A build script that waits while `$E2E_GATE/closed` exists.
+/// A build script that waits while `$E2E_GATE/closed` exists, and says which
+/// process it is.
 const GATE: &str = r#"fn main() {
-    let closed = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap()).join("closed");
+    let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
+    std::fs::write(gate.join("script"), std::process::id().to_string()).unwrap();
+    let closed = gate.join("closed");
     while closed.exists() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -776,6 +780,37 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
     t.types("q\n");
     t.wait("stopping");
     assert_eq!(t.ends(), Some(0));
+}
+
+/// `giong dev stop` ends the first build in a terminal too, where cargo is in
+/// the group of giong dev, to be able to ask for a password. What else is in
+/// that group, as a second program of the script that started it, goes on.
+#[test]
+fn a_stop_ends_the_first_build_and_nothing_beside_it() {
+    if !toolchain("a_stop_ends_the_first_build_and_nothing_beside_it") {
+        return;
+    }
+    let p = Project::new("term-stop-first");
+    p.dir.write("build.rs", GATE);
+    p.gate.write("closed", "");
+    let script =
+        "sleep 300 & echo $! > \"$E2E_GATE/beside\"\n\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+    t.wait("compiling ");
+    let pid = |name: &str| p.gate.read(name).trim().parse::<u32>().unwrap();
+    wait_for("the build script", Duration::from_secs(120), || {
+        std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
+    });
+    assert!(alive(pid("script")));
+    let out = giong(["dev", "stop"])
+        .dir(p.dir.path())
+        .env("GIONG_HOME", p.dir.join("home"))
+        .run();
+    out.expect_code(0);
+    t.wait("ended: 0");
+    assert!(!alive(pid("script")), "its build script still runs");
+    assert!(alive(pid("beside")), "what ran beside giong dev was ended");
+    let _ = Command::new("kill").arg(pid("beside").to_string()).status();
 }
 
 /// Started with `&`, giong dev draws no progress: the line it would draw on is

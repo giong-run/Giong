@@ -83,7 +83,7 @@ fn answers(port: u16) -> bool {
     out.contains("dev-ctl-ok")
 }
 
-fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
+pub fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
         assert!(start.elapsed() < timeout, "timed out waiting for {what}");
@@ -109,7 +109,7 @@ impl Drop for StopOnDrop<'_> {
 /// not reap, a detached runner that exited stays one. X is one being reaped.
 /// `kill -0` takes one for alive, so macOS asks `ps`.
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     if cfg!(target_os = "macos") {
         let out = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -3352,6 +3352,50 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
     #[cfg(unix)]
     assert!(!alive(last), "its build script still runs");
     let _ = (script, last); // Windows has no `alive` here
+}
+
+/// `giong dev stop` ends the first build of a project as well, which no save
+/// ends: at once, with cargo and the build script that does not come to an
+/// end, so that the next cargo finds the build directory free.
+#[test]
+fn a_stop_ends_the_first_build_with_all_it_started() {
+    if !has_command("dev") || !toolchain("a_stop_ends_the_first_build_with_all_it_started") {
+        return;
+    }
+    for words in [&["--background"][..], &[]] {
+        let dir = project("devctl-stop-first");
+        dir.write("build.rs", SLOW_BUILD);
+        dir.write("target/slow", "");
+        let _stop = StopOnDrop(&dir);
+        let port = free_port();
+        known_address(&dir, port);
+        let run = dev(&dir, words, port);
+        let runner = std::thread::spawn(move || run.run());
+        let mut script = None;
+        wait_for("the build script", Duration::from_secs(240), || {
+            let pid = std::fs::read_to_string(dir.join("target/pid")).ok();
+            script = pid.and_then(|p| p.parse::<u32>().ok());
+            script.is_some()
+        });
+        dev(&dir, &["stop"], port).run().expect_code(0);
+        let out = runner.join().unwrap();
+        // Not by a signal.
+        if words.is_empty() {
+            out.expect_code(0);
+        } else {
+            assert_eq!(events(&dir, "stopping"), 1, "{}", out.dump());
+        }
+        #[cfg(unix)]
+        assert!(!alive(script.unwrap()), "{words:?}: its script still runs");
+        let start = Instant::now();
+        let next = Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(dir.path())
+            .env_remove("CARGO_TARGET_DIR")
+            .status();
+        assert!(next.unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(45), "{words:?}");
+    }
 }
 
 /// Saves at the moments that matter, made by a cargo that stands in for the

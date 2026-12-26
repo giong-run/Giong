@@ -1381,8 +1381,8 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     if let Some(pid) = pid.filter(|p| runs(*p)) {
         let request = state_dir.join(super::dev::STOP_FILE);
         // One that cannot be asked, for a folder of that name, is not waited
-        // for. One that builds the dependencies looks for the request only
-        // once cargo ends.
+        // for. One of an older giong that builds the dependencies looks for
+        // the request only once cargo ends.
         let asked = state::create(&request);
         let wait = if asked.is_err() {
             Duration::ZERO
