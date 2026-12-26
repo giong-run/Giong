@@ -215,7 +215,8 @@ fn a_warm_cycle(test: &str, shell: &[(&str, &str)]) {
     dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));
     in_shell("dev", &["wait"], port).run().expect_code(0);
     assert!(answers(port, "warm-ok-2"));
-    wait_for("the warm builds", &dir, Duration::from_secs(240), || {
+    // At low priority, so on a busy machine after everything else.
+    wait_for("the warm builds", &dir, Duration::from_secs(480), || {
         let v = status(&dir, port);
         assert_ne!(v["data"]["warm"]["state"], "failed", "{v:#}");
         v["data"]["warm"]["state"] == "done"
