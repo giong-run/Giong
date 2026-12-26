@@ -854,12 +854,22 @@ fn no_sibling(krate: &str, like: &str, file: &str) -> Failure {
     )
 }
 
+/// A path of a Cargo.toml as the system takes it. On Windows `giong new
+/// --giong-path` writes `\\?\C:\giong/giong-web`: cargo reads that, while the
+/// system takes nothing but `\` after such a beginning.
+fn on_disk(path: &str) -> String {
+    match path.starts_with(r"\\?\") {
+        true => path.replace('/', r"\"),
+        false => path.to_string(),
+    }
+}
+
 /// A crate by path has to be there, or the project would not build.
 fn checkout_has(from: &Path, dep: &Dependency, krate: &str, file: &str) -> Result<(), Failure> {
     let Some(path) = dep.path() else {
         return Ok(());
     };
-    if from.join(&path).join("Cargo.toml").is_file() {
+    if from.join(on_disk(&path)).join("Cargo.toml").is_file() {
         return Ok(());
     }
     Err(Failure::new(
@@ -1321,6 +1331,18 @@ mod tests {
         let mut o = Options::new("user-api", Template::Web);
         o.dbs = dbs.to_vec();
         scaffold::render(&o).unwrap()
+    }
+
+    /// What `giong new --giong-path` writes on Windows is found there.
+    #[test]
+    fn a_canonical_windows_path_has_one_kind_of_slash() {
+        assert_eq!(
+            on_disk(r"\\?\D:\src\Giong/giong-redis"),
+            r"\\?\D:\src\Giong\giong-redis"
+        );
+        for path in ["../giong/giong-web", r"D:\src/giong-web", "/src/giong"] {
+            assert_eq!(on_disk(path), path);
+        }
     }
 
     /// `giong add` leaves `.env.example` as `giong new` writes it for the two
