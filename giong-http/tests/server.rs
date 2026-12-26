@@ -2461,6 +2461,9 @@ fn parked_connections_close_at_their_idle_timeout() {
 /// A connection that parks while the sweeper waits only for the release of
 /// a burst's memory (nothing else parked) still closes at its idle timeout,
 /// not at the release.
+///
+/// A busy machine closes it late too (Windows CI: 409 ms late once), so one
+/// close on time out of five is enough: at the release none is.
 #[test]
 fn a_parked_connection_closes_on_time_while_a_release_waits() {
     let server = TestServer::start(
@@ -2471,33 +2474,33 @@ fn a_parked_connection_closes_on_time_while_a_release_waits() {
     );
     let base = server.tasks();
     let request = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
-    // A burst of 64 parks, then 64 more within the release's wait (new
-    // connections: those of the first burst may reach their idle timeout
-    // first on a slow machine).
-    for _ in 0..2 {
-        let burst: Vec<Client> = (0..64)
-            .map(|_| {
-                let mut c = server.client();
-                c.send(request);
-                assert_eq!(c.reply().status, 200);
-                c
-            })
-            .collect();
-        server.wait_for_tasks(base);
-        drop(burst);
-        server.wait_for_tasks(base);
+    let mut took = Vec::new();
+    while !took.iter().any(|t| *t < Duration::from_millis(600)) {
+        assert!(took.len() < 5, "{took:?}");
+        // A burst of 64 parks, then 64 more within the release's wait (new
+        // connections: those of the first burst may reach their idle timeout
+        // first on a slow machine).
+        for _ in 0..2 {
+            let burst: Vec<Client> = (0..64)
+                .map(|_| {
+                    let mut c = server.client();
+                    c.send(request);
+                    assert_eq!(c.reply().status, 200);
+                    c
+                })
+                .collect();
+            server.wait_for_tasks(base);
+            drop(burst);
+            server.wait_for_tasks(base);
+        }
+        // Nothing parked any more, and the next release is up to 1 s away.
+        let mut c = server.client();
+        c.send(request);
+        assert_eq!(c.reply().status, 200);
+        let start = Instant::now();
+        c.expect_closed();
+        took.push(start.elapsed());
     }
-    // Nothing parked any more, and the next release is up to 1 s away.
-    let mut c = server.client();
-    c.send(request);
-    assert_eq!(c.reply().status, 200);
-    let start = Instant::now();
-    c.expect_closed();
-    assert!(
-        start.elapsed() < Duration::from_millis(600),
-        "{:?}",
-        start.elapsed()
-    );
 }
 
 /// The shutdown closes parked connections (after `shutdown_linger`).

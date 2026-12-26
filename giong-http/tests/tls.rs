@@ -58,6 +58,20 @@ impl TestServer {
         H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Response> + 'static,
     {
+        Self::start_on(1, server, handler, handshake_timeout)
+    }
+
+    /// A server with `workers` workers, each serving the same port.
+    fn start_on<H, Fut>(
+        workers: usize,
+        server: Server,
+        handler: H,
+        handshake_timeout: Duration,
+    ) -> Self
+    where
+        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Response> + 'static,
+    {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let acceptor = TlsAcceptor::with_certificates(
             &Certificates::from_pem(
@@ -74,24 +88,34 @@ impl TestServer {
             .unwrap();
 
         let rt = giong::Builder::new()
-            .workers(1)
+            .workers(workers)
             .shutdown_grace(Duration::from_secs(20))
             .build()
             .unwrap();
         let handle = rt.handle();
         let (tx, rx) = mpsc::channel();
+        // The first worker chooses the port.
+        let addr = Arc::new(std::sync::OnceLock::new());
         let thread = std::thread::spawn(move || {
             rt.run(move |_| {
                 let (tx, server, handler) = (tx.clone(), server.clone(), handler.clone());
-                let acceptor = acceptor.clone();
+                let (acceptor, addr) = (acceptor.clone(), addr.clone());
                 async move {
-                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                    tx.send(listener.local_addr().unwrap()).unwrap();
+                    let mut listener = None;
+                    let addr = *addr.get_or_init(|| {
+                        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+                        listener.insert(first).local_addr().unwrap()
+                    });
+                    let listener = listener.unwrap_or_else(|| TcpListener::bind(addr).unwrap());
+                    tx.send(addr).unwrap();
                     server.serve_tls(listener, acceptor, handler).await;
                 }
             })
             .unwrap();
         });
+        for _ in 1..workers {
+            rx.recv().unwrap();
+        }
         Self {
             addr: rx.recv().unwrap(),
             handle,
@@ -991,4 +1015,55 @@ fn parked_http2_connections_over_tls_go_on_where_they_were() {
     server.stop();
     let (_, goaway) = next(&mut c, 7);
     assert_eq!(goaway, [0, 0, 0, 7, 0, 0, 0, 0]);
+}
+
+/// `Server::spread_connections` over TLS: the worker with all the load gives
+/// connections away, each closed with a `close_notify`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_worker_gives_connections_away_over_tls() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    async fn worker(_: Request) -> Response {
+        sleep(Duration::from_millis(20)).await;
+        Response::text(format!("{}", giong::worker_id()))
+    }
+    let spreading = Server::new().spread_connections(true);
+    let server = TestServer::start_on(2, spreading, worker, Duration::from_secs(30));
+    // Whether worker 1 answers, and whether the connection closes.
+    let ask = |client: &mut Client| {
+        client.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        let reply = client.reply();
+        (
+            reply.text() == "1",
+            reply.header("connection") == Some("close"),
+        )
+    };
+    let mut clients = Vec::new();
+    while clients.len() < 20 {
+        let mut client = server.client();
+        if ask(&mut client) == (false, false) {
+            clients.push(client);
+        }
+    }
+    let moved = AtomicUsize::new(0);
+    let from = Instant::now();
+    std::thread::scope(|scope| {
+        for mut client in clients {
+            let (server, moved) = (&server, &moved);
+            scope.spawn(move || {
+                let mut new = false;
+                while moved.load(SeqCst) < 3 && from.elapsed() < Duration::from_secs(60) {
+                    let (on_1, closes) = ask(&mut client);
+                    moved.fetch_add(usize::from(new && on_1), SeqCst);
+                    new = closes;
+                    if closes {
+                        client.expect_closed();
+                        client = server.client();
+                    }
+                }
+            });
+        }
+    });
+    assert!(moved.load(SeqCst) >= 3);
 }

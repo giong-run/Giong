@@ -1598,6 +1598,26 @@ impl Driver {
         })
     }
 
+    /// Stops stream receive `key` so that its owner can read the socket
+    /// itself, and hands out what it had received before; `None` once it is
+    /// stopped and holds nothing. For the drivers other than io_uring: the
+    /// readiness drivers receive only when asked and hold nothing, and on
+    /// Windows a receive may be waiting with a buffer.
+    pub(crate) fn stop_recv(&mut self, key: usize, waker: &Waker) -> Poll<Option<RecvBuf>> {
+        #[cfg(windows)]
+        {
+            let Driver::Iocp(d) = self;
+            if let Some(data) = d.take_received(key) {
+                return Poll::Ready(Some(data));
+            }
+            if d.stop_recv(key, waker) {
+                return Poll::Pending;
+            }
+        }
+        let _ = (key, waker);
+        Poll::Ready(None)
+    }
+
     /// Puts back the unused part of a piece taken from multishot receive
     /// `key` (io_uring; the readiness drivers hold no received data).
     #[cfg(target_os = "linux")]
@@ -1666,16 +1686,24 @@ impl Driver {
         each!(self, d => d.drop_multi(key))
     }
 
-    /// Moves received-but-unread data out of the buffer pool (io_uring; the
-    /// epoll driver never queues pool buffers). `true` if some is left,
-    /// which only a call in a later turn moves (see `Uring::evacuate`).
+    /// Moves received-but-unread data out of the buffer pool, and on Windows
+    /// asks for the buffers that receives wait with (the readiness drivers
+    /// never queue pool buffers). `true` if some is left, which only a call
+    /// in a later turn moves (see `Uring::evacuate`).
     pub(crate) fn evacuate(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         let left = match self {
             Driver::Uring(d) => d.evacuate(),
             _ => false,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let left = {
+            let Driver::Iocp(d) = self;
+            d.evacuate();
+            // What it could not take at once comes back by itself.
+            false
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let left = false;
         #[cfg(feature = "unstable-record")]
         let left = crate::record::flag(crate::record::FLAG_UNREAD, left);

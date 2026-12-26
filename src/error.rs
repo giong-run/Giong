@@ -29,9 +29,9 @@
 //! ```
 //!
 //! The companion crates (giong-http, giong-web, giong-tls, giong-postgres,
-//! giong-mysql, giong-redis, giong-mcp, giong-compat) use the same codes, so one `match` covers them
-//! all. Codes are never reused or renumbered; a code that is no longer raised
-//! keeps its page.
+//! giong-mysql, giong-redis, giong-mcp, giong-mcp-server, giong-compat) use the
+//! same codes, so one `match` covers them all. Codes are never reused or
+//! renumbered; a code that is no longer raised keeps its page.
 
 use std::borrow::Cow;
 use std::error::Error as StdError;
@@ -57,8 +57,8 @@ macro_rules! codes {
         /// giong-durable, `E11xx`
         /// giong-http, `E12xx` giong-web, `E13xx` giong-mcp, `E14xx`
         /// giong-compat, `E2xxx` giong-tls, `E30xx` giong-postgres, `E31xx`
-        /// giong-mysql, `E32xx` giong-redis and `E41xx` giong-grpc. Each
-        /// has a page under `docs/errors/` in the repository;
+        /// giong-mysql, `E32xx` giong-redis, `E41xx` giong-grpc and `E45xx`
+        /// giong-mcp-server. Each has a page under `docs/errors/` in the repository;
         /// [`url`](Code::url) links to it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[non_exhaustive]
@@ -948,6 +948,28 @@ codes! {
     /// The server has no such gRPC service or method. The call ends with
     /// `UNIMPLEMENTED`.
     GrpcUnimplemented = 4110, Unsupported, "gRPC method not found";
+
+    // -------------------------------------------------- giong-mcp-server
+    /// A tool of an MCP server cannot be declared as written: two tools
+    /// share a name, an argument type has no named fields, or a name is
+    /// given for an argument that does not exist. It panics with this code
+    /// where the server is built, since the declaration is a bug in the
+    /// program.
+    McpServerInvalid = 4500, InvalidInput, "invalid MCP server declaration";
+    /// A tool was called with arguments it does not take: one is missing,
+    /// unknown or of another type. The model reads which, and may call
+    /// again.
+    McpServerArguments = 4501, InvalidInput, "the arguments do not fit";
+    /// A tool failed with an error that is not for the model, or panicked.
+    /// The cause is in the server's log.
+    McpServerFailed = 4502, Other, "the call failed";
+    /// A tool answered with something other than what `Tool::returns`
+    /// declares. The answer is not sent; the log says what is wrong with
+    /// it.
+    McpServerOutput = 4503, InvalidData, "the tool's answer is not what it declares";
+    /// The answer to an MCP request is larger than giong-mcp-server sends
+    /// (4 MiB).
+    McpServerAnswerTooLarge = 4504, InvalidData, "the MCP answer is too large";
 }
 
 impl Code {

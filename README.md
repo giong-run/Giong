@@ -262,7 +262,8 @@ claude mcp add --transport http giong http://127.0.0.1:7777/mcp \
 
 Every crate runs on all three. Linux is where giong is tuned and measured most. On an M4 Mac it is
 level with Tokio or ahead with one worker, and about 5% behind with four on a full machine
-([numbers](docs/BENCHMARKS.md#macos)); Windows is correct, not tuned
+([numbers](docs/BENCHMARKS.md#macos)); the first numbers for Windows come from shared virtual
+machines ([numbers](docs/BENCHMARKS.md#windows)). Some features are Linux only
 ([the differences](docs/design/portability.md)).
 
 **Docker** blocks io_uring with its default profile, so giong runs on epoll there by itself and

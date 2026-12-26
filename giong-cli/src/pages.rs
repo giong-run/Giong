@@ -2330,7 +2330,7 @@ Raised by giong-web's `Timeout` middleware: answered with `503 Service Unavailab
 
 ## What happened
 
-The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, which cancels whatever it was waiting for (a query, a call to another service). The detail gives the limit.
+The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, so nothing in the service waits any longer, but work it had sent elsewhere may still run to its end: a statement sent to PostgreSQL or MySQL, a command sent to Redis, a request another service has already received. The detail gives the limit.
 
 ## How to fix it
 
@@ -3226,6 +3226,7 @@ The server reported an error for a statement. The message contains the server's 
 - Match on `Error::server_code()` in code, not on the message, which the server may translate.
 - `40001` and `40P01` mean the transaction should be retried from the start.
 - A message saying that a statement of the transaction was given up comes from giong-postgres rather than the server (`Error::server_code()` is `None`): a statement in the transaction was dropped before its answer came and may have run, so the transaction may hold work the application believes undone, and this statement (or `COMMIT`) was not sent. Drop the transaction, which rolls it back, and run it again from the start.
+- A message starting with `BEGIN failed` means the transaction never started, so none of its statements ran: `BEGIN` travels with the first statement, which reports its error. Drop the transaction and run it again from the start.
 
 [All error codes](README.md)
 "#),
@@ -3829,10 +3830,13 @@ Raised by giong-quic, `Endpoint::connect`. In code: `giong::error::Code::QuicCon
 
 The handshake did not complete. The server did not answer over UDP before the idle timeout, refused the connection, or the TLS handshake failed: the certificate is not valid for the server name, or client and server offer no common ALPN protocol. The underlying reason is in the message.
 
+`connect` also raises it at once, with nothing sent, when the endpoint's socket cannot send to the server's address: the endpoint is bound to an IPv4 address and the server's is IPv6, or it is bound to one IPv6 address (on Windows also to `[::]`) and the server's is IPv4. The message then names both addresses.
+
 ## How to fix it
 
 - Check that the server listens on that address and that UDP to it is not blocked by a firewall.
 - Check that the server's certificate covers the server name passed to `connect`.
+- Bind the client endpoint to an address of the server's family: `0.0.0.0:0` for an IPv4 server, `[::]:0` for an IPv6 one. On Linux and macOS, `[::]:0` reaches IPv4 servers too, but not on a Linux system with `net.ipv6.bindv6only` set, where the connect fails only after the idle timeout.
 - Make the client's and server's `alpn_protocols` share at least one protocol.
 
 [All error codes](README.md)
@@ -3845,11 +3849,14 @@ Raised by giong-quic, by any operation on a `Connection` or its streams. In code
 
 The connection is closed. The peer closed it (with an application or transport error code, given in the message), this side closed it, or no packet arrived for longer than the idle timeout.
 
+A message that begins `the stream is closed` is about one stream alone: it was finished or reset before, so it takes no more data (`write_all`, `finish`), and nobody can stop it any more (`stopped`). The connection and its other streams go on.
+
 ## How to fix it
 
 - Open a new connection; a lost QUIC connection does not come back.
 - If it timed out on an idle connection, raise `TransportConfig::idle_timeout` or send something periodically.
 - If the peer closed it with an error, the peer's logs say why.
+- If only the stream is closed, write to it before `finish` or `reset`, and open another stream for more.
 
 [All error codes](README.md)
 "#),
@@ -4991,6 +4998,95 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 
 [All error codes](README.md)
 "#),
+    (4500, r#"# GIONG-E4500: invalid MCP server declaration
+
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+
+## What happened
+
+The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+
+It is a panic because it is a bug in the program, found the first time the program starts.
+
+## How to fix it
+
+- The message ends with the fix for the case it met.
+- For an argument type that is an enum with `#[serde(tag = ...)]`, or a struct with `#[serde(flatten)]`, serde does not tell the names of the fields: write the schema with `Tool::input_schema`.
+- Argument names are the ones clients send, after `#[serde(rename)]`. `a.b` is the field `b` of the argument `a`.
+- A test that calls the function which builds the server finds all of these before a deploy.
+
+[All error codes](README.md)
+"#),
+    (4501, r#"# GIONG-E4501: the arguments do not fit
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+
+## What happened
+
+A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+
+Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+
+## How to fix it
+
+- The model usually calls again, rightly, by itself.
+- If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
+
+[All error codes](README.md)
+"#),
+    (4502, r#"# GIONG-E4502: the call failed
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+
+## What happened
+
+The handler returned an error that was not made for the model (any error that reached it through `?`), or panicked. The client reads only this code, because such an error may name hosts, files or queries.
+
+The server writes the cause on its standard error, as one JSON line:
+
+```json
+{"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
+```
+
+## How to fix it
+
+- Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+
+[All error codes](README.md)
+"#),
+    (4503, r#"# GIONG-E4503: the tool's answer is not what it declares
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerOutput`.
+
+## What happened
+
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+
+## How to fix it
+
+- Answer with `Output::json(&value)` where `value` is a `T`.
+- If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
+- If the answer has no fixed form, leave out `Tool::returns`.
+
+[All error codes](README.md)
+"#),
+    (4504, r#"# GIONG-E4504: the MCP answer is too large
+
+Answered by giong-mcp-server to the client, as a JSON-RPC error. In code: `giong::error::Code::McpServerAnswerTooLarge`.
+
+## What happened
+
+The answer to a request was larger than 4 MiB, as JSON. It was not sent: a client would have to hold all of it, and a model cannot read that much.
+
+## How to fix it
+
+- Give the tool arguments that ask for less: a limit, a page, a filter.
+- For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.
@@ -5225,7 +5321,7 @@ Another process listens on the port the service is configured to use, so the ser
 
 - Stop the other process, or use another port. `giong dev` names the process that listens there when the system says (Linux, macOS, Windows); otherwise `ss -ltnp` on Linux, `lsof -i :PORT` on macOS or `netstat -ano` on Windows shows which one.
 - When the process is `giong dev` itself, it holds the port for the service and hands the socket down: the service must bind exactly `LISTEN` with `giong::net::TcpListener` (giong 1.5 or later, which giong-web's `serve` uses), not `std::net::TcpListener` or another runtime's listener.
-- When it is a `giong dev` of another project, the message names the project: `giong dev stop` there, or `giong dev stop --all` stops every `giong dev` on this machine. `giong dev status --all` lists them.
+- When it is a `giong dev` of another project, or of another git worktree of this one, the message names its directory. Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
 
 [All error codes](README.md)
 "#),

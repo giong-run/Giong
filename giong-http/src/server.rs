@@ -25,10 +25,12 @@ use crate::budget::{self, Charge, FREE};
 use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
 use crate::heap::HeapFuture;
+use crate::large;
 use crate::park::{AnyParking, Parkable, Parking, Reserved, Revive, Was};
 use crate::parse::{find_head_end, parse_head, Head};
 use crate::request::{BodyBytes, Request};
 use crate::response::{Body, Response};
+use crate::spread::{Spread, Waiting};
 #[cfg(target_os = "linux")]
 use crate::stall;
 use crate::stall::Stall;
@@ -206,10 +208,13 @@ pub(crate) fn take_buffer() -> Vec<u8> {
 pub(crate) fn give_buffer(mut buf: Vec<u8>) {
     buf.clear();
     let capacity = buf.capacity();
-    // Nor a smaller one than a new one is (the first bytes of an HTTP/2
+    if capacity > POOL_MAX_BUFFER {
+        return large::give(buf);
+    }
+    // Not a smaller one than a new one is (the first bytes of an HTTP/2
     // connection): thousands of those, each a small block on the heap, kept
     // the memory around them.
-    if !(BUFFER_SIZE..=POOL_MAX_BUFFER).contains(&capacity) {
+    if capacity < BUFFER_SIZE {
         return;
     }
     BUFFERS.with(|pool| {
@@ -628,6 +633,8 @@ pub(crate) struct Config {
     /// `Server::ignore_memory_limit`: the runtime's memory limit neither
     /// refuses nor pauses this server's work.
     pub(crate) memory_exempt: bool,
+    /// `Server::spread_connections` (see `crate::spread`).
+    pub(crate) spread: bool,
 }
 
 thread_local! {
@@ -777,6 +784,7 @@ impl Server {
                 max_queue_delay_us: 0,
                 park_after: Duration::ZERO,
                 memory_exempt: false,
+                spread: false,
                 http2_budget: 0,
                 max_buffered_request_bytes: BufferedLimit::AUTO,
                 min_body_rate: crate::body::MinRate {
@@ -1436,6 +1444,92 @@ impl Server {
         self
     }
 
+    /// Lets a worker with more to do than the others close some of its
+    /// connections, so that their clients open new ones, which other workers
+    /// may accept (off by default).
+    ///
+    /// A connection stays on the worker that accepted it, and most HTTP
+    /// clients reuse the connection they used last: Go's `net/http` and
+    /// Node's `http.Agent` do unless told otherwise. After a slow spell (a
+    /// database that was busy for a few seconds) one worker can then keep
+    /// most of the load for as long as the clients keep their connections,
+    /// with every request on it waiting, while the others have time to
+    /// spare. With this on, such a worker closes the connection after at most
+    /// one in ten of its answers and at most 100 a second, until it has no
+    /// more than about twice what the least loaded worker has; more and more
+    /// rarely if that does not help.
+    ///
+    /// A worker counts as full after two tenths of a second in which its
+    /// handlers that wait were more than twice those of the worker with the
+    /// fewest (among those with time to spare), and 4 more; or in which it
+    /// hardly ever slept, and its tasks that are ready to run, those that
+    /// have nothing to do with a connection included, were more than twice
+    /// those of the worker with the fewest, and 4 more. Only workers that
+    /// serve the same address in this process are compared, and a handler
+    /// counts if the present call of `serve` accepted its connection.
+    /// Nothing is closed while one of the workers is held up in a task or
+    /// has [`max_connections`](Self::max_connections) open, idle ones
+    /// included, or while memory is low. Requests that wait much longer than
+    /// the others (long polls) do not drive the others away. giong-mcp's
+    /// `sources` shows each worker's side of it and how many connections it
+    /// closed (`giong-http connection spreading`).
+    ///
+    /// Over HTTP/1.1 the answer says `Connection: close`. Requests received
+    /// together with the one answered are answered first; one that a client
+    /// sends behind it while its handler runs may go unanswered, as on any
+    /// connection that closes. Over HTTP/2 a `GOAWAY` asks the client to go
+    /// on elsewhere, and the server answers whatever it still sends. Some
+    /// clients fail requests then all the same. Python's `httpx` fails all
+    /// those open on the connection. Others now and then fail one that they
+    /// are about to send: Chrome (its `fetch`, also a `GET`), Node's `http2`,
+    /// `undici` with a streamed body, and Go's `net/http` with a body it
+    /// cannot send again (a `Request` without `GetBody`).
+    ///
+    /// Leave it off for clients that do not try such a request again, so for
+    /// browsers that connect over HTTP/2 with no proxy in between, and where
+    /// a new connection costs the client a lot. Each worker needs a listening
+    /// socket of its own (`TcpListener::bind` in each): with one that the
+    /// workers share, all new connections can go to the same worker. With
+    /// [`max_connections_per_ip`](Self::max_connections_per_ip), leave some
+    /// room in the limit: a client can open its next connection before the
+    /// last one has ended. It does not go with
+    /// [`Builder::spin_before_park`](giong::Builder::spin_before_park) of a
+    /// millisecond or more: a worker that busy-polls instead of sleeping does
+    /// not count as one with time to spare.
+    ///
+    /// It does nothing with one worker, for connections passed to
+    /// [`serve_connection`](Self::serve_connection) and for HTTP/3. It never
+    /// cuts a WebSocket or an answer that is being streamed short, and does
+    /// not count them as handlers that wait.
+    ///
+    /// ```no_run
+    /// # use giong_http::{Request, Response, Server};
+    /// # async fn handler(_: Request) -> Response { Response::new(200) }
+    /// # async fn run(listener: giong::net::TcpListener) {
+    /// Server::new()
+    ///     .spread_connections(true)
+    ///     .serve(listener, handler)
+    ///     .await;
+    /// # }
+    /// ```
+    pub fn spread_connections(mut self, enabled: bool) -> Self {
+        self.cfg.spread = enabled;
+        self
+    }
+
+    /// This worker's place among those that serve `address`, with
+    /// [`spread_connections`](Self::spread_connections) on.
+    fn join_spread<A: fmt::Debug>(
+        &self,
+        address: impl FnOnce() -> io::Result<A>,
+    ) -> Option<crate::spread::Joined> {
+        if !self.cfg.spread {
+            return None;
+        }
+        let address = format!("{:?}", address().ok()?);
+        Some(crate::spread::join(address, self.min_free_memory))
+    }
+
     /// Leaves this server out of the runtime's memory limit
     /// (`giong::Builder::memory_limit`): it neither refuses nor pauses its
     /// work near the limit. For servers that hold little and must keep
@@ -1513,6 +1607,7 @@ impl Server {
             },
             refuse,
             revive,
+            self.join_spread(|| listener.local_addr()),
         )
         .await;
     }
@@ -1605,6 +1700,7 @@ impl Server {
             },
             refuse,
             revive,
+            self.join_spread(|| listener.local_addr()),
         )
         .await;
     }
@@ -1642,6 +1738,7 @@ impl Server {
             },
             refuse,
             None::<Revive<TcpStream>>,
+            self.join_spread(|| listener.local_addr()),
         )
         .await;
     }
@@ -1760,6 +1857,7 @@ impl Server {
             // costs memory: just close.
             |stream, _| drop(stream),
             revive,
+            self.join_spread(|| listener.local_addr()),
         )
         .await;
     }
@@ -1857,6 +1955,7 @@ impl Server {
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),
             None::<Revive<TcpStream>>,
+            None,
         )
         .await;
     }
@@ -1866,7 +1965,9 @@ impl Server {
     /// hands a connection to `refuse` instead of `spawn` while memory is low
     /// (`min_free_memory`) or when its client's address has
     /// `max_connections_per_ip` open (`peer_ip` gives the address, and is
-    /// only called with that limit on).
+    /// only called with that limit on). `spread`: this accept loop among those
+    /// of the other workers (`spread_connections`), left when it ends.
+    #[allow(clippy::too_many_arguments)]
     async fn accept_loop<S, A, P: Parkable>(
         &self,
         accept: impl Fn() -> A,
@@ -1875,6 +1976,7 @@ impl Server {
         spawn: impl Fn(S, Slot),
         refuse: impl Fn(S, &'static [u8]),
         revive: Option<Revive<P>>,
+        spread: Option<crate::spread::Joined>,
     ) where
         A: Future<Output = io::Result<S>>,
     {
@@ -1911,6 +2013,7 @@ impl Server {
             }
         };
         let mut slots = Slots::new(self.cfg.max_connections, max_per_ip);
+        slots.spread = spread.as_ref().map(crate::spread::Joined::spread);
         // Not with connections other workers answer on (`rescue_after`):
         // one of those is not this worker's alone to give away.
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -2118,7 +2221,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
 struct Slots {
     open: Cell<usize>,
     max: usize,
-    waiting: Waiting,
+    waiting: SlotWaiters,
     /// Per place: the connection's socket, and when it last became idle.
     places: RefCell<Vec<Place>>,
     /// A bit per place: a connection is in it.
@@ -2137,6 +2240,8 @@ struct Slots {
     /// Where idle connections park (`Server::park_idle_after`), for an
     /// accept loop whose connections may.
     parking: Option<Rc<dyn AnyParking>>,
+    /// With `Server::spread_connections`.
+    spread: Option<Rc<Spread>>,
     /// Open connections that never move to a new process (see
     /// [`Slot::stays`]).
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
@@ -2146,9 +2251,9 @@ struct Slots {
 /// The tasks that wait for a change in [`Slots`]: the accept loop, and those
 /// that take connections over from an older process.
 #[derive(Default)]
-struct Waiting(RefCell<Vec<Waker>>);
+struct SlotWaiters(RefCell<Vec<Waker>>);
 
-impl Waiting {
+impl SlotWaiters {
     fn add(&self, waker: &Waker) {
         let mut waiting = self.0.borrow_mut();
         if !waiting.iter().any(|w| w.will_wake(waker)) {
@@ -2217,7 +2322,7 @@ impl Slots {
         Self {
             open: Cell::new(0),
             max,
-            waiting: Waiting::default(),
+            waiting: SlotWaiters::default(),
             places: RefCell::new(Vec::new()),
             used: RefCell::new(Vec::new()),
             idle: RefCell::new(Vec::new()),
@@ -2233,6 +2338,7 @@ impl Slots {
                 keys: RefCell::new(Vec::new()),
             }),
             parking: None,
+            spread: None,
         }
     }
 
@@ -2275,6 +2381,9 @@ impl Slots {
             return None;
         }
         self.open.set(self.open.get() + 1);
+        if let Some(spread) = &self.spread {
+            spread.connections(self.open.get(), self.full());
+        }
         Some(Slot {
             slots: self.clone(),
             place: NO_PLACE,
@@ -2520,6 +2629,12 @@ impl Slot {
         self.slots.parking.as_ref()
     }
 
+    /// What decides whether the connection closes for another worker to get
+    /// its client's next one, with `Server::spread_connections`.
+    pub(crate) fn spread(&self) -> Option<&Rc<Spread>> {
+        self.slots.spread.as_ref()
+    }
+
     /// Lets the connection be marked idle before it receives anything: an
     /// HTTP/2 connection closes with a `GOAWAY` that tells its client which
     /// requests were not served, and so may be retried.
@@ -2588,6 +2703,9 @@ impl Drop for Slot {
             }
         }
         slots.open.set(slots.open.get() - 1);
+        if let Some(spread) = &slots.spread {
+            spread.connections(slots.open.get(), slots.full());
+        }
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
         if self.stays.get() {
             slots.staying.set(slots.staying.get() - 1);
@@ -3611,6 +3729,27 @@ impl<T: Transport> Conn<T> {
         false
     }
 
+    /// Counts a handler that waits, with `Server::spread_connections`.
+    #[inline(always)]
+    fn waiting(&self) -> Option<Waiting> {
+        if !self.cfg.spread {
+            return None;
+        }
+        Some(self._slot.as_ref()?.spread()?.waiting())
+    }
+
+    /// Whether the connection closes after this answer, for its client to
+    /// open another one (see `crate::spread`). `waited`: how long the handler
+    /// did. Not while the connection has more requests to answer.
+    fn closes_to_spread(&self, waited: Duration) -> bool {
+        self.pos == self.buf.len()
+            && self
+                ._slot
+                .as_ref()
+                .and_then(Slot::spread)
+                .is_some_and(|spread| spread.closes(1, waited, || 1))
+    }
+
     /// Hands the socket and the slot to the slot's `Parking`; the task then
     /// ends. Out of line, as `hand_over_to_h2`.
     #[cold]
@@ -3753,16 +3892,18 @@ impl<T: Transport> Conn<T> {
             // across more than one `.await` has its room in every state of
             // this future, waiting for the next request included.
             let delay = self.cfg.max_queue_delay_us;
-            let (resp, body_read) = if crate::memlimit::refusing(self.cfg.memory_exempt) {
+            // (The last one: how long the handler waited, counted with
+            // `Server::spread_connections`.)
+            let (resp, body_read, waited) = if crate::memlimit::refusing(self.cfg.memory_exempt) {
                 // Refused without running the handler, as below.
                 drop(req);
-                (memory_refused(), streamed.is_none())
+                (memory_refused(), streamed.is_none(), Duration::ZERO)
             } else if delay != 0 && !crate::overload::admit(delay) {
                 // Refused without running the handler. A body read in full
                 // leaves the connection usable; one still to be read
                 // closes it.
                 drop(req);
-                (overloaded(), streamed.is_none())
+                (overloaded(), streamed.is_none(), Duration::ZERO)
             } else {
                 match streamed {
                     None => {
@@ -3789,12 +3930,12 @@ impl<T: Transport> Conn<T> {
                             }
                             made
                         };
-                        let answer = match made {
+                        let (answer, waited) = match made {
                             Ok(mut fut) => {
                                 let first =
                                     poll_fn(|cx| Poll::Ready(Pin::new(&mut fut).poll(cx))).await;
                                 match first {
-                                    Poll::Ready(answer) => answer,
+                                    Poll::Ready(answer) => (answer, Duration::ZERO),
                                     Poll::Pending => {
                                         // Moved whole: matched and left in place,
                                         // it would be kept across the waits.
@@ -3802,18 +3943,20 @@ impl<T: Transport> Conn<T> {
                                         if self.flush().await.is_err() {
                                             return Ran::Done;
                                         }
-                                        fut.await
+                                        let waiting = self.waiting();
+                                        let answer = fut.await;
+                                        (answer, Waiting::end(waiting))
                                     }
                                 }
                             }
-                            Err(()) => Err(()),
+                            Err(()) => (Err(()), Duration::ZERO),
                         };
                         match answer {
-                            Ok(resp) => (resp, true),
+                            Ok(resp) => (resp, true, waited),
                             // The connection closes after the answer, as after
                             // a body that was not read: requests behind it are
                             // dropped, and the client still reads the `500`.
-                            Err(()) => (panicked(), false),
+                            Err(()) => (panicked(), false, waited),
                         }
                     }
                     Some(body) => {
@@ -3823,7 +3966,9 @@ impl<T: Transport> Conn<T> {
                         // every connection larger.
                         let answer = HeapFuture::with(|| async {
                             self.flush().await?;
-                            Ok::<_, End>(self.answer_streaming(handler, req, body).await)
+                            let waiting = self.waiting();
+                            let (resp, read) = self.answer_streaming(handler, req, body).await;
+                            Ok::<_, End>((resp, read, Waiting::end(waiting)))
                         });
                         match answer.await {
                             Ok(answered) => answered,
@@ -3863,7 +4008,8 @@ impl<T: Transport> Conn<T> {
                     && !self.closing
                     && body_read
                     && !(streams && minor == 0)
-                    && !tunnel;
+                    && !tunnel
+                    && !(self.cfg.spread && self.closes_to_spread(waited));
                 self.reserve_out();
                 let stream = if streams {
                     resp.write_head(&mut self.out, minor, keep_alive);
@@ -3892,7 +4038,10 @@ impl<T: Transport> Conn<T> {
                 }
             }
             if !keep_alive {
-                linger = !body_read;
+                // A client that sends requests without waiting for answers
+                // may have sent more to a connection that closes for the
+                // workers' sake.
+                linger = !body_read || (wants_keep_alive && self.cfg.spread && !self.closing);
                 break End::Close;
             }
             // Nothing may be appended after a separate body: send it now.
@@ -4529,7 +4678,10 @@ impl<T: Transport> Conn<T> {
             // third of the 1 MiB uploads per second on io_uring.
             if buf.capacity() == buf.len() {
                 let step = buf.len().clamp(FIRST_STEP, RESERVE_STEP);
-                buf.reserve_exact((want - buf.len()).min(step));
+                let more = (want - buf.len()).min(step);
+                if let Some(old) = large::grow(&mut buf, more) {
+                    give_buffer(old);
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let (res, back) = match timeout(left, self.stream.recv_into(buf)).await {
@@ -5068,6 +5220,9 @@ impl<T: Transport> Conn<T> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+
     use super::*;
 
     /// The few bytes an HTTP/2 connection starts with came in a buffer of
@@ -5306,29 +5461,34 @@ mod tests {
         });
     }
 
+    /// A connection that waits for its next request: its slot and both ends.
+    #[cfg(unix)]
+    async fn idle_connection(slots: &Rc<Slots>) -> (Slot, UnixStream, UnixStream) {
+        let (ours, client) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut slot = slots.take(false).await;
+        slot.set_fd(std::os::fd::AsRawFd::as_raw_fd(&ours));
+        slot.set_idle(false);
+        slot.set_idle(true);
+        (slot, ours, client)
+    }
+
+    /// Whether the server's end of a connection was asked to close.
+    #[cfg(unix)]
+    fn asked(mut ours: &UnixStream) -> bool {
+        matches!(io::Read::read(&mut ours, &mut [0]), Ok(0))
+    }
+
     /// A connection asked to close may have received a request just before.
     /// While it serves that one, which may take for ever (an event stream),
     /// another idle connection is asked to make room.
     #[cfg(unix)]
     #[test]
     fn a_connection_that_serves_on_does_not_keep_others_from_making_room() {
-        use std::os::fd::AsRawFd;
         giong::block_on(async {
             let slots = Rc::new(Slots::new(2, 0));
-            let mut held = Vec::new();
-            for _ in 0..2 {
-                let (ours, client) = std::os::unix::net::UnixStream::pair().unwrap();
-                ours.set_nonblocking(true).unwrap();
-                let mut slot = slots.take(false).await;
-                slot.set_fd(ours.as_raw_fd());
-                slot.set_idle(false);
-                slot.set_idle(true);
-                held.push((slot, ours, client));
-            }
-            let asked = |i: usize| {
-                let mut ours: &std::os::unix::net::UnixStream = &held[i].1;
-                matches!(std::io::Read::read(&mut ours, &mut [0]), Ok(0))
-            };
+            let mut held = vec![idle_connection(&slots).await, idle_connection(&slots).await];
+            let asked = |i: usize| asked(&held[i].1);
             let waiter = slots.clone();
             let waiter = giong::spawn(async move { waiter.take(true).await });
             giong::yield_now().await;
@@ -5352,6 +5512,37 @@ mod tests {
             );
             drop(held);
             assert_eq!((slots.open.get(), slots.evicting.get()), (0, 0));
+        });
+    }
+
+    /// An HTTP/2 connection does the same for as long as a stream is open.
+    #[cfg(unix)]
+    #[test]
+    fn an_http2_connection_that_serves_on_does_not_keep_others_from_making_room() {
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let (slot, _socket, _client) = idle_connection(&slots).await;
+            let (_other, ours, _other_client) = idle_connection(&slots).await;
+            // As `evict_one` leaves it, and then a request comes.
+            slots.idle.borrow_mut()[0] &= !1;
+            slots.evicted.borrow_mut()[0] |= 1;
+            slots.evicting.set(1);
+            let waiter = slots.clone();
+            let _waiter = giong::spawn(async move { waiter.take(true).await });
+            giong::yield_now().await;
+            assert!(!asked(&ours));
+            let stream = Scripted::new(vec![Step::Sends(Scripted::start()), Step::Waits]);
+            let handler = Rc::new(|_: Request| std::future::pending::<Response>());
+            let cfg = Rc::new(Server::new().cfg);
+            let was = Was::Http1(Vec::new());
+            let _conn = giong::spawn(serve_h2(stream, cfg, None, handler, slot, was));
+            let asks = async {
+                while !asked(&ours) {
+                    giong::yield_now().await;
+                }
+            };
+            let asks = giong::time::timeout(Duration::from_secs(20), asks).await;
+            asks.expect("nobody makes room");
         });
     }
 

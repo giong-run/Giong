@@ -42,8 +42,9 @@ scripts/instr.py check       # instructions per operation and heap per idle conn
 
 What runs when is in [WORKFLOW.md](../WORKFLOW.md#ci-tiers). In the merge queue
 CI runs, beside lint, MSRV and the tests, `semver` (`scripts/semver.sh`: `cargo-semver-checks` against the last
-release, so no breaking change lands between releases; what the 1.x promise covers, and the
-rules for growing the API without breaking it, are in `docs/STABILITY.md`), `instr` (`scripts/instr.py`:
+release, so no breaking change lands between releases; what the 1.x promise covers, which
+features the check looks at, and the rules for growing the API without breaking it, are in
+`docs/STABILITY.md`), `instr` (`scripts/instr.py`:
 instructions per operation on the hot paths, counted by callgrind, and heap per idle
 connection, both within 1% of `bench/instr/baseline.csv`; a change meant to move them
 commits the new baseline the job prints, see `bench/instr/README.md`), `kani` (the proofs

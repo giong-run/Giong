@@ -1,0 +1,28 @@
+[package]
+name = "giong-mcp-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+giong-mcp-server = { path = ".." }
+# Not used here: turns on the derive macros that src/fuzzing.rs needs, which
+# the crate itself has for its tests only.
+serde = { version = "1.0.200", features = ["derive"] }
+
+# Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
+[workspace]
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

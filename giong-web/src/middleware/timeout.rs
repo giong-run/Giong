@@ -10,14 +10,17 @@ use crate::{Error, Middleware, Next, Req, Response};
 /// chain takes longer than the limit to produce a response, and drops the
 /// handler's future.
 ///
-/// Dropping the future cancels what the handler was waiting for. Dropping is
-/// always memory-safe, but not every operation can be stopped halfway
-/// without a trace: giong's database clients and giong-http's client close a
-/// connection whose query or request was abandoned (an HTTP/2 request
-/// resets its stream) instead of reusing it, while some of giong's own I/O,
-/// such as a vectored write or `send_file` on a `TcpStream`, may have done
-/// part of its work when it is dropped. For your own I/O in a handler, see
-/// each operation's note on cancel safety.
+/// Dropping the future ends the handler's wait. Dropping is always
+/// memory-safe, but work already sent elsewhere is not taken back. A
+/// statement or command sent through giong's database clients still runs on
+/// the server, what it changes stays, and the connection stays in use; the
+/// limit on a statement itself is `Config::statement_timeout` (30 seconds by
+/// default in giong-postgres and giong-mysql). giong-http's client closes a
+/// connection whose request was abandoned (an HTTP/2 request resets its
+/// stream) instead of reusing it. Some of giong's own I/O, such as a
+/// vectored write or `send_file` on a `TcpStream`, may have done part of its
+/// work when it is dropped. For your own I/O in a handler, see each
+/// operation's note on cancel safety.
 ///
 /// The limit covers producing the response, not receiving the request
 /// (giong-http's `request_timeout`) or sending it (`write_timeout`). So a

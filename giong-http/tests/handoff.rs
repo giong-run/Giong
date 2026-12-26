@@ -82,7 +82,11 @@ fn child_generation() {
             let (sockets, dir) = (sockets.clone(), dir.clone());
             async move {
                 let listener = sockets[0].tcp_listener().unwrap();
-                let server = server(&dir.join("handoff.sock"));
+                let max = std::env::var("GIONG_HANDOFF_TEST_MAX").map(|m| m.parse().unwrap());
+                let mut server = server(&dir.join("handoff.sock"));
+                if let Ok(max) = max {
+                    server = server.max_connections(max);
+                }
                 let serving = dir.join(format!("serving-{}-{worker}", std::process::id()));
                 if tls {
                     let serve = server.serve_tls(listener, acceptor(&dir), answer);
@@ -148,6 +152,11 @@ fn start_child(s: &Setup, tls: bool) -> Child {
 
 /// As [`start_child`], with this many workers, all of them serving.
 fn start_child_with(s: &Setup, tls: bool, workers: usize) -> Child {
+    start_child_for(s, tls, workers, None)
+}
+
+/// As [`start_child_with`], each worker with this limit of connections.
+fn start_child_for(s: &Setup, tls: bool, workers: usize, max: Option<usize>) -> Child {
     let sock = s.dir.join("handoff.sock");
     let before = inode(&sock);
     // SAFETY: plain system call on a descriptor this process owns.
@@ -162,6 +171,9 @@ fn start_child_with(s: &Setup, tls: bool, workers: usize) -> Child {
         .env("GIONG_HANDOFF_TEST_DIR", &s.dir);
     if tls {
         cmd.env("GIONG_HANDOFF_TEST_TLS", "1");
+    }
+    if let Some(max) = max {
+        cmd.env("GIONG_HANDOFF_TEST_MAX", max.to_string());
     }
     // SAFETY: dup2 is async-signal-safe.
     unsafe {
@@ -649,4 +661,33 @@ fn handed_connections_spread_over_the_new_process_workers() {
 #[test]
 fn handed_tls_connections_spread_over_the_new_process_workers() {
     handed_connections_spread("spread-tls", true);
+}
+
+/// Taking connections over uses up no more of `max_connections` than they
+/// are: the new process has room for as many others.
+#[test]
+fn a_hand_over_leaves_room_up_to_the_limit() {
+    let s = setup("room");
+    let addr = s.listener.local_addr().unwrap();
+    let connect = || {
+        let c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c
+    };
+    let ask = |c: &mut TcpStream| {
+        c.write_all(GET).unwrap();
+        pid_of(&read_response(c).unwrap())
+    };
+    let old = Generation(start_child(&s, false));
+    let mut kept = connect();
+    assert_eq!(ask(&mut kept), old.0.id());
+    let new = Generation(start_child_for(&s, false, 1, Some(3)));
+    old.stop();
+    // Were a place gone, the idle one would be closed to make room.
+    let mut others = [connect(), connect()];
+    for c in others.iter_mut().chain([&mut kept]) {
+        assert_eq!(ask(c), new.0.id());
+    }
+    new.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
 }

@@ -593,6 +593,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "giong-mcp-server"
+version = "1.6.38"
+dependencies = [
+ "giong",
+ "giong-http",
+ "giong-json",
+ "giong-web",
+ "serde",
+]
+
+[[package]]
 name = "giong-mysql"
 version = "1.6.38"
 dependencies = [
@@ -1361,6 +1372,7 @@ dependencies = [
  "giong-compat",
  "giong-http",
  "giong-mcp",
+ "giong-mcp-server",
  "giong-mysql",
  "giong-postgres",
  "giong-redis",

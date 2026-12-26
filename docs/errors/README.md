@@ -21,9 +21,9 @@ fn on_error(err: &std::io::Error) {
 }
 ```
 
-giong-http, giong-web, giong-tls, giong-postgres, giong-mysql, giong-redis, giong-mcp and
-giong-compat use the same codes. A code is never reused or renumbered, and its page stays
-when it is no longer raised.
+giong-http, giong-web, giong-tls, giong-postgres, giong-mysql, giong-redis, giong-mcp,
+giong-mcp-server and giong-compat use the same codes. A code is never reused or
+renumbered, and its page stays when it is no longer raised.
 
 ## The runtime
 
@@ -227,6 +227,16 @@ when it is no longer raised.
 | [GIONG-E1303](E1303.md) | `McpBind` | the MCP server cannot listen on its address |
 | [GIONG-E1304](E1304.md) | `McpNoToken` | the MCP server needs a token on TCP |
 | [GIONG-E1305](E1305.md) | `McpBadToken` | invalid token for the MCP server |
+
+## giong-mcp-server
+
+| Code | `Code::` | Meaning |
+|---|---|---|
+| [GIONG-E4500](E4500.md) | `McpServerInvalid` | invalid MCP server declaration |
+| [GIONG-E4501](E4501.md) | `McpServerArguments` | the arguments do not fit |
+| [GIONG-E4502](E4502.md) | `McpServerFailed` | the call failed |
+| [GIONG-E4503](E4503.md) | `McpServerOutput` | the tool's answer is not what it declares |
+| [GIONG-E4504](E4504.md) | `McpServerAnswerTooLarge` | the MCP answer is too large |
 
 ## giong-compat
 
