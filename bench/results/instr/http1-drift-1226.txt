@@ -1,0 +1,19 @@
+# Instructions per HTTP/1.1 request on main since the row was set to 6195.8 (io_uring) and
+# 6801.1 (epoll) in 5184728a, 2026-12-20: what the instr job of CI measured on each merged
+# commit whose run it has. The numbers of one tree differ by up to 0.13% between runs.
+commit    io_uring  epoll    change
+88442b2d  6204.6    6801.1   test(redis): the failover test kills the new primary only once the old one follows it (#1065)
+8f5c3889  6206.8    6773.7   fix(uring): connections under a scope deadline are not left out for many turns (#1082)
+1e9f930c  6209.9    6775.8   ci: workflow v3, a parallel queue run and a burn-in for new tests (#1094)
+85bc560e  6211.3    6779.3   ci: a kernels job keeps what a failed test printed (#1100)
+248cc152  6213.0    6782.8   test: three cancel tests wait for a park, and valgrind's lists are up to date (#1130)
+8bf5d5fb  6212.7    6783.8   feat(mcp): giong-mcp speaks MCP 2026-07-28 (#1139)
+1a7307a5  6211.7    6786.5   fix(cli): a lock let go of under one name of its file is known under the other (#1161)
+205c26f3  6226.9    6801.0   fix(sandbox): a runtime thread asks for per-task restrictions without a ring (#1167)
+ff02f924  6225.3    6799.5   fix(quic): prove a peer's address, and credit a reset stream only once (#1188)
+730da45e  6225.3    6801.5   ci: the musl job may take 45 minutes (#1193)
+530ee22c  6225.9    6805.7   fix(cli): giong dev keeps to its own git worktree, and leaves when the project is deleted (#1176)
+d831d006  6224.3    6812.9   feat(postgres): Pool::max_pipeline, and waiting tasks keep their place (#1201)
+7593639b  6232.9    6821.8   perf(windows): receives into pool buffers, one-trip file reads, kept upload buffers (#1142)
+682e1b84  6249.5    6838.3   feat(http): a full worker can give connections away (Server::spread_connections) (#1209)
+8641687d  6247.6    6835.9   feat(mcp-server): a library for MCP servers: tools over HTTP and stdio (#1153)
