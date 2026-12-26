@@ -570,7 +570,8 @@ for a 139-byte chunk and 430-471 ns for the one event that carries it.
 
 Signed receipts cost nothing when they are off, the default. On, the cost is one SHA-256
 pass over the request and over the answer (about 0.6 µs per KB), plus one ML-DSA-65
-signature a second whatever the load. Same setup, one worker, medians of 5 rounds
+signature a second whatever the load. One worker, on a 4-vCPU cloud VM of the same size
+(Xeon 2.3 GHz), medians of 5 rounds
 ([`2026-12-18-receipts`](../bench/results/gateway/2026-12-18-receipts/)):
 
 | | no receipts | receipts |
@@ -589,8 +590,9 @@ to 5.0 ms. Beside a model reading a 31 KB prompt, 25 µs does not show.
 
 A seal and a key file cost nothing when they are off, the default. On, a request to the
 engine opens the worker's key vault once, and every system call the gateway makes passes
-the seal's seccomp filter. Same setup, a gateway that sends the engine a key from its
-configuration against one sealed with that key in a file, medians of 5 rounds
+the seal's seccomp filter. On a 4-vCPU cloud VM (Xeon 2.3 GHz), a gateway that sends the
+engine a key from its configuration against one sealed with that key in a file, medians of
+5 rounds
 ([`2026-12-18-seal`](../bench/results/gateway/2026-12-18-seal/)):
 
 | | key in the configuration | sealed, key in a file |
@@ -631,7 +633,8 @@ the number of answers, not that there is none over days.
 built from its transports v1.6.11 source) in front of the same mock engine, one gateway at
 a time, each given one CPU: one giong worker, `--num_workers 1` for LiteLLM,
 `GOMAXPROCS=1` for Bifrost. All three scale out with more workers or cores; this compares
-what each does with one. Medians of 3 rounds in rotating order, same VM; raw data in
+what each does with one. Medians of 3 rounds in rotating order, on a 4-vCPU cloud VM (Xeon
+2.3 GHz); raw data in
 [`2026-12-16-competitors`](../bench/results/gateway/2026-12-16-competitors/):
 
 | | direct | giong-gateway | LiteLLM | Bifrost |
@@ -651,17 +654,18 @@ space too).
 
 ### Against other gateways, in front of a real engine
 
-Most published gateway numbers come from a mock engine, answers that are not streamed,
-and medians alone. `bench/gateway-public.sh` puts each gateway in front of llama.cpp's
+A mock engine, answers that are not streamed and medians alone hide much of what a
+gateway's users see. `bench/gateway-public.sh` puts each gateway in front of llama.cpp's
 `llama-server` (commit 96ffc68, CPU build, 8 slots on two vCPUs), with every answer
 streamed and every gap between tokens measured: open-loop Poisson arrivals, a fresh
 200-word prompt per request (no prompt cache helps), 128 tokens per answer, times from
 when each request was due. The gateways: giong-gateway 1.6.23, LiteLLM 1.113.5, Bifrost
-(core v1.7.10), Envoy AI Gateway (`aigw run`, Envoy 1.40.2) and vLLM's Rust router
-0.1.18, each alone on one vCPU with one worker or process. The model is Qwen3 0.6B's
-shape made smaller with random weights (`bench/gateway/make_model.py`; the VM cannot
-reach Hugging Face). Medians of 3 rounds of 90 s in rotating order, 4-vCPU VM, Linux
-6.18; raw data in
+(core v1.7.10), Envoy AI Gateway (`aigw run`, a development build whose commit was not
+recorded, with Envoy 1.40.2; memory and CPU are of all its processes, its external
+processor included) and vLLM's Rust router 0.1.18, each alone on one vCPU with one worker
+or process. The model is Qwen3 0.6B's shape made smaller with random weights
+(`bench/gateway/make_model.py`; the VM cannot reach Hugging Face). Medians of 3 rounds of
+90 s in rotating order, 4-vCPU VM, Linux 6.18; raw data in
 [`2026-12-18-public`](../bench/results/gateway/2026-12-18-public/) (the engine's own
 15 MB log is left out).
 
@@ -681,17 +685,21 @@ In front of a real engine the gateways' latencies come close: the engine's own t
 (about 60 ms to the first token, 5-20 ms between tokens) is what a client sees, and only
 LiteLLM adds a visible 13 ms to the first token. What sets them apart is what they hold
 and burn: giong-gateway kept 4.9 MiB and used 48.3 ms of CPU per thousand streamed
-tokens, 6 to 106 times less memory and 1.5 to 16 times less CPU than the others. At 2
-requests/s, close to what the engine can serve, the engine's queue decides the tail:
-the first token's p99 went from about 130 ms to over 1,000 ms between rounds for every
-target, the engine alone included, so no gateway's p99 can be told from the noise there
-(giong-gateway's on Anthropic's API was above the engine alone's in all three rounds,
-314-1,535 against 137-1,004 ms, with about 160 answers each, so a p99 is the second
-slowest; the medians are level, 72.0 against 71.4 ms). Every target answered every
-request, without an error.
+tokens, 6 to 106 times less memory and, at 1 request/s, 1.5 to 16 times less CPU than the
+others (1.2 to 15 times at 2 requests/s, with vLLM Router the closest). At 2 requests/s,
+close to what the engine can serve, the engine's queue decides the tail: the first token's
+p99 moved several times over between rounds for every target, the engine alone included
+(127 to 211 ms in each one's best round, 730 to 1,293 ms in its worst, on OpenAI's API),
+so no gateway's p99 can be told from the noise there (giong-gateway's on Anthropic's API
+was above the engine alone's in all three rounds, 314-1,535 against 137-1,004 ms, with
+about 160 answers each, so a p99 is the second slowest; the medians are level, 72.0
+against 71.4 ms). Every target answered every request, but for one error of Bifrost's at 2
+requests/s.
 
 From starting the command to the first answer: giong-gateway 26 ms, vLLM Router 133 ms,
-Bifrost 260 ms, Envoy AI Gateway 2.2 s, LiteLLM 6.5 s (medians of 5).
+Bifrost 260 ms, Envoy AI Gateway 2.2 s, LiteLLM 6.5 s (medians of 5). The script asks
+again every 100 ms, so the times of the others can be up to 100 ms too long; giong-gateway
+answered the first ask.
 
 One hour at 2 requests/s (7,088 streamed answers): no error; the first token's p99 855
 ms in the first ten minutes and 732 ms in the last (the engine's queue), the gap
@@ -740,8 +748,9 @@ instead of being sent on at once to queue inside one engine. `bench/gateway-late
 runs 24 agents on three engines of 4 slots, one of them four times slower than the
 others, with no prompt cache in play; the other two modes send at once and let the
 engines queue (as llama.cpp's server does), picking the engine with the fewest requests
-(a least-connections balancer) or each in turn. Same VM, one gateway worker, medians of 3
-rounds of 30 s (per-round spread within 1.5 ms at p50 and 2% at p99); raw data in
+(a least-connections balancer) or each in turn. A 4-vCPU cloud VM (Xeon 2.3 GHz), one
+gateway worker, medians of 3 rounds of 30 s (per-round spread within 1.5 ms at p50 and 2%
+at p99); raw data in
 [`2026-12-15-late-binding`](../bench/results/gateway/2026-12-15-late-binding/):
 
 | | answers | first token p50 | p90 | p99 | whole answer p99 |
@@ -886,7 +895,7 @@ sending a 12 KiB system prompt, four tool definitions and the whole conversation
 (a tool call and a 2 KiB result per turn, so the last request is about 75 KB), and
 waiting for a streamed answer of 20 events before the next. The engine is the mock,
 answering at once, so the difference is the gateway's. 20 sessions per run, 9 rounds in
-rotating order, same VM; raw data in
+rotating order, on a 4-vCPU cloud VM (Xeon 2.3 GHz); raw data in
 [`2026-12-16-agent-loop`](../bench/results/gateway/2026-12-16-agent-loop/):
 
 | | session, direct | through the gateway | added per turn | gateway CPU per turn |

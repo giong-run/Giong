@@ -241,6 +241,12 @@ impl Request {
     /// Behind a reverse proxy this is the proxy's address. The client's own
     /// address is then in a header such as `X-Forwarded-For`, which is only
     /// worth believing when it comes from a proxy you run.
+    ///
+    /// Over HTTP/3 a client can change its address without a new
+    /// connection. The new one is named here once the client has answered
+    /// from it, the last one it had answered from until then. The one
+    /// exception is a request in 0-RTT early data, which a server takes only
+    /// if told to: it comes before any answer, so its address can be forged.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer
     }

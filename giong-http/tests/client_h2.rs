@@ -784,6 +784,45 @@ fn requests_wait_for_room_when_the_server_allows_few_streams() {
     });
 }
 
+/// A client assumes 100 streams until the server's SETTINGS say more: the
+/// requests that waited for room meanwhile go out then, not when one of the
+/// first 100 ends.
+#[test]
+fn requests_in_line_go_out_when_the_server_allows_more_streams() {
+    giong::block_on(async {
+        let received = Rc::new(Cell::new(0));
+        let base = scripted({
+            let received = received.clone();
+            move |_, mut h2| {
+                let received = received.clone();
+                async move {
+                    while received.get() < 100 {
+                        h2.request().await.expect("a request");
+                        received.set(received.get() + 1);
+                    }
+                    let mut more = 3u16.to_be_bytes().to_vec();
+                    more.extend(150u32.to_be_bytes());
+                    h2.send(frame(SETTINGS, 0, 0, &more)).await;
+                    while h2.request().await.is_some() {
+                        received.set(received.get() + 1);
+                    }
+                }
+            }
+        });
+        let client = Client::builder()
+            .http2_prior_knowledge(true)
+            .max_connections_per_host(1)
+            .build();
+        for _ in 0..120 {
+            let (client, url) = (client.clone(), base.clone());
+            drop(giong::spawn(async move {
+                let _ = client.get(&url).send().await;
+            }));
+        }
+        eventually("120 requests", || received.get() == 120).await;
+    });
+}
+
 #[test]
 fn a_dropped_request_resets_its_stream_and_the_connection_carries_on() {
     giong::block_on(async {

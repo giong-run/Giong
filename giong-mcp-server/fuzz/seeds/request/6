@@ -1,0 +1,8 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: subscriptions/listen
+Content-Length: 199
+
+{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"notifications":{}}}

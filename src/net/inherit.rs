@@ -288,10 +288,7 @@ pub(crate) fn poll_accept(
                     // SAFETY: a fresh descriptor returned by accept.
                     sock: unsafe { Socket::from_raw_fd(res) },
                     // The readiness driver's accept, as for any listener.
-                    #[cfg(target_os = "linux")]
                     nonblocking: driver.nonblocking_sockets(),
-                    #[cfg(not(target_os = "linux"))]
-                    nonblocking: false,
                 }));
             }
             MultiPoll::Item(res) => return Poll::Ready(Err(io::Error::from_raw_os_error(-res))),

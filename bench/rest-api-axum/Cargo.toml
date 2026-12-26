@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 # The API of examples/rest-api, on axum and the Tokio ecosystem: the same
-# routes, SQL, cache and middleware, for bench/rest-api.sh.
+# routes except the export, and the same SQL, cache and middleware, for bench/rest-api.sh.
 [dependencies]
 axum = "0.8"
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }

@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, Stdio};
 
 use giong_json::json;
 
@@ -263,6 +263,22 @@ fn write_all(dir: &Path, files: &[scaffold::File]) -> Result<(), Failure> {
     result
 }
 
+/// Formats the project's Rust files: how rustfmt orders the imports and breaks
+/// the lines depends on the project's name, which no template can know, and
+/// the project's CI refuses what rustfmt would change. In the project, so its
+/// toolchain and the `rustfmt.toml` above it count, as they do for `cargo fmt`.
+/// Without rustfmt the files stay as the templates have them.
+fn format_rust(dir: &Path, files: &[scaffold::File]) {
+    let _ = Process::new(std::env::var_os("RUSTFMT").unwrap_or_else(|| "rustfmt".into()))
+        .args(["--quiet", "--edition", "2021"])
+        .args(files.iter().map(|f| &f.path).filter(|p| p.ends_with(".rs")))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// `git init`, unless git is missing or the directory is inside a repository
 /// already. Returns whether a repository was made.
 fn git_init(dir: &Path) -> Result<bool, String> {
@@ -323,6 +339,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
     }
 
     write_all(&dir, &files)?;
+    format_rust(&dir, &files);
     let mut all_paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
 
     if !args.has("no-ai") {

@@ -29,7 +29,10 @@ What counts as outside the code, and so is rerun, at most twice per run:
     one of GitHub's own setup steps (checkout, the toolchain, caches, artifacts);
   - a job the runner lost (GitHub's annotation says it received a shutdown signal or
     lost communication), or that never got a runner;
-  - a job that ran out of time inside such a step.
+  - a job that ran out of time inside such a step;
+  - once, a job that ran out of time while cargo still compiled, before its step ran a test.
+    That is a slow machine: on 2026-12-26 one took 10 min 40 s for a clippy that takes others
+    2 min 20 s, and threw a pull request out twice. With a test under way it may be a hang.
 
 Everything else fails the gate at once: a test, a lint, a build, and a job that ran out
 of time anywhere else (a hang is a bug). A failing test is never rerun to make it pass
@@ -147,6 +150,10 @@ FAILURE_NAME = re.compile(r"^    (\S+)$")
 PROGRESS_FAILED = re.compile(r"^(?:test )?([\w:]+)(?: - should panic)?(?: --- | \.\.\. )FAILED\s*$")
 
 
+# What scripts/ci-watch.py says of a test that never ended: libtest lists only those that did.
+HUNG = re.compile(r"^ci-watch: hung test: (\S+)$")
+
+
 def step_kind(name):
     if name.startswith(NEEDS_STEPS):
         return "needs"
@@ -160,12 +167,12 @@ def failed_tests(log):
     its output and once without; a name is kept once), and those of its progress lines.
     The `kernels` jobs keep only the progress lines: the list of a test that failed inside
     the virtual machine never reaches the log, and until 2026-12-22 a known flake was no
-    known flake there (#1084 ejected two pull requests)."""
+    known flake there (#1084 ejected two pull requests). A test that hung is one too."""
     names = []
     listing = False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
-        m = PROGRESS_FAILED.match(line)
+        m = PROGRESS_FAILED.match(line) or HUNG.match(line)
         if m and m.group(1) not in names:
             names.append(m.group(1))
         if line.strip() == "failures:":
@@ -223,6 +230,14 @@ def classify_job(job, annotations):
     return "code", "stopped without a failed step or a known reason"
 
 
+def still_compiling(log):
+    """Whether the step that GitHub stopped at the job's time limit was only building."""
+    before = log.split("##[error]The operation was canceled.")[0]
+    step = re.sub(r"\x1b\[[0-9;]*m", "", before.rsplit("##[group]Run ", 1)[-1])
+    return bool(re.search(r" Compiling \S+ v\d", step)) and not re.search(
+        r"^\S+ (\s*Running |running \d+ tests?$|.*has been running for over)", step, re.M)
+
+
 def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
     """What to do with a failed run: ("rerun" | "fail", summary, rows).
 
@@ -233,7 +248,11 @@ def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
     for job in jobs:
         if job.get("conclusion") in (None, "success", "skipped", "neutral"):
             continue
-        kind, why = classify_job(job, annotations_of(job))
+        annotations = annotations_of(job)
+        kind, why = classify_job(job, annotations)
+        if (kind == "code" and attempt == 1 and job["conclusion"] == "cancelled"
+                and any(TIMED_OUT in a for a in annotations) and still_compiling(log_of(job))):
+            kind, why = "infra", "ran out of time while compiling: a slow machine"
         rows.append([job["name"], kind, why])
         if kind == "code":
             code.append((job, rows[-1]))
@@ -317,6 +336,9 @@ def excerpt(log, name, lines=20):
     out, inside = [], False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
+        m = HUNG.match(line)
+        if m and m.group(1) == name:
+            return "It did not end. The end of the step's log shows its threads."
         if line.startswith("---- "):
             inside = line.startswith(f"---- {name} ")
             continue

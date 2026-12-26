@@ -1275,6 +1275,17 @@ impl Connection {
         self.validated && self.challenge.is_none()
     }
 
+    /// The peer's address on the last path that was validated, which the
+    /// one in use need not be. Who the application takes the peer for goes
+    /// by this, as anyone can put any source address on a packet (RFC 9000,
+    /// 9.3). Before the handshake is over it is where the peer began from.
+    pub fn validated_addr(&self) -> Option<SocketAddr> {
+        match &self.prev_path {
+            Some(prev) if !self.path_validated() => prev.remote,
+            _ => self.remote,
+        }
+    }
+
     /// A client whose socket moved (a new local address or port: the
     /// endpoint rebound it) moves the connection to the new path: a fresh
     /// connection ID of the server's (so that the two paths cannot be
@@ -6183,6 +6194,7 @@ mod tests {
         p.server
             .handle_from(p.now, rebound, &mut buf[..t.len], t.ecn);
         assert_eq!(p.server.remote_addr(), Some(rebound));
+        assert_eq!(p.server.validated_addr(), Some(at(CLIENT_AT)));
         let c = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
         assert_eq!(c.to, Some(rebound));
         p.client
@@ -6192,6 +6204,7 @@ mod tests {
         p.server
             .handle_from(p.now, rebound, &mut buf[..r.len], r.ecn);
         assert!(p.server.path_validated());
+        assert_eq!(p.server.validated_addr(), Some(rebound));
     }
 
     #[test]
@@ -6249,6 +6262,7 @@ mod tests {
         p.server.handle_from(p.now, attacker, &mut copy, None);
         assert_eq!(p.server.remote_addr(), Some(attacker));
         assert!(!p.server.path_validated());
+        assert_eq!(p.server.validated_addr(), Some(at(CLIENT_AT)));
         p.server
             .handle_from(p.now, at(CLIENT_AT), &mut buf[..t.len], None);
         assert_eq!(p.server.remote_addr(), Some(attacker));

@@ -32,7 +32,7 @@ async fn main() {
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
-        .layer(TimeoutLayer::new(Duration::from_secs(10)))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(AppState { greeting: "Hello" });
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();

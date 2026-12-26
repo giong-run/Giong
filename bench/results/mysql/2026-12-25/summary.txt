@@ -1,0 +1,25 @@
+/usr/sbin/mysqld  Ver 8.0.46-0ubuntu0.24.04.6 for Linux on x86_64 ((Ubuntu))
+64 tasks, pools of 4 unless the name has a size, 5 rounds of 5 s; median, min and max of the rounds
+workload client            ops/s median      min      max  p50 us  p99 us  cpu%  srv%
+point    giong:3                 185795   169117   204736     325     569    97   286
+point    sqlx:16                  36903    35191    39040    1667    2483   100   145
+point    sqlx:32                  39528    28879    41268    1551    2589   100   141
+point    sqlx:64                  46720    41795    47943    1350    2159   100   174
+point    sqlx-default:64          29589    28854    30143    2124    2823   100   140
+point    async:4                  59595    53941    61642    1064    1451    99   159
+point    async:16                 81838    73873    87184     754    1183   100   186
+point    async:64                117038    84949   123258     526    1059   100   228
+point    async-default:4          22856    22017    25851    2696    3754    97   155
+point    giong-client             32534    31595    35126    1963    2600    28   100
+
+list     giong:3                  42413    29936    45532    1480    2588    70   287
+list     sqlx:16                  14226    13892    14418    4450    5631    99   180
+list     sqlx:32                  15211    12014    15368    4202    5253   100   160
+list     sqlx:64                  15377    14925    15818    4106    6310   100   157
+list     sqlx-default:64          13646    13539    13691    4665    7239   100   174
+list     async:4                  18941    14709    20265    3313    5032    99   158
+list     async:16                 22999    22120    23224    2753    4065   100   180
+list     async:64                 23442    19051    24338    2740    4492   100   208
+list     async-default:4          11152    10841    11544    5653    7163    85   134
+list     giong-client             12750    12505    13286    5059    5747    25    97
+

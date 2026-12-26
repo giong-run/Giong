@@ -4614,8 +4614,8 @@ fn end_process(pid: u64, now: bool) {
 
 /// When process `pid` started, as this system tells it, or `None` when it
 /// does not run: the start time in clock ticks on Linux (`/proc/<pid>/stat`),
-/// microseconds on macOS, `ps -o lstart=` elsewhere on Unix, the image name
-/// on Windows (which has no start time without unsafe code). A pid from
+/// microseconds on macOS, `ps -o lstart=` elsewhere on Unix, the program's
+/// name on Windows (it stands for a time that is not asked for). A pid from
 /// `dev.json` is trusted only when this matches what was written with it: a
 /// runner killed with SIGKILL, or a reboot, leaves the file behind, and its
 /// pid may belong to another process later.
@@ -4627,8 +4627,9 @@ pub(crate) fn started(pid: u64) -> Option<String> {
         let rest = &stat[stat.rfind(')')? + 1..];
         let mut fields = rest.split_whitespace();
         // state is field 3: a zombie (a runner that ended where nobody
-        // reaps, as under docker without --init) does not run.
-        if fields.next()? == "Z" {
+        // reaps, as under docker without --init) does not run, nor does one
+        // being reaped right now, which is X for a moment.
+        if matches!(fields.next()?, "Z" | "X") {
             return None;
         }
         // starttime is field 22.
@@ -4642,18 +4643,14 @@ pub(crate) fn started(pid: u64) -> Option<String> {
     {
         ps_start(pid)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let out = Process::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let row = text.lines().find(|l| l.contains(&format!("\"{pid}\"")))?;
-        row.split(',')
-            .next()
-            .map(|n| n.trim_matches('"').to_string())
+        crate::winproc::program_name(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -4674,8 +4671,8 @@ fn ps_start(pid: u64) -> Option<String> {
     (out.status.success() && !stat.starts_with('Z')).then(|| start.trim().to_string())
 }
 
-/// When this process started ([`started`]). Asked once: macOS and Windows
-/// run a program to answer, and every write of `dev.json` has it.
+/// When this process started ([`started`]). Asked once: every write of
+/// `dev.json` has it.
 pub(crate) fn own_start() -> Option<String> {
     static STARTED: OnceLock<String> = OnceLock::new();
     if let Some(s) = STARTED.get() {
@@ -4696,7 +4693,7 @@ pub(crate) fn is_process(pid: Option<u64>, when: &Value) -> bool {
     }
 }
 
-/// [`started`], written the way `when` is: on macOS a giong before 1.6.38
+/// [`started`], written the way `when` is: on macOS a giong before 1.6.39
 /// wrote what `ps` says, and may be the one that runs.
 fn start_as(pid: u64, when: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -4788,7 +4785,7 @@ fn program(pid: u64) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        // tasklist's first column, which `started` also gives.
+        // The name, which `started` also gives.
         started(pid).map(PathBuf::from)
     }
 }
@@ -4868,7 +4865,7 @@ impl LeftOver {
                 .iter()
                 .filter_map(|s| one(&s["pid"], &s["started"], &s["program"]))
                 .collect(),
-            // Written by a giong before 1.6.38.
+            // Written by a giong before 1.6.39.
             None => one(
                 &state["service_pid"],
                 &state["service_started"],
