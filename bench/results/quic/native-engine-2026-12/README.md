@@ -314,6 +314,51 @@ measured. A max_ack_delay of 5 ms, native on both ends: 0.87 to 0.99 at 2 ms,
 1.07 to 1.15 at 10 ms, 1.06 to 1.19 at 50 ms, at 10 to 30%; the
 acknowledgements it adds were not counted.
 
+## A server behind a slow interface
+
+```sh
+cp bench/results/quic/native-engine-2026-12/full-socket/net.rs giong-quic/examples/full_socket.rs
+cargo build --release -p giong-quic --features unstable-native-quic --example full_socket
+sudo python3 bench/results/quic/native-engine-2026-12/full-socket/run.py \
+  target/release/examples/full_socket quinn small   # quinn or native; small, mid3 or mid20
+```
+
+The server's interface, a veth into another network namespace, sends 50 Mbit/s and drops
+nothing, so that its socket is full most of the time. For 12 s there are
+
+- `small`: 20 downloads, and from the third second on a client that asks for 100 bytes again and
+  again;
+- `mid20` and `mid3`: 20 or 3 downloads with 100 ms on the way, and from the fourth second on six
+  new clients, one a second, that ask for 1 MB each.
+
+`main` is the commit before (`44207009`), on which each batch waited for the socket in a task of
+its own. Median of 4 rounds, the lowest and the highest in brackets; the order of the versions,
+engines and scenarios was rotated and turned round from round to round
+([`raw.txt`](full-socket/raw.txt), [`env.txt`](full-socket/env.txt)):
+
+| | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
+|---|---|---|---|---|---|---|---|
+| small | quinn-proto | main | 123 (32-125) | 1,163 (655-3,288) | 12,034 (6,215-12,039) | 1,896 (1,704-2,127) | 71.0 (70.8-71.0) |
+| small | quinn-proto | this | 41 (40-41) | 45 (45-59) | 42 (35-49) | 0 (0-0) | 71.2 (71.2-71.2) |
+| small | native | main | 31 (31-31) | 436 (206-517) | 7,146 (3,059-12,042) | 2,402 (2,030-2,570) | 71.0 (71.0-71.0) |
+| small | native | this | 30 (30-30) | 51 (51-51) | 41 (31-53) | 0 (0-0) | 71.1 (71.1-71.2) |
+| mid20 | quinn-proto | main | 1,074 (942-4,254) | 4,804 (1,252-6,898) | 132 (130-1,261) | 1,826 (1,319-1,975) | 58.5 (57.5-62.7) |
+| mid20 | quinn-proto | this | 1,096 (1,082-1,111) | 1,138 (1,114-1,144) | 164 (149-166) | 0 (0-0) | 63.4 (63.4-63.4) |
+| mid20 | native | main | 2,931 (2,193-3,714) | 5,865 (3,891-6,554) | 131 (129-1,129) | 1,171 (1,060-1,261) | 62.1 (61.7-62.4) |
+| mid20 | native | this | 1,102 (1,091-1,112) | 1,155 (1,143-1,171) | 148 (147-174) | 0 (0-0) | 63.4 (63.4-63.5) |
+| mid3 | quinn-proto | main | 808 (804-814) | 845 (817-876) | 105 (104-105) | 1,262 (1,195-1,306) | 37.5 (36.1-39.0) |
+| mid3 | quinn-proto | this | 1,090 (1,077-1,097) | 1,132 (1,123-1,158) | 160 (157-179) | 0 (0-0) | 62.0 (62.0-62.0) |
+| mid3 | native | main | 786 (786-792) | 866 (846-888) | 104 (104-105) | 1,343 (1,278-1,465) | 38.0 (36.8-41.1) |
+| mid3 | native | this | 1,090 (1,077-1,104) | 1,136 (1,115-1,174) | 161 (143-165) | 0 (0-0) | 61.9 (61.9-61.9) |
+
+The times of an answer are counted from when its client is connected. On `main` the small client
+of the default engine's third round was not connected before its 8 s were over, so its answers are
+of three rounds.
+
+What is slower is `mid3`: 0.28 s for the answer and 0.06 s to connect. On `main` the false losses
+kept the 3 downloads at half of the interface. They fill it now, and the 200 kB the socket holds
+are 35 ms on every round trip, of which the answer needs eight.
+
 ## Paths that reorder
 
 `path --reorder` holds a share of the datagrams back, in both directions, until 1 to 20 later ones
@@ -432,6 +477,27 @@ to it in four steps. Where the native engine sends one more than it would have t
 1-RTT frames in a datagram of their own instead of behind an Initial, so that packet traces
 can be read, which quinn-proto does not. That is one datagram of the client (138 bytes) and,
 with early data, one of the server.
+
+On a path that loses 30% of the datagrams both ways (the interop runner's `handshakeloss`; 30 ms
+round trip, X25519), 5,000 handshakes with a 1 KiB answer for each row, on virtual time
+([`lossy.py`](handshake/lossy.py), [`lossy.txt`](handshake/lossy.txt)):
+
+| lost | server | client | given up | p50 | p90 | p99 | mean |
+|---|---|---|---|---|---|---|---|
+| in threes | native | native | 5 | 157 ms | 3,062 ms | 7,212 ms | 706 ms |
+| | native | quinn-proto | 24 | 65 ms | 3,062 ms | 9,019 ms | 862 ms |
+| | quinn-proto | native | 26 | 160 ms | 5,090 ms | 21,079 ms | 1,413 ms |
+| | quinn-proto | quinn-proto | 58 | 65 ms | 5,090 ms | 22,002 ms | 1,608 ms |
+| one at a time | native | native | 0 | 1,063 ms | 2,062 ms | 5,494 ms | 930 ms |
+| | native | quinn-proto | 32 | 1,063 ms | 2,374 ms | 14,587 ms | 1,352 ms |
+| | quinn-proto | native | 6 | 1,064 ms | 2,289 ms | 10,054 ms | 1,224 ms |
+| | quinn-proto | quinn-proto | 19 | 1,064 ms | 3,061 ms | 14,546 ms | 1,525 ms |
+
+Two rows are worse than quinn-proto on both ends. The median with the native client and losses in
+threes: a little under half of the handshakes lose nothing (65 ms), and the median falls just
+beyond them. And quinn-proto's client at the native server with single losses: 32 given up
+against 19, and over 20,000 more seeds 122 against 90
+([`interop/RESULTS.md`](../../../../giong-quic/interop/RESULTS.md) says why).
 
 ## After a transfer
 

@@ -1,12 +1,12 @@
 ### Fixed
 
 - **giong-quic**: a server that sends faster than its network interface takes the data keeps its
-  datagrams in order, builds no more than the socket has room for, and lets its connections take
-  turns. Datagrams that waited for the socket were passed by later ones, which the connection
-  took for loss: 20 downloads over a 50 Mbit/s link that lost nothing had some 2,000 packets sent
-  again, and a small request beside them took up to 7 seconds (now 0.1).
-  The congestion window no longer grows while the socket holds a connection back: an answer of 1 MB
-  beside 3 downloads at 100 ms takes 1.7 s instead of 0.8 to 0.9.
+  datagrams in order, builds no more than the socket has room for, and lets the connection go first
+  that has sent least. Datagrams that waited for the socket were passed by later ones, which the
+  connection took for loss. Beside 20 downloads on a 50 Mbit/s interface that lost nothing, a
+  request of 100 bytes took up to 3.3 seconds (now 0.06) and a new client up to 12 seconds to
+  connect (now 0.05). An answer of 1 MB beside 3 downloads with 100 ms on the way takes 1.1 s
+  instead of 0.8: those downloads get 1.65 times as much, which fills the interface.
 - **giong-quic**: a client that closes its connection and goes on sending no longer costs a server
   whose network interface is full 14 KB of memory a datagram, on the default QUIC engine.
 
