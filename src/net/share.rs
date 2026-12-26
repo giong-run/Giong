@@ -819,19 +819,28 @@ mod tests {
         Ok(sock)
     }
 
-    /// Free ports, and the sockets that hold them: bound but never listening.
-    /// The kernel gives the ports to nobody who asks for port 0, and a
-    /// listener that names one can bind it all the same.
+    /// Free ports, and the sockets that hold them, here and on
+    /// [`next_address`]: bound but never listening. The kernel gives the ports
+    /// to nobody who asks for port 0, and a listener that names one can bind
+    /// it all the same.
     #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
-    fn held_ports(n: usize) -> Vec<(Socket, SocketAddr)> {
+    fn held_ports(n: usize) -> Vec<([Socket; 2], SocketAddr)> {
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let held = |_| {
+        let held = || {
             let sock = tcp_socket().unwrap();
             sock.bind(&any.into()).unwrap();
             let addr = sock.local_addr().unwrap().as_socket().unwrap();
-            (sock, addr)
+            // A port that is free here may be another program's there (#1243).
+            let next = tcp_socket().unwrap();
+            match next.bind(&next_address(addr).into()) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+                bound => {
+                    bound.unwrap();
+                    Some(([sock, next], addr))
+                }
+            }
         };
-        (0..n).map(held).collect()
+        std::iter::repeat_with(held).flatten().take(n).collect()
     }
 
     /// The same port on another address of this machine.
@@ -963,13 +972,13 @@ mod tests {
             let (ours, theirs) = std::thread::scope(|s| {
                 // Without the map of this process's ports, as another process.
                 let theirs = s.spawn(|| {
-                    let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                    let listen = |(i, (_, addr)): (usize, &([Socket; 2], SocketAddr))| {
                         together(1, i);
                         listen_first(tcp_socket, *addr)
                     };
                     ports.iter().enumerate().map(listen).collect::<Vec<_>>()
                 });
-                let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                let listen = |(i, (_, addr)): (usize, &([Socket; 2], SocketAddr))| {
                     together(0, i);
                     tcp(*addr)
                 };
@@ -1010,7 +1019,7 @@ mod tests {
         let mut ours = Vec::new();
         let let_in = std::thread::scope(|s| {
             let other = s.spawn(|| {
-                let ask = |(n, (sock, _)): (usize, &(Socket, SocketAddr))| {
+                let ask = |(n, ([sock, _], _)): (usize, &([Socket; 2], SocketAddr))| {
                     while at.load(Ordering::Acquire) <= n {
                         std::thread::yield_now();
                     }
