@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -440,7 +441,15 @@ pub fn free_port() -> u16 {
 /// The first of `count` ports in a row, each as [`free_port`] gives one: for
 /// a test in which a program looks for the next free one by itself.
 pub fn free_ports(count: u16) -> u16 {
-    use std::net::TcpListener;
+    held_ports(count).1
+}
+
+/// As [`free_ports`], for a test that takes the first one itself: with the
+/// listener that found it free. Closed and bound again it is refused now and
+/// then: a program that another test starts at that moment has a copy of the
+/// listener until its exec, and with it the port (issue #1260; on Linux 35
+/// in 10,000 times beside three threads that start programs).
+pub fn held_ports(count: u16) -> (TcpListener, u16) {
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let (low, high) = fixed_ports();
@@ -457,9 +466,14 @@ pub fn free_ports(count: u16) -> u16 {
         let n = NEXT.fetch_add(count.into(), Ordering::Relaxed);
         assert!(n < span, "every port in {low}..{high} was tried");
         let first = low + ((start + n) % span) as u16;
-        let mut all = first..first.saturating_add(count);
-        if all.end <= high && all.all(|port| TcpListener::bind(("127.0.0.1", port)).is_ok()) {
-            return first;
+        let end = first.saturating_add(count);
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if end > high {
+            continue;
+        }
+        let Ok(held) = bind(first) else { continue };
+        if (first + 1..end).all(|port| bind(port).is_ok()) {
+            return (held, first);
         }
     }
 }
