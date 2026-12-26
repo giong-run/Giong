@@ -459,6 +459,9 @@ fn a_waiting_task_hears_when_a_dropped_statement_frees_the_connection() {
         )
         .await;
         assert!(dropped.is_err());
+        // `get` takes a connection whose statement was sent less than 5 ms
+        // ago, as it may be on a machine that was busy until now.
+        sleep(Duration::from_millis(10)).await;
         // A task of its own, polled only when woken.
         let waiter = giong::spawn({
             let pool = pool.clone();
