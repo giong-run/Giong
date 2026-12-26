@@ -382,6 +382,10 @@ jobs:
           # The weather `ports` needs a network namespace, which Ubuntu 24.04 keeps from
           # programs without a profile.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          # A connection that has ended keeps its port for a minute (TIME_WAIT), and the
+          # runs of tests that connect ended more of them in a minute than there are
+          # ports: every bind of port 0 failed then, whichever test asked.
+          sudo sysctl -q net.ipv4.tcp_max_tw_buckets=4096
           python3 scripts/burn-in.py --base HEAD^1 --seed "$GITHUB_RUN_ID"
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS

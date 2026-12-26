@@ -11,6 +11,8 @@
 
 #![cfg(target_os = "linux")]
 
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::process::Command;
 
 use giong::error::{self, Code};
@@ -53,6 +55,7 @@ fn child() {
     };
     match case.as_str() {
         "none" => case_none(),
+        "no_network" => case_no_network(),
         "read_only_no_network" => case_read_only_no_network(),
         "read_write" => case_read_write(),
         "audit" => case_audit(),
@@ -188,6 +191,8 @@ async fn round_trip(a: &giong::net::TcpStream, b: &giong::net::TcpStream) {
 }
 
 fn case_none() {
+    // Empty where no cgroup file system is mounted.
+    let cgroup = std::fs::read("/proc/self/cgroup").unwrap();
     giong::Builder::new()
         .sandbox(Sandbox::best_effort())
         .block_on(async {
@@ -211,6 +216,22 @@ fn case_none() {
             assert!(refused(&e), "{e}");
             let e = std::fs::remove_file("/giong-seal-test-missing").unwrap_err();
             assert!(refused(&e), "{e}");
+            // What giong-http's memory guard reads opens its way, for each
+            // who asks whole from its start (its own tests ask for the
+            // cgroups' files), and nothing else does.
+            for _ in 0..2 {
+                let read = |path| {
+                    let mut text = vec![0; 4096];
+                    let file = giong::observe::memory_file(Path::new(path)).unwrap();
+                    let n = file.read_at(&mut text, 0).unwrap();
+                    text.truncate(n);
+                    text
+                };
+                assert_eq!(read("/proc/self/cgroup"), cgroup);
+                assert!(read("/proc/meminfo").starts_with(b"MemTotal:"));
+            }
+            let e = giong::observe::memory_file(Path::new("/proc/version")).unwrap_err();
+            assert!(refused(&e), "{e}");
             if landlock {
                 // The runtime's own figures stay readable.
                 assert!(std::fs::read_to_string("/proc/self/status").is_ok());
@@ -231,6 +252,17 @@ fn case_none() {
             // Sealing again proves again.
             let again = giong::sandbox::seal().await.unwrap();
             assert_eq!(state(&again, Layer::SelfProof), LayerState::Applied);
+        })
+        .unwrap();
+}
+
+fn case_no_network() {
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort().network(Network::None))
+        .block_on(async {
+            check_sealed(&giong::sandbox::seal().await.unwrap());
+            std::fs::File::open("/proc/meminfo").unwrap_err();
+            giong::observe::memory_file(Path::new("/proc/meminfo")).unwrap();
         })
         .unwrap();
 }
@@ -340,6 +372,11 @@ fn sealing_refuses_exec_files_and_raw_sockets_and_proves_it() {
 }
 
 #[test]
+fn sealing_with_no_network_and_no_files_keeps_the_memory_figures() {
+    run_case("no_network", &[]);
+}
+
+#[test]
 fn sealing_with_no_network_keeps_connections_and_refuses_new_ones() {
     run_case("read_only_no_network", &[]);
 }
@@ -369,6 +406,41 @@ fn sealing_a_required_sandbox_needs_every_layer() {
     run_case("require", &[]);
 }
 
+/// A free port of 127.0.0.1 and the socket that holds it: until that is
+/// dropped the kernel gives the port to no other process, neither for port 0
+/// nor for a connection. It never listens, so a listener that names the port
+/// can still bind it (both set `SO_REUSEADDR`).
+#[cfg(feature = "unstable-grants")]
+fn held_port() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: plain socket calls; the descriptor is new and ours, and each
+    // pointer is to a live value of the length passed.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(fd);
+        let fd = socket.as_raw_fd();
+        let on: libc::c_int = 1;
+        let r = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&raw const on).cast(),
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        );
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        let r = libc::bind(fd, (&raw const addr).cast(), len);
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        let r = libc::getsockname(fd, (&raw mut addr).cast(), &mut len);
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        (socket, u16::from_be(addr.sin_port))
+    }
+}
+
 /// An effect manifest: outside its directories nothing by path (as
 /// `FileAccess::None`), a directory read only, one read and write, and one
 /// TCP port to listen on and connect to. Where Landlock covers every thread,
@@ -383,11 +455,7 @@ fn case_manifest() {
     std::fs::create_dir_all(&ro).unwrap();
     std::fs::create_dir_all(&rw).unwrap();
     std::fs::write(ro.join("data.txt"), b"seed").unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_held, port) = held_port();
     let manifest = Grant::builder("service")
         .files(&ro, Access::ReadOnly)
         .files(&rw, Access::ReadWrite)

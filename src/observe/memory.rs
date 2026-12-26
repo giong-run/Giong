@@ -39,7 +39,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -589,35 +589,12 @@ impl Cgroups {
     }
 
     /// The cgroups of a process whose `/proc/self/cgroup` reads `own`, with
-    /// the cgroup file systems mounted at `root`: cgroup v2's `memory.max`
-    /// and `memory.high`, or v1's `memory.limit_in_bytes` under
-    /// `root/memory`. In a container the path in `own` may not exist (it
-    /// names the host's cgroup) and the container's own cgroup is the
-    /// mount's root: every directory from the path up to the root counts.
+    /// the cgroup file systems mounted at `root`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn open(root: &Path, own: &str) -> Self {
         let mut found = Self::default();
-        for line in own.lines() {
-            let mut fields = line.splitn(3, ':');
-            let (Some(_), Some(controllers), Some(path)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let (base, files, v2): (PathBuf, &[&str], bool) = if controllers.is_empty() {
-                (root.to_path_buf(), &["memory.max", "memory.high"], true)
-            } else if controllers.split(',').any(|c| c == "memory") {
-                (root.join("memory"), &["memory.limit_in_bytes"], false)
-            } else {
-                continue;
-            };
-            let mut dir: PathBuf = base.join(path.trim_start_matches('/'));
-            loop {
-                found.levels.extend(Level::open(&dir, files, v2));
-                if dir == base || !dir.pop() || !dir.starts_with(&base) {
-                    break;
-                }
-            }
+        for (dir, v2) in cgroup_dirs(root, own) {
+            found.levels.extend(Level::open(&dir, v2));
         }
         found.read_limits(&mut Vec::with_capacity(64));
         found
@@ -652,22 +629,17 @@ impl Cgroups {
 }
 
 impl Level {
-    /// The cgroup `dir`, if it has any of `files`, which hold its limits,
-    /// and says what it uses.
+    /// The cgroup `dir`, if it can limit memory and says what it uses.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn open(dir: &Path, files: &[&str], v2: bool) -> Option<Self> {
-        let limits: Vec<(File, u64)> = files
+    fn open(dir: &Path, v2: bool) -> Option<Self> {
+        let (limits, usage) = cgroup_files(v2);
+        let limits: Vec<(File, u64)> = limits
             .iter()
             .filter_map(|name| Some((File::open(dir.join(name)).ok()?, NONE)))
             .collect();
         if limits.is_empty() {
             return None;
         }
-        let usage = if v2 {
-            "memory.current"
-        } else {
-            "memory.usage_in_bytes"
-        };
         Some(Self {
             limits,
             usage: File::open(dir.join(usage)).ok()?,
@@ -677,6 +649,91 @@ impl Level {
             v2,
         })
     }
+}
+
+/// The directories of the memory cgroups of a process whose
+/// `/proc/self/cgroup` reads `own`, its own first, with the cgroup file
+/// systems mounted at `root`, and whether each is cgroup v2's (v1's are under
+/// `root/memory`). In a container the path in `own` may not exist (it names
+/// the host's cgroup) and the container's own cgroup is the mount's root:
+/// every directory from the path up to the root counts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_dirs(root: &Path, own: &str) -> Vec<(PathBuf, bool)> {
+    let mut dirs = Vec::new();
+    for line in own.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let v2 = controllers.is_empty();
+        let base = if v2 {
+            root.to_path_buf()
+        } else if controllers.split(',').any(|c| c == "memory") {
+            root.join("memory")
+        } else {
+            continue;
+        };
+        let mut dir = base.join(path.trim_start_matches('/'));
+        loop {
+            dirs.push((dir.clone(), v2));
+            if dir == base || !dir.pop() || !dir.starts_with(&base) {
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+/// The files of a cgroup that hold its memory limits, and the one that says
+/// what it uses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_files(v2: bool) -> (&'static [&'static str], &'static str) {
+    if v2 {
+        (&["memory.max", "memory.high"], "memory.current")
+    } else {
+        (&["memory.limit_in_bytes"], "memory.usage_in_bytes")
+    }
+}
+
+/// What [`keep_files`] opened, by path.
+static KEPT: OnceLock<Vec<(PathBuf, File)>> = OnceLock::new();
+
+/// Opens the files that say how much memory the process may use and does
+/// use, and keeps them for [`memory_file`]: `sandbox::seal` calls it before
+/// it takes away the right to open them.
+pub(crate) fn keep_files() {
+    #[cfg(target_os = "linux")]
+    KEPT.get_or_init(|| {
+        let own = Path::new("/proc/self/cgroup");
+        let mut paths = vec![own.to_path_buf(), PathBuf::from("/proc/meminfo")];
+        let own = std::fs::read_to_string(own).unwrap_or_default();
+        for (dir, v2) in cgroup_dirs(Path::new("/sys/fs/cgroup"), &own) {
+            let (limits, usage) = cgroup_files(v2);
+            let names = limits.iter().chain([&usage, &"memory.stat"]);
+            paths.extend(names.map(|name| dir.join(name)));
+        }
+        let open = |path: PathBuf| File::open(&path).ok().map(|file| (path, file));
+        paths.into_iter().filter_map(open).collect()
+    });
+}
+
+/// Opens `path`, one of the files that say how much memory the process may
+/// use and does use (`/proc/meminfo`, `/proc/self/cgroup` and its cgroups'
+/// files), also in a sealed sandbox that lets no file be opened: there it is
+/// another descriptor for the one [`keep_files`] opened. Those share a file
+/// position and the text the kernel made for the last read at offset 0, so
+/// read by offset (`read_at`), with a buffer that holds the whole at once.
+/// For giong-http, whose server may start after the seal; not part of the
+/// API.
+#[doc(hidden)]
+pub fn memory_file(path: &Path) -> io::Result<File> {
+    File::open(path).or_else(|e| {
+        let mut kept = KEPT.get().into_iter().flatten();
+        let kept = kept.find(|(at, _)| at == path);
+        kept.map_or(Err(e), |(_, file)| file.try_clone())
+    })
 }
 
 /// What the memory thread reads, kept open.
