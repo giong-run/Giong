@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use giong_redis::{cmd, Client, Config, ErrorKind, Pool, PubSub};
 
 use crate::key;
-use crate::nodes::{free_port, kill, spawn, wait_until};
+use crate::nodes::{kill, serve, wait_until};
 
 const MASTER: &str = "giong-primary";
 
@@ -97,23 +97,33 @@ fn server_args(dir: &Path, port: u16, replica_of: Option<u16>) -> Vec<OsString> 
 }
 
 impl Setup {
-    /// Two servers that know nothing of each other, and no sentinel.
-    async fn two_primaries() -> Setup {
-        let bin = crate::server::find_bin().expect("redis-server");
-        let dir = crate::server::new_dir("giong-rs");
-        let primary = free_port(&[]);
-        let mut setup = Setup {
-            primary,
-            replica: free_port(&[primary]),
+    /// Nothing yet, and what is started in it ends with it.
+    fn empty() -> Setup {
+        Setup {
+            primary: 0,
+            replica: 0,
             sentinels: Vec::new(),
             pids: Vec::new(),
-            dir: dir.clone(),
-        };
-        for port in [setup.primary, setup.replica] {
-            let log = dir.join(format!("{port}.log"));
-            let pid = spawn(&bin, &log, &server_args(&dir, port, None));
-            setup.pids.push(pid);
-            crate::nodes::assert_ours(&direct(plain(port)).await, pid).await;
+            dir: crate::server::new_dir("giong-rs"),
+        }
+    }
+
+    /// Starts one more server or sentinel, and returns its port.
+    fn serve(&mut self, args: impl Fn(u16) -> Vec<OsString>) -> u16 {
+        let bin = crate::server::find_bin().expect("redis-server");
+        let (port, pid) = serve(&bin, &self.dir, args);
+        self.pids.push(pid);
+        port
+    }
+
+    /// Two servers that know nothing of each other, and no sentinel.
+    async fn two_primaries() -> Setup {
+        let mut setup = Setup::empty();
+        let dir = setup.dir.clone();
+        setup.primary = setup.serve(|port| server_args(&dir, port, None));
+        setup.replica = setup.serve(|port| server_args(&dir, port, None));
+        for (port, pid) in [setup.primary, setup.replica].into_iter().zip(&setup.pids) {
+            crate::nodes::assert_ours(&direct(plain(port)).await, *pid).await;
         }
         setup
     }
@@ -121,31 +131,11 @@ impl Setup {
     /// A primary and its replica, watched by three sentinels (quorum 2),
     /// which ask for `sentinel_password` when given one.
     async fn start(sentinel_password: Option<&str>) -> Setup {
-        let bin = crate::server::find_bin().expect("redis-server");
-        let dir = crate::server::new_dir("giong-rs");
-        let mut ports = Vec::new();
-        for _ in 0..5 {
-            ports.push(free_port(&ports));
-        }
-        let mut setup = Setup {
-            primary: ports[0],
-            replica: ports[1],
-            sentinels: ports[2..].to_vec(),
-            pids: Vec::new(),
-            dir: dir.clone(),
-        };
-        let pid = spawn(
-            &bin,
-            &dir.join(format!("{}.log", setup.primary)),
-            &server_args(&dir, setup.primary, None),
-        );
-        setup.pids.push(pid);
-        let pid = spawn(
-            &bin,
-            &dir.join(format!("{}.log", setup.replica)),
-            &server_args(&dir, setup.replica, Some(setup.primary)),
-        );
-        setup.pids.push(pid);
+        let mut setup = Setup::empty();
+        let dir = setup.dir.clone();
+        setup.primary = setup.serve(|port| server_args(&dir, port, None));
+        let of = setup.primary;
+        setup.replica = setup.serve(|port| server_args(&dir, port, Some(of)));
         let primary = direct(plain(setup.primary)).await;
         let replica = direct(plain(setup.replica)).await;
         crate::nodes::assert_ours(&primary, setup.pids[0]).await;
@@ -159,26 +149,23 @@ impl Setup {
         })
         .await;
         drop(primary);
-        for &port in &setup.sentinels {
-            let conf = dir.join(format!("sentinel-{port}.conf"));
-            let mut text = format!(
-                "port {port}\nbind 127.0.0.1\ndir {}\n\
-                 sentinel monitor {MASTER} 127.0.0.1 {} 2\n\
-                 sentinel down-after-milliseconds {MASTER} 1000\n\
-                 sentinel failover-timeout {MASTER} 15000\n",
-                dir.display(),
-                setup.primary
-            );
-            if let Some(pw) = sentinel_password {
-                text.push_str(&format!("requirepass {pw}\n"));
-            }
-            std::fs::write(&conf, text).unwrap();
-            let pid = spawn(
-                &bin,
-                &dir.join(format!("{port}.log")),
-                &[conf.into(), "--sentinel".into()],
-            );
-            setup.pids.push(pid);
+        for _ in 0..3 {
+            let port = setup.serve(|port| {
+                let conf = dir.join(format!("sentinel-{port}.conf"));
+                let mut text = format!(
+                    "port {port}\nbind 127.0.0.1\ndir {}\n\
+                     sentinel monitor {MASTER} 127.0.0.1 {of} 2\n\
+                     sentinel down-after-milliseconds {MASTER} 1000\n\
+                     sentinel failover-timeout {MASTER} 15000\n",
+                    dir.display(),
+                );
+                if let Some(pw) = sentinel_password {
+                    text.push_str(&format!("requirepass {pw}\n"));
+                }
+                std::fs::write(&conf, text).unwrap();
+                vec![conf.into(), "--sentinel".into()]
+            });
+            setup.sentinels.push(port);
         }
         // Every sentinel knows the replica and the other two, so that a
         // failover can be agreed on.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use giong_redis::{cmd, Client, Cluster, Config, ErrorKind, Pipeline, Value};
 
 use crate::key;
-use crate::nodes::{free_port as node_port, kill, spawn, wait_until};
+use crate::nodes::{kill, serve, wait_until};
 
 /// One `redis-server` of a test cluster.
 struct Node {
@@ -76,7 +76,8 @@ impl Drop for TestCluster {
     }
 }
 
-fn launch(bin: &std::path::Path, dir: &std::path::Path, port: u16) -> i32 {
+/// What starts a node on `port`.
+fn node_args(dir: &std::path::Path, port: u16) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     for a in ["--port", &port.to_string(), "--bind", "127.0.0.1"] {
         args.push(a.into());
@@ -96,7 +97,7 @@ fn launch(bin: &std::path::Path, dir: &std::path::Path, port: u16) -> i32 {
     }
     args.push("--dir".into());
     args.push(dir.into());
-    spawn(bin, &dir.join(format!("{port}.log")), &args)
+    args
 }
 
 /// Waits until every node has finished its handshake with every other
@@ -206,17 +207,13 @@ impl TestCluster {
         let bin = crate::server::find_bin().expect("redis-server");
         let dir = crate::server::new_dir("giong-rc");
         let total = primaries * (1 + replicas) + spare;
-        let mut ports = Vec::new();
-        for _ in 0..total {
-            ports.push(node_port(&ports));
-        }
         let mut tc = TestCluster {
             nodes: Vec::new(),
             primaries,
             dir: dir.clone(),
         };
-        for &port in &ports {
-            let pid = launch(&bin, &dir, port);
+        for _ in 0..total {
+            let (port, pid) = serve(&bin, &dir, |port| node_args(&dir, port));
             tc.nodes.push(Node {
                 port,
                 pid: Cell::new(pid),
@@ -250,6 +247,7 @@ impl TestCluster {
                 .await
                 .unwrap();
         }
+        let ports: Vec<u16> = tc.nodes.iter().map(|n| n.port).collect();
         join(&clients, &ports).await;
         for r in 0..primaries * replicas {
             let primary = &tc.nodes[r % primaries].id;
