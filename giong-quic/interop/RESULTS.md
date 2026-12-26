@@ -27,17 +27,19 @@ loses as much ([`handshake/lossy.txt`](../../bench/results/quic/native-engine-20
 
 | server ← client | lost in threes: given up | mean time | one at a time: given up | mean time |
 |---|---|---|---|---|
-| native ← native | 5 | 0.71 s | 0 | 0.93 s |
-| native ← quinn-proto | 24 | 0.86 s | 32 | 1.35 s |
-| quinn-proto ← native | 26 | 1.41 s | 6 | 1.22 s |
+| native ← native | 5 | 0.71 s | 0 | 0.90 s |
+| native ← quinn-proto | 25 | 0.86 s | 24 | 1.25 s |
+| quinn-proto ← native | 25 | 1.41 s | 6 | 1.23 s |
 | quinn-proto ← quinn-proto | 58 | 1.61 s | 19 | 1.53 s |
 
-So a case of 50 with quinn's client fails about one time in four whoever serves it. Where the
-native engine does worse than quinn-proto is as the server of quinn-proto's client with single
-losses: over 25,000 handshakes 154 are given up, with quinn-proto's server 109. In the traces of
-those the client's Finished is lost while its acknowledgment of the server's flight arrives, so
-the server has nothing left to send; the client's first probe has the Finished again, its second
-one, 6 s later and more, has 1-RTT packets only, which a server cannot read before the Finished.
+So a case of 50 with quinn's client fails about one time in four or more whoever serves it. In that
+run the native engine did worse than quinn-proto as the server of quinn-proto's client with single
+losses: over 25,000 handshakes 154 were given up, with quinn-proto's server 109. In the traces of
+those the client's Finished was lost while its acknowledgment of the server's flight arrived, so
+the server had nothing left to send; the client's first probe had the Finished again, its second
+one, 6 s later and more, had 1-RTT packets only, which a server cannot read before the Finished.
+Such packets make the server ask for the Finished since then, with a probe that acknowledges what
+did come: 95 of the 25,000 are given up. The table is from after that.
 
 Not done by either engine yet: QUIC v2, connection migration to a server's preferred address.
 The quinn-proto engine fails retry wherever giong is the server (`GIONG_QUIC_RETRY` exists on

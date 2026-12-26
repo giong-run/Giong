@@ -484,20 +484,20 @@ round trip, X25519), 5,000 handshakes with a 1 KiB answer for each row, on virtu
 
 | lost | server | client | given up | p50 | p90 | p99 | mean |
 |---|---|---|---|---|---|---|---|
-| in threes | native | native | 5 | 157 ms | 3,062 ms | 7,212 ms | 706 ms |
-| | native | quinn-proto | 24 | 65 ms | 3,062 ms | 9,019 ms | 862 ms |
-| | quinn-proto | native | 26 | 160 ms | 5,090 ms | 21,079 ms | 1,413 ms |
+| in threes | native | native | 5 | 157 ms | 3,062 ms | 7,212 ms | 707 ms |
+| | native | quinn-proto | 25 | 65 ms | 3,062 ms | 9,019 ms | 861 ms |
+| | quinn-proto | native | 25 | 160 ms | 5,090 ms | 21,079 ms | 1,413 ms |
 | | quinn-proto | quinn-proto | 58 | 65 ms | 5,090 ms | 22,002 ms | 1,608 ms |
-| one at a time | native | native | 0 | 1,063 ms | 2,062 ms | 5,494 ms | 930 ms |
-| | native | quinn-proto | 32 | 1,063 ms | 2,374 ms | 14,587 ms | 1,352 ms |
-| | quinn-proto | native | 6 | 1,064 ms | 2,289 ms | 10,054 ms | 1,224 ms |
+| one at a time | native | native | 0 | 1,063 ms | 1,735 ms | 5,303 ms | 902 ms |
+| | native | quinn-proto | 24 | 1,063 ms | 2,168 ms | 13,683 ms | 1,250 ms |
+| | quinn-proto | native | 6 | 1,064 ms | 2,289 ms | 10,054 ms | 1,229 ms |
 | | quinn-proto | quinn-proto | 19 | 1,064 ms | 3,061 ms | 14,546 ms | 1,525 ms |
 
-Two rows are worse than quinn-proto on both ends. The median with the native client and losses in
-threes: a little under half of the handshakes lose nothing (65 ms), and the median falls just
-beyond them. And quinn-proto's client at the native server with single losses: 32 given up
-against 19, and over 20,000 more seeds 122 against 90
-([`interop/RESULTS.md`](../../../../giong-quic/interop/RESULTS.md) says why).
+One figure is worse than with quinn-proto on both ends: the median with the native client and
+losses in threes. A little under half of the handshakes lose nothing (65 ms), and the median falls
+just beyond them. quinn-proto's client at the native server with single losses is level: 24 given
+up against 19 here, and 95 against 109 over 25,000 seeds. Before the server asked for a lost
+Finished it was 154 ([`interop/RESULTS.md`](../../../../giong-quic/interop/RESULTS.md) says how).
 
 ## After a transfer
 
