@@ -698,7 +698,7 @@ its own and later ones passed it, which looked like loss, and the windows of
 all connections went into that queue. The batches wait in order now, a
 connection builds nothing while there are any, and those that have more stand
 in line. First in it is the one that has sent least since the peer last had
-everything, in classes from 64 KiB to 16 MiB, each four times the one before;
+everything, in classes from 16 KiB to 16 MiB, each four times the one before;
 those of a class take turns, and every fourth place is for whoever has waited
 longest. In turn alone, an answer of 1 MB beside 20 downloads got a 21st of
 the link and took 4.6 s. The windows do not grow meanwhile, but for what was in
@@ -708,13 +708,32 @@ further than one burst each time there is room. quinn-proto knows none of
 that. It takes a connection that was not asked for all it has for limited by
 its window, so the controller around its CUBIC is told, and gives it a window
 too large to be paced for as many datagrams as the pacer would have let go.
-On an interface of 50 Mbit/s that lost nothing, 20 downloads had 1,700 to 2,100
-packets declared lost, a request of 100 bytes beside them took up to 3.3 s, and
-a new client up to 12 s to connect; none, 0.06 s and 0.05 s now. An answer of
-1 MB beside them, with 100 ms on the way, took 0.9 to 4.3 s and takes 1.1 s.
-Beside 3 downloads it took 0.8 s and takes 1.1 s, too: the false losses had
-kept those at 37 MB in 12 s, they get 62 MB now, and what the socket holds adds
-35 ms to each round trip (`bench/results/quic/native-engine-2026-12`).
+
+No order helps with what is in the socket already: 200 kB, which is 35 ms at
+50 Mbit/s on each round trip of every connection, and four times that with
+four workers. So while connections stand in line, the sockets of an address
+hold together what the interface takes in 4 ms (`src/depth.rs`). How much that
+is they measure: the kernel says what is still in a socket (`TIOCOUTQ`), and the
+rest of what went in is out. A socket that has run empty when its worker comes
+back to it was given too little: all of them get twice as much then, and half
+of that again after a second without, or later if that was too soon. It may be
+more than the kernel's buffer, up to twice as much, where that is out in 16 ms:
+a worker that needs 3 ms for a pass cannot keep an interface of 200 Mbit/s busy
+with less. If more goes out with the kernel's buffers than without, twice in a
+row, another program's queue is in the way, and the sockets have theirs back
+for a while; so they have when nothing has waited for a second, and when a batch
+has waited for longer than the interface can account for. Where the kernel does
+not say what is in a socket (macOS, Windows, gVisor), it is left alone.
+
+On an interface of 50 Mbit/s that lost nothing, 20 downloads from four workers
+had 1,170 to 1,420 packets declared lost, a request of 100 bytes beside them took
+0.12 s and up to 2.8 s; none, 10 ms and up to 40 ms now. An answer of 1 MB beside
+them, with 100 ms on the way, took 1.4 to 3.0 s and takes 0.94 s. Beside 3
+downloads it takes 0.80 to 0.83 s where it took 0.79 to 0.92 s, and those get 62 MB
+in 12 s instead of 37 to 53, which the false losses had kept them at. What that
+costs is an answer beside them from a worker that is away for 3 ms at a time: 1.02 s
+instead of 0.85 (`bench/results/quic/native-engine-2026-12`).
+
 `idle_timeout(0)` was a fault of each in its own way: the default engine's
 server answered nobody, the native one ended every connection at once.
 `SendStream::acknowledged` after a reset failed on the default engine with

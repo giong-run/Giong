@@ -5,7 +5,8 @@
 //! full_socket server CERT ADDR
 //! full_socket client CERT ADDR bulk|small|mid SECS
 //!
-//! WORKERS in the environment is how many workers the server has, 1 if unset.
+//! WORKERS in the environment is how many workers the server has, 1 if unset;
+//! BUSY, for how many microseconds of each pass a worker does something else.
 use giong_quic::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,6 +80,15 @@ fn main() {
             .run(move |_| {
                 let (cfg, cert, pem) = (cfg.clone(), cert.clone(), pem.clone());
                 async move {
+                    if let Ok(us) = std::env::var("BUSY") {
+                        let busy = Duration::from_micros(us.parse().unwrap());
+                        giong::spawn(async move {
+                            loop {
+                                std::thread::sleep(busy);
+                                giong::yield_now().await;
+                            }
+                        });
+                    }
                     let ep = Endpoint::server(addr, cfg).unwrap();
                     std::fs::write(cert, pem).unwrap();
                     while let Some(c) = ep.accept().await {

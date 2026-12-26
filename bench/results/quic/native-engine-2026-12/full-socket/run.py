@@ -4,7 +4,8 @@
     sudo python3 run.py PROGRAM ENGINE SCENARIO [MBIT]
 
 PROGRAM is net.rs, built; ENGINE is quinn or native. WORKERS in the environment
-is how many workers, and so sockets, the server has, 1 if unset. Two network
+is how many workers, and so sockets, the server has, 1 if unset; BUSY, for how
+many microseconds of each pass a worker does something else. Two network
 namespaces are joined by a veth pair whose server end sends 50 Mbit/s, or MBIT
 (tbf, a queue of 1 MB for each two workers, which nothing overflows). SCENARIO:
 

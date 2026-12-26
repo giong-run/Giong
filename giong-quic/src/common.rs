@@ -332,6 +332,16 @@ pub(crate) mod slow {
         static SAYS: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
+    /// Says whether it was woken.
+    #[derive(Default)]
+    pub(crate) struct Woken(pub(crate) std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn socket(port: Option<u16>) {
         BUSY.set(port.map(|p| (p, Instant::now())));
         HOLDS_NOW.set(HOLDS);

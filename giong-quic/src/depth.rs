@@ -27,8 +27,13 @@ use crate::common::MADE_AT_ONCE;
 /// the time the driver has to come.
 const HOLD: Duration = Duration::from_millis(4);
 /// It is never longer than this: long before, the sockets have the kernel's
-/// buffers back.
+/// buffers back, or [`MORE`] than those.
 const HOLD_MOST: Duration = Duration::from_millis(1_024);
+/// The kernel's buffer may be less than a fast interface takes while a busy
+/// worker makes one pass. If sockets are found empty with that, they get up to
+/// so many times as much, as long as that is out in this time.
+const MORE: usize = 2;
+const HOLD_MORE: Duration = Duration::from_millis(16);
 /// The least a socket is left: a few datagrams go out while the next are made.
 const LEAST: usize = 8 << 10;
 /// A socket with a short answer to send holds this many times as much as one
@@ -37,6 +42,8 @@ const LEAST: usize = 8 << 10;
 const SHORT: usize = 4;
 /// What the kernel counts for a datagram beside its bytes, or a little more.
 const BESIDE: usize = 1_280;
+/// The same for a batch of them, which is one packet to it.
+const HEAD: usize = 832;
 /// What the kernel counts for a batch beyond the bytes it ends after: the rest
 /// of its last datagram, and what it takes beside its bytes.
 const OVER: usize = 2_450;
@@ -52,22 +59,34 @@ const CALM_MOST: Duration = Duration::from_secs(64);
 /// as long if that is found again soon after, and at most `OWN_MOST`.
 const OWN: Duration = Duration::from_secs(8);
 const OWN_MOST: Duration = Duration::from_secs(128);
+/// Less goes out without them, and more again with them: that may have been a
+/// pause of whoever sends or receives. It has to be so twice, with fewer looks
+/// than this between at the rate that find nothing wrong.
+const DOUBT: u32 = 4;
 /// How many times as long as that is soon.
 const SOON: u32 = 8;
 /// A batch that waits this long, and longer than the kernel's buffers would
 /// take to go out, waits for more than the interface: datagrams for a machine
 /// that no longer answers in its own network stay in the socket until the
 /// kernel gives it up, after 3 s, and half of a small buffer is soon full of
-/// them.
+/// them. It counts as waiting only for as long as the worker is there to see
+/// it, every `OFTEN`: the machine may have stood still.
 const LONG: Duration = Duration::from_millis(100);
+const OFTEN: Duration = Duration::from_millis(25);
 /// A socket nothing has waited for this long has the kernel's buffer.
 const QUIET: Duration = Duration::from_secs(1);
+/// What went in is remembered for as many times what a socket holds, at least
+/// half of that: it holds no more than `MORE` times that and one batch.
+const KNOWN: i64 = 8;
 
 /// What the sockets bound to one address share.
 pub(crate) struct Pool {
-    /// What the buffer of each is to be, if its own is not smaller; of one
+    /// What each is to hold, `usize::MAX` for what its own buffer does; one
     /// with a short answer to send, [`SHORT`] times that.
     size: AtomicUsize,
+    /// It gets no more than its own buffer by that, or than this, if that is
+    /// more, the same [`SHORT`] times; and never `MORE` times its own.
+    limit: AtomicUsize,
     /// Sockets whose connections wait in line, and the same with [`SHORT`]
     /// for each that has a short answer.
     socks: AtomicUsize,
@@ -93,7 +112,11 @@ struct State {
     changed: Option<Instant>,
     lowered: bool,
     calm: Duration,
+    /// Whether a socket was found empty since they held as little as can be.
+    dry: bool,
     phase: Phase,
+    /// How many looks have to find nothing wrong until one may again.
+    doubt: u32,
     /// How long the kernel's buffers stayed the last time they were better,
     /// and until when.
     own: Duration,
@@ -115,6 +138,7 @@ impl Default for Pool {
     fn default() -> Pool {
         Pool {
             size: AtomicUsize::new(usize::MAX),
+            limit: AtomicUsize::new(0),
             socks: AtomicUsize::new(0),
             parts: AtomicUsize::new(0),
             gone: AtomicI64::new(0),
@@ -126,7 +150,9 @@ impl Default for Pool {
                 changed: None,
                 lowered: false,
                 calm: CALM,
+                dry: false,
                 phase: Phase::Compare { less: None },
+                doubt: 0,
                 own: OWN,
                 owned: None,
             }),
@@ -141,6 +167,8 @@ pub(crate) struct Depth {
     /// is left alone; and what it has now.
     most: usize,
     size: usize,
+    /// Whether that is what the pool says, and not the socket's own.
+    by_pool: bool,
     /// What the socket still held when this was last looked at, while
     /// connections wait in line, and what it counts for in the pool.
     queued: Option<i64>,
@@ -148,8 +176,8 @@ pub(crate) struct Depth {
     /// When that was, and how many parts its size was made for.
     at: Option<Instant>,
     sized: usize,
-    /// Since when a batch waits for room.
-    waits: Option<Instant>,
+    /// Since when a batch waits for room, and how often that was seen.
+    waits: Option<(Instant, u32)>,
     /// There was room again for a batch that waited since then, and nothing
     /// was left in the socket. That says nothing the first time after its
     /// buffer became smaller: what it held then went in by larger batches,
@@ -158,6 +186,10 @@ pub(crate) struct Depth {
     fresh: bool,
     /// Bytes the pool counts as gone though the socket may still hold them.
     told: i64,
+    /// Bytes that are still in the socket, and what the kernel counts for
+    /// them: when it was last asked, and what went in since.
+    holds: i64,
+    counts: i64,
 }
 
 impl Depth {
@@ -175,6 +207,7 @@ impl Depth {
             pool,
             most,
             size: most,
+            by_pool: false,
             queued: None,
             parts: 0,
             at: None,
@@ -183,6 +216,8 @@ impl Depth {
             empty: None,
             fresh: false,
             told: 0,
+            holds: 0,
+            counts: 0,
         }
     }
 
@@ -212,16 +247,16 @@ impl Depth {
     /// in a turn. Asked for again only in the task's next turns, there may be
     /// room, and long since.
     pub(crate) fn refused(&mut self, sock: &UdpSocket, now: Instant) {
-        let small = self.size < self.most && self.waits.is_none();
-        if small && 2 * queued(sock) > self.size {
-            self.waits = Some(now);
+        let first = self.by_pool && self.waits.is_none();
+        if first && 2 * queued(sock) > self.size {
+            self.waits = Some((now, 0));
         }
     }
 
     /// A batch waits for room in the socket. Returns after how long to say
     /// so again if it still does.
     pub(crate) fn waits(&mut self, sock: &UdpSocket, now: Instant) -> Option<Duration> {
-        if self.size == self.most {
+        if !self.by_pool {
             return None;
         }
         if self.is_stuck(now) {
@@ -229,13 +264,15 @@ impl Depth {
             resize(sock, self.most);
             return None;
         }
-        Some(LONG)
+        Some(OFTEN)
     }
 
     fn is_stuck(&mut self, now: Instant) -> bool {
-        let since = *self.waits.get_or_insert(now);
-        let waited = now.saturating_duration_since(since);
-        if self.size == self.most || waited < LONG {
+        let (since, seen) = self.waits.get_or_insert((now, 0));
+        let waited = (OFTEN * *seen).min(now.saturating_duration_since(*since));
+        *seen += 1;
+        // Its own buffer is to be more room than it has.
+        if self.size >= self.most || waited < LONG {
             return false;
         }
         let mut state = self.pool.state();
@@ -243,20 +280,30 @@ impl Depth {
         if waited.as_secs_f64() * (state.best as f64) < most as f64 {
             return false;
         }
-        state.more(now, since, HOLD_MOST);
-        (self.size, self.fresh) = (self.most, false);
+        state.more(now, *since, HOLD_MOST);
+        drop(state);
+        self.gets_its_own();
         true
+    }
+
+    fn gets_its_own(&mut self) {
+        (self.size, self.by_pool, self.fresh) = (self.most, false, false);
     }
 
     /// The socket took a batch of `bytes` in so many `datagrams`.
     pub(crate) fn took(&mut self, sock: &UdpSocket, bytes: usize, datagrams: usize) {
         self.tell(bytes);
-        if let Some(since) = self.waits.take().filter(|_| self.size < self.most) {
+        if let Some((since, _)) = self.waits.take().filter(|_| self.by_pool) {
             self.found(queued(sock), bytes + datagrams * BESIDE, since);
         }
     }
 
     fn tell(&mut self, bytes: usize) {
+        self.holds += bytes as i64;
+        self.counts += (bytes + HEAD) as i64;
+        if self.counts > KNOWN * self.most as i64 {
+            (self.holds, self.counts) = (self.holds / 2, self.counts / 2);
+        }
         if self.pool.socks.load(Ordering::Relaxed) > 0 {
             self.pool.gone.fetch_add(bytes as i64, Ordering::Relaxed);
             self.told += bytes as i64;
@@ -303,7 +350,7 @@ impl Depth {
     /// The socket is full, and a short answer waits, too: it is to have now
     /// what it would get in the next turn, which comes sooner by that.
     pub(crate) fn hurry(&mut self, sock: &UdpSocket) {
-        if self.size < self.most && self.hurries() {
+        if self.by_pool && self.hurries() {
             resize(sock, self.size);
         }
     }
@@ -311,13 +358,13 @@ impl Depth {
     fn hurries(&mut self) -> bool {
         self.sized = SHORT;
         let before = self.size;
-        self.size = before.max(self.wants());
+        self.size = before.max(self.wants().0);
         self.size > before
     }
 
     /// A turn begins, and nothing waits for the socket.
     pub(crate) fn quiet(&mut self, sock: &UdpSocket, now: Instant) {
-        if self.size < self.most && self.over(now) {
+        if self.by_pool && self.over(now) {
             resize(sock, self.most);
         }
     }
@@ -326,25 +373,40 @@ impl Depth {
         let long = |at| now.saturating_duration_since(at) >= QUIET;
         let over = self.queued.is_none() && self.at.is_some_and(long);
         if over {
-            (self.size, self.fresh) = (self.most, false);
+            self.gets_its_own();
         }
         over
     }
 
-    /// What its buffer is to be by what the pool says now.
-    fn wants(&self) -> usize {
+    /// What its buffer is to be by what the pool says now, and whether that is
+    /// not just its own.
+    fn wants(&self) -> (usize, bool) {
         let size = self.pool.size.load(Ordering::Relaxed);
-        size.saturating_mul(self.sized).min(self.most)
+        if size == usize::MAX {
+            return (self.most, false);
+        }
+        let limit = self.pool.limit.load(Ordering::Relaxed);
+        let limit = up_to(limit, self.sized, self.most);
+        (size.saturating_mul(self.sized).min(limit), true)
     }
 
-    /// What the socket's buffer is to be from now on, if that changes; it
-    /// still holds `queued` bytes.
+    /// How many bytes are left of what went in, now that the kernel counts
+    /// `queued`. By that alone, less would seem to go out with each batch
+    /// that goes in: by what is beside its bytes.
+    fn still(&mut self, queued: i64) -> i64 {
+        if queued < self.counts {
+            self.holds = self.holds * queued / self.counts;
+        }
+        self.counts = queued;
+        self.holds
+    }
+
+    /// What the socket's buffer is to be from now on, if that changes; the
+    /// kernel still counts `queued` bytes in it.
     fn next(&mut self, now: Instant, queued: usize, short: bool) -> Option<usize> {
         let pool = self.pool.clone();
         self.at = Some(now);
-        // What a datagram takes beside its bytes counts in this, too, but
-        // that is as much at the end of a look as it was before.
-        let held = queued as i64;
+        let held = self.still(queued as i64);
         let parts = if short { SHORT } else { 1 };
         self.sized = parts;
         // Wraps round where it becomes less.
@@ -375,10 +437,13 @@ impl Depth {
             let gone = pool.gone.load(Ordering::Relaxed);
             let socks = pool.socks.load(Ordering::Relaxed);
             let parts = pool.parts.load(Ordering::Relaxed);
-            let size = state.look(now, gone, (socks, parts), self.empty, self.most);
+            let own = (self.most, self.sized);
+            let (size, limit) = state.look(now, gone, (socks, parts), self.empty, own);
             pool.size.store(size, Ordering::Relaxed);
+            pool.limit.store(limit, Ordering::Relaxed);
         }
-        let size = self.wants();
+        let (size, by_pool) = self.wants();
+        self.by_pool = by_pool;
         let before = std::mem::replace(&mut self.size, size);
         self.fresh |= size < before;
         (size != before).then_some(size)
@@ -391,8 +456,18 @@ impl Depth {
     pub(crate) fn less(size: usize, at: Instant) -> Depth {
         let mut depth = Depth::of(1 << 20, Arc::default());
         (depth.size, depth.sized, depth.at) = (size, 1, Some(at));
+        depth.by_pool = true;
         depth.pool.size.store(size, Ordering::Relaxed);
         depth.pool.state().best = 1 << 30;
+        depth
+    }
+
+    /// Of one that holds the least there is, whatever its driver finds.
+    pub(crate) fn least(at: Instant) -> Depth {
+        let depth = Depth::less(LEAST, at);
+        let mut state = depth.pool.state();
+        (state.phase, state.best) = (Phase::Little, 1);
+        drop(state);
         depth
     }
 
@@ -464,25 +539,32 @@ impl State {
         }
     }
 
-    /// What each socket's buffer is to be. `gone` bytes have gone out by now,
-    /// `empty` says a socket had nothing left, and since when a batch waited
-    /// for room in it; `most` is its own buffer.
+    /// What [`Pool::size`] and [`Pool::limit`] are to be. `gone` bytes have
+    /// gone out by now, `empty` says a socket had nothing left, and since when
+    /// a batch waited for room in it; `most` is its own buffer, and it counts
+    /// for so many parts, `sized`.
     fn look(
         &mut self,
         now: Instant,
         gone: i64,
         (socks, parts): (usize, usize),
         empty: Option<Instant>,
-        most: usize,
-    ) -> usize {
+        (most, sized): (usize, usize),
+    ) -> (usize, usize) {
         if let Some(since) = empty {
-            self.more(now, since, self.hold * 2);
+            // What it cannot get would only have the others hold more.
+            let limit = up_to(self.share(HOLD_MORE, parts), sized, most);
+            if self.size(parts).saturating_mul(sized) < limit {
+                self.dry |= self.more(now, since, self.hold * 2);
+            }
         }
         if self.hold > HOLD && self.after(now) >= self.calm {
             self.hold /= 2;
+            self.dry &= self.hold > HOLD;
             (self.changed, self.lowered) = (Some(now), true);
         }
-        let holds = (parts * self.size(parts, most)).min(socks * most);
+        // Not what they get beyond their own buffers: that is out in 16 ms.
+        let holds = parts.saturating_mul(self.size(parts)).min(socks * most);
         let (since, before, held) = *self.since.get_or_insert((now, gone, holds));
         let took = now.saturating_duration_since(since);
         let (secs, bytes) = (took.as_secs_f64(), (gone - before) as f64);
@@ -500,7 +582,7 @@ impl State {
                 self.rate(now, rate);
             }
         }
-        self.size(parts, most)
+        (self.size(parts), self.limit(parts))
     }
 
     /// How long ago what they hold changed.
@@ -513,10 +595,10 @@ impl State {
     /// this much from now on. If they had held more not long before, that was
     /// given up too soon. One that waited before the last change says nothing
     /// about it: all of them run empty at once, or are stuck, when the machine
-    /// or the interface stands still for a while.
-    fn more(&mut self, now: Instant, since: Instant, hold: Duration) {
+    /// or the interface stands still for a while. Returns whether it did.
+    fn more(&mut self, now: Instant, since: Instant, hold: Duration) -> bool {
         if self.changed.is_some_and(|at| since < at) {
-            return;
+            return false;
         }
         if std::mem::take(&mut self.lowered) {
             self.calm = if self.after(now) < self.calm * SOON {
@@ -527,6 +609,7 @@ impl State {
         }
         self.hold = hold.min(HOLD_MOST);
         self.changed = Some(now);
+        true
     }
 
     /// Whether `rate` is another one than before; in a short look it may only
@@ -541,7 +624,9 @@ impl State {
         self.phase = match self.phase {
             Phase::Compare { less } => {
                 self.best = rate;
-                if less.is_some_and(|less| rate > less / 100 * 115) {
+                let better = less.is_some_and(|less| rate > less / 100 * 115);
+                let doubt = std::mem::replace(&mut self.doubt, if better { DOUBT } else { 0 });
+                if better && doubt > 0 {
                     if let Some(owned) = self.owned {
                         let soon = now.saturating_duration_since(owned) < self.own * SOON;
                         self.own = if soon {
@@ -566,6 +651,7 @@ impl State {
                 Phase::Compare { less: Some(rate) }
             }
             Phase::Little => {
+                self.doubt = self.doubt.saturating_sub(1);
                 if self.is_new(rate) {
                     self.best = rate;
                 }
@@ -574,13 +660,31 @@ impl State {
         };
     }
 
-    fn size(&self, parts: usize, most: usize) -> usize {
-        if self.phase != Phase::Little {
-            return most;
-        }
-        let all = self.best as f64 * self.hold.as_secs_f64();
-        (all as usize / parts.max(1)).max(LEAST).min(most)
+    /// Each part of what the interface takes in so long.
+    fn share(&self, long: Duration, parts: usize) -> usize {
+        (self.best as f64 * long.as_secs_f64()) as usize / parts.max(1)
     }
+
+    fn size(&self, parts: usize) -> usize {
+        match self.phase {
+            Phase::Little => self.share(self.hold, parts).max(LEAST),
+            _ => usize::MAX,
+        }
+    }
+
+    fn limit(&self, parts: usize) -> usize {
+        if self.dry {
+            self.share(HOLD_MORE, parts)
+        } else {
+            0
+        }
+    }
+}
+
+/// The most that a socket gets which counts for so many parts, `sized`, where
+/// the limit for each is `limit`, and `own` is its own buffer.
+fn up_to(limit: usize, sized: usize, own: usize) -> usize {
+    limit.saturating_mul(sized).clamp(own, MORE * own)
 }
 
 #[cfg(test)]
@@ -593,8 +697,6 @@ mod tests {
     const OWN_SIZE: usize = 212_992;
     const DATAGRAM: usize = 1_452;
     const BATCH: usize = 10 * DATAGRAM;
-    /// What the kernel counts for a batch beside its bytes.
-    const HEAD: usize = 832;
     /// Seconds of a step.
     const STEP: f64 = 50e-6;
 
@@ -732,7 +834,7 @@ mod tests {
                 if batch > 0 {
                     takes(s, batch);
                     let since = s.depth.waits.take();
-                    if let Some(since) = since.filter(|_| s.depth.size < s.depth.most) {
+                    if let Some((since, _)) = since.filter(|_| s.depth.by_pool) {
                         let counts = batch + batch.div_ceil(DATAGRAM) * BESIDE;
                         s.depth.found(s.queued, counts, since);
                     }
@@ -760,7 +862,9 @@ mod tests {
                         break;
                     }
                 }
-                if s.left <= 0.0 && s.waits == 0 {
+                // The line is empty once all is made, though the last batch
+                // may wait.
+                if s.left <= 0.0 {
                     s.slow = false;
                     s.depth.rest(now);
                 }
@@ -859,7 +963,8 @@ mod tests {
             let now = start + Duration::from_millis(60 * n as u64);
             // It holds no more for a short answer.
             let parts = 4 * SHORT;
-            pool.state().look(now, gone, (4, parts), None, OWN_SIZE);
+            pool.state()
+                .look(now, gone, (4, parts), None, (OWN_SIZE, SHORT));
         }
         assert_eq!(pool.state().best, OWN_SIZE as u64 / 2 * 1_000 / 60);
         // Many sockets, and a slow interface.
@@ -939,6 +1044,43 @@ mod tests {
             });
             no_less(&format!("heard of after {hears} s"), &runs);
         }
+    }
+
+    /// The kernel's buffer is too little for a fast interface and a busy
+    /// worker: more goes out with a larger one.
+    #[test]
+    fn a_busy_worker_gets_more_than_the_kernels_buffer() {
+        for (n, short, mbit, late, more) in [
+            (1, false, 200.0, 6e-3, 1.15),
+            (1, true, 200.0, 6e-3, 1.15),
+            (1, false, 400.0, 3e-3, 1.15),
+            (2, false, 800.0, 6e-3, 1.15),
+            (2, true, 800.0, 6e-3, 1.15),
+            // It has enough.
+            (1, false, 200.0, 1e-3, 0.99),
+            (1, false, 50.0, 20e-3, 0.99),
+        ] {
+            let runs = both(2.0, 20.0, |i, pool| {
+                i.rate = Box::new(move |_| mbit * MBIT);
+                (0..n).for_each(|_| i.sender(pool, move |_| late));
+                i.senders[0].short = short;
+            });
+            let what = format!("{n} at {mbit} Mbit/s, {late} s late, {short}");
+            no_less(&what, &runs);
+            let [own, pooled] = runs.each_ref().map(|r| r.got.iter().sum::<f64>());
+            assert!(pooled > more * own, "{what}: {pooled} of {own}");
+            let most = if more > 1.0 { 2 * OWN_SIZE } else { OWN_SIZE };
+            let sizes = runs[1].sizes();
+            assert!(sizes.iter().all(|s| *s <= most), "{what}: {sizes:?}");
+        }
+        // Not for longer than it is needed, also where the least they hold
+        // would be more than that.
+        let mut i = Interface::new(|_| 1_000.0 * MBIT);
+        i.sender(&Arc::default(), |t| if t < 5.0 { 2e-3 } else { AT_ONCE });
+        i.run(5.0);
+        assert_eq!(i.sizes(), [2 * OWN_SIZE]);
+        i.run(30.0);
+        assert_eq!(i.sizes(), [OWN_SIZE]);
     }
 
     /// Whoever has more in a queue shared with others gets more of it: the
@@ -1138,6 +1280,23 @@ mod tests {
             let before = depth.size;
             assert_eq!((depth.hurries(), depth.size), (size > before, size));
         }
+        // It may get more than its own buffer, which it has already.
+        giong::block_on(async {
+            use crate::common::slow;
+
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            slow::socket(Some(sock.local_addr().unwrap().port()));
+            depth.size = 1 << 20;
+            depth.pool.size.store(1 << 20, Ordering::Relaxed);
+            depth.pool.limit.store(1 << 19, Ordering::Relaxed);
+            depth.hurry(&sock);
+            assert_eq!(slow::holds(), 2 << 20);
+            depth.gets_its_own();
+            slow::resize(&sock, 1 << 20);
+            depth.hurry(&sock);
+            assert_eq!(slow::holds(), 1 << 20);
+            slow::socket(None);
+        });
     }
 
     /// Not every wait is for what the kernel keeps.
@@ -1148,10 +1307,37 @@ mod tests {
         for (best, long) in [(1 << 30, 100), (4 << 20, 250)] {
             let mut depth = Depth::less(20_000, start);
             depth.pool.state().best = best;
-            assert!(!depth.is_stuck(start));
-            assert!(!depth.is_stuck(start + (long - 1) * ms), "{best}");
+            for after in (0..long).step_by(25) {
+                assert!(!depth.is_stuck(start + after * ms), "{best} {after}");
+            }
             assert!(depth.is_stuck(start + long * ms), "{best}");
-            assert_eq!(depth.size, 1 << 20);
+            assert_eq!((depth.size, depth.by_pool), (1 << 20, false));
+            // All get the kernel's buffers for now, and that says nothing
+            // about smaller ones. More they get only if one was found empty,
+            // and so much is not made less.
+            let soon = start + long * ms;
+            for (phase, dry, size) in [
+                (Phase::Little, false, 1 << 20),
+                (Phase::Own(start + SOON * OWN), true, 1 << 20),
+                (Phase::Little, true, 2 << 20),
+            ] {
+                let mut state = depth.pool.state();
+                (state.phase, state.dry) = (phase, dry);
+                drop(state);
+                depth.next(soon, 0, false);
+                if best == 1 << 30 {
+                    assert_eq!(depth.size, size);
+                    for after in (0..4 * long).step_by(25) {
+                        assert!(!depth.is_stuck(soon + after * ms));
+                    }
+                    assert_eq!(depth.size, size);
+                }
+            }
+            // The machine stood still, and not the interface alone.
+            let mut depth = Depth::less(20_000, start);
+            depth.pool.state().best = best;
+            assert!(!depth.is_stuck(start));
+            assert!(!depth.is_stuck(start + 400 * ms), "{best}");
         }
     }
 
@@ -1173,7 +1359,7 @@ mod tests {
             ] {
                 slow::says(holds);
                 depth.refused(&sock, start + after * ms);
-                assert_eq!(depth.waits, waits.map(|w| start + w * ms), "{after}");
+                assert_eq!(depth.waits, waits.map(|w| (start + w * ms, 0)), "{after}");
             }
             let mut own = Depth::of(20_000, Arc::default());
             own.refused(&sock, start);
@@ -1194,11 +1380,11 @@ mod tests {
         drop(state);
         let sender = |_| {
             let mut depth = Depth::of(1 << 20, pool.clone());
-            depth.size = 20_000;
+            (depth.size, depth.by_pool) = (20_000, true);
+            depth.waits = Some((start + ms, 8));
             depth
         };
         for (i, mut depth) in (0..8).map(sender).enumerate().collect::<Vec<_>>() {
-            assert!(!depth.is_stuck(start + ms));
             assert!(depth.is_stuck(start + 200 * ms));
             assert_eq!(depth.size, 1 << 20);
             if i == 4 {
@@ -1217,8 +1403,12 @@ mod tests {
         let (mut now, ms) = (Instant::now(), Duration::from_millis(1));
         let pool = Pool::default();
         let mut state = pool.state();
+        // The first time, it is no more than the least there is.
+        (state.phase, state.best) = (Phase::Little, 1_000_000);
         let hold = |state: &mut State, now, empty: bool| {
-            state.look(now, 0, (1, 1), empty.then_some(now), OWN_SIZE);
+            // This is not about the rate.
+            state.since = None;
+            state.look(now, 0, (1, 1), empty.then_some(now), (OWN_SIZE, 1));
             (state.hold / HOLD.as_millis() as u32, state.calm)
         };
         for times in [2, 4, 8, 16] {
@@ -1240,6 +1430,30 @@ mod tests {
         assert_eq!(hold(&mut state, now, false), (8 * ms, 2 * CALM));
         state.changed = now.checked_sub(2 * CALM * SOON);
         assert_eq!(hold(&mut state, now, true), (16 * ms, CALM));
+        // With twice the kernel's buffer there is no more to be had: what goes
+        // out of it in 16 ms is that much from 26.6 MB a second on.
+        for (best, times) in [(20_000_000, 4), (30_000_000, 4), (6_000_000, 16)] {
+            (state.hold, state.best, state.changed) = (HOLD, best, None);
+            let mut last = ms;
+            for _ in 0..10 {
+                now += ms;
+                last = hold(&mut state, now, true).0;
+            }
+            assert_eq!(last, times * ms, "{best}");
+        }
+        // One with a short answer has a limit of its own, here all there is.
+        (state.hold, state.best, state.changed) = (HOLD, 50_000_000, None);
+        for times in [2, 4, 4, 4] {
+            now += ms;
+            state.since = None;
+            state.look(now, 0, (1, SHORT), Some(now), (OWN_SIZE, SHORT));
+            assert_eq!(state.hold, times * HOLD);
+        }
+        // One that waited before all that says nothing about it.
+        (state.dry, state.hold) = (false, HOLD);
+        state.changed = Some(now + ms);
+        state.look(now + 2 * ms, 0, (1, 1), Some(now), (OWN_SIZE, 1));
+        assert!(!state.dry && state.hold == HOLD);
     }
 
     /// Nor does the time count when nobody waits in line, or what goes out
@@ -1286,9 +1500,16 @@ mod tests {
         ] {
             let gone = 6_250 * ms * percent / 100;
             let now = start + Duration::from_millis(ms as u64);
-            state.look(now, gone, (4, 4), None, OWN_SIZE);
+            state.look(now, gone, (4, 4), None, (OWN_SIZE, 1));
             assert_eq!(state.phase, phase, "{ms} ms");
         }
+        // A short answer in line gives a socket no more than its own buffer.
+        let (now, gone) = (start + LOOK, 2 * OWN_SIZE as i64);
+        (state.best, state.phase) = (20 * OWN_SIZE as u64, Phase::Little);
+        (state.hold, state.changed) = (HOLD_MOST, Some(now));
+        state.since = Some((start, 0, 0));
+        state.look(now, gone, (1, SHORT), None, (OWN_SIZE, SHORT));
+        assert!(state.since.is_some_and(|(at, ..)| at == now));
     }
 
     /// What was put in before anybody waited counts as it goes out; what went
@@ -1299,11 +1520,11 @@ mod tests {
         let [mut a, mut b, mut c] = [(); 3].map(|()| Depth::of(OWN_SIZE, pool.clone()));
         a.tell(50_000);
         b.tell(50_000);
-        a.next(now, 50_000, false);
+        a.next(now, 50_000 + HEAD, false);
         let before = pool.gone.load(Ordering::Relaxed);
-        b.next(now, 50_000, false);
+        b.next(now, 50_000 + HEAD, false);
         c.tell(30_000);
-        c.next(now, 30_000, false);
+        c.next(now, 30_000 + HEAD, false);
         // Of one that nobody waits for, too.
         Depth::of(OWN_SIZE, pool.clone()).tell(20_000);
         for d in [&mut a, &mut b, &mut c] {
@@ -1311,6 +1532,47 @@ mod tests {
         }
         let gone = pool.gone.load(Ordering::Relaxed) - before;
         assert_eq!(gone, 150_000);
+    }
+
+    /// Downloads that wait for their peers more than for the interface are in
+    /// line for short, again and again: nothing goes out in that time, and
+    /// nothing comes back.
+    #[test]
+    fn a_batch_that_goes_in_takes_nothing_from_the_rate() {
+        let (pool, mut now) = (Arc::new(Pool::default()), Instant::now());
+        let mut depth = Depth::of(OWN_SIZE, pool.clone());
+        let mut queued = 0;
+        for _ in 0..1_000 {
+            // The first has waited, and the line is empty once the last is
+            // made.
+            for turn in 0..4 {
+                if turn > 0 {
+                    depth.next(now, queued, false);
+                }
+                if turn == 3 {
+                    depth.rest(now);
+                }
+                depth.tell(8_712);
+                queued += 8_712 + HEAD;
+            }
+            now += Duration::from_millis(4);
+            queued -= 4 * (8_712 + HEAD);
+        }
+        let gone = pool.gone.load(Ordering::Relaxed);
+        let (since, before, _) = pool.state().since.unwrap();
+        assert_eq!(now - since, Duration::from_millis(4));
+        assert_eq!(gone - before, 0);
+        // Half of a batch is half of its bytes, and of what is beside them.
+        depth.tell(8_712);
+        assert_eq!(depth.still((8_712 + HEAD as i64) / 2), 4_356);
+        // Not all is remembered that ever went out of a socket which was never
+        // full, but as much as is in it for sure, and the last of it best.
+        (0..10_000).for_each(|_| depth.tell(100));
+        (0..1_000).for_each(|_| depth.tell(8_712));
+        let known = KNOWN * OWN_SIZE as i64;
+        assert!((known / 2..=known).contains(&depth.counts));
+        let still = depth.still(95_440);
+        assert!((87_000..=87_120).contains(&still), "{still}");
     }
 
     /// Dips of the rate that look like a queue shared with others cost the
@@ -1322,6 +1584,14 @@ mod tests {
         let mut dip = |after: u64| {
             now += Duration::from_secs(after);
             (state.best, state.phase) = (100_000, Phase::Little);
+            // One is not enough, and neither are two with enough between.
+            state.doubt = 0;
+            for between in [DOUBT, DOUBT - 1] {
+                state.rate(now, 50_000);
+                state.rate(now, 100_000);
+                assert_eq!(state.phase, Phase::Little);
+                (0..between).for_each(|_| state.rate(now, 100_000));
+            }
             state.rate(now, 50_000);
             state.rate(now, 100_000);
             let Phase::Own(until) = state.phase else {
@@ -1329,6 +1599,16 @@ mod tests {
             };
             let own = until - now;
             now = until;
+            // The next one is once more in the same row.
+            let mut again = |rate| {
+                state.rate(now, rate);
+                state.phase
+            };
+            assert_eq!(again(100_000), Phase::Little);
+            assert_eq!(again(50_000), Phase::Compare { less: Some(50_000) });
+            assert_eq!(again(100_000), Phase::Own(now + 2 * own.min(OWN_MOST / 2)));
+            // As if that had not been.
+            (state.own, state.owned) = (own, Some(until));
             own.as_secs()
         };
         assert_eq!([1; 6].map(&mut dip), [8, 16, 32, 64, 128, 128]);
@@ -1348,6 +1628,58 @@ mod tests {
         i.run(1.0);
         i.burst(0, 1_000);
         assert_eq!(i.sizes(), [OWN_SIZE]);
+
+        // It may also have more, and that is asked of the kernel.
+        giong::block_on(async {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let own = Depth::new(&sock, None).most;
+            if own == 0 {
+                // It is left alone here, as on macOS and Windows.
+                return;
+            }
+            let start = Instant::now();
+            for size in [own / 2, own * 2] {
+                let mut depth = Depth::of(own, Arc::default());
+                (depth.size, depth.by_pool, depth.at) = (size, true, Some(start));
+                resize(&sock, size);
+                depth.quiet(&sock, start + QUIET - Duration::from_millis(1));
+                assert_eq!(depth.size, size);
+                depth.fresh = true;
+                depth.quiet(&sock, start + QUIET);
+                assert_eq!((depth.size, depth.fresh), (own, false));
+                assert_eq!(sock.send_buffer_size().unwrap(), own);
+                // That is asked for once.
+                resize(&sock, own / 2);
+                depth.quiet(&sock, start + QUIET);
+                assert_eq!(sock.send_buffer_size().unwrap(), own / 2);
+            }
+        });
+    }
+
+    /// Four times as much for a short answer is no more than the kernel's
+    /// buffer, or four times the limit, and that is twice that buffer at most.
+    #[test]
+    fn what_a_socket_is_to_have_depends_on_what_waits_there() {
+        for (size, limit, plain, short) in [
+            (usize::MAX, 0, 1_000, 1_000),
+            (100, 0, 100, 400),
+            (400, 0, 400, 1_000),
+            (1_500, 0, 1_000, 1_000),
+            (400, 300, 400, 1_200),
+            (400, 450, 400, 1_600),
+            (1_500, 450, 1_000, 1_800),
+            (1_500, 1_200, 1_200, 2_000),
+            (3_000, 3_000, 2_000, 2_000),
+        ] {
+            let mut depth = Depth::of(1_000, Arc::default());
+            depth.pool.size.store(size, Ordering::Relaxed);
+            depth.pool.limit.store(limit, Ordering::Relaxed);
+            for (sized, wants) in [(1, plain), (SHORT, short)] {
+                depth.sized = sized;
+                let by_pool = size != usize::MAX;
+                assert_eq!(depth.wants(), (wants, by_pool), "{size} {limit} {sized}");
+            }
+        }
     }
 
     /// One that goes away while its connections wait is not waited for.

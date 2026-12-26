@@ -411,6 +411,8 @@ struct State {
     accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
+    /// When the driver has its next turn if nothing wakes it.
+    comes: Option<Instant>,
     /// The `Endpoint` handle is gone: no new connections.
     closed: bool,
     /// Incoming connections the application has not taken yet, or took
@@ -862,6 +864,22 @@ impl State {
         self.mark(i);
     }
 
+    /// A turn: of the driver, or of those in line only. What it made is in
+    /// `sends`, for the caller to hand to the socket. Returns the next
+    /// deadline, and whether that was the last turn.
+    fn turn(&mut self, sock: &UdpSocket, now: Instant, driver: bool) -> (Option<Instant>, bool) {
+        self.look_at_the_socket(sock, now);
+        let deadline = if driver {
+            self.process(now)
+        } else {
+            self.made = 0;
+            self.serve(now)
+        };
+        self.hurry(sock);
+        let done = self.closed && self.conns.iter().all(Option::is_none);
+        (deadline, done)
+    }
+
     /// A turn begins: how much the socket is to hold from now on.
     fn look_at_the_socket(&mut self, sock: &UdpSocket, now: Instant) {
         if !self.slow {
@@ -933,6 +951,12 @@ impl State {
                 self.arm(i);
             }
         }
+        self.serve(now)
+    }
+
+    /// Events and transmits: of those in line as far as there is room, and of
+    /// every other connection that needs it. Returns the next deadline.
+    fn serve(&mut self, now: Instant) -> Option<Instant> {
         self.wake = false;
         while !self.full && self.made < self.depth.at_once() {
             let Some((i, waited)) = self.line.pop(now) else {
@@ -1268,10 +1292,8 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
         }
         let (deadline, sends, done) = {
             let mut st = sh.st.borrow_mut();
-            st.look_at_the_socket(&sh.sock, now);
-            let deadline = st.process(now);
-            st.hurry(&sh.sock);
-            let done = st.closed && st.conns.iter().all(Option::is_none);
+            let (deadline, done) = st.turn(&sh.sock, now, true);
+            st.comes = deadline;
             (deadline, std::mem::take(&mut st.sends), done)
         };
         for s in sends {
@@ -1418,8 +1440,11 @@ fn send_now(sh: &Rc<Shared>, s: Send) {
     }
 }
 
-/// Ends the send that did not go at once, sends what waited behind it, then
-/// has the driver go on.
+/// Ends the send that did not go at once and sends what waited behind it. Then
+/// those in line have their turn, here: the driver's would come one pass of
+/// the worker later, and so on for as long as there is a line. The timers are
+/// for the driver, which first reads what has come: an acknowledgement that
+/// is there may be what one of them waits for.
 async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
     let full = |sure: bool| {
         let mut st = sh.st.borrow_mut();
@@ -1433,13 +1458,25 @@ async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
     sent(first, full).await;
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
-        let Some(next) = next else { break };
-        sent(send(sh.clone(), next), full).await;
-    }
-    let mut st = sh.st.borrow_mut();
-    st.full = false;
-    if !st.line.is_empty() {
-        st.mark(usize::MAX);
+        if let Some(next) = next {
+            sent(send(sh.clone(), next), full).await;
+            continue;
+        }
+        let mut st = sh.st.borrow_mut();
+        st.full = false;
+        if st.line.is_empty() {
+            return;
+        }
+        let (deadline, done) = st.turn(&sh.sock, Instant::now(), false);
+        let sends = std::mem::take(&mut st.sends);
+        st.waiting.extend(sends);
+        st.full = true;
+        // What the driver has to come for: not those in line.
+        st.wake = false;
+        let before = |at| st.comes.is_none_or(|comes| at < comes);
+        if done || deadline.is_some_and(before) {
+            st.mark(usize::MAX);
+        }
     }
 }
 
@@ -1534,6 +1571,7 @@ pub(crate) fn bind(
             accepted: VecDeque::new(),
             accept_wakers: Waiters::default(),
             driver_waker: None,
+            comes: None,
             wake: false,
             closed: false,
             unaccepted: Waiting::default(),
@@ -3025,12 +3063,117 @@ mod tests {
             }
             super::send_waiting(sh.clone(), std::future::ready(())).await;
             let mut st = sh.st.borrow_mut();
-            assert!(st.wake && !st.full);
-            st.process(peer.now());
-            assert!(st.line.is_empty());
+            assert!(st.line.is_empty() && !st.full);
             st.made = MADE_AT_ONCE;
             st.process_one(0, peer.now());
             assert!(!told(&mut st));
+        });
+    }
+
+    /// Once there is room again those in line have their turn, whatever else
+    /// the worker does until the driver comes. That one is woken for a
+    /// deadline before the one it knows of, or if it was the last turn.
+    #[test]
+    fn who_is_in_line_does_not_wait_for_the_driver() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            // Its answers come back to the test's own socket.
+            let to = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            to.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let (peer, _) = settled(&sh, &cc);
+            // The driver has a turn, and knows of its idle timeout.
+            giong::time::sleep(Duration::from_millis(5)).await;
+            assert!(sh.st.borrow().comes.is_some());
+            let now = Instant::now();
+            let late = now + Duration::from_secs(3_600);
+            for (comes, wakes) in [(Some(now), false), (Some(late), true), (None, true)] {
+                {
+                    let mut st = sh.st.borrow_mut();
+                    st.full = true;
+                    st.process_one(0, peer.now());
+                    assert!(st.conn(0).in_line);
+                    // It is sent as if a turn had made it.
+                    let data = vec![7; 100];
+                    let to = to.local_addr().unwrap();
+                    let (segment, ecn, src) = (0, 0, None);
+                    st.sends.push(super::Send {
+                        data,
+                        to,
+                        segment,
+                        ecn,
+                        src,
+                    });
+                    (st.comes, st.wake) = (comes, false);
+                }
+                super::send_waiting(sh.clone(), std::future::ready(())).await;
+                assert_eq!(to.recv(&mut [0; 200]).unwrap(), 100);
+                let st = sh.st.borrow();
+                assert!(st.line.is_empty() && !st.full);
+                assert_eq!(st.wake, wakes, "{comes:?}");
+            }
+            let last = server_with(1).0;
+            {
+                let mut st = last.st.borrow_mut();
+                (st.closed, st.full, st.comes) = (true, true, Some(now));
+                st.line.push(0, 0, now);
+            }
+            super::send_waiting(last.clone(), std::future::ready(())).await;
+            assert!(last.st.borrow().wake);
+        });
+    }
+
+    /// The timers are for the driver, which reads first what has come.
+    #[test]
+    fn who_is_in_line_leaves_the_timers_alone() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (peer, _) = settled(&sh, &cc);
+            let now = peer.now();
+            let past = now.checked_sub(Duration::from_millis(1)).unwrap();
+            {
+                let mut st = sh.st.borrow_mut();
+                (st.full, st.wake, st.comes) = (true, false, Some(now));
+                st.conn(0).armed = Some(past);
+                st.timers.push(std::cmp::Reverse((past, 0)));
+                // Of a connection that has ended.
+                st.line.push(99, 0, now);
+            }
+            super::send_waiting(sh.clone(), std::future::ready(())).await;
+            let mut st = sh.st.borrow_mut();
+            assert!(st.line.is_empty() && st.wake);
+            assert_eq!(st.timers.peek(), Some(&std::cmp::Reverse((past, 0))));
+            st.process(now);
+            assert_ne!(st.timers.peek(), Some(&std::cmp::Reverse((past, 0))));
+        });
+    }
+
+    /// So it is while there are more in line than one turn is for.
+    #[test]
+    fn the_driver_hears_of_a_deadline_while_others_are_in_line() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let _peer = settled(&sh, &cc);
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            slow::keeps(20_000, Duration::from_secs(60));
+            let (now, woken) = (Instant::now(), Arc::<slow::Woken>::default());
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 100_000]).unwrap();
+                st.mark(0);
+                st.depth = Depth::least(now);
+                st.fill();
+                st.process(now);
+                st.comes = Some(now + Duration::from_secs(3_600));
+                st.driver_waker = Some(woken.clone().into());
+            }
+            let mut waits = Box::pin(send_waiting(sh.clone(), async {}));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(waits.as_mut().poll(&mut cx).is_pending());
+            assert!(!sh.st.borrow().line.is_empty());
+            assert!(woken.0.load(Ordering::Relaxed));
+            slow::socket(None);
         });
     }
 
