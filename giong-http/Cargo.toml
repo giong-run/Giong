@@ -134,6 +134,10 @@ name = "websocket_client"
 required-features = ["websocket", "client", "tls"]
 
 [[test]]
+name = "h3_engines"
+required-features = ["http3", "client"]
+
+[[test]]
 name = "h3_priority"
 required-features = ["http3", "client"]
 
