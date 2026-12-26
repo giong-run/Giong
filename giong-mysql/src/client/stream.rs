@@ -109,7 +109,7 @@ impl Transaction<'_> {
     ///
     /// A stream dropped before its end, while the statement may still run,
     /// makes the transaction impossible to commit, as a statement given up
-    /// does (see [`Client::transaction`]).
+    /// does (see [`Transaction`]).
     ///
     /// Not cancel safe, like [`Client::query_stream`].
     pub async fn query_stream(

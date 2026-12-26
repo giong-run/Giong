@@ -502,6 +502,15 @@ impl Client {
         self.conn.readonly.get()
     }
 
+    /// Whether the connection goes to this host and port, as the sentinels
+    /// name the primary.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn goes_to(&self, (host, port): &(String, u16)) -> bool {
+        let config = &self.conn.config;
+        matches!(&config.host, crate::config::Host::Tcp(h) if h.eq_ignore_ascii_case(host))
+            && config.port == *port
+    }
+
     /// When the oldest command in flight became the oldest, if there is one.
     pub(crate) fn head_since(&self) -> Option<Instant> {
         self.conn.head_since.get()
@@ -1064,13 +1073,15 @@ impl Watch<'_> {
     /// without the caller learning it.
     pub async fn exec<T: FromValue>(mut self, pipe: &Pipeline) -> Result<Option<T>, Error> {
         pipe.check(true)?;
-        // EXEC ends the watch whatever happens next.
-        self.done = true;
+        let done = &mut self.done;
         let value = self
             .client
             .conn
             .send("the transaction", Shape::Atomic(pipe.len()), true, |out| {
-                pipe.encode(out, true)
+                pipe.encode(out, true);
+                // Queued now: EXEC ends the watch whatever happens next. Until
+                // then, given up as it waits for room, it is ended by `drop`.
+                *done = true;
             })
             .await?;
         match value {

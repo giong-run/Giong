@@ -2919,6 +2919,9 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
         let mut polls: Vec<usize> = Vec::new();
         // Handlers woken while handlers wait for the client to take responses.
         let mut parked: Vec<usize> = Vec::new();
+        // Whether there is a write is asked of `as_pin_mut`, here and in the
+        // client: `is_none` would borrow the future, which may hold a borrow
+        // of itself.
         let mut recv = pin!(Some(io.recv()));
         let mut write = pin!(None);
         let mut write_stall: Option<Stall> = None;
@@ -3018,16 +3021,16 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                 }
             }
 
-            if write.is_none() && !s.out.is_empty() {
+            if write.as_mut().as_pin_mut().is_none() && !s.out.is_empty() {
                 let (out, counted) = s.take_out();
                 writing = counted;
                 write.set(Some(io.write_all(out)));
                 write_stall = Some(Stall::new(turn_clock(), cfg.write_timeout));
             }
-            if s.finished() && write.is_none() {
+            if s.finished() && write.as_mut().as_pin_mut().is_none() {
                 break;
             }
-            let idle = write.is_none() && s.open_streams() == 0;
+            let idle = write.as_mut().as_pin_mut().is_none() && s.open_streams() == 0;
             if idle {
                 // Idle: hand the buffers back, and the memory for streams once
                 // the session has (see `release_streams`).
@@ -3113,7 +3116,7 @@ pub(crate) fn serve<'a, T: Transport, H: Handler>(
                     }
                 }
                 s.on_timer(now);
-                let idle = write.is_none() && s.open_streams() == 0;
+                let idle = write.as_mut().as_pin_mut().is_none() && s.open_streams() == 0;
                 if rest_at(&s, idle, heard, told).is_some_and(|at| at <= now) {
                     if !told {
                         told = true;
@@ -3270,6 +3273,64 @@ async fn close_and_linger<T: Transport>(io: &T, write_timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client whose connection takes a write a byte at a time.
+    struct Slow {
+        sends: RefCell<VecDeque<Vec<u8>>>,
+        written: RefCell<Vec<u8>>,
+    }
+
+    impl Transport for Slow {
+        type Chunk = Vec<u8>;
+
+        async fn recv(&self) -> std::io::Result<Vec<u8>> {
+            giong::yield_now().await;
+            Ok(self.sends.borrow_mut().pop_front().unwrap_or_default())
+        }
+
+        /// Holds a borrow of itself where it waits, as that of a TLS stream
+        /// does.
+        async fn write_all(&self, buf: Vec<u8>) -> (std::io::Result<()>, Vec<u8>) {
+            let mut taken = 0;
+            let count = &mut taken;
+            while let Some(byte) = buf.get(*count) {
+                self.written.borrow_mut().push(*byte);
+                giong::yield_now().await;
+                *count += 1;
+            }
+            (Ok(()), buf)
+        }
+
+        async fn close_write(&self) {}
+    }
+
+    /// Nobody may look at such a write but whoever polls it, not even to ask
+    /// whether there is one. Only Miri reports it (`scripts/check.sh miri
+    /// crates`).
+    #[test]
+    fn a_write_under_way_is_not_borrowed() {
+        let mut first = PREFACE.to_vec();
+        for flags in [0, 1] {
+            first.extend_from_slice(&[0, 0, 0, 4, flags, 0, 0, 0, 0]);
+        }
+        let get = |id| vec![0, 0, 6, 1, 5, 0, 0, 0, id, 0x82, 0x86, 0x84, 0x01, 1, b't'];
+        let io = Slow {
+            sends: RefCell::new([first, get(1), get(3)].into()),
+            written: RefCell::default(),
+        };
+        let cfg = crate::Server::new().cfg;
+        let handler = |_: Request| async { Response::new(204) };
+        giong::block_on(serve(&io, &cfg, &None, &handler, Vec::new(), false, None));
+        let written = io.written.borrow();
+        let (mut at, mut answered) = (0, Vec::new());
+        while let Some(&[a, b, c, kind, _, _, _, _, id]) = written.get(at..at + 9) {
+            if kind == 1 {
+                answered.push(id);
+            }
+            at += 9 + u32::from_be_bytes([0, a, b, c]) as usize;
+        }
+        assert_eq!(answered, [1, 3]);
+    }
 
     #[test]
     fn a_session_parks_only_at_rest_and_goes_on_as_it_was() {

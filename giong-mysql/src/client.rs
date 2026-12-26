@@ -132,8 +132,9 @@ enum Tx {
     /// (such as DDL) committed it, or an error rolled it back.
     Ended,
     /// A statement in it was given up before its answer came (its future
-    /// was dropped): it may have run, so committing would commit work the
-    /// application believes undone.
+    /// was dropped): it may have run, or was not sent yet, so committing
+    /// would commit work the application believes undone, or without work it
+    /// believes done.
     Abandoned,
 }
 
@@ -552,10 +553,28 @@ impl Drop for Wait {
             return;
         }
         if let Some(conn) = self.slot.in_tx.as_ref().and_then(Weak::upgrade) {
-            if matches!(conn.tx.get(), Tx::Open | Tx::Uncertain) {
-                conn.tx.set(Tx::Abandoned);
-            }
+            conn.abandon_tx();
         }
+    }
+}
+
+/// A statement on its way to be sent, which may wait first: for its prepare,
+/// for the answer that tells whether the transaction is still open. Dropped
+/// there, it is given up, and counts in a transaction as one that was sent
+/// does: the application cannot tell the two apart, since it depends on what
+/// the connection has prepared.
+struct Unsent<'a>(&'a Conn);
+
+impl Unsent<'_> {
+    /// It is sent now, or failed.
+    fn over(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_tx();
     }
 }
 
@@ -846,7 +865,10 @@ impl Client {
     /// on the server, and what they change stays.
     pub async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "mysql");
-        self.conn.check_tx().await?;
+        let unsent = Unsent(&self.conn);
+        let checked = self.conn.check_tx().await;
+        unsent.over();
+        checked?;
         let may_change = sql.split(';').any(session::may_change);
         if may_change && !self.conn.shared.get() {
             self.conn.dirty.set(true);
@@ -1099,8 +1121,20 @@ impl Client {
     }
 
     /// The prepared statement to run `sql` with `params`, once the
-    /// transaction allows it and the parameters fit.
+    /// transaction allows it and the parameters fit. The caller sends it at
+    /// once: until then it is [`Unsent`].
     async fn ready(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Rc<Statement>, Error> {
+        let unsent = Unsent(&self.conn);
+        let ready = self.ready_unguarded(sql, params).await;
+        unsent.over();
+        ready
+    }
+
+    async fn ready_unguarded(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Rc<Statement>, Error> {
         self.conn.check_tx().await?;
         if params.len() > MAX_PARAMS {
             return Err(Error::conversion(format!(
@@ -1277,6 +1311,15 @@ impl Conn {
             Wait::new(slot).await?;
         }
         self.tx_error().map_or(Ok(()), Err)
+    }
+
+    /// Marks the open transaction, if there is one, as abandoned.
+    #[cold]
+    #[inline(never)]
+    fn abandon_tx(&self) {
+        if matches!(self.tx.get(), Tx::Open | Tx::Uncertain) {
+            self.tx.set(Tx::Abandoned);
+        }
     }
 
     /// Why no statement may be sent in the current transaction, if so.
@@ -2129,6 +2172,13 @@ async fn write_loop(conn: Rc<Conn>) {
 /// Commit it with [`commit`](Self::commit). Dropping it otherwise rolls it
 /// back: the `ROLLBACK` is queued at once, ahead of anything the connection
 /// runs afterwards.
+///
+/// A statement given up before its answer came (its future dropped, by a
+/// timeout say) may have run, or not, so the transaction cannot be committed
+/// any more: everything sent through it, `commit` included, fails with an
+/// [`ErrorKind::Db`] error that says so. That holds for one that still waited
+/// to be sent too (to be prepared, say). A statement whose answer had arrived
+/// before its future was dropped does not count: its outcome is known.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,

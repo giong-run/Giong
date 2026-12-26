@@ -1,15 +1,19 @@
 //! Randomised robustness tests: whatever a server (or a URL, or a key file)
 //! sends, the parsers return a verdict without panicking.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::{poll_fn, Future};
 use std::rc::Rc;
+use std::task::Poll;
+use std::time::Duration;
 
 use crate::auth;
 use crate::client::Client;
 use crate::config::Config;
 use crate::error::ErrorKind;
 use crate::fuzzing::{
-    all_columns, as_reads, check_payload, framing, pieces, reads, rows, server, session, Memory,
+    all_columns, as_reads, check_payload, commands, framing, pieces, reads, rows, server, session,
+    Memory,
 };
 use crate::protocol;
 use crate::protocol::status;
@@ -334,6 +338,132 @@ fn a_stream_pauses_the_reader_and_hands_out_every_row() {
         }
         assert_eq!(last, 1000);
         assert_eq!(rows.rows_affected(), Some(1000));
+    });
+}
+
+/// A server that answers each command when it comes.
+#[derive(Default)]
+struct Wire {
+    written: Rc<RefCell<Vec<u8>>>,
+    answered: Rc<Cell<usize>>,
+}
+
+impl Wire {
+    fn client(&self, answers: &[Vec<u8>]) -> Client {
+        let memory = Memory::answering(answers, self.written.clone(), self.answered.clone());
+        Client::over_memory(memory, Config::new().host("m").user("u"), false)
+    }
+
+    /// Polls `statement` as often as it takes to have it wait for its
+    /// answer number `answers`, or if `late` until that has come, and drops
+    /// it.
+    async fn give_up<F: Future>(&self, statement: F, answers: usize, late: bool) {
+        let mut statement = Box::pin(statement);
+        let before = self.answered.get();
+        for n in 1..=answers {
+            let waits = poll_fn(|cx| Poll::Ready(statement.as_mut().poll(cx).is_pending()));
+            assert!(waits.await, "it does not wait");
+            while (n < answers || late) && self.answered.get() < before + n {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// The SQL of the last command.
+    fn last(&self) -> String {
+        commands(&self.written.borrow()).pop().unwrap().1
+    }
+}
+
+fn ok_in_transaction() -> Vec<u8> {
+    server::single(&server::ok(status::AUTOCOMMIT | status::IN_TRANS))
+}
+
+fn ok() -> Vec<u8> {
+    server::single(&server::ok(status::AUTOCOMMIT))
+}
+
+/// The answer to the prepare of a statement without parameters.
+fn prepared() -> Vec<u8> {
+    let mut out = Vec::new();
+    server::prepared(&mut out, 1, 0);
+    out
+}
+
+/// Whether a statement is sent at its first poll depends on what the
+/// connection has prepared, and on whether a statement before it failed. That
+/// it was given up counts all the same.
+#[test]
+fn a_statement_given_up_before_it_is_sent_stops_the_commit() {
+    let failed = |code| server::single(&server::error(code, "no"));
+    let mut committed = Vec::new();
+    for how in 0..=6 {
+        // `late`: what it waited for has come, but it did not go on yet.
+        for late in [false, true] {
+            giong::block_on(async {
+                let answers = match how {
+                    // The answer to the ping that follows an error.
+                    5 => vec![failed(1064), ok_in_transaction()],
+                    // The server is at its limit: another try after a pause.
+                    6 => vec![failed(1461), failed(1461), ok_in_transaction()],
+                    _ => vec![prepared()],
+                };
+                let wire = Wire::default();
+                let mut client =
+                    wire.client(&[vec![ok_in_transaction()], answers, vec![ok()]].concat());
+                #[cfg_attr(not(feature = "stream"), allow(unused_mut))]
+                let mut tx = client.transaction().await.unwrap();
+                let sql = "INSERT INTO t VALUES (1)";
+                match how {
+                    0 => wire.give_up(tx.query(sql, &[]), 1, late).await,
+                    1 => wire.give_up(tx.execute(sql, &[]), 1, late).await,
+                    2 => wire.give_up(tx.insert(sql, &[]), 1, late).await,
+                    3 => wire.give_up(tx.query_sets(sql, &[]), 1, late).await,
+                    #[cfg(feature = "stream")]
+                    4 => wire.give_up(tx.query_stream(sql, &[]), 1, late).await,
+                    5 => {
+                        tx.batch_execute("no SQL").await.unwrap_err();
+                        wire.give_up(tx.batch_execute(sql), 1, late).await;
+                    }
+                    6 => wire.give_up(tx.execute(sql, &[]), 2, late).await,
+                    _ => return,
+                }
+                let Err(e) = tx.commit().await else {
+                    return committed.push((how, late));
+                };
+                assert!(e.to_string().contains("given up"), "{e}");
+                while client.in_flight() > 0 {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(wire.last(), "ROLLBACK");
+            });
+        }
+    }
+    assert_eq!(committed, [], "(how, late)");
+}
+
+#[test]
+fn a_statement_that_fails_before_it_is_sent_is_not_given_up() {
+    giong::block_on(async {
+        let wire = Wire::default();
+        let mut client = wire.client(&[
+            prepared(),
+            ok_in_transaction(),
+            prepared(),
+            server::single(&server::error(1064, "no")),
+            // To the ping, and to the commit.
+            ok_in_transaction(),
+            ok(),
+        ]);
+        // Given up outside a transaction, it is none of the next one's.
+        wire.give_up(client.query("SELECT 1", &[]), 1, false).await;
+        let tx = client.transaction().await.unwrap();
+        let e = tx.execute("SELECT 2", &[&1i64]).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Type, "{e}");
+        let e = tx.execute("no SQL", &[]).await.unwrap_err();
+        assert_eq!(e.server_code(), Some(1064), "{e}");
+        tx.commit().await.unwrap();
+        assert_eq!(wire.last(), "COMMIT");
     });
 }
 

@@ -818,6 +818,95 @@ fn a_redirection_that_a_script_made_up_leads_nowhere() {
     });
 }
 
+/// A `MOVED` to a node the client does not know, from a node that is gone
+/// before it can say whether it lists it: the command did not run there, so
+/// it goes where the map read next says. Both nodes are made up here, since a
+/// real one does not go away between its two answers when asked to.
+#[test]
+fn a_node_that_goes_away_after_it_redirected_costs_one_more_look_at_the_map() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// A line such as `*2` or `$5`, without its mark.
+    fn number(from: &mut impl BufRead, mark: char) -> Option<usize> {
+        let mut line = String::new();
+        from.read_line(&mut line).ok()?;
+        line.strip_prefix(mark)?.trim_end().parse().ok()
+    }
+
+    /// The words of the next command, `None` at the end.
+    fn command(from: &mut impl BufRead) -> Option<Vec<String>> {
+        let mut words = Vec::new();
+        for _ in 0..number(from, '*')? {
+            let len = number(from, '$')?;
+            let mut word = vec![0; len + 2];
+            from.read_exact(&mut word).ok()?;
+            word.truncate(len);
+            words.push(String::from_utf8(word).ok()?);
+        }
+        Some(words)
+    }
+
+    let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = [0, 1].map(|i| listeners[i].local_addr().unwrap().port());
+    // How often the first node redirected, and was asked for the map after.
+    let redirected = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let (redirected, asked) = (redirected.clone(), asked.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (redirected, asked) = (redirected.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut from = BufReader::new(stream.try_clone().unwrap());
+                    while let Some(words) = command(&mut from) {
+                        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                        let answer = match (&words[..], i) {
+                            (["HELLO", ..], _) => {
+                                "%1\r\n$7\r\nversion\r\n$5\r\n8.0.0\r\n".to_owned()
+                            }
+                            (["CLUSTER", "SLOTS"], _) => {
+                                let mut serving = ports[0];
+                                if redirected.load(SeqCst) > 0 {
+                                    if asked.fetch_add(1, SeqCst) == 0 {
+                                        return; // Gone, with the connection.
+                                    }
+                                    serving = ports[1];
+                                }
+                                format!(
+                                    "*1\r\n*3\r\n:0\r\n:16383\r\n\
+                                     *2\r\n$9\r\n127.0.0.1\r\n:{serving}\r\n"
+                                )
+                            }
+                            (["GET", _], 0) => {
+                                redirected.fetch_add(1, SeqCst);
+                                format!("-MOVED 7 127.0.0.1:{}\r\n", ports[1])
+                            }
+                            (["GET", _], _) => "+moved\r\n".to_owned(),
+                            _ => "-ERR not known here\r\n".to_owned(),
+                        };
+                        if stream.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    giong::block_on(async move {
+        let cluster = Cluster::connect(&[config(ports[0])]).await.unwrap();
+        let got: String = cluster.get("k").await.unwrap();
+        assert_eq!(got, "moved");
+        assert_eq!(redirected.load(SeqCst), 1);
+        assert!(asked.load(SeqCst) >= 2);
+        // From here on it goes there directly.
+        let got: String = cluster.get("k").await.unwrap();
+        assert_eq!((got.as_str(), redirected.load(SeqCst)), ("moved", 1));
+    });
+}
+
 #[test]
 fn follows_a_failover() {
     run(3, 1, |tc| async move {
