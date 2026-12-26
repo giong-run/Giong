@@ -54,8 +54,6 @@ pub struct Header<'a> {
 pub enum Error {
     /// Ends before the header does.
     Truncated,
-    /// The fixed bit (0x40) is clear: not a QUIC v1/v2 packet.
-    FixedBit,
     /// A connection ID longer than 20 bytes in a version 1 or 2 packet.
     CidTooLong,
     /// The Length field runs past the datagram, or is too short for a
@@ -118,7 +116,9 @@ impl<'a> Reader<'a> {
 
 /// Parses the header of the first packet in `datagram`. `local_cid_len` is
 /// the length of the connection IDs this endpoint issues (short headers do
-/// not carry it).
+/// not carry it). The fixed bit (0x40) may be clear: our transport
+/// parameters say so (RFC 9287), and a client that remembers them clears it
+/// from its first packet on.
 pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error> {
     let mut r = Reader {
         buf: datagram,
@@ -126,9 +126,6 @@ pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error>
     };
     let first = r.u8()?;
     if first & 0x80 == 0 {
-        if first & 0x40 == 0 {
-            return Err(Error::FixedBit);
-        }
         let dcid = r.take(local_cid_len)?;
         return Ok(Header {
             kind: Kind::Short,
@@ -160,9 +157,6 @@ pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error>
     }
     if version != V1 && version != V2 {
         return Ok(h);
-    }
-    if first & 0x40 == 0 {
-        return Err(Error::FixedBit);
     }
     if dcid_len > MAX_CID || scid_len > MAX_CID {
         return Err(Error::CidTooLong);
@@ -406,7 +400,8 @@ pub fn write_retry(
 
 /// Writes a Version Negotiation packet (RFC 9000, 17.2.1) answering a
 /// packet from `scid` to `dcid` (the IDs of the packet answered, swapped
-/// here) and returns its length. `random` fills the seven unused bits.
+/// here) and returns its length. `random` fills the unused bits but the one
+/// that is the fixed bit elsewhere, which is set.
 pub fn write_version_negotiation(
     out: &mut [u8],
     dcid: &[u8],
@@ -416,7 +411,7 @@ pub fn write_version_negotiation(
 ) -> Option<usize> {
     let len = 1 + 4 + 1 + scid.len() + 1 + dcid.len() + 4 * versions.len();
     let out = out.get_mut(..len)?;
-    out[0] = 0x80 | (random & 0x7f);
+    out[0] = 0xc0 | (random & 0x3f);
     out[1..5].fill(0);
     let mut at = 5;
     // Its Destination is the answered packet's Source, and back.
@@ -498,6 +493,14 @@ pub fn long_header_len(kind: Kind, dcid: usize, scid: usize, token: usize, pn_le
     1 + 4 + 1 + dcid + 1 + scid + token_field + 2 + pn_len
 }
 
+/// One direction's header protection and packet key.
+pub type Pair<'a> = (&'a dyn HeaderProtectionKey, &'a dyn PacketKey);
+
+/// The two of `keys`.
+pub fn pair(keys: &DirectionalKeys) -> Pair<'_> {
+    (&*keys.header, &*keys.packet)
+}
+
 /// Encrypts the payload and adds header protection, in place. `packet`
 /// holds the header (ending with the packet number at `pn_offset`), the
 /// plaintext payload, and room for the tag at its end.
@@ -505,9 +508,9 @@ pub fn seal(
     packet: &mut [u8],
     pn_offset: usize,
     pn: u64,
-    keys: &DirectionalKeys,
+    (hp, key): Pair<'_>,
 ) -> Result<(), Error> {
-    let tag_len = keys.packet.tag_len();
+    let tag_len = key.tag_len();
     let pn_len = usize::from(packet[0] & 3) + 1;
     let header_len = pn_offset + pn_len;
     let end = packet
@@ -516,25 +519,23 @@ pub fn seal(
         .filter(|&e| e >= header_len)
         .ok_or(Error::Length)?;
     let (header, rest) = packet.split_at_mut(header_len);
-    let tag = keys
-        .packet
+    let tag = key
         .encrypt_in_place(pn, header, &mut rest[..end - header_len])
         .map_err(|_| Error::Crypto)?;
     packet[end..].copy_from_slice(tag.as_ref());
     let sample_at = pn_offset + 4;
-    let sample_len = keys.header.sample_len();
+    let sample_len = hp.sample_len();
     if packet.len() < sample_at + sample_len {
         return Err(Error::NoSample);
     }
     let (head, rest) = packet.split_at_mut(sample_at);
     let (first, after_first) = head.split_at_mut(1);
-    keys.header
-        .encrypt_in_place(
-            &rest[..sample_len],
-            &mut first[0],
-            &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
-        )
-        .map_err(|_| Error::Crypto)
+    hp.encrypt_in_place(
+        &rest[..sample_len],
+        &mut first[0],
+        &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
+    )
+    .map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]
@@ -659,7 +660,7 @@ mod tests {
         .unwrap();
         assert_eq!(hlen, 20);
         buf[hlen..hlen + payload.len()].copy_from_slice(&payload);
-        seal(&mut buf, pn_offset, 1, &server.local).unwrap();
+        seal(&mut buf, pn_offset, 1, pair(&server.local)).unwrap();
         assert_eq!(buf, expected);
 
         let client = initial_keys(Version::V2, Side::Client);
@@ -728,7 +729,6 @@ mod tests {
     #[test]
     fn malformed_headers_are_refused() {
         assert_eq!(parse(&[], 8), Err(Error::Truncated));
-        assert_eq!(parse(&[0x00, 1, 2], 0), Err(Error::FixedBit));
         assert_eq!(parse(&[0x40, 1, 2], 8), Err(Error::Truncated));
         // Initial with a 21-byte destination ID.
         let mut p = vec![0xc0, 0, 0, 0, 1, 21];

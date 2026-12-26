@@ -17,6 +17,8 @@ use rustls::quic::{self, DirectionalKeys, KeyChange, Keys, Secrets};
 
 use super::assemble::{Assembler, Refused};
 use super::frame::code;
+use super::keys::{self, Raw};
+use super::pack::Pack;
 use super::params::{self, TransportParams};
 use super::ranges::RangeSet;
 use super::space::SpaceId;
@@ -25,6 +27,10 @@ use super::space::SpaceId;
 /// space (RFC 9000, 7.5 asks for at least 4096 bytes). A certificate chain
 /// fits; more is CRYPTO_BUFFER_EXCEEDED.
 pub const CRYPTO_BUFFER: u64 = 64 * 1024;
+
+/// Room for the transport parameters a connection sends: with those of this
+/// engine they take about a hundred bytes.
+const PARAMS: usize = 160;
 
 /// A handshake error, as the connection closes with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +47,12 @@ pub enum Event {
     /// Packets of the Handshake space can be protected and opened.
     HandshakeKeys(Keys),
     /// 1-RTT keys, and the secrets later key updates derive from.
-    OneRttKeys { keys: Keys, next: Secrets },
+    /// `raw`: what the keys were made of, if they were made here.
+    OneRttKeys {
+        keys: Keys,
+        next: Secrets,
+        raw: Option<Box<Raw>>,
+    },
     /// The handshake is complete (RFC 9001, 4.1.1). For a server this is
     /// when HANDSHAKE_DONE is due; a client waits for that frame to
     /// confirm it.
@@ -73,8 +84,12 @@ pub struct CryptoSend {
 }
 
 impl CryptoSend {
-    fn push(&mut self, bytes: &[u8]) {
-        self.data.extend(bytes);
+    fn push(&mut self, bytes: Vec<u8>) {
+        if self.data.is_empty() {
+            self.data = bytes.into();
+        } else {
+            self.data.extend(bytes);
+        }
     }
 
     fn end(&self) -> u64 {
@@ -88,7 +103,7 @@ impl CryptoSend {
 
     /// The next piece to put in a CRYPTO frame of at most `max` data
     /// bytes: lost bytes first, then new ones. Marks it sent.
-    pub fn next_piece(&mut self, max: usize) -> Option<(u64, Vec<u8>)> {
+    pub fn next_piece(&mut self, max: usize) -> Option<(u64, &[u8])> {
         if max == 0 {
             return None;
         }
@@ -106,10 +121,7 @@ impl CryptoSend {
         };
         let at = (range.start - self.base) as usize;
         let len = (range.end - range.start) as usize;
-        Some((
-            range.start,
-            self.data.range(at..at + len).copied().collect(),
-        ))
+        Some((range.start, &self.data.make_contiguous()[at..at + len]))
     }
 
     /// The peer acknowledged a CRYPTO frame carrying `range`.
@@ -122,6 +134,16 @@ impl CryptoSend {
             self.acked.remove_below(done);
             self.lost.remove_below(done);
         }
+    }
+
+    /// None of it goes again, and nothing more is heard of it.
+    fn forget(&mut self) {
+        let end = self.end();
+        *self = CryptoSend {
+            base: end,
+            next: end,
+            ..CryptoSend::default()
+        };
     }
 
     /// Whether every byte so far was acknowledged.
@@ -138,9 +160,6 @@ impl CryptoSend {
             for a in self.acked.iter() {
                 if a.start >= range.end {
                     break;
-                }
-                if a.end <= at {
-                    continue;
                 }
                 if a.start > at {
                     self.lost.insert(at..a.start);
@@ -177,8 +196,9 @@ pub struct Handshake {
 /// The TLS connection, and its CRYPTO streams.
 struct Tls {
     conn: quic::Connection,
-    /// The space rustls writes into now.
+    /// The space rustls writes into now, and the one it reads from.
     write_space: SpaceId,
+    read_space: SpaceId,
     recv: [Assembler; 3],
     send: [CryptoSend; 3],
     events: VecDeque<Event>,
@@ -230,6 +250,15 @@ fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// RFC 9001, 4.1.3: nothing new comes at a level the handshake has left,
+/// only copies of what came before.
+fn old_level() -> Error {
+    Error {
+        code: code::PROTOCOL_VIOLATION,
+        reason: "new CRYPTO data at an old encryption level".into(),
+    }
+}
+
 impl Handshake {
     /// A client's handshake. `params` are the client's own transport
     /// parameters.
@@ -239,7 +268,7 @@ impl Handshake {
         server_name: rustls::pki_types::ServerName<'static>,
         params: &TransportParams,
     ) -> Result<Handshake, Error> {
-        let mut p = Vec::new();
+        let mut p = Vec::with_capacity(PARAMS);
         params.encode(None, &mut p);
         let conn = quic::ClientConnection::new(config, version, server_name, p)
             .map_err(|e| tls_error(None, e))?;
@@ -254,7 +283,7 @@ impl Handshake {
         version: quic::Version,
         params: &TransportParams,
     ) -> Result<Handshake, Error> {
-        let mut p = Vec::new();
+        let mut p = Vec::with_capacity(PARAMS);
         params.encode(None, &mut p);
         let conn =
             quic::ServerConnection::new(config, version, p).map_err(|e| tls_error(None, e))?;
@@ -270,6 +299,7 @@ impl Handshake {
             tls: Some(Box::new(Tls {
                 conn,
                 write_space: SpaceId::Initial,
+                read_space: SpaceId::Initial,
                 recv: Default::default(),
                 send: Default::default(),
                 events: VecDeque::new(),
@@ -290,6 +320,12 @@ impl Handshake {
     /// message to send after its Finished (RFC 9001, sections 4.4 and 6).
     /// A client keeps its own, for the tickets it gets.
     pub fn settle(&mut self) {
+        if let Some(tls) = self.tls.as_mut().filter(|_| self.complete) {
+            if tls.events.is_empty() {
+                // Room for four of them, with their keys, is a kilobyte.
+                tls.events = VecDeque::new();
+            }
+        }
         let over = self.is_server
             && self.complete
             && self.tls.as_ref().is_some_and(|tls| {
@@ -305,6 +341,42 @@ impl Handshake {
         }
     }
 
+    /// A server's handshake that is over ([`Handshake::settled`]), for
+    /// [`Handshake::pack`] to fill in.
+    pub fn over() -> Handshake {
+        Handshake {
+            tls: None,
+            is_server: true,
+            complete: true,
+            alpn: None,
+            #[cfg(test)]
+            group: None,
+        }
+    }
+
+    /// The most bytes [`Handshake::pack`] writes beyond a number.
+    pub fn packed(&self) -> usize {
+        self.alpn.as_ref().map_or(0, |a| a.len())
+    }
+
+    /// The handshake of a connection at rest: of a server, over.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Handshake {
+            tls: _,
+            is_server: _,
+            complete: _,
+            alpn,
+            #[cfg(test)]
+                group: _,
+        } = self;
+        // No protocol, or its length and one more.
+        let mut len = alpn.as_ref().map_or(0, |a| a.len() + 1);
+        p.count(&mut len);
+        if len > 0 {
+            p.raw(alpn.get_or_insert_with(|| vec![0; len - 1].into()));
+        }
+    }
+
     /// CRYPTO data received in `space`.
     pub fn on_crypto(&mut self, space: SpaceId, offset: u64, data: &[u8]) -> Result<(), Error> {
         let Some(tls) = &mut self.tls else {
@@ -317,6 +389,16 @@ impl Handshake {
             });
         };
         let r = &mut tls.recv[index(space)];
+        if index(space) < index(tls.read_space) && offset + data.len() as u64 > r.read_offset() {
+            return Err(old_level());
+        }
+        // In order and with nothing held, as nearly always: rustls reads it
+        // where it is. A datagram is shorter than the buffer.
+        if data.len() as u64 <= CRYPTO_BUFFER {
+            if let Some(next) = r.pass(offset, data) {
+                return self.read(space, next);
+            }
+        }
         let limit = r.read_offset() + CRYPTO_BUFFER;
         r.insert(offset, data, limit).map_err(|e| Error {
             code: code::CRYPTO_BUFFER_EXCEEDED,
@@ -326,26 +408,38 @@ impl Handshake {
             }
             .into(),
         })?;
-        let mut result = Ok(());
-        let mut refused = None;
-        let conn = &mut tls.conn;
-        let hello = &mut tls.hello;
-        let first = space == SpaceId::Initial;
-        r.read(|piece| {
-            if result.is_ok() && refused.is_none() {
-                if first {
-                    if let Err(e) = check_hello(hello, piece) {
-                        refused = Some(e);
-                        return;
-                    }
-                }
-                result = conn.read_hs(piece);
+        while let Some(tls) = &mut self.tls {
+            let r = &mut tls.recv[index(space)];
+            if index(space) < index(tls.read_space) && r.received_end() > r.read_offset() {
+                // Something further on came before the message that ended
+                // the level.
+                return Err(old_level());
             }
-        });
-        if let Some(e) = refused {
-            return Err(e);
+            // All of it in one call, or rustls does not see that more came
+            // behind the message that ends the level, and takes it.
+            let Some(piece) = r.read_bytes() else {
+                break;
+            };
+            self.read(space, &piece)?;
         }
-        if let Err(e) = result {
+        Ok(())
+    }
+
+    /// Hands rustls what came next in `space`, and takes what comes of it.
+    fn read(&mut self, space: SpaceId, piece: &[u8]) -> Result<(), Error> {
+        let Some(tls) = &mut self.tls else {
+            return Ok(());
+        };
+        if space == SpaceId::Initial {
+            check_hello(&mut tls.hello, piece)?;
+        }
+        if let Err(e) = tls.conn.read_hs(piece) {
+            if !tls.conn.is_handshaking() && forbidden_by_quic(&e) {
+                return Err(Error {
+                    code: code::PROTOCOL_VIOLATION,
+                    reason: e.to_string(),
+                });
+            }
             return Err(tls_error(tls.conn.alert().map(u8::from), e));
         }
         self.drain();
@@ -361,27 +455,47 @@ impl Handshake {
         loop {
             let mut buf = Vec::new();
             let change = tls.conn.write_hs(&mut buf);
-            tls.send[index(tls.write_space)].push(&buf);
+            tls.send[index(tls.write_space)].push(buf);
             match change {
                 Some(KeyChange::Handshake { keys }) => {
                     tls.write_space = SpaceId::Handshake;
+                    tls.read_space = SpaceId::Handshake;
+                    keys::forget_made();
                     tls.events.push_back(Event::HandshakeKeys(keys));
                 }
                 Some(KeyChange::OneRtt { keys, next }) => {
                     tls.write_space = SpaceId::Data;
-                    tls.events.push_back(Event::OneRttKeys { keys, next });
+                    // Only a server's connection rests ([`super::conn`]).
+                    let raw = match self.is_server {
+                        true => Raw::of(tls.conn.negotiated_cipher_suite(), &keys),
+                        false => {
+                            keys::forget_made();
+                            None
+                        }
+                    };
+                    tls.events.push_back(Event::OneRttKeys { keys, next, raw });
                 }
                 None => break,
             }
         }
         if !self.complete && !tls.conn.is_handshaking() {
             self.complete = true;
+            tls.read_space = SpaceId::Data;
             tls.events.push_back(Event::Complete);
         }
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
         self.tls.as_mut()?.events.pop_front()
+    }
+
+    /// The keys of `space` are gone: nothing in it is sent again. A client
+    /// keeps its handshake for as long as the connection lives, but not what
+    /// it sent in it.
+    pub fn discard(&mut self, space: SpaceId) {
+        if let Some(tls) = &mut self.tls {
+            tls.send[index(space)].forget();
+        }
     }
 
     /// The outgoing CRYPTO stream of `space`; `None` once all of them are
@@ -422,9 +536,18 @@ impl Handshake {
     }
 
     /// Whether the TLS connection is gone ([`Handshake::settle`]).
-    #[cfg(test)]
     pub(crate) fn settled(&self) -> bool {
         self.tls.is_none()
+    }
+
+    /// The room kept for the CRYPTO data sent in each space, in bytes, and
+    /// for events.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> ([usize; 3], usize) {
+        self.tls.as_ref().map_or(([0; 3], 0), |tls| {
+            let sent = tls.send.each_ref().map(|s| s.data.capacity());
+            (sent, tls.events.capacity())
+        })
     }
 
     /// The peer's transport parameters, once rustls has them (and before
@@ -462,8 +585,26 @@ impl Handshake {
     /// 0-RTT keys, when rustls has them (a client resuming with early data,
     /// a server that accepted it).
     pub fn zero_rtt_keys(&self) -> Option<DirectionalKeys> {
-        self.tls.as_ref()?.conn.zero_rtt_keys()
+        let keys = self.tls.as_ref()?.conn.zero_rtt_keys();
+        keys::forget_made();
+        keys
     }
+}
+
+/// What TLS allows after the handshake and QUIC makes a PROTOCOL_VIOLATION
+/// rather than an alert: a request for the client's certificate (RFC 9001,
+/// 4.4), and a ticket with a limit on early data other than 0xffffffff
+/// (4.6.1).
+fn forbidden_by_quic(e: &rustls::Error) -> bool {
+    use rustls::{Error, HandshakeType, PeerMisbehaved};
+    matches!(
+        e,
+        Error::PeerMisbehaved(PeerMisbehaved::InvalidMaxEarlyDataSize)
+            | Error::InappropriateHandshakeMessage {
+                got_type: HandshakeType::CertificateRequest,
+                ..
+            }
+    )
 }
 
 fn tls_error(alert: Option<u8>, e: rustls::Error) -> Error {
@@ -480,8 +621,45 @@ pub(crate) mod tests {
     use super::*;
     use crate::native::cid::ConnectionId;
 
+    /// Data that goes again before it counts as lost is in two packets
+    /// (`Connection::crypto_again`): whichever is heard of first, what
+    /// arrived does not go again.
+    #[test]
+    fn acknowledged_crypto_data_does_not_go_again() {
+        let sent = || {
+            let mut s = CryptoSend::default();
+            s.push(vec![7; 100]);
+            assert_eq!(s.next_piece(100).map(|p| p.0), Some(0));
+            s
+        };
+        let next = |s: &mut CryptoSend| s.next_piece(100).map(|(at, d)| (at, d.len()));
+        // The first copy is acknowledged before the second went.
+        let mut s = sent();
+        s.on_lost(0..100);
+        s.on_acked(0..60);
+        assert_eq!(next(&mut s), Some((60, 40)));
+        assert!(!s.has_data());
+        // The first copy is lost after the second arrived.
+        let mut s = sent();
+        s.on_acked(0..40);
+        s.on_acked(70..80);
+        s.on_lost(20..90);
+        assert_eq!(next(&mut s), Some((40, 30)));
+        assert_eq!(next(&mut s), Some((80, 10)));
+        assert!(!s.has_data());
+    }
+
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        with_our_keys(rustls::crypto::ring::default_provider())
+    }
+
+    /// `provider` with the suites whose keys can be put away, as in the
+    /// configurations giong-quic builds for this engine.
+    fn with_our_keys(
+        mut provider: rustls::crypto::CryptoProvider,
+    ) -> Arc<rustls::crypto::CryptoProvider> {
+        provider.cipher_suites = keys::suites(provider.cipher_suites);
+        Arc::new(provider)
     }
 
     pub(crate) fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
@@ -496,7 +674,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn post_quantum_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(crate::pq::post_quantum(
+        with_our_keys(crate::pq::post_quantum(
             rustls::crypto::ring::default_provider(),
         ))
     }
@@ -544,7 +722,7 @@ pub(crate) mod tests {
         for space in [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data] {
             let mut pieces = Vec::new();
             while let Some(p) = from.crypto_send(space).unwrap().next_piece(mtu) {
-                pieces.push(p);
+                pieces.push((p.0, p.1.to_vec()));
             }
             if reverse {
                 pieces.reverse();
@@ -621,7 +799,10 @@ pub(crate) mod tests {
         server.settle();
         assert!(!server.settled(), "with tickets to send");
         let mut sent = Vec::new();
-        let tickets = |s: &mut Handshake| s.crypto_send(SpaceId::Data).unwrap().next_piece(1200);
+        let tickets = |s: &mut Handshake| {
+            let piece = s.crypto_send(SpaceId::Data).unwrap().next_piece(1200);
+            piece.map(|(at, data)| (at, data.to_vec()))
+        };
         while let Some((at, data)) = tickets(&mut server) {
             client.on_crypto(SpaceId::Data, at, &data).unwrap();
             sent.push(at..at + data.len() as u64);
@@ -677,6 +858,78 @@ pub(crate) mod tests {
         assert_eq!(e.code, code::TRANSPORT_PARAMETER_ERROR);
     }
 
+    /// RFC 9001, 4.1.3: what comes at a level the handshake has left is
+    /// refused, also when it came before the message that ended the level.
+    /// Anyone who sees a client's first packet can write Initial packets.
+    #[test]
+    fn a_message_behind_the_last_of_its_level_is_refused() {
+        /// The next bytes of `from` in `space`, whole.
+        fn next(from: &mut Handshake, space: SpaceId) -> Vec<u8> {
+            from.crypto_send(space)
+                .unwrap()
+                .next_piece(1 << 16)
+                .unwrap()
+                .1
+                .to_vec()
+        }
+        /// How the message behind arrives.
+        #[derive(Clone, Copy, Debug)]
+        enum More {
+            InOneFrame,
+            First,
+            FirstAndAfterAGap,
+        }
+        let refused = |to: &mut Handshake, space, message: &[u8], how: More| {
+            // An EncryptedExtensions without extensions.
+            let more = [8, 0, 0, 2, 0, 0];
+            let end = message.len() as u64;
+            let got = match how {
+                More::InOneFrame => to.on_crypto(space, 0, &[message, &more].concat()),
+                More::First => {
+                    to.on_crypto(space, end, &more).unwrap();
+                    to.on_crypto(space, 0, message)
+                }
+                More::FirstAndAfterAGap => {
+                    to.on_crypto(space, end + 1, &more[1..]).unwrap();
+                    to.on_crypto(space, 0, message)
+                }
+            };
+            got.unwrap_err().code
+        };
+        for (how, code) in [
+            (More::InOneFrame, code::CRYPTO_ERROR + UNEXPECTED_MESSAGE),
+            (More::First, code::CRYPTO_ERROR + UNEXPECTED_MESSAGE),
+            (More::FirstAndAfterAGap, code::PROTOCOL_VIOLATION),
+        ] {
+            let ends = || {
+                let (sc, cc) = configs();
+                let name = "localhost".try_into().unwrap();
+                let v1 = quic::Version::V1;
+                let client = Handshake::client(cc, v1, name, &params(false)).unwrap();
+                let server = Handshake::server(sc, v1, &params(true)).unwrap();
+                (client, server)
+            };
+            // Behind the ClientHello.
+            let (mut client, mut server) = ends();
+            let hello = next(&mut client, SpaceId::Initial);
+            let got = refused(&mut server, SpaceId::Initial, &hello, how);
+            assert_eq!(got, code, "ClientHello, {how:?}");
+            // Behind the ServerHello.
+            let (mut client, mut server) = ends();
+            pump(&mut client, &mut server, 1200, false);
+            let hello = next(&mut server, SpaceId::Initial);
+            let got = refused(&mut client, SpaceId::Initial, &hello, how);
+            assert_eq!(got, code, "ServerHello, {how:?}");
+            // Behind the client's Finished.
+            let (mut client, mut server) = ends();
+            pump(&mut client, &mut server, 1200, false);
+            pump(&mut server, &mut client, 1200, false);
+            let finished = next(&mut client, SpaceId::Handshake);
+            let got = refused(&mut server, SpaceId::Handshake, &finished, how);
+            assert_eq!(got, code, "Finished, {how:?}");
+        }
+    }
+
     #[test]
     fn a_client_hello_with_only_draft_parameters_is_refused() {
         for mtu in [1200, 100] {
@@ -696,7 +949,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .next_piece(mtu)
             {
-                pieces.push(p);
+                pieces.push((p.0, p.1.to_vec()));
             }
             assert!(pieces.len() > 1 || mtu == 1200);
             let e = pieces
@@ -710,8 +963,11 @@ pub(crate) mod tests {
     #[test]
     fn lost_crypto_data_goes_again() {
         let mut s = CryptoSend::default();
-        s.push(&[7; 3000]);
-        let (a, d1) = s.next_piece(1000).unwrap();
+        let sent: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        s.push(sent[..700].to_vec());
+        s.push(sent[700..].to_vec());
+        let (a, d) = s.next_piece(1000).unwrap();
+        assert_eq!(d, &sent[..1000]);
         let (b, _) = s.next_piece(1000).unwrap();
         let (c, _) = s.next_piece(1000).unwrap();
         assert_eq!((a, b, c), (0, 1000, 2000));
@@ -721,11 +977,57 @@ pub(crate) mod tests {
         s.on_lost(1000..2000); // acknowledged meanwhile: not resent
         let (again, d) = s.next_piece(600).unwrap();
         assert_eq!((again, d.len()), (0, 600));
-        assert_eq!(d, d1[..600]);
+        assert_eq!(d, &sent[..600]);
         assert_eq!(s.next_piece(600).unwrap().0, 600);
         assert_eq!(s.next_piece(600), None);
         s.on_acked(0..1000);
         s.on_acked(2000..3000);
         assert_eq!((s.base, s.data.len()), (3000, 0));
+    }
+
+    /// The keys of a space go with what was sent in it: nothing of it is
+    /// held, or sent again when it is told lost or arrived after all.
+    #[test]
+    fn a_space_left_keeps_no_crypto_data() {
+        let mut s = CryptoSend::default();
+        s.push(vec![7; 3000]);
+        s.next_piece(1000).unwrap();
+        s.next_piece(1000).unwrap();
+        s.forget();
+        assert_eq!((s.has_data(), s.data.capacity()), (false, 0));
+        s.on_acked(0..1000);
+        s.on_lost(1000..2000);
+        assert!(!s.has_data() && s.all_acked());
+        assert_eq!(s.next_piece(1200), None);
+    }
+
+    /// Pieces in order go to rustls from the packet they came in; one out of
+    /// order waits for those before it, and brings them all.
+    #[test]
+    fn crypto_data_in_order_is_not_held() {
+        let (sc, cc) = post_quantum_configs();
+        let name = || "localhost".try_into().unwrap();
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let v1 = quic::Version::V1;
+            let mut client = Handshake::client(cc.clone(), v1, name(), &params(false)).unwrap();
+            let mut server = Handshake::server(sc.clone(), v1, &params(true)).unwrap();
+            let send = client.crypto_send(SpaceId::Initial).unwrap();
+            let mut pieces = Vec::new();
+            while let Some((at, data)) = send.next_piece(500) {
+                pieces.push((at, data.to_vec()));
+            }
+            for i in order.into_iter().chain(3..pieces.len()) {
+                let (at, data) = &pieces[i];
+                server.on_crypto(SpaceId::Initial, *at, data).unwrap();
+                if order[0] == 0 {
+                    let recv = &server.tls.as_ref().unwrap().recv[0];
+                    assert_eq!(recv.read_offset(), at + data.len() as u64);
+                    assert_eq!(recv.stored_at(), 0, "copied, not passed on");
+                }
+                // A copy that brings nothing new.
+                server.on_crypto(SpaceId::Initial, *at, data).unwrap();
+            }
+            assert_eq!(events(&mut server), ["HandshakeKeys", "OneRttKeys"]);
+        }
     }
 }

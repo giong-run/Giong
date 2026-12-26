@@ -18,7 +18,11 @@ pub mod endpoint;
 pub mod frame;
 pub mod hello;
 #[cfg(feature = "unstable-native-quic")]
+pub mod keys;
+#[cfg(feature = "unstable-native-quic")]
 pub mod mtu;
+#[cfg(feature = "unstable-native-quic")]
+pub mod pack;
 pub mod packet;
 #[cfg(feature = "unstable-native-quic")]
 pub mod params;
@@ -37,5 +41,21 @@ pub mod token;
 pub mod varint;
 pub(crate) mod waiting;
 
+/// Random bytes of the system's, for connection IDs, tokens and the like.
+fn random<const N: usize>() -> [u8; N] {
+    use ring::rand::SecureRandom;
+    let mut b = [0; N];
+    #[cfg(all(test, feature = "unstable-native-quic"))]
+    if torture::seeded(&mut b) {
+        return b;
+    }
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("the system's random source");
+    b
+}
+
 #[cfg(all(test, feature = "unstable-native-quic"))]
 mod interop;
+#[cfg(all(test, feature = "unstable-native-quic"))]
+mod torture;

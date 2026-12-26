@@ -401,7 +401,14 @@ impl TransportParams {
             }
             id::INITIAL_SOURCE_CONNECTION_ID => self.initial_scid = Some(cid(v)?),
             id::RETRY_SOURCE_CONNECTION_ID => self.retry_scid = Some(cid(v)?),
-            id::VERSION_INFORMATION => self.version_information = Some(versions(v)?),
+            id::VERSION_INFORMATION => {
+                let info = versions(v)?;
+                // A client's own choice is one it offers (RFC 9368, 4).
+                if from == Side::Client && !info.available.contains(&info.chosen) {
+                    return Err(Malformed::Value);
+                }
+                self.version_information = Some(info);
+            }
             id::MAX_DATAGRAM_FRAME_SIZE => self.max_datagram_frame_size = Some(int(v)?),
             id::GREASE_QUIC_BIT => self.grease_quic_bit = flag(v)?,
             id::MIN_ACK_DELAY => {
@@ -727,6 +734,11 @@ mod tests {
             refused(&client(&[0x11, 8, 0, 0, 0, 1, 0, 0, 0, 0]), c),
             (0x11, Value)
         );
+        // And a client that chose what it does not offer; a server may.
+        let unoffered = client(&[0x11, 8, 0, 0, 0, 1, 0, 0, 0, 2]);
+        assert_eq!(refused(&unoffered, c), (0x11, Value));
+        let offered = client(&[0x11, 8, 0, 0, 0, 1, 0, 0, 0, 1]);
+        assert!(TransportParams::decode(&offered, c).is_ok());
         assert_eq!(refused(&client(&[0x11, 3, 0, 0, 1]), c), (0x11, Length));
         assert_eq!(refused(&client(&[0x11, 0]), c), (0x11, Length));
         // grease_quic_bit is a flag.

@@ -476,20 +476,26 @@ jobs:
           scripts/ci-net.sh fetch https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64 \
             c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 h3spec
           chmod +x h3spec
-      - run: cargo build --release -p giong-http --features http3 --example h3
+      # Once on each QUIC engine: quinn-proto's and giong's own.
+      - run: cargo build --release -p giong-http --features http3,giong-quic/unstable-native-quic --example h3
       # 0-RTT on, so h3spec's 0-RTT case runs too. A case h3spec cannot
       # run is reported "pending" with exit status 0: that fails the job,
       # the same as a failure, so no case goes quietly unchecked.
       - name: Run h3spec
         run: |
           set -o pipefail
-          GIONG_EARLY_DATA=1 target/release/examples/h3 127.0.0.1:8443 &
-          sleep 2
-          ./h3spec --no-validate --timeout 5000 127.0.0.1 8443 | tee h3spec.log
-          if grep -q pending h3spec.log; then
-            echo "::error::h3spec left a case pending (not run)"
-            exit 1
-          fi
+          port=8443
+          for engine in quinn native; do
+            echo "== $engine"
+            GIONG_QUIC_ENGINE=$engine GIONG_EARLY_DATA=1 target/release/examples/h3 127.0.0.1:$port &
+            sleep 2
+            ./h3spec --no-validate --timeout 5000 127.0.0.1 $port | tee h3spec.log
+            if grep -q pending h3spec.log; then
+              echo "::error::h3spec left a case pending (not run) on $engine"
+              exit 1
+            fi
+            port=$((port + 1))
+          done
 
   # `giong-gateway epp` against what it is deployed beside, not against
   # giong's own gRPC client and a stand-in API. Behind a real Envoy
@@ -545,10 +551,12 @@ jobs:
           scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/aioquic/bin/pip" install -q \
             --require-hashes --only-binary=:all: -r scripts/interop/requirements.txt
       - run: >
-          cargo build --release -p giong-http --features http3,client
+          cargo build --release -p giong-http --features http3,client,giong-quic/unstable-native-quic
           --example h3 --example h3_get
       - name: Run the interop checks
         run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome scripts/h3-interop.sh
+      - name: Run them on the native QUIC engine
+        run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome GIONG_QUIC_ENGINE=native scripts/h3-interop.sh
 
   # The database crates against the other server versions they support; the
   # jobs above use the runner's PostgreSQL 16, MySQL 8.0 and Ubuntu's Redis
@@ -1358,6 +1366,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # As in the `test` job: every runtime of the tests gets io_uring.
       - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && cargo test --all-features
+      # The tests of the public API again on the native engine.
+      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && GIONG_QUIC_ENGINE=native cargo test --all-features --tests
 
   # musl, the C library of Alpine and of static Linux binaries: what differs
   # from glibc is only seen by building for it (recvmmsg takes an unsigned

@@ -33,7 +33,8 @@ pub fn transport() -> quinn_proto::TransportConfig {
     t
 }
 
-pub fn server_config() -> quinn_proto::ServerConfig {
+/// The TLS side of [`server_config`].
+pub fn server_tls() -> rustls::ServerConfig {
     let (certs, key) = certificate();
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -45,14 +46,18 @@ pub fn server_config() -> quinn_proto::ServerConfig {
     .unwrap();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
-    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    tls
+}
+
+pub fn server_config() -> quinn_proto::ServerConfig {
+    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(server_tls()).unwrap();
     let mut cfg = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
     cfg.transport_config(Arc::new(transport()));
     cfg
 }
 
 /// The client accepts any certificate: this is a benchmark on loopback.
-pub fn client_config() -> quinn::ClientConfig {
+pub fn client_tls() -> rustls::ClientConfig {
     #[derive(Debug)]
     struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
     impl rustls::client::danger::ServerCertVerifier for AnyCert {
@@ -104,7 +109,11 @@ pub fn client_config() -> quinn::ClientConfig {
         .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    tls
+}
+
+pub fn client_config() -> quinn::ClientConfig {
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls()).unwrap();
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(Arc::new(transport()));
     cfg

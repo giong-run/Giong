@@ -632,8 +632,12 @@ fn status_of(response: &[u8]) -> Option<u16> {
 
 /// An encoder stream that sets the table's capacity to 4,096 bytes and
 /// inserts one entry of exactly that size (32, a name of 11 and a value
-/// of 4,053 bytes): the largest field one byte can name.
-async fn accordion_entry(conn: &quinn::Connection) -> quinn::SendStream {
+/// of 4,053 bytes): the largest field one byte can name. The server has the
+/// entry when this returns: sections that name it before that wait for it,
+/// and more of them than the server lets wait close the connection, which
+/// is what a lost packet of this stream did. With it come the server's
+/// streams, open for as long as they are held.
+async fn accordion_entry(conn: &quinn::Connection) -> (quinn::SendStream, Vec<quinn::RecvStream>) {
     let mut encoder = conn.open_uni().await.unwrap();
     let mut out = vec![0x02];
     qint(&mut out, 0x20, 5, 4096);
@@ -642,7 +646,26 @@ async fn accordion_entry(conn: &quinn::Connection) -> quinn::SendStream {
     qint(&mut out, 0, 7, 4053);
     out.extend_from_slice(&[b'a'; 4053]);
     encoder.write_all(&out).await.unwrap();
-    encoder
+    let mut streams = Vec::new();
+    let increment = async {
+        loop {
+            let mut stream = conn.accept_uni().await.unwrap();
+            let mut byte = [0];
+            stream.read_exact(&mut byte).await.unwrap();
+            let decoder = byte == [0x03];
+            if decoder {
+                stream.read_exact(&mut byte).await.unwrap();
+            }
+            streams.push(stream);
+            if decoder {
+                return byte;
+            }
+        }
+    };
+    let increment = tokio::time::timeout(Duration::from_secs(20), increment).await;
+    // Insert Count Increment, 1 (RFC 9204, 4.4.3).
+    assert_eq!(increment, Ok([0x01]), "the server takes the entry");
+    (encoder, streams)
 }
 
 /// QPACK "header accordions" (FoxIO, October 2026; CVE-2025-64702 in
@@ -788,4 +811,76 @@ fn accordions_just_under_the_head_limit() {
     target
         .meter
         .cpu_within(&mark, 500 * MS, "accordions under the limit");
+}
+
+/// Streams opened and reset before the server takes any: the client gives
+/// no unidirectional stream, so `serve_h3` waits for its control stream (up
+/// to `write_timeout`) and takes no request stream meanwhile. They count
+/// against `max_streams` until it does.
+#[test]
+fn streams_reset_before_the_server_takes_them() {
+    let target = H3Target::start(Server::new());
+    let mark = target.meter.start();
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    let start = std::time::Instant::now();
+    target.attack(transport, |conn| async move {
+        while count.load(Ordering::SeqCst) < 100_000 && start.elapsed().as_secs() < 25 {
+            let open = tokio::time::timeout(Duration::from_millis(500), conn.open_bi());
+            let Ok(Ok((mut send, mut recv))) = open.await else {
+                break;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = send.reset(1u32.into());
+            let _ = recv.stop(1u32.into());
+        }
+    });
+    let opened = opened.load(Ordering::SeqCst);
+    target.meter.heap_within(&mark, MIB, "h3 streams not taken");
+    assert!(opened <= 100, "{opened} streams opened, none taken");
+}
+
+/// Downloads the client does not read use up its connection's window and
+/// the server's send buffer; once it cancels them, a response that waited
+/// for room goes out at once.
+#[test]
+fn cancelled_downloads_let_the_next_response_go() {
+    let target = H3Target::start(Server::new().write_timeout(Duration::from_secs(5)));
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window((6u32 << 20).into());
+    transport.receive_window((15u32 << 20).into());
+    let took = Arc::new(std::sync::Mutex::new(None));
+    let result = took.clone();
+    target.attack(transport, |conn| async move {
+        let _control = control(&conn).await;
+        let mut paused = Vec::new();
+        // 15 MiB go to the client and 8 MiB fill QUIC's send buffer; what
+        // is left (680 kB) is under the budget past which no handler runs.
+        for _ in 0..4 {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let get = headers_frame("GET", "/bytes?n=6200000");
+            send.write_all(&get).await.unwrap();
+            send.finish().unwrap();
+            paused.push((send, recv));
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let get = headers_frame("GET", "/bytes?n=10");
+        send.write_all(&get).await.unwrap();
+        send.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let start = std::time::Instant::now();
+        for (_, recv) in &mut paused {
+            let _ = recv.stop(0x010c_u32.into());
+        }
+        let read = tokio::time::timeout(Duration::from_secs(20), recv.read_to_end(1 << 20)).await;
+        *result.lock().unwrap() = Some((start.elapsed(), matches!(read, Ok(Ok(_)))));
+    });
+    let (took, ok) = took.lock().unwrap().unwrap();
+    assert!(
+        ok && took < Duration::from_secs(2),
+        "the response came {took:?} after the others were cancelled (whole: {ok})"
+    );
 }

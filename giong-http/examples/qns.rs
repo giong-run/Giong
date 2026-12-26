@@ -60,7 +60,7 @@ fn case(name: &str) -> Option<Case> {
         | "amplificationlimit" | "transferloss" | "transfercorruption" | "blackhole"
         | "goodput" | "crosstraffic" => c.small_windows = name == "transfer",
         // The key update itself: `GIONG_QUIC_KEY_UPDATE_AFTER`, from
-        // `run_endpoint.sh`.
+        // `run_endpoint.sh`, in a build with `--cfg giong_quic_interop`.
         "keyupdate" => {}
         "chacha20" => c.chacha = true,
         "http3" => c.h3 = true,

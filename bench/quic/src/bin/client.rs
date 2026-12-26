@@ -16,6 +16,9 @@ fn main() {
     let warmup: f64 = arg("warmup", 2.0);
     let secs: f64 = arg("secs", 5.0);
     let threads: usize = arg("threads", 3);
+    // This many requests and no more, however long they take, in place of
+    // `--warmup` and `--secs`: for a server under callgrind.
+    let total: u64 = arg("total", 0);
     let server_pid: u32 = arg("server-pid", 0);
     // The server runs on another machine: read its CPU time over ssh.
     let server_ssh: String = arg("server-ssh", String::new());
@@ -34,7 +37,8 @@ fn main() {
             ep.set_default_client_config(bench_quic::client_config());
             endpoints.push(ep);
         }
-        let phase = Arc::new(AtomicU8::new(0));
+        let phase = Arc::new(AtomicU8::new(u8::from(total > 0)));
+        let started = Arc::new(AtomicU64::new(0));
         let reqs = Arc::new(AtomicU64::new(0));
         let bytes = Arc::new(AtomicU64::new(0));
         let errors = Arc::new(AtomicU64::new(0));
@@ -52,11 +56,12 @@ fn main() {
                 let conn = conn.clone();
                 let (phase, reqs, bytes, errors, lat) =
                     (phase.clone(), reqs.clone(), bytes.clone(), errors.clone(), lat.clone());
+                let started = started.clone();
                 tasks.push(tokio::spawn(async move {
                     let mut mine = Vec::new();
                     loop {
                         let p = phase.load(Relaxed);
-                        if p == 2 {
+                        if p == 2 || total > 0 && started.fetch_add(1, Relaxed) >= total {
                             break;
                         }
                         let t0 = Instant::now();
@@ -88,7 +93,9 @@ fn main() {
                 }));
             }
         }
-        tokio::time::sleep(Duration::from_secs_f64(warmup)).await;
+        if total == 0 {
+            tokio::time::sleep(Duration::from_secs_f64(warmup)).await;
+        }
         let cpu0 = bench_quic::cpu_ticks_on(ssh.as_deref(), server_pid);
         let me0 = bench_quic::cpu_ticks(std::process::id());
         // What the server sent the client, counted over the window: its
@@ -99,10 +106,17 @@ fn main() {
                 (d + s.udp_rx.datagrams, a + s.frame_rx.acks)
             })
         };
-        let rx0 = seen(&held);
+        // All of it with `--total`: the handshakes' few are in it.
+        let rx0 = if total > 0 { (0, 0) } else { seen(&held) };
         let t0 = Instant::now();
         phase.store(1, Relaxed);
-        tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+        if total > 0 {
+            for t in tasks.drain(..) {
+                t.await.unwrap();
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+        }
         phase.store(2, Relaxed);
         let el = t0.elapsed().as_secs_f64();
         let cpu1 = bench_quic::cpu_ticks_on(ssh.as_deref(), server_pid);
