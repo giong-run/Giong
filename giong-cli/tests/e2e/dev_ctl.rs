@@ -3060,12 +3060,22 @@ fn main() {
 }
 "##;
 
+/// The answer to `GET path`, once the service has closed the connection.
+fn answer_of(port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
 /// A handler's error is a `500` whose cause only the service's log has:
 /// `giong dev status` right after the request holds it, with the request.
 ///
-/// "Right after" is counted, not timed: a runner that a busy machine holds
-/// back can miss some of the requests, but one that writes what it reads only at
-/// its next look at the files (every 250 ms) misses six of seven.
+/// It takes three things, each asked for in a way that a busy machine, which
+/// only ever makes something later, cannot fail: the runner writes an error as
+/// it reads it, `status` waits for the line, and so the two meet.
 #[test]
 fn status_has_the_cause_of_a_500_right_after_the_request() {
     if !has_command("dev") || !toolchain("status_has_the_cause_of_a_500_right_after_the_request") {
@@ -3084,30 +3094,68 @@ fn status_has_the_cause_of_a_500_right_after_the_request() {
         status(&dir, port)["data"]["recent_errors"],
         giong_json::json!([])
     );
-    let mut at_once = 0;
-    let mut last = giong_json::Value::Null;
+
+    // A runner that writes the errors only at its look at the files, every
+    // 250 ms, never writes two of them closer together than that.
+    let until = Instant::now() + Duration::from_secs(120);
+    let written = |path: &str| loop {
+        // The time and the text of one file: each write makes a new one.
+        let read = std::fs::File::open(dir.join(".giong/dev.json")).and_then(|mut f| {
+            let mut text = String::new();
+            f.read_to_string(&mut text)?;
+            Ok((f.metadata()?.modified()?, text))
+        });
+        match read {
+            Ok((at, text)) if text.contains(&format!("\"{path}\"")) => break at,
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+        assert!(Instant::now() < until, "{path} does not come to dev.json");
+    };
+    let mut before = None;
+    let mut closest = Duration::MAX;
     for n in 0..60 {
-        let path = format!("/broken/{n}");
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
-            .unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
+        let path = format!("/broken/a{n}");
+        let out = answer_of(port, &path);
         assert!(out.starts_with("HTTP/1.1 500"), "{out}");
-        last = status(&dir, port);
-        let errors = last["data"]["recent_errors"].as_array().unwrap();
-        at_once += usize::from(errors.iter().any(|e| e["path"] == path.as_str()));
-        if at_once == 20 {
+        let at = written(&path);
+        if let Some(gap) = before.and_then(|b| at.duration_since(b).ok()) {
+            closest = closest.min(gap);
+        }
+        before = Some(at);
+        if closest < Duration::from_millis(200) {
             break;
         }
     }
-    assert_eq!(
-        at_once, 20,
-        "status missed most requests that had just failed; the last one: {last:#}"
+    assert!(
+        closest < Duration::from_millis(200),
+        "the runner keeps an error for its next look at the files: {closest:?} at best"
+    );
+
+    let mut last = giong_json::Value::Null;
+    let mut shortest = Duration::MAX;
+    let at_once = (0..60).any(|n| {
+        let path = format!("/broken/b{n}");
+        let out = answer_of(port, &path);
+        assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+        let asked = Instant::now();
+        last = status(&dir, port);
+        shortest = shortest.min(asked.elapsed());
+        let errors = last["data"]["recent_errors"].as_array().unwrap();
+        errors.iter().any(|e| e["path"] == path.as_str())
+    });
+    assert!(
+        at_once,
+        "status missed 60 requests that had just failed; the last one: {last:#}"
+    );
+    // The line comes 12 ms after the answer, and the runner passes on what it
+    // read every 25 ms.
+    assert!(
+        shortest >= Duration::from_millis(12 + 25),
+        "status did not wait for the line: {shortest:?}"
     );
     let errors = last["data"]["recent_errors"].as_array().unwrap();
     assert!(errors.len() <= 5, "{last:#}");
-    let e = errors.last().expect("counted above");
+    let e = errors.last().expect("found above");
     assert_eq!(e["kind"], "error", "{last:#}");
     assert_eq!(e["message"], "no such column: nme", "{last:#}");
     assert_eq!(e["method"], "GET", "{last:#}");
