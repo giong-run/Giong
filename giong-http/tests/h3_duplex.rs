@@ -165,9 +165,11 @@ fn serve(app: App) -> (String, Client) {
     .unwrap();
     let addr: SocketAddr = endpoint.local_addr().unwrap();
     giong::spawn(async move { Server::new().serve_h3(endpoint, app).await });
+    // ThreadSanitizer makes everything about ten times slower.
+    let limit = Duration::from_secs(if cfg!(giong_tsan) { 100 } else { 10 });
     let client = Client::builder()
         .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
-        .timeout(Duration::from_secs(10))
+        .timeout(limit)
         .build();
     // An address, not `localhost`: Windows resolves that to ::1 first,
     // where nothing listens, and the client gives each address its share
