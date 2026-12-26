@@ -248,6 +248,36 @@ pub fn read_state(root: &Path) -> Option<Value> {
     giong_json::parse(&text).ok()
 }
 
+/// [`read_state`] for the root that cargo names for the current directory;
+/// `None` when it is not [`crate::service::ours`].
+pub(crate) fn state_here(root: &Path) -> Option<Value> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::service::ours(root, &cwd)
+        .then(|| read_state(root))
+        .flatten()
+}
+
+/// The Cargo project around the current directory, for `giong dev` and its
+/// words, which stop the processes and the containers that its `.giong`
+/// names: refused when it is not [`crate::service::ours`].
+pub(crate) fn project_here() -> Result<Project, Failure> {
+    let project = Project::here()?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if crate::service::ours(&project.root, &cwd) {
+        return Ok(project);
+    }
+    let root = project.root.display();
+    Err(Failure::new(
+        Code::NOT_A_PROJECT,
+        format!("the project here is {root}, as cargo says, and its .giong is another user's"),
+        format!(
+            "in a project that you share with that user, run giong in {root} itself, where not \
+             everyone may write (chmod o-w {root}); else move yours out of {root}, or give it a \
+             [workspace] table in a Cargo.toml of its own"
+        ),
+    ))
+}
+
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
@@ -255,17 +285,11 @@ pub fn read_state(root: &Path) -> Option<Value> {
 /// git worktree kept inside the main checkout must not stop the main one's
 /// runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Code::NOT_A_PROJECT,
-            format!("the current directory cannot be read: {e}"),
-            "run giong from inside a project",
-        )
-    })?;
-    if let Some(dir) = served_above(&cwd) {
-        return Ok(dir);
+    let served = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    match served {
+        Some(dir) => Ok(dir),
+        None => Ok(project_here()?.root),
     }
-    Ok(Project::at(&cwd)?.root)
 }
 
 /// How long after its answer a request that failed is in `dev.json`:
@@ -1241,7 +1265,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
              to keep it running and rebuilding",
         ));
     }
-    let project = Project::here()?;
+    let project = project_here()?;
     let root = project.root.clone();
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);

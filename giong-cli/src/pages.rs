@@ -5111,10 +5111,14 @@ Raised by the `giong` command (giong-cli): commands that work on a project (`dev
 
 There is no `Cargo.toml` in the current directory or any directory above it, so there is no project to work on.
 
+`giong dev` and its words also give it when cargo takes the directory for a part of a project whose `.giong` folder is another user's, as in `/tmp` when somebody left a `Cargo.toml` there. The files in `.giong` name the processes and the containers that `giong dev stop` stops, so giong takes them only from you, from root, or from the owner of the directory the command is said in. In the project's root itself it takes them from any user, unless everyone may write there: who may write in the root may change the project's build script too. This holds on Linux and macOS; on Windows giong does not look at the owner.
+
 ## How to fix it
 
 - Change to the project's directory and run the command again.
 - Start a project with `giong new <name>`.
+- When the message names another user's `.giong` and you share the project with that user: run the command in the project's root. If it fails there too, everyone may write in that directory: end that with `chmod o-w`, and share the project through a group.
+- When the message names another user's `.giong` and the project is not that user's: move it out of the directory the message names, or, when it is in a directory below that one, give its `Cargo.toml` a `[workspace]` table of its own.
 
 [All error codes](README.md)
 "#),

@@ -19,7 +19,8 @@
   may have it. Cargo 1.99 and later turn that off, so every save compiled the whole crate.
   `giong test` does the same where `giong dev` runs or ran, so that each takes what the other
   compiled.
-- **giong-cli**: on Unix `giong dev status`, `logs`, `wait` and `stop` pass over a `.giong` folder
-  above the project that belongs neither to you nor to the owner of the directory you are in. A
-  project outside a git checkout, below a directory where others may write (`/tmp`), took the
-  `giong dev` they had put there for its own.
+- **giong-cli**: on Linux and macOS no `.giong` directory of another user, in `/tmp` for example, is
+  taken for the project's when a command looks for the running `giong dev` above the directory it is
+  said in. When that user left a `Cargo.toml` beside it, so that cargo takes the directory for a part
+  of that project, `giong dev` and its words fail with `GIONG-E5001`. In a project that several users
+  share they work in its root, unless everyone may write there.

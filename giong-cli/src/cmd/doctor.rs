@@ -958,7 +958,7 @@ fn env_checks(settings: &[PathBuf], r: &mut Report) {
 /// Whether this project's own `giong dev` runs and listens on `port`: the
 /// service's port is then taken by the service, as it should be.
 fn own_dev_serves(root: &Path, port: u16) -> bool {
-    let Some(state) = super::devctl::read_state(root) else {
+    let Some(state) = super::devctl::state_here(root) else {
         return false;
     };
     super::dev::is_runner(state["pid"].as_u64(), &state["pid_started"])

@@ -286,7 +286,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         return devctl::background(args, &argv);
     }
-    let project = Project::here()?;
+    let project = devctl::project_here()?;
     let mut dev = Dev::new(project, args)?;
     let result = dev.serve();
     dev.shutdown();

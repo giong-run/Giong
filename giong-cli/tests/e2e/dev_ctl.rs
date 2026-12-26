@@ -972,6 +972,101 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     out.expect_code(0);
 }
 
+/// Outside a checkout the folders above may be anybody's, and whoever leaves
+/// a `.giong` in one can leave a Cargo.toml beside it: cargo then names that
+/// folder as the project, or as the workspace of the package. Its files would
+/// say what `giong dev stop` stops.
+#[cfg(unix)]
+#[test]
+fn a_project_above_with_a_strangers_giong_folder_is_refused() {
+    let name = "a_project_above_with_a_strangers_giong_folder_is_refused";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    let dir = TempDir::new("devctl-stranger");
+    dir.write(
+        "open/.giong/dev.json",
+        "{\"mcp_socket\": \"/nowhere/mcp.sock\"}\n",
+    );
+    dir.write(
+        "open/.giong/processes.json",
+        "{\"processes\": [{\"kind\": \"db\", \"name\": \"giong-mine-postgres-3fa2c1\", \
+         \"engine\": \"docker\"}]}\n",
+    );
+    if let Err(e) = std::os::unix::fs::chown(dir.join("open/.giong"), Some(65534), None) {
+        eprintln!("skipped: only root can give a folder away: {e}");
+        return;
+    }
+    std::fs::create_dir_all(dir.join("open/work")).unwrap();
+    let fake = dir.join("fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let run_in = |at: &str, words: &[&str]| {
+        giong(words.iter().copied())
+            .arg("--json")
+            .dir(dir.join(at))
+            .env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("GIONG_MCP")
+            .env_remove("LISTEN")
+            .timeout(Duration::from_secs(300))
+            .run()
+    };
+    let run = |words: &[&str]| run_in("open/work", words);
+    let refused_in = |at: &str, words: &[&str]| {
+        let out = run_in(at, words);
+        let error = &out.report("dev")["error"];
+        assert_eq!(error["code"], "GIONG-E5001", "{}", out.dump());
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(message.contains("another user"), "{}", out.dump());
+        let fix = error["fix"].as_str().unwrap_or("");
+        assert!(fix.contains("chmod o-w "), "{}", out.dump());
+        let calls = std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+        assert!(!calls.contains("stop "), "{calls}");
+    };
+    let refused = |words: &[&str]| refused_in("open/work", words);
+
+    dir.write("open/Cargo.toml", "[workspace]\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "status"]);
+    let out = run(&["routes"]);
+    let v = out.report("routes");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+
+    dir.write("open/Cargo.toml", "[workspace]\nmembers = [\"work\"]\n");
+    dir.write(
+        "open/work/Cargo.toml",
+        "[package]\nname = \"work\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    dir.write("open/work/src/main.rs", "fn main() {}\n");
+    refused(&["dev", "stop"]);
+    refused(&["dev", "--once"]);
+    let out = run(&["dev", "--background"]);
+    run(&["dev", "stop", "--all"]);
+    let v = out.report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5001", "{}", out.dump());
+
+    // A project that several users share has the .giong of the first of them:
+    // it counts for a command said in the root, unless everyone may write
+    // there. What the message says to do is what helps.
+    let open_to = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(dir.join("open"), mode).unwrap();
+    };
+    open_to(0o777);
+    refused_in("open", &["dev", "status"]);
+    refused_in("open", &["dev", "--once"]);
+    open_to(0o775);
+    let v = run_in("open", &["dev", "status"]).report("dev");
+    assert_eq!(v["data"]["running"], false, "{v:#}");
+    let v = run_in("open", &["dev", "wait"]).report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5057", "{v:#}");
+
+    // Without a .giong the workspace is one like any other.
+    std::fs::remove_dir_all(dir.join("open/.giong")).unwrap();
+    run(&["dev", "stop"]).expect_code(0);
+}
+
 /// A coding agent's git worktree inside the main checkout
 /// (`.claude/worktrees/<name>`): what is saved there is no change to the main
 /// project, and `giong dev`'s words said there are about the worktree, so its

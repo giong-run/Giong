@@ -1062,12 +1062,11 @@ fn dev_status(dir: Option<PathBuf>) -> Value {
     let dir = dir
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let root = crate::service::served_from(&dir).unwrap_or(dir);
-    super::devctl::let_the_log_arrive(&root);
-    let doc = match crate::state::read_to_string(&crate::state::dir(&root).join("dev.json"))
-        .ok()
-        .and_then(|t| giong_json::parse(&t).ok())
-    {
+    let state = crate::service::served_from(&dir).and_then(|root| {
+        super::devctl::let_the_log_arrive(&root);
+        super::devctl::read_state(&root)
+    });
+    let doc = match state {
         // A giong dev that was killed leaves its file behind.
         Some(v) if super::dev::is_runner(v["pid"].as_u64(), &v["pid_started"]) => {
             json!({"running": true, "dev": v})
