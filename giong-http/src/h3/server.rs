@@ -172,6 +172,20 @@ impl Conn {
         }
     }
 
+    /// Request `id` is not read to its end, so it may have a field section
+    /// nobody decodes: the client's encoder is told not to wait for its
+    /// acknowledgment, or it could never evict what the section refers to
+    /// (RFC 9204, section 2.2.2.2). A client that reads none of it while its
+    /// requests go on is one that never reads the decoder stream.
+    fn unread(&self, id: u64) {
+        if let Some(decoder) = &self.qpack {
+            decoder.cancel(id);
+            if let Err(e) = decoder.unread() {
+                self.fail(e);
+            }
+        }
+    }
+
     /// Handlers wait: the connection holds as many response bytes as it
     /// may, and the client has not taken them yet. A waiting handler is
     /// not polled (so not started either) until the bytes are taken.
@@ -283,6 +297,9 @@ struct Reader {
     at: usize,
     /// The stream's end was read.
     ended: bool,
+    /// A field section waits for insertions. Given up then, the decoder has
+    /// told the encoder already.
+    qpack_waiting: bool,
 }
 
 impl Reader {
@@ -292,6 +309,7 @@ impl Reader {
             buf: Vec::new(),
             at: 0,
             ended: false,
+            qpack_waiting: false,
         }
     }
 
@@ -531,6 +549,7 @@ async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
             // section 4.1.1).
             send.reset(Code::RequestRejected as u32);
             recv.stop(Code::RequestRejected as u32);
+            conn.unread(send.id());
             return;
         }
         conn.active.set(conn.active.get() + 1);
@@ -962,7 +981,11 @@ async fn request<H: Handler>(
 ) {
     let conn = &*active.0;
     let mut r = Reader::new(recv);
-    match exchange(conn, &mut send, &mut r, &*handler).await {
+    let ended = exchange(conn, &mut send, &mut r, &*handler).await;
+    if !(r.qpack_waiting || r.ended && r.rest().is_empty()) {
+        conn.unread(r.recv.id());
+    }
+    match ended {
         // Answered. What the client still sends of a request that was
         // answered early is not wanted (section 4.1.2).
         Ok(()) => r.recv.stop(Code::NoError as u32),
@@ -1022,17 +1045,12 @@ async fn body_piece(
             kind::DATA if header.len > 0 => st.left = header.len,
             kind::HEADERS => {
                 st.trailers = true;
-                let id = r.recv.id();
                 if header.len > max_head as u64 {
-                    if let Some(decoder) = qpack {
-                        decoder.cancel(id);
-                    }
                     return Err(Stop::Stream(Code::ExcessiveLoad));
                 }
                 let block = r.exact(header.len as usize).await?;
                 let mut trailers = TrailerBlock::new(max_head, st.keep.is_some());
-                decode_section(qpack, id, &block, |name, value| trailers.field(name, value))
-                    .await?;
+                decode_section(qpack, r, &block, |name, value| trailers.field(name, value)).await?;
                 if trailers.error.is_some() {
                     return Err(Stop::Stream(Code::MessageError));
                 }
@@ -1084,16 +1102,12 @@ async fn read_head(conn: &Conn, r: &mut Reader) -> Result<(Built, u8), Stop> {
     // limit that was announced. Answered at once: the rest of the stream,
     // which a client may announce as a gigabyte, is not read (the stream
     // is stopped once the answer is out).
-    let id = r.recv.id();
     if header.len > max_head as u64 {
-        if let Some(decoder) = conn.qpack.as_deref() {
-            decoder.cancel(id);
-        }
         return Ok((Built::Status(431), DEFAULT_URGENCY));
     }
     let block = r.exact(header.len as usize).await?;
     let mut builder = Builder::with_scratch(max_head, Vec::new()).http3();
-    decode_section(conn.qpack.as_deref(), id, &block, |name, value| {
+    decode_section(conn.qpack.as_deref(), r, &block, |name, value| {
         builder.field(name, value)
     })
     .await?;
@@ -1105,17 +1119,22 @@ async fn read_head(conn: &Conn, r: &mut Reader) -> Result<(Built, u8), Stop> {
     Ok((builder.finish(Some(conn.quic.remote_addr())), urgency))
 }
 
-/// Decodes a field section of request stream `id`: with the dynamic
+/// Decodes a field section of the request `r` reads: with the dynamic
 /// table if the client is allowed one, waiting for the insertions it
 /// needs; with the static table alone otherwise.
 async fn decode_section(
     qpack: Option<&Decoder>,
-    id: u64,
+    r: &mut Reader,
     block: &[u8],
     field: impl FnMut(&[u8], &[u8]),
 ) -> Result<(), Error> {
     match qpack {
-        Some(decoder) => decoder.decode(id, block, field).await,
+        Some(decoder) => {
+            r.qpack_waiting = true;
+            let decoded = decoder.decode(r.recv.id(), block, field).await;
+            r.qpack_waiting = false;
+            decoded
+        }
         None => qpack::decode(block, field),
     }
 }

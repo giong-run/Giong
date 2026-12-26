@@ -1,7 +1,8 @@
 //! The client side of an HTTP/3 connection (RFC 9114) on giong-quic.
 //!
 //! A request is one bidirectional stream: the client writes the head and
-//! the body and ends its side, then reads the response from the other.
+//! the body and ends its side, and reads the response from the other
+//! meanwhile.
 //! Nothing is shared between requests but the connection, so a slow
 //! response holds back no other, and QUIC's flow control bounds what the
 //! server can make the client hold for each of them.
@@ -19,10 +20,12 @@
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io;
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
-use std::task::{Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
+use std::time::Duration;
 
+use giong::JoinHandle;
 use giong_quic::{RecvStream, SendStream};
 
 use super::h2::{check_field, Decoded, Request, ResponseHead, StreamError};
@@ -39,6 +42,22 @@ const MAX_SETTINGS_FRAME: u64 = 4 * 1024;
 /// Frames of unknown types a server may send on its control stream, a
 /// second.
 const MAX_UNKNOWN_FRAMES: u32 = 1024;
+
+/// Bytes of a body held in memory given to its stream at a time.
+const BODY_PIECE: usize = 64 * 1024;
+
+/// How long a server may give no sign while it owes one: take nothing of a
+/// body whose request it has answered whole, or not answer a request whose
+/// body it stopped with an error.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// A connection on which more bytes than this went out in [`PATIENCE`] is
+/// busy. The probes and acknowledgments of a quiet one are less.
+const BUSY: u64 = 4 * 1024;
+
+/// How many times [`PATIENCE`] a server that has answered may take nothing
+/// of a body in all, while the connection is busy.
+const MAX_WAITS: u32 = if cfg!(test) { 4 } else { 12 };
 
 /// Informational (1xx) responses accepted before the final one, as over
 /// HTTP/1.1 and HTTP/2.
@@ -59,9 +78,63 @@ struct State {
     /// The decoder of the server's field sections, when the client allows
     /// the server a dynamic table (`ClientBuilder::qpack_table_size`).
     qpack: Option<Decoder>,
+    /// What became of the early data, for the decoder.
+    early_data: RefCell<EarlyData>,
+}
+
+/// What became of the early data a connection began with.
+enum EarlyData {
+    /// Not known yet. The requests given up meanwhile are told to the
+    /// server's encoder once it is known that the server saw them.
+    Sent(Vec<u64>),
+    /// The server took it, or there was none.
+    Taken,
+    /// The server refused it: it never saw the streams opened in it, and new
+    /// ones have their numbers.
+    Refused,
 }
 
 impl State {
+    /// Stream `id` is given up, with a field section of the server's on its
+    /// way perhaps, or read and not decoded: with a dynamic table, its
+    /// encoder is told not to wait for an acknowledgment (RFC 9204, section
+    /// 4.4.2). `early`: the stream was opened in early data.
+    fn unread(&self, id: u64, early: bool) {
+        let Some(decoder) = &self.qpack else {
+            return;
+        };
+        if early {
+            match &mut *self.early_data.borrow_mut() {
+                EarlyData::Sent(given_up) => return given_up.push(id),
+                EarlyData::Refused => return,
+                EarlyData::Taken => {}
+            }
+        }
+        decoder.cancel(id);
+    }
+
+    /// Writes our decoder stream, from the end of the handshake on: one
+    /// opened in early data would go with it if the server refused it.
+    async fn write_decoder(&self, quic: &giong_quic::Connection) {
+        let Some(decoder) = &self.qpack else {
+            return;
+        };
+        if matches!(*self.early_data.borrow(), EarlyData::Sent(_)) {
+            let Ok(taken) = quic.handshake().await else {
+                return;
+            };
+            let known = if taken {
+                EarlyData::Taken
+            } else {
+                EarlyData::Refused
+            };
+            if let (EarlyData::Sent(given_up), true) = (self.early_data.replace(known), taken) {
+                given_up.into_iter().for_each(|id| decoder.cancel(id));
+            }
+        }
+        decoder.write(quic).await;
+    }
+
     /// Nothing more is decoded: requests waiting for insertions stop.
     fn end_qpack(&self) {
         if let Some(decoder) = &self.qpack {
@@ -136,15 +209,18 @@ impl Connection {
             critical: Cell::new(0),
             control: RefCell::new(Some(control)),
             qpack: (qpack_table_size > 0).then(|| Decoder::new(qpack_table_size)),
+            early_data: RefCell::new(if early {
+                EarlyData::Sent(Vec::new())
+            } else {
+                EarlyData::Taken
+            }),
         });
         drop(giong::spawn(server_streams(quic.clone(), state.clone())));
         if state.qpack.is_some() {
             let (quic, state) = (quic.clone(), state.clone());
-            drop(giong::spawn(async move {
-                if let Some(decoder) = &state.qpack {
-                    decoder.write(&quic).await;
-                }
-            }));
+            drop(giong::spawn(
+                async move { state.write_decoder(&quic).await },
+            ));
         }
         if early {
             drop(giong::spawn(settle(
@@ -180,22 +256,63 @@ impl Connection {
     }
 
     /// Sends `req` on a stream of its own, waiting while the server allows
-    /// no more streams. `Refused` means nothing of it was processed.
+    /// no more streams, and waits for the head of the response. `Refused`
+    /// means nothing of it was processed.
     pub(crate) async fn send(&self, req: &Request<'_>) -> Result<Stream, StreamError> {
-        let (stream, cancel) = self.open(req, false).await?;
-        let mut cancel = cancel;
+        if let Some(body) = req.body.filter(|body| !body.is_empty()) {
+            return self.send_whole(req, body).await;
+        }
+        let (mut stream, mut cancel) = self.open(req, false).await?;
+        write_head(&mut stream, &mut cancel, req).await?;
         let send = cancel.0.as_mut().expect("held until finished");
         match send.finish() {
             Ok(()) => {}
             Err(e) if giong_quic::reset_code(&e) == Some(Code::NoError as u64) => {}
             Err(e) => {
                 send.reset(Code::RequestCancelled as u32);
-                let mut stream = stream;
                 return Err(stream.failed(e));
             }
         }
         // Finished: nothing to cancel.
         drop(cancel.0.take());
+        stream.response().await?;
+        Ok(stream)
+    }
+
+    /// Sends `req` with `body`, which is held in memory, and reads the
+    /// response meanwhile: a server that answers while it reads (an echo)
+    /// takes no more of the body once the client's window is full of the
+    /// answer. A small body goes out in one write with the head. What is
+    /// left of a large one when the head of the response is there is copied
+    /// for a task of its own, which the end of the response waits for (see
+    /// [`Stream::read`]).
+    async fn send_whole(&self, req: &Request<'_>, body: &[u8]) -> Result<Stream, StreamError> {
+        let (mut stream, cancel) = self.open(req, false).await?;
+        let abandon = Abandon::of(&mut stream);
+        let (first, mut rest) = body.split_at(body.len().min(BODY_PIECE));
+        let mut out = head(req, Some(body.len()), first.len());
+        out.extend_from_slice(first);
+        // Owns what it writes: the task below may have to go on with it.
+        let mut write = Box::pin(write_piece(abandon.clone(), cancel, out, rest.is_empty()));
+        let writing = stream
+            .response_during(|cx| loop {
+                let Some(cancel) = ready!(write.as_mut().poll(cx))? else {
+                    return Poll::Ready(Ok(()));
+                };
+                let (piece, left) = rest.split_at(rest.len().min(BODY_PIECE));
+                rest = left;
+                let (abandon, piece) = (abandon.clone(), piece.to_vec());
+                write.set(write_piece(abandon, cancel, piece, left.is_empty()));
+            })
+            .await?;
+        if writing {
+            let rest = rest.to_vec();
+            stream.upload = Some(self.go_on(abandon.clone(), async move {
+                if let Ok(Some(cancel)) = write.await {
+                    let _ = write_piece(abandon, cancel, rest, true).await;
+                }
+            }));
+        }
         Ok(stream)
     }
 
@@ -209,57 +326,51 @@ impl Connection {
         req: &Request<'_>,
         body: &Rc<BodySource>,
     ) -> Result<Stream, StreamError> {
-        let (mut stream, cancel) = self.open(req, true).await?;
-        let mut pump = Some(Box::pin(pump(cancel, body.clone())));
-        {
-            let mut response = pin!(stream.response());
-            poll_fn(|cx| {
-                if let Some(p) = pump.as_mut() {
-                    if let Poll::Ready(pumped) = p.as_mut().poll(cx) {
-                        pump = None;
-                        if let Pumped::Aborted = pumped {
-                            return Poll::Ready(Err(StreamError::Reset(
-                                "the request body was aborted (RequestBody::abort), so the \
-                                 request was cancelled"
-                                    .into(),
-                            )));
-                        }
-                    }
-                }
-                response.as_mut().poll(cx)
-            })
-            .await?;
-        }
-        if let Some(mut pump) = pump {
-            // HTTP/3 halves are independent (unlike HTTP/2's RST_STREAM):
-            // a response given up must also end the upload, or the rest of
-            // the body would still go out.
-            let abandon = Rc::new(Abandon::default());
-            stream.abandon = Some(abandon.clone());
-            let body = body.clone();
-            drop(giong::spawn(async move {
-                poll_fn(|cx| {
-                    if abandon.set.get() {
-                        return Poll::Ready(());
-                    }
-                    abandon.waker.set(Some(cx.waker().clone()));
-                    pump.as_mut().poll(cx).map(drop)
-                })
-                .await;
-                if abandon.set.get() {
-                    // Dropping the pump resets the stream with
-                    // H3_REQUEST_CANCELLED (`Cancel`); without the source
-                    // the producer's next send fails.
-                    drop(pump);
-                    drop(body.source.borrow_mut().take());
-                }
+        let (mut stream, mut cancel) = self.open(req, true).await?;
+        write_head(&mut stream, &mut cancel, req).await?;
+        let abandon = Abandon::of(&mut stream);
+        let mut pump = Box::pin(pump(abandon.clone(), cancel, body.clone()));
+        if stream.response_during(|cx| pump.as_mut().poll(cx)).await? {
+            drop(self.go_on(abandon, async move {
+                let _ = pump.await;
             }));
         }
         Ok(stream)
     }
 
-    /// Opens a stream for `req` and writes its head, and its body when the
-    /// request holds it whole. `streamed`: a body follows from a source.
+    /// Goes on with `upload`, what is left of a request's body, in a task of
+    /// its own, until it ends or the response is given up: HTTP/3's halves
+    /// are independent (unlike with HTTP/2's RST_STREAM), so the rest of the
+    /// body would still go out. The connection stays for it, also when the
+    /// client is dropped.
+    fn go_on(
+        &self,
+        abandon: Rc<Abandon>,
+        upload: impl Future<Output = ()> + 'static,
+    ) -> JoinHandle<()> {
+        let conn = self.clone();
+        giong::spawn(async move {
+            let mut upload = pin!(upload);
+            poll_fn(|cx| {
+                if abandon.response.get() == Fate::GivenUp {
+                    // Dropping the upload resets the stream (`Cancel`), and
+                    // the producer's next send fails.
+                    return Poll::Ready(());
+                }
+                abandon.waker.set(Some(cx.waker().clone()));
+                upload.as_mut().poll(cx)
+            })
+            .await;
+            // Closed now, the connection would drop what is on its way. Who
+            // waits for the upload does not wait for that.
+            drop(giong::spawn(async move {
+                let _ = giong::time::timeout(PATIENCE, conn.shared.quic.flushed()).await;
+            }));
+        })
+    }
+
+    /// Opens a stream for `req`, with nothing written on it yet.
+    /// `streamed`: its body comes from a source.
     async fn open(
         &self,
         req: &Request<'_>,
@@ -313,7 +424,7 @@ impl Connection {
             // the server's answer, never a reason to send it again.
             early = false;
         }
-        let mut stream = Stream {
+        let stream = Stream {
             conn: self.clone(),
             id: send.id(),
             r: Reader::new(recv),
@@ -329,29 +440,91 @@ impl Connection {
             qpack_waiting: false,
             complete: false,
             abandon: None,
+            upload: None,
         };
-        let body = req.body.unwrap_or_default();
-        let mut out = Vec::with_capacity(128 + req.path.len());
-        write_head(&mut out, req);
-        if !body.is_empty() {
-            Header::write(&mut out, kind::DATA, body.len() as u64);
-        }
-        let mut sent = send.write_all(&out).await;
-        if sent.is_ok() && !body.is_empty() {
-            sent = send.write_all(body).await;
-        }
-        match sent {
-            Ok(()) => {}
-            // A server that has its answer before the request ends (a 413,
-            // say) may stop reading: the answer is what matters then.
-            Err(e) if giong_quic::reset_code(&e) == Some(Code::NoError as u64) => {}
-            Err(e) => {
-                send.reset(Code::RequestCancelled as u32);
-                return Err(stream.failed(e));
-            }
-        }
         Ok((stream, cancel))
     }
+}
+
+/// Writes the head of `req` on the stream just opened for it.
+async fn write_head(
+    stream: &mut Stream,
+    cancel: &mut Cancel,
+    req: &Request<'_>,
+) -> Result<(), StreamError> {
+    let send = cancel.0.as_mut().expect("held until the request is out");
+    match send.write_all(&head(req, None, 0)).await {
+        Ok(()) => Ok(()),
+        // A server that has its answer before the request ends (a 413,
+        // say) may stop reading: the answer is what matters then.
+        Err(e) if giong_quic::reset_code(&e) == Some(Code::NoError as u64) => Ok(()),
+        Err(e) => {
+            send.reset(Code::RequestCancelled as u32);
+            Err(stream.failed(e))
+        }
+    }
+}
+
+/// Writes `piece` of a request whose body is held in memory, and ends the
+/// stream after the last one. Gives `cancel` back for the next piece, and
+/// `None` once the request is out.
+async fn write_piece(
+    abandon: Rc<Abandon>,
+    mut cancel: Cancel,
+    piece: Vec<u8>,
+    last: bool,
+) -> Result<Option<Cancel>, Unsent> {
+    let send = cancel.0.as_mut().expect("held until the body ends");
+    let written = taken(&abandon, send.write_chunk(piece.into())).await;
+    if written.is_ok() && !last {
+        return Ok(Some(cancel));
+    }
+    let ended = written.and_then(|()| Ok(send.finish()?));
+    cancel.over(ended).map(|()| None)
+}
+
+/// Waits for `write`, a write of a request's body. A server that has
+/// answered whole should still get the rest if it reads it (RFC 9114,
+/// section 4.1), but one that never does would take the connection's window
+/// from all other requests with it. So the write ends then when it has waited
+/// [`PATIENCE`] without the server taking anything (opening its windows,
+/// which it does in steps as it reads). On a slow link a step takes longer:
+/// while the connection is busy, the write waits [`MAX_WAITS`] times as long.
+async fn taken(
+    abandon: &Abandon,
+    write: impl Future<Output = io::Result<()>>,
+) -> Result<(), Unsent> {
+    let mut write = pin!(write);
+    let mut patience: Option<giong::time::Sleep> = None;
+    // How often that ended in a row, and what was sent when it began.
+    let (mut waits, mut before) = (0, 0);
+    poll_fn(|cx| {
+        if let Poll::Ready(written) = write.as_mut().poll(cx) {
+            return Poll::Ready(Ok(written?));
+        }
+        if abandon.response.get() != Fate::Answered {
+            return Poll::Pending;
+        }
+        let sent = abandon.quic.stats().sent_bytes;
+        let over = match &mut patience {
+            Some(patience) => Pin::new(patience).poll(cx).is_ready(),
+            None => false,
+        };
+        if over {
+            waits += 1;
+            if waits == MAX_WAITS || sent - before <= BUSY {
+                return Poll::Ready(Err(Unsent::NotTaken));
+            }
+        } else {
+            // Not the timer, so the connection woke the write: the server
+            // took something.
+            waits = 0;
+        }
+        before = sent;
+        let patience = patience.insert(giong::time::sleep(PATIENCE));
+        Pin::new(patience).poll(cx).map(|()| Err(Unsent::NotTaken))
+    })
+    .await
 }
 
 /// The source of a streamed request body, shared by [`pump`] and the
@@ -379,43 +552,91 @@ impl BodySource {
     }
 }
 
-/// Tells the task sending what is left of a streamed request body that
-/// the response was given up before it ended (dropped, or the request
-/// timed out), so that the body stops too.
-#[derive(Default)]
+/// Tells the sending of a request's body what became of the response.
 struct Abandon {
-    set: Cell<bool>,
+    quic: Rc<giong_quic::Connection>,
+    response: Cell<Fate>,
+    /// The task that sends what was left of the body when the head of the
+    /// response came.
     waker: Cell<Option<Waker>>,
 }
 
+/// What became of a response.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Fate {
+    /// It is waited for, read, or kept by the program.
+    #[default]
+    Held,
+    /// It was read to its end, and dropped if the body is streamed: the body
+    /// goes on for as long as the server takes it.
+    Answered,
+    /// It was dropped before its end, timed out or failed: the body ends.
+    GivenUp,
+}
+
 impl Abandon {
-    fn now(&self) {
-        self.set.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
+    /// What tells the sending of the body of `stream`'s request.
+    fn of(stream: &mut Stream) -> Rc<Self> {
+        let abandon = Self {
+            quic: stream.conn.shared.quic.clone(),
+            response: Cell::default(),
+            waker: Cell::default(),
+        };
+        stream.abandon.insert(Rc::new(abandon)).clone()
+    }
+
+    /// Wakes the sending only with news: [`taken`] takes a wake-up for a
+    /// sign that the server took something.
+    fn tell(&self, fate: Fate) {
+        if self.response.replace(fate) != fate {
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
         }
     }
 }
 
-/// How sending a streamed request body ended.
-#[derive(Debug)]
-enum Pumped {
-    /// All of it, and its trailers, went out; or the server, having its
-    /// answer, stopped reading (STOP_SENDING with H3_NO_ERROR).
-    Done,
-    /// The producer aborted the body: the stream was reset with
-    /// H3_REQUEST_CANCELLED.
+/// Why a request's body did not get out whole.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unsent {
+    /// The producer aborted it.
     Aborted,
-    /// The stream or the connection failed: the response says how.
-    Failed,
+    /// The server asked for no more of it (STOP_SENDING), with this code.
+    Stopped(u64),
+    /// The server, which had answered, took nothing of it for [`PATIENCE`].
+    NotTaken,
+    /// The connection failed: the response says how.
+    Lost,
+}
+
+impl Unsent {
+    /// What the stream is reset with. A server that has its answer, or is
+    /// about to give it, had the request it wanted.
+    pub(super) fn code(&self) -> Code {
+        match self {
+            Unsent::Stopped(code) if *code == Code::NoError as u64 => Code::NoError,
+            Unsent::NotTaken => Code::NoError,
+            _ => Code::RequestCancelled,
+        }
+    }
+}
+
+impl From<io::Error> for Unsent {
+    fn from(e: io::Error) -> Self {
+        giong_quic::reset_code(&e).map_or(Unsent::Lost, Unsent::Stopped)
+    }
 }
 
 /// Sends a streamed request body: each piece as a DATA frame, then the
 /// trailer fields in a HEADERS frame if the producer gave any, then the
 /// end of the stream.
-async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Pumped {
+async fn pump(
+    abandon: Rc<Abandon>,
+    mut cancel: Cancel,
+    body: Rc<BodySource>,
+) -> Result<(), Unsent> {
     let mut frame = Vec::with_capacity(16);
-    let ended: io::Result<()> = loop {
+    let ended = loop {
         let send = cancel.0.as_mut().expect("held until the body ends");
         // The next piece; or the server, having answered, asks for no more
         // (RFC 9114, section 4.1.2).
@@ -423,7 +644,7 @@ async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Pumped {
             let mut stopped = pin!(send.stopped());
             poll_fn(|cx| {
                 if let Poll::Ready(stop) = stopped.as_mut().poll(cx) {
-                    return Poll::Ready(Err(stop));
+                    return Poll::Ready(Err(stop.map_or_else(Unsent::from, Unsent::Stopped)));
                 }
                 match &*body.source.borrow() {
                     Some(source) => source.poll_next(cx.waker()).map(Ok),
@@ -440,10 +661,11 @@ async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Pumped {
                 }
                 frame.clear();
                 Header::write(&mut frame, kind::DATA, piece.len() as u64);
-                match send.write_all(&frame).await {
-                    Ok(()) => send.write_all(&piece).await,
-                    Err(e) => Err(e),
-                }
+                let write = async {
+                    send.write_all(&frame).await?;
+                    send.write_all(&piece).await
+                };
+                taken(&abandon, write).await
             }
             Ok(Next::End(trailers)) => {
                 body.pulled.set(true);
@@ -451,52 +673,25 @@ async fn pump(mut cancel: Cancel, body: Rc<BodySource>) -> Pumped {
                 if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
                     frame.clear();
                     write_trailers(&mut frame, &trailers);
-                    written = send.write_all(&frame).await;
+                    written = taken(&abandon, send.write_all(&frame)).await;
                 }
-                break written.and_then(|()| send.finish());
+                break written.and_then(|()| Ok(send.finish()?));
             }
-            // Dropping `cancel` resets the stream.
-            Ok(Next::Aborted) => return Pumped::Aborted,
-            // Asked to stop: with H3_NO_ERROR the server has its answer
-            // and the request is complete as far as it cares.
-            Err(Ok(code)) if code == Code::NoError as u64 => {
-                send.reset(Code::NoError as u32);
-                drop(cancel.0.take());
-                drop(body.source.borrow_mut().take());
-                return Pumped::Done;
-            }
-            // Rejected, say: a source nothing was taken from stays, for
-            // the request to be sent again.
-            Err(Ok(_)) => {
-                if body.pulled.get() {
-                    drop(body.source.borrow_mut().take());
-                }
-                return Pumped::Failed;
-            }
-            Err(Err(e)) => Err(e),
+            Ok(Next::Aborted) => Err(Unsent::Aborted),
+            Err(unsent) => Err(unsent),
         };
-        if let Err(e) = written {
-            break Err(e);
+        if written.is_err() {
+            break written;
         }
     };
-    // Dropped: the producer's next send fails, nothing more is taken.
-    if body.pulled.get() {
+    // Dropped: the producer's next send fails, nothing more is taken. A
+    // source nothing was taken from stays, for the request to be sent again
+    // (the server rejected it, say), unless the server has its answer.
+    let answered = matches!(&ended, Err(unsent) if unsent.code() == Code::NoError);
+    if body.pulled.get() || answered {
         drop(body.source.borrow_mut().take());
     }
-    match ended {
-        Ok(()) => {
-            drop(cancel.0.take());
-            Pumped::Done
-        }
-        Err(e) if giong_quic::reset_code(&e) == Some(Code::NoError as u64) => {
-            if let Some(send) = cancel.0.as_mut() {
-                send.reset(Code::NoError as u32);
-            }
-            drop(cancel.0.take());
-            Pumped::Done
-        }
-        Err(_) => Pumped::Failed,
-    }
+    cancel.over(ended)
 }
 
 /// Appends the HEADERS frame of request trailers. HTTP/3 field names are
@@ -522,6 +717,16 @@ fn write_trailers(out: &mut Vec<u8>, trailers: &Trailers) {
 /// Holds a request's sending half while it is written: dropped holding
 /// it, it resets the stream with H3_REQUEST_CANCELLED.
 struct Cancel(Option<SendStream>);
+
+impl Cancel {
+    /// The body is out, or stopped before its end: the stream is reset then.
+    fn over(mut self, ended: Result<(), Unsent>) -> Result<(), Unsent> {
+        if let (Some(mut send), Err(unsent)) = (self.0.take(), &ended) {
+            send.reset(unsent.code() as u32);
+        }
+        ended
+    }
+}
 
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -564,9 +769,10 @@ async fn settle(
     }
 }
 
-/// Appends the HEADERS frame of `req`.
-fn write_head(out: &mut Vec<u8>, req: &Request<'_>) {
-    let mut block = Vec::with_capacity(64 + req.path.len());
+/// The HEADERS frame of `req`; with `data`, then the header of a DATA frame
+/// of that length and room for `room` bytes of it.
+fn head(req: &Request<'_>, data: Option<usize>, room: usize) -> Vec<u8> {
+    let mut block = Vec::with_capacity(80 + req.path.len());
     Encoder::begin(&mut block);
     Encoder::field(b":method", req.method.as_bytes(), Index::Yes, &mut block);
     Encoder::field(b":scheme", req.scheme.as_bytes(), Index::Yes, &mut block);
@@ -584,8 +790,19 @@ fn write_head(out: &mut Vec<u8>, req: &Request<'_>) {
         };
         Encoder::field(name.as_bytes(), value.as_bytes(), index, &mut block);
     }
-    Header::write(out, kind::HEADERS, block.len() as u64);
-    out.extend_from_slice(&block);
+    // The headers of the frames are written after the block first, for a
+    // buffer of just the size: the stream keeps it without another one.
+    let fields = block.len();
+    Header::write(&mut block, kind::HEADERS, fields as u64);
+    let headers = block.len();
+    if let Some(len) = data {
+        Header::write(&mut block, kind::DATA, len as u64);
+    }
+    let mut out = Vec::with_capacity(block.len() + room);
+    out.extend_from_slice(&block[fields..headers]);
+    out.extend_from_slice(&block[..fields]);
+    out.extend_from_slice(&block[headers..]);
+    out
 }
 
 /// What stops the reading of a stream.
@@ -728,18 +945,19 @@ pub(crate) struct Stream {
     /// A field section waits for insertions on the server's encoder
     /// stream. Given up then, the decoder has told the encoder already.
     qpack_waiting: bool,
-    /// The whole response was read: a streamed request body still going
-    /// out may finish (RFC 9114, section 4.1.2).
+    /// The whole response was read.
     complete: bool,
-    /// The task sending the rest of a streamed request body, told when the
-    /// stream goes before the response is complete.
+    /// Tells the sending of the request's body what became of the response.
     abandon: Option<Rc<Abandon>>,
+    /// The task that sends what was left of a body held in memory when the
+    /// head of the response came.
+    upload: Option<JoinHandle<()>>,
 }
 
 impl Stream {
     /// What a failure under the stream means for the request.
     fn failed(&mut self, e: io::Error) -> StreamError {
-        self.done = true;
+        self.give_up();
         let state = &self.conn.shared.state;
         if giong::error::code(&e) == Some(giong::error::Code::QuicEarlyDataRejected) {
             return StreamError::Refused(
@@ -747,9 +965,7 @@ impl Stream {
             );
         }
         match giong_quic::reset_code(&e) {
-            Some(code) if code == Code::RequestRejected as u64 => StreamError::Refused(
-                "the server rejected the request unprocessed (H3_REQUEST_REJECTED)".into(),
-            ),
+            Some(code) if code == Code::RequestRejected as u64 => rejected(),
             Some(code) => StreamError::Reset(format!(
                 "the server reset the stream with error code {code:#x}"
             )),
@@ -777,7 +993,7 @@ impl Stream {
     /// The server broke the protocol on this stream in a way that ends
     /// the connection.
     fn broke(&mut self, error: frame::Error) -> StreamError {
-        self.done = true;
+        self.give_up();
         let shared = &self.conn.shared;
         shared.state.fail(&shared.quic, error);
         StreamError::Protocol(error.what.to_owned())
@@ -845,7 +1061,7 @@ impl Stream {
             let header = match self.r.header(On::Response).await {
                 Ok(Some(header)) => header,
                 Ok(None) => {
-                    self.done = true;
+                    self.give_up();
                     return Err(StreamError::Closed {
                         message: "the server ended the stream without a response".into(),
                         received: self.received_any,
@@ -898,6 +1114,71 @@ impl Stream {
         }
     }
 
+    /// Waits for the head of the response while the request's body goes out,
+    /// which `upload` does when it is polled. Returns whether some of the
+    /// body is left.
+    async fn response_during(
+        &mut self,
+        mut upload: impl FnMut(&mut Context<'_>) -> Poll<Result<(), Unsent>>,
+    ) -> Result<bool, StreamError> {
+        let mut uploading = true;
+        // The code the server stopped the body with, and how long its answer
+        // is waited for.
+        let mut stopped = None;
+        let unanswered = {
+            let mut response = pin!(self.response());
+            poll_fn(|cx| {
+                let ended = if uploading { upload(cx) } else { Poll::Pending };
+                if let Poll::Ready(ended) = ended {
+                    uploading = false;
+                    match ended {
+                        Err(Unsent::Aborted) => {
+                            return Poll::Ready(Err(StreamError::Reset(
+                                "the request body was aborted (RequestBody::abort), so the \
+                                 request was cancelled"
+                                    .into(),
+                            )));
+                        }
+                        // With H3_NO_ERROR the answer is there or comes: it
+                        // is what matters then (a 413, say).
+                        Err(Unsent::Stopped(code)) if code != Code::NoError as u64 => {
+                            // A server that rejects or cancels a request
+                            // resets its own side too (RFC 9114, section
+                            // 4.1.1). One that does not may have dropped the
+                            // body on its way to an answer, which is worth a
+                            // short wait; to a rejected one none comes.
+                            let rejected = code == Code::RequestRejected as u64;
+                            let wait = if rejected { Duration::ZERO } else { PATIENCE };
+                            stopped = Some((code, giong::time::sleep(wait)));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Poll::Ready(answered) = response.as_mut().poll(cx) {
+                    return Poll::Ready(answered.map(|()| None));
+                }
+                match &mut stopped {
+                    Some((code, wait)) => Pin::new(wait).poll(cx).map(|()| Ok(Some(*code))),
+                    None => Poll::Pending,
+                }
+            })
+            .await?
+        };
+        match unanswered {
+            None => Ok(uploading),
+            Some(code) => {
+                self.cancel();
+                if code == Code::RequestRejected as u64 {
+                    return Err(rejected());
+                }
+                Err(StreamError::Reset(format!(
+                    "the server stopped the request's body with error code {code:#x} and did \
+                     not answer"
+                )))
+            }
+        }
+    }
+
     /// The head of the response, once [`response`](Self::response) has
     /// returned it.
     pub(crate) fn head(&self) -> &ResponseHead {
@@ -938,7 +1219,11 @@ impl Stream {
 
     /// Appends what has arrived of the body to `out`, waiting for some if
     /// nothing has, about `limit` bytes at most. Returns `false`, with
-    /// nothing appended, at the end.
+    /// nothing appended, at the end, once a request's body held in memory is
+    /// out too, or not taken any more: who sends one after the other to a
+    /// slow server is held back by it, and holds one body at a time.
+    ///
+    /// Cancel safe at the end: called again, it goes on waiting.
     pub(crate) async fn read(
         &mut self,
         out: &mut Vec<u8>,
@@ -979,6 +1264,11 @@ impl Stream {
                     let length = self.head().content_length;
                     if !self.bodiless() && length.is_some_and(|cl| cl != self.received) {
                         return Err(self.malformed("a body shorter than its content-length"));
+                    }
+                    if let (Some(abandon), Some(upload)) = (&self.abandon, &mut self.upload) {
+                        abandon.tell(Fate::Answered);
+                        let _ = upload.await;
+                        self.upload = None;
                     }
                     self.done = true;
                     self.complete = true;
@@ -1033,16 +1323,22 @@ impl Stream {
         self.cancel_as(Code::RequestCancelled);
     }
 
-    /// Stops reading with `code`, unless the stream is over. A field
-    /// section of the server's may be on its way, or read and not decoded:
-    /// with a dynamic table, its encoder is told not to wait for an
-    /// acknowledgment (RFC 9204, section 4.4.2).
+    /// The response ends before its end was read, and what is left of the
+    /// request's body goes with it, even while the program keeps it.
+    fn give_up(&mut self) {
+        self.done = true;
+        if let Some(abandon) = &self.abandon {
+            abandon.tell(Fate::GivenUp);
+        }
+    }
+
+    /// Stops reading with `code`, unless the stream is over.
     fn cancel_as(&mut self, code: Code) {
-        if !std::mem::replace(&mut self.done, true) {
+        if !self.done {
+            self.give_up();
             self.r.recv.stop(code as u32);
-            match &self.conn.shared.state.qpack {
-                Some(decoder) if !self.qpack_waiting => decoder.cancel(self.id),
-                _ => {}
+            if !self.qpack_waiting {
+                self.conn.shared.state.unread(self.id, self.early);
             }
         }
     }
@@ -1050,13 +1346,15 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if !self.complete {
-            if let Some(abandon) = &self.abandon {
-                abandon.now();
-            }
-        }
         self.cancel();
+        if let (Some(abandon), true) = (&self.abandon, self.complete) {
+            abandon.tell(Fate::Answered);
+        }
     }
+}
+
+fn rejected() -> StreamError {
+    StreamError::Refused("the server rejected the request unprocessed (H3_REQUEST_REJECTED)".into())
 }
 
 fn too_large(max: usize) -> StreamError {

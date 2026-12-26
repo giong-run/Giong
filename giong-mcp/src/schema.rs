@@ -132,6 +132,7 @@ pub(crate) fn overview() -> Value {
                 }),
                 &["worker", "task", "began_unix_ms", "blocked_ms", "ended", "cpu_ms", "syscall"],
             )),
+            "stuck_waits": array(stuck_wait()),
             "memory": object(
                 json!({
                     "limit_bytes": or_null(int()),
@@ -151,8 +152,47 @@ pub(crate) fn overview() -> Value {
             "runtime",
             "workers",
             "hangs",
+            "stuck_waits",
             "memory",
             "warnings",
+        ],
+    )
+}
+
+fn stuck_wait() -> Value {
+    object(
+        json!({
+            "cause": { "type": "string",
+                       "enum": ["not-polled", "own-task", "circle", "held", "busy", "other"] },
+            "on": text(),
+            "value": or_null(text()),
+            "worker": int(),
+            "task": or_null(text()),
+            "began_unix_ms": int(),
+            "waited_ms": int(),
+            "ended": { "type": "boolean" },
+            "waiters": int(),
+            "holder": {
+                "type": ["object", "null"],
+                "properties": {
+                    "worker": int(),
+                    "task": or_null(text()),
+                    "same_task": { "type": "boolean" },
+                },
+                "required": ["worker", "task", "same_task"],
+            },
+        }),
+        &[
+            "cause",
+            "on",
+            "value",
+            "worker",
+            "task",
+            "began_unix_ms",
+            "waited_ms",
+            "ended",
+            "waiters",
+            "holder",
         ],
     )
 }

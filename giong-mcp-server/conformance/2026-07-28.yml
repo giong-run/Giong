@@ -1,34 +1,11 @@
 # What the suite asks for MCP 2026-07-28 that giong-mcp-server does not
 # answer. An entry whose scenario passes fails the run: take it out.
 server:
-  # Prompts, resources and completion.
-  - completion-complete
-  - tools-call-embedded-resource
-  - tools-call-mixed-content
-  - resources-list
-  - resources-read-text
-  - resources-read-binary
-  - resources-templates-read
-  - sep-2164-resource-not-found
-  - prompts-list
-  - prompts-get-simple
-  - prompts-get-with-args
-  - prompts-get-embedded-resource
-  - prompts-get-with-image
-  - caching
-  # Questions to the user.
+  # They ask for sampling or roots, which this version deprecates, some
+  # beside a question to the user.
   - server-stateless:sep-2575-server-rejects-undeclared-capability
-  - server-stateless:sep-2575-missing-capability-http-400
-  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
-  - input-required-result-basic-elicitation
   - input-required-result-basic-sampling
   - input-required-result-basic-list-roots
-  - input-required-result-request-state
   - input-required-result-multiple-input-requests
-  - input-required-result-multi-round
-  - input-required-result-non-tool-request
-  - input-required-result-result-type
-  - input-required-result-tampered-state
   - input-required-result-capability-check
-  - input-required-result-missing-input-response
   - input-required-result-ignore-extra-params
