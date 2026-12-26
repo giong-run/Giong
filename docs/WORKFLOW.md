@@ -6,10 +6,11 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3.2** (2026-12-24): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.3** (2026-12-26): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
-that nothing can come of. v3.2 lets the queue have the runners first.
+that nothing can come of. v3.2 lets the queue have the runners first. v3.3 runs the same
+tests on fewer of them.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -184,6 +185,83 @@ The gain is the time of whoever waits in the queue, more than the machines'.
 
 The price: a stopped run shows its first failure and not what else would have failed. To see
 everything, dispatch CI on the branch.
+
+## Workflow v3.3
+
+The runners are the limit: 60 for everything, and a merge group used 15.5 hours of them. Of
+the last 12 full groups that passed (2026-12-24 13:55Z to 2026-12-25 01:42Z) four found the
+runners free and took 35 to 37 minutes; the other eight took 44 to 70, six of them waiting
+for a `fallback` job, which had itself waited up to 32 minutes for a runner. v3.3 changes how
+two groups of jobs use theirs, and no test, round, driver or tier.
+
+**Four test binaries at once.** `cargo test` runs the test binaries one after another, and a
+test mostly waits, for a timer or a peer. One round of giong's 190 binaries, without the doc
+tests, on a cloud machine with four CPUs:
+
+| binaries at once | time | CPU time |
+|---|---|---|
+| 1 | 368 s | 159 s, 11% of the machine |
+| 2 | 182 s | 159 s |
+| 4 | 92 s | 149 s |
+| 8 | 49 s | 140 s |
+
+In the merge queue `scripts/check.sh test` and `fallback` now run four at once
+(`TEST_JOBS=4`, `scripts/side-by-side.py`), and one job holds the five rounds of a tier that
+three held: 6 jobs instead of 18. Cargo still builds and lists the binaries and gives each its
+directory and environment. What a binary prints comes in one piece when it ends, so the gate
+names a failed test as before; one that hangs is named every minute, and again when the job is
+stopped.
+
+A test that hangs used to hold its job until the limit, and the queue with it: 41 minutes on
+2026-12-25, for one `fallback` job with the other 96 done. `scripts/ci-watch.py` now ends the step
+after 15 minutes without output, once libtest has announced a slow test. In six good queue runs the
+longest such silence was 389 s. The gate reads the test's name and opens the issue, as for a failure.
+
+A pull request still runs its round one binary after another, as a developer's `cargo
+test` does, so that a test that needs the machine for itself, or cannot bear company, is met by
+both.
+
+Tests that held only alone had to be mended first. In the first 45 rounds with eight or four
+at once, four were red, by three tests: one bounded CPU work by the clock on the wall, one had
+two processes share a file that the second rewrote, and one gave a small hash table a random
+key, which failed once in 3,000 runs whatever ran beside it. With those three mended, 100
+rounds with four at once and 100 with eight were all green, over the default io_uring, epoll,
+three older forms of io_uring and the sandbox ([each round](workflow/data/v3.3/rounds.tsv)).
+That machine had no MySQL and no PgBouncer, so the tests that need them were not tried there.
+
+**Linux arm64 links its tests once.** Each of its four test jobs built every binary for itself,
+25 minutes, before 10 minutes of tests. Four `arm64-build` jobs now make one build in parts,
+as `build` does for x86_64, and two jobs run the tests on it, one for each driver.
+
+**Measured in CI**: one full run dispatched on the branch (2026-12-26, run 51878894701), beside
+the seven queue runs that passed before it (medians, counted the same way):
+
+| | v3.2 | v3.3 |
+|---|---|---|
+| runner time of a group | 16.8 h | 12.1 h |
+| jobs | 99 | 88 |
+| `test` and `fallback` | 4.6 h in 18 jobs | 1.6 h in 6 |
+| arm64 | 3.6 h | 2.0 h |
+
+A round takes about two minutes there. Now ThreadSanitizer is last, with up to 37 minutes in
+one job: a group that finds the runners free is not faster than before, one in a crowd is, as
+it asks for less. Of the 30 rounds one was red, by `follows_a_failover` of giong-redis: it took
+the moment in a failover at which Redis names no owner of a slot for the end. It now waits
+through it.
+
+In the merge queue v3.3 then failed once (run 51890101412), by a test of the HTTP/3 client
+that gave a connection 400 ms to open. That took 41 ms with one test binary on the machine, 79
+ms with four copies at once and 377 ms with 16: a limit too close even before, which company
+made closer. To find others like it, all 193 test binaries then ran with 16 at once. The tests
+that held only on a machine with time to spare, in giong-http, giong-tls and giong, now have
+limits far from what they measure, or count instead of timing. It also led to a fault in
+`Server::serve_h3`, which can close a connection before the client has heard of the shutdown.
+It is being mended on its own.
+
+**A machine too slow to compile gets one more try.** On 2026-12-26 a Windows machine needed 10
+min 40 s for a clippy that takes others 2 min 20 s, ran into the job's 45 minutes while it still
+linked the tests, and threw a pull request out of the queue, twice. When a job runs out of time
+and its log shows cargo compiling and no test started, the gate reruns it once.
 
 ## Workflow v3.2
 
@@ -412,6 +490,10 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.3** (2026-12-26): in the merge queue four test binaries run at once, and one job holds
+  the five rounds of a tier; the arm64 tests share one release build; a test that hangs ends
+  its step after 15 silent minutes; the gate reruns once a job whose machine was too slow to
+  compile. A group costs 12.1 hours of runners instead of 16.8.
 - **v3.2** (2026-12-24): a run of CI dispatched on a branch waits, an hour at most, until the
   merge queue has the runners it needs and no earlier dispatched run is going on; no job
   goes on in a stopped run; the short fuzz runs take 16 jobs instead of 85; the gate reads

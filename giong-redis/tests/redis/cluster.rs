@@ -282,6 +282,14 @@ impl TestCluster {
 
     /// The primary that serves `slot` now, as the first node sees it.
     async fn owner(&self, slot: u16) -> u16 {
+        self.owner_if_any(slot).await.expect("an owner")
+    }
+
+    /// The same while a failover goes on, when the slot can be without an
+    /// owner for a moment: a node takes the slots from a new primary when it
+    /// reads an older message in which that one is still a replica
+    /// (`clusterDelNodeSlots`), and gives them back at the next one.
+    async fn owner_if_any(&self, slot: u16) -> Option<u16> {
         let c = connect(self.nodes[0].port).await;
         let slots: Vec<(i64, i64, u16)> = c
             .query(&cmd("CLUSTER").arg("SLOTS"))
@@ -309,7 +317,6 @@ impl TestCluster {
             .into_iter()
             .find(|(a, b, _)| (*a..=*b).contains(&i64::from(slot)))
             .map(|(_, _, port)| port)
-            .expect("an owner")
     }
 
     fn node(&self, port: u16) -> &Node {
@@ -832,7 +839,7 @@ fn follows_a_failover() {
         // primary a replica that answers MOVED.
         let _: () = r.query(&cmd("CLUSTER").arg("FAILOVER")).await.unwrap();
         wait_until("the failover", || async {
-            tc.owner(slot_of(&admin, &k).await).await == replica.port
+            tc.owner_if_any(slot_of(&admin, &k).await).await == Some(replica.port)
         })
         .await;
         let v: Option<String> = cluster.get(&k).await.unwrap();

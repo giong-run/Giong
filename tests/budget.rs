@@ -377,17 +377,17 @@ fn the_compute_lane_does_not_make_a_light_tenant_wait_behind_a_heavy_one() {
         }
         // Let the heavy tenant's first job run so its queue is behind.
         sleep(Duration::from_millis(30)).await;
-        let started = Instant::now();
         let d = done.clone();
-        light
+        let job = light
             .spawn_compute(move || {
                 spin(1);
                 d.lock().unwrap().push("light".into());
             })
-            .await
-            .await
-            .unwrap();
-        let waited = started.elapsed();
+            .await;
+        // Counted, not timed: on a crowded machine the sleep above and every
+        // job last longer, but not in another order.
+        let before = done.lock().unwrap().len();
+        job.await.unwrap();
         for j in jobs {
             j.await.unwrap();
         }
@@ -395,10 +395,9 @@ fn the_compute_lane_does_not_make_a_light_tenant_wait_behind_a_heavy_one() {
         let at = done.iter().position(|s| s == "light").unwrap();
         // FIFO would put it last (index 10); fair queues after at most the
         // heavy job running and the one it is charged for.
-        assert!(at <= 3, "light job finished at {at}: {done:?}");
         assert!(
-            waited < Duration::from_millis(100),
-            "light job waited {waited:?}"
+            at <= before + 2,
+            "light job finished at {at}, {before} were done when it came: {done:?}"
         );
     })
     .unwrap();

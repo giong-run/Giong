@@ -28,10 +28,14 @@ use attack::{Counting, Meter, KIB, MIB};
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// The acceptor's handshake timeout. ThreadSanitizer makes every step
-/// several times slower, so there it is ten times as long: "closed at once,
-/// before the timeout" must still mean before it.
-const TIMEOUT: Duration = if cfg!(giong_tsan) {
+/// The acceptor's handshake timeout where a handshake must end before it:
+/// far above what one takes on a crowded machine, or under ThreadSanitizer,
+/// which makes every step several times slower.
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The acceptor's handshake timeout where it is what ends the handshake:
+/// shorter than the clients go on sending.
+const STALL_TIMEOUT: Duration = if cfg!(giong_tsan) {
     Duration::from_secs(3)
 } else {
     Duration::from_millis(300)
@@ -49,7 +53,7 @@ struct Target {
 }
 
 impl Target {
-    fn start() -> Self {
+    fn start(timeout: Duration) -> Self {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let (cert_pem, key_pem) = (key.cert.pem(), key.key_pair.serialize_pem());
         let mut roots = RootCertStore::empty();
@@ -83,7 +87,7 @@ impl Target {
                         Certificates::from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
                     let acceptor = TlsAcceptor::with_certificates(&certs)
                         .unwrap()
-                        .handshake_timeout(TIMEOUT);
+                        .handshake_timeout(timeout);
                     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                     tx.send(listener.local_addr().unwrap()).unwrap();
                     while let Some(Ok(tcp)) = giong::until_shutdown(listener.accept()).await {
@@ -120,15 +124,23 @@ impl Target {
     /// One whole handshake before any test measures. The first handshake
     /// of a process pays its cryptography's one-time setup on the worker
     /// (aws-lc-rs, with the `post-quantum` feature: 22 ms of CPU, then
-    /// 0.25 ms a handshake), which is not what any attack costs.
+    /// 0.25 ms a handshake), which is not what any attack costs. On a
+    /// crowded machine it can take longer than `STALL_TIMEOUT`: then another
+    /// one follows.
     fn warm_up(&self) {
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut conn = ClientConnection::new(self.client.clone(), name).unwrap();
-        let mut tcp = self.connect();
-        let mut answer = Vec::new();
-        let _ = rustls::Stream::new(&mut conn, &mut tcp).read_to_end(&mut answer);
-        assert_eq!(answer, b"ok", "the warm-up handshake failed");
-        self.outcomes(1);
+        let until = Instant::now() + Duration::from_secs(10);
+        for tried in 1.. {
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut conn = ClientConnection::new(self.client.clone(), name).unwrap();
+            let mut tcp = self.connect();
+            let mut answer = Vec::new();
+            let _ = rustls::Stream::new(&mut conn, &mut tcp).read_to_end(&mut answer);
+            self.outcomes(tried);
+            if answer == b"ok" {
+                break;
+            }
+            assert!(Instant::now() < until, "the warm-up handshakes failed");
+        }
         self.outcomes.lock().unwrap().clear();
     }
 
@@ -214,7 +226,7 @@ fn one_byte_records(wire: &[u8]) -> Vec<u8> {
 /// handshake timeout, and while they wait the server holds little for each.
 #[test]
 fn handshakes_that_stall_slowloris() {
-    let target = Target::start();
+    let target = Target::start(STALL_TIMEOUT);
     let (_, hello) = target.client_hello();
     let m = target.meter.start();
     let mut silent: Vec<TcpStream> = (0..100).map(|_| target.connect()).collect();
@@ -229,7 +241,7 @@ fn handshakes_that_stall_slowloris() {
     assert!(outcomes.iter().all(|(ok, _)| !ok));
     let longest = outcomes.iter().map(|(_, t)| *t).max().unwrap();
     assert!(
-        longest < TIMEOUT * 4,
+        longest < STALL_TIMEOUT * 4,
         "a stalled handshake lasted {longest:?}"
     );
     for tcp in silent.iter_mut().chain(&mut slow) {
@@ -248,7 +260,7 @@ fn handshakes_that_stall_slowloris() {
 /// handshake goes in records of one byte, and completes.
 #[test]
 fn a_client_hello_a_byte_a_record() {
-    let target = Target::start();
+    let target = Target::start(TIMEOUT);
     let m = target.meter.start();
     let (mut conn, hello) = target.client_hello();
     let mut tcp = target.connect();
@@ -285,7 +297,7 @@ fn a_client_hello_a_byte_a_record() {
 /// no length. Each closes the connection at once, never after the timeout.
 #[test]
 fn bytes_that_are_not_a_handshake() {
-    let target = Target::start();
+    let target = Target::start(TIMEOUT);
     let m = target.meter.start();
     let cases: [(&str, Vec<u8>); 5] = [
         (
