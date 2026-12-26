@@ -1800,7 +1800,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 ## What happened
 
-The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 client resets its stream with `RST_STREAM`) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
+The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 or HTTP/3 client resets its stream) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
 
 ## How to fix it
 
@@ -1817,7 +1817,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 The request body uses `Transfer-Encoding: chunked`, and its framing is broken: a chunk size that is not hexadecimal, a chunk not followed by CRLF, a line longer than 4 KiB, or more than 16 KiB of chunk extensions in all. The pieces before the broken framing were delivered. The connection closes after the response.
 
-Over HTTP/2 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, or more data than the flow-control window allowed. The server resets the stream (`RST_STREAM`); the connection goes on.
+Over HTTP/2 and HTTP/3 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, a frame that does not belong there, or, over HTTP/2, more data than the flow-control window allowed. The server resets the stream; the connection goes on, unless the fault was one of the whole connection.
 
 ## How to fix it
 
@@ -3860,11 +3860,14 @@ Raised by giong-quic, building a `ServerConfig`, `ClientConfig` or `TransportCon
 
 The configuration cannot work for QUIC. QUIC carries TLS 1.3 only (RFC 9001), so a rustls configuration that allows no TLS 1.3 is refused; QUIC also requires an ALPN protocol to be agreed, so a configuration with no `alpn_protocols` is refused. A transport setting out of range (for example a window larger than 2^62 bytes) is refused too.
 
+Binding an endpoint raises it as well when `GIONG_QUIC_ENGINE` in the environment names an engine this build does not have: `native` without giong-quic's `unstable-native-quic` feature, or any value other than `native` and `quinn`.
+
 ## How to fix it
 
 - Build the rustls configuration with TLS 1.3 enabled (rustls' defaults include it).
 - Set `alpn_protocols`, for example `vec![b"h3".to_vec()]` for HTTP/3.
 - Keep transport settings within the ranges given in their documentation.
+- Unset `GIONG_QUIC_ENGINE`, or build with the feature it needs.
 
 [All error codes](README.md)
 "#),

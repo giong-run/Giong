@@ -382,8 +382,8 @@ async fn serve() -> std::io::Result<()> {
   `giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])` to trust
   the machine's certificate authorities. With early data on in `quic`, only GET, HEAD and
   OPTIONS requests without a body go in 0-RTT. Not through a proxy.
-- **Checked** with `h3spec` in CI: all 86 cases pass (with 0-RTT on, `GIONG_EARLY_DATA=1`,
-  which one of them needs). `cargo run --release -p giong-http --features
+- **Checked** with `h3spec` in CI: all 86 cases pass on both QUIC engines (with 0-RTT on,
+  `GIONG_EARLY_DATA=1`, which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
 - **Measured** on bare metal (giong 1.5, 2026-11-27) on 27-byte answers: 396k requests/s against
   308k for h3 on quinn with one worker, and 1.37M against 816k with four, where giong has an

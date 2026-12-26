@@ -25,7 +25,9 @@ rest.
 
 The measured column is from one release run on a 4-vCPU virtual machine (Linux 6.18,
 Rust 1.100), 2026-12-04; the rows for the attacks published from June to December 2026 (the
-HTTP/2 Bomb, header accordions, RUSTSEC-2026-0676 and 0682) from one on 2026-12-19.
+HTTP/2 Bomb, header accordions, RUSTSEC-2026-0676 and 0682) from one on 2026-12-19; the heap and
+packets of a QUIC peer that acknowledges nothing or whose 1-RTT packets come too early from a debug
+build on 2026-12-25.
 
 ## Running them
 
@@ -39,7 +41,7 @@ cargo test --release -p giong --test attacks_dns -- --nocapture
 
 The suites run on Linux only (they read `/proc`). HTTP/3 runs against the default QUIC engine;
 `GIONG_QUIC_ENGINE=native` with `--features giong-quic/unstable-native-quic` runs it against
-the native one.
+the native one, as CI does too (`native_quic` in `scripts/check.sh`).
 
 ## What they found
 
@@ -48,13 +50,13 @@ Nine weaknesses, all fixed in the same change as their test:
 | Where | Attack | Before | After |
 |---|---|---|---|
 | giong-http HTTP/3 | Rapid reset over QUIC: a request cancelled with `STOP_SENDING` kept its handler running to its end | 100 handlers left running per 100 cancelled requests | dropped at once; 5,000 cancels cost 17 ms CPU, 0.5 MB |
-| giong-quic native | Gapped stream pieces (RUSTSEC-2026-0185 and 0341 in quinn-proto) | 201 MB and 34.6 s CPU for one connection | refused after 1,025 pieces: 92 KB, 0.3 ms |
+| giong-quic native | Gapped stream pieces (RUSTSEC-2026-0185 and 0341 in quinn-proto) | 201 MB and 34.6 s CPU for one connection | no more than 1,024 pieces kept: 89 KB, 3.6 ms |
 | giong-quic native | Empty DATAGRAM frames (RUSTSEC-2026-0342 in quinn-proto) | 537 MB for 10 M frames | 133 KB |
 | giong-quic native | One event queued per STREAM / MAX_STREAM_DATA frame | 168 MB for 4 M empty STREAM frames | 1 KB |
 | giong-tls records | Key update requests from a peer that never reads | 8.4 MB for 310,000 requests, growing | 66 KB |
 | giong DNS | Header record counts sized the decoder (RUSTSEC-2026-0491 in hickory-proto) | 3.2 MB per 30-byte datagram | 31 KB |
 | giong-http HTTP/2 and HTTP/3 | The HTTP/2 Bomb and header accordions cut to stay under `max_head_size` on every stream: decoded heads did not count against `max_buffered_request_bytes`, only bodies | 6.5 MB a connection for 13 KB sent, 104 MB for 16 connections, held for `request_timeout` | heads count past 4 KiB each: 73 MB for 16 connections with the default budget of 64 MiB, the streams beyond it refused |
-| giong-quic native | PATH_CHALLENGE frames from a peer that acknowledges nothing: each answer a 1,200-byte datagram outside the congestion window, remembered until acknowledged | 200,000 packets tracked, 10.5 MB, 244 MB sent | 22 tracked, 1.3 KB; answers to another address are not tracked |
+| giong-quic native | PATH_CHALLENGE frames from a peer that acknowledges nothing: each answer a 1,200-byte datagram outside the congestion window, remembered until acknowledged | 200,000 packets tracked, 10.5 MB, 244 MB sent | 27 tracked, 4.3 KB; answers to another address are not tracked |
 | giong-quic native | ACK frames that acknowledge nothing new, 280 to a packet, each a pass over every packet in flight | 3.5 s CPU for 2,000 packets with 5,967 in flight | under 0.2 s |
 
 Also fixed on the way: the native QUIC engine ignored STREAM_DATA_BLOCKED for a stream past the
@@ -137,11 +139,15 @@ quinn with frames and QPACK written by hand.
 | Frames that do no work: empty DATA, reserved types on the control stream | CVE-2019-9518 on HTTP/3 | `frames_that_do_no_work` | H3_EXCESSIVE_LOAD; 2 MiB, 500 ms | 80 KB, 0.7 ms |
 | Control stream frames out of place (a second SETTINGS) | RFC 9114 7.2.4 | `control_stream_frames_out_of_place` | H3_FRAME_UNEXPECTED | pass |
 | Slow read of large responses | CVE-2019-9511 on HTTP/3 | `slow_read_of_large_responses` | 24 MiB | 2.5 MB |
+| Streams opened and reset before the server takes any: the client allows no control stream, so none is taken | found here | `streams_reset_before_the_server_takes_them` | at most `max_streams` (100) opened; 1 MiB | pass |
+| Downloads nobody reads, then cancelled, with a response behind them waiting for room | found here | `cancelled_downloads_let_the_next_response_go` | the response is whole within 2 s of the cancel | pass |
 | A file range past the end of the file, after a large response on another stream | IIS2Bleed, CVE-2026-145705 | `file_ranges_past_the_end_send_only_the_file_over_http3_iis2bleed` | only the file's own bytes, then a reset | pass |
 
 ## QUIC, native engine
 
-Connection: [`giong-quic/src/native/conn/tests/attacks.rs`](../giong-quic/src/native/conn/tests/attacks.rs).
+Connection: [`giong-quic/src/native/conn/tests/attacks.rs`](../giong-quic/src/native/conn/tests/attacks.rs);
+a few on paths and places are beside it, in `loss.rs`, `streams_paths.rs`, `endpoint.rs` and
+`drive.rs`.
 The hostile peer's frames go into the server's frame handling as if they came in authenticated
 packets. The default (quinn-proto) engine is covered by quinn-proto's own fixes at giong-quic's
 version floor, RUSTSEC-2026-0523 also by
@@ -153,12 +159,12 @@ peer.
 | Attack | Published | Test | Bound | Measured |
 |---|---|---|---|---|
 | Frames naming streams far beyond MAX_STREAMS (MAX_STREAM_DATA, STOP_SENDING, RESET_STREAM, STREAM_DATA_BLOCKED, STREAM) | quinn-proto RUSTSEC-2026-0523 | `frames_naming_streams_beyond_the_limit_rustsec_2026_0523` | STREAM_LIMIT_ERROR, nothing opened; 64 KiB, 10 ms | 66 B, under 2 µs |
-| A Retry token too long for the datagram | quinn-proto RUSTSEC-2026-0524 | `a_long_retry_token_rustsec_2026_0524` | no panic, no datagram over the limit | 62 KB for a 60 KB token, 35 µs |
-| A long address validation token | NEW_TOKEN, RFC 9000 8.1.3 | `a_long_address_token` | as above | pass |
-| Gapped stream pieces never readable | quinn-proto RUSTSEC-2026-0185, 0341 | `gapped_stream_pieces_rustsec_2026_0185_0341` | refused past 1,024 gaps; 100 streams just under: 16 MiB, 200 ms | 92 KB, 0.3 ms; 8.7 MB, 32 ms (was 201 MB, 34.6 s) |
-| One-byte pieces at every other offset: on a stream of each kind, on the CRYPTO stream of each packet number space (Initial and Handshake before the handshake ends, 1-RTT after), then just under the cap on all 200 streams the peer may open | s2n-quic RUSTSEC-2026-0676 (CVE-2026-150127, December 2026) | `one_byte_pieces_at_every_other_offset_rustsec_2026_0676` | closed at piece 1,025 with INTERNAL_ERROR (streams) or CRYPTO_BUFFER_EXCEEDED (CRYPTO, before an eighth of its buffer); 256 KiB, 20 ms each; 200 streams: 32 MiB, 1 s | 85 KB, 0.2 ms each; 16.4 MB, 50 ms for 1.39 MB of frames |
-| Packets numbered with gaps, 40,000 of them, in order and out of order | the shape of RUSTSEC-2026-0676 on the ranges kept for ACK frames | `packets_numbered_with_gaps` | at most 64 ranges kept, nothing tracked for the ACKs sent; 64 KiB, 1 s | 64 ranges, 5.6 KB, 43 ms |
-| A peer that acknowledges nothing: 200,000 PATH_CHALLENGE frames on the path, 200,000 from a second address, then a response of 4 MiB for 20 s | the shape of RUSTSEC-2026-0676 on the packets sent; found here | `a_peer_that_never_acknowledges` | at most 64 packets tracked and 64 full-size datagrams; answers to the second address within three times what came from it and not tracked; 64 KiB | 22 tracked, 1.3 KB (was 200,000 tracked, 10.5 MB, 244 MB sent); 0 tracked (was 200,000); 27 tracked |
+| A Retry token too long for the datagram | quinn-proto RUSTSEC-2026-0524 | `a_long_retry_token_rustsec_2026_0524`, `a_retry_token_leaves_room_for_the_handshake_or_ends_the_attempt` | no panic, no datagram over the limit; with no room for the handshake the attempt ends at once | 62 KB for a 60 KB token, 35 µs |
+| A long address validation token | NEW_TOKEN, RFC 9000 8.1.3 | `a_long_address_token` | no panic, no datagram over the limit; tokens of more than 512 bytes are not kept (`a_token_too_long_to_send_does_not_stop_the_next_connection`) | pass |
+| Gapped stream pieces never readable | quinn-proto RUSTSEC-2026-0185, 0341 | `gapped_stream_pieces_rustsec_2026_0185_0341` | packets past 1,024 gaps dropped as if lost, the connection stays; 100 streams just under: 16 MiB, 200 ms | 89 KB, 3.6 ms for ten times the cap; 8.7 MB, 56 ms (was 201 MB, 34.6 s) |
+| One-byte pieces at every other offset: on a stream of each kind, on the CRYPTO stream of each packet number space (Initial and Handshake before the handshake ends, 1-RTT after), then just under the cap on all 200 streams the peer may open | s2n-quic RUSTSEC-2026-0676 (CVE-2026-150127, December 2026) | `one_byte_pieces_at_every_other_offset_rustsec_2026_0676` | streams: packets past 1,024 pieces dropped as if lost; CRYPTO: closed at piece 1,025 with CRYPTO_BUFFER_EXCEEDED in Handshake packets, at the first in Initial and 1-RTT ones; 256 KiB, 20 ms each; 200 streams: 32 MiB, 1 s | 82 KB, 1.2 ms each; 16.4 MB, 117 ms for 1.39 MB of frames |
+| Packets numbered with gaps, 40,000 of them, in order and out of order | the shape of RUSTSEC-2026-0676 on the ranges kept for ACK frames | `packets_numbered_with_gaps` | at most 64 ranges kept, at most 16 of the ACKs sent tracked; 64 KiB, 1 s | 64 ranges, 7.5 KB, 73 ms |
+| A peer that acknowledges nothing: 200,000 PATH_CHALLENGE frames on the path, 200,000 from a second address, then a response of 4 MiB for 20 s | the shape of RUSTSEC-2026-0676 on the packets sent; found here | `a_peer_that_never_acknowledges` | at most 64 packets tracked and 64 full-size datagrams; answers to the second address within three times what came from it and not tracked; 64 KiB | 27 tracked, 4.3 KB (was 200,000 tracked, 10.5 MB, 244 MB sent); 0 tracked (was 200,000); 26 tracked |
 | The same against quinn-proto: 5,000 challenges on the path, 5,000 from a second address | as above | `a_peer_that_never_acknowledges_quinn_proto` | at most 64 datagrams sent back; 64 KiB | 11 and 15 datagrams; 5.3 KB each |
 | ACK frames that acknowledge nothing new, 280 to a packet, 2,000 packets, against 5,967 packets in flight; then one ACK frame for each of those packets | found here | `ack_frames_that_acknowledge_nothing_new` | ten times what the same packets cost with nothing in flight, plus 100 ms; 64 KiB | 105 ms, 56 ms with nothing in flight (was 3.5 s); one frame for each packet: 112 ms for 5,967 |
 | Empty STREAM frames between overlapping pieces, then 4 million more | quinn-proto RUSTSEC-2026-0338 | `empty_stream_frames_rustsec_2026_0338` | 64 KiB, 2 s | 1 KB, 145 ms (was 168 MB) |
@@ -171,16 +177,38 @@ peer.
 | CRYPTO data far ahead, and gapped | RFC 9000 7.5 | `crypto_frames_far_ahead_and_gapped` | CRYPTO_BUFFER_EXCEEDED; 512 KiB | 88 KB, 0.2 ms |
 | A frame type the packet type forbids (17 types in Initial and Handshake packets, first or after an allowed frame; NEW_TOKEN and HANDSHAKE_DONE from a client) | QUIC-Attacker F1 to F9 (USENIX Security 2026); XQUIC CVE-2026-6328, Kwik, Neqo | `frames_the_packet_type_forbids_quic_attacker` | PROTOCOL_VIOLATION, no stream opened, not established; 64 KiB, 10 ms | 110 B to 3.7 KB, under 8 µs each |
 | STOP_SENDING or RESET_STREAM with STREAM for one stream, either order, one packet or two; a skipped stream ID; sizes that contradict; frames for streams only the server opens | QUIC-Attacker S1 to S9; crashes in Neqo, quiche, LSQUIC | `stream_frames_in_conflicting_orders_quic_attacker` | no close, the data read or the reset seen, the next stream served; FINAL_SIZE_ERROR and STREAM_STATE_ERROR for the last two; 128 KiB, 10 ms | 69 KB (64 KiB of it the test's own datagram buffer), under 25 µs |
+| Streams opened, reset and stopped at once, by a peer that acknowledges nothing | found here; RFC 9000 3.1 | `reset_and_stopped_streams_never_acknowledged` | the streams' allowance does not come back before their RESET_STREAM is acknowledged; 256 KiB, 500 ms | 66 KB, 0.1 ms |
+| MAX_DATA raised a byte at a time, 280 frames to a packet, with 100 streams open | found here | `max_data_raised_byte_by_byte` | 64 KiB, 200 ms for 560,000 raises | 1.5 KB, 22 ms |
+| One stream stopped 21,800 times in one datagram | found here | `one_stream_stopped_again_and_again` | 80 KiB with the datagram's own 64, 20 ms; nothing kept (512 KiB for good before) | 66 KB, 0.8 ms |
+| MAX_STREAMS raised by one 19,606 times in one datagram | found here | `stream_limit_raised_one_by_one` | the application is told once; 80 KiB, 20 ms (1.3 MB for good before) | 0 B, 0.4 ms |
+| CRYPTO data in an Initial packet once the Handshake keys are there | RFC 9001 4.1.3 | `new_crypto_data_at_an_old_encryption_level` | PROTOCOL_VIOLATION | pass |
+| A client that never finishes its handshake but keeps it going, on every place | found here | `handshakes_kept_up_and_never_finished` | gone after 30 s, whatever comes (they stayed for good); the next client gets a place | pass |
+| One client that opens connection after connection and finishes none | found here | `who_opens_many_connections_keeps_out_only_itself` | a client from another network gets a place, and keeps it | pass |
+| Unidirectional streams with a FIN and no data, then RESET_STREAM, 13 bytes each | found here; the shape of CVE-2023-44487 | `empty_streams_reset_before_they_are_taken` | at most `max_streams` (100) opened until the application takes them (85,477 opened with 1.1 MB) | 100 |
+| A Finished behind a CONNECTION_CLOSE in one datagram | found here; RFC 9000 10.2.2 | `a_finished_behind_a_connection_close` | the connection stays closed (it came back, with no owner to end it) | pass |
+| A PATH_CHALLENGE from a forged address, in the packet that moves the path there | found here; RFC 9000 8.1 | `a_challenge_that_moves_the_path_draws_three_times_its_size_and_no_more` | at most three times its size to that address (six times before) | pass |
+| Packets from two addresses in turn | found here; RFC 9000 9.4 | `a_path_left_and_taken_up_again_keeps_its_window_and_what_is_in_it` | each path keeps its window and what is in flight (each change gave a fresh window) | pass |
+| A peer that goes on sending after the connection was closed | found here; RFC 9000 10.2 | `a_closed_connection_goes_though_its_peer_keeps_sending` | gone after three probe timeouts | pass |
+| A copy of a client's packet, sent to another address of the server | found here; RFC 9000 9 | `a_copy_sent_to_another_address_does_not_move_the_source_address` | answers go on leaving from the address the client connected to | pass |
+| An MTU probe of the old path acknowledged after the peer moved | found here; RFC 9000 9.4 | `an_mtu_probe_of_the_old_path_does_not_raise_the_new_ones` | the new path keeps its 1,200 bytes | pass |
 | A client that never finishes its handshake but keeps it going (default engine) | found here | `a_handshake_ends_whatever_the_client_does` ([`proto.rs`](../giong-quic/src/proto.rs)) | gone after 30 s, whatever comes (it stayed for as long as packets came) | pass |
 | One client that opens connection after connection and finishes none, on every place (default engine) | found here | `unfinished_handshakes_give_way_to_a_client_from_elsewhere` ([`proto.rs`](../giong-quic/src/proto.rs)) | a client from another network gets a place (it was refused) | pass |
-| The same with connections that take a place in other ways: closed in their first packet, resumed with 0-RTT and left there, or finished while the application takes none (default engine) | found here | `connections_that_failed_at_once_give_way`, `early_connections_that_go_no_further_give_way`, `connections_no_one_takes_give_way` ([`proto.rs`](../giong-quic/src/proto.rs)) | a client from another network gets a place (it was refused) | pass |
-| The same from many addresses of one network (default engine) | found here | `many_addresses_of_one_network_count_as_one` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | an IPv4 /24 or /16, or an IPv6 /48 or /32, that holds the most places gives one up | pass |
-| One client that a full server turns away, and that asks again with every packet, so that who makes room is worked out each time (default engine) | #1154, in its review | `many_who_ask_are_answered_from_one_count` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | once in 10 ms for all who ask, however many | 5 to 7 µs an Initial, what the refusal costs by itself (119 to 246 µs before; [measured](../bench/results/quic/full-server-2026-12/README.md)) |
-| Connections the application takes none of, each moved to a forged address of another network by one packet (default engine) | found here; RFC 9000 9.3.1 | `a_forged_address_does_not_hide_who_holds_the_places` ([`proto.rs`](../giong-quic/src/proto.rs)) | they count for the address each began from: a client from elsewhere gets a place (it was refused) | pass |
+| The same with connections that take a place in other ways: closed in their first packet, resumed with 0-RTT and left there, or finished while the application takes none (both engines) | found here | `connections_that_failed_at_once_give_way` ([`proto.rs`](../giong-quic/src/proto.rs)), `connections_that_failed_at_once_take_no_place` ([`endpoint.rs`](../giong-quic/src/native/endpoint.rs)), `early_connections_that_go_no_further_give_way` ([`proto.rs`](../giong-quic/src/proto.rs) and [`drive.rs`](../giong-quic/src/drive.rs)), `connections_no_one_takes_give_way` ([`proto.rs`](../giong-quic/src/proto.rs) and [`endpoint.rs`](../giong-quic/src/native/endpoint.rs)) | a client from another network gets a place (it was refused) | pass |
+| The same from many addresses of one network (both engines) | found here | `many_addresses_of_one_network_count_as_one` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | an IPv4 /24 or /16, or an IPv6 /48 or /32, that holds the most places gives one up | pass |
+| One client that a full server turns away, and that asks again with every packet, so that who makes room is worked out each time (both engines) | #1154, in its review | `many_who_ask_are_answered_from_one_count` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | once in 10 ms for all who ask, however many | 5 to 7 µs an Initial, what the refusal costs by itself (119 to 246 µs before; [measured](../bench/results/quic/full-server-2026-12/README.md)) |
+| Connections the application takes none of, each moved to a forged address of another network by one packet (both engines) | found here; RFC 9000 9.3.1 | `a_forged_address_does_not_hide_who_holds_the_places` ([`proto.rs`](../giong-quic/src/proto.rs) and [`endpoint.rs`](../giong-quic/src/native/endpoint.rs)) | they count for the address each began from: a client from elsewhere gets a place (it was refused) | pass |
 | A server on two addresses with one configuration: the connection ID of one's client, seen on the path and sent to the other, which answers with the stateless reset that ends the connection (both engines) | found here; RFC 9000 21.11 | `an_endpoint_resets_no_connection_of_another_one` ([`route.rs`](../giong-quic/tests/route.rs)) | the connection goes on | pass |
+| A stateless reset token of zeros, picked by a client that was let in, against other clients' first packets, which are filled up with zeros; also from an address the client only claims | found here; RFC 9000 10.3.1 | `a_reset_token_catches_nothing_from_another_address`, `a_reset_token_catches_nothing_from_a_claimed_address` ([`endpoint.rs`](../giong-quic/src/native/endpoint.rs)) | a token counts only for datagrams from the last address its peer has proven (it swallowed the first packets of every client) | pass |
+| Early data that comes late, in several packets of one datagram, to a server that has not validated the address | found here; RFC 9000 8.1 | `the_packets_of_one_datagram_share_its_amplification_limit` ([`rfc9000.rs`](../giong-quic/src/native/conn/tests/rfc9000.rs)) | at most three times the datagram: 972 bytes for 324 (3,888 before) | pass |
+| A client that comes from another address with each of 200,000 packets and acknowledges nothing, or goes home after each of 20,000 and acknowledges only the PATH_CHALLENGE to the address it left | found here; RFC 9000 9.3 | `a_peer_on_the_move_that_never_acknowledges`, `a_peer_on_the_move_that_acknowledges_what_is_not_remembered` | followed 64 times in a row, then not until it acknowledges something; 128 KiB | 66 and 1 tracked, 18 KB (was 200,000 and 20,000 tracked) |
+| 1-RTT packets that come before the handshake is over, ten datagrams of 65,000 bytes | found here | `packets_that_wait_for_the_end_of_the_handshake` | four of at most 4,096 bytes wait; 17 KiB | 0 B (was 260 KB) |
+| A client from elsewhere that names a loopback address as its new one | RFC 9000 21.5.6 | `a_client_from_elsewhere_does_not_move_to_a_loopback_address` ([`rfc9000.rs`](../giong-quic/src/native/conn/tests/rfc9000.rs)) | not followed; nor on the default engine | pass |
 | A client with a connection that names one forged source address after another (default engine) | found here; RFC 9000 8.1 | `a_client_cannot_have_one_address_after_another_flooded` ([`proto.rs`](../giong-quic/src/proto.rs)) | one datagram (1,200 to 1,452 bytes) to each of at most eight addresses, and to one more a second (2,526 to every one before) | pass |
 | Small packets that only ask for an answer (PATH_CHALLENGE), each from another forged address (default engine) | found here; RFC 9000 8.2.2 | `an_answer_elsewhere_is_three_times_the_question_at_most` ([`proto.rs`](../giong-quic/src/proto.rs)) | no answer to less than 400 bytes (1,200 for 35 before) | pass |
 | Datagrams from the client's own address that only name its connection, to have more go to an address it forged, for its first packet or for a move later (default engine) | found here; RFC 9000 8.1 | `what_comes_from_elsewhere_buys_a_new_address_nothing`, `what_comes_from_home_buys_the_next_address_nothing` ([`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from the forged address, and one datagram, which quinn-proto adds (7,400 bytes for 1,200 and 13,200 for 1,516 before) | pass |
+| Clients the server does not know yet, many at once, honest and hostile: first packets of any size, cut, damaged, repeated, late and from forged addresses, unknown versions, packets for no connection, early data and tokens used again (both engines) | RFC 9000 6.1, 8.1, 10.3.3 | `strangers_get_no_more_than_they_should` ([`drive.rs`](../giong-quic/src/drive.rs) and [`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from each address (the default engine: one datagram more for a connection); no answer larger than a packet that starts no connection; 72 places and 5 MiB; an honest client gets in within 8 s; nothing left | 2.2 and 2.5 MB |
+| A client's packet with a forged source, to pass for another address in `remote_addr` (default engine) | found here; RFC 9000 9.3.1 | `an_address_nobody_has_answered_from_is_not_the_peers`, `no_order_of_packets_proves_an_address_that_cannot_answer` ([`proto.rs`](../giong-quic/src/proto.rs)) | the address named is the last the client has answered from | pass |
+| Streams the peer resets and the application drops unread, to widen the connection's window (default engine) | found here; RFC 9000 4.1 | `streams_that_were_reset_do_not_widen_the_connection_window` ([`parity.rs`](../giong-quic/tests/parity.rs)) | no more unread than the window, 8 MiB by default (180 MiB before) | pass |
 
 The same probes went over the wire to both engines from TLS-Attacker 7.8.0, a QUIC stack
 that shares no code with either (196 probes each, 2026-12-12): the same outcome on both,
@@ -295,6 +323,8 @@ last line 2026-12-19):
 ## Not covered yet
 
 - HTTP/1.1 and HTTP/2 *client* attacks (a hostile server against `giong-http`'s client).
+- The default QUIC engine's PATH_CHALLENGE to an address not proven yet has 1,200 bytes for a packet
+  of 33, where RFC 9000 (8.1) allows 99. That is quinn-proto 0.11.19's, which giong-quic can only
+  bound from outside, as it does for the number of addresses (above). The native engine holds to the
+  limit.
 - A Tokio-free run of the HTTP/3 attacker (it uses quinn on Tokio as the hostile client).
-- The h3 suite against the native QUIC engine runs on request (`GIONG_QUIC_ENGINE=native`),
-  not in CI.
