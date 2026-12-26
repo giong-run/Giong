@@ -11,6 +11,13 @@
 //! Later binds of the port (the other workers) set it before binding, and
 //! join the first.
 //!
+//! A listener takes it once it listens, not before: every listener sets
+//! `SO_REUSEADDR`, and Linux lets two sockets that both set it bind one port
+//! while neither listens. It is `listen` that refuses the second of them, but
+//! not when both have `SO_REUSEPORT` by then: two processes that bound a port
+//! at the same moment both listened on it, and each got some of the other's
+//! connections ([`listen_first`]).
+//!
 //! Linux looks at `SO_REUSEPORT` as it is when a later socket binds, so the
 //! first socket can take it after its own bind. gVisor's network stack
 //! records it at the bind: there the socket whose bind made the check is
@@ -59,6 +66,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::sys::socket::Socket;
 #[cfg(unix)]
@@ -244,16 +252,21 @@ impl Held {
     }
 }
 
-/// Creates a socket with `new` and binds it to `addr`, refused with
-/// `AddrInUse` when a socket of another process, or one this process did
-/// not bind through here, holds the port. Port 0 is not checked: the kernel
-/// picks the port.
+/// How many connections may wait in a listener's queue; the kernel caps it at
+/// its own limit (`net.core.somaxconn` on Linux).
+const BACKLOG: i32 = 4096;
+
+/// Creates a socket with `new`, binds it to `addr` and, for TCP, listens;
+/// refused with `AddrInUse` when a socket of another process, or one this
+/// process did not bind through here, holds the port. Port 0 is not checked:
+/// the kernel picks the port.
 ///
 /// `new` creates the socket and sets its other options; this sets
 /// `SO_REUSEADDR` and `SO_REUSEPORT` and binds. `share` says whether the
 /// socket takes part in sharing at all (a UDP socket on port 0 does not: it
-/// is bound without `SO_REUSEPORT`). `new` may be called twice, where the
-/// first socket of a port has to be bound again (see [`bind_first`]).
+/// is bound without `SO_REUSEPORT`). `new` may be called more than once, where
+/// a socket has to be bound again (see [`listen_first`], [`join`] and
+/// [`bind_first`]).
 pub(crate) fn bind(
     proto: Proto,
     addr: SocketAddr,
@@ -267,6 +280,14 @@ pub(crate) fn bind(
     bind_with(proto, addr, share, new, Joins::Find)
 }
 
+/// Starts to listen if `sock` is a TCP socket.
+fn listen(proto: Proto, sock: &Socket) -> io::Result<()> {
+    match proto {
+        Proto::Tcp => sock.listen(BACKLOG),
+        Proto::Udp => Ok(()),
+    }
+}
+
 /// How the first socket of a port learns whether sockets bound later can
 /// join it when it takes `SO_REUSEPORT` after its own bind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +297,16 @@ enum Joins {
     /// They cannot, as on gVisor. For tests.
     #[cfg(all(test, unix))]
     Never,
+}
+
+impl Joins {
+    fn late(self, proto: Proto) -> bool {
+        match self {
+            Joins::Find => late_reuse_port_joins(proto),
+            #[cfg(all(test, unix))]
+            Joins::Never => false,
+        }
+    }
 }
 
 fn bind_with(
@@ -312,6 +343,7 @@ fn bind_with(
         let sock = new()?;
         sock.bind(&addr.into())?;
         check_bound(&sock, addr)?;
+        listen(proto, &sock)?;
         return Ok((sock, None));
     }
     // Held across the bind, so that two workers binding the same port for
@@ -321,14 +353,15 @@ fn bind_with(
         .get(&(proto, addr.port()))
         .copied()
         .unwrap_or_default();
-    let sock = if addr.port() != 0 && (known.live == 0 || !overlaps_own(proto, addr)) {
-        bind_first(proto, new, addr, known.released, joins)?
-    } else {
-        let sock = new()?;
-        set_reuse_port(&sock)?;
-        sock.bind(&addr.into())?;
-        check_bound(&sock, addr)?;
+    let first = addr.port() == 0 || known.live == 0 || !overlaps_own(proto, addr);
+    let sock = if first && proto == Proto::Tcp && joins.late(proto) {
+        listen_first(new, addr)?
+    } else if first && addr.port() != 0 {
+        let sock = bind_first(proto, new, addr, known.released, joins)?;
+        listen(proto, &sock)?;
         sock
+    } else {
+        join(proto, new, addr)?
     };
     let port = match addr.port() {
         0 => sock
@@ -378,6 +411,7 @@ fn bind_shared(
             }
             sock.bind(&addr.into())?;
             check_bound(&sock, addr)?;
+            listen(proto, &sock)?;
             if addr.port() == 0 {
                 let port = sock.local_addr()?.as_socket().map_or(0, |a| a.port());
                 addr.set_port(port);
@@ -406,6 +440,77 @@ fn set_reuse_port(_sock: &Socket) -> io::Result<()> {
     Ok(())
 }
 
+/// Binds the first listener of a port in this process, and listens. Where
+/// sockets bound later can join one that took `SO_REUSEPORT` late (Linux):
+/// [`bind_first`] is for the others.
+///
+/// The bind fails with `EADDRINUSE` when another socket listens on the port,
+/// and passes one that is only bound (both set `SO_REUSEADDR`), as another
+/// process's is that got this far at the same moment. Then the first to
+/// listen has the port, and `listen` fails with `EADDRINUSE` for the other,
+/// since neither has `SO_REUSEPORT` yet. It takes that only once the port is
+/// its own.
+///
+/// Refused by `listen`, it starts again: from port 0 with another port, and
+/// for a port that was named the bind now tells whether the other listens. It
+/// may not: Linux marks a socket as listening before it looks for others, so
+/// two that listen at the same instant can both be refused.
+fn listen_first(new: impl Fn() -> io::Result<Socket>, addr: SocketAddr) -> io::Result<Socket> {
+    let mut tries = 16;
+    loop {
+        let sock = new()?;
+        sock.bind(&addr.into())?;
+        check_bound(&sock, addr)?;
+        #[cfg(test)]
+        tests::bound(&sock);
+        tries -= 1;
+        match sock.listen(BACKLOG) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries > 0 => continue,
+            listening => listening?,
+        }
+        // The kernel looks at the option as it is when a later socket binds,
+        // so the next worker joins this one.
+        set_reuse_port(&sock)?;
+        return Ok(sock);
+    }
+}
+
+/// Binds a socket to a port that others of this process hold, with
+/// `SO_REUSEPORT` from the start, and for TCP listens.
+///
+/// Another process may be about to be refused the port ([`listen_first`]).
+/// For that moment its socket counts as listening, without `SO_REUSEPORT`, and
+/// Linux refuses this one as well. It takes less than a microsecond, or as
+/// long as that process is kept from running just then, so this one asks again
+/// for a while.
+fn join(
+    proto: Proto,
+    new: impl Fn() -> io::Result<Socket>,
+    addr: SocketAddr,
+) -> io::Result<Socket> {
+    let once = || -> io::Result<Socket> {
+        let sock = new()?;
+        set_reuse_port(&sock)?;
+        sock.bind(&addr.into())?;
+        check_bound(&sock, addr)?;
+        listen(proto, &sock)?;
+        Ok(sock)
+    };
+    for pause in [0, 1, 2, 4, 8, 16] {
+        match once() {
+            Err(e)
+                if e.kind() == io::ErrorKind::AddrInUse
+                    && proto == Proto::Tcp
+                    && addr.port() != 0 =>
+            {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            joined => return joined,
+        }
+    }
+    once()
+}
+
 /// Binds the first socket of an address in this process: without
 /// `SO_REUSEPORT`, so that the bind fails with `EADDRINUSE` when a socket
 /// that is not one of this process's released ones holds `addr`, then sets
@@ -429,11 +534,7 @@ fn bind_first(
     released: bool,
     joins: Joins,
 ) -> io::Result<Socket> {
-    let late = match joins {
-        Joins::Find => late_reuse_port_joins(proto),
-        #[cfg(all(test, unix))]
-        Joins::Never => false,
-    };
+    let late = joins.late(proto);
     // Two UDP sockets that both set `SO_REUSEADDR` never conflict, so this
     // lets the bind pass the sockets `Held::release` marked. It would also
     // pass another process's socket that sets it, so it is set only while
@@ -480,7 +581,7 @@ fn new_socket(proto: Proto, addr: SocketAddr) -> io::Result<Socket> {
 }
 
 /// Whether a socket that set `SO_REUSEPORT` after it was bound (and, for
-/// TCP, then listens) lets later sockets with `SO_REUSEPORT` join its port.
+/// TCP, listens) lets later sockets with `SO_REUSEPORT` join its port.
 /// Linux does; gVisor does not, and refuses them with `EADDRINUSE` (a TCP
 /// socket that does not listen yet it lets them join). Found out once per
 /// process and transport, at the first bind of a shared port, in a few
@@ -510,10 +611,10 @@ fn try_late_reuse_port(proto: Proto) -> io::Result<bool> {
     let first = new_socket(proto, any)?;
     first.set_reuse_address(proto == Proto::Tcp)?;
     first.bind(&any.into())?;
-    first.set_reuse_port(true)?;
     if proto == Proto::Tcp {
         first.listen(1)?;
     }
+    first.set_reuse_port(true)?;
     let Some(bound) = first.local_addr()?.as_socket() else {
         return Ok(true);
     };
@@ -531,7 +632,8 @@ fn try_late_reuse_port(proto: Proto) -> io::Result<bool> {
 /// reports `EADDRINUSE` when it did not.
 ///
 /// Linux 6.0.16 to 6.0.19, the last four releases of the 6.0 series, return
-/// 1 instead of -1 from bind(2) on a TCP socket whose address is in use
+/// 1 instead of -1 from bind(2) on a TCP socket whose address is in use, and
+/// from listen(2) (see [`Socket::listen`])
 /// (6.0.15 and older, 5.15 and 6.1 return -1 with `EADDRINUSE`, as do UDP
 /// and Unix sockets on those four). The standard library and `socket2` test
 /// for -1 like every caller of libc, so they take it for success. The socket
@@ -553,6 +655,24 @@ pub(crate) fn check_bound(sock: &Socket, asked: SocketAddr) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::sys::socket::{Domain, Protocol, Type};
+
+    type OtherProcess = Box<dyn FnMut(SocketAddr)>;
+
+    thread_local! {
+        /// What another process does on this thread between the bind and the
+        /// `listen` of a port's first listener.
+        static MEANWHILE: std::cell::RefCell<Option<OtherProcess>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by [`listen_first`] once `sock` is bound.
+    pub(super) fn bound(sock: &Socket) {
+        MEANWHILE.with_borrow_mut(|meanwhile| {
+            if let Some(meanwhile) = meanwhile {
+                meanwhile(sock.local_addr().unwrap().as_socket().unwrap());
+            }
+        });
+    }
 
     /// A port that was free a moment ago.
     fn free_port() -> SocketAddr {
@@ -692,6 +812,229 @@ mod tests {
         drop(open);
     }
 
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    fn tcp_socket() -> io::Result<Socket> {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        sock.set_reuse_address(true)?;
+        Ok(sock)
+    }
+
+    /// Free ports, and the sockets that hold them: bound but never listening.
+    /// The kernel gives the ports to nobody who asks for port 0, and a
+    /// listener that names one can bind it all the same.
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    fn held_ports(n: usize) -> Vec<(Socket, SocketAddr)> {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let held = |_| {
+            let sock = tcp_socket().unwrap();
+            sock.bind(&any.into()).unwrap();
+            let addr = sock.local_addr().unwrap().as_socket().unwrap();
+            (sock, addr)
+        };
+        (0..n).map(held).collect()
+    }
+
+    /// The same port on another address of this machine.
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    fn next_address(addr: SocketAddr) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 2], addr.port()))
+    }
+
+    /// The first listener takes `SO_REUSEPORT` when it listens already, on a
+    /// port it was given and on one it named: the workers join it all the
+    /// same, and the kernel spreads the connections over all of them.
+    #[test]
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    #[cfg_attr(miri, ignore = "Miri cannot set SO_REUSEPORT")]
+    fn listeners_that_join_the_first_get_a_share_of_its_connections() {
+        let tcp = |addr| bind(Proto::Tcp, addr, true, tcp_socket);
+        let (_held, named) = held_ports(1).remove(0);
+        for addr in [SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), named] {
+            let first = tcp(addr).unwrap();
+            let addr = first.0.local_addr().unwrap().as_socket().unwrap();
+            let listeners = [first, tcp(addr).unwrap(), tcp(addr).unwrap()];
+            let clients: Vec<_> = (0..48)
+                .map(|_| std::net::TcpStream::connect(addr).unwrap())
+                .collect();
+            let got = listeners.map(|(sock, hold)| {
+                sock.set_nonblocking(true).unwrap();
+                let got = std::iter::from_fn(|| sock.accept().ok()).count();
+                hold.unwrap().release(&sock);
+                got
+            });
+            assert_eq!(got.iter().sum::<usize>(), clients.len(), "{got:?}");
+            assert!(got.iter().all(|&n| n > 0), "{got:?}");
+        }
+    }
+
+    /// Two processes bind one port before either listens on it: the one that
+    /// listens first has it, and the other learns that it does not.
+    #[test]
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    #[cfg_attr(miri, ignore = "Miri cannot set SO_REUSEPORT")]
+    fn a_port_two_processes_bind_at_once_goes_to_the_first_that_listens() {
+        use std::{cell::RefCell, rc::Rc};
+        if !late_reuse_port_joins(Proto::Tcp) {
+            return;
+        }
+        let tcp = |addr| bind(Proto::Tcp, addr, true, tcp_socket);
+        // The other process listens first, and as a listener of giong's it
+        // then lets its workers join.
+        let theirs = Rc::new(RefCell::new(Vec::new()));
+        let listen_in_between = |times: usize| {
+            let theirs = theirs.clone();
+            MEANWHILE.set(Some(Box::new(move |addr: SocketAddr| {
+                if theirs.borrow().len() < times {
+                    let sock = tcp_socket().unwrap();
+                    sock.bind(&addr.into()).unwrap();
+                    sock.listen(16).unwrap();
+                    sock.set_reuse_port(true).unwrap();
+                    theirs.borrow_mut().push((sock, addr));
+                }
+            })));
+        };
+        let (_held, addr) = held_ports(1).remove(0);
+        listen_in_between(1);
+        let err = tcp(addr).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(!ports()
+            .get(&(Proto::Tcp, addr.port()))
+            .is_some_and(|p| p.live > 0));
+        theirs.borrow_mut().clear();
+
+        // From port 0 it comes up on another port.
+        listen_in_between(3);
+        let (sock, hold) = tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        MEANWHILE.set(None);
+        let got = sock.local_addr().unwrap().as_socket().unwrap();
+        assert_eq!(theirs.borrow().len(), 3);
+        assert!(theirs.borrow().iter().all(|(_, taken)| *taken != got));
+        // Its workers join it.
+        let (second, second_hold) = tcp(got).unwrap();
+        second_hold.unwrap().release(&second);
+        hold.unwrap().release(&sock);
+
+        // That this process has the port on another address says nothing about
+        // this one.
+        let (_held, addr) = held_ports(1).remove(0);
+        let (second, second_hold) = tcp(next_address(addr)).unwrap();
+        theirs.borrow_mut().clear();
+        listen_in_between(1);
+        let err = tcp(addr).unwrap_err();
+        MEANWHILE.set(None);
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        second_hold.unwrap().release(&second);
+
+        // The other process is the one that comes second.
+        let (_held, addr) = held_ports(1).remove(0);
+        let theirs = tcp_socket().unwrap();
+        theirs.bind(&addr.into()).unwrap();
+        let (sock, hold) = tcp(addr).unwrap();
+        assert_eq!(
+            theirs.listen(16).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        hold.unwrap().release(&sock);
+    }
+
+    /// As above with nothing arranged: each port goes to exactly one of them,
+    /// also when this process has it on another address already.
+    #[test]
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    #[cfg_attr(miri, ignore = "Miri cannot set SO_REUSEPORT")]
+    fn a_port_two_processes_race_for_goes_to_one_of_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !late_reuse_port_joins(Proto::Tcp) {
+            return;
+        }
+        let tcp = |addr| bind(Proto::Tcp, addr, true, tcp_socket);
+        for on_another_address in [false, true] {
+            let ports = held_ports(64);
+            let others: Vec<_> = (ports.iter().filter(|_| on_another_address))
+                .map(|(_, addr)| tcp(next_address(*addr)).unwrap())
+                .collect();
+            let at = [AtomicUsize::new(0), AtomicUsize::new(0)];
+            let together = |me: usize, i: usize| {
+                at[me].store(i, Ordering::SeqCst);
+                while at[1 - me].load(Ordering::SeqCst) < i {
+                    std::thread::yield_now();
+                }
+            };
+            let (ours, theirs) = std::thread::scope(|s| {
+                // Without the map of this process's ports, as another process.
+                let theirs = s.spawn(|| {
+                    let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                        together(1, i);
+                        listen_first(tcp_socket, *addr)
+                    };
+                    ports.iter().enumerate().map(listen).collect::<Vec<_>>()
+                });
+                let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                    together(0, i);
+                    tcp(*addr)
+                };
+                let ours: Vec<_> = ports.iter().enumerate().map(listen).collect();
+                (ours, theirs.join().unwrap())
+            });
+            let mut wrong = Vec::new();
+            for ((_, addr), pair) in ports.iter().zip(ours.iter().zip(&theirs)) {
+                match pair {
+                    (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == io::ErrorKind::AddrInUse => {}
+                    (ours, theirs) => wrong.push((addr, ours.is_ok(), theirs.is_ok())),
+                }
+            }
+            let wrong = format!("{wrong:?}");
+            for (sock, hold) in ours.into_iter().flatten().chain(others) {
+                hold.unwrap().release(&sock);
+            }
+            assert_eq!(wrong, "[]", "on another address too: {on_another_address}");
+        }
+    }
+
+    /// Another process that is refused a port keeps no worker of this one from
+    /// joining, although its socket counts as listening while the kernel makes
+    /// up its mind.
+    #[test]
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    #[cfg_attr(miri, ignore = "Miri cannot set SO_REUSEPORT")]
+    fn a_process_refused_a_port_keeps_no_worker_from_joining() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !late_reuse_port_joins(Proto::Tcp) {
+            return;
+        }
+        let tcp = |addr| bind(Proto::Tcp, addr, true, tcp_socket);
+        // Bound before anyone listened, its sockets can ask to listen more than
+        // once: a real one asks once, which is hard to meet.
+        let theirs = held_ports(64);
+        let at = AtomicUsize::new(0);
+        let mut ours = Vec::new();
+        let let_in = std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let ask = |(n, (sock, _)): (usize, &(Socket, SocketAddr))| {
+                    while at.load(Ordering::Acquire) <= n {
+                        std::thread::yield_now();
+                    }
+                    (0..20).filter(|_| sock.listen(16).is_ok()).count()
+                };
+                theirs.iter().enumerate().map(ask).sum::<usize>()
+            });
+            // The first to join each port: once one has, Linux lets the others
+            // in without a look at who listens.
+            for (n, &(_, addr)) in theirs.iter().enumerate() {
+                ours.push(tcp(addr));
+                at.store(n + 1, Ordering::Release);
+                ours.push(tcp(addr));
+            }
+            other.join().unwrap()
+        });
+        assert_eq!(let_in, 0);
+        let refused = ours.iter().filter(|o| o.is_err()).count();
+        for (sock, hold) in ours.into_iter().flatten() {
+            hold.unwrap().release(&sock);
+        }
+        assert_eq!(refused, 0);
+    }
+
     /// The macOS way for UDP: one socket without `SO_REUSEPORT`, duplicated
     /// for each worker, so that no other process (of any user) can bind the
     /// port and take its datagrams.
@@ -758,7 +1101,6 @@ mod tests {
             .local_addr()
             .unwrap();
         let (first, hold) = tcp(addr).unwrap();
-        first.listen(16).unwrap();
         assert!(!first.reuse_port().unwrap());
         // Nothing else can bind the address, with or without the option.
         let other = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
@@ -809,7 +1151,6 @@ mod tests {
             .local_addr()
             .unwrap();
         let (first, hold) = tcp(addr).unwrap();
-        first.listen(16).unwrap();
         let (second, second_hold) = tcp(addr).unwrap();
 
         hold.unwrap().release_lent();
@@ -871,10 +1212,8 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         drop(listener);
         let (first, hold) = tcp_early(addr).unwrap();
-        first.listen(16).unwrap();
         assert!(first.reuse_port().unwrap());
         let (second, second_hold) = tcp_early(addr).unwrap();
-        second.listen(16).unwrap();
         drop(std::net::TcpStream::connect(addr).unwrap());
         second_hold.unwrap().release(&second);
         hold.unwrap().release(&first);

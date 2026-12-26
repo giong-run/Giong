@@ -535,6 +535,7 @@ dependencies = [
  "giong-proto",
  "giong-tls",
  "miniz_oxide",
+ "socket2",
 ]
 
 [[package]]

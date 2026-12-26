@@ -138,6 +138,10 @@ name = "h3_engines"
 required-features = ["http3", "client"]
 
 [[test]]
+name = "streaming_shared"
+required-features = ["http3", "client", "tls"]
+
+[[test]]
 name = "h3_priority"
 required-features = ["http3", "client"]
 

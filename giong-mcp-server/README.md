@@ -1,8 +1,8 @@
 # giong-mcp-server
 
-Write [MCP](https://modelcontextprotocol.io) servers on the [giong](../README.md) runtime: a tool that AI agents call is one `async fn`.
+Write [MCP](https://modelcontextprotocol.io) servers on the [giong](../README.md) runtime: a tool that AI agents call is one `async fn`, and so is a prompt or a resource.
 
-> Not on crates.io yet. Tools work, over HTTP and stdio; prompts, resources and questions to the user are to come, and the crate is published once with all of them. [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
+> Not on crates.io yet. Tools, prompts and resources work, over HTTP and stdio; questions to the user are to come, and the crate is published once it has them. [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
 
 ```rust,no_run
 use giong_mcp_server::{App, Call, Error, Mcp, Output, Tool};
@@ -74,7 +74,7 @@ There are no macros. The JSON Schema of a tool's arguments is asked of the argum
 | an enum of names | `enum`, after `#[serde(rename_all)]` |
 | an enum whose variants hold something | `anyOf` |
 | a list, a map, a tuple, a struct | what it holds, to any depth; a type that holds itself through `$ref` |
-| `#[serde(rename)]`, `#[serde(alias)]` | the name; aliases are read and not listed |
+| `#[serde(rename)]`, `#[serde(alias)]` | the name; a field's aliases are read and not listed |
 
 serde does not pass on doc comments, so `Tool::arg` says what an argument means; a name the type does not have stops the server from being built. For an enum with a tag inside or a flattened struct, whose fields serde does not name, `Tool::input_schema` takes a schema written by hand.
 
@@ -84,11 +84,55 @@ A model that calls wrongly is told what to change, and the handler does not run:
 GIONG-E4501: unknown argument `dya`: did you mean `days`?
 ```
 
+## Prompts and resources
+
+```rust,no_run
+use std::time::Duration;
+use giong_mcp_server::{Call, Contents, Error, Mcp, Messages, Output, Prompt, Resource, Template, Updates};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Order {
+    id: u64,
+}
+
+async fn order(_: Call<()>, Order { id }: Order) -> Result<Contents, Error> {
+    match id {
+        7 => Ok(Contents::text(r#"{"id":7,"total":120}"#)),
+        _ => Err(Error::not_found(format!("no order {id}"))),
+    }
+}
+
+async fn refund(_: Call<()>, Order { id }: Order) -> Result<Messages, Error> {
+    Ok(Messages::user(Output::text("Write a kind refund note for this order."))
+        .and_user(Output::link(&format!("shop://orders/{id}"), "order")))
+}
+
+fn shop(updates: &Updates) -> Mcp<()> {
+    Mcp::new("shop", "1.0.0")
+        .prompt(Prompt::new("refund", "A note for a refund").arg("id", "The order"), refund)
+        .template(Template::new("shop://orders/{id}", "order").mime("application/json"), order)
+        .resource(
+            Resource::new("shop://terms", "terms")
+                .mime("text/markdown")
+                .cache_public(Duration::from_secs(3600)),
+            |_| async { Ok(Contents::text("# Terms of sale")) },
+        )
+        .updates(updates)
+}
+```
+
+- Prompt arguments and the parts of a URI arrive as texts and are read into the fields' types. Clients can ask for the names of an enum while a person types (`completion/complete`).
+- `{id}` is one segment of the URI, `{+path}` at the end is the rest of it. Values are percent-decoded, and a URI with a `.` or `..` segment, a NUL, or an encoded `/` in an `{id}` names nothing, so a handler that joins a path to a directory stays in it. Symbolic links are the handler's to think of.
+- A client may keep what it read only for the time `cache_public` or `cache_private` gives.
+- `updates.resource("shop://orders/7")`, from any thread, tells the clients that listen to read it again. That needs MCP 2026-07-28; the versions before it would need a session. It reaches the clients of this process: with several, pass the news on through PostgreSQL's `NOTIFY` or Redis' `PUBLISH`.
+
 ## Errors
 
 | In the handler | The model reads | The log has |
 |---|---|---|
 | `Err(Error::new("unknown_city", "no station in Oz"))` | `unknown_city: no station in Oz` | nothing |
+| `Err(Error::not_found("no order 5"))` | `not_found: no order 5`; for a resource, MCP's error for one that is not there | nothing |
 | any other error through `?` | that the call failed (`GIONG-E4502`) | the error and its causes |
 | a panic | the same | what it said |
 | an answer that is not the type of `Tool::returns` | that it is not what the tool declares (`GIONG-E4503`) | what is wrong with it |
@@ -102,17 +146,17 @@ The log is one JSON line on standard error. A database's error may name hosts, f
 | 2026-07-28 | each request stands alone: any worker, process or machine may answer it |
 | 2025-11-25, 2025-06-18, 2025-03-26 | clients that begin with `initialize`; no session is kept for them either |
 
-Both are answered on the same address, and tools do not see which one a client speaks. `scripts/mcp-conformance.sh` runs MCP's official conformance suite against [an example](examples/conformance.rs): every scenario about tools passes for 2026-07-28 and 2025-11-25, and [conformance/](conformance/) lists the ones that ask for what this crate does not have.
+Both are answered on the same address, and handlers do not see which one a client speaks. `scripts/mcp-conformance.sh` runs MCP's official conformance suite against [an example](examples/conformance.rs): every scenario about tools, prompts and resources passes for 2026-07-28, and for 2025-11-25 all but the two that need a session, and [conformance/](conformance/) lists the ones that ask for what this crate does not have.
 
 ## Who may call
 
 - A request from the same machine must name it by a loopback address in its `Host` header, and one from a web page that is not on it is refused, so that no page can reach the server through its user's browser. `Mcp::allow_host` and `Mcp::allow_origin` add names, for a proxy or a web client.
-- The crate checks no logins. Check them in the service, and hand the caller over with `App::handle_for`; tools read it with `Call::caller`.
+- The crate checks no logins. Check them in the service, and hand the caller over with `App::handle_for`; handlers read it with `Call::caller`.
 - For 2026-07-28 the `Mcp-*` headers must say what the body says, as MCP asks: a proxy that decides by the headers and a server that acts on the body would otherwise see two different calls.
 
 ## Limits
 
-An answer is at most 4 MiB. A batch (2025-03-26 only) has at most 32 messages. Over stdio, a line is at most 4 MiB and 256 calls run at once. The size of an HTTP request is the server's to limit (`giong_http::Server::max_body_size`).
+An answer is at most 4 MiB. A batch (2025-03-26 only) has at most 32 messages. Over stdio, a line is at most 4 MiB and 256 calls run at once. One request listens for at most 1,024 resources. The size of an HTTP request is the server's to limit (`giong_http::Server::max_body_size`).
 
 A call is dropped when its client leaves. HTTP/2 and `notifications/cancelled` over stdio tell at once. HTTP/1.1 tells only when something is written: a call that asked for progress ends within some ten seconds, and one that did not runs to its end.
 

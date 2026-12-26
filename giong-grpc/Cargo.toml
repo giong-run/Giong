@@ -24,6 +24,8 @@ giong-flate = { path = "../giong-flate", version = "1.6.38" }
 giong-grpc-build = { path = "../giong-grpc-build" }
 # The referee: a message compressed by another implementation reads back.
 miniz_oxide = "0.9"
+# A TCP socket that is bound but does not listen. Already a dependency of giong.
+socket2 = "0.6"
 
 [package.metadata.docs.rs]
 all-features = true

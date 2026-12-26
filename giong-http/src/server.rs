@@ -12,7 +12,7 @@ use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use giong::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use giong::observe::RequestTrace;
 use giong::time::{sleep, timeout, Alarm, Rang};
 
-use crate::body::{Failure, Next, Pipe, RateClock, StreamBody};
+use crate::body::{Failure, Next, Piece, Pipe, RateClock, StreamBody};
 use crate::budget::{self, Charge, FREE};
 use crate::chunked::{Decoder, Progress};
 use crate::h2::PREFACE;
@@ -41,6 +41,14 @@ const FLUSH_AT: usize = 64 * 1024;
 /// A body at least this large is not copied after its head: the two go out
 /// in one vectored write instead (see `Transport::write_all_with_body`).
 const SEPARATE_BODY_AT: usize = 32 * 1024;
+
+/// A shared piece of a streamed body at least this large is written from
+/// where it is (see `Transport::write_all_with_shared`). Smaller than
+/// `SEPARATE_BODY_AT`, so that a client that has stopped reading holds no
+/// copy of the event it got stuck on. Measured with 1,000 subscribers over
+/// loopback, the vectored write costs what the copy does at 3 KiB, and 10%
+/// less at 4 KiB.
+const SHARED_PIECE_AT: usize = 4 * 1024;
 
 /// The rest of a request body of at least this many bytes is received
 /// straight into the read buffer (`Transport::recv_into`), not copied out of
@@ -279,6 +287,30 @@ pub trait Transport: 'static {
         }
     }
 
+    /// Sends all of `head`, then all of `piece`, then `end`, and hands a
+    /// buffer back for the next head: a piece sent with
+    /// [`BodySender::send_shared`](crate::BodySender::send_shared), in its
+    /// chunk. Not part of the API: it may change in any release.
+    ///
+    /// The default copies the piece after the head, as
+    /// [`write_all_with_body`](Self::write_all_with_body) does; the
+    /// transports that send a large body from where it is do so here too.
+    #[doc(hidden)]
+    fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
+        async move {
+            let mut head = head;
+            head.extend_from_slice(&piece);
+            head.extend_from_slice(end);
+            drop(piece);
+            self.write_all(head).await
+        }
+    }
+
     /// Sends all of `head`, then `len` bytes of `file` from `offset`, and
     /// hands `head` back. The server uses it for [`Body::File`].
     ///
@@ -422,6 +454,16 @@ impl Transport for TcpStream {
         (res, into_head(bufs))
     }
 
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> (io::Result<()>, Vec<u8>) {
+        let bufs = around(&head, piece, end);
+        (TcpStream::write_all_vectored(self, bufs).await.0, head)
+    }
+
     async fn write_all_with_file(
         &self,
         head: Vec<u8>,
@@ -466,6 +508,16 @@ impl Transport for UnixStream {
         (res, into_head(bufs))
     }
 
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> (io::Result<()>, Vec<u8>) {
+        let bufs = around(&head, piece, end);
+        (UnixStream::write_all_vectored(self, bufs).await.0, head)
+    }
+
     async fn close_write(&self) {
         let _ = self.shutdown(Shutdown::Write);
     }
@@ -495,6 +547,28 @@ impl Transport for giong_tls::TlsStream {
         let bufs = vec![Cow::Owned(head), body.into_cow()];
         let (res, bufs) = giong_tls::TlsStream::write_all_vectored(self, bufs).await;
         (res, into_head(bufs))
+    }
+
+    async fn write_all_with_shared(
+        &self,
+        head: Vec<u8>,
+        piece: Arc<[u8]>,
+        end: &'static [u8],
+    ) -> (io::Result<()>, Vec<u8>) {
+        // In the process, what follows the piece is a record and a send of
+        // its own: a piece that is not large is cheaper to copy.
+        if piece.len() < SEPARATE_BODY_AT && !self.is_ktls() {
+            let mut head = head;
+            head.extend_from_slice(&piece);
+            head.extend_from_slice(end);
+            drop(piece);
+            return giong_tls::TlsStream::write_all(self, head).await;
+        }
+        let bufs = around(&head, piece, end);
+        (
+            giong_tls::TlsStream::write_all_vectored(self, bufs).await.0,
+            head,
+        )
     }
 
     async fn write_all_with_file(
@@ -3411,6 +3485,19 @@ fn into_head(mut bufs: Vec<Cow<'static, [u8]>>) -> Vec<u8> {
     }
 }
 
+/// `piece` between `head` and `end`, for one vectored write. The two are
+/// short, and copied: buffers of one kind need no type of their own, and
+/// since none of them can change, a write without a copy may take them all.
+fn around(head: &[u8], piece: Arc<[u8]>, end: &'static [u8]) -> Vec<Arc<[u8]>> {
+    let mut bufs = Vec::with_capacity(3);
+    bufs.push(Arc::from(head));
+    bufs.push(piece);
+    if !end.is_empty() {
+        bufs.push(Arc::from(end));
+    }
+    bufs
+}
+
 struct Conn<T> {
     stream: T,
     /// Shared by the connections of the thread (see [`shared_config`]).
@@ -4419,14 +4506,23 @@ impl<T: Transport> Conn<T> {
                             push_hex(&mut self.out, piece.len());
                             self.out.extend_from_slice(b"\r\n");
                         }
-                        if piece.len() >= SEPARATE_BODY_AT {
-                            // Sent from where it is.
-                            self.body = Body::Owned(piece);
-                            open = chunked;
-                        } else {
-                            self.out.extend_from_slice(&piece);
-                            if chunked {
-                                self.out.extend_from_slice(b"\r\n");
+                        match piece {
+                            // Sent from where they are.
+                            Piece::Owned(piece) if piece.len() >= SEPARATE_BODY_AT => {
+                                self.body = Body::Owned(piece);
+                                open = chunked;
+                            }
+                            Piece::Shared(piece) if piece.len() >= SHARED_PIECE_AT => {
+                                // With the CRLF that ends the chunk: some clients
+                                // hold a chunk back until they have it.
+                                let end: &[u8] = if chunked { b"\r\n" } else { b"" };
+                                self.flush_shared(piece, end).await?;
+                            }
+                            piece => {
+                                self.out.extend_from_slice(&piece);
+                                if chunked {
+                                    self.out.extend_from_slice(b"\r\n");
+                                }
                             }
                         }
                     }
@@ -5204,6 +5300,24 @@ impl<T: Transport> Conn<T> {
                 }
             }
         };
+        self.wrote(wrote)
+    }
+
+    /// Writes everything in `out`, then `piece` from where it is, then `end`.
+    /// The piece is let go once it is written. On the heap, as the write of
+    /// a large body.
+    async fn flush_shared(&mut self, piece: Arc<[u8]>, end: &'static [u8]) -> Result<(), End> {
+        let out = mem::take(&mut self.out);
+        let conn = &*self;
+        let wrote = HeapFuture::with(|| {
+            until_stalled(conn, conn.stream.write_all_with_shared(out, piece, end))
+        })
+        .await;
+        self.wrote(wrote)
+    }
+
+    /// Keeps the buffer a write handed back, or ends the connection.
+    fn wrote(&mut self, wrote: Option<(io::Result<()>, Vec<u8>)>) -> Result<(), End> {
         match wrote {
             Some((Ok(()), mut out)) => {
                 out.clear();
@@ -5420,6 +5534,93 @@ mod tests {
             [rx.recv().await, rx.recv().await]
         });
         assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);
+    }
+
+    /// From `SHARED_PIECE_AT` on, the transport gets a shared piece itself,
+    /// with its chunk's frame around it; a smaller one, and one of `send`, in
+    /// the plain write it always went out in.
+    #[test]
+    fn a_shared_piece_of_4_kib_goes_to_the_transport_uncopied() {
+        /// What reached the transport: plain bytes, or a piece with what goes
+        /// before and after it.
+        #[derive(Debug, PartialEq)]
+        enum Wrote {
+            Plain(Vec<u8>),
+            Shared(Vec<u8>, *const u8, &'static [u8]),
+        }
+        struct Notes(Cell<bool>, Rc<RefCell<Vec<Wrote>>>);
+
+        impl Transport for Notes {
+            type Chunk = Vec<u8>;
+
+            async fn recv(&self) -> io::Result<Vec<u8>> {
+                let asked = self.0.replace(true);
+                Ok(if asked {
+                    ""
+                } else {
+                    "GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+                }
+                .into())
+            }
+
+            async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+                self.1.borrow_mut().push(Wrote::Plain(buf.clone()));
+                (Ok(()), buf)
+            }
+
+            async fn write_all_with_shared(
+                &self,
+                head: Vec<u8>,
+                piece: Arc<[u8]>,
+                end: &'static [u8],
+            ) -> (io::Result<()>, Vec<u8>) {
+                let wrote = Wrote::Shared(head.clone(), piece.as_ptr(), end);
+                self.1.borrow_mut().push(wrote);
+                (Ok(()), head)
+            }
+
+            async fn close_write(&self) {}
+        }
+
+        let small: Arc<[u8]> = vec![b's'; SHARED_PIECE_AT - 1].into();
+        let large: Arc<[u8]> = vec![b'l'; SHARED_PIECE_AT].into();
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        giong::block_on(async {
+            let (small, large) = (small.clone(), large.clone());
+            let handler = move |_: Request| {
+                let (tx, body) = Body::channel();
+                let (small, large) = (small.clone(), large.clone());
+                drop(giong::spawn(async move {
+                    tx.send_shared(small).await.unwrap();
+                    tx.send_shared(large.clone()).await.unwrap();
+                    tx.send(large.to_vec()).await.unwrap();
+                }));
+                async { Response::new(200).body(body) }
+            };
+            let stream = Notes(Cell::new(false), notes.clone());
+            Server::new()
+                .serve_connection(stream, Rc::new(handler))
+                .await;
+        });
+        let wrote = notes.take();
+        let shared: Vec<_> = wrote
+            .iter()
+            .filter(|w| matches!(w, Wrote::Shared(..)))
+            .collect();
+        let frame = Wrote::Shared(b"1000\r\n".to_vec(), large.as_ptr(), b"\r\n");
+        assert_eq!(shared, [&frame]);
+        for piece in [&small, &large] {
+            let chunk = [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat();
+            let copied = |w: &Wrote| match w {
+                Wrote::Plain(bytes) => bytes.windows(chunk.len()).any(|w| w == chunk),
+                Wrote::Shared(..) => false,
+            };
+            assert!(wrote.iter().any(copied), "{} bytes", piece.len());
+        }
+        assert_eq!(
+            (Arc::strong_count(&small), Arc::strong_count(&large)),
+            (1, 1)
+        );
     }
 
     /// A shared handler answers through the handler it shares, and keeps its
