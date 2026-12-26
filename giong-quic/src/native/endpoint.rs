@@ -971,7 +971,7 @@ impl Endpoint {
     }
 
     /// Puts the connection in `slot` away until its next use, if it can be
-    /// ([`Connection::rest`]).
+    /// ([`Connection::try_rest`]).
     fn rest(&mut self, slot: usize, now: Instant) -> bool {
         let Some(Some(held)) = self.slots.get_mut(slot) else {
             return false;
@@ -982,7 +982,7 @@ impl Endpoint {
         if s.unaccepted || (s.initial.is_some() && !s.late) {
             return false;
         }
-        let Some(conn) = s.conn.rest(now, &mut self.rests.cupboard) else {
+        let Some(conn) = s.conn.try_rest(now, &mut self.rests.cupboard) else {
             return false;
         };
         let at = self.rests.slots.put(Resting {

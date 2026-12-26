@@ -127,7 +127,7 @@ impl Room {
     }
 }
 
-/// A [`Connection`] put away ([`Connection::rest`]).
+/// A [`Connection`] put away ([`Connection::try_rest`]).
 pub struct Rest {
     config: Rc<Config>,
     next_secrets: Secrets,
@@ -311,7 +311,7 @@ impl Stats {
 }
 
 impl Connection {
-    /// Whether the connection could be put away now ([`Connection::rest`]).
+    /// Whether the connection could be put away now ([`Connection::try_rest`]).
     pub fn can_rest(&self, now: Instant) -> bool {
         // Most likely to say no first.
         self.side == Initiator::Server
@@ -352,14 +352,14 @@ impl Connection {
     /// something for the application, or is a client's (whose TLS connection
     /// stays). Most of it goes in the `cupboard`. What is left behind is of no
     /// use: drop it.
-    pub fn rest(&mut self, now: Instant, cupboard: &mut Cupboard) -> Option<Rest> {
+    pub fn try_rest(&mut self, now: Instant, cupboard: &mut Cupboard) -> Option<Rest> {
         if !self.can_rest(now) {
             return None;
         }
         self.put_away(now, cupboard)
     }
 
-    /// [`Connection::rest`], of one that can.
+    /// [`Connection::try_rest`], of one that can.
     fn put_away(&mut self, now: Instant, cupboard: &mut Cupboard) -> Option<Rest> {
         let Cupboard {
             shelves,
@@ -457,6 +457,7 @@ impl Connection {
             && !self.given_up
             && self.drain_deadline.is_none()
             && self.paced_until.is_none()
+            && !self.pacer.catches_up()
             && self.pto_count == 0
             && self.probes == [0; 3]
             && self.buffered == 0
@@ -521,6 +522,8 @@ impl Connection {
             events: _,
             paced_until: _,
             in_flight: _,
+            // Counted anew: the peer has everything.
+            burst: _,
             pto_count: _,
             probes: _,
             buffered: _,
@@ -791,13 +794,13 @@ impl Connection {
         let before = self.told(show);
         let mut cupboard = CUPBOARD.take();
         let shelves = &mut cupboard;
-        let mut rest = self.rest(now, shelves).expect("it can");
+        let mut rest = self.try_rest(now, shelves).expect("it can");
         let (written, timeout) = (rest.written(&mut shelves.shelves), rest.next_timeout());
         let mut back = rest.wake(shelves);
         for (after, before) in back.told(show).iter().zip(&before) {
             assert_eq!(after, before, "a rest changed the connection");
         }
-        let again = back.rest(now, shelves);
+        let again = back.try_rest(now, shelves);
         let mut again = again.expect("it could rest a moment ago");
         // The streams in whatever order the map has them now.
         let sorted = |mut bytes: Vec<u8>| {
@@ -882,7 +885,7 @@ impl Connection {
                 early_short: early_short.len(),
             }
             passing {
-                config next_keys raw_keys retx_spare streams
+                burst config next_keys raw_keys retx_spare streams
                 rx_dcid rx_from rx_len rx_non_probing rx_refused rx_zero_rtt rx_ecn
                 path_only ack_only probe_only tx_ecn tx_eliciting
                 reserved_out no_packets_in

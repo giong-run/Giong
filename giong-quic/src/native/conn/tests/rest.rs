@@ -262,7 +262,7 @@ fn a_connection_with_many_streams_stays_awake() {
     assert_eq!((heard, p.server.streams.len()), (4001, 4001));
     let mut cupboard = Cupboard::default();
     assert!(!p.server.can_rest(p.now));
-    assert!(p.server.rest(p.now, &mut cupboard).is_none());
+    assert!(p.server.try_rest(p.now, &mut cupboard).is_none());
 
     // The answers end them, in the order they came.
     let naps = NAPS.get();
@@ -301,7 +301,7 @@ fn a_connection_is_packed_in_no_more_than_it_was_said_to_take() {
         streams = c.streams.len();
         let mut cupboard = Cupboard::default();
         *c = c
-            .rest(now, &mut cupboard)
+            .try_rest(now, &mut cupboard)
             .expect("it can")
             .wake(&mut cupboard);
         let mut s = Box::new(StreamState::default());
@@ -369,7 +369,7 @@ fn leaves(field: &str, told: &str) -> Vec<(String, String)> {
 /// connection at rest has no use for, may be.
 #[test]
 fn every_field_is_kept() {
-    const AS_NEW: [&str; 24] = [
+    const AS_NEW: [&str; 25] = [
         "spaces.early",
         "spaces.data.id",
         "spaces.data.sent",
@@ -380,6 +380,7 @@ fn every_field_is_kept() {
         "spaces.data.loss_time",
         // Its time is up.
         "reordering.undo",
+        "pacer.due",
         "flow.max_data_due",
         "bidi.max_streams_due",
         "uni.max_streams_due",
@@ -447,7 +448,7 @@ fn every_field_is_kept() {
 
         let (before, secrets, timeout) = (c.told(show), c.secrets(), c.next_timeout());
         let mut cupboard = Cupboard::default();
-        let rest = c.rest(now, &mut cupboard).expect("at rest");
+        let rest = c.try_rest(now, &mut cupboard).expect("at rest");
         assert_eq!(rest.next_timeout(), timeout);
         let mut back = rest.wake(&mut cupboard);
         for _ in 0..2 {
@@ -456,7 +457,7 @@ fn every_field_is_kept() {
             }
             assert_eq!(back.secrets(), secrets);
             // Once more, in the blocks and lists it left.
-            let rest = back.rest(now, &mut cupboard).expect("at rest");
+            let rest = back.try_rest(now, &mut cupboard).expect("at rest");
             back = rest.wake(&mut cupboard);
         }
         // Said in one piece, an address has to be given one part at a time.
@@ -467,7 +468,7 @@ fn every_field_is_kept() {
             Some(std::net::SocketAddrV6::new(ip, 65_534, 0xf_ffff, u32::MAX).into()),
         ] {
             back.remote = remote;
-            let rest = back.rest(now, &mut cupboard).expect("at rest");
+            let rest = back.try_rest(now, &mut cupboard).expect("at rest");
             back = rest.wake(&mut cupboard);
             assert_eq!(back.remote, remote);
         }
@@ -527,7 +528,7 @@ fn a_rest_leaves_no_secret_behind() {
         let mut cupboard = Cupboard::default();
         for round in 0..4 {
             let next = bytes_of(&c.next_secrets);
-            let rest = c.rest(now, &mut cupboard).expect("at rest");
+            let rest = c.try_rest(now, &mut cupboard).expect("at rest");
             let left = bytes_of(&c.next_secrets);
             let words = next.chunks(8).zip(left.chunks(8));
             let stayed = words.filter(|(a, b)| a == b && a.iter().filter(|&&b| b != 0).count() > 4);
@@ -553,7 +554,7 @@ fn a_rest_leaves_no_secret_behind() {
     let its: [u8; 44] = awake.secrets()[..44].try_into().unwrap();
     assert_eq!(copies_freed(its, || drop(awake)), 0, "once it is over");
     let mut cupboard = Cupboard::default();
-    let rest = c.rest(now, &mut cupboard).expect("at rest");
+    let rest = c.try_rest(now, &mut cupboard).expect("at rest");
     let gone = (rest, cupboard);
     assert_eq!(copies_freed(secret, || drop(gone)), 0, "with its endpoint");
 }
@@ -569,7 +570,7 @@ fn keys_not_made_before_a_rest_are_made_after_it() {
     for update in 0..3 {
         assert_eq!(p.server.next_remote().is_some(), update > 0);
         let (now, secrets) = (p.now, p.server.secrets());
-        let rest = p.server.rest(now, &mut cupboard).expect("at rest");
+        let rest = p.server.try_rest(now, &mut cupboard).expect("at rest");
         assert!(rest.keys_away());
         p.server = rest.wake(&mut cupboard);
         assert_eq!(p.server.next_remote().is_some(), update > 0);

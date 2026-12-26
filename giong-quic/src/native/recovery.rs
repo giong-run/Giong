@@ -850,7 +850,12 @@ const PACING_MIN_RTT: Duration = Duration::from_micros(1);
 
 impl Pacer {
     pub fn pack(&mut self, p: &mut Pack<'_>) {
-        let Pacer { tokens, last } = self;
+        // Nothing is due: see `catches_up`.
+        let Pacer {
+            tokens,
+            due: _,
+            last,
+        } = self;
         p.u64(tokens);
         p.option_instant(last);
     }
@@ -929,6 +934,11 @@ impl Pacer {
         let rtt = rtt.max(PACING_MIN_RTT).as_nanos();
         let due = u128::from(window) * 5 * waited.as_nanos() / (4 * rtt);
         self.due = due.min(window.into()) as u64;
+    }
+
+    /// Whether something is left of what [`waited`](Self::waited) gave.
+    pub fn catches_up(&self) -> bool {
+        self.due > 0
     }
 }
 

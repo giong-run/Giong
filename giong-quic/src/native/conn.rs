@@ -634,7 +634,7 @@ pub struct Connection {
     /// with them; `raw_keys` always is then.
     next_keys: Option<PacketKeySet>,
     /// Server: what the 1-RTT keys above were made of, to put them away at
-    /// rest ([`Connection::rest`]).
+    /// rest ([`Connection::try_rest`]).
     raw_keys: Option<Box<Raw>>,
     /// The peer's previous key, for packets reordered across an update.
     prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
