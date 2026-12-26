@@ -822,8 +822,9 @@ pub struct Connection {
     pto_count: u32,
     /// Ack-eliciting probe packets owed per space after a PTO.
     probes: [u8; 3],
-    /// Handshake retransmissions left that go before the PTO, on a sign
-    /// that the peer lost our CRYPTO data (RFC 9002, 6.2.3).
+    /// Handshake probes left that go before the PTO: with our CRYPTO data
+    /// again, on a sign that the peer lost it (RFC 9002, 6.2.3), or to ask
+    /// for the client's Finished.
     speedups: u8,
     /// When the last packet was sent (the client's anti-deadlock timer).
     last_sent: Instant,
@@ -889,8 +890,8 @@ const NEXT_PACKET: usize = 128;
 /// in the connection, no more.
 const NEXT_KEYS_AT: u64 = 16;
 
-/// Handshake retransmissions per connection that go before their PTO
-/// ([`Connection::speed_up`]).
+/// Handshake probes per connection that go before the PTO
+/// ([`Connection::speed_up`], [`Connection::ask_for_finished`]).
 const HANDSHAKE_SPEEDUPS: u8 = 2;
 
 const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
@@ -2094,6 +2095,7 @@ impl Connection {
                     self.early_short
                         .push((rest.to_vec(), self.rx_from, self.rx_ecn));
                 }
+                self.ask_for_finished();
                 return;
             }
             let opened = self.opened;
@@ -2597,6 +2599,9 @@ impl Connection {
             self.path_dcid = p.dcid;
         }
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
+        if space == SpaceId::Handshake && !self.early_short.is_empty() {
+            self.ask_for_finished();
+        }
         if pick_scid && self.hs.crypto_received(SpaceId::Initial) > 0 {
             self.peer_scid = Some(p.scid);
         }
@@ -3387,6 +3392,23 @@ impl Connection {
         self.probes[i] = self.probes[i].max(1);
     }
 
+    /// The client sends 1-RTT packets and its Finished has not come: most
+    /// likely it is lost, and nothing of ours need be in flight. A probe that
+    /// acknowledges what did come tells the client so within a round trip,
+    /// where it would wait for its PTO; or draws the ACK to acknowledge.
+    fn ask_for_finished(&mut self) {
+        let hs = sidx(SpaceId::Handshake);
+        if self.speedups == 0 || self.state != State::Handshaking || self.keys[hs].is_none() {
+            return;
+        }
+        self.spaces[hs].ack_again();
+        // What comes with more in one turn is asked for once.
+        if self.probes[hs] == 0 {
+            self.probes[hs] = 1;
+            self.speedups -= 1;
+        }
+    }
+
     /// Queues `space`'s unacknowledged CRYPTO data to go again; `false`
     /// when there is none.
     fn crypto_again(&mut self, space: SpaceId) -> bool {
@@ -3439,6 +3461,9 @@ impl Connection {
             // rides along, or the server, hearing nothing, backs its PTO
             // off to the idle timeout while the client still answers.
             self.spaces[2].ack_again();
+        }
+        if space == SpaceId::Handshake && self.side == Initiator::Server {
+            self.spaces[1].ack_again();
         }
         self.send_oldest_again(space);
     }
