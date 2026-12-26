@@ -6,11 +6,11 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3.3** (2026-12-26): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.4** (2026-12-26): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
 that nothing can come of. v3.2 lets the queue have the runners first. v3.3 runs the same
-tests on fewer of them.
+tests on fewer of them, and v3.4 gives each test binary a network of its own there.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -265,6 +265,18 @@ in a job v3.3 does not touch, and two by weak tests. One of those had closed a l
 took its port for free, and a PostgreSQL of another test answered on it. A test that needs a
 port nobody answers on holds it with a socket that does not listen.
 
+**Each test binary has a network of its own** (v3.4). Of the next three groups thrown out two
+failed over a port again: a Redis sentinel found the port taken that its test had picked six
+seconds before, from the range giong-cli's tests pick from too, and a test had a port on
+127.0.0.1 that another program had on 127.0.0.2. The binaries that run at the same time now
+share no ports. Each starts in a network namespace (`scripts/own_network.py`) that has the
+loopback addresses, one other address, and a default route on which nobody answers, so a test
+that needs an address of the machine, or one that stays silent, finds it. The two that talk to
+containers over ports Docker opens stay on the machine's network. With 16 binaries at once the
+201 binaries ran six rounds that way: no test failed over a port, none skipped more than
+before, and one of giong-postgres failed once, by a bound of 5 ms, and was mended. In CI a
+round fails at once where the machine gives no such network.
+
 **A machine too slow to compile gets one more try.** On 2026-12-26 a Windows machine needed 10
 min 40 s for a clippy that takes others 2 min 20 s, ran into the job's 45 minutes while it still
 linked the tests, and threw a pull request out of the queue, twice. When a job runs out of time
@@ -497,6 +509,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.4** (2026-12-26): test binaries that run at the same time have a network each, so
+  none can take another's port.
 - **v3.3** (2026-12-26): in the merge queue four test binaries run at once, and one job holds
   the five rounds of a tier; the arm64 tests share one release build; a test that hangs ends
   its step after 15 silent minutes; the gate reruns once a job whose machine was too slow to
