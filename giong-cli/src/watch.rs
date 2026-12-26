@@ -4038,7 +4038,14 @@ mod tests {
             let of: BTreeSet<_> = touched.iter().filter_map(|p| deepest(&roots, p)).collect();
             assert_eq!(of, expected.iter().collect(), "{path}");
         }
-        for file in ["shared/src/lib.rs", "ws/Cargo.toml"] {
+        // The look at `app` alone leaves the package inside it be: its files
+        // would be told as gone, and a save there not be seen any more.
+        for file in [
+            "shared/src/lib.rs",
+            "ws/Cargo.toml",
+            "app/src/main.rs",
+            "app/vendor/lib/src/lib.rs",
+        ] {
             fs::write(d.join(file), "// saved").unwrap();
             fed.tell(file, SAVED);
             let c = fed.w.next(POLL).expect("a save under one of the roots");

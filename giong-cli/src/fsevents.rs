@@ -100,6 +100,7 @@ mod system {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::sync::OnceLock;
 
     /// Core Foundation's `CFIndex`, a C `long`.
     type CFIndex = isize;
@@ -142,28 +143,77 @@ mod system {
     /// skipped files can then be told from the others.
     const CREATE_FILE_EVENTS: u32 = 0x0000_0010;
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        /// `CFArrayCallBacks` for an array that keeps its objects alive;
-        /// only its address is used.
-        static kCFTypeArrayCallBacks: c_void;
+    /// The library that has the functions below, itself or in one it links.
+    /// Since macOS 11 there is no file at this path: the loader knows the name.
+    const LIBRARY: &CStr = c"/System/Library/Frameworks/CoreServices.framework/CoreServices";
 
-        fn CFStringCreateWithFileSystemRepresentation(
-            allocator: CFRef,
-            path: *const c_char,
-        ) -> CFRef;
-        fn CFArrayCreate(
+    /// The functions of [`LIBRARY`] by name, looked up when the first stream
+    /// starts. Linked, the library would be loaded at the start of every
+    /// `giong` command (`giong version` took 2.05 ms for 1.42 on an M4), and
+    /// only `giong dev` watches files.
+    macro_rules! looked_up {
+        ($($name:ident: fn($($arg:ident: $type:ty),* $(,)?) $(-> $result:ty)?;)*) => {
+            #[allow(non_snake_case)]
+            struct Library {
+                /// `CFArrayCallBacks` for an array that keeps its objects
+                /// alive; only its address is used.
+                kCFTypeArrayCallBacks: *const c_void,
+                $($name: unsafe extern "C" fn($($arg: $type),*) $(-> $result)?,)*
+            }
+
+            impl Library {
+                fn load() -> Result<Library, String> {
+                    // SAFETY: a NUL-terminated name, of a library of the
+                    // system, which is never closed, so what is found in it
+                    // stays. What it runs as it is loaded may set a variable
+                    // of the environment (`__CF_USER_TEXT_ENCODING`, unless
+                    // whoever started this process did), under the lock of
+                    // the system's own functions and not of `std::env`:
+                    // `giong dev` starts its first stream on the main thread,
+                    // while it has no other.
+                    let library = unsafe { libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY) };
+                    if library.is_null() {
+                        return Err(loader_error());
+                    }
+                    let symbol = |name: &CStr| {
+                        // SAFETY: the library just loaded, and a
+                        // NUL-terminated name.
+                        let found = unsafe { libc::dlsym(library, name.as_ptr()) };
+                        if found.is_null() { Err(loader_error()) } else { Ok(found) }
+                    };
+                    Ok(Library {
+                        kCFTypeArrayCallBacks: symbol(c"kCFTypeArrayCallBacks")?,
+                        $($name: {
+                            let name = concat!(stringify!($name), "\0");
+                            let name = CStr::from_bytes_with_nul(name.as_bytes());
+                            let found = symbol(name.expect("one NUL, at the end"))?;
+                            // SAFETY: not null, and the address of the
+                            // function of this name, whose signature in
+                            // Apple's headers is the one given below.
+                            unsafe {
+                                std::mem::transmute::<
+                                    *mut c_void,
+                                    unsafe extern "C" fn($($arg: $type),*) $(-> $result)?,
+                                >(found)
+                            }
+                        },)*
+                    })
+                }
+            }
+        };
+    }
+
+    looked_up! {
+        CFStringCreateWithFileSystemRepresentation:
+            fn(allocator: CFRef, path: *const c_char) -> CFRef;
+        CFArrayCreate: fn(
             allocator: CFRef,
             values: *const CFRef,
             count: CFIndex,
             callbacks: *const c_void,
         ) -> CFRef;
-        fn CFRelease(object: CFRef);
-    }
-
-    #[link(name = "CoreServices", kind = "framework")]
-    extern "C" {
-        fn FSEventStreamCreate(
+        CFRelease: fn(object: CFRef);
+        FSEventStreamCreate: fn(
             allocator: CFRef,
             callback: Callback,
             context: *mut StreamContext,
@@ -172,11 +222,37 @@ mod system {
             latency: f64,
             flags: u32,
         ) -> StreamRef;
-        fn FSEventStreamSetDispatchQueue(stream: StreamRef, queue: Queue);
-        fn FSEventStreamStart(stream: StreamRef) -> u8;
-        fn FSEventStreamStop(stream: StreamRef);
-        fn FSEventStreamInvalidate(stream: StreamRef);
-        fn FSEventStreamRelease(stream: StreamRef);
+        FSEventStreamSetDispatchQueue: fn(stream: StreamRef, queue: Queue);
+        FSEventStreamStart: fn(stream: StreamRef) -> u8;
+        FSEventStreamStop: fn(stream: StreamRef);
+        FSEventStreamInvalidate: fn(stream: StreamRef);
+        FSEventStreamRelease: fn(stream: StreamRef);
+    }
+
+    // SAFETY: addresses in a library that is never closed, all functions but
+    // one, which is a constant; they may be used from every thread.
+    unsafe impl Send for Library {}
+    // SAFETY: as above.
+    unsafe impl Sync for Library {}
+
+    /// The library, loaded once.
+    fn library() -> io::Result<&'static Library> {
+        static LOADED: OnceLock<Result<Library, String>> = OnceLock::new();
+        let loaded = LOADED.get_or_init(Library::load);
+        loaded.as_ref().map_err(|why| io::Error::other(why.clone()))
+    }
+
+    /// What the loader says of its last failure on this thread.
+    fn loader_error() -> String {
+        // SAFETY: dlerror(3) takes nothing, and gives a string that lives
+        // until the thread's next call of the loader, or NULL.
+        let why = unsafe { libc::dlerror() };
+        if why.is_null() {
+            return "the system's file events could not be loaded".into();
+        }
+        // SAFETY: as above; copied here.
+        let why = unsafe { CStr::from_ptr(why) };
+        why.to_string_lossy().into_owned()
     }
 
     // libdispatch is part of libSystem, which every program links.
@@ -187,15 +263,18 @@ mod system {
     }
 
     /// A Core Foundation object this module made and has to release.
-    struct Owned(CFRef);
+    struct Owned {
+        object: CFRef,
+        library: &'static Library,
+    }
 
     impl Owned {
         /// `object`, a new one, or an error naming what could not be made.
-        fn new(object: CFRef, what: &str) -> io::Result<Owned> {
+        fn new(library: &'static Library, object: CFRef, what: &str) -> io::Result<Owned> {
             if object.is_null() {
                 Err(io::Error::other(format!("macOS made no {what}")))
             } else {
-                Ok(Owned(object))
+                Ok(Owned { object, library })
             }
         }
     }
@@ -204,7 +283,7 @@ mod system {
         fn drop(&mut self) {
             // SAFETY: a live object with one reference that is ours, given
             // back once.
-            unsafe { CFRelease(self.0) }
+            unsafe { (self.library.CFRelease)(self.object) }
         }
     }
 
@@ -220,6 +299,7 @@ mod system {
     /// Dropping it ends the events: once the drop returned, `on_events` is
     /// not running and will not run again.
     pub(crate) struct Stream {
+        library: &'static Library,
         stream: StreamRef,
         started: bool,
         queue: Queue,
@@ -243,7 +323,8 @@ mod system {
             dirs: &[PathBuf],
             on_events: impl Fn(&mut dyn Iterator<Item = Event<'_>>) + Send + Sync + 'static,
         ) -> io::Result<Stream> {
-            let paths = path_list(dirs)?;
+            let library = library()?;
+            let paths = path_list(library, dirs)?;
             // SAFETY: a NUL-terminated name, copied; no attributes means a
             // serial queue.
             let queue =
@@ -265,11 +346,11 @@ mod system {
             // copied by the call. The latency of 0 asks for no wait to join
             // events: `watch` waits for the files to settle itself.
             let stream = unsafe {
-                FSEventStreamCreate(
+                (library.FSEventStreamCreate)(
                     ptr::null(),
                     on_stream_events,
                     &mut stream_context,
-                    paths.0,
+                    paths.object,
                     SINCE_NOW,
                     0.0,
                     CREATE_NO_DEFER | CREATE_WATCH_ROOT | CREATE_FILE_EVENTS,
@@ -285,15 +366,16 @@ mod system {
                 return Err(io::Error::other("macOS made no FSEvents stream"));
             }
             // SAFETY: a live stream and a live queue.
-            unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
+            unsafe { (library.FSEventStreamSetDispatchQueue)(stream, queue) };
             let mut made = Stream {
+                library,
                 stream,
                 started: false,
                 queue,
                 context,
             };
             // SAFETY: a live stream with a queue to run on.
-            made.started = unsafe { FSEventStreamStart(stream) } != 0;
+            made.started = unsafe { (library.FSEventStreamStart)(stream) } != 0;
             if !made.started {
                 return Err(io::Error::other("the FSEvents stream did not start"));
             }
@@ -303,8 +385,6 @@ mod system {
 
     impl Drop for Stream {
         fn drop(&mut self) {
-            // Stopping a stream that never started is not allowed.
-            let close = if self.started { stop_and_close } else { close };
             // SAFETY: no callback may run once the context is freed. The
             // stream delivers its events on `queue`, a serial queue that is
             // ours alone: it runs one thing at a time, in the order they
@@ -320,7 +400,7 @@ mod system {
             // and the one reference to the queue given back; the system
             // keeps the queue for as long as it still needs it.
             unsafe {
-                dispatch_sync_f(self.queue, self.stream, close);
+                dispatch_sync_f(self.queue, ptr::from_mut(self).cast(), close);
                 dispatch_sync_f(self.queue, ptr::null_mut(), nothing);
                 drop(Box::from_raw(self.context));
                 dispatch_release(self.queue);
@@ -331,47 +411,47 @@ mod system {
     /// Run on a serial queue, it says that what came before it is done.
     extern "C" fn nothing(_: *mut c_void) {}
 
-    /// Ends a started stream, on its own queue.
-    extern "C" fn stop_and_close(stream: StreamRef) {
-        // SAFETY: the live, started stream [`Stream::drop`] passes.
-        unsafe { FSEventStreamStop(stream) };
-        close(stream);
-    }
-
-    /// Ends a stream that is not running, on its own queue.
-    extern "C" fn close(stream: StreamRef) {
-        // SAFETY: the live stream [`Stream::drop`] passes. It has a queue,
-        // which invalidating asks for, and is not used again.
+    /// Ends the stream of a [`Stream`], on its own queue.
+    extern "C" fn close(of: *mut c_void) {
+        // SAFETY: the `Stream` whose drop waits for this call to return, and
+        // does nothing else with it meanwhile.
+        let of = unsafe { &*of.cast::<Stream>() };
+        // SAFETY: a live stream, which is not used again. Only one that
+        // started may be stopped; it has a queue, which invalidating asks for.
         unsafe {
-            FSEventStreamInvalidate(stream);
-            FSEventStreamRelease(stream);
+            if of.started {
+                (of.library.FSEventStreamStop)(of.stream);
+            }
+            (of.library.FSEventStreamInvalidate)(of.stream);
+            (of.library.FSEventStreamRelease)(of.stream);
         }
     }
 
     /// The `CFArray` of `CFString`s that names `dirs`.
-    fn path_list(dirs: &[PathBuf]) -> io::Result<Owned> {
+    fn path_list(library: &'static Library, dirs: &[PathBuf]) -> io::Result<Owned> {
         let mut names = Vec::new();
         for dir in dirs {
             let path = CString::new(dir.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))?;
             // SAFETY: the default allocator (NULL) and a NUL-terminated path
             // that outlives the call, which copies it.
-            let name =
-                unsafe { CFStringCreateWithFileSystemRepresentation(ptr::null(), path.as_ptr()) };
-            names.push(Owned::new(name, "string of the path")?);
+            let name = unsafe {
+                (library.CFStringCreateWithFileSystemRepresentation)(ptr::null(), path.as_ptr())
+            };
+            names.push(Owned::new(library, name, "string of the path")?);
         }
-        let values: Vec<CFRef> = names.iter().map(|n| n.0).collect();
+        let values: Vec<CFRef> = names.iter().map(|n| n.object).collect();
         // SAFETY: `values` holds as many live objects as is said, and the
         // array takes a reference of its own to each.
         let paths = unsafe {
-            CFArrayCreate(
+            (library.CFArrayCreate)(
                 ptr::null(),
                 values.as_ptr(),
                 values.len() as CFIndex,
-                ptr::addr_of!(kCFTypeArrayCallBacks),
+                library.kCFTypeArrayCallBacks,
             )
         };
-        Owned::new(paths, "list of paths")
+        Owned::new(library, paths, "list of paths")
     }
 
     extern "C" fn on_stream_events(
@@ -780,6 +860,22 @@ mod tests {
             told.recv_timeout(Duration::from_secs(20)).unwrap();
             drop(stream);
             fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// What this program links is loaded by every `giong` command, however
+        /// short: the names of those libraries are at the start of its file.
+        #[test]
+        fn the_library_is_not_linked() {
+            use std::io::Read;
+            let program = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+            let mut start = Vec::new();
+            program.take(1 << 16).read_to_end(&mut start).unwrap();
+            let links = |name: &str| start.windows(name.len()).any(|w| w == name.as_bytes());
+            assert!(links("/usr/lib/libSystem.B.dylib"));
+            for framework in ["CoreServices", "CoreFoundation"] {
+                let name = format!("{framework}.framework/Versions/A/{framework}");
+                assert!(!links(&name), "{framework}");
+            }
         }
 
         #[test]
