@@ -2696,8 +2696,8 @@ mod tests {
         assert_eq!(files(&api), want);
         // An event about a file is judged as the look judges it.
         let mut w = Watcher::new(vec![api.clone()]);
-        while w.read_events(Duration::ZERO) {}
         if w.mode() == "events" {
+            while w.read_events(Duration::ZERO) {}
             fs::write(api.join("other.log"), "x").unwrap();
             fs::write(api.join("web/other.js"), "x").unwrap();
             assert_eq!(next_change(&mut w).files, [api.join("web/other.js")]);
