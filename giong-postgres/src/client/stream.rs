@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use super::{abandon_tx, Client, Conn, Kind, Response, Slot, SlotInner, Transaction};
+use super::{abandon_tx, Client, Conn, Kind, Response, Slot, SlotInner, Transaction, Unsent};
 use crate::error::{Error, ErrorKind};
 use crate::row::{Column, Row, RowIter, RowsBuilder};
 use crate::types::ToSql;
@@ -84,7 +84,10 @@ impl Client {
         // it is prepared again and sent once more, as `query` does.
         let mut retried = false;
         loop {
-            let slot = self.send(sql, params, false).await?;
+            let unsent = Unsent(&self.conn);
+            let slot = self.send(sql, params, false).await;
+            unsent.over();
+            let slot = slot?;
             // Before the reader can see it: it runs only once this task
             // waits.
             slot.inner.borrow_mut().streaming = true;

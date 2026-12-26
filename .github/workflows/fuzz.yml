@@ -3,8 +3,9 @@ name: Fuzz
 # Coverage-guided fuzzing with cargo-fuzz (libFuzzer) of everything that reads
 # bytes from the network: giong's DNS answers (and resolv.conf and hosts),
 # giong-http's server (HTTP/1.1, HTTP/2 and HPACK) and client, giong-web's
-# router, request handling, response gzip and trace context, giong-mcp's request handling, giong-grpc's
-# message framing, gzip, timeouts, status messages, metadata and descriptors, the PostgreSQL,
+# router, request handling, response gzip and trace context, giong-mcp's and
+# giong-mcp-server's request handling, giong-grpc's message framing, gzip,
+# timeouts, status messages, metadata and descriptors, the PostgreSQL,
 # MySQL and Redis protocol readers, and what giong-tls reads of the peer's
 # records around kernel TLS, giong-quic's packets and giong-proto's decoder
 # against the reference one. Every night each target runs for 10 minutes and
@@ -35,6 +36,7 @@ on:
       - "giong-web/**"
       - "giong-tls/**"
       - "giong-mcp/**"
+      - "giong-mcp-server/**"
       - "giong-grpc/**"
       - "giong-cli/**"
       - "giong-grpc-build/**"
@@ -60,6 +62,7 @@ on:
       - "giong-web/**"
       - "giong-tls/**"
       - "giong-mcp/**"
+      - "giong-mcp-server/**"
       - "giong-grpc/**"
       - "giong-cli/**"
       - "giong-grpc-build/**"
@@ -163,6 +166,7 @@ jobs:
           { "crate": "giong-tls", "target": "p384_reference" }
           { "crate": "giong-tls", "target": "p384_private_key" }
           { "crate": "giong-mcp", "target": "request" }
+          { "crate": "giong-mcp-server", "target": "request" }
           { "crate": "giong-quic", "target": "packet" }
           { "crate": "giong-quic", "target": "frame" }
           { "crate": "giong-quic", "target": "params" }

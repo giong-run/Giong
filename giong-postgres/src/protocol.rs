@@ -153,6 +153,12 @@ pub(crate) fn sync(out: &mut Vec<u8>) {
     out.extend_from_slice(&[b'S', 0, 0, 0, 4]);
 }
 
+/// Asks for the answers so far, without ending the group of messages that a
+/// `Sync` ends.
+pub(crate) fn flush(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+}
+
 pub(crate) fn terminate(out: &mut Vec<u8>) {
     out.extend_from_slice(&[b'X', 0, 0, 0, 4]);
 }

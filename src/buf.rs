@@ -944,6 +944,18 @@ impl BufPool {
         }
     }
 
+    /// Buffer `bid`, which the caller has taken and holds alone, gives its
+    /// physical memory back; what it held is lost.
+    #[cfg(windows)]
+    pub(crate) fn discard(&self, bid: u16) {
+        assert!(bid < self.count && self.slot(bid).pieces.get() == 1);
+        // SAFETY: the buffer lies inside `mem`, and nobody else holds it.
+        unsafe {
+            let ptr = self.mem.ptr.as_ptr().add(bid as usize * self.buf_len);
+            crate::sys::discard(ptr, self.buf_len);
+        }
+    }
+
     /// [`take_next`](Self::take_next) for the io_uring driver, which counts
     /// the whole buffers that readers hold against their ring's target.
     pub(crate) fn take_spare(&self) {

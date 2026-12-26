@@ -1,0 +1,9 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: nothing
+Content-Length: 205
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nothing","_meta":{"progressToken":1,"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}

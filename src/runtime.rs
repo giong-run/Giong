@@ -1001,7 +1001,8 @@ struct OwedWakes {
     spare: Vec<crate::net::Owed>,
 }
 
-/// Polls after which a busy worker on epoll looks for I/O again.
+/// Polls after which a busy worker looks for I/O again, where that takes a
+/// system call (every driver but io_uring).
 const IO_POLL_INTERVAL: usize = 61;
 
 impl Worker {
@@ -1398,7 +1399,9 @@ impl Worker {
         }
         let mut done = false;
         let mut tick: u32 = 0;
-        let readiness = matches!(self.driver_kind, DriverKind::Epoll | DriverKind::Kqueue);
+        // Only io_uring reads its completions from memory; every other
+        // driver asks the kernel for them.
+        let asks_kernel = self.driver_kind != DriverKind::IoUring;
         loop {
             self.shared.counters.tick();
             self.close_deferred();
@@ -1411,7 +1414,7 @@ impl Worker {
                 self.take_balanced_job();
             }
             self.publish_load();
-            let batch = if readiness {
+            let batch = if asks_kernel {
                 self.queue.borrow().len()
             } else {
                 0
@@ -1431,13 +1434,14 @@ impl Worker {
             }
 
             if !self.queue.borrow().is_empty() {
-                // More tasks are runnable. On a readiness driver, looking for
-                // I/O costs a system call (`epoll_wait`, `kevent`) however
-                // little is ready, so with small batches (tasks handing work
-                // to each other) it waits until IO_POLL_INTERVAL polls have
-                // run since the last look, as Tokio does. io_uring reads its
-                // completions from memory.
-                if readiness {
+                // More tasks are runnable. On the other drivers, looking for
+                // I/O costs a system call (`epoll_wait`, `kevent`,
+                // `GetQueuedCompletionStatusEx`) however little is ready, so
+                // with small batches (tasks handing work to each other) it
+                // waits until IO_POLL_INTERVAL polls have run since the last
+                // look, as Tokio does. io_uring reads its completions from
+                // memory.
+                if asks_kernel {
                     let polled = self.polled_since_io.get() + batch;
                     if polled < IO_POLL_INTERVAL {
                         self.polled_since_io.set(polled);

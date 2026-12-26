@@ -563,7 +563,8 @@ impl BodySender {
     /// Sends one piece of the body, after waiting until the previous one
     /// has been written to the connection: one piece in flight, so a slow
     /// client slows the producer down instead of filling memory. Empty
-    /// pieces are skipped.
+    /// pieces are skipped. Several tasks may send; which of them goes next
+    /// is not promised.
     ///
     /// Cancel safe: if the future is dropped before it returns, the piece
     /// was not sent.
@@ -883,5 +884,76 @@ mod rate_tests {
         assert!(!clock.too_slow(rate, t0 + ms(10_000) + ms(60)));
         assert!(clock.too_slow(rate, t0 + ms(10_000) + ms(70)));
         assert!(!clock.too_slow(MinRate::default(), t0 + ms(99_999)));
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+    use giong::time::timeout;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// Every task that waits to send gets its turn.
+    #[test]
+    fn several_tasks_send() {
+        giong::block_on(async {
+            let (sender, body) = channel();
+            let sender = Rc::new(sender);
+            let tasks: Vec<_> = (0..5u8)
+                .map(|task| {
+                    let sender = sender.clone();
+                    giong::spawn(async move {
+                        for _ in 0..20 {
+                            sender.send([task]).await.unwrap();
+                        }
+                    })
+                })
+                .collect();
+            drop(sender);
+            let mut sent = [0; 5];
+            loop {
+                match timeout(LONG, body.next()).await.expect("nobody sends") {
+                    Next::Piece(piece) => sent[usize::from(piece[0])] += 1,
+                    Next::End(_) => break,
+                    Next::Aborted => panic!("nobody aborts"),
+                }
+            }
+            assert_eq!(sent, [20; 5]);
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+    }
+
+    /// One that gives up leaves the turn to the others, and all hear that
+    /// the connection is gone.
+    #[test]
+    fn several_tasks_wait_and_one_gives_up() {
+        giong::block_on(async {
+            let (sender, body) = channel();
+            let sender = Rc::new(sender);
+            sender.send("first").await.unwrap();
+            let wait = |piece: &'static str| {
+                let sender = sender.clone();
+                giong::spawn(async move { sender.send(piece).await })
+            };
+            let (gives_up, second, third) = (wait("never"), wait("second"), wait("third"));
+            giong::yield_now().await;
+            gives_up.abort();
+            assert!(matches!(body.next().await, Next::Piece(p) if p == b"first"));
+            let next = timeout(LONG, body.next()).await.expect("nobody sends");
+            assert!(matches!(next, Next::Piece(p) if p == b"second"));
+            third.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+
+            let (fourth, fifth) = (wait("fourth"), wait("fifth"));
+            giong::yield_now().await;
+            drop(body);
+            for task in [fourth, fifth] {
+                let sent = timeout(LONG, task).await.expect("it waits for nobody");
+                assert!(sent.unwrap().is_err());
+            }
+        });
     }
 }

@@ -1766,21 +1766,18 @@ fn a_connection_id_of_a_worker_that_is_gone_gets_a_stateless_reset() {
     let (tls, ca) = server_tls();
     let key = [9u8; 32];
     // The new server: two workers, an endpoint on worker 1 only.
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let second: SocketAddr = ([127, 0, 0, 1], port).into();
+    let (bound, second) = std::sync::mpsc::channel();
     let rt = giong::Builder::new().workers(2).build().unwrap();
     let new_tls = tls.clone();
     std::thread::spawn(move || {
         rt.run(move |_| {
-            let tls = new_tls.clone();
+            let (tls, bound) = (new_tls.clone(), bound.clone());
             async move {
                 if giong::worker_id() == 1 {
                     let config = ServerConfig::new(tls).unwrap().stateless_reset_key(key);
-                    let ep = Endpoint::server(second, config).unwrap();
+                    let any = "127.0.0.1:0".parse().unwrap();
+                    let ep = Endpoint::server(any, config).unwrap();
+                    bound.send(ep.local_addr().unwrap()).unwrap();
                     serve(ep).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -1789,7 +1786,7 @@ fn a_connection_id_of_a_worker_that_is_gone_gets_a_stateless_reset() {
         })
         .unwrap();
     });
-    std::thread::sleep(Duration::from_millis(200));
+    let second = second.recv().unwrap();
     giong::Builder::new()
         .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
         .block_on(async {

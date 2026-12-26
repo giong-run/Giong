@@ -1,0 +1,14 @@
+[package]
+name = "bench-spread-load"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# The client of bench/spread.sh: on Tokio, as the clients of a service are.
+[dependencies]
+tokio = { version = "1.48", features = ["rt", "net", "io-util", "time"] }
+
+[profile.release]
+opt-level = 3

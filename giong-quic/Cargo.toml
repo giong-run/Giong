@@ -49,6 +49,8 @@ rustls-pki-types = { version = "1.12", features = ["std"] }
 ring = { version = "0.17.14", default-features = false }
 
 [dev-dependencies]
+# TLS 1.2, as giong-tls has it, for the configurations that are refused.
+rustls = { version = "0.23.46", default-features = false, features = ["tls12"] }
 libc = "0.2.172"
 rcgen = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

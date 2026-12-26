@@ -191,6 +191,9 @@ pub const COMMAND: Command = Command {
     run,
 };
 
+/// How long the project's directory must be missing before the runner takes it
+/// as deleted ([`Dev::project_deleted`]).
+const DELETED_AFTER: Duration = Duration::from_secs(3);
 /// How long a new build must stay up after it binds before it counts as
 /// started and the running one is retired: a build that binds and then
 /// fails in its start-up is a failed start (#431). The running one stops
@@ -402,6 +405,11 @@ struct Dev {
     /// `--warm`: the builds of giong check and giong test, run ahead
     /// (src/cmd/warm.rs). Not with `--once`, which watches nothing.
     warm: Option<warm::Warm>,
+    /// Since when the project's directory is missing ([`Dev::project_deleted`]).
+    missing_since: Option<Instant>,
+    /// What `giong db up` started for the project, as of `containers_read`.
+    containers: Vec<crate::procs::Entry>,
+    containers_read: Instant,
 }
 
 /// How large `.giong/dev.log` grows before its older part moves to
@@ -649,6 +657,9 @@ impl Dev {
             store_pass: None,
             filled_for: None,
             warm: (args.has("warm") && !args.has("once")).then(|| warm::Warm::new(&project.root)),
+            missing_since: None,
+            containers: crate::procs::list(&project.root),
+            containers_read: Instant::now(),
             project,
         };
         // A stop asked of a runner that had already gone, and a warm build
@@ -791,8 +802,13 @@ impl Dev {
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
             }
-            if self.stop_asked() {
+            if self.stop_asked() || self.project_deleted() {
                 return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
+            }
+            if self.missing_since.is_some() {
+                // Every file looks deleted: nothing to build.
+                std::thread::sleep(watch::POLL);
+                continue;
             }
             self.reap();
             self.check_current();
@@ -996,6 +1012,51 @@ impl Dev {
         }
         let _ = fs::remove_file(&request);
         self.say("stopping", "giong dev stop asked to stop".into(), json!({}));
+        true
+    }
+
+    /// Whether the project's directory was deleted or moved: a coding agent removes its
+    /// git worktree when the work is merged, without `giong dev stop`, and
+    /// nothing could stop this runner afterwards (its state file went with
+    /// the directory). It has to stay away for [`DELETED_AFTER`]: a network
+    /// drive comes back. The database containers of the project stop too,
+    /// their data kept, as `giong dev stop` does.
+    fn project_deleted(&mut self) -> bool {
+        let gone = fs::metadata(&self.project.root)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !gone {
+            self.missing_since = None;
+            // Read while it can be: the list is in the project too.
+            if self.containers_read.elapsed() >= watch::RESCAN {
+                self.containers_read = Instant::now();
+                self.containers = crate::procs::list(&self.project.root);
+            }
+            return false;
+        }
+        let since = *self.missing_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < DELETED_AFTER {
+            return false;
+        }
+        self.say(
+            "stopping",
+            format!(
+                "{} was deleted or moved: nothing left to serve",
+                self.project.root.display()
+            ),
+            json!({}),
+        );
+        for e in self
+            .containers
+            .iter()
+            .filter(|e| e.kind == "db" && e.is_safe())
+        {
+            let _ = Process::new(&e.engine)
+                .args(["stop", &e.name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         true
     }
 

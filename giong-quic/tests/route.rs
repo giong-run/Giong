@@ -5,6 +5,7 @@
 //! one is dropped, do the same for each other. Two at different addresses
 //! know nothing of each other's connections, and give nothing away.
 
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,27 @@ fn tls() -> (rustls::ServerConfig, rustls::ClientConfig) {
         .with_no_client_auth();
     client.alpn_protocols = vec![b"echo".to_vec()];
     (server, client)
+}
+
+/// The first server endpoint of a port that others can share (one bound as
+/// port 0 is not shared), and its address. A port found free is let go
+/// before the endpoint can have it, and the socket of another test may get
+/// it in between: then it is the next one. One call at a time, or two tests
+/// find the same port, and as their endpoints are of one process they share
+/// it, and each other's clients.
+fn on_a_free_port(config: &ServerConfig) -> (Endpoint, SocketAddr) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap();
+    for _ in 0..100 {
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        match Endpoint::server(addr, config.clone()) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            endpoint => return (endpoint.unwrap(), addr),
+        }
+    }
+    panic!("100 ports in a row were taken");
 }
 
 /// What a NAT that forgets its bindings does: datagrams sent to `inside`
@@ -124,14 +146,10 @@ fn payload(n: usize) -> Vec<u8> {
 #[test]
 fn a_client_that_changes_address_keeps_its_connection() {
     let (server_tls, client_tls) = tls();
-    // A port for every worker's endpoint.
-    let port = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let bound = Arc::new(AtomicUsize::new(0));
+    // The address of every worker's endpoint, from the first that has one.
+    let shared = Arc::new(Mutex::new(None::<SocketAddr>));
+    // Each worker, once its endpoint is bound.
+    let (bound, all_bound) = std::sync::mpsc::channel();
     // The workers that served a stream.
     let served = Arc::new(Mutex::new(std::collections::HashSet::new()));
 
@@ -141,13 +159,26 @@ fn a_client_that_changes_address_keeps_its_connection() {
         .build()
         .unwrap();
     let handle = rt.handle();
-    let (b, s) = (bound.clone(), served.clone());
+    let s = served.clone();
     let server = std::thread::spawn(move || {
         rt.run(move |_| {
-            let (bound, served, tls) = (b.clone(), s.clone(), server_tls.clone());
+            let (shared, bound) = (shared.clone(), bound.clone());
+            let (served, tls) = (s.clone(), server_tls.clone());
             async move {
-                let endpoint = Endpoint::server(addr, ServerConfig::new(tls).unwrap()).unwrap();
-                bound.fetch_add(1, Ordering::SeqCst);
+                let config = ServerConfig::new(tls).unwrap();
+                let endpoint = {
+                    let mut shared = shared.lock().unwrap();
+                    match *shared {
+                        Some(addr) => Endpoint::server(addr, config).unwrap(),
+                        None => {
+                            let (first, addr) = on_a_free_port(&config);
+                            *shared = Some(addr);
+                            first
+                        }
+                    }
+                };
+                bound.send(endpoint.local_addr().unwrap()).unwrap();
+                drop(bound);
                 while let Some(Some(conn)) = giong::until_shutdown(endpoint.accept()).await {
                     let served = served.clone();
                     giong::spawn(async move {
@@ -168,11 +199,17 @@ fn a_client_that_changes_address_keeps_its_connection() {
         })
         .unwrap();
     });
-    while bound.load(Ordering::SeqCst) < WORKERS {
-        std::thread::sleep(Duration::from_millis(1));
+    let mut addrs = std::collections::HashSet::new();
+    for _ in 0..WORKERS {
+        match all_bound.recv() {
+            Ok(addr) => addrs.insert(addr),
+            // Every sender is gone: the server ended, and this says why.
+            Err(_) => panic!("the server did not start: {:?}", server.join()),
+        };
     }
+    assert_eq!(addrs.len(), 1, "{addrs:?}");
 
-    let nat = Nat::start(addr);
+    let nat = Nat::start(addrs.into_iter().next().unwrap());
     giong::Builder::new()
         .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
         .block_on(async {
@@ -253,10 +290,7 @@ fn a_second_endpoint_on_the_worker_leaves_the_firsts_connections_alone() {
         .workers(1)
         .block_on(async {
             let (server, client) = configs();
-            // A port of its own: one bound as port 0 is not shared.
-            let free = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = free.local_addr().unwrap();
-            drop(free);
+            let (old, addr) = on_a_free_port(&server);
             // Each client is an address of its own, for the kernel to hash.
             let connect = || async {
                 let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -264,7 +298,6 @@ fn a_second_endpoint_on_the_worker_leaves_the_firsts_connections_alone() {
                 asks(&conn).await?;
                 std::io::Result::Ok((endpoint, conn))
             };
-            let old = Endpoint::server(addr, server.clone()).unwrap();
             let serving = giong::spawn(echo(old));
             let mut clients = Vec::new();
             for _ in 0..12 {
@@ -415,11 +448,8 @@ fn clients_sent_back_by_an_endpoint_that_closed_reach_the_new_one() {
     }
     giong::block_on(async {
         let (server, client) = configs();
-        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
+        let (old, addr) = on_a_free_port(&server);
         let (go, over) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
-        let old = Endpoint::server(addr, server.clone()).unwrap();
         // As many handshakes as an endpoint has before it asks clients to
         // prove their address: nothing it answers reaches these.
         let any = "127.0.0.1:0".parse().unwrap();

@@ -3,14 +3,24 @@ name: Windows benchmarks
 # The core micro-benchmarks (bench/core.sh) on the Windows runners: Gióng's
 # completion port driver against Tokio and smol. Shared virtual machines,
 # runs not pinned to cores: for comparing runtimes on the same machine, not
-# for absolute numbers. Runs when the benchmarks change.
+# for absolute numbers. And (job `server`) HTTP over loopback, UDP and files
+# with the CPU each operation costs, against Tokio (bench/windows.sh). Runs
+# when the benchmarks change, or by hand: `base` is a commit to measure too,
+# in turns with the branch's.
 on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: A commit of giong to compare with
+        default: ""
   # A draft skips the benchmarks; marking it ready runs them.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - bench/core/**
       - bench/core.sh
+      - bench/windows/**
+      - bench/windows.sh
       - .github/workflows/bench-windows.yml
 
 permissions:
@@ -55,3 +65,43 @@ jobs:
         with:
           name: bench-core-${{ matrix.os }}
           path: bench/results/core/${{ matrix.os }}
+
+  server:
+    if: ${{ !github.event.pull_request.draft }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        cores: ["1", "2"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      OUT: results/windows/${{ matrix.os }}-${{ matrix.cores }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - run: systeminfo | grep -E "OS Name|OS Version|Processor|Total Physical"; powershell -c "(Get-CimInstance Win32_Processor).Name"
+      - name: HTTP, UDP and files
+        env:
+          BASE_COMMIT: ${{ inputs.base }}
+          CORES: ${{ matrix.cores }}
+        run: |
+          if [ -n "$BASE_COMMIT" ]; then
+              git worktree add /d/base "$BASE_COMMIT"
+              export BASE=/d/base
+          fi
+          [ "$CORES" = 1 ] || export LOCAL=
+          bench/windows.sh 5 "$OUT"
+      - if: always()
+        run: cat "bench/$OUT/raw.csv"; cat "bench/$OUT/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-server-${{ matrix.os }}-${{ matrix.cores }}
+          path: bench/${{ env.OUT }}
