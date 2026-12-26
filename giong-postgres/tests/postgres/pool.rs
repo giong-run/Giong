@@ -1473,16 +1473,22 @@ fn a_migration_locking_two_tables_is_not_rolled_back_by_a_batch() {
     }
 }
 
-/// A local port nothing listens on.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// A local port that refuses connections, bound to the socket returned with
+/// it. A port only let go would be handed to the next test that binds one,
+/// and its server would answer.
+fn closed_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = sock.local_addr().unwrap().as_socket().unwrap().port();
+    (sock, port)
 }
 
 #[test]
 fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
     run(|s| async move {
-        let port = closed_port();
+        let (_closed, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let calls = Rc::new(Cell::new(0u64));
         let end = Instant::now() + Duration::from_millis(300);
@@ -1519,7 +1525,7 @@ fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
 #[test]
 fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
     run(|s| async move {
-        let port = closed_port();
+        let (_closed, port) = closed_port();
         let pool = Pool::new(s.local().host("127.0.0.1").port(port), 4);
         let mut calls = 0u64;
         // Windows tries a refused connect twice more, half a second apart:
