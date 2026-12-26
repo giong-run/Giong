@@ -1259,19 +1259,27 @@ fn a_start_without_an_address_counts_from_when_main_began() {
     let port = free_port();
     let out = dev(&dir, &["--background"], port).run();
     assert_eq!(out.code(), 0, "{}", out.dump());
-    let runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
-    let service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
-    let ready = runner
-        .lines()
-        .filter_map(|l| giong_json::parse(l).ok())
-        .filter(|v| v["event"] == "ready")
-        .filter_map(|v| v["time"].as_u64())
-        .next_back();
-    let began = service
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("main began at "))
-        .filter_map(|ms| ms.parse::<u64>().ok())
-        .next_back();
+    // On a busy machine `--background` can be back before the program has
+    // written its line: the start counted without it then.
+    let (mut runner, mut service) = (String::new(), String::new());
+    let (mut ready, mut began) = (None, None);
+    let since = Instant::now();
+    while (ready.is_none() || began.is_none()) && since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+        runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+        service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
+        ready = runner
+            .lines()
+            .filter_map(|l| giong_json::parse(l).ok())
+            .filter(|v| v["event"] == "ready")
+            .filter_map(|v| v["time"].as_u64())
+            .next_back();
+        began = service
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|ms| ms.parse::<u64>().ok())
+            .next_back();
+    }
     let (Some(ready), Some(began)) = (ready, began) else {
         panic!(
             "the logs do not say when the start counted and when main began:\n{}\nthe \
