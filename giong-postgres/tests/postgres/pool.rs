@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
@@ -1365,6 +1366,135 @@ fn a_task_that_gives_up_when_called_calls_the_next() {
         drop(second);
         let third = timeout(Duration::from_secs(20), third).await;
         assert_eq!(third.expect("it was called").unwrap().unwrap(), 1);
+    });
+}
+
+/// Polls each future once, in order; none may be ready.
+async fn wait_in_turn(waiting: &mut [&mut Pending<'_>]) {
+    poll_fn(|cx| {
+        for f in waiting.iter_mut() {
+            assert!(f.as_mut().poll(cx).is_pending());
+        }
+        Poll::Ready(())
+    })
+    .await;
+}
+
+type Pending<'a> = Pin<Box<dyn Future<Output = Result<u64, giong_postgres::Error>> + 'a>>;
+
+fn select(pool: &Pool) -> Pending<'_> {
+    Box::pin(pool.execute("SELECT 1", &[]))
+}
+
+fn pause(pool: &Pool) -> Pending<'_> {
+    Box::pin(pool.execute("SELECT pg_sleep(0.3)", &[]))
+}
+
+/// Between a call for room and the look of the task that was called, the
+/// room is free, and another may look first: one that has not waited, or one
+/// woken for something else. It is not theirs.
+#[test]
+fn room_goes_to_the_task_that_was_called_for_it() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).max_pipeline(1);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        let (mut first, mut second, mut third) = (pause(&pool), select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut first, &mut second, &mut third]).await;
+        first.await.unwrap();
+        let mut newcomer = select(&pool);
+        wait_in_turn(&mut [&mut newcomer, &mut third]).await;
+        assert_eq!(pool.stats().in_flight, 0);
+        wait_in_turn(&mut [&mut second]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (1, 2));
+        for f in [second, third, newcomer] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
+    });
+}
+
+/// Statements whose tasks gave up still run on the server, so they count.
+/// When they are all answered there is room for several at once: as many are
+/// called, not one after the other.
+#[test]
+fn statements_given_up_take_room_until_they_are_answered() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).max_pipeline(4);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        pause(&pool).await.unwrap();
+        let mut given_up = [pause(&pool), pause(&pool), pause(&pool), pause(&pool)];
+        for f in &mut given_up {
+            wait_in_turn(&mut [f]).await;
+        }
+        drop(given_up);
+        let (mut a, mut b) = (select(&pool), select(&pool));
+        let (mut c, mut d) = (select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut a, &mut b, &mut c, &mut d]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (4, 4));
+        while pool.stats().in_flight > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        wait_in_turn(&mut [&mut a]).await;
+        // The last one looks before the two ahead of it.
+        wait_in_turn(&mut [&mut d]).await;
+        assert_eq!((pool.stats().in_flight, pool.stats().waiting), (2, 2));
+        for f in [a, b, c, d] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
+    });
+}
+
+/// The answers to statements that were given up are announced to the task
+/// that has waited longest. When it gives up too, the next one takes over.
+#[test]
+fn the_next_task_waits_for_the_answers_nobody_wants() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1)
+            .max_pipeline(1)
+            .wait_timeout(Duration::from_secs(60));
+        // Prepared, so that the one given up has been sent.
+        pause(&pool).await.unwrap();
+        let (mut given_up, mut first) = (pause(&pool), select(&pool));
+        wait_in_turn(&mut [&mut given_up]).await;
+        drop(given_up);
+        wait_in_turn(&mut [&mut first]).await;
+        let next = giong::spawn({
+            let pool = pool.clone();
+            async move { pool.execute("SELECT 1", &[]).await }
+        });
+        while pool.stats().waiting < 2 {
+            giong::yield_now().await;
+        }
+        drop(first);
+        let next = timeout(Duration::from_secs(20), next).await;
+        assert_eq!(next.expect("it was called").unwrap().unwrap(), 1);
+    });
+}
+
+/// Room for a connection is room as well: while one task opens a connection
+/// the next opens another, if the pool may have two more.
+#[test]
+fn waiting_tasks_open_connections_side_by_side() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 3).max_pipeline(1);
+        pool.execute("SELECT 1", &[]).await.unwrap();
+        let mut busy = pause(&pool);
+        wait_in_turn(&mut [&mut busy]).await;
+        let leases = [pool.get().await.unwrap(), pool.get().await.unwrap()];
+        for lease in &leases {
+            // A broken connection does not come back.
+            let end = "SELECT pg_terminate_backend(pg_backend_pid())";
+            lease.execute(end, &[]).await.unwrap_err();
+        }
+        let (mut first, mut second) = (select(&pool), select(&pool));
+        wait_in_turn(&mut [&mut first]).await;
+        drop(leases);
+        wait_in_turn(&mut [&mut second]).await;
+        assert_eq!(pool.stats().connecting, 0);
+        wait_in_turn(&mut [&mut first, &mut second]).await;
+        assert_eq!(pool.stats().connecting, 2);
+        for f in [first, second, busy] {
+            assert_eq!(f.await.unwrap(), 1);
+        }
     });
 }
 
