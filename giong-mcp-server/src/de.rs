@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use giong_json::Value;
+use giong_json::{Map, Value};
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Unexpected, Visitor};
 
@@ -119,6 +119,58 @@ pub(crate) fn from_value<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<
     T::deserialize(De::new(value))
 }
 
+/// Reads a `T` whose fields all arrive as texts, by the same rules.
+pub(crate) fn from_texts<'de, T: Deserialize<'de>>(values: &'de Map) -> Result<T, Error> {
+    T::deserialize(Texts(values))
+}
+
+struct Texts<'de>(&'de Map);
+
+impl<'de> Texts<'de> {
+    fn read<V: Visitor<'de>>(
+        self,
+        fields: Option<&'static [&'static str]>,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_map(Entries {
+            left: self.0.iter(),
+            value: None,
+            fields,
+            texts: true,
+        })
+    }
+}
+
+impl<'de> de::Deserializer<'de> for Texts<'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.read(None, visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.read(Some(fields), visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct seq tuple tuple_struct map identifier ignored_any option enum
+    }
+}
+
 /// A value of a tree, as a serde deserializer.
 pub(crate) struct De<'de> {
     value: &'de Value,
@@ -141,6 +193,7 @@ impl<'de> De<'de> {
                 left: m.iter(),
                 value: None,
                 fields: Some(fields),
+                texts: false,
             }),
             other => Err(de::Error::invalid_type(unexpected(other), &"an object")),
         }
@@ -202,7 +255,18 @@ impl<'de> de::Deserializer<'de> for De<'de> {
                 left: m.iter(),
                 value: None,
                 fields: None,
+                texts: false,
             }),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.value {
+            // serde would make it an infinity.
+            Value::Number(n) if (n.as_f64() as f32).is_infinite() => {
+                Err(de::Error::custom("the number is too large"))
+            }
+            _ => self.deserialize_any(visitor),
         }
     }
 
@@ -251,11 +315,7 @@ impl<'de> de::Deserializer<'de> for De<'de> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.field {
-            // A field declared as `IgnoredAny` is in the list.
-            Some((name, known)) if !known.contains(&name) => Err(Error::unknown("", known)),
-            _ => visitor.visit_unit(),
-        }
+        ignore(self.field, visitor)
     }
 
     whole_numbers! {
@@ -264,8 +324,21 @@ impl<'de> de::Deserializer<'de> for De<'de> {
     }
 
     serde::forward_to_deserialize_any! {
-        bool f32 f64 char str string bytes byte_buf
+        bool f64 char str string bytes byte_buf
         unit unit_struct seq tuple tuple_struct map identifier
+    }
+}
+
+/// What a value is read as to skip it, which is refused when it is there
+/// because the struct has no such `field`.
+fn ignore<'de, V: Visitor<'de>>(
+    field: Option<(&str, &'static [&'static str])>,
+    visitor: V,
+) -> Result<V::Value, Error> {
+    match field {
+        // A field declared as `IgnoredAny` is in the list.
+        Some((name, known)) if !known.contains(&name) => Err(Error::unknown("", known)),
+        _ => visitor.visit_unit(),
     }
 }
 
@@ -298,6 +371,8 @@ struct Entries<'de> {
     value: Option<(&'de str, &'de Value)>,
     /// The fields of the struct the entries are read into.
     fields: Option<&'static [&'static str]>,
+    /// Texts stand for numbers and booleans too.
+    texts: bool,
 }
 
 impl<'de> de::MapAccess<'de> for Entries<'de> {
@@ -311,41 +386,74 @@ impl<'de> de::MapAccess<'de> for Entries<'de> {
             return Ok(None);
         };
         self.value = Some((key, value));
-        seed.deserialize(Key(key)).map(Some)
+        seed.deserialize(Text::new(key)).map(Some)
     }
 
     fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, Error> {
         let (key, value) = self.value.take().expect("serde asks for a key first");
         let field = self.fields.map(|fields| (key, fields));
-        seed.deserialize(De { value, field })
-            .map_err(|e| match e.what {
-                // From `deserialize_ignored_any`, about this very key.
-                What::Unknown { name, known } if name.is_empty() => Error::unknown(key, known),
-                _ => e.under(key),
-            })
+        match value {
+            Value::String(text) if self.texts => seed.deserialize(Text { text, field }),
+            _ => seed.deserialize(De { value, field }),
+        }
+        .map_err(|e| match e.what {
+            // From `deserialize_ignored_any`, about this very key.
+            What::Unknown { name, known } if name.is_empty() => Error::unknown(key, known),
+            _ => e.under(key),
+        })
     }
 }
 
-/// An object's key: text, or the number or boolean the map's key type wants,
-/// since JSON has only text there.
-pub(crate) struct Key<'de>(pub(crate) &'de str);
+/// A text where the type may want a number or a boolean: an object's key,
+/// since JSON has only text there, an argument somebody typed, or a part of
+/// a URI.
+pub(crate) struct Text<'de> {
+    text: &'de str,
+    /// As in [`De`].
+    field: Option<(&'de str, &'static [&'static str])>,
+}
+
+impl<'de> Text<'de> {
+    pub(crate) fn new(text: &'de str) -> Self {
+        Self { text, field: None }
+    }
+}
 
 macro_rules! parsed_keys {
     ($($method:ident $visit:ident $ty:ty;)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-            match self.0.parse::<$ty>() {
+            match self.text.parse::<$ty>() {
                 Ok(v) => visitor.$visit(v),
-                Err(_) => visitor.visit_borrowed_str(self.0),
+                Err(_) => visitor.visit_borrowed_str(self.text),
             }
         }
     )*};
 }
 
-impl<'de> de::Deserializer<'de> for Key<'de> {
+impl<'de> de::Deserializer<'de> for Text<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_borrowed_str(self.0)
+        visitor.visit_borrowed_str(self.text)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        ignore(self.field, visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.text.parse::<f64>() {
+            // JSON has no `nan` or `inf`, so no handler expects one.
+            Ok(v) if v.is_finite() => visitor.visit_f64(v),
+            _ => visitor.visit_borrowed_str(self.text),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.text.parse::<f32>() {
+            Ok(v) if v.is_finite() => visitor.visit_f32(v),
+            _ => visitor.visit_borrowed_str(self.text),
+        }
     }
 
     parsed_keys! {
@@ -357,6 +465,8 @@ impl<'de> de::Deserializer<'de> for Key<'de> {
         deserialize_u16 visit_u64 u64;
         deserialize_u32 visit_u64 u64;
         deserialize_u64 visit_u64 u64;
+        deserialize_i128 visit_i128 i128;
+        deserialize_u128 visit_u128 u128;
         deserialize_bool visit_bool bool;
     }
 
@@ -378,12 +488,12 @@ impl<'de> de::Deserializer<'de> for Key<'de> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        visitor.visit_enum(self.0.into_deserializer())
+        visitor.visit_enum(self.text.into_deserializer())
     }
 
     serde::forward_to_deserialize_any! {
-        i128 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple
-        tuple_struct map struct identifier ignored_any
+        char str string bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        identifier
     }
 }
 
@@ -445,7 +555,7 @@ mod tests {
     use giong_json::json;
     use serde::Deserialize;
 
-    use super::{from_value, Value};
+    use super::{from_texts, from_value, Value};
 
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(rename_all = "lowercase")]
@@ -543,6 +653,63 @@ mod tests {
     }
 
     #[test]
+    fn texts_become_what_the_fields_want() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Id(u64);
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Typed {
+            id: Id,
+            text: String,
+            ratio: Option<f32>,
+            #[serde(default)]
+            yes: bool,
+            unit: Option<Unit>,
+        }
+        let read = |value: Value| {
+            from_texts::<Typed>(value.as_object().unwrap()).map_err(|e| e.to_string())
+        };
+        let all = json!({ "id": "7", "text": "12", "ratio": "0.5", "yes": "true",
+                          "unit": "celsius" });
+        let expected = Typed {
+            id: Id(7),
+            text: "12".into(),
+            ratio: Some(0.5),
+            yes: true,
+            unit: Some(Unit::Celsius),
+        };
+        assert_eq!(read(all.clone()), Ok(expected));
+        #[derive(Deserialize)]
+        struct Wrapped(Typed);
+        let wrapped: Wrapped = from_texts(all.as_object().unwrap()).unwrap();
+        assert_eq!(wrapped.0.id, Id(7));
+        for (value, says) in [
+            (json!({ "id": "7" }), "`text` is missing"),
+            (
+                json!({ "id": "-7", "text": "" }),
+                "`id`: invalid type: string \"-7\", expected u64",
+            ),
+            (
+                json!({ "id": "7", "text": "", "ratio": "nan" }),
+                "`ratio`: invalid type: string \"nan\", expected f32",
+            ),
+            (
+                json!({ "id": "7", "text": "", "ratio": "1e39" }),
+                "`ratio`: invalid type: string \"1e39\", expected f32",
+            ),
+            (
+                json!({ "id": "7", "text": "", "unit": "kelvin" }),
+                "`unit`: unknown variant `kelvin`, expected one of `celsius`, `within`, `pair`",
+            ),
+            (
+                json!({ "id": "7", "test": "" }),
+                "unknown argument `test`: did you mean `text`?",
+            ),
+        ] {
+            assert_eq!(read(value).unwrap_err(), says);
+        }
+    }
+
+    #[test]
     fn a_map_takes_any_name() {
         let map: BTreeMap<String, u8> = from_value(&json!({ "a": 1, "b": 2 })).unwrap();
         assert_eq!(map.len(), 2);
@@ -554,5 +721,9 @@ mod tests {
     fn a_number_past_an_f64_is_refused() {
         let value = giong_json::parse("1e999").unwrap();
         assert!(from_value::<f64>(&value).is_err());
+        // Nor does one past an f32 become an infinity.
+        let value = json!(-1e39);
+        assert!(from_value::<f32>(&value).is_err());
+        assert_eq!(from_value::<f64>(&value), Ok(-1e39));
     }
 }

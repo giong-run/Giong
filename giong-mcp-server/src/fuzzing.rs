@@ -9,7 +9,8 @@
 //! * the status is one the server means to send, and its body is JSON or an
 //!   event stream of JSON;
 //! * a result comes only for a request that names this machine;
-//! * the tool never sees a value its type does not allow.
+//! * no handler sees a value its type does not allow, nor a path that leads
+//!   out of a directory.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -19,7 +20,9 @@ use giong_http::Request;
 use giong_json::Value;
 use serde::Deserialize;
 
-use crate::{App, Error, Mcp, Output, Tool};
+use crate::{
+    App, Contents, Error, Mcp, Messages, Output, Prompt, Resource, Template, Tool, Updates,
+};
 
 #[derive(Deserialize)]
 #[allow(dead_code)]
@@ -46,6 +49,24 @@ enum Kind {
     Named { of: String },
 }
 
+/// Read from texts.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct Typed {
+    id: Option<u8>,
+    ratio: Option<f64>,
+    kind: Option<Plain>,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+enum Plain {
+    One,
+    Two,
+}
+
 fn app(calls: Rc<Cell<u32>>) -> App<()> {
     Mcp::new("fuzzed", "0")
         .instructions("none")
@@ -61,6 +82,24 @@ fn app(calls: Rc<Cell<u32>>) -> App<()> {
         .tool(Tool::new("nothing", "Takes nothing"), |_, _: ()| async {
             Err(Error::new("nothing", "there is nothing"))
         })
+        .prompt(Prompt::new("ask", "Asks"), |_, args: Typed| async move {
+            Ok(Messages::user(Output::text(args.path)))
+        })
+        .resource(Resource::new("f:x", "x"), |_| async {
+            Err(Error::not_found("it is gone"))
+        })
+        .template(
+            Template::new("f://{id}-{kind}/{+path}.md", "file"),
+            |_, args: Typed| async move {
+                // Nothing that leads a handler out of its directory.
+                let path = std::path::Path::new(&args.path);
+                let below = |c| matches!(c, std::path::Component::Normal(_));
+                assert!(path.components().all(below), "{:?}", args.path);
+                assert!(!args.path.is_empty());
+                Ok(Contents::text(args.path))
+            },
+        )
+        .updates(&Updates::new())
         .build(())
 }
 
@@ -194,6 +233,26 @@ mod tests {
                 META.replacen("{\"io", "{\"progressToken\":1,\"io", 1)
             )),
             request("Origin: http://a.example\r\n", "x"),
+            request(
+                JSON,
+                r#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"ask","arguments":{"id":"7","ratio":"0.5","kind":"One","path":"x"}}}"#,
+            ),
+            request(
+                &new("resources/read", "Mcp-Name: f://7-Two/a/b%20c.md\r\n"),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{{META},"uri":"f://7-Two/a/b%20c.md"}}}}"#
+                ),
+            ),
+            request(
+                &new("subscriptions/listen", ""),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{{{META},"notifications":{{"resourceSubscriptions":["f:x"]}}}}}}"#
+                ),
+            ),
+            request(
+                JSON,
+                r#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"ask"},"argument":{"name":"kind","value":"T"}}}"#,
+            ),
         ];
         for (i, seed) in seeds.iter().enumerate() {
             assert!(Request::from_bytes(seed).is_ok(), "seed {i}");

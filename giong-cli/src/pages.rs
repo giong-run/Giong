@@ -5047,11 +5047,11 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 "#),
     (4500, r#"# GIONG-E4500: invalid MCP server declaration
 
-Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Mcp::prompt`, `Mcp::resource`, `Mcp::template`, `Tool::new` and the like, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
 
 ## What happened
 
-The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+The program declares something that no client could use: two tools or prompts of one name or two resources at one URI, a name with characters MCP does not allow, a URI without a scheme, a template whose variables are not the fields its handler reads, an argument type without named fields, a list or a struct as an argument of a prompt, which arrives as a text, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool, prompt or resource and the argument, and the panic names the line.
 
 It is a panic because it is a bug in the program, found the first time the program starts.
 
@@ -5066,25 +5066,26 @@ It is a panic because it is a bug in the program, found the first time the progr
 "#),
     (4501, r#"# GIONG-E4501: the arguments do not fit
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`; for a prompt as the error -32602; for a URI that fits a template and whose parts cannot be read, inside "resource not found". The handler did not run. In code: `giong::error::Code::McpServerArguments`.
 
 ## What happened
 
-A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+A model called a tool, or a person used a prompt, with an argument that is missing, that it does not have, or that is of another type. The text says which one, and the name it probably meant.
 
-Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+Arguments are read strictly: a name that is not there is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
 
 ## How to fix it
 
 - The model usually calls again, rightly, by itself.
 - If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- A prompt's arguments are texts: `"12"` is read as a number and `"true"` as a boolean where the handler's type has one.
 - If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
 
 [All error codes](README.md)
 "#),
     (4502, r#"# GIONG-E4502: the call failed
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`, and as the error -32603 for a prompt or a resource. In code: `giong::error::Code::McpServerFailed`.
 
 ## What happened
 
@@ -5096,10 +5097,12 @@ The server writes the cause on its standard error, as one JSON line:
 {"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
 ```
 
+`tool` is `prompt` or `resource` when it was one of those.
+
 ## How to fix it
 
 - Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
-- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both. For what does not exist there is `Error::not_found`.
 
 [All error codes](README.md)
 "#),
