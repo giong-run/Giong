@@ -528,16 +528,21 @@ pub fn strings_of(text: &str, wanted: &str) -> Vec<String> {
 }
 
 /// Whether a Cargo.toml or a `.cargo/config.toml` rules incremental
-/// compilation out for the dev profile: `incremental = false` in
+/// compilation out for one of `profiles`: `incremental = false` in
 /// `[profile.dev]` or, in the configuration, in `[build]`, or a wrapper
 /// around rustc there (sccache refuses an incremental build).
-pub fn turns_incremental_off(text: &str) -> bool {
+pub fn turns_incremental_off(text: &str, profiles: &[&str]) -> bool {
+    let of = |key: &str, setting: &str| {
+        let of_one = |p: &&str| key == format!("profile.{p}{setting}");
+        profiles.iter().any(of_one)
+    };
     any_setting(text, |key, value| match key {
-        "profile.dev.incremental" | "build.incremental" => value == "false",
+        "build.incremental" => value == "false",
         "build.rustc-wrapper" | "build.rustc-workspace-wrapper" => value.len() > 2,
         "build" if value.contains("-wrapper=") => true,
-        "profile.dev" | "profile" | "build" => value.contains("incremental=false"),
-        _ => false,
+        "profile" | "build" => value.contains("incremental=false"),
+        _ if of(key, "") => value.contains("incremental=false"),
+        _ => of(key, ".incremental") && value == "false",
     })
 }
 
@@ -655,7 +660,7 @@ d = {path="/abs/d"}
             "build.rustc-workspace-wrapper = '/usr/bin/sccache'\n",
             "build = { rustc-wrapper = \"sccache\" }\n",
         ] {
-            assert!(turns_incremental_off(text), "{text}");
+            assert!(turns_incremental_off(text, &["dev"]), "{text}");
         }
         for text in [
             "",
@@ -665,7 +670,14 @@ d = {path="/abs/d"}
             "[package.metadata.x]\nincremental = false\n",
             "[build]\nrustc-wrapper = \"\"\n",
         ] {
-            assert!(!turns_incremental_off(text), "{text}");
+            assert!(!turns_incremental_off(text, &["dev"]), "{text}");
+        }
+        for text in [
+            "[profile.test]\nincremental = false\n",
+            "profile.test = { opt-level = 1, incremental = false }\n",
+        ] {
+            assert!(!turns_incremental_off(text, &["dev"]), "{text}");
+            assert!(turns_incremental_off(text, &["dev", "test"]), "{text}");
         }
     }
 

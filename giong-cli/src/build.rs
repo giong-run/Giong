@@ -48,17 +48,24 @@ pub struct Outcome {
     pub compiled: usize,
 }
 
-/// Whether cargo compiles without its incremental cache only because the
-/// environment has `CI`: Cargo 1.99 and later turn it off then, whatever the
-/// value and whatever `[profile.dev]` says, so that an edit costs a whole
-/// compile of its crate. The shell of a coding agent often sets `CI` for its
-/// tools to print plainly, and the builds of `giong dev` are the ones it
-/// waits for. False when the user chose: `CARGO_INCREMENTAL` or
-/// `CARGO_BUILD_INCREMENTAL` is set, or a file or a variable turns it off
-/// for the dev profile, or names a wrapper around rustc. That is most often
-/// sccache, which keeps no incremental build and ends with an error when it
-/// sees `CARGO_INCREMENTAL=1`: no build would work.
-pub fn ci_turned_incremental_off(root: &Path) -> bool {
+/// The variable for cargo's environment that keeps its incremental cache
+/// where only `CI` turned it off, for a debug build in `root` with one of
+/// `profiles` ([`FOR_DEV`], [`FOR_TESTS`]).
+///
+/// Cargo 1.99 and later compiles without the cache when the environment has
+/// `CI`, whatever the value and whatever `[profile.dev]` says, so that an edit
+/// costs a whole compile of its crate. The shell of a coding agent often sets
+/// `CI` for its tools to print plainly, and the builds of `giong dev` are the
+/// ones it waits for. The tests are built the same way where `giong dev` runs
+/// or ran: cargo keeps what it compiled with the cache and without it apart,
+/// so neither would find the other's work.
+///
+/// None when the user chose: `CARGO_INCREMENTAL` or `CARGO_BUILD_INCREMENTAL`
+/// is set, or a file or a variable turns it off for one of the profiles, or
+/// names a wrapper around rustc. That is most often sccache, which keeps no
+/// incremental build and ends with an error when it sees
+/// `CARGO_INCREMENTAL=1`: no build would work.
+pub fn incremental_in_ci(root: &Path, profiles: &[&str]) -> Option<(&'static str, &'static str)> {
     let env = |key: &str| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -70,8 +77,14 @@ pub fn ci_turned_incremental_off(root: &Path) -> bool {
         .chain(cargo_home)
         .flat_map(|d| [d.join("config.toml"), d.join("config")]);
     let files = std::iter::once(root.join("Cargo.toml")).chain(configs);
-    only_ci_says_so(&env, files.filter_map(|f| std::fs::read_to_string(f).ok()))
+    let files = files.filter_map(|f| std::fs::read_to_string(f).ok());
+    only_ci_says_so(&env, files, profiles).then_some(("CARGO_INCREMENTAL", "1"))
 }
+
+/// The profile of the debug builds of `giong dev`.
+pub const FOR_DEV: &[&str] = &["dev"];
+/// That of `cargo test`, which has the settings of `dev` it does not change.
+pub const FOR_TESTS: &[&str] = &["dev", "test"];
 
 /// The variables that name a wrapper around rustc.
 const RUSTC_WRAPPERS: [&str; 4] = [
@@ -84,15 +97,20 @@ const RUSTC_WRAPPERS: [&str; 4] = [
 fn only_ci_says_so(
     env: &dyn Fn(&str) -> Option<String>,
     mut files: impl Iterator<Item = String>,
+    profiles: &[&str],
 ) -> bool {
+    let off_for = |p: &&str| {
+        let key = format!("CARGO_PROFILE_{}_INCREMENTAL", p.to_uppercase());
+        env(&key).is_some_and(|v| v == "false")
+    };
     env("CI").is_some()
         && env("CARGO_INCREMENTAL").is_none()
         && env("CARGO_BUILD_INCREMENTAL").is_none()
-        && env("CARGO_PROFILE_DEV_INCREMENTAL").map_or(true, |v| v != "false")
+        && !profiles.iter().any(off_for)
         && !RUSTC_WRAPPERS
             .iter()
             .any(|key| env(key).is_some_and(|v| !v.is_empty()))
-        && !files.any(|text| crate::manifest::turns_incremental_off(&text))
+        && !files.any(|text| crate::manifest::turns_incremental_off(&text, profiles))
 }
 
 /// How [`run`] asks cargo for its messages. `giong dev --warm` passes the
@@ -666,7 +684,10 @@ mod tests {
                 let var = vars.iter().find(|(k, _)| *k == key);
                 var.map(|(_, v)| v.to_string())
             };
-            only_ci_says_so(&env, std::iter::once(file.to_string()))
+            let asks = |profiles| only_ci_says_so(&env, std::iter::once(file.into()), profiles);
+            // Nothing below is about the tests alone.
+            assert_eq!(asks(FOR_DEV), asks(FOR_TESTS), "{vars:?} {file}");
+            asks(FOR_DEV)
         };
         assert!(!asks(&[], ""));
         // Cargo takes any value for a CI, an empty one too.
@@ -692,6 +713,16 @@ mod tests {
         assert!(asks(&[("CI", "1"), ("RUSTC_WRAPPER", "")], ""));
         let sccache = "[build]\nrustc-wrapper = \"sccache\"\n";
         assert!(!asks(&[("CI", "1")], sccache));
+
+        // What is said for the tests counts for them, and not for the service.
+        for (vars, file) in [
+            (vec!["CI"], "[profile.test]\nincremental = false\n"),
+            (vec!["CI", "CARGO_PROFILE_TEST_INCREMENTAL"], ""),
+        ] {
+            let env = |key: &str| vars.contains(&key).then(|| "false".to_string());
+            let asks = |profiles| only_ci_says_so(&env, std::iter::once(file.into()), profiles);
+            assert!(asks(FOR_DEV) && !asks(FOR_TESTS), "{vars:?} {file}");
+        }
     }
 
     /// Every message names its package: those read from disk are told from

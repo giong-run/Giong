@@ -172,14 +172,14 @@ fn inside_giong(root: &Path, p: PathBuf) -> Option<PathBuf> {
 /// The nearest directory at or above `start`, in the same checkout, where
 /// `giong dev` runs or ran. Not above the checkout's own top: a git worktree
 /// is often kept inside the main checkout (`.claude/worktrees/<name>`), and
-/// a command said there is not about the main one. A `.giong` that somebody
-/// else could have left there is passed by ([`ours`]).
+/// a command said there is not about the main one. Nor above a `.giong` that
+/// somebody else could have left there ([`ours`]): it is not taken, and what
+/// is further up is another project's.
 pub fn served_above(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let state = dir.join(".giong");
-        if (state.join("dev.json").is_file() || state.join("dev.log").is_file()) && ours(dir, start)
-        {
-            return Some(dir.to_path_buf());
+        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+            return ours(dir, start).then(|| dir.to_path_buf());
         }
         if crate::watch::checkout_top(dir) {
             return None;
@@ -1013,10 +1013,10 @@ mod tests {
 
     /// Outside a checkout the search for `.giong` goes up to the root, past
     /// folders where everybody may write: what a stranger left in one is not
-    /// this project's, and the one above it is still found.
+    /// this project's, and it ends there, as what is above is another's.
     #[cfg(unix)]
     #[test]
-    fn a_giong_folder_of_a_stranger_is_passed_by() {
+    fn a_giong_folder_of_a_stranger_is_not_taken() {
         let (root, me, stranger) = (0, 1000, 1001);
         assert!(speaks(me, me, Some(me)));
         assert!(speaks(root, me, Some(me)));
@@ -1039,28 +1039,29 @@ mod tests {
         // all that is checked.
         if crate::unixproc::user() == 0 {
             std::os::unix::fs::chown(dir.join("open/.giong"), Some(65534), None).unwrap();
-            assert_eq!(served_above(&mine), Some(dir.clone()));
+            assert_eq!(served_above(&mine), None);
 
             // Several users share a project: said in its root, unless everyone
             // may leave a .giong there.
             use std::os::unix::fs::PermissionsExt;
             let open = dir.join("open");
-            for (mode, found) in [(0o775, &open), (0o777, &dir)] {
+            for (mode, found) in [(0o775, Some(&open)), (0o777, None)] {
                 let mode = std::fs::Permissions::from_mode(mode);
                 std::fs::set_permissions(&open, mode).unwrap();
-                assert_eq!(served_above(&open).as_ref(), Some(found));
-                assert_eq!(served_above(&mine).as_ref(), Some(&dir));
+                assert_eq!(served_above(&open).as_ref(), found);
+                assert_eq!(served_above(&mine), None);
             }
         }
 
         // Nor does a Cargo.toml beside it make it this project's.
-        std::fs::remove_dir_all(dir.join(".giong")).unwrap();
         std::fs::write(dir.join("open/Cargo.toml"), "[workspace]\n").unwrap();
         if crate::unixproc::user() == 0 {
             assert_eq!(served_from(&mine), None);
         }
         // Without a .giong it is a project like any other.
-        std::fs::remove_dir_all(dir.join("open/.giong")).unwrap();
+        for at in [&dir, &dir.join("open")] {
+            std::fs::remove_dir_all(at.join(".giong")).unwrap();
+        }
         assert_eq!(served_from(&mine), Some(dir.join("open")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
