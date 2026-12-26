@@ -398,6 +398,41 @@ struct Slot {
     home: Cell<RingId>,
 }
 
+/// The tasks that wait for a buffer to come back, in the order they came. A
+/// buffer that comes back empties the list.
+#[derive(Default)]
+struct Waiters {
+    /// The receive operation each task polls, and its waker: `None` for one
+    /// that is gone.
+    list: Vec<(usize, Option<Waker>)>,
+    /// The places in `list` of those that are gone. The next to come takes
+    /// one, so the list is never longer than the most that waited at once.
+    gaps: Vec<u32>,
+}
+
+impl Waiters {
+    /// The waker at place `at`, if it is operation `key` that waits there.
+    fn place(&mut self, key: usize, at: u32) -> Option<&mut Option<Waker>> {
+        let (waiting, waker) = self.list.get_mut(at as usize)?;
+        (*waiting == key && waker.is_some()).then_some(waker)
+    }
+
+    /// Adds operation `key` and returns its place.
+    fn add(&mut self, key: usize, waker: Option<Waker>) -> u32 {
+        let new = (key, waker);
+        match self.gaps.pop() {
+            Some(at) => {
+                self.list[at as usize] = new;
+                at
+            }
+            None => {
+                self.list.push(new);
+                (self.list.len() - 1) as u32
+            }
+        }
+    }
+}
+
 /// The per-worker pool of receive buffers.
 ///
 /// With io_uring the pool lends buffers to the kernel through *buffer rings*
@@ -428,7 +463,7 @@ pub(crate) struct BufPool {
     /// a worker touches close to what its traffic needs.
     spare: RefCell<Vec<u16>>,
     /// Tasks waiting for a buffer to come back.
-    waiters: RefCell<Vec<Waker>>,
+    waiters: RefCell<Waiters>,
     /// The packed ring gets no buffers (see
     /// [`starve_packed`](Self::starve_packed)).
     packed_starved: Cell<bool>,
@@ -504,7 +539,7 @@ impl BufPool {
             slots,
             // Buffer 0 on top: the lowest addresses are used first.
             spare: RefCell::new((0..count).rev().collect()),
-            waiters: RefCell::new(Vec::new()),
+            waiters: RefCell::new(Waiters::default()),
             packed_starved: Cell::new(false),
         }
     }
@@ -909,6 +944,18 @@ impl BufPool {
         }
     }
 
+    /// Buffer `bid`, which the caller has taken and holds alone, gives its
+    /// physical memory back; what it held is lost.
+    #[cfg(windows)]
+    pub(crate) fn discard(&self, bid: u16) {
+        assert!(bid < self.count && self.slot(bid).pieces.get() == 1);
+        // SAFETY: the buffer lies inside `mem`, and nobody else holds it.
+        unsafe {
+            let ptr = self.mem.ptr.as_ptr().add(bid as usize * self.buf_len);
+            crate::sys::discard(ptr, self.buf_len);
+        }
+    }
+
     /// [`take_next`](Self::take_next) for the io_uring driver, which counts
     /// the whole buffers that readers hold against their ring's target.
     pub(crate) fn take_spare(&self) {
@@ -945,14 +992,16 @@ impl BufPool {
         slot.filled.set(0);
         let home = slot.home.get();
         let ring = self.ring(home);
+        // Before the target is looked at: `take_spare` counts a buffer of
+        // the ring of whole buffers as held before that ring starts, too.
+        let out = ring.out.get().saturating_sub(1);
+        ring.out.set(out);
         // A ring with no target lends no buffers: the epoll driver's, which
-        // takes them from the spare ones.
+        // takes them from the spare ones, and one no receive has used yet.
         let target = ring.target.get();
         if target != 0 {
             // Back in the ring while it and the readers of its buffers hold
             // less than the target; `refill` keeps the quarter of `goal`.
-            let out = ring.out.get().saturating_sub(1);
-            ring.out.set(out);
             if ring.published.get() + out < target
                 && !(home == RingId::Packed && self.packed_starved.get())
             {
@@ -967,20 +1016,73 @@ impl BufPool {
     }
 
     fn wake_waiters(&self) {
-        if !self.waiters.borrow().is_empty() {
-            let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-            for waker in waiters {
-                waker.wake();
+        if !self.waiters.borrow().list.is_empty() {
+            // No task waits in the proofs. The loop, which is never reached
+            // there, took up to half of their memory.
+            #[cfg(kani)]
+            unreachable!("a proof has a waiting task");
+            #[cfg(not(kani))]
+            {
+                let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+                for waker in waiters.list.into_iter().filter_map(|(_, waker)| waker) {
+                    waker.wake();
+                }
             }
         }
     }
 
-    /// Registers a task to be woken when a buffer is recycled.
-    pub(crate) fn wait(&self, waker: &Waker) {
+    /// Registers the task that polls receive operation `key` to be woken
+    /// when a buffer is recycled.
+    ///
+    /// `at` is where the operation's owner keeps its place in the list: a
+    /// task polled again before a buffer came back is found there, without
+    /// a search. Every buffer that comes back wakes them all, and those
+    /// that get none register again, so with a search the tasks that wait
+    /// cost the square of their number for each buffer. The place is good
+    /// while the list has this operation there; after a wake-up it does not.
+    pub(crate) fn wait(&self, key: usize, at: &Cell<u32>, waker: &Waker) {
+        let waker = Some(waker.clone());
         let mut waiters = self.waiters.borrow_mut();
-        if !waiters.iter().any(|w| w.will_wake(waker)) {
-            waiters.push(waker.clone());
+        let old = match waiters.place(key, at.get()) {
+            Some(place) => std::mem::replace(place, waker),
+            None => {
+                at.set(waiters.add(key, waker));
+                None
+            }
+        };
+        drop(waiters);
+        // Not while the list is borrowed: it may be its task's last, and a
+        // task that goes away closes its sockets.
+        drop(old);
+    }
+
+    /// Operation `key` is gone: whoever waited at `at` (see
+    /// [`wait`](Self::wait)) does not any more. Left in the list, sockets
+    /// that are closed while they wait would fill it, and keep their tasks'
+    /// memory, for as long as no buffer comes back.
+    #[inline]
+    pub(crate) fn stop_waiting(&self, key: usize, at: u32) {
+        if !self.waiters.borrow().list.is_empty() {
+            self.leave_waiters(key, at);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_waiters(&self, key: usize, at: u32) {
+        let mut waiters = self.waiters.borrow_mut();
+        let old = waiters.place(key, at).and_then(Option::take);
+        if old.is_some() {
+            waiters.gaps.push(at);
+        }
+        drop(waiters);
+        drop(old);
+    }
+
+    /// How many places the list of waiting tasks has.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiters.borrow().list.len()
     }
 
     /// Lends buffer `bid` to ring `id`. The kernel sees it once the tail is
@@ -1487,6 +1589,103 @@ mod tests {
         pool.release(bid);
         assert_eq!((ring.published.get(), ring.out.get()), (12, 0));
         assert_eq!(pool.next_free().unwrap().0, bid);
+    }
+
+    /// A stream that rested takes a spare buffer when data comes, while no
+    /// receive has used the ring of whole buffers yet. What was given back
+    /// before the ring starts does not count as held once it does.
+    #[test]
+    fn spare_buffers_given_back_before_their_ring_starts_are_not_held() {
+        let pool = pool(256, 64);
+        assert!(pool.ensure_published(Some(RingId::Packed)));
+        for _ in 0..1_000 {
+            let (bid, _, _) = pool.next_free().unwrap();
+            pool.take_spare();
+            pool.release(bid);
+        }
+        assert_eq!(pool.lend_whole(1), 16);
+        let ring = pool.ring(RingId::Whole);
+        assert_eq!((ring.out.get(), ring.target.get()), (0, 16));
+        assert_eq!(pool.lend_whole(100), 32);
+    }
+
+    /// The tasks that wait for a buffer are woken in the order they came,
+    /// once each however often they were polled in between, through the
+    /// waker they were last polled with.
+    #[test]
+    fn a_task_that_waits_for_a_buffer_keeps_its_place() {
+        use std::sync::{Arc, Mutex};
+        struct Woken(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let waker = |name| Waker::from(Arc::new(Woken(name, woken.clone())));
+
+        let pool = BufPool::new(2, 64).unwrap();
+        let places = [const { Cell::new(0) }; 3];
+        let spend = || {
+            let (bid, _, _) = pool.next_free().unwrap();
+            pool.take_next();
+            bid
+        };
+        let held = spend();
+        for (key, name) in [
+            (7, "a"),
+            (8, "b"),
+            (9, "c"),
+            (8, "b2"),
+            (7, "a2"),
+            (8, "b3"),
+        ] {
+            pool.wait(key, &places[key - 7], &waker(name));
+        }
+        // The operation of "c" ended and its key went to another one, whose
+        // place is a new one.
+        let place = Cell::new(0);
+        pool.wait(9, &place, &waker("d"));
+        assert_eq!(pool.waiting(), 4);
+        pool.release(held);
+        assert_eq!(*woken.lock().unwrap(), ["a2", "b3", "c", "d"]);
+
+        // Woken, they are no longer in the list: the places are void.
+        woken.lock().unwrap().clear();
+        let held = spend();
+        pool.wait(9, &place, &waker("d"));
+        pool.wait(8, &places[1], &waker("b"));
+        pool.wait(9, &place, &waker("d2"));
+        pool.release(held);
+        assert_eq!(*woken.lock().unwrap(), ["d2", "b"]);
+    }
+
+    /// A buffer wakes the tasks that wait wherever it goes back to: into a
+    /// ring, from which their receives take it, or to the spare ones.
+    #[test]
+    fn a_buffer_that_comes_back_wakes_those_that_wait_from_either_place() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let pool = pool(4, 64);
+        assert!(pool.ensure_published(Some(RingId::Whole)));
+        let ring = pool.ring(RingId::Whole);
+        let lent = ring.published.get() as u16;
+        for bid in 0..lent {
+            data(pool.received(RingId::Whole, bid, 5, false));
+        }
+        let (spare, _, _) = pool.next_free().unwrap();
+        pool.take_next();
+        for (bid, published) in [(0, 1), (1, 2), (spare, 2)] {
+            let woken = Arc::new(Woken(false.into()));
+            pool.wait(1, &Cell::new(0), &woken.clone().into());
+            pool.release(bid);
+            assert_eq!(ring.published.get(), published);
+            assert!(woken.0.load(Ordering::Relaxed), "buffer {bid}");
+        }
     }
 
     #[test]

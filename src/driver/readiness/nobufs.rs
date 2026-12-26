@@ -36,6 +36,10 @@
 //! tried again until the kernel takes it, as a send on Linux waits for room;
 //! dropping the future cancels it.
 //!
+//! A read or write on a named pipe waits here too, beside its wait for
+//! readiness: macOS does not report everything that happens to one (see
+//! [`is_named_pipe`]). Its steps begin at [`FIRST_BESIDE_EVENTS`].
+//!
 //! What this keeps lives only while an operation waits here: in a map apart
 //! from the operations, empty otherwise.
 
@@ -51,6 +55,9 @@ use crate::net::nobufs::ONE_CHAIN;
 pub(crate) const GIVE_UP: Duration = Duration::from_secs(2);
 /// The first wait.
 pub(crate) const FIRST: Duration = Duration::from_millis(1);
+/// The first wait beside events (see [`is_named_pipe`]): a writer in the
+/// middle of a long write fills the pipe again within microseconds of a read.
+pub(crate) const FIRST_BESIDE_EVENTS: Duration = Duration::from_micros(50);
 /// The longest wait: steps double up to it.
 pub(crate) const MOST: Duration = Duration::from_millis(32);
 
@@ -187,6 +194,27 @@ pub(super) fn is_udp(fd: RawFd) -> bool {
     res == 0 && matches!(i32::from(addr.ss_family), libc::AF_INET | libc::AF_INET6)
 }
 
+/// `true` for a named pipe (a FIFO with a name, now or once), about which
+/// kqueue keeps things to itself (macOS 15.6, `bench/macos/probe.c pipes`):
+/// no event says that the last writer closed it, and none that a writer
+/// waiting inside one long write put in more, after what it put in first was
+/// taken. A read that waited for the next event waited for ever. A pipe made
+/// by `pipe(2)` reports both; it is on no device, which tells the two apart.
+#[cfg(target_os = "macos")]
+pub(super) fn is_named_pipe(fd: RawFd) -> bool {
+    // SAFETY: all-zero is a valid `stat`, which fstat fills in.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid pointer to a `stat`.
+    let res = unsafe { libc::fstat(fd, &mut st) };
+    res == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO && st.st_dev != 0
+}
+
+/// The test hook takes every pipe for a named one.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn is_named_pipe(fd: RawFd) -> bool {
+    crate::sys::fd_mode(fd).map(|m| m & crate::sys::mode::S_IFMT) == Some(crate::sys::mode::S_IFIFO)
+}
+
 /// What `connect(2)` returned, on a socket whose last connect may have been
 /// refused with `ENOBUFS`: a connect already under way counts as one that
 /// has begun, and a socket that is already connected as a success.
@@ -204,6 +232,9 @@ struct Wait {
     since: Instant,
     /// Tried again until it succeeds (see [`endless`]).
     endless: bool,
+    /// It waits for readiness as well (see [`is_named_pipe`]), so it is
+    /// tried whenever its task is polled.
+    beside_events: bool,
     /// The step before the jitter: doubles up to [`MOST`].
     step: Duration,
     /// When it is tried again.
@@ -212,7 +243,7 @@ struct Wait {
     waker: Option<Waker>,
 }
 
-/// The operations waiting for buffers, by key.
+/// The operations waiting for their next try, by key.
 pub(super) struct Retries {
     ops: HashMap<usize, Wait>,
     /// For the jitter (xorshift).
@@ -239,10 +270,15 @@ impl Retries {
     /// [`GIVE_UP`], unless it is endless: the error is then returned, and
     /// the operation is forgotten here.
     pub(super) fn schedule(&mut self, key: usize, waker: &Waker, endless: bool) -> bool {
+        self.schedule_from(FIRST, key, waker, endless)
+    }
+
+    fn schedule_from(&mut self, first: Duration, key: usize, waker: &Waker, endless: bool) -> bool {
         let now = Instant::now();
         let wait = self.ops.entry(key).or_insert(Wait {
             since: now,
             endless,
+            beside_events: false,
             step: Duration::ZERO,
             due: now,
             waker: None,
@@ -253,7 +289,7 @@ impl Retries {
             return false;
         }
         wait.step = if wait.step.is_zero() {
-            FIRST
+            first
         } else {
             (wait.step * 2).min(MOST)
         };
@@ -266,13 +302,22 @@ impl Retries {
         true
     }
 
+    /// Plans the next try of operation `key`, which also waits for
+    /// readiness (see [`is_named_pipe`]).
+    pub(super) fn schedule_beside_events(&mut self, key: usize, waker: &Waker) {
+        self.schedule_from(FIRST_BESIDE_EVENTS, key, waker, true);
+        if let Some(wait) = self.ops.get_mut(&key) {
+            wait.beside_events = true;
+        }
+    }
+
     /// `true` if operation `key` waits for its next try, which is not due
     /// yet: it is then woken through `waker` when it is.
     pub(super) fn waiting(&mut self, key: usize, waker: &Waker) -> bool {
         let Some(wait) = self.ops.get_mut(&key) else {
             return false;
         };
-        if wait.due <= Instant::now() {
+        if wait.beside_events || wait.due <= Instant::now() {
             return false;
         }
         match &mut wait.waker {
@@ -467,6 +512,26 @@ mod tests {
         assert!(r.ops[&7].due <= end);
         r.ops.get_mut(&7).unwrap().since -= GIVE_UP;
         assert!(!r.schedule(7, waker, false));
+        assert!(r.is_empty());
+    }
+
+    /// An operation that also waits for readiness is tried whenever its task
+    /// is polled, and at the latest when its try is due.
+    #[test]
+    fn a_try_beside_events_waits_for_neither() {
+        let mut r = Retries::default();
+        let waker = &Waker::from(Arc::new(Noop));
+        r.schedule_beside_events(7, waker);
+        assert!(!r.waiting(7, waker));
+        assert!(r.limit(None).unwrap() <= FIRST_BESIDE_EVENTS * 5 / 4);
+        r.ops.get_mut(&7).unwrap().since -= GIVE_UP;
+        r.schedule_beside_events(7, waker);
+        assert_eq!(r.ops[&7].step, FIRST_BESIDE_EVENTS * 2);
+        for _ in 0..20 {
+            r.schedule_beside_events(7, waker);
+        }
+        assert_eq!(r.ops[&7].step, MOST);
+        r.forget(7);
         assert!(r.is_empty());
     }
 

@@ -416,14 +416,21 @@ impl Socket {
     }
 
     /// [`new`](Self::new), non-blocking from the start (`SOCK_NONBLOCK`, in
-    /// the same call): for the epoll driver, which is then told so and sets
+    /// the same call; a call of its own on macOS): for the epoll driver, which is then told so and sets
     /// no mode of its own (see `Driver::nonblocking_sockets`).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn new_nonblocking(
         domain: Domain,
         ty: Type,
         protocol: Option<Protocol>,
     ) -> io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let sock = Self::new(domain, ty, protocol)?;
+            sock.set_nonblocking(true)?;
+            Ok(sock)
+        }
+        #[cfg(target_os = "linux")]
         Self::new_flags(
             domain,
             ty,

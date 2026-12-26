@@ -108,7 +108,7 @@ struct Conn {
     local: Option<IpAddr>,
     /// Client: where the tokens the server gives for later connections
     /// (NEW_TOKEN) are kept, and the server's name there.
-    tokens: Option<(Arc<quinn_proto::TokenMemoryCache>, Box<str>)>,
+    tokens: Option<(Arc<crate::config::Tokens>, Box<str>)>,
 }
 
 impl Conn {
@@ -891,8 +891,11 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         Some(c) => Some(Member::join(sock.local_addr()?, worker, &c.token_key)),
         None => None,
     };
-    let mut config =
-        EndpointConfig::new(transport.to_native(), server.map(|c| c.tls.clone()), worker);
+    let mut config = EndpointConfig::new(
+        transport.to_native(),
+        server.map(|c| c.endpoint_tls()),
+        worker,
+    );
     if let Some((member, _)) = &route {
         config.home = member.home();
     }
@@ -1142,8 +1145,13 @@ impl Shared {
             let mut st = self.st.borrow_mut();
             let st = &mut *st;
             let c = st.conns[h].as_mut().expect("a handle keeps its connection");
-            if let Some(e) = c.lost_error() {
-                return Poll::Ready(Err(e));
+            // What came before the peer closed or went silent is still to
+            // be had: it may have been acknowledged.
+            let closed_here = matches!(c.lost, Some((Why::LocallyClosed, _)));
+            if open || closed_here {
+                if let Some(e) = c.lost_error() {
+                    return Poll::Ready(Err(e));
+                }
             }
             let conn = st.ep.conn(h);
             let (id, early) = if open {
@@ -1176,6 +1184,9 @@ impl Shared {
                     Poll::Ready(Ok(sid))
                 }
                 None => {
+                    if let Some(e) = c.lost_error() {
+                        return Poll::Ready(Err(e));
+                    }
                     let list = if !open && dir == Dir::Uni {
                         &mut c.uni_waiters
                     } else {

@@ -2330,7 +2330,7 @@ Raised by giong-web's `Timeout` middleware: answered with `503 Service Unavailab
 
 ## What happened
 
-The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, which cancels whatever it was waiting for (a query, a call to another service). The detail gives the limit.
+The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, so nothing in the service waits any longer, but work it had sent elsewhere may still run to its end: a statement sent to PostgreSQL or MySQL, a command sent to Redis, a request another service has already received. The detail gives the limit.
 
 ## How to fix it
 
@@ -3226,6 +3226,7 @@ The server reported an error for a statement. The message contains the server's 
 - Match on `Error::server_code()` in code, not on the message, which the server may translate.
 - `40001` and `40P01` mean the transaction should be retried from the start.
 - A message saying that a statement of the transaction was given up comes from giong-postgres rather than the server (`Error::server_code()` is `None`): a statement in the transaction was dropped before its answer came and may have run, so the transaction may hold work the application believes undone, and this statement (or `COMMIT`) was not sent. Drop the transaction, which rolls it back, and run it again from the start.
+- A message starting with `BEGIN failed` means the transaction never started, so none of its statements ran: `BEGIN` travels with the first statement, which reports its error. Drop the transaction and run it again from the start.
 
 [All error codes](README.md)
 "#),
@@ -3829,10 +3830,13 @@ Raised by giong-quic, `Endpoint::connect`. In code: `giong::error::Code::QuicCon
 
 The handshake did not complete. The server did not answer over UDP before the idle timeout, refused the connection, or the TLS handshake failed: the certificate is not valid for the server name, or client and server offer no common ALPN protocol. The underlying reason is in the message.
 
+`connect` also raises it at once, with nothing sent, when the endpoint's socket cannot send to the server's address: the endpoint is bound to an IPv4 address and the server's is IPv6, or it is bound to one IPv6 address (on Windows also to `[::]`) and the server's is IPv4. The message then names both addresses.
+
 ## How to fix it
 
 - Check that the server listens on that address and that UDP to it is not blocked by a firewall.
 - Check that the server's certificate covers the server name passed to `connect`.
+- Bind the client endpoint to an address of the server's family: `0.0.0.0:0` for an IPv4 server, `[::]:0` for an IPv6 one. On Linux and macOS, `[::]:0` reaches IPv4 servers too, but not on a Linux system with `net.ipv6.bindv6only` set, where the connect fails only after the idle timeout.
 - Make the client's and server's `alpn_protocols` share at least one protocol.
 
 [All error codes](README.md)
@@ -3845,11 +3849,14 @@ Raised by giong-quic, by any operation on a `Connection` or its streams. In code
 
 The connection is closed. The peer closed it (with an application or transport error code, given in the message), this side closed it, or no packet arrived for longer than the idle timeout.
 
+A message that begins `the stream is closed` is about one stream alone: it was finished or reset before, so it takes no more data (`write_all`, `finish`), and nobody can stop it any more (`stopped`). The connection and its other streams go on.
+
 ## How to fix it
 
 - Open a new connection; a lost QUIC connection does not come back.
 - If it timed out on an idle connection, raise `TransportConfig::idle_timeout` or send something periodically.
 - If the peer closed it with an error, the peer's logs say why.
+- If only the stream is closed, write to it before `finish` or `reset`, and open another stream for more.
 
 [All error codes](README.md)
 "#),
@@ -5225,7 +5232,7 @@ Another process listens on the port the service is configured to use, so the ser
 
 - Stop the other process, or use another port. `giong dev` names the process that listens there when the system says (Linux, macOS, Windows); otherwise `ss -ltnp` on Linux, `lsof -i :PORT` on macOS or `netstat -ano` on Windows shows which one.
 - When the process is `giong dev` itself, it holds the port for the service and hands the socket down: the service must bind exactly `LISTEN` with `giong::net::TcpListener` (giong 1.5 or later, which giong-web's `serve` uses), not `std::net::TcpListener` or another runtime's listener.
-- When it is a `giong dev` of another project, the message names the project: `giong dev stop` there, or `giong dev stop --all` stops every `giong dev` on this machine. `giong dev status --all` lists them.
+- When it is a `giong dev` of another project, or of another git worktree of this one, the message names its directory. Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
 
 [All error codes](README.md)
 "#),

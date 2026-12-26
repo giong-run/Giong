@@ -52,7 +52,6 @@ pub const MAX_SETTLE: Duration = Duration::from_secs(2);
 /// ([`Watcher::next_until`]).
 pub const SLICE: Duration = Duration::from_millis(25);
 /// With events, how often everything is looked at anyway.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // events are Linux only
 pub const RESCAN: Duration = Duration::from_secs(2);
 
 /// What a file looked like.
@@ -82,13 +81,30 @@ pub enum Change {
 }
 
 /// Whether a directory is never looked into: by name, marked by cargo
-/// (`CACHEDIR.TAG`), or ignored by git. `rel` is its path from the root
-/// (`None` for the root itself).
+/// (`CACHEDIR.TAG`), ignored by git, or another checkout of the repository
+/// kept inside this one ([`linked_worktree`]). `rel` is its path from the
+/// root (`None` for the root itself).
 fn skips_dir(path: &Path, rel: Option<&Path>, ignore: &Ignore) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     SKIP.contains(&name)
         || path.join("CACHEDIR.TAG").exists()
-        || rel.is_some_and(|r| ignore.ignores(r, true))
+        || rel.is_some_and(|r| ignore.ignores(r, true) || linked_worktree(path))
+}
+
+/// Whether `dir` is the top of a checkout made with `git worktree add`: its
+/// `.git` is a file that names a folder in the repository's `worktrees/`. (A
+/// submodule's `.git` is a file too, but names one in `modules/`: it may hold
+/// a path dependency, so it is part of the project around it.) Coding agents
+/// keep such checkouts inside the main one (`.claude/worktrees/<name>`).
+pub fn linked_worktree(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file()
+        && fs::read_to_string(git).is_ok_and(|text| {
+            let folder = text.strip_prefix("gitdir:").map(|p| Path::new(p.trim()));
+            folder
+                .and_then(Path::parent)
+                .is_some_and(|p| p.ends_with("worktrees"))
+        })
 }
 
 /// Whether a file is not watched: an editor's swap or backup file, a SQLite
@@ -915,6 +931,35 @@ mod tests {
     }
 
     /// Waits for the watcher's next change (10 s at most).
+    /// A git worktree kept inside the project is another checkout: a save in
+    /// it builds nothing here. A submodule is part of the project, wherever
+    /// the project itself is kept.
+    #[test]
+    fn a_worktree_inside_the_project_is_not_watched_and_a_submodule_is() {
+        let d = std::env::temp_dir().join(format!("giong-cli-worktrees-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for (dir, git) in [
+            (".claude/worktrees/a", "/w/.git/worktrees/a"),
+            ("relative", "../.git/worktrees/relative"),
+            ("sub", "/home/me/worktrees/main/.git/modules/sub"),
+        ] {
+            fs::create_dir_all(d.join(dir).join("src")).unwrap();
+            fs::write(d.join(dir).join(".git"), format!("gitdir: {git}\n")).unwrap();
+            fs::write(d.join(dir).join("src/lib.rs"), "").unwrap();
+        }
+        let seen = Snapshot::take(std::slice::from_ref(&d));
+        let has = |p: &str| seen.files.contains_key(&d.join(p));
+        assert!(!has(".claude/worktrees/a/src/lib.rs"), "{seen:?}");
+        assert!(!has("relative/src/lib.rs"), "{seen:?}");
+        assert!(has("sub/src/lib.rs"), "{seen:?}");
+        // The project itself may be such a checkout: it is watched.
+        let inside = d.join("relative");
+        let seen = Snapshot::take(std::slice::from_ref(&inside));
+        assert!(seen.files.contains_key(&inside.join("src/lib.rs")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     fn next_change(w: &mut Watcher) -> Changes {
         let start = Instant::now();
         loop {

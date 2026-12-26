@@ -378,3 +378,62 @@ fn a_worker_ends_at_once_with_thousands_of_receives_waiting() {
         "the worker took {took:?} to end with {LEFT_WAITING} receives waiting"
     );
 }
+
+/// Work sent to a runtime that ends before it starts is dropped, and a
+/// panic in what it captured stays there: the worker still lets go of its
+/// thread, and everything else that was waiting is still cancelled.
+#[test]
+fn a_panic_in_work_dropped_at_the_end_does_not_cut_the_teardown_short() {
+    struct Boom;
+    impl Drop for Boom {
+        fn drop(&mut self) {
+            panic!("a destructor of work that never ran");
+        }
+    }
+    let boom = || {
+        let boom = Boom;
+        move || {
+            std::mem::forget(boom);
+            async {}
+        }
+    };
+    let (sent, queued, blocked, release) = giong::Builder::new()
+        .max_blocking_threads(1)
+        .block_on(async move {
+            let handle = giong::handle();
+            let sent = (handle.spawn_on(0, boom()), handle.spawn_on(0, || async {}));
+            let queued = (
+                handle.spawn_balanced(boom()),
+                handle.spawn_balanced(|| async {}),
+            );
+            // The lane's one thread is held until the runtime is gone.
+            let (release, held) = mpsc::channel::<()>();
+            let (started, running) = mpsc::channel::<()>();
+            drop(giong::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = held.recv();
+            }));
+            running.recv().unwrap();
+            let lane_boom = Boom;
+            let blocked = (
+                giong::spawn_blocking(move || std::mem::forget(lane_boom)),
+                giong::spawn_blocking(|| ()),
+            );
+            // Ends in the poll that sent the work: none of it is taken.
+            (sent, queued, blocked, release)
+        })
+        .unwrap();
+    // The thread is free for the next runtime, and nobody waits for ever.
+    giong::block_on(async {
+        let limit = Duration::from_secs(20);
+        for handle in [sent.0, sent.1, queued.0, queued.1] {
+            let out = timeout(limit, handle).await.expect("never cancelled");
+            assert!(out.unwrap_err().is_cancelled());
+        }
+        for handle in [blocked.0, blocked.1] {
+            let out = timeout(limit, handle).await.expect("never cancelled");
+            assert!(out.unwrap_err().is_cancelled());
+        }
+    });
+    drop(release);
+}

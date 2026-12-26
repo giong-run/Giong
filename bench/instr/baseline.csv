@@ -609,12 +609,17 @@
 #                 epoll 2238.1 -> 2077.6 (-7.2%)
 #   idle-h2-tls heap: io_uring 3241.9 -> 1047.9 (-67.7%)
 #                     epoll 3202.7 -> 1096.4 (-65.8%)
+# The oneshot rows: the tasks that wait in `Sender::closed` stand in a list
+# instead of one waker's place (changelog.d/fix-oneshot-closed-waiters.md), and
+# a list has nothing to drop as the block goes. Measured by CI on the change
+# (run of 82956109) and the same on a 4-vCPU cloud VM (Linux 6.18).
+#   oneshot: io_uring and epoll 190.1 -> 172.1 (-9.5%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
 io_uring,yield,instructions,315.2,1
 io_uring,yield,allocations,0.000,1
-io_uring,oneshot,instructions,190.1,1
+io_uring,oneshot,instructions,172.1,1
 io_uring,oneshot,allocations,0.000,1
 io_uring,channel,instructions,1344.4,1
 io_uring,channel,allocations,0.000,1
@@ -664,7 +669,7 @@ epoll,spawn,instructions,857.1,1
 epoll,spawn,allocations,0.000,1
 epoll,yield,instructions,298.0,1
 epoll,yield,allocations,0.000,1
-epoll,oneshot,instructions,190.1,1
+epoll,oneshot,instructions,172.1,1
 epoll,oneshot,allocations,0.000,1
 epoll,channel,instructions,1310.1,1
 epoll,channel,allocations,0.000,1

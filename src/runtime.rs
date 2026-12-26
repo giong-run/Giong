@@ -21,7 +21,7 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
+use crate::executor::{drop_quietly, Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -187,7 +187,10 @@ impl WorkerShared {
             self.closed.store(true, Ordering::Release);
             mem::take(&mut *queue)
         };
-        drop(dropped);
+        // One by one, and quietly, as the tasks themselves are: a panic in
+        // what a job captured would cut short the teardown this is part of,
+        // and a second one end the process.
+        dropped.into_iter().for_each(drop_quietly);
     }
 }
 
@@ -607,8 +610,8 @@ impl RuntimeShared {
             self.jobs_len.taken();
         }
         // Outside the lock: dropping a job cancels its handle, which wakes
-        // whoever awaits it.
-        drop(stranded);
+        // whoever awaits it. Quietly, as in `WorkerShared::close`.
+        stranded.into_iter().for_each(drop_quietly);
         self.lanes.stop();
     }
 
@@ -870,13 +873,13 @@ thread_local! {
     /// non-blocking from the start (see `Driver::nonblocking_sockets`):
     /// asked once per connection, so kept here rather than behind the
     /// worker's `RefCell`s.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     static NONBLOCKING_SOCKETS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// See `Driver::nonblocking_sockets`: `false` outside a worker, and while
 /// replaying.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
     #[cfg(feature = "unstable-record")]
@@ -998,7 +1001,8 @@ struct OwedWakes {
     spare: Vec<crate::net::Owed>,
 }
 
-/// Polls after which a busy worker on epoll looks for I/O again.
+/// Polls after which a busy worker looks for I/O again, where that takes a
+/// system call (every driver but io_uring).
 const IO_POLL_INTERVAL: usize = 61;
 
 impl Worker {
@@ -1205,7 +1209,7 @@ impl Worker {
             *slot = Some(self.clone());
         });
         CURRENT_UID.with(|c| c.set(self.shared.uid));
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
         // Tear down on every exit path, including a panic in the main future.
@@ -1395,7 +1399,9 @@ impl Worker {
         }
         let mut done = false;
         let mut tick: u32 = 0;
-        let readiness = matches!(self.driver_kind, DriverKind::Epoll | DriverKind::Kqueue);
+        // Only io_uring reads its completions from memory; every other
+        // driver asks the kernel for them.
+        let asks_kernel = self.driver_kind != DriverKind::IoUring;
         loop {
             self.shared.counters.tick();
             self.close_deferred();
@@ -1408,7 +1414,7 @@ impl Worker {
                 self.take_balanced_job();
             }
             self.publish_load();
-            let batch = if readiness {
+            let batch = if asks_kernel {
                 self.queue.borrow().len()
             } else {
                 0
@@ -1428,13 +1434,14 @@ impl Worker {
             }
 
             if !self.queue.borrow().is_empty() {
-                // More tasks are runnable. On a readiness driver, looking for
-                // I/O costs a system call (`epoll_wait`, `kevent`) however
-                // little is ready, so with small batches (tasks handing work
-                // to each other) it waits until IO_POLL_INTERVAL polls have
-                // run since the last look, as Tokio does. io_uring reads its
-                // completions from memory.
-                if readiness {
+                // More tasks are runnable. On the other drivers, looking for
+                // I/O costs a system call (`epoll_wait`, `kevent`,
+                // `GetQueuedCompletionStatusEx`) however little is ready, so
+                // with small batches (tasks handing work to each other) it
+                // waits until IO_POLL_INTERVAL polls have run since the last
+                // look, as Tokio does. io_uring reads its completions from
+                // memory.
+                if asks_kernel {
                     let polled = self.polled_since_io.get() + batch;
                     if polled < IO_POLL_INTERVAL {
                         self.polled_since_io.set(polled);
@@ -4276,13 +4283,16 @@ impl Future for ShutdownSignal {
             if w.shutting_down() {
                 return None;
             }
+            // Declared first, so dropped once the list is not borrowed: the
+            // last waker of a task may take a signal of its own with it.
+            let _old;
             let uid = w.shared.uid;
             let mut waiters = w.shutdown_waiters.borrow_mut();
             if let Some((key, owner)) = registered {
                 if owner == uid {
                     if let Some(waker) = waiters.get_mut(key) {
                         if !waker.will_wake(cx.waker()) {
-                            *waker = cx.waker().clone();
+                            _old = mem::replace(waker, cx.waker().clone());
                         }
                         return Some((key, uid));
                     }
@@ -4619,6 +4629,71 @@ mod tests {
             .unwrap_or("");
         assert!(message.contains("failed to start"), "{message:?}");
         assert_eq!(ran.load(Ordering::SeqCst), 0, "workers ran user code");
+    }
+
+    /// Aborted tasks are done too: a server that drops its task groups has
+    /// as much to give back as one whose tasks end by themselves.
+    #[test]
+    fn a_burst_of_aborted_tasks_counts_as_done() {
+        crate::block_on(async {
+            let looking = || super::with_worker(|w| w.park_work.get() & super::PARK_QUIET != 0);
+            let tasks: Vec<_> = (0..super::QUIET_TASKS)
+                .map(|_| crate::spawn(std::future::pending::<()>()))
+                .collect();
+            assert!(!looking());
+            for task in &tasks {
+                task.abort();
+                // A second abort counts nothing.
+                task.abort();
+            }
+            let done = super::with_worker(|w| w.tasks_done.get());
+            assert_eq!(done, super::QUIET_TASKS);
+            assert!(looking());
+        });
+    }
+
+    /// The buffer of a burst of work from other threads is given back once
+    /// the burst is over, neither buffer of the pair kept.
+    #[test]
+    fn a_burst_of_injected_work_leaves_no_large_buffer() {
+        crate::block_on(async {
+            for _ in 0..4 * super::INJECTED_KEPT {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+            }
+            // Each turn swaps the two buffers.
+            for _ in 0..3 {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+                crate::yield_now().await;
+            }
+            super::with_worker(|w| {
+                let drained = w.injected.take();
+                let room = drained
+                    .capacity()
+                    .max(super::lock(&w.shared.injector).capacity());
+                assert!(room <= super::INJECTED_KEPT, "room for {room} items kept");
+            });
+        });
+    }
+
+    /// A server makes a shutdown signal for every wait: one that is dropped
+    /// takes its place in the worker's list with it.
+    #[test]
+    fn a_dropped_shutdown_signal_leaves_the_list() {
+        use std::future::Future;
+        crate::block_on(async {
+            let listed = || super::with_worker(|w| w.shutdown_waiters.borrow().len());
+            let before = listed();
+            for _ in 0..3 {
+                let mut signal = std::pin::pin!(super::shutdown_signal());
+                std::future::poll_fn(|cx| {
+                    assert!(signal.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(listed(), before + 1);
+            }
+            assert_eq!(listed(), before);
+        });
     }
 
     /// Every kind of deferred work keeps `close_deferred` from skipping the
