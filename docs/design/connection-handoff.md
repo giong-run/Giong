@@ -52,6 +52,22 @@ connection's state is about a hundred bytes it can write out.
    revived from parking: the next request is read from the bytes that came along, then from
    the socket.
 
+The new process deals the connections it receives round its accept loops, one at a time.
+The kernel gives a hand-over stream to whichever accept loop waits for one, often the same
+for the streams of all the old workers; when the loop that read a stream also kept its
+connections, all of them ended on one worker after a deploy or two and stayed there (64
+connections, 4 workers: 64, 0, 0, 0), however many deploys followed. Now the loop that reads
+a batch sends each other loop of the same path and kind its share, and acknowledges the
+batch once all of them run. The old process and the wire format have no part in it, so it
+works with an old process of any build, and with more or fewer workers than that had. Only
+loops that serve when the batch arrives take part: stop the old process once every worker of
+the new one serves. The share of a loop that has ended, is at `Server::max_connections`, or
+whose worker is held up for a second, is dealt to the others.
+
+The price is the message to each worker: 4,000 idle HTTP connections handed to 4 workers
+(4 vCPU cloud VM, io_uring, median of 5 deploys) cost the new process 7.4 µs of CPU time each
+instead of 6.3 to 6.4, and the old process ended as soon as before (106 ms after SIGTERM).
+
 The listening socket itself is shared the usual way (systemd socket activation, or a
 supervisor that passes it on), so no connection attempt is refused either.
 

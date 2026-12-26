@@ -68,6 +68,8 @@ pub(crate) struct Settings {
 pub(crate) enum Event {
     /// A stream ended: there is room for another request.
     StreamClosed,
+    /// The server allows more streams at once than it did.
+    MoreStreams,
     /// The connection ended; it carries no more requests.
     Closed,
 }
@@ -647,6 +649,8 @@ struct State {
     /// waits for the next from its source.
     pulling: Vec<u32>,
     peer_max_streams: u32,
+    /// `peer_max_streams` grew, which the pool has not been told yet.
+    more_streams: bool,
     /// The server's `SETTINGS_INITIAL_WINDOW_SIZE`.
     peer_window: i64,
     peer_frame: usize,
@@ -688,6 +692,7 @@ impl State {
             sending: VecDeque::new(),
             pulling: Vec::new(),
             peer_max_streams: INITIAL_MAX_STREAMS,
+            more_streams: false,
             peer_window: i64::from(frame::DEFAULT_WINDOW),
             peer_frame: frame::DEFAULT_FRAME_SIZE,
             send_window: i64::from(frame::DEFAULT_WINDOW),
@@ -1588,7 +1593,10 @@ impl State {
                         "the server sent SETTINGS_ENABLE_PUSH other than 0",
                     ))
                 }
-                frame::MAX_CONCURRENT_STREAMS => self.peer_max_streams = value,
+                frame::MAX_CONCURRENT_STREAMS => {
+                    self.more_streams |= value > self.peer_max_streams;
+                    self.peer_max_streams = value;
+                }
                 frame::INITIAL_WINDOW_SIZE => {
                     let value = i64::from(value);
                     if value > frame::MAX_WINDOW {
@@ -1857,7 +1865,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         write.set(Some(socket.write_all_back(Vec::new())));
     }
     loop {
-        let (out, over, reading, idle_since) = {
+        let (out, over, reading, idle_since, more_streams) = {
             let mut st = inner.state.borrow_mut();
             if !input.is_empty() && st.reading() {
                 let used = st.receive(&input);
@@ -1880,8 +1888,18 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             st.poked = false;
             // Once the connection is over, only the last write is waited for.
             let idle_since = st.is_idle().then_some(st.idle_since);
-            (out, st.dead.is_some(), st.reading(), idle_since)
+            let more_streams = mem::take(&mut st.more_streams);
+            (
+                out,
+                st.dead.is_some(),
+                st.reading(),
+                idle_since,
+                more_streams,
+            )
         };
+        if more_streams {
+            inner.notify(Event::MoreStreams);
+        }
         if let Some(out) = out {
             write.set(Some(socket.write_all_back(out)));
             write_stall = Some(Stall::new(turn_clock(), settings.write_timeout));

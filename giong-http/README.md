@@ -268,7 +268,8 @@ Memory per connection, measured with `bench/hold` over HTTP/2 with prior knowled
 With the `unstable-handoff` feature (Linux, off by default), `Server::handoff_path` hands the
 server's idle HTTP/1.1 connections, plain and TLS 1.3, to the next process of the service when
 it shuts down: the socket and, for TLS, about 100 bytes of record state. Keep-alive clients
-neither connect again nor repeat a TLS handshake. The listening socket is shared the usual way
+neither connect again nor repeat a TLS handshake. The new process spreads the connections
+evenly over its workers. The listening socket is shared the usual way
 (systemd socket activation or a supervisor), and the receiver must run as the same user from
 the same executable, or the one `Server::handoff_allow_exe` names. On a rolling deploy with
 1,000 keep-alive clients at 4,000 requests/s, a new process every 4 s: 0 failed requests and 0

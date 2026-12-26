@@ -625,6 +625,58 @@ fn idle_tls_connections_park_and_serve_their_next_request() {
     last.expect_closed();
 }
 
+/// A response whose producer is quiet, past `park_idle_after` too, leaves the
+/// worker asleep. The next piece, the end of the body and a request sent
+/// before the stream began come through all the same.
+#[test]
+fn a_quiet_event_stream_over_tls_goes_on() {
+    let (say, heard) = mpsc::channel::<giong::sync::oneshot::Sender<()>>();
+    let server = TestServer::start(
+        Server::new().park_idle_after(Duration::from_millis(20)),
+        move |req: Request| {
+            let say = say.clone();
+            async move {
+                if req.path() != "/events" {
+                    return echo(req).await;
+                }
+                let (tx, body) = giong_http::Body::channel();
+                drop(giong::spawn(async move {
+                    for event in ["one", "two", "three"] {
+                        tx.send(format!("data: {event}\n\n")).await.unwrap();
+                        let (go, going) = giong::sync::oneshot::channel();
+                        say.send(go).unwrap();
+                        let _ = going.await;
+                    }
+                }));
+                Response::new(200).body(body)
+            }
+        },
+    );
+    let mut c = server.client();
+    c.send("GET /events HTTP/1.1\r\nHost: t\r\n\r\nGET /after HTTP/1.1\r\nHost: t\r\n\r\n");
+    let until = |c: &mut Client, end: &str| {
+        while !String::from_utf8_lossy(&c.buf).contains(end) {
+            assert!(c.fill(), "closed before {end:?}");
+        }
+    };
+    for (event, quiet) in [("one", 300), ("two", 0), ("three", 300)] {
+        until(&mut c, &format!("data: {event}\n\n\r\n"));
+        let go = heard.recv_timeout(Duration::from_secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(quiet));
+        let ticks = || server.handle.pulse(0).ticks;
+        let before = ticks();
+        std::thread::sleep(Duration::from_millis(quiet));
+        let polled = ticks() - before;
+        assert!(polled <= 10, "{polled} turns of the event loop while quiet");
+        let _ = go.send(());
+    }
+    until(&mut c, "0\r\n\r\n");
+    let end = String::from_utf8_lossy(&c.buf).find("0\r\n\r\n").unwrap();
+    c.buf.drain(..end + 5);
+    // Sent before the stream began, and kept while it went on.
+    assert!(c.reply().text().contains("/after"));
+}
+
 /// A parked TLS connection is revived by socket readiness alone: half a
 /// record that arrives while it is parked is kept in the TLS stream while it
 /// parks again, and with the rest of the record and a second one makes a
