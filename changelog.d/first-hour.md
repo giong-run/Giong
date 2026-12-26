@@ -4,6 +4,10 @@
   frames of the project's own code, as `giong dev logs` does. A panic in a handler printed 83
   frames after its message, which was then no longer on the screen. `giong dev logs` showed most of
   them too when a request was logged between two frames. `.giong/dev.log` has them all.
+- **giong-cli**: on Windows a panic of a service that `giong dev` runs has its backtrace. It said
+  `stack backtrace:` and not one frame: `giong dev` runs a copy of the program there, so that cargo
+  can write the next one, and the symbols, which Windows looks for beside the program, had stayed
+  behind.
 - **giong-cli**: `giong dev --background` says that it builds, and a build that compiles
   dependencies says after 4 s and then every 10 s how many crates are done. The first start of a
   new project said nothing for a minute.
