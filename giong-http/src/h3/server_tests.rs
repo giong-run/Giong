@@ -210,6 +210,21 @@ async fn connect_with(server: Server, transport: TransportConfig) -> Client {
     }
 }
 
+/// One more client of a server already running at `addr`.
+async fn dial(addr: SocketAddr, cfg: &ClientConfig) -> Client {
+    let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint.connect(addr, "localhost", cfg).await.unwrap();
+    let mut control = conn.open_uni().await.unwrap();
+    let mut out = vec![0x00];
+    Settings::write_frame(&mut out, 1 << 20, 0);
+    control.write_all(&out).await.unwrap();
+    Client {
+        conn: Rc::new(conn),
+        control,
+        _endpoint: endpoint,
+    }
+}
+
 async fn connect() -> Client {
     connect_to(Server::new()).await
 }
@@ -1128,10 +1143,44 @@ fn what_a_client_may_do_on_its_other_streams_is_accepted() {
         // A stream of a type nobody knows: not an error.
         let mut unknown = client.conn.open_uni().await.unwrap();
         unknown.write_all(&[0x21, 1, 2, 3]).await.unwrap();
+        // It is not read on: more on it is not taken for another type.
+        assert_eq!(
+            unknown.stopped().await.unwrap(),
+            super::frame::Code::StreamCreationError as u64
+        );
         for _ in 0..5 {
             giong::time::sleep(std::time::Duration::from_millis(10)).await;
             assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
         }
+    });
+}
+
+/// A connection counts against `max_connections` until it ends, not only
+/// until it is served.
+#[test]
+fn a_connection_keeps_its_place_for_as_long_as_it_is_open() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let endpoint = Endpoint::server(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerConfig::new(server_tls).unwrap(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server = Server::new().max_connections(1);
+        drop(giong::spawn(
+            async move { server.serve_h3(endpoint, App).await },
+        ));
+        let cfg = ClientConfig::new(client_tls).unwrap();
+        let first = dial(addr, &cfg).await;
+        assert_eq!(roundtrip(&first, get("/")).await.unwrap().status(), 200);
+        let second = dial(addr, &cfg).await;
+        let mut waiting = std::pin::pin!(roundtrip(&second, get("/")));
+        let early = giong::time::timeout(Duration::from_millis(100), waiting.as_mut()).await;
+        assert!(early.is_err(), "the only place was taken");
+        assert_eq!(roundtrip(&first, get("/")).await.unwrap().status(), 200);
+        first.conn.close(0x100, b"");
+        assert_eq!(waiting.await.unwrap().status(), 200);
     });
 }
 
@@ -1682,6 +1731,44 @@ fn a_section_answered_431_undecoded_is_cancelled_for_the_encoder() {
     });
 }
 
+/// An encoder keeps an entry for as long as a section that refers to it may
+/// still be read: a request given up without all of its sections read says
+/// so (RFC 9204, section 2.2.2.2).
+#[test]
+fn a_request_not_read_to_its_end_is_cancelled_for_the_encoder() {
+    run(|| async {
+        // Reset by the client with a part of its section on the way.
+        let client = connect_to(Server::new().qpack_table_size(220)).await;
+        let (mut send, _recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(&dynamic_get()[..5]).await.unwrap();
+        giong::time::sleep(std::time::Duration::from_millis(50)).await;
+        send.reset(0x10c);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of a reset request").1, [0x40]);
+
+        // Answered with 413, its trailers not read.
+        let server = Server::new().qpack_table_size(220).max_body_size(10);
+        let client = connect_to(server).await;
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        let mut request = post("/echo", &[]);
+        request.extend_from_slice(&data(&[7; 20]));
+        send.write_all(&request).await.unwrap();
+        let reply = recv.read_to_end(1 << 20).await.unwrap();
+        assert_eq!(parse(&reply).status(), 413);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of unread trailers").1, [0x40]);
+
+        // One read to its end is not: the acknowledgment says it all.
+        let _encoder = encoder_stream(&client, INSERTS).await;
+        assert_eq!(
+            roundtrip(&client, dynamic_get()).await.unwrap().status(),
+            200
+        );
+    });
+}
+
 #[test]
 fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
     run(|| async {
@@ -1702,6 +1789,33 @@ fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
         }
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x107") || seen.contains("263"), "{seen}");
+    });
+}
+
+/// Every request not read adds a Stream Cancellation to the decoder stream,
+/// those refused under load too.
+#[test]
+fn refused_requests_cannot_grow_the_decoder_stream_either() {
+    run(|| async {
+        let transport = TransportConfig::default().windows(32, 1 << 20);
+        let client = connect_with(Server::new().qpack_table_size(220), transport).await;
+        // Served, so that it is requests that are refused from here on, not the
+        // connection.
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        crate::memlimit::FORCED.with(|f| f.set(Some(giong::observe::MemoryStage::Refuse)));
+        let mut end = String::new();
+        for _ in 0..200 {
+            end = match roundtrip(&client, get("/")).await {
+                Ok(reply) => panic!("answered {}", reply.status()),
+                Err(e) => text(&e),
+            };
+            // H3_REQUEST_REJECTED, until too much is unsaid:
+            // H3_EXCESSIVE_LOAD.
+            if !end.contains("267") {
+                break;
+            }
+        }
+        assert!(end.contains("0x107") || end.contains("263"), "{end}");
     });
 }
 

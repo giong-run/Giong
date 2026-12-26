@@ -11,8 +11,8 @@ documentation = "https://docs.rs/giong-mcp-server"
 keywords = ["mcp", "agent", "tools", "server", "json-schema"]
 categories = ["asynchronous", "network-programming", "web-programming::http-server"]
 exclude = ["fuzz/", "conformance/"]
-# Prompts, resources and questions to the user are still to come: the crate
-# is released once with its whole API.
+# Until its first publish, by hand (docs/RELEASING.md): the release workflow
+# cannot publish a crate that crates.io does not know.
 publish = false
 
 [dependencies]
@@ -26,6 +26,8 @@ serde = "1.0.200"
 [dev-dependencies]
 giong-http = { path = "../giong-http", version = "1.6.38", features = ["client"] }
 giong-web = { path = "../giong-web", version = "1.6.38" }
+# What the crate's own SHA-256 and HMAC are checked against.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.200", features = ["derive"] }
 
 # The stdio transport against itself as a child process: the harness would

@@ -16,10 +16,13 @@
 //! - a filter is a classic BPF program run on a `struct io_uring_bpf_ctx`
 //!   for one opcode; it returns 0 to refuse the operation (`EACCES`) and 1
 //!   to allow it. For `openat` and `openat2` the context holds the open's
-//!   flags, mode and resolve flags. Filters only ever add up.
+//!   flags, mode and resolve flags. Filters only ever add up, and unlike
+//!   restrictions they can be added to a task that has some.
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::OnceLock;
 
 use crate::sys::uring::{op, sqe_flags};
 
@@ -287,6 +290,7 @@ fn line(layer: Layer, state: LayerState, detail: impl Into<String>) -> LayerRepo
 /// refuses is reported, not an error: the ring is enabled without it. Fails
 /// only when the ring cannot be enabled.
 pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<LayerReport>> {
+    let came = came_restricted();
     let supported = probe_ops(fd);
     let res = restrictions(files, RING_REGISTER_OPS, supported.as_ref());
     let mut lines = vec![match register(
@@ -305,12 +309,14 @@ pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<Laye
             ),
         ),
         // A thread with per-task restrictions creates rings that already
-        // have them.
-        Err(libc::EBUSY) => line(
+        // have them: this sandbox's, or those of whoever restricted the
+        // thread first, which may allow more.
+        Err(libc::EBUSY) if !came && super::thread_policy() == Some(files) => line(
             Layer::RingRestrictions,
             LayerState::Applied,
             "the worker's ring was created restricted by its thread's per-task restrictions",
         ),
+        Err(libc::EBUSY) => op_filters(fd, files, Layer::RingRestrictions, "the worker's ring"),
         Err(e) => line(
             Layer::RingRestrictions,
             LayerState::Unavailable,
@@ -329,6 +335,60 @@ pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<Laye
     register(fd, REGISTER_ENABLE_RINGS, std::ptr::null(), 0)
         .map_err(io::Error::from_raw_os_error)?;
     Ok(lines)
+}
+
+/// Whether this process had per-task restrictions before giong gave it any:
+/// the process that started it had them, and they may allow more than this
+/// process's sandbox. (They outlive `execve`: from Linux 7.1.8 on always,
+/// before it unless the thread that calls it has used io_uring itself, which
+/// the child of a `fork` has not.) Asked once, before giong restricts the
+/// first ring or thread; what a thread is found with later is then taken for
+/// giong's own. (It is not where another library of this process restricts a
+/// thread: the kernel does not say who did, and to filter every such thread
+/// would be to filter those that a covered thread starts once more.)
+fn came_restricted() -> bool {
+    static CAME: OnceLock<bool> = OnceLock::new();
+    *CAME.get_or_init(|| matches!(task_support(), TaskSupport::AlreadyRestricted))
+}
+
+/// The filters giong put on a thread's new rings, as bits of [`FILTERS`].
+const OPS: u8 = 1;
+const OPENS: u8 = 2;
+#[cfg(feature = "unstable-grants")]
+const CONNECTS: u8 = 4;
+
+thread_local! {
+    /// The filters the calling thread is known to have, and with it every
+    /// ring it creates: from giong, or from the thread that started it. The
+    /// kernel cannot be asked, and would take, keep and run the same filter
+    /// any number of times. So it does where nobody tells: a thread that the
+    /// program starts itself, and a process that a sandboxed one starts or
+    /// becomes by `execve`, may get their filters once more (some 0.3 MB of
+    /// the kernel's memory for all of them, for as long as a process that
+    /// comes after lives).
+    static FILTERS: Cell<u8> = const { Cell::new(0) };
+}
+
+/// What a thread the caller starts has from it, for [`note_given`].
+pub(crate) fn thread_filters() -> u8 {
+    FILTERS.get()
+}
+
+/// Notes on a thread that giong started what [`thread_filters`] said on the
+/// one that started it.
+pub(crate) fn note_given(given: u8) {
+    FILTERS.set(given);
+}
+
+/// Sets `no_new_privs` on the calling thread, which per-task restrictions
+/// and filters need. A thread somebody else restricted may not have it: with
+/// `CAP_SYS_ADMIN` they need none.
+fn set_no_new_privs() -> io::Result<()> {
+    // SAFETY: plain prctl with integer arguments.
+    match unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// How a probe for per-task restrictions went.
@@ -393,30 +453,26 @@ fn rings_blocked() -> bool {
 /// filters) to the calling thread. Returns the report lines for
 /// [`Layer::TaskRestrictions`] and [`Layer::OpenFilters`].
 pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
-    let filters = |task: &LayerReport| match task.state {
-        _ if files != FileAccess::ReadOnly => line(
-            Layer::OpenFilters,
-            LayerState::NotNeeded,
-            "only FileAccess::ReadOnly needs open filters",
-        ),
-        LayerState::Applied => open_filters(-1, "new rings"),
-        _ => line(
-            Layer::OpenFilters,
-            LayerState::Unavailable,
-            "they come with per-task restrictions",
-        ),
-    };
-    let task = match task_support() {
-        TaskSupport::No(e) => line(
-            Layer::TaskRestrictions,
-            LayerState::Unavailable,
-            format!(
-                "Linux {} has no per-task io_uring restrictions (Linux 7.0 has them; the \
-                 kernel said {}): rings created after start are not restricted",
-                kernel_release(),
-                errno_name(e)
-            ),
-        ),
+    let came = came_restricted();
+    #[cfg(feature = "unstable-grants")]
+    let had = FILTERS.get();
+    let mut lines = Vec::with_capacity(3);
+    // Whether new rings are restricted, so that filters can be added.
+    let restricted;
+    match task_support() {
+        TaskSupport::No(e) => {
+            restricted = false;
+            lines.push(line(
+                Layer::TaskRestrictions,
+                LayerState::Unavailable,
+                format!(
+                    "Linux {} has no per-task io_uring restrictions (Linux 7.0 has them; the \
+                     kernel said {}): rings created after start are not restricted",
+                    kernel_release(),
+                    errno_name(e)
+                ),
+            ));
+        }
         TaskSupport::Blocked => {
             return vec![
                 line(
@@ -439,58 +495,100 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
             ];
         }
         TaskSupport::AlreadyRestricted => {
-            return vec![
+            restricted = true;
+            lines.push(if came {
+                // Should it fail, the filters say why they do.
+                let _ = set_no_new_privs();
+                op_filters(-1, files, Layer::TaskRestrictions, "new rings")
+            } else {
                 line(
                     Layer::TaskRestrictions,
                     LayerState::Applied,
                     "the thread already has per-task restrictions, from the thread that \
                      started it",
-                ),
-                line(
-                    Layer::OpenFilters,
-                    LayerState::Applied,
-                    "kept from the thread that started it",
-                ),
-                #[cfg(feature = "unstable-grants")]
-                line(
-                    Layer::ConnectFilters,
-                    LayerState::Applied,
-                    "kept from the thread that started it",
-                ),
-            ];
+                )
+            });
         }
-        TaskSupport::Yes => restrict_task(files),
-    };
-    let filters = filters(&task);
+        TaskSupport::Yes => {
+            let task = restrict_task(files);
+            restricted = task.state == LayerState::Applied;
+            lines.push(task);
+        }
+    }
+    lines.push(if files != FileAccess::ReadOnly {
+        line(
+            Layer::OpenFilters,
+            LayerState::NotNeeded,
+            "only FileAccess::ReadOnly needs open filters",
+        )
+    } else if restricted {
+        open_filters(-1, "new rings")
+    } else {
+        line(
+            Layer::OpenFilters,
+            LayerState::Unavailable,
+            "they come with per-task restrictions",
+        )
+    });
     #[cfg(feature = "unstable-grants")]
-    let connect = match task.state {
-        LayerState::Applied => connect_filters(-1, "new rings"),
-        _ => match connect_nets() {
-            Some(Ok(_)) => Some(connect_unavailable(
-                "rings created after start get no connect filter: it comes with per-task \
-                 restrictions",
-            )),
-            Some(Err(l)) => Some(l),
-            None => None,
-        },
-    };
-    #[cfg_attr(not(feature = "unstable-grants"), allow(unused_mut))]
-    let mut lines = vec![task, filters];
-    #[cfg(feature = "unstable-grants")]
-    lines.extend(connect);
+    lines.extend(new_rings_connect_filter(restricted, had));
     lines
 }
 
+/// What the calling thread gets for a sandbox with `files` when a runtime of
+/// this process gave its threads restrictions for other files (`other`),
+/// which cannot be replaced. The report lines that go with the one that says
+/// so: opens on new rings are as `other` has them, and connects as the effect
+/// manifest has them, which is the whole process's.
+pub(crate) fn apply_beside(files: FileAccess, other: FileAccess) -> Vec<LayerReport> {
+    let mut lines = Vec::new();
+    if files == FileAccess::ReadOnly {
+        lines.push(line(
+            Layer::OpenFilters,
+            LayerState::Unavailable,
+            format!("new rings have the restrictions of FileAccess::{other:?}"),
+        ));
+    }
+    #[cfg(feature = "unstable-grants")]
+    {
+        let restricted = matches!(task_support(), TaskSupport::AlreadyRestricted);
+        if restricted {
+            let _ = set_no_new_privs();
+        }
+        lines.extend(new_rings_connect_filter(restricted, FILTERS.get()));
+    }
+    lines
+}
+
+/// Puts the connect filter on the rings the calling thread creates from now
+/// on, if it is `restricted`. `had`: the filters it had when a runtime started
+/// on it.
+#[cfg(feature = "unstable-grants")]
+fn new_rings_connect_filter(restricted: bool, had: u8) -> Option<LayerReport> {
+    let missing = match connect_nets()? {
+        Err(line) => return Some(line),
+        Ok(_) if !restricted => {
+            "rings created after start get no connect filter: it comes with per-task \
+             restrictions"
+        }
+        // Until 7.3 a process shares the filters of the thread that started
+        // it for as long as it adds none itself, those that come later too.
+        Ok(_) if had != 0 && had & CONNECTS == 0 && kernel_version() < (7, 3, 0) => {
+            "rings created after start get no connect filter: an earlier runtime gave this \
+             thread filters, and before Linux 7.3 one more would reach the processes it has \
+             started since"
+        }
+        Ok(_) => return connect_filters(-1, "new rings"),
+    };
+    Some(connect_unavailable(missing))
+}
+
 fn restrict_task(files: FileAccess) -> LayerReport {
-    // SAFETY: plain prctl with integer arguments.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+    if let Err(e) = set_no_new_privs() {
         return line(
             Layer::TaskRestrictions,
             LayerState::Unavailable,
-            format!(
-                "PR_SET_NO_NEW_PRIVS failed ({}), which per-task restrictions need",
-                io::Error::last_os_error()
-            ),
+            format!("PR_SET_NO_NEW_PRIVS failed ({e}), which per-task restrictions need"),
         );
     }
     // Every kernel with per-task restrictions knows every opcode giong
@@ -590,44 +688,119 @@ fn read_only_open_program() -> [libc::sock_filter; 4] {
     ]
 }
 
+/// Adds `program` to what the ring `fd`, or the calling task when `fd` is
+/// -1, runs on every `opcode`. `pdu_size` is the size of the context's part
+/// for the opcode that the program was written for: a kernel with another
+/// one refuses it with `EMSGSIZE`.
+fn add_filter(
+    fd: RawFd,
+    opcode: u8,
+    pdu_size: Option<u8>,
+    program: &[libc::sock_filter],
+) -> Result<(), i32> {
+    let mut arg = IoUringBpf {
+        cmd_type: BPF_CMD_FILTER,
+        filter: BpfFilter {
+            opcode: opcode as u32,
+            flags: pdu_size.map_or(0, |_| BPF_FILTER_SZ_STRICT),
+            filter_len: program.len() as u32,
+            pdu_size: pdu_size.unwrap_or(0),
+            filter_ptr: program.as_ptr() as u64,
+            ..BpfFilter::default()
+        },
+        ..IoUringBpf::default()
+    };
+    let arg = (&mut arg as *mut IoUringBpf).cast();
+    register(fd, REGISTER_BPF_FILTER, arg, 1).map(|_| ())
+}
+
+/// Has the calling thread the filters `bit`? The ring it has just created
+/// then has them too.
+fn has_filters(bit: u8) -> bool {
+    FILTERS.get() & bit != 0
+}
+
+fn note_filters(fd: RawFd, bit: u8) {
+    if fd == -1 {
+        FILTERS.set(FILTERS.get() | bit);
+    }
+}
+
+/// Refuses every operation that giong does not submit for `files`, with a
+/// filter on each, on the ring `fd` or, when `fd` is -1, on the rings the
+/// calling thread creates from now on. For a thread somebody else restricted:
+/// restrictions can be given once, filters can be added. The report line is
+/// `layer`'s.
+fn op_filters(fd: RawFd, files: FileAccess, layer: Layer, place: &str) -> LayerReport {
+    let allowed = allowed_ops(files);
+    // Those it has are for the files of this process's first runtime.
+    if !(has_filters(OPS) && super::thread_policy() == Some(files)) {
+        let refuse = [libc::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        }];
+        // Every opcode the kernel has, those newer than this code too: the
+        // first it does not have is refused with `EINVAL`.
+        let mut refused = 0;
+        for op in (0..=u8::MAX).filter(|op| !allowed.contains(op)) {
+            match add_filter(fd, op, None, &refuse) {
+                Ok(()) => refused += 1,
+                Err(libc::EINVAL) if refused > 0 => break,
+                Err(e) => {
+                    return line(
+                        layer,
+                        LayerState::Unavailable,
+                        format!(
+                            "{place} had restrictions before this sandbox, which may allow more \
+                             than FileAccess::{files:?}, and Linux {} refused a filter to narrow \
+                             them ({})",
+                            kernel_release(),
+                            errno_name(e)
+                        ),
+                    );
+                }
+            }
+        }
+        note_filters(fd, OPS);
+    }
+    line(
+        layer,
+        LayerState::Applied,
+        format!(
+            "{place} had restrictions before this sandbox: filters keep them to the {} \
+             operations giong submits for FileAccess::{files:?}",
+            allowed.len()
+        ),
+    )
+}
+
 /// Registers the read-only open filter for `openat` and `openat2` on the
 /// ring `fd`, or on the calling task when `fd` is -1. `place` names it in
 /// the report.
 fn open_filters(fd: RawFd, place: &str) -> LayerReport {
     let program = read_only_open_program();
-    for op in [op::OPENAT, op::OPENAT2] {
-        let mut arg = IoUringBpf {
-            cmd_type: BPF_CMD_FILTER,
-            filter: BpfFilter {
-                opcode: op as u32,
-                flags: BPF_FILTER_SZ_STRICT,
-                filter_len: program.len() as u32,
-                pdu_size: OPEN_PDU_SIZE,
-                filter_ptr: program.as_ptr() as u64,
-                ..BpfFilter::default()
-            },
-            ..IoUringBpf::default()
-        };
-        if let Err(e) = register(
-            fd,
-            REGISTER_BPF_FILTER,
-            (&mut arg as *mut IoUringBpf).cast(),
-            1,
-        ) {
-            let why = match e {
-                libc::EMSGSIZE => "it does not give filters the flags of an open".to_string(),
-                e => format!("it has no io_uring BPF filters ({})", errno_name(e)),
-            };
-            return line(
-                Layer::OpenFilters,
-                LayerState::Unavailable,
-                format!(
-                    "Linux {} cannot refuse opens for writing on {place}: {why} (Linux 7.0 \
-                     with CONFIG_IO_URING_BPF can)",
-                    kernel_release()
-                ),
-            );
+    if !has_filters(OPENS) {
+        for op in [op::OPENAT, op::OPENAT2] {
+            if let Err(e) = add_filter(fd, op, Some(OPEN_PDU_SIZE), &program) {
+                let why = match e {
+                    libc::EMSGSIZE => "it does not give filters the flags of an open".to_string(),
+                    libc::EINVAL => "it has no io_uring BPF filters (EINVAL)".to_string(),
+                    e => format!("it refused the filter ({})", errno_name(e)),
+                };
+                return line(
+                    Layer::OpenFilters,
+                    LayerState::Unavailable,
+                    format!(
+                        "Linux {} cannot refuse opens for writing on {place}: {why} (Linux 7.0 \
+                         with CONFIG_IO_URING_BPF can)",
+                        kernel_release()
+                    ),
+                );
+            }
         }
+        note_filters(fd, OPENS);
     }
     line(
         Layer::OpenFilters,
@@ -715,43 +888,27 @@ fn connect_filters(fd: RawFd, place: &str) -> Option<LayerReport> {
         Ok(nets) => nets,
         Err(line) => return Some(line),
     };
-    let program = connect_program(&nets);
-    let mut arg = IoUringBpf {
-        cmd_type: BPF_CMD_FILTER,
-        filter: BpfFilter {
-            opcode: op::CONNECT as u32,
-            flags: BPF_FILTER_SZ_STRICT,
-            filter_len: program.len() as u32,
-            pdu_size: CONNECT_PDU_SIZE,
-            filter_ptr: program.as_ptr() as u64,
-            ..BpfFilter::default()
-        },
-        ..IoUringBpf::default()
-    };
-    Some(
-        match register(
-            fd,
-            REGISTER_BPF_FILTER,
-            (&mut arg as *mut IoUringBpf).cast(),
-            1,
-        ) {
-            Ok(_) => line(
-                Layer::ConnectFilters,
-                LayerState::Applied,
-                format!(
-                    "connects on {place} reach only the effect manifest's {} address rules \
-                     (and Unix sockets)",
-                    nets.len()
-                ),
-            ),
-            Err(e) => connect_unavailable(&format!(
+    if !has_filters(CONNECTS) {
+        let program = connect_program(&nets);
+        if let Err(e) = add_filter(fd, op::CONNECT, Some(CONNECT_PDU_SIZE), &program) {
+            return Some(connect_unavailable(&format!(
                 "Linux {} refused the connect filter on {place} ({}): Landlock keeps connects \
                  to the manifest's ports",
                 kernel_release(),
                 errno_name(e)
-            )),
-        },
-    )
+            )));
+        }
+        note_filters(fd, CONNECTS);
+    }
+    Some(line(
+        Layer::ConnectFilters,
+        LayerState::Applied,
+        format!(
+            "connects on {place} reach only the effect manifest's {} address rules (and Unix \
+             sockets)",
+            nets.len()
+        ),
+    ))
 }
 
 /// `BPF_ALU | BPF_AND | BPF_K`, `BPF_JMP | BPF_JEQ | BPF_K` and

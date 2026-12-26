@@ -267,10 +267,13 @@ fn session_seed() -> (u8, Vec<Vec<u8>>) {
         ]
         .concat(),
         [done("ROLLBACK"), ready(b'I')].concat(),
-        // The session reset, as one simple query of several statements.
+        // The session reset: the request that guards it, then the reset
+        // itself, each one simple query of several statements.
+        [done("SET"), done("SET"), done("RESET"), ready(b'I')].concat(),
         [
             done("SET"),
-            done("RESET"),
+            done("SET"),
+            done("SET"),
             done("CLOSE CURSOR ALL"),
             done("UNLISTEN"),
             row_description(&[("pg_advisory_unlock_all", 2278)]),
@@ -278,6 +281,7 @@ fn session_seed() -> (u8, Vec<Vec<u8>>) {
             done("SELECT 1"),
             done("DISCARD TEMP"),
             done("DISCARD SEQUENCES"),
+            done("RESET"),
             ready(b'I'),
         ]
         .concat(),
@@ -321,8 +325,25 @@ fn the_session_seed_is_a_conversation_that_works() {
     assert_eq!(split_answers(&join_answers(&answers)), answers);
 }
 
-/// The transactions of [`session`] with `COPY_DROPPED`: two requests at
-/// once behind `BEGIN`, then a `BEGIN` answered before the first statement.
+/// The reset has a statement timeout of its own: when it runs into that, the
+/// error does not send the reader to the application's.
+#[test]
+fn a_reset_that_took_too_long_does_not_name_the_config() {
+    let (_, seed) = session_seed();
+    let mut answers = [0, 1, 2, 4, 5, 8].map(|i| seed[i].clone()).to_vec();
+    let text = b"SFATAL\0VFATAL\0C57014\0Mcanceling statement due to statement timeout\0\0";
+    answers.push(message(b'E', text));
+    let patience = std::time::Duration::from_secs(4);
+    let outcomes = giong::block_on(session_with(flags::RESET, answers, patience));
+    let e = outcomes.last().unwrap().as_ref().unwrap_err().to_string();
+    assert!(e.contains("resetting the session"), "{e}");
+    assert!(e.contains("due to statement timeout"), "{e}");
+    assert!(!e.contains("Config::statement_timeout"), "{e}");
+}
+
+/// The transactions of [`session`] with `COPY_DROPPED`: two statements at
+/// once behind `BEGIN` in one request, with a `Flush` between them, and a
+/// simple query after it; then a `BEGIN` answered before the first statement.
 fn transactions_seed() -> (u8, Vec<Vec<u8>>) {
     let (_, seed) = session_seed();
     let begun = [message(b'1', b""), message(b'2', b""), done("BEGIN")].concat();
@@ -333,7 +354,8 @@ fn transactions_seed() -> (u8, Vec<Vec<u8>>) {
         seed[2].clone(),
         seed[4].clone(),
         seed[5].clone(),
-        [begun.clone(), updated.clone()].concat(),
+        [begun.clone(), message(b'2', b""), done("UPDATE 3")].concat(),
+        updated.clone(),
         [done("SELECT 1"), ready(b'T')].concat(),
         [done("ROLLBACK"), ready(b'I')].concat(),
         // The `Flush` after the second BEGIN, then the `Sync` the client

@@ -5,9 +5,13 @@
 //! again only when about a third of what it holds for the peer has gone.
 //! Over TCP that can be megabytes, and minutes of a client's reading at 20
 //! KB/s. So before a write is given up, the kernel is asked how much the peer
-//! has taken ([`taken`]). On other systems, and over Unix sockets (whose
-//! buffer is a fraction of a megabyte), only the write's own news counts. So it
-//! does under gVisor, whose network stack leaves the count at zero.
+//! has taken ([`taken`]). Where it does not say (macOS; gVisor, whose
+//! network stack leaves the count at zero and reports a socket writable
+//! only once some 2 MB have gone), a driver that sends from the worker does:
+//! to look is to poll the write, which sends whatever there is room for by
+//! then, and [`TcpStream::sent_late`](giong::net::TcpStream::sent_late)
+//! moves when it did. On Windows, and over Unix sockets (whose buffer is a
+//! fraction of a megabyte), only the write's own news counts.
 //!
 //! Without a count, a look must not come often: to look is to poll the write,
 //! which fills the socket up again, and the kernel then has no news until as
@@ -78,10 +82,9 @@ impl Stall {
 
 /// How many bytes the peer of the TCP connection `fd` has taken so far, in
 /// the low 32 bits: what its side of the connection acknowledged. `None`
-/// where the system does not say, or says 0: gVisor always does, and a peer
-/// that has taken nothing yet needs no count to be told from a slow one. Not
-/// what the socket still holds: that is
-/// the same again whenever the write filled it up in between.
+/// where the system does not say, or says 0: gVisor always does, whatever
+/// the peer took. Not what the socket still holds: that is the same again
+/// whenever the write filled it up in between.
 #[cfg(target_os = "linux")]
 pub(crate) fn taken(fd: i32) -> Option<u32> {
     /// Where the kernel's `struct tcp_info` has `tcpi_bytes_acked`, a u64
@@ -140,8 +143,8 @@ mod tests {
     }
 
     /// Without a count, a look at the write must not hide the news that it
-    /// moved: gVisor reports a socket writable once about 2 MB have gone, and
-    /// each look fills it up again.
+    /// moved: a system may report a socket writable once megabytes have gone,
+    /// and each look fills it up again.
     #[test]
     fn looks_do_not_hide_the_news_of_a_write_that_moves() {
         // How long after the last poll of the write the kernel has news.

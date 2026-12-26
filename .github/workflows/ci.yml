@@ -138,7 +138,8 @@ jobs:
       # The parts of the shared release build hold every target once (scripts/build-shards.py).
       - run: python3 scripts/test_build_shards.py
       # Which tests a change calls for, and what counts as a failure (scripts/burn-in.py).
-      # One of its conditions needs a network namespace: see the `burn-in` job.
+      # One of its conditions needs a network namespace: see the `burn-in` job. The next
+      # step needs them too.
       - run: |
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/test_burn_in.py
@@ -349,7 +350,12 @@ jobs:
       # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
       - name: "net: pull the giong db images"
         run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
-      - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && scripts/ci-watch.py --job-minutes 50 -- scripts/check.sh test
+      - run: |
+          # A network of its own for each test binary that runs beside others
+          # (scripts/side-by-side.py).
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l
+          scripts/ci-watch.py --job-minutes 50 -- scripts/check.sh test
 
   # The tests a pull request adds or edits, many times over on a machine made slow, crowded
   # and paused on purpose (scripts/burn-in.py), so that a test that only holds on a fast
@@ -717,7 +723,12 @@ jobs:
       - name: "net: pull the giong db images"
         run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
       # The locked-memory limit is lifted as in the test job.
-      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
+      - run: |
+          # A network of its own for each test binary that runs beside others
+          # (scripts/side-by-side.py).
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
   # Every tier above passed. It runs when one of them failed too: skipped, it would count
   # as passed in `all-checks` on a pull request.
@@ -1507,6 +1518,9 @@ jobs:
         env:
           CHECK: ${{ matrix.check }}
         run: |
+          # A network of its own for each test binary that runs beside others
+          # (scripts/side-by-side.py).
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           suite=test
           if [ "$CHECK" = epoll ]; then suite=epoll; fi

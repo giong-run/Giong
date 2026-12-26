@@ -198,11 +198,14 @@ impl State {
     }
 
     pub(crate) fn memory(&self) -> Memory {
+        // The stage first, so that the figures are those it was decided by or
+        // newer ones (see `publish`): never a stage that nothing explains yet.
+        let stage = MemoryStage::from_u8(self.stage.load(Ordering::Acquire));
         Memory {
             limit: Some(self.limit.load(Ordering::Relaxed)).filter(|&limit| limit != NONE),
             used: self.used.load(Ordering::Relaxed),
             pressure_percent: f32::from_bits(self.pressure.load(Ordering::Relaxed)),
-            stage: self.stage(),
+            stage,
         }
     }
 
@@ -210,7 +213,8 @@ impl State {
         self.limit.store(r.limit, Ordering::Relaxed);
         self.used.store(r.used, Ordering::Relaxed);
         self.pressure.store(r.pressure.to_bits(), Ordering::Relaxed);
-        self.stage.store(stage as u8, Ordering::Relaxed);
+        // Last: whoever sees the stage in `memory` sees the figures above too.
+        self.stage.store(stage as u8, Ordering::Release);
     }
 }
 
@@ -1422,6 +1426,53 @@ mod tests {
             state.publish(&reading(limit, 0, 0.0), MemoryStage::Normal);
             assert_eq!(state.memory().limit, published);
         }
+    }
+
+    /// A stage that `Handle::memory` tells comes with the figures that led to
+    /// it, also to a thread that asks while they are published.
+    #[test]
+    fn a_stage_never_comes_before_its_figures() {
+        let rounds = if cfg!(miri) { 50 } else { 10_000 };
+        let state = State {
+            limit: AtomicU64::new(NONE),
+            used: AtomicU64::new(0),
+            pressure: AtomicU32::new(0),
+            stage: AtomicU8::new(MemoryStage::Normal as u8),
+            sources: Mutex::new(None),
+        };
+        // Every reading has another stage than the one before it.
+        let stage = |n: u64| [MemoryStage::Normal, MemoryStage::Refuse][n as usize % 2];
+        let seen = AtomicU64::new(0);
+        let mut older = Vec::new();
+        thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1..=rounds {
+                    state.publish(&reading(4096 + n, n, n as f32), stage(n));
+                    while seen.load(Ordering::Acquire) < n {
+                        thread::yield_now();
+                    }
+                }
+            });
+            for n in 1..=rounds {
+                let m = loop {
+                    let m = state.memory();
+                    if m.stage == stage(n) {
+                        break m;
+                    }
+                    thread::yield_now();
+                };
+                if (m.limit, m.used, m.pressure_percent) != (Some(4096 + n), n, n as f32) {
+                    older.push((n, m));
+                }
+                seen.store(n, Ordering::Release);
+            }
+        });
+        assert!(
+            older.is_empty(),
+            "{} times, first {:?}",
+            older.len(),
+            older[0]
+        );
     }
 
     /// Whatever the cgroup's limit is, a smaller one given in bytes holds

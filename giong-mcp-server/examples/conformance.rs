@@ -1,11 +1,13 @@
 //! The server that MCP's conformance suite asks its questions
-//! (`scripts/mcp-conformance.sh`): the tools it calls by name. Listens on the
-//! port given, on 127.0.0.1.
+//! (`scripts/mcp-conformance.sh`): the tools, prompts and resources it asks for
+//! by name. Listens on the port given, on 127.0.0.1.
 
 use std::time::Duration;
 
 use giong_json::{json, Value};
-use giong_mcp_server::{App, Call, Error, Mcp, Output, Tool};
+use giong_mcp_server::{
+    App, Call, Contents, Error, Mcp, Messages, Output, Prompt, Resource, Template, Tool,
+};
 use serde::Deserialize;
 
 /// The first bytes of any PNG.
@@ -16,6 +18,59 @@ struct Query {
     region: String,
     query: String,
     limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Two {
+    arg1: String,
+    arg2: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Embed {
+    resource_uri: String,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Confirm {
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+struct Colour {
+    color: String,
+}
+
+#[derive(Deserialize)]
+struct About {
+    context: String,
+}
+
+async fn greet(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Name { name } = call.ask("user_name", "What is your name?")?;
+    Ok(Output::text(format!("Hello, {name}!")))
+}
+
+async fn confirm(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Confirm { ok } = call.ask("confirm", "Please confirm")?;
+    Ok(Output::text(format!("state-ok {ok}")))
+}
+
+async fn two_rounds(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Name { name } = call.ask("step1", "Step 1: What is your name?")?;
+    let Colour { color } = call.ask("step2", "Step 2: What is your favorite color?")?;
+    Ok(Output::text(format!("{name} likes {color}")))
 }
 
 async fn progress(call: Call<()>, _: ()) -> Result<Output, Error> {
@@ -74,6 +129,129 @@ fn app() -> App<()> {
                 .arg_header("limit", "Limit"),
             |_, q: Query| async move {
                 Output::json(&json!({ "region": q.region, "query": q.query, "limit": q.limit }))
+            },
+        )
+        .tool(
+            Tool::new("test_embedded_resource", "Answers with a resource"),
+            |_, _: ()| async {
+                let text = Contents::text("This is an embedded resource content.");
+                Ok(Output::embed(
+                    "test://embedded-resource",
+                    text.mime("text/plain"),
+                ))
+            },
+        )
+        .tool(
+            Tool::new("test_multiple_content_types", "Answers with three things"),
+            |_, _: ()| async {
+                let data = Contents::text(r#"{"test":"data","value":123}"#);
+                Ok(Output::text("Multiple content types test:")
+                    .and(Output::image(PNG, "image/png"))
+                    .and(Output::embed(
+                        "test://mixed-content-resource",
+                        data.mime("application/json"),
+                    )))
+            },
+        )
+        .tool(
+            Tool::new("test_input_required_result_elicitation", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_input_required_result_capabilities", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_missing_capability", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_streaming_elicitation", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_input_required_result_request_state", "Asks for a yes"),
+            confirm,
+        )
+        .tool(
+            Tool::new(
+                "test_input_required_result_tampered_state",
+                "Asks for a yes",
+            ),
+            confirm,
+        )
+        .tool(
+            Tool::new("test_input_required_result_multi_round", "Asks twice"),
+            two_rounds,
+        )
+        .prompt(
+            Prompt::new("test_input_required_result_prompt", "Asks first"),
+            |call: Call<()>, _: ()| async move {
+                let question = "What context should the prompt use?";
+                let About { context } = call.ask("user_context", question)?;
+                Ok(Messages::user(Output::text(context)))
+            },
+        )
+        .prompt(
+            Prompt::new("test_simple_prompt", "A prompt"),
+            |_, _: ()| async {
+                let text = "This is a simple prompt for testing.";
+                Ok(Messages::user(Output::text(text)))
+            },
+        )
+        .prompt(
+            Prompt::new("test_prompt_with_arguments", "A prompt with arguments")
+                .arg("arg1", "First test argument")
+                .arg("arg2", "Second test argument"),
+            |_, Two { arg1, arg2 }| async move {
+                let text = format!("Prompt with arguments: arg1='{arg1}', arg2='{arg2}'");
+                Ok(Messages::user(Output::text(text)))
+            },
+        )
+        .prompt(
+            Prompt::new(
+                "test_prompt_with_embedded_resource",
+                "A prompt and a resource",
+            )
+            .arg("resourceUri", "What to embed"),
+            |_, Embed { resource_uri }| async move {
+                let text = Contents::text("Embedded resource content for testing.");
+                Ok(
+                    Messages::user(Output::embed(&resource_uri, text.mime("text/plain")))
+                        .and_user(Output::text("Please process the embedded resource above.")),
+                )
+            },
+        )
+        .prompt(
+            Prompt::new("test_prompt_with_image", "A prompt with a picture"),
+            |_, _: ()| async {
+                Ok(Messages::user(Output::image(PNG, "image/png"))
+                    .and_user(Output::text("Please analyze the image above.")))
+            },
+        )
+        .resource(
+            Resource::new("test://static-text", "text")
+                .description("A text")
+                .mime("text/plain"),
+            |_| async {
+                let text = "This is the content of the static text resource.";
+                Ok(Contents::text(text))
+            },
+        )
+        .resource(
+            Resource::new("test://static-binary", "binary")
+                .description("A picture")
+                .mime("image/png"),
+            |_| async { Ok(Contents::bytes(PNG)) },
+        )
+        .template(
+            Template::new("test://template/{id}/data", "data")
+                .description("The data with an id")
+                .mime("application/json"),
+            |_, Id { id }| async move {
+                let data = format!("Data for ID: {id}");
+                let data = json!({ "id": id, "templateTest": true, "data": data });
+                Ok(Contents::text(data.to_string()))
             },
         )
         .build(())

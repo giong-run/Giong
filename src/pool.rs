@@ -303,7 +303,8 @@ impl Pool {
             builder = builder.stack_size(size);
         }
         let pool = self.clone();
-        if crate::runtime::spawn_helper(builder, move || pool.work()).is_err() {
+        let given = crate::sandbox::given_to_threads();
+        if crate::runtime::spawn_helper(builder, move || pool.work(given)).is_err() {
             let mut state = lock(&self.state);
             state.threads -= 1;
             if state.threads == 0 {
@@ -317,10 +318,12 @@ impl Pool {
         Ok(())
     }
 
-    fn work(self: Arc<Self>) {
+    /// The life of a pool thread. `given`: what the sandbox says it has from
+    /// the thread that started it.
+    fn work(self: Arc<Self>, given: u8) {
         // A thread started by a thread the sandbox does not cover (a
         // `Handle` used from elsewhere) gets the sandbox here.
-        crate::sandbox::cover_thread();
+        crate::sandbox::cover_thread(given);
         // A thread inherits the nice value of the thread that started it,
         // which for a lane thread is whichever thread queued a job when
         // every lane thread was busy: a compute-lane closure that calls

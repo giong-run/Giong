@@ -552,6 +552,7 @@ fn what_cannot_work_is_refused_at_the_start() {
 /// A server in a process of its own: this test binary again.
 struct Process {
     child: Arc<Mutex<Child>>,
+    trust: PathBuf,
     port_file: PathBuf,
 }
 
@@ -560,7 +561,9 @@ impl Process {
         static N: AtomicUsize = AtomicUsize::new(0);
         std::fs::create_dir_all(&dir.0).unwrap();
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let trust = dir.0.with_extension("trust");
+        // A file of its own: writing one that is there empties it first, under
+        // the eyes of a process that was started a moment ago.
+        let trust = dir.0.with_extension(format!("trust-{n}"));
         std::fs::write(&trust, &ca.trust).unwrap();
         let port_file = dir.0.with_extension(format!("port-{n}"));
         let child = Command::new(std::env::current_exe().unwrap())
@@ -574,6 +577,7 @@ impl Process {
             .unwrap();
         Self {
             child: Arc::new(Mutex::new(child)),
+            trust,
             port_file,
         }
     }
@@ -594,7 +598,9 @@ impl Drop for Process {
         let mut child = self.child.lock().unwrap();
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_file(&self.port_file);
+        for file in [&self.trust, &self.port_file] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 

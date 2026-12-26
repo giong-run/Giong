@@ -47,8 +47,9 @@ pub enum ErrorKind {
     Auth,
     /// The server reported an error for the statement ([`Error::db`] has
     /// the details), or turned a `COMMIT` into a rollback because a statement
-    /// in the transaction failed earlier ([`Error::server_code`] is `25P02` and
-    /// [`Error::db`] is `None`), or refused a statement or `COMMIT` in a
+    /// in the transaction failed earlier, or skipped a statement for that
+    /// reason ([`Error::server_code`] is `25P02` and [`Error::db`] is
+    /// `None`), or refused a statement or `COMMIT` in a
     /// [`Transaction`](crate::Transaction) in which a statement was given up
     /// before its answer came ([`Error::server_code`] and [`Error::db`] are
     /// `None`).
@@ -218,7 +219,8 @@ impl Error {
     }
 
     /// The error the server reported, for [`ErrorKind::Db`] (and for
-    /// [`ErrorKind::Auth`] when the server refused the credentials).
+    /// [`ErrorKind::Auth`] when the server refused the credentials, and for
+    /// [`ErrorKind::Closed`] when it said why it closed the connection).
     pub fn db(&self) -> Option<&DbError> {
         self.0.db.as_ref()
     }
@@ -226,8 +228,10 @@ impl Error {
     /// The SQLSTATE code of the server's error, such as `"23505"` for a
     /// unique violation. The codes are listed in the PostgreSQL manual,
     /// appendix A. A `COMMIT` that the server turned into a rollback has
-    /// `"25P02"` (in failed SQL transaction), with no [`db`](Self::db). For
-    /// giong's own code, see [`giong_code`](Self::giong_code).
+    /// `"25P02"` (in failed SQL transaction), with no [`db`](Self::db), and so
+    /// does a statement that the server skipped because one sent with it in
+    /// its [`Transaction`](crate::Transaction) failed. For giong's own code,
+    /// see [`giong_code`](Self::giong_code).
     pub fn server_code(&self) -> Option<&str> {
         match &self.0.db {
             Some(db) => Some(db.code()),
