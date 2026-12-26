@@ -2086,52 +2086,56 @@ impl<'a> Session<'a> {
                 st.deadline = None;
             }
         }
-        let unsent_before = st.unsent();
-        if let Send::Stream { body, piece, at } = &mut st.send {
-            if *at >= piece.len() {
-                match body.poll_next(&waker) {
-                    Poll::Ready(Next::Piece(next)) => {
-                        *piece = next;
-                        *at = 0;
+        // Only these two take more to send here.
+        let mut unsent = (0, 0);
+        if matches!(st.send, Send::Stream { .. } | Send::File { .. }) {
+            unsent.0 = st.unsent();
+            if let Send::Stream { body, piece, at } = &mut st.send {
+                if *at >= piece.len() {
+                    match body.poll_next(&waker) {
+                        Poll::Ready(Next::Piece(next)) => {
+                            *piece = next;
+                            *at = 0;
+                        }
+                        Poll::Ready(Next::End(fields)) => {
+                            trailers = fields;
+                            ended = true;
+                        }
+                        Poll::Ready(Next::Aborted) => aborted = true,
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Next::End(fields)) => {
-                        trailers = fields;
-                        ended = true;
+                } else if let Piece::Owned(piece) = piece {
+                    // A small piece that has not left yet: the next small one
+                    // goes into the same DATA frame.
+                    if *at == 0 && piece.len() < DATA_FRAME {
+                        body.take_small(piece, DATA_FRAME - piece.len());
                     }
-                    Poll::Ready(Next::Aborted) => aborted = true,
-                    Poll::Pending => {}
-                }
-            } else if let Piece::Owned(piece) = piece {
-                // A small piece that has not left yet: the next small one
-                // goes into the same DATA frame.
-                if *at == 0 && piece.len() < DATA_FRAME {
-                    body.take_small(piece, DATA_FRAME - piece.len());
                 }
             }
-        }
-        if let Send::File {
-            file,
-            next,
-            left,
-            piece,
-            at,
-            reading,
-        } = &mut st.send
-        {
-            if *at >= piece.len() {
-                match poll_file(file, next, left, piece, reading, &waker) {
-                    Poll::Ready(Ok(true)) => *at = 0,
-                    Poll::Ready(Ok(false)) => ended = true,
-                    Poll::Ready(Err(_)) => aborted = true,
-                    Poll::Pending => {}
+            if let Send::File {
+                file,
+                next,
+                left,
+                piece,
+                at,
+                reading,
+            } = &mut st.send
+            {
+                if *at >= piece.len() {
+                    match poll_file(file, next, left, piece, reading, &waker) {
+                        Poll::Ready(Ok(true)) => *at = 0,
+                        Poll::Ready(Ok(false)) => ended = true,
+                        Poll::Ready(Err(_)) => aborted = true,
+                        Poll::Pending => {}
+                    }
                 }
             }
+            if ended {
+                st.send = Send::End(trailers);
+            }
+            unsent.1 = st.unsent();
         }
-        if ended {
-            st.send = Send::End(trailers);
-        }
-        let unsent_after = st.unsent();
-        self.unsent = self.unsent + unsent_after - unsent_before;
+        self.unsent = self.unsent + unsent.1 - unsent.0;
         self.held -= released;
         if released > 0 {
             self.grant_due = true;
