@@ -1,9 +1,10 @@
-//! The parent of a process on Windows, from a Toolhelp32 snapshot, and the
-//! identity and link count of a file.
+//! The parent and the program of a process on Windows, from a Toolhelp32
+//! snapshot, and the identity and link count of a file.
 //!
 //! `giong dev status` and `stop` trust a service pid from `.giong/dev.json`
 //! only when the verified runner is its parent; Windows offers no command
-//! that tells a parent quickly, so this asks the system directly (#385).
+//! that tells a parent quickly, so this asks the system directly (#385), and
+//! for the program too, which would take a start of `tasklist` (#1220).
 //! The build store (src/store.rs) needs to know which files are hard links
 //! of one another, which std tells only on Unix.
 //!
@@ -88,6 +89,19 @@ pub fn file_id(path: &std::path::Path) -> Option<crate::store::FileId> {
 /// The parent of `pid`, or `None` when `pid` does not run or the system
 /// does not say.
 pub fn parent(pid: u64) -> Option<u64> {
+    entry(pid).map(|e| u64::from(e.parent_process_id))
+}
+
+/// The file name of the program `pid` runs, the same as `tasklist` tells;
+/// `None` when `pid` does not run or the system does not say.
+pub fn program_name(pid: u64) -> Option<String> {
+    let name = entry(pid)?.exe_file;
+    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+
+/// What a snapshot of the processes that run says of `pid`.
+fn entry(pid: u64) -> Option<ProcessEntry> {
     let pid = u32::try_from(pid).ok()?;
     // SAFETY: CreateToolhelp32Snapshot takes no pointers; the handle it
     // returns is checked against INVALID_HANDLE_VALUE (and null) before use
@@ -108,14 +122,14 @@ pub fn parent(pid: u64) -> Option<u64> {
         flags: 0,
         exe_file: [0; 260],
     };
-    let mut found = None;
+    let mut found = false;
     // SAFETY: `snapshot` is a valid snapshot handle and `entry` a live,
     // writable PROCESSENTRY32W whose `size` field holds its size, as the
     // functions require; they write only within it.
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while more {
         if entry.process_id == pid {
-            found = Some(u64::from(entry.parent_process_id));
+            found = true;
             break;
         }
         // SAFETY: as for Process32FirstW above.
@@ -125,7 +139,7 @@ pub fn parent(pid: u64) -> Option<u64> {
     unsafe {
         CloseHandle(snapshot);
     }
-    found
+    found.then_some(entry)
 }
 
 #[cfg(test)]
@@ -133,13 +147,22 @@ mod tests {
     #[test]
     fn a_child_has_this_process_as_its_parent() {
         let mut child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 3 127.0.0.1 > nul"])
+            .args(["/C", "ping -n 30 127.0.0.1"])
+            // The ping outlives the cmd: nothing may wait for its output.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let parent = super::parent(u64::from(child.id()));
+        let pid = u64::from(child.id());
+        let (parent, name) = (super::parent(pid), super::program_name(pid));
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(parent, Some(u64::from(std::process::id())));
+        let name = name.unwrap_or_default();
+        assert!(name.eq_ignore_ascii_case("cmd.exe"), "{name}");
+        // It has ended, though `child` holds a handle to it still.
+        assert_eq!(super::program_name(pid), None);
         assert_eq!(super::parent(u64::from(u32::MAX - 3)), None);
     }
 }

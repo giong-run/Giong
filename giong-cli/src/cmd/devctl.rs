@@ -1365,26 +1365,7 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
             .output()
             .ok()?;
         let pid = netstat_listener(&String::from_utf8_lossy(&out.stdout), port)?;
-        let out = Process::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok();
-        let name = out
-            .and_then(|o| {
-                let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                // "giong.exe","1234","Console","1","10,000 K"
-                let first = text
-                    .lines()
-                    .next()?
-                    .split("\",\"")
-                    .next()?
-                    .trim_matches('"')
-                    .to_string();
-                (!first.is_empty() && !first.starts_with("INFO:")).then_some(first)
-            })
-            .unwrap_or_default();
+        let name = crate::winproc::program_name(u64::from(pid)).unwrap_or_default();
         Some((pid, name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
