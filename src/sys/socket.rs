@@ -491,10 +491,15 @@ impl Socket {
         check(unsafe { bind(self.raw(), addr.as_ptr(), addr.len()) }).map(drop)
     }
 
-    /// `listen(2)`.
+    /// `listen(2)`. Linux 6.0.16 to 6.0.19 return 1 instead of -1 when it is
+    /// refused because another socket listens on the port, as they do from
+    /// `bind` (see `share::check_bound`).
     pub(crate) fn listen(&self, backlog: i32) -> io::Result<()> {
         // SAFETY: no pointers.
-        check(unsafe { listen(self.raw(), backlog) }).map(drop)
+        match check(unsafe { listen(self.raw(), backlog) })? {
+            0 => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(super::errno::EADDRINUSE)),
+        }
     }
 
     /// `connect(2)`.
