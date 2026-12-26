@@ -168,6 +168,8 @@ struct Later {
     last: SystemTime,
     /// The least and the most time that was.
     after: [Duration; 2],
+    /// Whether it was said ([`Sorted::later`]).
+    told: bool,
 }
 
 /// What the project writes itself, and what may be so.
@@ -374,6 +376,14 @@ impl Own {
             row != Count::Enough
         });
         sorted.files = files;
+        // What each build may have written as it ended is known in the end: no
+        // advice is needed.
+        let mut late = std::mem::take(&mut sorted.later);
+        late.retain(|(name, _)| self.row(name) == Count::Short);
+        for (name, _) in &late {
+            self.later.entry(name.clone()).and_modify(|l| l.told = true);
+        }
+        sorted.later = late;
         let last = went.last().copied();
         self.wait = self.wait.or(last.zip(sorted.wait));
         self.written
@@ -439,6 +449,7 @@ impl Own {
                 starts: 0,
                 last: SystemTime::UNIX_EPOCH,
                 after: [after; 2],
+                told: false,
             };
             let later = self.later.entry(name.to_path_buf()).or_insert(first);
             if later.last == last {
@@ -452,14 +463,17 @@ impl Own {
                     starts: later.starts + 1,
                     last,
                     after: both,
+                    told: later.told,
                 },
                 false => Later {
                     starts: 1,
                     last,
                     after: [after; 2],
+                    told: false,
                 },
             };
-            often.extend((later.starts == LATER_AFTER).then(|| (name.to_path_buf(), after)));
+            let tell = later.starts >= LATER_AFTER && !later.told;
+            often.extend(tell.then(|| (name.to_path_buf(), after)));
         }
         often
     }
@@ -1131,6 +1145,28 @@ mod tests {
             }
             row.end(100.0, 103.0, None);
             assert_eq!(row.told(&[("app.log", &[102.0], None)]), built(&[]));
+        }
+    }
+
+    /// The same line comes the same time after each start, and at first only
+    /// that is known. No advice is given about a file that is known for the
+    /// service's own right after, and one that each build writes long before
+    /// its end is told of.
+    #[test]
+    fn the_last_words_of_a_long_end_need_no_advice() {
+        for (ends, known) in [(1.8, true), (6.0, false)] {
+            let mut row = Row::default();
+            for start in 0..12 {
+                let from = f64::from(start) * 20.0;
+                row.start(from, from + 0.3);
+                row.end(from + 0.3, from + 1.9, None);
+                let told = row.told(&[("app.log", &[from + 1.9], None)]);
+                assert_eq!(told.0.is_empty(), known && start >= 8, "start {start}");
+                row.end(from + 0.3, from + 0.3 + ends, Some(from + 0.4 + ends));
+            }
+            let names: Vec<_> = row.later.iter().map(|(name, _)| name.clone()).collect();
+            let want: &[PathBuf] = if known { &[] } else { &[path("app.log")] };
+            assert_eq!(names, want, "an end of {ends} s");
         }
     }
 
