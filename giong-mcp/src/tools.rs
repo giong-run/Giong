@@ -8,6 +8,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use giong::observe::{self, Location, PollProfile, Snapshot, WorkerState};
@@ -432,6 +434,19 @@ pub(crate) async fn snapshots(state: &State) -> Vec<Result<Snapshot, String>> {
         .collect()
 }
 
+/// Keeps the files the overview is made of open: `giong::sandbox::seal` calls
+/// this, after which the process can open none.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_files() {
+    use giong::observe::{keep_file, read_file};
+    // And what `limits` reads, `/proc/self/stat` being kept by giong.
+    keep_file("/proc/uptime".as_ref());
+    limits::limits(&|file| {
+        keep_file(file);
+        read_file(file)
+    });
+}
+
 fn overview(state: &State) -> Value {
     state.sample_now();
     let now = Instant::now();
@@ -475,7 +490,15 @@ fn overview(state: &State) -> Value {
             target.workers()
         ));
     }
-    let process = proc::process();
+    let refused = Cell::new(false);
+    let read = |file: &Path| {
+        let text = observe::read_file(file);
+        if matches!(&text, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) && file.exists() {
+            refused.set(true);
+        }
+        text
+    };
+    let process = proc::process(&read);
     if let (Some(open), Some(limit)) = (process["open_fds"].as_u64(), process["fd_limit"].as_u64())
     {
         if limit > 0 && open * 10 >= limit * 8 {
@@ -485,7 +508,16 @@ fn overview(state: &State) -> Value {
             ));
         }
     }
-    let limits = limits::limits();
+    let limits = limits::limits(&read);
+    if refused.get() && giong::sandbox::cannot_open_files() {
+        warnings.push(
+            "some of the process's figures and limits are missing: after giong::sandbox::seal \
+             giong-mcp reads only the files it opened before. Start giong-mcp before the seal. If \
+             it was, the process had no file descriptors left then, or it is in another cgroup \
+             now"
+            .into(),
+        );
+    }
     if let (Some(max), Some(current)) = (limits.pids_max, limits.pids_current) {
         if current * 10 >= max * 8 {
             warnings.push(format!(
@@ -553,7 +585,7 @@ fn overview(state: &State) -> Value {
         "limits": limits::json(&limits),
         "runtime": {
             "workers": target.workers(),
-            "workers_from": limits::workers_from(target.workers(), &limits),
+            "workers_from": target.workers_from(),
             "shutting_down": target.is_shutdown(),
             "profiling": target.is_profiling(),
         },
