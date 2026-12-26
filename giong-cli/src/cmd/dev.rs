@@ -1723,13 +1723,13 @@ impl Dev {
                 }
             }
         }
-        let incremental = !self.release && build::ci_turned_incremental_off(&self.project.root);
-        let env: &[(&str, &str)] = if incremental {
-            &[("CARGO_INCREMENTAL", "1")]
-        } else {
-            &[]
-        };
         let root = &self.project.root;
+        let env = if self.release {
+            None
+        } else {
+            build::incremental_in_ci(root, build::FOR_DEV)
+        };
+        let env = env.as_slice();
         let ran = match watcher {
             None => build::run_with(root, "build", &cargo_args, env).map(Some),
             Some(w) => {
