@@ -303,6 +303,8 @@ fn case_none() {
                 assert_eq!(fd, -1);
                 assert_eq!(*libc::__errno_location(), libc::EPERM);
             }
+            assert_eq!(no_pair(libc::AF_UNIX, libc::SOCK_DGRAM), None);
+            assert_eq!(no_pair(libc::AF_TIPC, libc::SOCK_RDM), Some(libc::EPERM));
             round_trip(&a, &b).await;
             let (c, d) = connected_pair().await;
             round_trip(&d, &c).await;
@@ -314,6 +316,21 @@ fn case_none() {
             assert_eq!(state(&again, Layer::SelfProof), LayerState::Applied);
         })
         .unwrap();
+}
+
+/// The error of `socketpair(2)`; `None` when it made one, which is closed.
+fn no_pair(family: libc::c_int, ty: libc::c_int) -> Option<i32> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` has room for the two descriptors, which are closed.
+    unsafe {
+        if libc::socketpair(family, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) != 0 {
+            return Some(*libc::__errno_location());
+        }
+        for fd in fds {
+            libc::close(fd);
+        }
+    }
+    None
 }
 
 fn case_no_network() {
@@ -427,6 +444,8 @@ fn case_before_seal() {
 
 fn case_read_only_no_network() {
     let dir = std::env::temp_dir().join(format!("giong-seal-ro-{}", std::process::id()));
+    // Sealed, a run cannot clear up, and process numbers come round again.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"hello").unwrap();
     giong::Builder::new()
@@ -437,6 +456,9 @@ fn case_read_only_no_network() {
         )
         .block_on(async {
             let (a, b) = connected_pair().await;
+            // Another process's, such as the system's log.
+            let log = std::os::unix::net::UnixDatagram::bind(dir.join("log")).unwrap();
+            log.set_nonblocking(true).unwrap();
             giong::sandbox::before_seal(|| panic!("nothing needs to be read before"));
             let open = giong::observe::open_fds();
             let report = giong::sandbox::seal().await.unwrap();
@@ -458,6 +480,19 @@ fn case_read_only_no_network() {
             assert!(refused(&e), "{e}");
             let e = std::net::TcpStream::connect(a.local_addr().unwrap()).unwrap_err();
             assert!(refused(&e), "{e}");
+            // Nor by way of a pair: what a datagram socket of one sends goes
+            // to any address.
+            let sent = std::os::unix::net::UnixDatagram::pair()
+                .and_then(|(one, _)| one.send_to(b"out", dir.join("log")));
+            assert!(log.recv(&mut [0; 8]).is_err(), "a datagram got out");
+            assert!(refused(&sent.unwrap_err()));
+            assert_eq!(no_pair(libc::AF_UNIX, libc::SOCK_RAW), Some(libc::EPERM));
+            // One of streams leads nowhere else, and still works.
+            let (mut one, mut other) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::io::Write::write_all(&mut one, b"ping").unwrap();
+            let mut got = [0; 4];
+            std::io::Read::read_exact(&mut other, &mut got).unwrap();
+            assert_eq!(&got, b"ping");
         })
         .unwrap();
 }

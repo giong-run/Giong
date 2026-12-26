@@ -193,8 +193,10 @@ pub enum Network {
     /// No new socket after [`seal`]: no `socket`, `connect`, `bind` or
     /// `listen` (`EPERM`), nor a TCP bind or connect through io_uring
     /// (Landlock, `EACCES`). For a service whose connections all exist, or
-    /// arrive, by then. Datagrams sent from an existing UDP socket to a new
-    /// address are not refused.
+    /// arrive, by then. A pair of connected Unix streams can still be made
+    /// (`UnixStream::pair`), and leads nowhere else; one of datagram sockets
+    /// cannot. Datagrams sent from an existing UDP or Unix datagram socket to
+    /// a new address are not refused.
     None,
 }
 
@@ -487,7 +489,7 @@ fn keep_files(sandbox: &Sandbox) {
 /// Then the self-proof ([`Layer::SelfProof`]) tries what they forbid: by
 /// system call (running a program, a new ring, reading the process's
 /// memory, new namespaces, an open and a removal beyond [`FileAccess`], a
-/// socket beyond [`Network`]) and on every worker's ring, inline and with
+/// socket and a pair of sockets beyond [`Network`]) and on every worker's ring, inline and with
 /// `IOSQE_ASYNC` on io_uring's kernel workers (an open, a new socket). Each
 /// must fail with `EPERM` or `EACCES`. None of them can do harm when it is
 /// not refused: they name paths that do not exist and `/dev/null`.
