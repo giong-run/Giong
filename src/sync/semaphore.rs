@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use super::shim::{const_unless_loom, lock, AtomicUsize, Mutex, MutexGuard, Ordering};
 use super::wait::{self, List, Waiter, WakeList};
+use crate::observe::waits;
 
 // The state word: the number of free permits, shifted left by two, and two
 // flags.
@@ -50,6 +51,11 @@ impl Sem {
                 waiters: Mutex::new(List::new()),
             }
         }
+    }
+
+    /// What names this semaphore to the wait guard.
+    pub(crate) fn address(&self) -> *const () {
+        (self as *const Self).cast()
     }
 
     pub(crate) fn available_permits(&self) -> usize {
@@ -254,12 +260,26 @@ impl Sem {
     }
 
     /// Waits for `n` permits.
-    pub(crate) fn acquire(&self, n: usize) -> Acquire<'_> {
+    pub(crate) fn acquire(&self, n: usize) -> Acquire<'_, false> {
         Acquire {
             sem: self,
             node: Waiter::new(),
             need: n,
             queued: false,
+            watched: false,
+        }
+    }
+
+    /// [`acquire`](Self::acquire) for a lock that has just found `n` (not 0)
+    /// permits taken: it goes to the queue at once. `watched` if the lock
+    /// has [labelled](waits::label) the wait; the caller polls it next.
+    pub(crate) fn wait(&self, n: usize, watched: bool) -> Acquire<'_, true> {
+        Acquire {
+            sem: self,
+            node: Waiter::new(),
+            need: n,
+            queued: false,
+            watched,
         }
     }
 }
@@ -275,21 +295,36 @@ fn add_permits(state: usize, n: usize) -> usize {
 /// `Err` if the semaphore closed first. Dropped while queued, it leaves the
 /// queue; dropped after it was given its permits but before it saw them, it
 /// gives them back.
-pub(crate) struct Acquire<'a> {
+///
+/// `TRIED` when the caller has tried to take the permits itself
+/// ([`Sem::wait`]).
+pub(crate) struct Acquire<'a, const TRIED: bool> {
     sem: &'a Sem,
     node: Waiter,
     need: usize,
     /// The node was queued and has not been seen finished yet.
     queued: bool,
+    /// The wait guard hears of this wait: while `queued`, it is in the
+    /// guard's registry.
+    watched: bool,
 }
 
-impl Acquire<'_> {
+impl<const TRIED: bool> Acquire<'_, TRIED> {
     fn node_ptr(&self) -> NonNull<Waiter> {
         NonNull::from(&self.node)
     }
+
+    /// The node has left the queue for good, in the state `state`.
+    #[inline]
+    fn leave(&mut self, state: usize) {
+        self.queued = false;
+        if self.watched {
+            waits::left(self.node_ptr().as_ptr() as *const (), state == wait::DONE);
+        }
+    }
 }
 
-impl Future for Acquire<'_> {
+impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
     type Output = Result<(), AcquireError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -300,11 +335,11 @@ impl Future for Acquire<'_> {
         if this.queued {
             match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
-                    this.queued = false;
+                    this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
                 }
                 wait::CLOSED => {
-                    this.queued = false;
+                    this.leave(wait::CLOSED);
                     return Poll::Ready(Err(AcquireError(())));
                 }
                 _ => {}
@@ -312,34 +347,47 @@ impl Future for Acquire<'_> {
             let list = lock(&sem.waiters);
             // Finished between the load and the lock: the lock orders us
             // after the side that finished it.
-            match this.node.state.load(Ordering::Acquire) {
+            // `leave` comes after the lock: it may drop a waker of the task's,
+            // the last one, which may run arbitrary code.
+            let old = match this.node.state.load(Ordering::Acquire) {
                 wait::DONE => {
-                    this.queued = false;
+                    drop(list);
+                    this.leave(wait::DONE);
                     return Poll::Ready(Ok(()));
                 }
                 wait::CLOSED => {
-                    this.queued = false;
+                    drop(list);
+                    this.leave(wait::CLOSED);
                     return Poll::Ready(Err(AcquireError(())));
                 }
                 // SAFETY: still linked, and we hold the lock.
                 _ => unsafe { this.node.set_waker(cx.waker()) },
-            }
+            };
             drop(list);
+            if this.watched && (old.is_some() || TRIED) {
+                // SAFETY: this is the node's future, being polled.
+                unsafe {
+                    waits::polled(this.node_ptr().as_ptr() as *const (), old.is_some());
+                }
+            }
+            drop(old);
             return Poll::Pending;
         }
-        if this.need == 0 {
-            // Nothing to wait for, so no place in the queue to wait in
-            // (`acquire_many(0)` succeeds at once, unless closed).
-            return if sem.is_closed() {
-                Poll::Ready(Err(AcquireError(())))
-            } else {
-                Poll::Ready(Ok(()))
-            };
-        }
-        match sem.try_acquire(this.need) {
-            Ok(()) => return Poll::Ready(Ok(())),
-            Err(TryAcquireError::Closed) => return Poll::Ready(Err(AcquireError(()))),
-            Err(TryAcquireError::NoPermits) => {}
+        if !TRIED {
+            if this.need == 0 {
+                // Nothing to wait for, so no place in the queue to wait in
+                // (`acquire_many(0)` succeeds at once, unless closed).
+                return if sem.is_closed() {
+                    Poll::Ready(Err(AcquireError(())))
+                } else {
+                    Poll::Ready(Ok(()))
+                };
+            }
+            match sem.try_acquire(this.need) {
+                Ok(()) => return Poll::Ready(Ok(())),
+                Err(TryAcquireError::Closed) => return Poll::Ready(Err(AcquireError(()))),
+                Err(TryAcquireError::NoPermits) => {}
+            }
         }
         let mut list = lock(&sem.waiters);
         let need = this.need << SHIFT;
@@ -372,17 +420,25 @@ impl Future for Acquire<'_> {
         }
         this.queued = true;
         drop(list);
+        if !TRIED {
+            this.watched = waits::on();
+        }
+        if this.watched {
+            this.node.watch(sem.address(), TRIED, cx.waker());
+        }
         Poll::Pending
     }
 }
 
-impl Drop for Acquire<'_> {
+impl<const TRIED: bool> Drop for Acquire<'_, TRIED> {
     fn drop(&mut self) {
         if !self.queued {
             return;
         }
+        let state = self.node.state.load(Ordering::Acquire);
+        self.leave(state);
         let sem = self.sem;
-        if self.node.state.load(Ordering::Acquire) == wait::DONE {
+        if state == wait::DONE {
             // Given the permits, but the caller never saw them.
             sem.release(self.need);
             return;

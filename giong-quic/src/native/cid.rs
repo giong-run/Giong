@@ -81,9 +81,29 @@ pub fn owner(datagram: &[u8], me: Home) -> Option<Home> {
     (home != me).then_some(home)
 }
 
+/// Random bytes for connection IDs and the like, drawn from the system a
+/// kilobyte at a time: a connection takes five or six IDs as it is set up,
+/// and each would be a system call.
+#[derive(Default)]
+pub struct Entropy(Vec<u8>);
+
+impl Entropy {
+    /// The next `N` bytes (up to a kilobyte), given out once.
+    pub fn draw<const N: usize>(&mut self) -> [u8; N] {
+        if self.0.len() < N {
+            self.0.clear();
+            self.0.extend_from_slice(&super::random::<1024>());
+        }
+        let at = self.0.len() - N;
+        let bytes = self.0[at..].try_into().expect("as many as asked for");
+        self.0.truncate(at);
+        bytes
+    }
+}
+
 /// A connection ID of any length QUIC allows (0 to 20 bytes), held inline:
 /// copying one does not allocate.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConnectionId {
     len: u8,
     bytes: [u8; MAX],
@@ -113,6 +133,14 @@ impl ConnectionId {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// The ID's bytes and nothing else: a map looks one up for every datagram,
+/// and need not hash the room for the longest ID each time.
+impl std::hash::Hash for ConnectionId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write(self.as_slice());
     }
 }
 
@@ -146,6 +174,20 @@ impl<T> Default for Issued<T> {
 }
 
 impl<T: Copy> Issued<T> {
+    /// Forgets them all, and keeps the room they had.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Room for `n` more.
+    pub fn reserve(&mut self, n: usize) {
+        self.0.reserve(n);
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -231,6 +273,17 @@ mod tests {
         }
         assert_eq!(home_of(&[0; 7]), None);
         assert_eq!(home_of(&[0xc0, 0, 1, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn random_bytes_are_given_out_once() {
+        let mut entropy = Entropy::default();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..300 {
+            assert!(seen.insert(entropy.draw::<12>().to_vec()));
+            assert!(seen.insert(entropy.draw::<8>().to_vec()));
+        }
+        assert_ne!(entropy.draw::<1024>(), entropy.draw::<1024>());
     }
 
     #[test]

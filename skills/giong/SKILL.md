@@ -178,14 +178,16 @@ One project folder, one runner, on this machine, like `npm run dev`:
 3. After each edit, `giong dev wait --json` returns once the build of the files as they are
    now serves (exit 0), or with the error that stopped it (exit 1); then try it with `curl`
    on the printed address.
-4. `giong dev status --json` says whether it is building, serving or failed (`state`), its
-   `urls` and the last build's first error (`build.error`); `giong dev logs --lines 100` shows
-   the service's output and requests.
-5. `giong dev stop` when you are done. `--all` on `status` and `stop` covers every project
-   on this machine.
+4. `giong dev status --json` says whether it is building, serving or failed (`state`) and its
+   `urls`; when it failed, `failure` says why (`code`, the compiler's text or the service's last
+   lines in `detail`, `fix`). After a `500`, `recent_errors` has the cause, which the response
+   leaves out. `giong dev logs --lines 100` shows the service's output and requests.
+5. `giong dev stop` when you are done. `giong dev status --all` lists every project on this
+   machine.
 
 Do not run the service with `cargo run`, `cargo build --release`, Docker or a second
-terminal. One `giong dev` per project.
+terminal. One `giong dev` per checkout: in a git worktree, start its own on a free port
+(`giong dev --background --listen 127.0.0.1:PORT`) and leave the runners you did not start.
 
 ## Testing
 

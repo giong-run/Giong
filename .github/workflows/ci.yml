@@ -13,17 +13,17 @@ on:
   # pull_request run; prepare-release.yml starts CI on its branch this way.
   workflow_dispatch:
   # A push to main: main.yml runs these jobs for a commit that no run in the
-  # merge queue has tested.
+  # merge queue has tested, and in the night after a change to these workflows.
   workflow_call:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run of the push before it. A run
-# on main is never cancelled (each has a group of its own): in a cancelled run
-# `fallback` and `tsan` report a failure, as they must on a pull request, where
-# a skipped required check would count as passed, and main would look broken
-# when it is not.
+# A new push to a pull request cancels the run of the push before it, and waits until
+# every job of that run has ended. So no job may go on in a cancelled run: the jobs that
+# run although one before them failed say `!cancelled()`, not `always()`. What is skipped
+# that way passes nothing: the required check, the CI gate, goes by the run, which ends as
+# cancelled. A run on main is never cancelled (each has a group of its own).
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
@@ -61,14 +61,17 @@ jobs:
   # the merge queue runs the full set on main with the change merged before main moves:
   # nothing with code in it lands without every job.
   # If this job fails, every job that needs it is skipped and `all-checks` fails.
+  # A run dispatched on a branch waits here for its turn at the runners, an hour at most
+  # (Workflow v3.2), and so does main.yml's at night; a release's, dispatched by the bot or on its branch, does not.
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && 75 || 5 }}
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
       heavy: ${{ steps.plan.outputs.heavy }}
       rounds: ${{ steps.plan.outputs.rounds }}
       round_lists: ${{ steps.plan.outputs.round_lists }}
+      test_jobs: ${{ steps.plan.outputs.test_jobs }}
       tsan: ${{ steps.plan.outputs.tsan }}
       fallback: ${{ steps.plan.outputs.fallback }}
       verus: ${{ steps.plan.outputs.verus }}
@@ -80,6 +83,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+      - name: Wait until the merge queue has the runners it needs
+        if: >-
+          github.event_name == 'schedule'
+          || (github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]'
+          && !startsWith(github.ref_name, 'release/'))
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/ci-gate.py turn --run-id "$GITHUB_RUN_ID"
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -131,6 +142,9 @@ jobs:
       - run: |
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/test_burn_in.py
+      # A round with several test binaries at once names what fails and what hangs, in the
+      # words the CI gate reads (scripts/side-by-side.py).
+      - run: python3 scripts/test_side_by_side.py
       # How scripts/advisory-floors.py reads version requirements and RustSec ranges.
       - run: python3 scripts/test_advisory_floors.py
       # scripts/ci-watch.py ends a step that hangs and reports it, passes
@@ -248,21 +262,23 @@ jobs:
   test:
     name: test (round ${{ matrix.rounds }})
     needs: [plan, build]
-    # A required check that is skipped counts as passed, and a job is skipped
-    # when one it needs fails: this one always runs, and fails by itself. It is
-    # skipped on purpose only for a pull request that `plan` found to change no code.
-    if: always() && needs.plan.outputs.scope != 'docs'
+    # A job is skipped when one it needs fails, and `all-checks` accepts a skipped job on a
+    # pull request: this one runs then too, and fails by itself. It is skipped on purpose
+    # only for a change that `plan` found to hold no code. Not `always()`, which goes on, and
+    # keeps its runners, in a run that was cancelled.
+    if: ${{ !cancelled() && needs.plan.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        rounds: ${{ fromJSON(needs.plan.outputs.round_lists || '["1", "2 3", "4 5"]') }}
+        rounds: ${{ fromJSON(needs.plan.outputs.round_lists || '["1 2 3 4 5"]') }}
     env:
-      # Five rounds in the merge queue, spread over three jobs, and one on a pull request
-      # (job `plan`).
+      # Five rounds in the merge queue, with several test binaries at once, and one on a
+      # pull request, one binary after another (job `plan`).
       ROUNDS: ${{ needs.plan.outputs.rounds || 5 }}
       ROUND_LIST: ${{ matrix.rounds }}
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs || 4 }}
       # giong must choose io_uring by itself on the runner: if a runner kernel
       # ever refuses it, the run fails instead of quietly testing epoll only.
       GIONG_TEST_EXPECT_DRIVER: io_uring
@@ -371,6 +387,10 @@ jobs:
           # The weather `ports` needs a network namespace, which Ubuntu 24.04 keeps from
           # programs without a profile.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          # A connection that has ended keeps its port for a minute (TIME_WAIT), and the
+          # runs of tests that connect ended more of them in a minute than there are
+          # ports: every bind of port 0 failed then, whichever test asked.
+          sudo sysctl -q net.ipv4.tcp_max_tw_buckets=4096
           python3 scripts/burn-in.py --base HEAD^1 --seed "$GITHUB_RUN_ID"
 
   # HTTP/2 conformance: h2spec against giong-http's h2 example, over TLS
@@ -456,20 +476,26 @@ jobs:
           scripts/ci-net.sh fetch https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64 \
             c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 h3spec
           chmod +x h3spec
-      - run: cargo build --release -p giong-http --features http3 --example h3
+      # Once on each QUIC engine: quinn-proto's and giong's own.
+      - run: cargo build --release -p giong-http --features http3,giong-quic/unstable-native-quic --example h3
       # 0-RTT on, so h3spec's 0-RTT case runs too. A case h3spec cannot
       # run is reported "pending" with exit status 0: that fails the job,
       # the same as a failure, so no case goes quietly unchecked.
       - name: Run h3spec
         run: |
           set -o pipefail
-          GIONG_EARLY_DATA=1 target/release/examples/h3 127.0.0.1:8443 &
-          sleep 2
-          ./h3spec --no-validate --timeout 5000 127.0.0.1 8443 | tee h3spec.log
-          if grep -q pending h3spec.log; then
-            echo "::error::h3spec left a case pending (not run)"
-            exit 1
-          fi
+          port=8443
+          for engine in quinn native; do
+            echo "== $engine"
+            GIONG_QUIC_ENGINE=$engine GIONG_EARLY_DATA=1 target/release/examples/h3 127.0.0.1:$port &
+            sleep 2
+            ./h3spec --no-validate --timeout 5000 127.0.0.1 $port | tee h3spec.log
+            if grep -q pending h3spec.log; then
+              echo "::error::h3spec left a case pending (not run) on $engine"
+              exit 1
+            fi
+            port=$((port + 1))
+          done
 
   # `giong-gateway epp` against what it is deployed beside, not against
   # giong's own gRPC client and a stand-in API. Behind a real Envoy
@@ -525,10 +551,12 @@ jobs:
           scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/aioquic/bin/pip" install -q \
             --require-hashes --only-binary=:all: -r scripts/interop/requirements.txt
       - run: >
-          cargo build --release -p giong-http --features http3,client
+          cargo build --release -p giong-http --features http3,client,giong-quic/unstable-native-quic
           --example h3 --example h3_get
       - name: Run the interop checks
         run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome scripts/h3-interop.sh
+      - name: Run them on the native QUIC engine
+        run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome GIONG_QUIC_ENGINE=native scripts/h3-interop.sh
 
   # The database crates against the other server versions they support; the
   # jobs above use the runner's PostgreSQL 16, MySQL 8.0 and Ubuntu's Redis
@@ -633,9 +661,7 @@ jobs:
     # Every tier in the merge queue; the epoll tier alone on a pull request.
     if: needs.plan.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
-    # Five rounds in one job took 35 to 43 minutes on a usual runner and up to 47; since
-    # Workflow v3 three jobs share them, and this limit is for a runner that has to
-    # build for itself.
+    # For a runner that has to build for itself, which takes about half an hour.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -645,6 +671,7 @@ jobs:
     env:
       ROUNDS: ${{ needs.plan.outputs.rounds }}
       ROUND_LIST: ${{ matrix.rounds }}
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs }}
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
     steps:
@@ -700,11 +727,11 @@ jobs:
       # The locked-memory limit is lifted as in the test job.
       - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh fallback ${{ matrix.tier }}
 
-  # The required check: every tier above passed. It always runs, because a
-  # skipped required check counts as passed.
+  # Every tier above passed. It runs when one of them failed too: skipped, it would count
+  # as passed in `all-checks` on a pull request.
   fallback:
     needs: [plan, fallback-tiers]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -846,8 +873,8 @@ jobs:
   # and a well-behaved client mixed in must keep getting answers. One and four
   # workers, on epoll and on io_uring (scripts/slow-uploads.sh). Then in 48 MiB
   # under idle connections until it refuses them for low memory: it must not
-  # be OOM-killed, and must keep serving the ones it holds
-  # (scripts/idle-connections.sh).
+  # be OOM-killed, and must keep serving the ones it holds, also when its
+  # memory was lowered while it ran (scripts/idle-connections.sh).
   slow-uploads:
     needs: [plan, build]
     if: needs.plan.outputs.heavy == 'true'
@@ -948,10 +975,10 @@ jobs:
           if [ "${{ matrix.driver }}" = epoll ]; then export GIONG_DRIVER=epoll; fi
           ROUNDS=1 scripts/ci-watch.py --job-minutes 75 -- scripts/check.sh tsan "${{ matrix.part }}"
 
-  # The required check: every ThreadSanitizer job above passed.
+  # Every ThreadSanitizer job above passed.
   tsan:
     needs: [plan, tsan-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -985,10 +1012,10 @@ jobs:
           components: miri, rust-src
       - run: scripts/check.sh miri ${{ matrix.part }}
 
-  # The required check: every Miri part above passed.
+  # Every Miri part above passed.
   miri:
     needs: [plan, miri-runs]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1339,6 +1366,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # As in the `test` job: every runtime of the tests gets io_uring.
       - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && cargo test --all-features
+      # The tests of the public API again on the native engine.
+      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && GIONG_QUIC_ENGINE=native cargo test --all-features --tests
 
   # musl, the C library of Alpine and of static Linux binaries: what differs
   # from glibc is only seen by building for it (recvmmsg takes an unsigned
@@ -1351,7 +1380,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 21 to 27 minutes, by how fast the machine is (December 2026).
+    timeout-minutes: 45
     env:
       GIONG_PG_REQUIRED: "0"
       GIONG_MYSQL_REQUIRED: "0"
@@ -1379,7 +1409,7 @@ jobs:
       - run: >
           sudo prlimit --pid $$ --memlock=unlimited:unlimited &&
           GIONG_TEST_EXPECT_DRIVER=io_uring
-          scripts/ci-watch.py --job-minutes 30 --
+          scripts/ci-watch.py --job-minutes 45 --
           cargo test --workspace --all-features --target x86_64-unknown-linux-musl
       - name: List the test binaries
         run: |
@@ -1397,7 +1427,7 @@ jobs:
         run: scripts/ci-net.sh docker-mirror alpine:3.22
       - name: Run them in Alpine
         run: |
-          scripts/ci-watch.py --job-minutes 30 -- \
+          scripts/ci-watch.py --job-minutes 45 -- \
           docker run --rm -v "$PWD:$PWD" -w "$PWD" \
             -e GIONG_TEST_EXPECT_DRIVER=epoll alpine:3.22 sh -ec '
               for t in $(cat target/musl-test-binaries.txt); do
@@ -1409,12 +1439,92 @@ jobs:
   # syscall layer and its lock-free code under a weak memory model, where a
   # missing barrier shows that x86's stronger ordering hides; and aarch64's ABI
   # (an unsigned c_char, other struct layouts). The tests on io_uring and on
-  # epoll, two rounds each, with a build of their own (the `build` job's is
-  # x86_64; it takes about 15 minutes here, a round about 6), and
-  # ThreadSanitizer once on each driver: four jobs side by side. The merge
+  # epoll, two rounds each, on the build of the `arm64-build` jobs. The merge
   # queue only (Workflow v2.2, docs/WORKFLOW.md); a pull request that wants it
   # dispatches CI on its branch.
   arm64:
+    name: arm64 (${{ matrix.check }})
+    needs: [plan, arm64-build]
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [io_uring, epoll]
+    env:
+      # Two rounds, with several test binaries at once (scripts/side-by-side.py).
+      ROUNDS: 2
+      TEST_JOBS: ${{ needs.plan.outputs.test_jobs }}
+      GIONG_TEST_EXPECT_DRIVER: io_uring
+      GIONG_KTLS_REQUIRED: 1
+      GIONG_PGBOUNCER_REQUIRED: 1
+    steps:
+      # When the job began: scripts/ci-watch.py ends a long step before the
+      # job's time limit does and says what was still running (issue #911).
+      - run: echo "GIONG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - run: uname -r
+      # The release build of the `arm64-build` jobs. If it cannot be had (it is kept
+      # for a day, so a job run again later finds none), this job builds the
+      # test binaries itself, as scripts/shared-build.sh says in a warning.
+      - name: "net: fetch the release build"
+        id: fetch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        # A healthy download takes seconds; a stalled one used to eat the
+        # job's whole budget (18 minutes on 2026-12-04). Two short tries,
+        # then shared-build.sh builds here instead.
+        timeout-minutes: 4
+        with:
+          pattern: arm64-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
+      - name: "net: fetch the release build, second try"
+        id: fetch2
+        if: steps.fetch.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          pattern: arm64-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-build
+      # A try cut short may leave part of the archive behind: without a
+      # whole one, unpack finds none and cargo builds everything here.
+      - if: steps.fetch.outcome == 'failure' && steps.fetch2.outcome != 'success'
+        run: rm -rf "$RUNNER_TEMP/release-build"
+      - run: scripts/shared-build.sh unpack "$RUNNER_TEMP/release-build"
+      # As in `test`: Redis and PgBouncer from the cache of .deb files, the
+      # image's own PostgreSQL 16 and MySQL 8.0 (the arm64 image ships them
+      # too), the kernel's tls module.
+      - name: "net: install redis-server and pgbouncer, load tls"
+        uses: ./.github/actions/apt-install
+        with:
+          packages: redis-server pgbouncer gdb
+          stop-services: redis-server pgbouncer
+          modules: tls
+      # The images the `giong db` tests start (giong-cli/src/cmd/db.rs),
+      # pulled with retries through Docker Hub's mirror at mirror.gcr.io,
+      # Docker Hub itself after it (scripts/ci-net.sh docker-mirror).
+      - name: "net: pull the giong db images"
+        run: scripts/ci-net.sh docker-mirror postgres:17-alpine mysql:8.4 redis:7-alpine
+      # The locked-memory limit is lifted as in the test job.
+      - name: Tests (${{ matrix.check }})
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          suite=test
+          if [ "$CHECK" = epoll ]; then suite=epoll; fi
+          scripts/ci-watch.py --job-minutes 60 -- scripts/check.sh "$suite"
+
+  # What makes a build of its own on arm64: ThreadSanitizer once on each driver, and the
+  # constant-time check.
+  arm64-checks:
     name: arm64 (${{ matrix.check }})
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
@@ -1423,11 +1533,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A round of the tests a job: two jobs that each build cost runner time, but as one
-        # job of two rounds this was among the last of the whole run (37 minutes).
-        check: [io_uring 1, io_uring 2, epoll 1, epoll 2, tsan io_uring, tsan epoll, tsan flate, constant-time]
+        check: [tsan io_uring, tsan epoll, tsan flate, constant-time]
     env:
-      ROUNDS: 2
       GIONG_TEST_EXPECT_DRIVER: io_uring
       GIONG_KTLS_REQUIRED: 1
       GIONG_PGBOUNCER_REQUIRED: 1
@@ -1475,13 +1582,53 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           watch="scripts/ci-watch.py --job-minutes 60 --"
           case "$CHECK" in
-              "io_uring "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh test ;;
-              "epoll "*) ROUND_LIST="${CHECK#* }" $watch scripts/check.sh epoll ;;
               "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
               "tsan flate") ROUNDS=1 $watch scripts/check.sh tsan flate ;;
               constant-time) $watch scripts/ct.sh ;;
           esac
+
+  # The release build of the test binaries on arm64, once and in parts, as `build` makes it
+  # for x86_64: until Workflow v3.3 four jobs each made it whole, 25 of their 35 minutes.
+  arm64-build:
+    name: arm64-build (${{ matrix.part }})
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        part: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # The sources of the dependencies in memory. ring's build script names its files to
+      # cargo in the order the directory lists them, and cargo compares that list in order.
+      # A disk lists them in an order of its own, so every binary that uses ring would look
+      # out of date beside the libraries of another part: 5 to 13 minutes of linking again
+      # in every job below. tmpfs lists them as cargo unpacked them, the same everywhere.
+      - run: |
+          mkdir -p "$CARGO_HOME/registry/src"
+          sudo mount -t tmpfs -o "size=2g,mode=755,uid=$(id -u),gid=$(id -g)" tmpfs "$CARGO_HOME/registry/src"
+      # An artifact's name takes no slash: arm64-build-1 is part 1/4.
+      - id: pack
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          echo "number=${PART%/*}" >> "$GITHUB_OUTPUT"
+          scripts/shared-build.sh pack "$RUNNER_TEMP/arm64-build-${PART%/*}.tar.zst" "$PART"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-build-${{ steps.pack.outputs.number }}
+          path: ${{ runner.temp }}/arm64-build-${{ steps.pack.outputs.number }}.tar.zst
+          if-no-files-found: error
+          # Packed with zstd already.
+          compression-level: 0
+          retention-days: 1
+          # A run started again uploads it again.
+          overwrite: true
 
   # The macOS and Windows workflows, run from here outside pull requests (the
   # merge queue, a push to main that no queue run tested, a dispatch), so that
@@ -1510,8 +1657,8 @@ jobs:
   # left out may be skipped; `plan`, `lint` and `msrv` must pass in any case, and in a
   # merge group with code every job must.
   all-checks:
-    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64, macos, windows]
-    if: always()
+    needs: [plan, lint, msrv, default-features, build, test, burn-in, h2spec, h3spec, acme-pebble, h3-interop, epp-envoy, servers, fallback, docker, gvisor, slow-uploads, tsan, miri, loom, minimal-versions, kernels, semver, instr, constant-time, kani, verus, sim, quic, musl, arm64-build, arm64, arm64-checks, macos, windows]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # For the commit status below; the job checks nothing out.
@@ -1540,7 +1687,8 @@ jobs:
       # Prepare release dispatches on its release branch (release.py --dispatch-ci) never
       # got a gate. With the pull request's own runs (opened by the bot as well) in the same
       # case, 1.5.2's release pull request stayed blocked with every check green. Such a run
-      # posts the status itself, with this job's verdict.
+      # posts the status itself, with this job's verdict; a cancelled one, in which this job
+      # does not run, posts none, and its pull request stays blocked.
       - name: Gate a run that ci-gate.yml cannot see
         if: always() && github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]'
         env:

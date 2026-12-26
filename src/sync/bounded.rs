@@ -10,6 +10,7 @@ use std::task::{Poll, Waker};
 
 use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
 use super::shim::{Mutex, MutexGuard};
+use crate::observe::waits;
 
 struct State<T> {
     queue: VecDeque<T>,
@@ -17,41 +18,71 @@ struct State<T> {
     rx_waker: Option<Waker>,
     senders: usize,
     rx_alive: bool,
-    /// Senders waiting for room, oldest first, each with its waker in
-    /// `wakers`.
+    /// Senders waiting for room, oldest first, each with its place in
+    /// `places`. One that is no longer there, or not waiting, gave up: it is
+    /// skipped when it comes up.
     order: VecDeque<u64>,
-    wakers: HashMap<u64, Waker>,
-    /// Waiting senders that have been given a free slot but have not used it
-    /// yet. Their slots count as taken.
-    granted: Vec<u64>,
+    places: HashMap<u64, Place>,
+    /// Places that are `Waiting`, and places that are `Granted`.
+    waiting: usize,
+    granted: usize,
     next_id: u64,
+}
+
+/// A sender's place in the line for room.
+enum Place {
+    /// Waiting, with the waker to call when room comes.
+    Waiting(Waker),
+    /// Given a free slot it has not used yet; the slot counts as taken.
+    Granted,
 }
 
 impl<T> State<T> {
     /// Free slots that nobody has a claim on.
     fn room(&self) -> bool {
-        self.queue.len() + self.granted.len() < self.capacity
+        self.queue.len() + self.granted < self.capacity
     }
 
     /// Gives free slots to the senders that have waited longest. Returns the
     /// wakers to call once the lock is released.
     #[inline]
-    fn grant(&mut self, wake: &mut Vec<Waker>) {
+    fn grant(&mut self, wake: &mut Vec<Waker>, channel: *const ()) {
         // Nobody waiting, the common case: nothing to do, without a call.
-        if !self.order.is_empty() {
-            self.grant_waiting(wake);
+        if self.waiting != 0 {
+            self.grant_waiting(wake, channel);
         }
     }
 
-    fn grant_waiting(&mut self, wake: &mut Vec<Waker>) {
+    fn grant_waiting(&mut self, wake: &mut Vec<Waker>, channel: *const ()) {
         while self.room() {
             let Some(id) = self.order.pop_front() else {
                 return;
             };
-            if let Some(waker) = self.wakers.remove(&id) {
-                self.granted.push(id);
+            let Some(place) = self.places.get_mut(&id) else {
+                continue;
+            };
+            if let Place::Waiting(waker) = std::mem::replace(place, Place::Granted) {
+                self.waiting -= 1;
+                self.granted += 1;
+                if waits::on() {
+                    waits::send_granted(channel, id);
+                }
                 wake.push(waker);
             }
+        }
+    }
+
+    /// Keeps `order` from filling up with sends that gave up, which only a
+    /// grant would otherwise pop, at an amortised constant cost: a search
+    /// for each one that leaves would hold the lock for as long as the line
+    /// is, and a crowd of them for the square of that.
+    fn drop_stale(&mut self) {
+        if self.waiting == 0 {
+            // Granted places have left the line.
+            self.order.clear();
+        } else if self.order.len() > 2 * self.waiting + 32 {
+            let places = &self.places;
+            self.order.retain(|id| places.contains_key(id));
         }
     }
 }
@@ -65,6 +96,11 @@ struct Shared<T> {
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What names this channel to the wait guard.
+    fn address(&self) -> *const () {
+        (self as *const Self).cast()
     }
 }
 
@@ -124,8 +160,9 @@ pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
             senders: 1,
             rx_alive: true,
             order: VecDeque::new(),
-            wakers: HashMap::new(),
-            granted: Vec::new(),
+            places: HashMap::new(),
+            waiting: 0,
+            granted: 0,
             next_id: 0,
         }),
         armed: Armed::new(),
@@ -201,20 +238,29 @@ struct Waiting<'a, T> {
 impl<T> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         let Some(id) = self.id else { return };
-        let mut wake = Vec::new();
-        {
-            let mut state = self.shared.lock();
-            if state.wakers.remove(&id).is_some() {
-                // Still in line: leave it.
-                if let Some(i) = state.order.iter().position(|&o| o == id) {
-                    state.order.remove(i);
-                }
-            } else if let Some(i) = state.granted.iter().position(|&g| g == id) {
-                // Granted a slot it will not use: pass it on.
-                state.granted.swap_remove(i);
-                state.grant(&mut wake);
-            }
+        if waits::on() {
+            waits::send_left(self.shared.address(), id);
         }
+        let mut wake = Vec::new();
+        // Its waker, if it was still in line, goes after the lock.
+        let _place = {
+            let mut state = self.shared.lock();
+            let place = state.places.remove(&id);
+            match place {
+                Some(Place::Waiting(_)) => {
+                    state.waiting -= 1;
+                    state.drop_stale();
+                }
+                Some(Place::Granted) => {
+                    // Granted a slot it will not use: pass it on.
+                    state.granted -= 1;
+                    state.grant(&mut wake, self.shared.address());
+                }
+                // The receiver went, and the line with it.
+                None => {}
+            }
+            place
+        };
         wake_all(wake);
     }
 }
@@ -236,6 +282,8 @@ impl<T> Sender<T> {
             id: None,
         };
         let waker = poll_fn(|cx| {
+            // Declared first, so dropped after the lock.
+            let _old;
             let mut state = self.shared.lock();
             if !state.rx_alive {
                 let value = value.take().expect("polled after completion");
@@ -243,13 +291,17 @@ impl<T> Sender<T> {
             }
             let admitted = match waiting.id {
                 // First poll: go ahead only if nobody is waiting already.
-                None => state.order.is_empty() && state.room(),
-                Some(id) => match state.granted.iter().position(|&g| g == id) {
-                    Some(i) => {
-                        state.granted.swap_remove(i);
+                None => state.waiting == 0 && state.room(),
+                Some(id) => match state.places.get(&id) {
+                    Some(Place::Granted) => {
+                        state.places.remove(&id);
+                        state.granted -= 1;
+                        if waits::on() {
+                            waits::send_left(self.shared.address(), id);
+                        }
                         true
                     }
-                    None => false,
+                    _ => false,
                 },
             };
             if admitted {
@@ -270,13 +322,22 @@ impl<T> Sender<T> {
                 let id = state.next_id;
                 state.next_id += 1;
                 state.order.push_back(id);
+                if waits::on() {
+                    waits::send_queued(self.shared.address(), id);
+                }
                 id
             });
-            match state.wakers.get_mut(&id) {
-                Some(w) if w.will_wake(cx.waker()) => {}
-                Some(w) => *w = cx.waker().clone(),
+            match state.places.get_mut(&id) {
+                Some(Place::Waiting(w)) if w.will_wake(cx.waker()) => {}
+                Some(place) => {
+                    _old = std::mem::replace(place, Place::Waiting(cx.waker().clone()));
+                    if waits::on() {
+                        waits::send_moved(self.shared.address(), id);
+                    }
+                }
                 None => {
-                    state.wakers.insert(id, cx.waker().clone());
+                    state.waiting += 1;
+                    state.places.insert(id, Place::Waiting(cx.waker().clone()));
                 }
             }
             Poll::Pending
@@ -296,7 +357,7 @@ impl<T> Sender<T> {
             if !state.rx_alive {
                 return Err(TrySendError::Closed(value));
             }
-            if !state.order.is_empty() || !state.room() {
+            if state.waiting != 0 || !state.room() {
                 return Err(TrySendError::Full(value));
             }
             state.queue.push_back(value);
@@ -367,6 +428,8 @@ impl<T> Receiver<T> {
             if self.shared.armed.still(&self.stored, cx.waker()) {
                 return Poll::Pending;
             }
+            // Declared first, so dropped after the lock.
+            let _old;
             let mut state = self.shared.lock();
             if !state.queue.is_empty() {
                 // A value that is ready at once counts against the task's
@@ -375,11 +438,11 @@ impl<T> Receiver<T> {
                     return Poll::Pending;
                 }
                 let value = state.queue.pop_front();
-                state.grant(&mut wake);
+                state.grant(&mut wake, self.shared.address());
                 // The last value: store the waker already, so that the next
                 // receive can wait without the lock.
                 if state.queue.is_empty() && state.senders > 0 {
-                    arm(
+                    _old = arm(
                         &mut state.rx_waker,
                         &self.shared.armed,
                         &mut self.stored,
@@ -391,7 +454,7 @@ impl<T> Receiver<T> {
             if state.senders == 0 {
                 return Poll::Ready(None);
             }
-            arm(
+            _old = arm(
                 &mut state.rx_waker,
                 &self.shared.armed,
                 &mut self.stored,
@@ -414,7 +477,7 @@ impl<T> Receiver<T> {
             let mut state = self.shared.lock();
             match state.queue.pop_front() {
                 Some(value) => {
-                    state.grant(&mut wake);
+                    state.grant(&mut wake, self.shared.address());
                     Ok(value)
                 }
                 None if state.senders == 0 => Err(TryRecvError::Closed),
@@ -438,16 +501,32 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let (leftover, wake) = {
+        let (rx_waker, leftover, wake) = {
             let mut state = self.shared.lock();
             state.rx_alive = false;
-            state.rx_waker = None;
+            let rx_waker = state.rx_waker.take();
+            if waits::on() {
+                // Their waits are over: they fail once they are polled.
+                for &id in state.places.keys() {
+                    waits::send_left(self.shared.address(), id);
+                }
+            }
             state.order.clear();
-            let wake: Vec<Waker> = state.wakers.drain().map(|(_, w)| w).collect();
-            (std::mem::take(&mut state.queue), wake)
+            state.waiting = 0;
+            state.granted = 0;
+            let wake: Vec<Waker> = state
+                .places
+                .drain()
+                .filter_map(|(_, place)| match place {
+                    Place::Waiting(waker) => Some(waker),
+                    Place::Granted => None,
+                })
+                .collect();
+            (rx_waker, std::mem::take(&mut state.queue), wake)
         };
         // Outside the lock: destructors may send on this channel, and the
         // waiting senders find the channel closed and get their values back.
+        drop(rx_waker);
         drop(leftover);
         wake_all(wake);
     }
@@ -466,5 +545,118 @@ impl<T> fmt::Debug for Receiver<T> {
         f.debug_struct("Receiver")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Context;
+
+    type Sending<'a> = Pin<Box<dyn Future<Output = Result<(), SendError<usize>>> + 'a>>;
+
+    /// `n` sends waiting in line behind a full channel of one.
+    fn line(tx: &Sender<usize>, n: usize) -> Vec<Sending<'_>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        (0..n)
+            .map(|i| {
+                let mut send: Sending<'_> = Box::pin(tx.send(i));
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                send
+            })
+            .collect()
+    }
+
+    /// Sends that give up leave the line within a constant factor of those
+    /// still in it, whoever leaves, and the others keep their order.
+    #[test]
+    fn sends_that_give_up_leave_no_trail_and_no_hole() {
+        let (tx, mut rx) = bounded::<usize>(1);
+        tx.try_send(usize::MAX).unwrap();
+        for _ in 0..1_000 {
+            drop(line(&tx, 1));
+        }
+        assert_eq!(tx.shared.lock().order.len(), 0);
+
+        let mut sends: Vec<_> = line(&tx, 1_000).into_iter().map(Some).collect();
+        // Every tenth stays; the rest leaves from the back.
+        for i in (0..1_000).rev().filter(|i| i % 10 != 0) {
+            sends[i] = None;
+            let state = tx.shared.lock();
+            assert_eq!(state.places.len(), state.waiting);
+            assert!(state.order.len() <= 2 * state.waiting + 32);
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(rx.try_recv(), Ok(usize::MAX));
+        for i in (0..1_000).step_by(10) {
+            // The slot is this sender's: nobody else gets in.
+            assert!(tx.try_send(0).is_err());
+            if i % 100 == 50 {
+                // Gives up the slot it was granted: the next one's.
+                sends[i] = None;
+                continue;
+            }
+            let mut send = sends[i].take().unwrap();
+            assert!(send.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rx.try_recv(), Ok(i));
+        }
+        let state = tx.shared.lock();
+        assert_eq!((state.waiting, state.granted), (0, 0));
+        assert_eq!((state.places.len(), state.order.len()), (0, 0));
+    }
+
+    /// The CPU time of this thread, which a pause of the machine is not in.
+    #[cfg(all(unix, not(miri)))]
+    fn cpu_time() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: writes the timespec it is given.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
+    /// Giving up in line, and using a granted slot, cost the same however
+    /// long the line is: sixteen times the senders cost sixteen times the
+    /// work, not 256 times.
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    fn a_long_line_costs_no_search() {
+        // The least of a few tries: the least disturbed one.
+        let cost = |n: usize| {
+            (0..5)
+                .map(|_| {
+                    let (tx, mut rx) = bounded::<usize>(n);
+                    for i in 0..n {
+                        tx.try_send(i).unwrap();
+                    }
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let mut sends = line(&tx, 2 * n);
+                    let start = cpu_time();
+                    // The newer half gives up, the newest first.
+                    while sends.len() > n {
+                        sends.pop();
+                    }
+                    // The older half is granted its slots all at once.
+                    while rx.try_recv().is_ok() {}
+                    for send in sends.iter_mut().rev() {
+                        assert!(send.as_mut().poll(&mut cx).is_ready());
+                    }
+                    cpu_time() - start
+                })
+                .min()
+                .unwrap()
+        };
+        let (short, long) = (cost(1_000), cost(16_000));
+        // Two ticks more: where the clock counts in steps of 10 ms (gVisor),
+        // both may have taken no time at all.
+        let ticks = std::time::Duration::from_millis(20);
+        assert!(
+            long < short * 64 + ticks,
+            "1,000 senders: {short:?}, 16,000: {long:?}"
+        );
     }
 }

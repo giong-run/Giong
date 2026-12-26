@@ -2,7 +2,9 @@
 # Verification beyond a plain `cargo test`.
 #
 #   scripts/check.sh test       release tests, repeated (default 5 rounds;
-#                               the doctests in the first round only)
+#                               the doctests in the first round only), then
+#                               those of QUIC and HTTP/3 on the native QUIC
+#                               engine (so do `fallback` and `epoll`)
 #   scripts/check.sh fallback   the same tests on the io_uring of older kernels:
 #                               without the optional io_uring features
 #                               (GIONG_IO_URING_OFF=all, as on 6.1 to 6.11), then
@@ -50,8 +52,10 @@
 #                               then checks for leaked descriptors, memory and
 #                               driver state (tests/soak.rs); then the same over
 #                               TLS, with kernel TLS where the tls module is
-#                               loaded (giong-tls/tests/soak.rs). `soak runtime`
-#                               or `soak tls` runs one of the two
+#                               loaded (giong-tls/tests/soak.rs); then HTTP/3,
+#                               half of the time on each QUIC engine
+#                               (giong-http/tests/h3_soak.rs). `soak runtime`,
+#                               `soak tls` or `soak h3` runs one of the three
 #   scripts/check.sh miri       the unit tests and the tests Miri can run, on the
 #                               epoll driver, under Miri, which checks the unsafe
 #                               code against Rust's memory and aliasing rules
@@ -76,12 +80,15 @@
 # ROUNDS=n changes how often each test binary is repeated (see round_targets);
 # ROUND_LIST="2 3" runs only those of the n, so that CI spreads the rounds of
 # one suite over jobs side by side.
+# TEST_JOBS=n runs n test binaries at once in `test`, `fallback` and `epoll`
+# (scripts/side-by-side.py); 1, as `cargo test` does it, is the default.
 # GIONG_TEST_EXPECT_DRIVER=io_uring (as CI sets it) makes the tests fail where
 # giong would not choose io_uring by itself, instead of testing epoll only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROUNDS="${ROUNDS:-5}"
 ROUND_LIST="${ROUND_LIST:-$(seq -s ' ' 1 "$ROUNDS")}"
+TEST_JOBS="${TEST_JOBS:-1}"
 
 # What round `$1` runs beside `cargo test`'s other arguments: every target in
 # the first round, the test targets only (`--tests`: the libraries' and
@@ -96,15 +103,49 @@ round_targets() {
     fi
 }
 
+# The same round with TEST_JOBS test binaries running at once. In the first round also
+# what `cargo test` does beside running them: it builds the examples and runs the doc
+# tests, which rustdoc runs side by side already.
+side_by_side() {
+    local all=(--release --quiet --workspace --all-features)
+    if [ "$1" -eq 1 ]; then
+        cargo test "${all[@]}" --no-run
+    fi
+    python3 scripts/side-by-side.py --jobs "$TEST_JOBS" -- "${all[@]}" --tests
+    if [ "$1" -eq 1 ]; then
+        cargo test "${all[@]}" --doc
+    fi
+}
+
 repeat_tests() {
     local label="$1"
     for round in $ROUND_LIST; do
         # With the time: in a log cut short, it tells a round that hangs from
         # rounds that are slow.
         echo "== $label: round $round/$ROUNDS ($(date -u +%H:%M:%S) UTC)"
+        if [ "$TEST_JOBS" -gt 1 ]; then
+            side_by_side "$round"
+            continue
+        fi
         # shellcheck disable=SC2046 # an empty word list or one flag
         cargo test --release --quiet --workspace --all-features $(round_targets "$round")
     done
+    native_quic "$label"
+}
+
+# QUIC and HTTP/3 once more on giong's own QUIC engine: the tests of the
+# public API, which run on quinn-proto otherwise. An engine the build does not
+# have is refused (giong-quic/src/engine.rs), so none of this can run on the
+# other one unseen. `--workspace` for the features, so that nothing is built
+# again.
+native_quic() {
+    echo "== $1, the native QUIC engine ($(date -u +%H:%M:%S) UTC)"
+    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features \
+        --test parity --test route --test 'h3*'
+    # The HTTP/3 server's and client's own tests are in the library.
+    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features --lib h3
+    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features \
+        --test echo --test attacks -- --skip h1:: --skip h2:: --skip files::
 }
 
 run_test() {
@@ -251,7 +292,7 @@ run_loom() {
 }
 
 run_soak() {
-    # One after the other, each for SOAK_SECS: both use every core.
+    # One after the other, each for SOAK_SECS: the first two use every core.
     local which="$1"
     if [ "$which" = all ] || [ "$which" = runtime ]; then
         echo "== soak for ${SOAK_SECS:-300} s"
@@ -260,6 +301,14 @@ run_soak() {
     if [ "$which" = all ] || [ "$which" = tls ]; then
         echo "== TLS soak for ${SOAK_SECS:-300} s"
         GIONG_SOAK_SECS="${SOAK_SECS:-300}" cargo test --release --quiet -p giong-tls --all-features --test soak -- --ignored --nocapture
+    fi
+    if [ "$which" = all ] || [ "$which" = h3 ]; then
+        for engine in "" native; do
+            echo "== HTTP/3 soak on ${engine:-the default} QUIC engine for $((${SOAK_SECS:-300} / 2)) s"
+            GIONG_QUIC_ENGINE="$engine" GIONG_SOAK_SECS="$((${SOAK_SECS:-300} / 2))" \
+                cargo test --release --quiet -p giong-http --all-features --features giong-quic/unstable-native-quic \
+                --test h3_soak -- --ignored --nocapture
+        done
     fi
 }
 
@@ -298,7 +347,7 @@ miri_lib() {
 # SO_REUSEPORT or Unix sockets, so the network tests stay out, except for the
 # file test in cancel.rs.
 miri_tests() {
-    local files=(fs executor channels sync_wait observe time multi task) file
+    local files=(fs executor channels sync_wait waits observe time multi task) file
     for file in "${files[@]}"; do
         echo "== Miri: tests/$file.rs"
         cargo +nightly miri test --quiet --test "$file"

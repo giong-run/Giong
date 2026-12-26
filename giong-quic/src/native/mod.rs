@@ -41,5 +41,21 @@ pub mod token;
 pub mod varint;
 pub(crate) mod waiting;
 
+/// Random bytes of the system's, for connection IDs, tokens and the like.
+fn random<const N: usize>() -> [u8; N] {
+    use ring::rand::SecureRandom;
+    let mut b = [0; N];
+    #[cfg(all(test, feature = "unstable-native-quic"))]
+    if torture::seeded(&mut b) {
+        return b;
+    }
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("the system's random source");
+    b
+}
+
 #[cfg(all(test, feature = "unstable-native-quic"))]
 mod interop;
+#[cfg(all(test, feature = "unstable-native-quic"))]
+mod torture;

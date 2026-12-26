@@ -41,7 +41,8 @@ pub(crate) struct Links {
     linked: bool,
     pub(crate) waker: Option<Waker>,
     /// What the node waits for: permits for a semaphore, the generation of
-    /// `notify_waiters` it was queued in for a `Notify`.
+    /// `notify_waiters` it was queued in for a `Notify`, the position of the
+    /// next value for a broadcast channel (its low bits, on 32 bits).
     pub(crate) tag: usize,
 }
 
@@ -85,17 +86,42 @@ impl Waiter {
         self.links.with_mut(|l| unsafe { &mut *l })
     }
 
-    /// Stores `waker` in the node, cloning it only when it changed.
+    /// Tells the wait guard that this node was queued on the semaphore at
+    /// `sem`, by a wait its lock has just labelled if `labelled`. Its future
+    /// calls `waits::left` before it goes.
+    #[cold]
+    pub(crate) fn watch(&self, sem: *const (), labelled: bool, waker: &Waker) {
+        if let Some(state) = super::shim::plain(&self.state) {
+            // SAFETY: the node is pinned in its future, which calls `left`
+            // when it is served or dropped; a leaked one keeps its memory.
+            // Whenever it is polled it borrows the lock that the label names.
+            unsafe {
+                crate::observe::waits::queued(
+                    (self as *const Self).cast(),
+                    state,
+                    sem,
+                    labelled,
+                    waker,
+                )
+            };
+        }
+    }
+
+    /// Stores `waker` in the node, cloning it only when it changed. Returns
+    /// the one it replaces, which another task polled the future with, to be
+    /// dropped after the lock is released: dropping the last waker of a task
+    /// may run arbitrary code.
     ///
     /// # Safety
     ///
     /// As for [`links`](Self::links).
-    pub(crate) unsafe fn set_waker(&self, waker: &Waker) {
+    #[must_use]
+    pub(crate) unsafe fn set_waker(&self, waker: &Waker) -> Option<Waker> {
         // SAFETY: the caller's promise.
         let links = unsafe { self.links() };
         match &links.waker {
-            Some(w) if w.will_wake(waker) => {}
-            _ => links.waker = Some(waker.clone()),
+            Some(w) if w.will_wake(waker) => None,
+            _ => links.waker.replace(waker.clone()),
         }
     }
 }

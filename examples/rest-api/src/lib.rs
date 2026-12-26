@@ -88,6 +88,8 @@ mod markdown {
     mod giong_http {}
     #[doc = include_str!("../../../giong-mcp/README.md")]
     mod giong_mcp {}
+    #[doc = include_str!("../../../giong-mcp-server/README.md")]
+    mod giong_mcp_server {}
     #[doc = include_str!("../../../giong-mysql/README.md")]
     mod giong_mysql {}
     #[doc = include_str!("../../../giong-postgres/README.md")]

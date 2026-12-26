@@ -139,6 +139,12 @@ pub fn forget_made() {
     MADE.with_borrow_mut(Vec::clear);
 }
 
+/// How many secrets wait.
+#[cfg(test)]
+pub fn made() -> usize {
+    MADE.with_borrow(Vec::len)
+}
+
 fn address<T: ?Sized>(key: &T) -> usize {
     (key as *const T).cast::<()>() as usize
 }
@@ -150,18 +156,18 @@ struct Packet {
 }
 
 impl Suite {
-    fn packet(&'static self, key: &[u8], iv: Iv) -> Box<Packet> {
+    fn packet(&'static self, key: &[u8], iv: Iv) -> Packet {
         let key = aead::UnboundKey::new(self.packet, key).expect("a key of the suite's length");
-        Box::new(Packet {
+        Packet {
             key: aead::LessSafeKey::new(key),
             iv,
             suite: self,
-        })
+        }
     }
 
-    fn header(&'static self, key: &[u8]) -> Box<Header> {
+    fn header(&'static self, key: &[u8]) -> Header {
         let key = aead::quic::HeaderProtectionKey::new(self.header, key);
-        Box::new(Header(key.expect("a key of the suite's length")))
+        Header(key.expect("a key of the suite's length"))
     }
 }
 
@@ -169,13 +175,13 @@ impl quic::Algorithm for &'static Suite {
     fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn PacketKey> {
         let raw = Secret::of(key.as_ref());
         let raw_iv = Secret::of(iv.as_ref());
-        let made = self.packet(key.as_ref(), iv);
+        let made = Box::new(self.packet(key.as_ref(), iv));
         leave(Made::Packet(address(&*made), raw, raw_iv));
         made
     }
 
     fn header_protection_key(&self, key: AeadKey) -> Box<dyn HeaderProtectionKey> {
-        let made = self.header(key.as_ref());
+        let made = Box::new(self.header(key.as_ref()));
         leave(Made::Header(address(&*made), Secret::of(key.as_ref())));
         made
     }
@@ -312,7 +318,8 @@ impl HeaderProtectionKey for Header {
 struct RawPacket(Secret<MAX_KEY>, Secret<IV>);
 
 /// What a connection's 1-RTT keys were made of, and those of the next key
-/// phase.
+/// phase, once there are any.
+#[derive(Clone)]
 pub struct Raw {
     suite: &'static Suite,
     local: RawPacket,
@@ -359,9 +366,12 @@ impl Raw {
         Some(Box::new(raw))
     }
 
-    /// The next key phase's keys were just made.
-    pub fn set_next(&mut self, keys: &PacketKeySet) {
-        self.next = raw_packet(&*keys.local).zip(raw_packet(&*keys.remote));
+    /// The next key phase's keys were just made: `raw`, if they are to be
+    /// made again, has what of.
+    pub fn next_made(raw: Option<&mut Raw>, keys: &PacketKeySet) {
+        if let Some(raw) = raw {
+            raw.next = raw_packet(&*keys.local).zip(raw_packet(&*keys.remote));
+        }
         forget_made();
     }
 
@@ -373,57 +383,59 @@ impl Raw {
         }
     }
 
-    /// Whether every key can be made again.
-    pub fn is_whole(&self) -> bool {
+    /// Whether it says what the next key phase's keys were made of.
+    pub fn has_next(&self) -> bool {
         self.next.is_some()
     }
 
-    /// The keys, made again: those in use, and the next phase's.
-    pub fn keys(&self) -> (Keys, PacketKeySet) {
+    /// The keys, made again: those in use, and the next phase's if they were
+    /// made.
+    pub fn keys(self) -> Again {
         let len = self.suite.packet.key_len();
-        let packet = |p: &RawPacket| -> Box<dyn PacketKey> {
-            self.suite.packet(&p.0 .0[..len], Iv::from(p.1 .0))
-        };
-        let direction = |p: &RawPacket, h: &Secret<MAX_KEY>| DirectionalKeys {
-            header: self.suite.header(&h.0[..len]),
-            packet: packet(p),
-        };
-        let (local, remote) = self.next.as_ref().expect("whole");
-        (
-            Keys {
-                local: direction(&self.local, &self.local_header),
-                remote: direction(&self.remote, &self.remote_header),
-            },
-            PacketKeySet {
-                local: packet(local),
-                remote: packet(remote),
-            },
-        )
+        let packet = |p: &RawPacket| self.suite.packet(&p.0 .0[..len], Iv::from(p.1 .0));
+        let header = |h: &Secret<MAX_KEY>| self.suite.header(&h.0[..len]);
+        let next = self.next.as_ref().map(|(l, r)| (packet(l), packet(r)));
+        Again {
+            local: (header(&self.local_header), packet(&self.local)),
+            remote: (header(&self.remote_header), packet(&self.remote)),
+            next,
+            raw: self,
+        }
     }
 
     /// The secrets, one after the other, for [`Raw::from_bytes`].
     pub fn to_bytes(&self, out: &mut Vec<u8>) {
         let len = self.suite.packet.key_len();
-        let (next_local, next_remote) = self.next.as_ref().expect("whole");
-        for p in [&self.local, &self.remote, next_local, next_remote] {
-            out.extend_from_slice(&p.0 .0[..len]);
-            out.extend_from_slice(&p.1 .0);
-        }
+        let packets = |of: [&RawPacket; 2], out: &mut Vec<u8>| {
+            for p in of {
+                out.extend_from_slice(&p.0 .0[..len]);
+                out.extend_from_slice(&p.1 .0);
+            }
+        };
+        packets([&self.local, &self.remote], out);
         for h in [&self.local_header, &self.remote_header] {
             out.extend_from_slice(&h.0[..len]);
         }
+        if let Some((local, remote)) = &self.next {
+            packets([local, remote], out);
+        }
     }
+
+    /// The most bytes [`Raw::to_bytes`] writes.
+    pub const MOST: usize = 6 * MAX_KEY + 4 * IV;
 
     pub fn suite(&self) -> &'static Suite {
         self.suite
     }
 
-    /// The bytes [`Raw::to_bytes`] writes for a suite.
-    pub fn bytes_len(suite: &'static Suite) -> usize {
-        6 * suite.packet.key_len() + 4 * IV
+    /// The bytes [`Raw::to_bytes`] writes for a suite, with or without the
+    /// next key phase.
+    pub fn bytes_len(suite: &'static Suite, next: bool) -> usize {
+        let packets = if next { 4 } else { 2 };
+        (2 + packets) * suite.packet.key_len() + packets * IV
     }
 
-    pub fn from_bytes(suite: &'static Suite, bytes: &[u8]) -> Box<Raw> {
+    pub fn from_bytes(suite: &'static Suite, next: bool, bytes: &[u8]) -> Raw {
         let len = suite.packet.key_len();
         let mut rest = bytes;
         let mut take = |n: usize| {
@@ -431,17 +443,96 @@ impl Raw {
             rest = b;
             a
         };
-        let mut packet = || RawPacket(Secret::of(take(len)), Secret::of(take(IV)));
-        let (local, remote) = (packet(), packet());
-        let next = Some((packet(), packet()));
-        Box::new(Raw {
+        fn packet<'a>(len: usize, take: &mut impl FnMut(usize) -> &'a [u8]) -> RawPacket {
+            RawPacket(Secret::of(take(len)), Secret::of(take(IV)))
+        }
+        let (local, remote) = (packet(len, &mut take), packet(len, &mut take));
+        let (local_header, remote_header) = (Secret::of(take(len)), Secret::of(take(len)));
+        let next = next.then(|| (packet(len, &mut take), packet(len, &mut take)));
+        Raw {
             suite,
             local,
             remote,
             next,
-            local_header: Secret::of(take(len)),
-            remote_header: Secret::of(take(len)),
-        })
+            local_header,
+            remote_header,
+        }
+    }
+}
+
+/// A connection's 1-RTT keys made again after a rest ([`Raw::keys`]), and
+/// those of the next key phase, with what they were made of: 3 KB in one
+/// block, not in the seven that rustls has for them, so that it can go from
+/// one connection to the next ([`giong::shelf::Spares`]).
+pub struct Again {
+    local: (Header, Packet),
+    remote: (Header, Packet),
+    next: Option<(Packet, Packet)>,
+    raw: Raw,
+}
+
+impl Again {
+    /// The keys apart, as they were before the first rest, for a key update.
+    pub fn apart(self: Box<Self>) -> (Keys, Option<PacketKeySet>, Box<Raw>) {
+        // A copy, so that what was here is wiped.
+        let raw = Box::new(self.raw.clone());
+        let direction = |(header, packet)| DirectionalKeys {
+            header: Box::new(header),
+            packet: Box::new(packet),
+        };
+        let keys = Keys {
+            local: direction(self.local),
+            remote: direction(self.remote),
+        };
+        let next = self.next.map(|(local, remote)| PacketKeySet {
+            local: Box::new(local),
+            remote: Box::new(remote),
+        });
+        (keys, next, raw)
+    }
+
+    pub fn raw(&self) -> &Raw {
+        &self.raw
+    }
+
+    pub fn raw_mut(&mut self) -> &mut Raw {
+        &mut self.raw
+    }
+
+    pub fn next_remote(&self) -> Option<&dyn PacketKey> {
+        self.next.as_ref().map(|n| &n.1 as _)
+    }
+}
+
+/// The keys of a packet number space.
+pub enum SpaceKeys {
+    /// As rustls handed them over.
+    Made(Keys),
+    /// 1-RTT keys, made again.
+    Again(Box<Again>),
+}
+
+/// One direction's header protection and packet key.
+pub type Pair<'a> = (&'a dyn HeaderProtectionKey, &'a dyn PacketKey);
+
+/// The two of `keys`.
+pub fn pair(keys: &DirectionalKeys) -> Pair<'_> {
+    (&*keys.header, &*keys.packet)
+}
+
+impl SpaceKeys {
+    pub fn local(&self) -> Pair<'_> {
+        match self {
+            SpaceKeys::Made(keys) => pair(&keys.local),
+            SpaceKeys::Again(keys) => (&keys.local.0, &keys.local.1),
+        }
+    }
+
+    pub fn remote(&self) -> Pair<'_> {
+        match self {
+            SpaceKeys::Made(keys) => pair(&keys.remote),
+            SpaceKeys::Again(keys) => (&keys.remote.0, &keys.remote.1),
+        }
     }
 }
 
@@ -502,20 +593,37 @@ mod tests {
             let mut raw = Raw::of(Some(ours), &made).expect("made here");
             assert!(MADE.with_borrow(Vec::is_empty), "secrets left lying");
             assert!(Raw::of(Some(ours), &made).is_none(), "picked up once");
-            assert!(!raw.is_whole(), "the next keys are missing");
+            assert!(!raw.has_next(), "not made yet");
+            let mut bytes = Vec::new();
+            raw.to_bytes(&mut bytes);
+            assert_eq!(bytes.len(), Raw::bytes_len(raw.suite(), false));
+            let block = Raw::from_bytes(raw.suite(), false, &bytes).keys();
+            assert!(block.next_remote().is_none() && !block.raw().has_next());
+            let (again, next_again, _) = Box::new(block).apart();
+            assert!(next_again.is_none());
+            assert_eq!(sealed(&again.local), sealed(&a.local));
+            assert_eq!(sealed(&again.remote), sealed(&a.remote));
             // Any two packet keys do for the next phase's.
             let next = keys(ours, Side::Server);
             let next = PacketKeySet {
                 local: next.local.packet,
                 remote: next.remote.packet,
             };
-            raw.set_next(&next);
-            assert!(raw.is_whole() && MADE.with_borrow(Vec::is_empty));
+            Raw::next_made(Some(&mut raw), &next);
+            assert!(raw.has_next() && MADE.with_borrow(Vec::is_empty));
 
-            let mut bytes = Vec::new();
+            bytes.clear();
             raw.to_bytes(&mut bytes);
-            assert_eq!(bytes.len(), Raw::bytes_len(raw.suite()));
-            let (again, next_again) = Raw::from_bytes(raw.suite(), &bytes).keys();
+            assert_eq!(bytes.len(), Raw::bytes_len(raw.suite(), true));
+            let block = Raw::from_bytes(raw.suite(), true, &bytes).keys();
+            let mut same = Vec::new();
+            block.raw().to_bytes(&mut same);
+            assert_eq!(same, bytes, "and what they were made of");
+            let (again, next_again, raw_again) = Box::new(block).apart();
+            let next_again = next_again.expect("made before");
+            same.clear();
+            raw_again.to_bytes(&mut same);
+            assert_eq!(same, bytes);
             for k in [&made, &again] {
                 assert_eq!(sealed(&k.local), sealed(&a.local));
                 assert_eq!(sealed(&k.remote), sealed(&a.remote));
@@ -543,9 +651,9 @@ mod tests {
             }
             // The update makes them the keys in use.
             raw.update();
-            assert!(!raw.is_whole());
-            raw.set_next(&next);
-            assert!(!raw.is_whole(), "not just made");
+            assert!(!raw.has_next());
+            Raw::next_made(Some(&mut raw), &next);
+            assert!(!raw.has_next(), "not just made");
         }
         assert_eq!(seen, 3);
     }

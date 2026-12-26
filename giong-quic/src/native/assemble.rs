@@ -12,38 +12,52 @@
 //! past the limit the caller sets (flow control for streams, a fixed
 //! buffer for CRYPTO), and only bytes received are stored, never the gaps
 //! between them. And the ranges, the only bookkeeping that grows per
-//! piece, are at most [`MAX_RANGES`]: a peer that sends tiny pieces with
-//! gaps between them and never the first byte (RUSTSEC-2026-0185,
-//! RUSTSEC-2026-0341 in quinn-proto) is refused once it passes that,
-//! instead of pinning tens of bytes of bookkeeping for every byte of
+//! piece, are at most [`MAX_RANGES`], or one for each [`RANGE_BYTES`]
+//! held if that is more: a peer that sends tiny pieces with gaps between
+//! them and never the first byte (RUSTSEC-2026-0185, RUSTSEC-2026-0341 in
+//! quinn-proto) is refused once it passes that, instead of pinning tens of
+//! bytes of bookkeeping for every byte of
 //! credit. Finding the ranges a piece touches is logarithmic in their
 //! number; when ranges join, the bytes of all but the largest are copied
 //! into it, so a byte is copied at most a logarithmic number of times
 //! however the pieces are ordered.
 //!
-//! This version copies each piece out of the receive buffer; handing the
-//! reader slices of the receive buffer itself (DESIGN.md, "Encryption in
-//! place") comes with the connection's buffer ownership.
+//! Each piece is copied out of the receive buffer, once; the reader gets
+//! the range it was put into ([`Assembler::read_bytes`]).
 
 use std::collections::{BTreeMap, VecDeque};
 
 use super::pack::Pack;
+use bytes::Bytes;
 
-/// The most disjoint ranges received above the read offset. A sender of
-/// whole packets has at most one gap per packet lost or reordered while
-/// the data is in flight, far below this for any window a stream gets;
-/// quinn-proto settled on the same number.
+/// The disjoint ranges held above the read offset whatever is in them, as
+/// many as quinn-proto takes in all.
 pub const MAX_RANGES: usize = 1024;
+/// Past [`MAX_RANGES`], a range more needs this many bytes held for each. A
+/// range costs about a hundred bytes of bookkeeping, so it stays a fifth
+/// of the data. Whole packets are above it, however many were lost: a slow
+/// start that ran over a bottleneck with a long queue loses every other
+/// packet of a round trip, 1,000 gaps and more from 100 Mbit/s up.
+pub const RANGE_BYTES: usize = 512;
+
+/// A range grows to this many bytes; what follows starts the next. So the
+/// reader gets much data in pieces of this size, each gone once it is done
+/// with it, and no buffer larger than this is copied to grow.
+const RANGE_MAX: usize = 64 * 1024;
+
+/// Fewer bytes than this are copied for the reader.
+const COPY_BELOW: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct Assembler {
     /// Everything below has been handed to the reader.
     read: u64,
-    /// The bytes received above `read`, as ranges that are disjoint and do
-    /// not touch (touching ranges are joined). This is the highest one,
-    /// with its offset, empty if there is none: with nothing lost or
-    /// reordered it is the only one, and the map below stays empty, which
-    /// saves its 456-byte node per stream.
+    /// The bytes received above `read`, as disjoint ranges. Two that touch
+    /// hold more than [`RANGE_MAX`] together, or they are joined. This is
+    /// the highest one, with its offset, empty if there is none: with
+    /// nothing lost or reordered, and a reader that keeps up, it is the
+    /// only one, and the map below stays empty, which saves its 456-byte
+    /// node per stream.
     last: (u64, VecDeque<u8>),
     /// The other ranges, by offset.
     below: BTreeMap<u64, VecDeque<u8>>,
@@ -56,7 +70,7 @@ pub struct Assembler {
 pub enum Refused {
     /// It reaches past the limit the caller set.
     Exceeded,
-    /// It would leave more than [`MAX_RANGES`] gaps waiting.
+    /// It would leave too many gaps waiting ([`MAX_RANGES`]).
     Fragmented,
 }
 
@@ -73,6 +87,46 @@ impl Part<'_> {
             Part::New(b) => b.len(),
         }
     }
+
+    fn append_to(&self, joined: &mut VecDeque<u8>) {
+        let (a, b) = match self {
+            Part::Held(b) => b.as_slices(),
+            Part::New(b) => (*b, &[][..]),
+        };
+        joined.extend(a);
+        joined.extend(b);
+    }
+}
+
+/// The parts of one range, in order, put together.
+fn one(mut parts: Vec<Part<'_>>) -> VecDeque<u8> {
+    // The largest held range takes in the others, so that a byte is only
+    // copied into a range at least twice the size of its own.
+    let base = (0..parts.len())
+        .filter(|&i| matches!(parts[i], Part::Held(_)))
+        .max_by_key(|&i| parts[i].len());
+    let (before, mut joined, after) = match base {
+        Some(base) => {
+            let after = parts.split_off(base + 1);
+            let Some(Part::Held(held)) = parts.pop() else {
+                unreachable!("the base is a held range")
+            };
+            (parts, held, after)
+        }
+        None => (Vec::new(), VecDeque::new(), parts),
+    };
+    joined.reserve(before.iter().chain(&after).map(Part::len).sum());
+    for part in before.iter().rev() {
+        // Put behind the others and turned round to the front, which copies
+        // whole slices; byte by byte at the front took 26,000 instructions
+        // for a packet that came late.
+        part.append_to(&mut joined);
+        joined.rotate_right(part.len());
+    }
+    for part in &after {
+        part.append_to(&mut joined);
+    }
+    joined
 }
 
 impl Assembler {
@@ -104,6 +158,14 @@ impl Assembler {
         }
     }
 
+    /// Throws away what is held and counts everything below `to` as read.
+    pub fn skip_to(&mut self, to: u64) {
+        *self = Assembler {
+            read: to.max(self.read),
+            ..Assembler::default()
+        };
+    }
+
     /// Bytes buffered and not yet read.
     pub fn buffered(&self) -> usize {
         self.buffered
@@ -131,8 +193,15 @@ impl Assembler {
             *at = start;
         }
         if *at + last.len() as u64 == start {
-            last.extend(new(start, end));
-            self.buffered += (end - start) as usize;
+            let piece = new(start, end);
+            if last.len() + piece.len() > RANGE_MAX && !last.is_empty() {
+                // Full. More of the same is on its way.
+                let next = (start, VecDeque::with_capacity(RANGE_MAX));
+                let (at, full) = std::mem::replace(&mut self.last, next);
+                self.below.insert(at, full);
+            }
+            self.last.1.extend(piece);
+            self.buffered += piece.len();
             return Ok(());
         }
         // Anything else looks at every range alike.
@@ -146,6 +215,25 @@ impl Assembler {
         }
         self.buffered += added?;
         Ok(())
+    }
+
+    /// What a piece at `offset` brings that is next in order, read at once,
+    /// if nothing is held that would have to go with it: then nothing is
+    /// copied. `None`: the piece is for [`Assembler::insert`].
+    pub fn pass<'a>(&mut self, offset: u64, data: &'a [u8]) -> Option<&'a [u8]> {
+        let known = usize::try_from(self.read.checked_sub(offset)?).ok()?;
+        if self.buffered > 0 || known >= data.len() {
+            return None;
+        }
+        self.read = offset.checked_add(data.len() as u64)?;
+        Some(&data[known..])
+    }
+
+    /// Where the highest range that was ever stored began: 0 as long as no
+    /// piece but the first was copied in.
+    #[cfg(test)]
+    pub(crate) fn stored_at(&self) -> u64 {
+        self.last.0
     }
 
     /// Stores what is new of `start..end` with every range in `below`, and
@@ -166,7 +254,7 @@ impl Assembler {
             first = Some(s);
         }
         let Some(first) = first else {
-            if self.below.len() >= MAX_RANGES {
+            if self.below.len() >= MAX_RANGES.max(self.buffered / RANGE_BYTES) {
                 return Err(Refused::Fragmented);
             }
             self.below
@@ -194,55 +282,72 @@ impl Assembler {
             .filter(|p| matches!(p, Part::New(_)))
             .map(Part::len)
             .sum::<usize>();
-        // The largest held range takes in the others, so that a byte is
-        // only copied into a range at least twice the size of its own.
-        let base = (0..parts.len())
-            .filter(|&i| matches!(parts[i], Part::Held(_)))
-            .max_by_key(|&i| parts[i].len())
-            .expect("at least one range touches");
-        let after = parts.split_off(base + 1);
-        let Some(Part::Held(mut joined)) = parts.pop() else {
-            unreachable!("the base is a held range")
-        };
-        joined.reserve(parts.iter().chain(&after).map(Part::len).sum());
-        for part in parts.iter().rev() {
-            match part {
-                Part::Held(b) => b.iter().rev().for_each(|&x| joined.push_front(x)),
-                Part::New(b) => b.iter().rev().for_each(|&x| joined.push_front(x)),
+        // As many of them in one range as may go in one.
+        let mut at = first.min(start);
+        let mut run = Vec::with_capacity(parts.len());
+        let mut len = 0;
+        for part in parts {
+            if len > 0 && len + part.len() > RANGE_MAX {
+                self.below.insert(at, one(std::mem::take(&mut run)));
+                at += len as u64;
+                len = 0;
             }
+            len += part.len();
+            run.push(part);
         }
-        for part in &after {
-            match part {
-                Part::Held(b) => joined.extend(b.iter()),
-                Part::New(b) => joined.extend(b.iter()),
-            }
-        }
-        self.below.insert(first.min(start), joined);
+        self.below.insert(at, one(run));
         Ok(added)
     }
 
     /// Hands the bytes that are next in order to `f`, piece by piece, and
     /// returns how many.
     pub fn read(&mut self, mut f: impl FnMut(&[u8])) -> usize {
+        let mut n = 0;
+        while let Some(bytes) = self.next() {
+            let (a, b) = bytes.as_slices();
+            f(a);
+            if !b.is_empty() {
+                f(b);
+            }
+            n += bytes.len();
+        }
+        n
+    }
+
+    /// The next piece of the bytes that are next in order, a whole range.
+    /// Many bytes are handed over in the buffer they were put together in;
+    /// a few are copied into one of their size.
+    pub fn read_bytes(&mut self) -> Option<Bytes> {
+        let bytes = self.next()?;
+        // A single piece is in a buffer of its size already.
+        if bytes.len() < COPY_BELOW && bytes.capacity() > bytes.len() {
+            let (a, b) = bytes.as_slices();
+            if b.is_empty() {
+                return Some(Bytes::copy_from_slice(a));
+            }
+        }
+        Some(Bytes::from(Vec::from(bytes)))
+    }
+
+    /// Takes the range that is next in order.
+    fn next(&mut self) -> Option<VecDeque<u8>> {
         let bytes = match self.below.first_entry() {
             Some(first) if *first.key() == self.read => first.remove(),
             None if self.last.0 == self.read && !self.last.1.is_empty() => {
-                std::mem::take(&mut self.last.1)
+                let bytes = std::mem::take(&mut self.last.1);
+                self.read += bytes.len() as u64;
+                self.buffered -= bytes.len();
+                return Some(bytes);
             }
-            _ => return 0,
+            _ => return None,
         };
-        let (a, b) = bytes.as_slices();
-        f(a);
-        if !b.is_empty() {
-            f(b);
-        }
         self.read += bytes.len() as u64;
         self.buffered -= bytes.len();
         if self.below.is_empty() {
             // An emptied map keeps its node.
             self.below = BTreeMap::new();
         }
-        bytes.len()
+        Some(bytes)
     }
 
     /// Reads everything next in order into one buffer.
@@ -256,6 +361,23 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_piece_that_is_next_passes_when_nothing_is_held() {
+        let mut a = Assembler::new();
+        assert_eq!(a.pass(0, b"abc"), Some(&b"abc"[..]));
+        assert_eq!(a.pass(1, b"bcde"), Some(&b"de"[..]), "only what is new");
+        assert_eq!((a.read_offset(), a.received_end()), (5, 5));
+        for (at, old) in [(0, &b"abcde"[..]), (2, b"c"), (5, b"")] {
+            assert_eq!(a.pass(at, old), None);
+        }
+        assert_eq!(a.pass(6, b"g"), None, "a gap before it");
+        a.insert(6, b"g", 100).unwrap();
+        assert_eq!(a.pass(5, b"f"), None, "it goes with what is held");
+        a.insert(5, b"f", 100).unwrap();
+        assert_eq!(a.read_vec(), b"fg");
+        assert_eq!(a.pass(7, b"h"), Some(&b"h"[..]));
+    }
 
     #[test]
     fn pieces_in_any_order_come_out_in_order() {
@@ -313,13 +435,62 @@ mod tests {
                 let read = a.read_offset() as usize;
                 let waiting = covered[read..].iter().filter(|c| **c).count();
                 assert_eq!(a.buffered(), waiting);
-                if rnd() % 3 == 0 {
-                    a.read(|p| out.extend_from_slice(p));
+                match rnd() % 6 {
+                    0 => _ = a.read(|p| out.extend_from_slice(p)),
+                    1 => out.extend(a.read_bytes().iter().flatten()),
+                    _ => {}
                 }
             }
             a.read(|p| out.extend_from_slice(p));
             let expect = covered.iter().take_while(|c| **c).count();
             assert_eq!(out, &msg[..expect]);
+        }
+    }
+
+    /// As above, with more data than one range holds, in larger pieces.
+    #[test]
+    fn long_runs_are_kept_in_ranges_of_bounded_size() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let msg: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 + i / 255) as u8).collect();
+        for in_order in [true, false] {
+            let mut a = Assembler::new();
+            let mut pieces: Vec<usize> = (0..msg.len()).step_by(1200).collect();
+            if !in_order {
+                for i in (1..pieces.len()).rev() {
+                    pieces.swap(i, (rnd() % (i as u64 + 1)) as usize);
+                }
+            }
+            for (k, &s) in pieces.iter().enumerate() {
+                let e = (s + 1200 + (rnd() % 300) as usize).min(msg.len());
+                a.insert(s as u64, &msg[s..e], u64::MAX).unwrap();
+                if k % 64 == 0 {
+                    let mut last: Option<(u64, usize)> = None;
+                    let ends = [(a.last.0, a.last.1.len())];
+                    let below = a.below.iter().map(|(&s, b)| (s, b.len()));
+                    for (s, n) in below.chain(ends) {
+                        assert!(n <= RANGE_MAX);
+                        if let Some((before, m)) = last {
+                            let end = before + m as u64;
+                            assert!(end < s || (end == s && m + n > RANGE_MAX));
+                        }
+                        last = Some((s, n));
+                    }
+                }
+            }
+            assert_eq!(a.buffered(), msg.len());
+            assert!(a.below.len() < 2 * msg.len() / RANGE_MAX + 1);
+            let mut out = Vec::new();
+            while let Some(b) = a.read_bytes() {
+                assert!(b.len() <= RANGE_MAX);
+                out.extend_from_slice(&b);
+            }
+            assert_eq!(out, msg);
         }
     }
 
@@ -337,6 +508,31 @@ mod tests {
         a.insert(0, &[7], u64::MAX).unwrap();
         assert_eq!(a.read_vec(), [7; 4]);
         assert_eq!(a.read_offset(), 4);
+    }
+
+    /// Whole packets with one lost between each two: as many gaps as the
+    /// window has room for, since the data outweighs the bookkeeping.
+    #[test]
+    fn whole_packets_may_leave_any_number_of_gaps() {
+        let mut a = Assembler::new();
+        let n = 4 * MAX_RANGES as u64;
+        for i in 0..n {
+            a.insert((2 * i + 1) * 1200, &[i as u8; 1200], u64::MAX)
+                .unwrap();
+        }
+        for i in 0..n {
+            a.insert(2 * i * 1200, &[i as u8; 1200], u64::MAX).unwrap();
+        }
+        assert_eq!(a.read_vec().len() as u64, 2 * n * 1200);
+        // Once small pieces, each a gap, outnumber what is held, no more.
+        for i in 0..MAX_RANGES as u64 {
+            a.insert(2 * (n + 1) * 1200 + 2 * i, &[0], u64::MAX)
+                .unwrap();
+        }
+        assert_eq!(
+            a.insert(4 * n * 1200, &[0], u64::MAX),
+            Err(Refused::Fragmented)
+        );
     }
 
     #[test]
@@ -358,7 +554,7 @@ mod tests {
         for i in (0..n).rev() {
             a.insert(i, &[i as u8], u64::MAX).unwrap();
         }
-        assert_eq!(a.below.len(), 0);
+        assert!(a.below.len() <= n as usize / RANGE_MAX + 1);
         let out = a.read_vec();
         assert_eq!(out.len(), 2 * n as usize);
         assert!(out[..n as usize]

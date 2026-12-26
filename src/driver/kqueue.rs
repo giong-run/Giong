@@ -1,9 +1,22 @@
 //! The kqueue [`Poller`]: the readiness driver on macOS.
 //!
-//! kqueue reports reading and writing as two filters, so a descriptor is
-//! registered with two changes (`EVFILT_READ` and `EVFILT_WRITE`, both
-//! `EV_CLEAR`, which is kqueue's edge-triggered mode), and each event names
-//! one direction. Closing a descriptor removes its filters, as with epoll.
+//! kqueue reports reading and writing as two filters, and each event names
+//! one direction. A socket is registered with `EVFILT_READ` in `EV_CLEAR`
+//! mode (kqueue's edge-triggered mode) for as long as it is open, and with
+//! `EVFILT_WRITE` only while an operation waits for room, for one event
+//! (`EV_ONESHOT`): unlike epoll, kqueue reports "writable" each time the
+//! peer acknowledges data, so a server that never waits for room would be
+//! woken once more for each answer it sends. A pipe has both filters all
+//! the time. Closing a descriptor removes its filters, as with epoll.
+//!
+//! `kevent` takes changes and waits in one call, so the registrations of a
+//! turn's new sockets go with its wait and cost no call of their own, and
+//! a connection that was answered and closed within the turn is never
+//! registered.
+//!
+//! An event says how many bytes, or connections, there are to take. The
+//! driver uses it to leave out the receive (or `accept`) that would only
+//! find that there are no more.
 //!
 //! macOS adds timer slack (coalescing) to a wait's time limit, so a 2 ms
 //! wait takes 2 to 4 ms. With `Builder::precise_timers`, a short wait does
@@ -31,10 +44,40 @@ use super::readiness::{Poller, MAX_EVENTS, WAKE};
 #[cfg(target_os = "macos")]
 mod ffi {
     pub(super) use libc::{
-        kevent, kqueue, EVFILT_READ, EVFILT_TIMER, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR,
-        EV_DELETE, EV_ERROR, EV_ONESHOT, EV_RECEIPT, NOTE_CRITICAL, NOTE_NSECONDS, NOTE_TRIGGER,
+        kqueue, EVFILT_READ, EVFILT_TIMER, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
+        EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, NOTE_CRITICAL, NOTE_NSECONDS, NOTE_TRIGGER,
     };
-    pub(super) type Kevent = libc::kevent;
+    pub(super) type Kevent = libc::kevent64_s;
+
+    /// `KEVENT_FLAG_IMMEDIATE` of `sys/event.h` (older `libc` crates do not
+    /// have it).
+    const KEVENT_FLAG_IMMEDIATE: libc::c_uint = 1;
+
+    /// `kevent64(2)`, which is `kevent(2)` with flags. `now`: look and do
+    /// not wait (`timeout` is not read). `kevent` has no such flag: with a
+    /// zero timeout and nothing to report, it goes to sleep and is woken by
+    /// a timer that has run out, which takes 12 µs.
+    ///
+    /// # Safety
+    ///
+    /// As for `kevent`: both lists valid for their lengths, `timeout` null
+    /// or valid.
+    #[inline]
+    pub(super) unsafe fn kevent(
+        kq: libc::c_int,
+        changes: *const Kevent,
+        nchanges: libc::c_int,
+        events: *mut Kevent,
+        nevents: libc::c_int,
+        now: bool,
+        timeout: *const libc::timespec,
+    ) -> libc::c_int {
+        let (flags, timeout) = match now {
+            true => (KEVENT_FLAG_IMMEDIATE, std::ptr::null()),
+            false => (0, timeout),
+        };
+        libc::kevent64(kq, changes, nchanges, events, nevents, flags, timeout)
+    }
 }
 
 #[cfg(all(giong_libkqueue, not(target_os = "macos")))]
@@ -64,29 +107,55 @@ mod ffi {
     pub(super) const EV_CLEAR: u16 = 0x0020;
     pub(super) const EV_RECEIPT: u16 = 0x0040;
     pub(super) const EV_ERROR: u16 = 0x4000;
-    #[link(name = "kqueue")]
-    extern "C" {
-        pub(super) fn kqueue() -> libc::c_int;
-        pub(super) fn kevent(
-            kq: libc::c_int,
-            changelist: *const Kevent,
-            nchanges: libc::c_int,
-            eventlist: *mut Kevent,
-            nevents: libc::c_int,
-            timeout: *const libc::timespec,
-        ) -> libc::c_int;
+    pub(super) const EV_EOF: u16 = 0x8000;
+    mod lib {
+        #[link(name = "kqueue")]
+        extern "C" {
+            pub(in super::super) fn kqueue() -> libc::c_int;
+            pub(super) fn kevent(
+                kq: libc::c_int,
+                changelist: *const super::Kevent,
+                nchanges: libc::c_int,
+                eventlist: *mut super::Kevent,
+                nevents: libc::c_int,
+                timeout: *const libc::timespec,
+            ) -> libc::c_int;
+        }
+    }
+    pub(super) use lib::kqueue;
+
+    /// As the one for macOS.
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub(super) unsafe fn kevent(
+        kq: libc::c_int,
+        changes: *const Kevent,
+        nchanges: libc::c_int,
+        events: *mut Kevent,
+        nevents: libc::c_int,
+        now: bool,
+        timeout: *const libc::timespec,
+    ) -> libc::c_int {
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let timeout = if now { &zero } else { timeout };
+        lib::kevent(kq, changes, nchanges, events, nevents, timeout)
     }
 }
 
 use ffi::*;
 
 fn change(fd: RawFd, filter: i16, flags: u16, token: u64) -> Kevent {
-    // SAFETY: all-zero is a valid `kevent` (integers and a null pointer).
+    // SAFETY: all-zero is a valid `kevent` (integers, and a null pointer).
     let mut ev: Kevent = unsafe { std::mem::zeroed() };
     ev.ident = fd as _;
     ev.filter = filter as _;
     ev.flags = flags as _;
-    ev.udata = token as usize as *mut libc::c_void;
+    ev.udata = token as _;
     ev
 }
 
@@ -95,6 +164,9 @@ pub(crate) struct Kqueue {
     /// driver: the queue is closed when the last of them is gone.
     kq: Arc<OwnedFd>,
     events: Vec<Kevent>,
+    /// The changes the next wait makes, from
+    /// [`watch_next`](Poller::watch_next).
+    changes: Vec<Kevent>,
     /// Short timed waits use the wait timer (`Builder::precise_timers`).
     precise: bool,
     /// The wait timer is armed: it has neither fired nor been deleted.
@@ -140,6 +212,7 @@ impl Wake {
                 1,
                 std::ptr::null_mut(),
                 0,
+                false,
                 std::ptr::null(),
             )
         };
@@ -163,6 +236,7 @@ impl Kqueue {
                     changes.len() as libc::c_int,
                     results.as_mut_ptr(),
                     results.len() as libc::c_int,
+                    false,
                     std::ptr::null(),
                 )
             };
@@ -189,6 +263,8 @@ fn receipt_errno(ev: &Kevent) -> i32 {
 impl Poller for Kqueue {
     const SKIP_EMPTY_POLL: bool = true;
 
+    const WAKES_WITHOUT_DRAIN: bool = true;
+
     fn new() -> io::Result<Self> {
         // libkqueue 2.3.1 can deadlock in its one-time start-up when several
         // threads make their first queue at once, so the Linux test build
@@ -211,6 +287,7 @@ impl Poller for Kqueue {
         Ok(Self {
             kq,
             events: Vec::with_capacity(MAX_EVENTS),
+            changes: Vec::new(),
             precise: false,
             timer_armed: false,
             timer_refused: false,
@@ -275,12 +352,55 @@ impl Poller for Kqueue {
     }
 
     fn rearm(&self, fd: RawFd, token: u64) -> i32 {
-        // `EV_ADD` on a descriptor that is already readable or writable
-        // posts the event, as `EPOLL_CTL_ADD` does.
-        match self.register(fd, token) {
-            Ok(()) => 0,
-            Err(e) => e,
+        // `EV_ADD` on a descriptor that is already readable posts the
+        // event, as `EPOLL_CTL_ADD` does.
+        let flags = (EV_ADD | EV_CLEAR | EV_RECEIPT) as u16;
+        let changes = [change(fd, EVFILT_READ as i16, flags, token)];
+        let mut results = changes;
+        match self.apply(&changes, &mut results) {
+            Ok(()) => -receipt_errno(&results[0]),
+            Err(e) => -e.raw_os_error().unwrap_or(libc::EIO),
         }
+    }
+
+    // libkqueue takes one filter a descriptor: the second `epoll_ctl` it
+    // makes fails with EEXIST. `register` lives with that, and a write
+    // filter that has to come later could not.
+    const WATCHES_LATER: bool = cfg!(target_os = "macos");
+
+    fn watch_next(&mut self, fd: RawFd, write: bool, token: u64) {
+        let (filter, once) = match write {
+            true => (EVFILT_WRITE, EV_ONESHOT),
+            false => (EVFILT_READ, EV_CLEAR),
+        };
+        let flags = (EV_ADD | once) as u16;
+        self.changes.push(change(fd, filter as i16, flags, token));
+    }
+
+    fn refused(&self, i: usize) -> bool {
+        self.events[i].flags as u16 & EV_ERROR as u16 != 0
+    }
+
+    // Every byte that arrives raises an event (`EV_CLEAR`), whose `data` is
+    // the count of all that is there, urgent data and what is behind it
+    // included.
+    const TELLS_STOPS_SHORT: bool = true;
+
+    fn stops_short(&self, i: usize) -> bool {
+        self.events[i].flags as u16 & (EV_EOF | EV_ERROR) as u16 != 0
+    }
+
+    const COUNTS_BYTES: bool = true;
+
+    const SKIPS_EMPTY_ACCEPT: bool = true;
+
+    const SKIPS_EMPTY_DATAGRAM: bool = true;
+
+    // libkqueue always says one connection.
+    const COUNTS_CONNECTIONS: bool = cfg!(target_os = "macos");
+
+    fn readable(&self, i: usize) -> u32 {
+        u32::try_from(self.events[i].data).unwrap_or(0)
     }
 
     fn unregister(&self, fd: RawFd) -> bool {
@@ -310,30 +430,32 @@ impl Poller for Kqueue {
         // and the delete also drops an expiry that came but was not
         // collected. Any other wait takes such a timer back, or it would
         // end this one for nothing; a look (a zero limit) leaves it be.
-        let mut changes = [change(
-            TIMER_IDENT as RawFd,
-            EVFILT_TIMER as i16,
-            EV_DELETE as u16,
-            0,
-        ); 2];
+        let timer = |flags| change(TIMER_IDENT as RawFd, EVFILT_TIMER as i16, flags, 0);
         // A timer event can only come from a timer armed before this call
         // or added in it.
         let timer_in_play = self.timer_armed;
-        let mut nchanges = usize::from(self.timer_armed);
+        let mut adds = false;
         let mut limit = timeout;
-        match timeout {
-            Some(d) if d.is_zero() => nchanges = 0,
-            Some(d) if self.precise && d <= TIMER_UP_TO && !self.timer_refused => {
-                let ev = &mut changes[nchanges];
-                ev.flags = (EV_ADD | EV_ONESHOT) as u16;
-                ev.fflags = (NOTE_NSECONDS | NOTE_CRITICAL) as _;
-                ev.data = d.as_nanos() as _;
-                nchanges += 1;
-                limit = None;
+        if !timeout.is_some_and(|d| d.is_zero()) {
+            if self.timer_armed {
+                self.changes.push(timer(EV_DELETE as u16));
             }
-            _ => {}
+            if let Some(d) = timeout {
+                if self.precise && d <= TIMER_UP_TO && !self.timer_refused {
+                    let mut ev = timer((EV_ADD | EV_ONESHOT) as u16);
+                    ev.fflags = (NOTE_NSECONDS | NOTE_CRITICAL) as _;
+                    ev.data = d.as_nanos() as _;
+                    self.changes.push(ev);
+                    adds = true;
+                    limit = None;
+                }
+            }
+            // The changes are applied before the wait, and before signals
+            // are looked at: after EINTR too, the timer is as they left it
+            // (a refused change comes back as an event, below).
+            self.timer_armed = adds;
         }
-        let adds = nchanges > 0 && changes[nchanges - 1].flags as u16 & EV_ADD as u16 != 0;
+        let now = limit.is_some_and(|d| d.is_zero());
         let ts = limit.map(|d| libc::timespec {
             tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
             tv_nsec: d.subsec_nanos() as libc::c_long,
@@ -341,30 +463,21 @@ impl Poller for Kqueue {
         let ts_ptr = ts
             .as_ref()
             .map_or(std::ptr::null(), |t| t as *const libc::timespec);
-        let changes_ptr = if nchanges == 0 {
-            std::ptr::null()
-        } else {
-            changes.as_ptr()
-        };
-        // SAFETY: the change list is null or `nchanges` live changes; the
+        // SAFETY: the change list is the live changes of `self.changes`; the
         // event list has room for MAX_EVENTS events; `ts_ptr` is null or
         // points at a live timespec.
         let res = unsafe {
             kevent(
                 self.kq.as_raw_fd(),
-                changes_ptr,
-                nchanges as libc::c_int,
+                self.changes.as_ptr(),
+                self.changes.len() as libc::c_int,
                 self.events.as_mut_ptr(),
                 MAX_EVENTS as libc::c_int,
+                now,
                 ts_ptr,
             )
         };
-        // The change list is applied before the wait, and before signals
-        // are looked at: after EINTR too, the timer is as the changes left
-        // it (a refused change comes back as an event, below).
-        if nchanges > 0 {
-            self.timer_armed = adds;
-        }
+        self.changes.clear();
         if res < 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EINTR) {
@@ -406,7 +519,7 @@ impl Poller for Kqueue {
 
     fn event(&self, i: usize) -> (u64, bool, bool) {
         let ev = &self.events[i];
-        let token = ev.udata as usize as u64;
+        let token = ev.udata as u64;
         let flags = ev.flags as u16;
         if flags & EV_ERROR as u16 != 0 {
             return (token, true, true);

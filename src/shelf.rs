@@ -7,10 +7,15 @@
 //! connections share a chunk, and a chunk goes as soon as its last record
 //! does: bytes on [`Shelves`], values of one type on a [`Rack`].
 //!
+//! What comes back from here needs its blocks again: [`Spares`] keeps some of
+//! those that went empty, so that they need not come from the allocator, where
+//! they lie cold among what else was freed.
+//!
 //! For the crates of this workspace (idle HTTP/2 connections of giong-http,
 //! silent connections of giong-quic), not part of the API.
 
 use std::collections::BTreeSet;
+use std::mem::MaybeUninit;
 
 /// The most records in a chunk: a bit each.
 const PER_CHUNK: usize = 32;
@@ -23,6 +28,26 @@ const SMALLEST: usize = 64;
 /// chunks.
 #[derive(Default)]
 pub struct Shelves(Vec<Shelf>);
+
+/// Bytes to put on [`Shelves`]: no more of them than a [`Place`] can say. No
+/// `Debug`, as they may be secrets.
+pub struct Record<B>(B);
+
+impl Record<()> {
+    /// The most bytes in a record.
+    pub const MOST: usize = u16::MAX as usize;
+}
+
+impl<B: AsRef<[u8]>> Record<B> {
+    /// `bytes` as a record; `None` if there are more than [`Record::MOST`].
+    pub fn new(bytes: B) -> Option<Record<B>> {
+        (bytes.as_ref().len() <= Record::MOST).then_some(Record(bytes))
+    }
+
+    pub fn into_inner(self) -> B {
+        self.0
+    }
+}
 
 /// Where a record is.
 #[derive(Debug)]
@@ -64,6 +89,23 @@ fn wipe(bytes: &mut [u8]) {
     std::hint::black_box(bytes);
 }
 
+/// Takes the value out of `place` and overwrites what it was in: a value
+/// moved out leaves its bytes behind, and it may hold secrets.
+pub fn take_out<T>(place: &mut Option<T>) -> Option<T> {
+    let value = place.take();
+    let place: *mut Option<T> = place;
+    // SAFETY: `place` comes from a `&mut`, so it is aligned and valid for
+    // writes, and nothing else reaches it. It holds `None`, which owns
+    // nothing, so nothing is lost by writing over it. Zeros need not be an
+    // `Option<T>`: nobody reads one there (`black_box` has only the address)
+    // before the `None` is written, and nothing in between can panic.
+    unsafe {
+        place.write_bytes(0, 1);
+        std::hint::black_box(place).write(None);
+    }
+    value
+}
+
 /// The shelf for records of `len` bytes, and the room each has there.
 fn shelf_of(len: usize) -> (usize, usize) {
     let len = len.max(SMALLEST);
@@ -81,9 +123,9 @@ fn per_chunk(size: usize) -> usize {
 }
 
 impl Shelves {
-    /// Keeps `record`, of less than 64 KiB.
-    pub fn put(&mut self, record: &[u8]) -> Place {
-        let len = u16::try_from(record.len()).expect("a record below 64 KiB");
+    /// Keeps a copy of `record`.
+    pub fn put<B: AsRef<[u8]>>(&mut self, record: &Record<B>) -> Place {
+        let record = record.0.as_ref();
         let (index, size) = shelf_of(record.len());
         if self.0.len() <= index {
             self.0.resize_with(index + 1, Shelf::default);
@@ -112,7 +154,7 @@ impl Shelves {
         Place {
             at: at * PER_CHUNK as u32 + place as u32,
             shelf: index as u16,
-            len,
+            len: record.len() as u16,
         }
     }
 
@@ -198,10 +240,17 @@ impl<T> Rack<T> {
         bay[place].as_ref().expect("a value put here")
     }
 
+    pub fn get_mut(&mut self, spot: &Spot) -> &mut T {
+        let (at, place) = spot.at();
+        let bay = self.chunks[at].as_mut().expect("a chunk in use");
+        bay[place].as_mut().expect("a value put here")
+    }
+
+    /// Takes the value at `spot` out. No copy of it stays here.
     pub fn take(&mut self, spot: Spot) -> T {
         let (at, place) = spot.at();
         let bay = self.chunks[at].as_mut().expect("a chunk in use");
-        let value = bay[place].take().expect("a value put here");
+        let value = take_out(&mut bay[place]).expect("a value put here");
         self.room.insert(at as u32);
         if bay.iter().all(Option::is_none) {
             self.chunks[at] = None;
@@ -214,14 +263,106 @@ impl<T> Rack<T> {
     }
 }
 
+/// Blocks for values of one type, kept empty: what they held is dropped and
+/// overwritten. As many as were asked for lately ([`Spares::settle`]), so
+/// none where nothing comes back.
+pub struct Spares<T> {
+    blocks: Vec<Box<MaybeUninit<T>>>,
+    /// The most to keep.
+    room: usize,
+    /// Those asked for since the last [`Spares::settle`].
+    asked: usize,
+}
+
+impl<T> Default for Spares<T> {
+    fn default() -> Self {
+        Spares {
+            blocks: Vec::new(),
+            room: 0,
+            asked: 0,
+        }
+    }
+}
+
+impl<T> Spares<T> {
+    /// `value` in a block of its own, one kept here if there is one.
+    pub fn boxed(&mut self, value: T) -> Box<T> {
+        self.asked += 1;
+        let Some(mut block) = self.blocks.pop() else {
+            return Box::new(value);
+        };
+        block.write(value);
+        // SAFETY: the block came from a `Box<T>` or has the same layout, and
+        // was just filled with a `T`.
+        unsafe { Box::from_raw(Box::into_raw(block).cast::<T>()) }
+    }
+
+    /// Drops what is in `block`, and keeps the block if there is room for it.
+    /// Returns whether it did.
+    pub fn keep(&mut self, block: Box<T>) -> bool {
+        if self.blocks.len() >= self.room {
+            return false;
+        }
+        let block = Box::into_raw(block);
+        // SAFETY: `block` is a whole box, given up by `into_raw`: its value is
+        // dropped once, here, and not read again. It may have held secrets,
+        // and may lie here for long, so all of it is overwritten, what lies
+        // between the fields too. A `MaybeUninit<T>` has the layout of a `T`
+        // and may hold anything, so the box can be one of those from now on.
+        // Should the drop panic, the block leaks.
+        let block = unsafe {
+            block.drop_in_place();
+            block.write_bytes(0, 1);
+            Box::from_raw(std::hint::black_box(block).cast::<MaybeUninit<T>>())
+        };
+        self.blocks.push(block);
+        true
+    }
+
+    /// From now on keeps as many as were asked for since the last call.
+    /// Returns how many went.
+    pub fn settle(&mut self) -> usize {
+        self.room = std::mem::take(&mut self.asked);
+        let gone = self.blocks.len().saturating_sub(self.room);
+        self.blocks.truncate(self.room);
+        self.blocks.shrink_to(self.room);
+        gone
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    impl Shelves {
+        fn keep(&mut self, bytes: &[u8]) -> Place {
+            self.put(&Record::new(bytes).expect("a short one"))
+        }
+    }
+
+    /// What does not fit is no record, before there is anything to undo.
+    #[test]
+    fn a_record_is_as_long_as_its_place_can_say() {
+        let (mut shelves, mut out) = (Shelves::default(), Vec::new());
+        let bytes = vec![7; Record::MOST + 1];
+        assert!(Record::new(&bytes[..]).is_none());
+        let place = shelves.keep(&bytes[1..]);
+        shelves.take(place, &mut out);
+        assert_eq!(out, bytes[1..]);
+    }
+
     #[test]
     fn a_shelf_has_room_for_its_records_and_little_more() {
         let mut before = (0, 0);
-        for len in 0..=usize::from(u16::MAX) {
+        for len in 0..=Record::MOST {
             let (shelf, size) = shelf_of(len);
             assert!(size >= len, "{len} bytes in {size}");
             assert!(
@@ -245,7 +386,7 @@ mod tests {
         let record = [7; 100];
         let (shelf, size) = shelf_of(record.len());
         let n = per_chunk(size);
-        let mut places: Vec<Place> = (0..3 * n).map(|_| shelves.put(&record)).collect();
+        let mut places: Vec<Place> = (0..3 * n).map(|_| shelves.keep(&record)).collect();
         for place in places.drain(n..2 * n) {
             shelves.take(place, &mut Vec::new());
         }
@@ -254,7 +395,7 @@ mod tests {
             chunks.map(|chunk| chunk.bytes.len()).collect()
         };
         assert_eq!(held(&shelves), [n * size, 0, n * size]);
-        places.push(shelves.put(&record));
+        places.push(shelves.keep(&record));
         assert_eq!(held(&shelves), [n * size; 3]);
     }
 
@@ -274,7 +415,7 @@ mod tests {
             let grow = if round / 2_000 % 2 == 0 { 3 } else { 1 };
             if next() % 4 < grow {
                 let record = vec![round as u8; next() % 700];
-                kept.push((shelves.put(&record), record));
+                kept.push((shelves.keep(&record), record));
             } else if !kept.is_empty() {
                 let (place, record) = kept.swap_remove(next() % kept.len());
                 let mut out = vec![7];
@@ -296,8 +437,8 @@ mod tests {
     #[test]
     fn a_record_taken_out_leaves_nothing_behind() {
         let mut shelves = Shelves::default();
-        let kept = shelves.put(&[1; 100]);
-        let place = shelves.put(&[0xaa; 100]);
+        let kept = shelves.keep(&[1; 100]);
+        let place = shelves.keep(&[0xaa; 100]);
         let mut out = Vec::new();
         shelves.take(place, &mut out);
         assert_eq!(out, [0xaa; 100]);
@@ -335,5 +476,68 @@ mod tests {
             assert_eq!(rack.take(spot), value);
         }
         assert!(rack.chunks.is_empty() && rack.room.is_empty());
+    }
+
+    /// What was taken out is not where it was, whatever the type says of
+    /// which bytes may be anything.
+    #[test]
+    #[cfg_attr(miri, ignore = "looks at bytes that nothing is said of")]
+    fn a_value_taken_out_leaves_nothing_behind() {
+        /// Whether a value of 100 times `byte` is in `place`, or a part of
+        /// one: eight in a row, as one or two may be there by chance.
+        fn holds<T>(place: &T, byte: u8) -> bool {
+            let at = std::ptr::from_ref(place).cast::<u8>();
+            // SAFETY: within `place`. Bytes that were never written may be
+            // anything, which is all that is asked of them.
+            let bytes = (0..size_of::<T>()).map(|i| unsafe { at.add(i).read_volatile() });
+            bytes.collect::<Vec<_>>().windows(8).any(|w| w == [byte; 8])
+        }
+        let mut rack = Rack::default();
+        let kept = rack.put([0xbb_u8; 100]);
+        let spot = rack.put([0xaa; 100]);
+        let bay = |rack: &Rack<[u8; 100]>, byte| holds(&**rack.chunks[0].as_ref().unwrap(), byte);
+        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (true, true));
+        assert_eq!(rack.take(spot), [0xaa; 100]);
+        assert_eq!((bay(&rack, 0xaa), bay(&rack, 0xbb)), (false, true));
+        assert_eq!(rack.take(kept), [0xbb; 100]);
+
+        // With and without a byte of its own to say that there is none.
+        let mut place = Some((Box::new(7), [0xaa_u8; 100]));
+        assert!(holds(&place, 0xaa));
+        let (seven, bytes) = take_out(&mut place).unwrap();
+        assert_eq!((*seven, bytes), (7, [0xaa; 100]));
+        assert!(place.is_none() && !holds(&place, 0xaa));
+        assert!(take_out(&mut place).is_none() && place.is_none());
+    }
+
+    /// Blocks go round: what was in one is dropped once and gone from it, and
+    /// there are never more than were asked for of late.
+    #[test]
+    fn spare_blocks_are_empty_and_no_more_than_were_asked_for() {
+        use std::rc::Rc;
+        let held = Rc::new(());
+        let value = |n: u64| ([n; 40], held.clone());
+        let mut spares = Spares::default();
+        assert!(!spares.keep(Box::new(value(1))), "nobody asked for one yet");
+        assert_eq!(Rc::strong_count(&held), 1);
+        let out: Vec<_> = (0..3).map(|n| spares.boxed(value(n))).collect();
+        assert_eq!((spares.settle(), Rc::strong_count(&held)), (0, 4));
+        let kept = out.into_iter().map(|b| spares.keep(b));
+        assert_eq!(kept.collect::<Vec<_>>(), [true; 3]);
+        assert!(!spares.keep(Box::new(value(9))), "three were asked for");
+        assert_eq!((spares.len(), Rc::strong_count(&held)), (3, 1));
+        for block in &spares.blocks {
+            // SAFETY: the block was overwritten whole, with zeros.
+            let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr().cast::<u8>(), 320) };
+            assert!(bytes.iter().all(|&b| b == 0), "something stayed");
+        }
+        // Filled again, in the block that was freed last.
+        let at = spares.blocks[2].as_ptr() as usize;
+        let again = spares.boxed(value(7));
+        assert_eq!((&*again as *const _ as usize, again.0), (at, [7; 40]));
+        drop(again);
+        assert_eq!((spares.settle(), spares.len()), (1, 1));
+        assert_eq!((spares.settle(), spares.is_empty()), (1, true));
+        assert_eq!(Rc::strong_count(&held), 1);
     }
 }

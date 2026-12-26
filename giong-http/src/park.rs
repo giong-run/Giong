@@ -1,6 +1,8 @@
-//! Idle HTTP/1.1 connections parked out of their tasks: plain TCP ones of
+//! Idle connections parked out of their tasks: plain TCP ones of
 //! `Server::serve` and TLS ones of `Server::serve_tls` (a TLS stream first
-//! gives back its record keys, see `giong_tls::TlsStream::idle`).
+//! gives back its record keys, see `giong_tls::TlsStream::idle`), and those
+//! of `Server::serve_h3` on Gióng's own QUIC engine. HTTP/1.1 first; what is different with HTTP/2 and
+//! HTTP/3 is below.
 //!
 //! A keep-alive connection waiting for its next request needs nothing but
 //! its socket, its place under `max_connections` and its idle deadline, yet
@@ -43,6 +45,13 @@
 //! some hundred bytes on the [`Shelves`], and read back when the client
 //! sends its next frame. It never moves to a new process, and is served
 //! again to say GOAWAY when it expires or the server shuts down.
+//!
+//! An HTTP/3 connection (`h3::server::Away`) hands in its QUIC connection
+//! without the handles of its streams, of which it keeps the numbers
+//! (`giong_quic::Connection::park`). QUIC sees to its idle timeout and to
+//! its keep-alives, and wakes it for the client's next stream, for more on
+//! one of the client's control streams and once it is over. It is served
+//! again whenever it leaves its entry, and never moves either.
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -78,8 +87,8 @@ pub(crate) enum Was {
     /// does not hold (a plain TCP connection handed over from another
     /// process; otherwise empty).
     Http1(Vec<u8>),
-    /// HTTP/2 with no stream open.
-    Http2(Rested),
+    /// HTTP/2 with no stream open: what its [`Rested`] kept.
+    Http2(Vec<u8>),
 }
 
 /// A stream that can park: its receive is left armed in the driver with the
@@ -89,6 +98,11 @@ pub(crate) trait Parkable: 'static {
     /// `Server::rescue_after`, which other workers answer requests on):
     /// its waker then finds the `Parking` from any thread (see [`Remote`]).
     const SHARED: bool = false;
+
+    /// A parked one is served again to end: at its deadline and at shutdown,
+    /// when it tells its client, as an HTTP/2 connection does. It never moves
+    /// to a new process.
+    const COMES_BACK: bool = false;
 
     /// Called as the stream parks, after its receive was polled with the
     /// entry's waker: `waker`, for what the stream still has to arm.
@@ -316,7 +330,7 @@ struct Taken<S> {
     stream: S,
     slot: Slot,
     peer: Option<SocketAddr>,
-    http2: Option<Rested>,
+    http2: Option<Vec<u8>>,
 }
 
 impl<S> Inner<S> {
@@ -339,7 +353,7 @@ impl<S> Inner<S> {
         let http2 = self.http2.get_mut(at).and_then(Option::take).map(|place| {
             let mut bytes = take_buffer();
             self.rested.take(place, &mut bytes);
-            Rested(bytes)
+            bytes
         });
         free(self, idx);
         self.parked -= 1;
@@ -499,6 +513,12 @@ const STALE_KEPT: usize = 64;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Connections parked on this thread so far.
+    pub(crate) static PARKS: Cell<usize> = const { Cell::new(0) };
+}
+
 thread_local! {
     /// The `Parking`s of this thread, for their wakers.
     static REGISTRY: RefCell<Vec<(u16, Weak<dyn WakeEntry>)>> = const { RefCell::new(Vec::new()) };
@@ -614,13 +634,13 @@ impl<S: Parkable> Parking<S> {
                 _ => 0,
             });
             entry.conn = Some((stream, slot));
-            if let Some(Rested(bytes)) = http2 {
+            if let Some(Rested(record)) = http2 {
                 let at = idx as usize;
                 if inner.http2.len() <= at {
                     inner.http2.resize_with(at + 1, || None);
                 }
-                inner.http2[at] = Some(inner.rested.put(&bytes));
-                give_buffer(bytes);
+                inner.http2[at] = Some(inner.rested.put(&record));
+                give_buffer(record.into_inner());
             }
             inner.enqueue(Queued {
                 idx,
@@ -630,6 +650,8 @@ impl<S: Parkable> Parking<S> {
             inner.parked += 1;
             deadline
         };
+        #[cfg(test)]
+        PARKS.with(|n| n.set(n.get() + 1));
         let now = giong::time::turn_clock();
         self.last_park.set(Some(now));
         if self.first_unreleased.get().is_none() {
@@ -745,13 +767,18 @@ impl<S: Parkable> Parking<S> {
         (self.revive)(conn.stream, conn.slot, conn.peer, was);
     }
 
-    /// At shutdown: serves the parked HTTP/2 connections again, which tell
-    /// their clients (GOAWAY) and close. They never move to a new process.
-    fn revive_http2(&self) {
+    /// At shutdown: serves the parked HTTP/2 and HTTP/3 connections again,
+    /// which tell their clients (GOAWAY) and close. They never move to a new
+    /// process.
+    fn revive_to_end(&self) {
         let conns: Vec<_> = {
             let mut inner = self.inner.borrow_mut();
             let at = |(idx, http2): (usize, &Option<_>)| http2.is_some().then_some(idx as u32);
-            let idxs: Vec<u32> = inner.http2.iter().enumerate().filter_map(at).collect();
+            let idxs: Vec<u32> = if S::COMES_BACK {
+                (0..inner.entries.len() as u32).collect()
+            } else {
+                inner.http2.iter().enumerate().filter_map(at).collect()
+            };
             idxs.into_iter().filter_map(|i| inner.take(i)).collect()
         };
         for conn in conns {
@@ -795,7 +822,8 @@ impl<S: Parkable> Parking<S> {
                 }
                 inner.queue.pop_front();
                 if let Some(mut conn) = inner.take(idx) {
-                    if conn.http2.is_some() || (shut_ms.is_none() && !conn.stream.expires()) {
+                    let ends_itself = S::COMES_BACK || conn.http2.is_some();
+                    if ends_itself || (shut_ms.is_none() && !conn.stream.expires()) {
                         revived.push(conn);
                     } else {
                         expired.push(conn);
@@ -899,6 +927,8 @@ impl<S: Parkable> Parking<S> {
     /// Serves a connection another process handed over, as a revived one.
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub(crate) fn adopt(&self, stream: S, slot: Slot, received: Vec<u8>) {
+        // Whether it had a request is not known: taken as one that had.
+        slot.allow_idle();
         (self.revive)(stream, slot, None, Was::Http1(received));
     }
 
@@ -1099,7 +1129,7 @@ fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Rang::Deadline) => {}
                     Poll::Ready(Rang::Shutdown) => {
-                        parking.revive_http2();
+                        parking.revive_to_end();
                         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
                         if parking.hands_over() {
                             return Poll::Ready(Swept::HandOver);

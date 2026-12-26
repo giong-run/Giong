@@ -103,6 +103,38 @@ fn unusable_certificates_and_keys_are_refused() {
     assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
 }
 
+/// The suites of a provider are those of TLS 1.2 as well as 1.3, whichever
+/// version the configuration allows, so they do not tell. (rustls has TLS
+/// 1.2 in every build with giong-tls.)
+#[cfg(feature = "unstable-rustls")]
+#[test]
+fn a_tls_configuration_that_allows_no_tls_1_3_is_refused() {
+    use giong_quic::rustls::{self, version::TLS12};
+    let provider = || std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der: CertificateDer<'static> = made.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key)
+        .unwrap();
+    server.alpn_protocols = vec![b"x".to_vec()];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let mut client = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = vec![b"x".to_vec()];
+    let e = ServerConfig::new(server).err().expect("a server");
+    assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+    let e = ClientConfig::new(client).err().expect("a client");
+    assert_eq!(code(&e), Some(Code::QuicConfig), "{e}");
+}
+
 /// A server whose certificate and private key are ML-DSA (an OpenSSL 3.5
 /// chain: root ML-DSA-87, intermediate ML-DSA-65, leaf ML-DSA-44) signs
 /// its handshake with giong's own ML-DSA, and the client checks it.

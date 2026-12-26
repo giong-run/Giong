@@ -431,6 +431,52 @@ Calls that return the kernel's `ENOBUFS` as it is, with no code, as on Linux:
 
 [All error codes](README.md)
 "#),
+    (29, r#"# GIONG-E0029: a task was stuck waiting for a lock
+
+Reported by the wait guard (`Builder::wait_guard`), on stderr as one JSON line and in `Handle::stuck_waits()`; giong-mcp's `overview` lists it under `stuck_waits`. In code: `giong::error::Code::WaitStuck`. It is never returned as an error: the program keeps running.
+
+```json
+{"giong":"stuck-wait","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":5003,"worker":0,"task":"src/main.rs:40:9","waiters":1,"value":"my_app::Cache","holder":{"worker":0,"task":"src/main.rs:40:9","same_task":true},"fix":"...","docs":"..."}
+{"giong":"stuck-wait-end","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":9120,"worker":0,"task":"src/main.rs:40:9"}
+```
+
+## What happened
+
+A task has waited for the guard's threshold or longer for something in `giong::sync`: a `Mutex`, an `RwLock`, a `Semaphore` permit, or room in a bounded `mpsc` channel. `task` is where the task that has waited longest was spawned (for `own-task` and `circle`, the one that waits for itself), `on` the call it waits in, `value` the type the lock guards, and `waiters` how many tasks waited there when the line was written. `holder` is the task that took what they wait for, where that is known: not for an `RwLock` held by a guard, nor for a mutex taken outside a worker of this runtime, or one whose waiting futures their tasks no longer poll. A guard of `lock_owned`, or of a lock in a `static`, may have been given to another task since. A `task` of `null` is a task that has ended, or one whose worker did not answer.
+
+`cause` says why the wait does not end. The first three seldom end by themselves, and are reported in place of the others as soon as they are seen:
+
+- **`not-polled`**: the lock, the permit or the free slot was handed to a future that its task keeps but no longer polls (a *futurelock*). `holder` is that task, often the one that waits (`same_task`). It ends only if the task returns to that future or drops it.
+- **`own-task`**: the task waits for a mutex it took itself.
+- **`circle`**: tasks took a mutex each, and each waits for one another of them took.
+- **`held`**: the lock has been held all this time: by another task, or by this one with an `RwLock` guard or the guard of `lock_owned`.
+- **`busy`**: the lock changes hands, but the queue for it is long.
+
+The guard knows tasks, not the branches of one. Under `join!`, in a `giong::task::Scope` or in a `FuturesUnordered`, one branch can hold the mutex another waits for (`own-task`, or a link of a `circle`) and still let it go.
+
+A long wait for a permit or for room in a channel is ordinary (idle workers waiting for jobs, a slow receiver), so for those only `not-polled` is reported.
+
+## How to fix it
+
+- **`not-polled`**: look for a future that is started and then left while the task awaits something else. The usual one is a `select!` that polls `&mut future` and whose other arm awaits the same lock:
+
+  ```rust,ignore
+  let mut first = pin!(update(&lock)); // waits for the lock
+  select! {
+      _ = &mut first => {}
+      _ = giong::time::sleep(d) => update(&lock).await, // `first` is next in line, and nobody polls it
+  }
+  ```
+
+  Drop the future before awaiting anything else (`tokio::select!` does that with a future it is given by value), or give it a task of its own: `let mut first = giong::spawn(update(lock.clone()))`. The same happens to a `send` on a full bounded channel, and to futures kept in a `FuturesUnordered` or a stream while the loop's body awaits.
+- **`own-task`**: drop the first guard before locking again, or pass the guard to the function that needs it. If the task gave the guard to another task, that task has the lock: treat it as `held`. Under `join!` or in a `Scope`, the branches are one task: a guard one branch keeps across a long await stops the others.
+- **`circle`**: take the locks in the same order everywhere, or drop the first before waiting for the second.
+- **`held`**: the holder awaits something slow with the guard alive. Copy out what it needs and drop the guard before that await. An `RwLock` has no upgrade: a task that keeps its read guard and awaits `write()` waits for itself.
+- **`busy`**: hold the lock for less time, or split what it guards (a lock per key, one copy per worker).
+- A program that means to hold a lock for longer than the threshold is reported as `held`: raise the threshold above that time.
+
+[All error codes](README.md)
+"#),
     (40, r#"# GIONG-E0040: the recording could not be written
 
 In code: `giong::error::Code::RecordFailed`.
@@ -1323,79 +1369,107 @@ Raised by `giong::sandbox::seal()`. In code: `giong::error::Code::SandboxNotConf
 "#),
     (700, r#"# GIONG-E0700: the durable journal could not be written or read
 
-Raised by giong-durable, writing or reading a workflow journal (its own file journal, SQLite or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
+Raised by giong-durable, writing or reading the journal (its own file journal or PostgreSQL). In code: `giong::error::Code::DurableJournal`.
 
 ## What happened
 
-The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's table is missing.
+The journal's database refused or lost a write or a read: the database is down or unreachable, its disk is full, or the journal's tables are missing.
 
-For `FileJournal`: the file could not be written or synced (a full disk, an I/O error; the journal then writes nothing more until it is opened again), the file is not a journal, another journal has it open, or the file is damaged before its last batch. That last one is a record that fails its checksum with later batches after it: those batches were written after the damaged one was acknowledged, so the journal refuses to open rather than drop acknowledged records, and leaves the file as it is.
+What the workflows of the engine record is not lost by this: they stop where they are, and go on from the journal once it answers again. A call from outside a workflow (`Durable::start`, `send`, `status`) returns the error, and may or may not have been recorded. `Durable::call` waits for the journal instead, as the workflow it runs does: put a timeout around it where the caller must have an answer.
+
+A journal whose tables were made by a newer version of giong-durable is refused with this error too, and left as it is.
+
+For `FileJournal`: a write that failed is not retried on the open file, whose state is then unknown. The journal opens the file again and goes on by itself once that works (the disk has space again, say). When it cannot be opened in the first place: the file could not be written or synced (a full disk, an I/O error), the file is not a journal, another journal has it open, or the file is damaged before its last batch. That last one is a record that fails its check with later batches after it: those batches were written after the damaged one was acknowledged, so the journal refuses to open rather than drop acknowledged records, and leaves the file as it is.
 
 ## How to fix it
 
-- Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` once.
-- For a damaged journal file, restore it from a backup or a replica. To keep what can be read, copy the file and cut the copy at the damaged byte the message names; the records after it are lost.
-- The step that was being recorded may have had its effects: continue the workflow from `Durable::recover` rather than from the start, so that its recorded steps replay.
+- Check that the journal's database is reachable and has space; for PostgreSQL, run `PgJournal::migrate` when the service starts.
+- After a rollback to an older version: run the newer one in every process that shares the journal.
+- Ask again: `start` and `call` with the same id and input do nothing twice, and neither does `send_once`.
+- For a damaged journal file, restore it from a backup or a replica. To keep what can be read, copy the file and cut the copy at the byte the message names; the records after it are lost.
 
 [All error codes](README.md)
 "#),
     (701, r#"# GIONG-E0701: the workflow took another path than its journal
 
-Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDivergence`.
+Raised by giong-durable, running a workflow again from its journal. In code: `giong::error::Code::DurableDivergence`.
 
 ## What happened
 
-On replay, the workflow asked for a step whose position or name differs from the one its journal recorded there. The workflow's code chose its steps from something other than its input and its earlier steps' values (the clock, a random number, a configuration that changed), or its code changed while it was in flight. giong-durable stops it rather than feed it values recorded for another step.
+The workflow's code did not ask for the steps its journal holds: it asked for another step, or returned before it reached one it had recorded. It chose its steps from something other than its input and its earlier steps' values (the clock, a random number, a setting that changed), or its code changed while the workflow was running. The error names the step it asked for and the one the journal has.
+
+An older release that takes over a workflow which a newer one ran past a change meets it too, while a deploy is under way: there the code is right, and the newer release goes on with the workflow once the older one is gone.
+
+It is also raised when a step was dropped before it ended (inside a `select` or a timeout): nobody can say whether the step happened.
+
+giong-durable stops the workflow rather than give it values recorded for another step. `Durable::stuck` lists it, and it is tried again when the process starts next.
 
 ## How to fix it
 
 - Make the choice of steps depend only on the workflow's input and on values earlier steps returned; read the clock or draw random numbers inside a step, so that the value is recorded.
-- Deploy a change to a workflow's steps only once the workflows started on the old code have finished, or give the new path new step names in a new workflow.
+- Where a deploy changes a workflow's steps, branch on `Run::version`, so that workflows started by the old code keep their path.
+- Await each step where it is made: limit the time inside the step's body. `Run::recv` and `Run::join` take a timeout of their own.
+- A workflow that no code can finish any more is removed by hand: the README of giong-durable has the SQL under "Limits".
 
 [All error codes](README.md)
 "#),
     (702, r#"# GIONG-E0702: a recorded step value does not decode
 
-Raised by giong-durable, replaying a recovered workflow. In code: `giong::error::Code::DurableDecode`.
+Raised by giong-durable, reading a value back from the journal, or writing one. In code: `giong::error::Code::DurableDecode`.
 
 ## What happened
 
-A value recorded in the journal cannot be read as the type the step now returns: the step's return type changed since the workflow recorded it.
+A value recorded in the journal cannot be read as the type the code now asks for: the type of a step, an input or an output changed since it was recorded, or a message was sent as another type than `Run::recv` asks for. The error names both types, and whose value it is: a step, an input, an output or a message.
+
+`Durable::start` and `Durable::call` give it for an input of another type than the workflow's function takes. Nothing is started then, and the id stays free.
+
+A workflow whose own steps or input do not read is stopped, and listed in `Durable::stuck` until the process starts next. A message of another type is received all the same: `Run::recv` returns this error, and the workflow decides what comes next.
+
+A record that a newer version of giong-durable wrote, and this one does not know, is this error too.
+
+It is also raised for a value that cannot be written: one over 256 MiB, or one serde refuses.
 
 ## How to fix it
 
-- Keep a step's return type for workflows already in flight; to change it, give the changed step a new name.
+- Keep a step's type for the workflows already running. To change it, give the changed step a new name, behind `Run::version`: a new name alone is another path (GIONG-E0701).
+- Give a workflow an input of its type: `&1042i64` for a function that takes an `i64`, since a plain `&1042` is an `i32`.
+- With `Json<T>`, give new fields `#[serde(default)]`, so that old values still read.
+- Record a reference to large data (a file, an object's key) instead of the data.
 
 [All error codes](README.md)
 "#),
-    (703, r#"# GIONG-E0703: a transactional step failed and was rolled back
+    (703, r#"# GIONG-E0703: a step failed after its last attempt
 
-Raised by giong-durable, running `Run::tx_step` or `Run::tx_finish`. In code: `giong::error::Code::DurableStep`.
+Raised by giong-durable, running `Run::step` or `Run::tx_step`. In code: `giong::error::Code::DurableStep`.
 
 ## What happened
 
-A statement of the step's own transaction failed. The transaction was rolled back with the step's writes, and nothing was recorded.
+Every attempt at the step failed, or one failed with a `Failure::permanent`. The failure is recorded: the step does not run again, and returns this error on every replay. The last failure's text is in the message.
+
+The attempts of a transactional step were rolled back, with all they wrote.
 
 ## How to fix it
 
-- Fix the cause the message names (the PostgreSQL error is included).
-- Run the workflow again from `Durable::recover`: the step runs again, from the start of its transaction.
+- Handle it in the workflow: compensate for earlier steps, take another way, or pass it on with `?`, which finishes the workflow as failed.
+- For more attempts, or longer waits between them, use `Run::step_with` or `Run::tx_step_with` with a `Retry`; `Retry::new().attempts(u32::MAX)` has no end. Do not put a loop around the step instead: each turn is another step with another key, and a service that had acted, and whose answer was lost, acts again.
 
 [All error codes](README.md)
 "#),
     (705, r#"# GIONG-E0705: the workflow was already started
 
-Raised by giong-durable, `Durable::start` (or a deferred start's first step). In code: `giong::error::Code::DurableAlreadyStarted`.
+Raised by giong-durable, `Durable::start`, `Durable::call` or `Run::start`. In code: `giong::error::Code::DurableAlreadyStarted`.
 
 ## What happened
 
-A workflow with this id is already in the journal: running, finished, or kept by `Journal::compact`. A deferred start that fails this way rolls back its first step's writes.
+A workflow with this name and id is in the journal, running or finished, and was started with another input. (With the same input this is no error: the earlier start answers.)
 
 ## How to fix it
 
-- Workflow ids are unique: pick a new id for a new workflow.
-- To get the output of the finished one, call `Durable::output`; to continue an unfinished one, run it from `Durable::recover`.
-- To reuse ids, remove finished workflows with `Journal::forget`.
+- Give each piece of work an id of its own: an order's number, a request's idempotency key.
+- If it is the same work, start it with the same input, byte for byte: leave out what differs between two requests for the same thing, such as a time.
+- An id can be used again once its workflow has finished and is forgotten (`Builder::forget_after`). Do not call `Durable::forget` for the sake of one id: it deletes every workflow that finished before the age it is given, and with them what protects their ids from being started twice.
+- Inputs are compared as they are recorded. A `HashMap` in a `Json<T>` is written in another order each time: use a `BTreeMap`.
+- A field that new code adds to a `Json` input is written too, and makes the request another one than before the deploy: give it `#[serde(default, skip_serializing_if = "Option::is_none")]`.
 
 [All error codes](README.md)
 "#),
@@ -1405,29 +1479,128 @@ Raised by giong-durable, recording a step. In code: `giong::error::Code::Durable
 
 ## What happened
 
-Two executions of the same workflow run at once (two processes recovered it, or it was recovered while still running), and the other one recorded this step first. The journal keeps the first record; a transactional step that loses is rolled back with its writes.
+Two executions of the same workflow ran at once, and the other one recorded this step first. That happens when a worker stopped answering for longer than its lease, another worker took its workflows over, and the first came back in the middle of a step. The journal keeps the first record; a transactional step that comes second is rolled back with its writes.
+
+The engine handles this by itself: the second execution stops, and the workflow goes on where its lease is.
 
 ## How to fix it
 
-- Stop this execution: the other one owns the workflow.
-- Recover each workflow in one process only, for example by giving each process its own journal, or by recovering only after the previous process is gone.
+- Nothing, if it is rare.
+- If it is not, workers lose their lease while they still run: look for what blocks them (a long computation belongs on `giong::blocking`), or give the engine a longer `Builder::lease`.
 
 [All error codes](README.md)
 "#),
-    (707, r#"# GIONG-E0707: a request step failed before it had a response
+    (707, r#"# GIONG-E0707: a request step got no response
 
 Raised by giong-durable, running `Run::http`. In code: `giong::error::Code::DurableRequest`.
 
 ## What happened
 
-The request could not be sent, or no response came back (a refused connection, a timeout, a TLS failure). Nothing was recorded: the step has no result yet. The server may still have received the request and acted on it.
+No attempt at the request got a response (a refused connection, a timeout, a TLS failure), or the request could not be made at all. That is recorded: the step does not run again, and returns this error on every replay. The server may still have received a request and acted on it.
 
-A response with any status, 404 and 500 included, is not this error: it is the step's result, and it is recorded.
+A response with any status is not this error: it is the step's result. One that says "not now" (408, 425, 429, 500, 502, 503, 504) is tried again first, and is the result if the last attempt gets it too.
 
 ## How to fix it
 
-- Call `Run::http` again for the same step, now or after a pause: it sends the same `Idempotency-Key`, so a server that honours the header acts on the request at most once.
-- Or stop the workflow and run it again from `Durable::recover` later: the step is sent again, with the same key.
+- Handle it in the workflow, as for GIONG-E0703. To learn whether the server acted, ask it for the piece of work by a name of your own: put the order's number, say, in the request.
+- For more attempts, use `Run::http_with` with a `Retry`.
+
+[All error codes](README.md)
+"#),
+    (708, r#"# GIONG-E0708: the workflow failed
+
+Raised by giong-durable, `Durable::call`, `Durable::output` or `Run::join`. In code: `giong::error::Code::DurableWorkflowFailed`.
+
+## What happened
+
+The workflow finished, with a failure: its code returned an error. The message has the failure's text. It is recorded, so asking for the same id again returns the same failure and runs nothing.
+
+## How to fix it
+
+- Fix what the message names. To do the work again, start it with another id: this one stands for this outcome until the workflow is forgotten (`Builder::forget_after`).
+- If the workflow should have tried longer, give the step that failed a longer `Retry`.
+
+[All error codes](README.md)
+"#),
+    (709, r#"# GIONG-E0709: no running workflow has that id
+
+Raised by giong-durable, `Durable::send`, `Durable::send_once` or `Run::send`. In code: `giong::error::Code::DurableNotRunning`.
+
+## What happened
+
+A message is stored for a running workflow, and this one was never started, or has finished. Nothing was stored.
+
+`Durable::call` returns it, with another text, if the workflow finished on another worker and was forgotten before the call read its output.
+
+## How to fix it
+
+- Send after `Durable::start` returned: the workflow is there from then on.
+- Check the workflow's name and id; `Durable::status` says where it stands.
+- For a call: keep finished workflows for longer than a call may wait (`Builder::forget_after`, the age given to `Durable::forget`).
+
+[All error codes](README.md)
+"#),
+    (710, r#"# GIONG-E0710: no workflow is registered under that name
+
+Raised by giong-durable, `Durable::start`, `Durable::call` or `Run::start`. In code: `giong::error::Code::DurableUnknownWorkflow`.
+
+## What happened
+
+The engine has no code for the workflow's name, so it cannot run it. Nothing was started.
+
+## How to fix it
+
+- Register it with `Builder::workflow` before `Builder::open`, in every process that starts it.
+- To send a message to a workflow that other processes run, or to read its output, no registration is needed: `send`, `status` and `output` work with any name.
+
+[All error codes](README.md)
+"#),
+    (711, r#"# GIONG-E0711: a workflow's name or id, or a topic, is not valid
+
+Raised by giong-durable, `Builder::open`, or a call with a workflow's id. In code: `giong::error::Code::DurableConfig`.
+
+## What happened
+
+A workflow's name and id together are its key in the journal, as `name/id`. The name was empty or had a `/` or a NUL byte in it, the id was empty or had a NUL byte in it, the two were longer than 511 bytes together, or two workflows were registered under one name.
+
+A message's topic, and the key it is sent once for, have at most 512 bytes each and no NUL byte.
+
+## How to fix it
+
+- Use a short name without a `/`, and register each name once.
+- For an id that may be long, use a hash of it.
+
+[All error codes](README.md)
+"#),
+    (712, r#"# GIONG-E0712: the durable engine was shut down
+
+Raised by giong-durable, any call that starts or waits for a workflow. In code: `giong::error::Code::DurableClosed`.
+
+## What happened
+
+`Durable::shutdown` was called on this engine. It begins no step and starts nothing any more, and calls that waited for a workflow end with this error. The unfinished workflows are in the journal: another process that shares it takes them over within a second (`Builder::poll`), or this one goes on with them when it starts next.
+
+## How to fix it
+
+- Stop taking requests before `Durable::shutdown`.
+- A caller that got this error can ask again, with the same id, another process or this one after its restart.
+
+[All error codes](README.md)
+"#),
+    (713, r#"# GIONG-E0713: a workflow panicked
+
+Raised by giong-durable, running a workflow. In code: `giong::error::Code::DurablePanicked`.
+
+## What happened
+
+The workflow's code panicked. The step it was in recorded nothing; the steps before it are recorded. A panic is a bug, and would come again at once, so the engine does not try the workflow again by itself: `Durable::stuck` lists it, calls for it get this error on every worker, and it is tried again when the process starts next.
+
+If a `Durable::call` ran the code and it panicked before its first step, nothing is in the journal: the call gets the error, and the id is as free as before.
+
+## How to fix it
+
+- Fix the panic and deploy: the workflow goes on after its last recorded step.
+- For a failure that is expected, return a `Failure` instead.
 
 [All error codes](README.md)
 "#),
@@ -1627,7 +1800,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 ## What happened
 
-The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 client resets its stream with `RST_STREAM`) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
+The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 or HTTP/3 client resets its stream) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
 
 ## How to fix it
 
@@ -1644,7 +1817,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 The request body uses `Transfer-Encoding: chunked`, and its framing is broken: a chunk size that is not hexadecimal, a chunk not followed by CRLF, a line longer than 4 KiB, or more than 16 KiB of chunk extensions in all. The pieces before the broken framing were delivered. The connection closes after the response.
 
-Over HTTP/2 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, or more data than the flow-control window allowed. The server resets the stream (`RST_STREAM`); the connection goes on.
+Over HTTP/2 and HTTP/3 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, a frame that does not belong there, or, over HTTP/2, more data than the flow-control window allowed. The server resets the stream; the connection goes on, unless the fault was one of the whole connection.
 
 ## How to fix it
 
@@ -2203,7 +2376,7 @@ Raised by giong-web's `Timeout` middleware: answered with `503 Service Unavailab
 
 ## What happened
 
-The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, which cancels whatever it was waiting for (a query, a call to another service). The detail gives the limit.
+The handler, with the middleware after `Timeout`, did not produce a response within the limit given to `Timeout::new`. Its future was dropped, so nothing in the service waits any longer, but work it had sent elsewhere may still run to its end: a statement sent to PostgreSQL or MySQL, a command sent to Redis, a request another service has already received. The detail gives the limit.
 
 ## How to fix it
 
@@ -3099,6 +3272,7 @@ The server reported an error for a statement. The message contains the server's 
 - Match on `Error::server_code()` in code, not on the message, which the server may translate.
 - `40001` and `40P01` mean the transaction should be retried from the start.
 - A message saying that a statement of the transaction was given up comes from giong-postgres rather than the server (`Error::server_code()` is `None`): a statement in the transaction was dropped before its answer came and may have run, so the transaction may hold work the application believes undone, and this statement (or `COMMIT`) was not sent. Drop the transaction, which rolls it back, and run it again from the start.
+- A message starting with `BEGIN failed` means the transaction never started, so none of its statements ran: `BEGIN` travels with the first statement, which reports its error. Drop the transaction and run it again from the start.
 
 [All error codes](README.md)
 "#),
@@ -3686,11 +3860,14 @@ Raised by giong-quic, building a `ServerConfig`, `ClientConfig` or `TransportCon
 
 The configuration cannot work for QUIC. QUIC carries TLS 1.3 only (RFC 9001), so a rustls configuration that allows no TLS 1.3 is refused; QUIC also requires an ALPN protocol to be agreed, so a configuration with no `alpn_protocols` is refused. A transport setting out of range (for example a window larger than 2^62 bytes) is refused too.
 
+Binding an endpoint raises it as well when `GIONG_QUIC_ENGINE` in the environment names an engine this build does not have: `native` without giong-quic's `unstable-native-quic` feature, or any value other than `native` and `quinn`.
+
 ## How to fix it
 
 - Build the rustls configuration with TLS 1.3 enabled (rustls' defaults include it).
 - Set `alpn_protocols`, for example `vec![b"h3".to_vec()]` for HTTP/3.
 - Keep transport settings within the ranges given in their documentation.
+- Unset `GIONG_QUIC_ENGINE`, or build with the feature it needs.
 
 [All error codes](README.md)
 "#),
@@ -3702,10 +3879,13 @@ Raised by giong-quic, `Endpoint::connect`. In code: `giong::error::Code::QuicCon
 
 The handshake did not complete. The server did not answer over UDP before the idle timeout, refused the connection, or the TLS handshake failed: the certificate is not valid for the server name, or client and server offer no common ALPN protocol. The underlying reason is in the message.
 
+`connect` also raises it at once, with nothing sent, when the endpoint's socket cannot send to the server's address: the endpoint is bound to an IPv4 address and the server's is IPv6, or it is bound to one IPv6 address (on Windows also to `[::]`) and the server's is IPv4. The message then names both addresses.
+
 ## How to fix it
 
 - Check that the server listens on that address and that UDP to it is not blocked by a firewall.
 - Check that the server's certificate covers the server name passed to `connect`.
+- Bind the client endpoint to an address of the server's family: `0.0.0.0:0` for an IPv4 server, `[::]:0` for an IPv6 one. On Linux and macOS, `[::]:0` reaches IPv4 servers too, but not on a Linux system with `net.ipv6.bindv6only` set, where the connect fails only after the idle timeout.
 - Make the client's and server's `alpn_protocols` share at least one protocol.
 
 [All error codes](README.md)
@@ -3718,11 +3898,14 @@ Raised by giong-quic, by any operation on a `Connection` or its streams. In code
 
 The connection is closed. The peer closed it (with an application or transport error code, given in the message), this side closed it, or no packet arrived for longer than the idle timeout.
 
+A message that begins `the stream is closed` is about one stream alone: it was finished or reset before, so it takes no more data (`write_all`, `finish`), and nobody can stop it any more (`stopped`). The connection and its other streams go on.
+
 ## How to fix it
 
 - Open a new connection; a lost QUIC connection does not come back.
 - If it timed out on an idle connection, raise `TransportConfig::idle_timeout` or send something periodically.
 - If the peer closed it with an error, the peer's logs say why.
+- If only the stream is closed, write to it before `finish` or `reset`, and open another stream for more.
 
 [All error codes](README.md)
 "#),
@@ -4864,6 +5047,95 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 
 [All error codes](README.md)
 "#),
+    (4500, r#"# GIONG-E4500: invalid MCP server declaration
+
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+
+## What happened
+
+The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+
+It is a panic because it is a bug in the program, found the first time the program starts.
+
+## How to fix it
+
+- The message ends with the fix for the case it met.
+- For an argument type that is an enum with `#[serde(tag = ...)]`, or a struct with `#[serde(flatten)]`, serde does not tell the names of the fields: write the schema with `Tool::input_schema`.
+- Argument names are the ones clients send, after `#[serde(rename)]`. `a.b` is the field `b` of the argument `a`.
+- A test that calls the function which builds the server finds all of these before a deploy.
+
+[All error codes](README.md)
+"#),
+    (4501, r#"# GIONG-E4501: the arguments do not fit
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+
+## What happened
+
+A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+
+Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+
+## How to fix it
+
+- The model usually calls again, rightly, by itself.
+- If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
+
+[All error codes](README.md)
+"#),
+    (4502, r#"# GIONG-E4502: the call failed
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+
+## What happened
+
+The handler returned an error that was not made for the model (any error that reached it through `?`), or panicked. The client reads only this code, because such an error may name hosts, files or queries.
+
+The server writes the cause on its standard error, as one JSON line:
+
+```json
+{"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
+```
+
+## How to fix it
+
+- Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+
+[All error codes](README.md)
+"#),
+    (4503, r#"# GIONG-E4503: the tool's answer is not what it declares
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerOutput`.
+
+## What happened
+
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+
+## How to fix it
+
+- Answer with `Output::json(&value)` where `value` is a `T`.
+- If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
+- If the answer has no fixed form, leave out `Tool::returns`.
+
+[All error codes](README.md)
+"#),
+    (4504, r#"# GIONG-E4504: the MCP answer is too large
+
+Answered by giong-mcp-server to the client, as a JSON-RPC error. In code: `giong::error::Code::McpServerAnswerTooLarge`.
+
+## What happened
+
+The answer to a request was larger than 4 MiB, as JSON. It was not sent: a client would have to hold all of it, and a model cannot read that much.
+
+## How to fix it
+
+- Give the tool arguments that ask for less: a limit, a page, a filter.
+- For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.
@@ -5009,7 +5281,7 @@ Raised by the `giong` command (giong-cli): `giong check`, `giong dev` and `giong
 
 ## What happened
 
-The compiler reported an error. `giong dev` stops the build that was running, so that no request is answered by code older than the files, and builds again on the next save; `giong dev status` shows the first errors in `failure`.
+The compiler reported an error. `giong dev` stops the build that was running, so that no request is answered by code older than the files, and builds again on the next save; `giong dev status` and `giong dev wait` hold the first errors in `failure`: the compiler's own text in `detail`, cut to 3 errors and 4 KB, and where each of them is in `errors` (`code`, `title`, `file`, `line`, `column`); `giong check` shows all of them, and `cargo build` those of the linker, which `giong check` does not run.
 
 ## How to fix it
 
@@ -5098,7 +5370,7 @@ Another process listens on the port the service is configured to use, so the ser
 
 - Stop the other process, or use another port. `giong dev` names the process that listens there when the system says (Linux, macOS, Windows); otherwise `ss -ltnp` on Linux, `lsof -i :PORT` on macOS or `netstat -ano` on Windows shows which one.
 - When the process is `giong dev` itself, it holds the port for the service and hands the socket down: the service must bind exactly `LISTEN` with `giong::net::TcpListener` (giong 1.5 or later, which giong-web's `serve` uses), not `std::net::TcpListener` or another runtime's listener.
-- When it is a `giong dev` of another project, the message names the project: `giong dev stop` there, or `giong dev stop --all` stops every `giong dev` on this machine. `giong dev status --all` lists them.
+- When it is a `giong dev` of another project, or of another git worktree of this one, the message names its directory. Serve this one on another port, with `giong dev --listen 127.0.0.1:PORT` or `LISTEN` in `.env`. If you started the other one and are done with it, run `giong dev stop` in that directory. `giong dev status --all` lists every one on this machine.
 
 [All error codes](README.md)
 "#),
@@ -5139,6 +5411,8 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 ## What happened
 
 The service `giong dev` started exited by itself (it panicked, returned an error from `main`, or was killed), at start-up or later. The finding carries its exit status and the last lines it printed. When it was a new build that stopped before it served, `giong dev` stopped the build that ran before it too: nothing older than the files answers. `giong dev status` shows the same finding in `failure` until a build serves again; `giong dev` does not restart a service that stopped on its own until the next save.
+
+When what ended the service is an error of giong with a code of its own (`GIONG-E5043` for a migration that was changed, `GIONG-E1201` for a route), the finding has that code, message and fix instead of this one, and `failure.stage` still says when it stopped (`start` or `exited`).
 
 ## How to fix it
 

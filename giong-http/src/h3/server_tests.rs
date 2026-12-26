@@ -2,6 +2,7 @@
 //! frames by hand (so that it can also write wrong ones) against
 //! `Server::serve_h3` on the same worker.
 
+use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -811,8 +812,10 @@ fn unknown_control_frames_are_bounded_per_second_not_for_the_connection_s_life()
 
 /// What a client sees of a connection the server closed with an error.
 async fn closed_with(client: &Client) -> String {
+    let start = Instant::now();
     // The next thing done on the connection reports its end.
     loop {
+        assert!(start.elapsed() < Duration::from_secs(60), "still open");
         match roundtrip(client, get("/")).await {
             Ok(_) => giong::time::sleep(std::time::Duration::from_millis(5)).await,
             Err(e) => return text(&e),
@@ -1212,16 +1215,17 @@ fn shutdown_finishes_accepted_requests_and_rejects_later_ones() {
 #[test]
 fn shutdown_in_two_steps_takes_the_requests_already_on_their_way() {
     run(|| async {
-        // Shorter than what is left of the request in progress (/sleep, 200
-        // ms), which keeps the connection open after the second GOAWAY.
-        let linger = Duration::from_millis(100);
+        // Longer than the machine pauses: the request below must come within
+        // it.
+        let linger = Duration::from_secs(2);
         let client = connect_to(Server::new().shutdown_linger(linger)).await;
         let mut control = ControlStream::accept(&client.conn).await;
-        // A request in progress when the shutdown is asked for.
+        // A request in progress when the shutdown is asked for. It ends when
+        // the client ends its body, and keeps the connection open until then.
         let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
-        send.write_all(&get("/sleep")).await.unwrap();
-        send.finish().unwrap();
-        giong::time::sleep(Duration::from_millis(50)).await;
+        send.write_all(&post("/upload", &[])).await.unwrap();
+        // Sent after it, and answered: the server has it.
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
         let asked = Instant::now();
         giong::handle().shutdown();
         // The first GOAWAY refuses nothing: it names the last stream a
@@ -1230,14 +1234,16 @@ fn shutdown_in_two_steps_takes_the_requests_already_on_their_way() {
         // A request sent before the client heard of it (here, just after)
         // is still taken and answered.
         assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
-        // Then the GOAWAY that names the first stream refused: streams 0
-        // and 4 were accepted.
-        assert_eq!(control.goaway().await, 8);
+        // Then the GOAWAY that names the first stream refused: streams 0,
+        // 4 and 8 were accepted.
+        assert_eq!(control.goaway().await, 12);
         assert!(asked.elapsed() >= linger, "{:?}", asked.elapsed());
         let error = roundtrip(&client, get("/")).await.expect_err("a reset");
         assert!(text(&error).contains("code 267"), "{error}");
+        send.write_all(&data(&[1, 2, 3])).await.unwrap();
+        send.finish().unwrap();
         let reply = parse(&recv.read_to_end(1 << 20).await.unwrap());
-        assert_eq!((reply.status(), &reply.body[..]), (200, &b"slept"[..]));
+        assert_eq!((reply.status(), &reply.body[..]), (200, &b"3 6"[..]));
         let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
     });
@@ -1681,6 +1687,44 @@ fn a_section_answered_431_undecoded_is_cancelled_for_the_encoder() {
     });
 }
 
+/// An encoder keeps an entry for as long as a section that refers to it may
+/// still be read: a request given up without all of its sections read says
+/// so (RFC 9204, section 2.2.2.2).
+#[test]
+fn a_request_not_read_to_its_end_is_cancelled_for_the_encoder() {
+    run(|| async {
+        // Reset by the client with a part of its section on the way.
+        let client = connect_to(Server::new().qpack_table_size(220)).await;
+        let (mut send, _recv) = client.conn.open_bi().await.unwrap();
+        send.write_all(&dynamic_get()[..5]).await.unwrap();
+        giong::time::sleep(std::time::Duration::from_millis(50)).await;
+        send.reset(0x10c);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of a reset request").1, [0x40]);
+
+        // Answered with 413, its trailers not read.
+        let server = Server::new().qpack_table_size(220).max_body_size(10);
+        let client = connect_to(server).await;
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        let mut request = post("/echo", &[]);
+        request.extend_from_slice(&data(&[7; 20]));
+        send.write_all(&request).await.unwrap();
+        let reply = recv.read_to_end(1 << 20).await.unwrap();
+        assert_eq!(parse(&reply).status(), 413);
+        let decoder = server_stream(&client.conn, 0x03, 1);
+        let said = giong::time::timeout(std::time::Duration::from_secs(5), decoder).await;
+        assert_eq!(said.expect("nothing said of unread trailers").1, [0x40]);
+
+        // One read to its end is not: the acknowledgment says it all.
+        let _encoder = encoder_stream(&client, INSERTS).await;
+        assert_eq!(
+            roundtrip(&client, dynamic_get()).await.unwrap().status(),
+            200
+        );
+    });
+}
+
 #[test]
 fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
     run(|| async {
@@ -1701,6 +1745,33 @@ fn a_client_that_never_reads_the_decoder_stream_cannot_grow_it() {
         }
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x107") || seen.contains("263"), "{seen}");
+    });
+}
+
+/// Every request not read adds a Stream Cancellation to the decoder stream,
+/// those refused under load too.
+#[test]
+fn refused_requests_cannot_grow_the_decoder_stream_either() {
+    run(|| async {
+        let transport = TransportConfig::default().windows(32, 1 << 20);
+        let client = connect_with(Server::new().qpack_table_size(220), transport).await;
+        // Served, so that it is requests that are refused from here on, not the
+        // connection.
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        crate::memlimit::FORCED.with(|f| f.set(Some(giong::observe::MemoryStage::Refuse)));
+        let mut end = String::new();
+        for _ in 0..200 {
+            end = match roundtrip(&client, get("/")).await {
+                Ok(reply) => panic!("answered {}", reply.status()),
+                Err(e) => text(&e),
+            };
+            // H3_REQUEST_REJECTED, until too much is unsaid:
+            // H3_EXCESSIVE_LOAD.
+            if !end.contains("267") {
+                break;
+            }
+        }
+        assert!(end.contains("0x107") || end.contains("263"), "{end}");
     });
 }
 
@@ -1728,5 +1799,483 @@ fn an_encoder_stream_that_breaks_rfc_9204_closes_the_connection() {
         let _ = roundtrip(&client, request).await;
         let seen = closed_with(&client).await;
         assert!(seen.contains("0x200") || seen.contains("512"), "{seen}");
+    });
+}
+
+const ENGINE: &str = "GIONG_QUIC_ENGINE";
+
+fn native() -> bool {
+    std::env::var_os(ENGINE).is_some_and(|engine| engine == "native")
+}
+
+/// All of these tests again, on Gióng's own QUIC engine, which a process
+/// chooses.
+#[test]
+fn on_the_native_quic_engine() {
+    if !native() {
+        let mut all = std::process::Command::new(std::env::current_exe().unwrap());
+        all.arg("h3::server_tests::").env(ENGINE, "native");
+        assert!(all.status().unwrap().success());
+    }
+}
+
+/// [`run`] for the tests of connections that park, which those of Gióng's
+/// own QUIC engine do: on the other one there is nothing to test.
+fn run_parking<F: std::future::Future<Output = ()>>(test: impl FnOnce() -> F) {
+    if native() {
+        run(test);
+    }
+}
+
+/// How long a connection is idle before it parks, in the tests of that.
+const PARK: Duration = Duration::from_millis(30);
+
+fn parks() -> usize {
+    crate::park::PARKS.with(std::cell::Cell::get)
+}
+
+/// Waits for the server to have parked `n` connections since the test began.
+async fn parked(n: usize) {
+    let start = Instant::now();
+    while parks() < n {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{} parks",
+            parks()
+        );
+        giong::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(parks(), n);
+}
+
+/// A client whose connection has answered a request and parked.
+async fn connect_parked(server: Server) -> Client {
+    let before = parks();
+    let client = connect_to(server.park_idle_after(PARK)).await;
+    assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+    parked(before + 1).await;
+    client
+}
+
+#[test]
+fn an_idle_connection_parks_and_answers_the_next_request() {
+    run_parking(|| async {
+        let client = connect_parked(Server::new()).await;
+        for round in 2..5 {
+            // The handler looks at the client's address.
+            let reply = roundtrip(&client, get("/")).await.unwrap();
+            assert_eq!(&reply.body[..], b"hello over HTTP/3");
+            let body = pattern(100_000);
+            let request = [post("/echo", &[]), data(&body)].concat();
+            assert_eq!(roundtrip(&client, request).await.unwrap().body, body);
+            parked(round).await;
+        }
+    });
+}
+
+#[test]
+fn a_connection_that_never_asked_for_anything_parks_too() {
+    run_parking(|| async {
+        let (conn, _endpoint) = connect_bare(Server::new().park_idle_after(PARK)).await;
+        parked(1).await;
+        // Its first streams come only now.
+        let mut control = conn.open_uni().await.unwrap();
+        let mut out = vec![0x00];
+        Settings::write_frame(&mut out, 1 << 20, 0);
+        control.write_all(&out).await.unwrap();
+        let client = Client {
+            conn,
+            control,
+            _endpoint,
+        };
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        parked(2).await;
+    });
+}
+
+#[test]
+fn no_connection_parks_with_parking_off() {
+    run_parking(|| async {
+        for server in [
+            Server::new().park_idle_after(Duration::ZERO),
+            Server::new().park_idle_after(Duration::from_secs(3600)),
+            // Its table would have to be kept.
+            Server::new().park_idle_after(PARK).qpack_table_size(4096),
+        ] {
+            let client = connect_to(server).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            // The other one parks, and was idle for less long.
+            connect_parked(Server::new()).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        }
+        assert_eq!(parks(), 3);
+    });
+}
+
+#[test]
+fn a_connection_of_the_default_quic_engine_does_not_park() {
+    if native() {
+        return;
+    }
+    run(|| async {
+        let client = connect_to(Server::new().park_idle_after(PARK)).await;
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        giong::time::sleep(5 * PARK).await;
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        assert_eq!(parks(), 0);
+    });
+}
+
+#[test]
+fn a_connection_that_came_back_soon_waits_longer_before_it_parks_again() {
+    run_parking(|| async {
+        let client = connect_parked(Server::new()).await;
+        // Woken just after it had parked. A machine that pauses here for
+        // eight times the wait makes the client one that came back late: then
+        // once more.
+        let mut n = 1;
+        loop {
+            let woken = Instant::now();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            let came_back = woken.elapsed();
+            n += 1;
+            parked(n).await;
+            if came_back < 4 * PARK {
+                assert!(woken.elapsed() >= 10 * PARK, "{:?}", woken.elapsed());
+                break;
+            }
+        }
+        // Then after a pause that is no short one: no longer, once the
+        // machine does not pause.
+        for round in 1.. {
+            assert!(round < 20);
+            giong::time::sleep(9 * PARK).await;
+            let woken = Instant::now();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            parked(n + round).await;
+            if woken.elapsed() < 10 * PARK {
+                break;
+            }
+        }
+    });
+}
+
+/// What the client said before its connection parked holds after it.
+#[test]
+fn a_parked_connection_remembers_what_the_client_said() {
+    // MAX_PUSH_ID 5, GOAWAY 8.
+    const SAID: &[u8] = b"\x0d\x01\x05\x07\x01\x08";
+    async fn told(open: &RefCell<Vec<SendStream>>) -> Client {
+        let mut client = connect_to(Server::new().park_idle_after(PARK)).await;
+        client.control.write_all(SAID).await.unwrap();
+        for kind in [0x02, 0x03] {
+            let mut qpack = client.conn.open_uni().await.unwrap();
+            qpack.write_all(&[kind]).await.unwrap();
+            // Open for as long as the connection.
+            open.borrow_mut().push(qpack);
+        }
+        let before = parks();
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        parked(before + 1).await;
+        client
+    }
+    run_parking(|| async {
+        let open = RefCell::new(Vec::new());
+        let control: [(&[u8], &str); 6] = [
+            // MAX_PUSH_ID 4 goes down, GOAWAY 12 goes up: H3_ID_ERROR.
+            (b"\x0d\x01\x04", "264"),
+            (b"\x07\x01\x0c", "264"),
+            // A push that was not allowed.
+            (b"\x03\x01\x06", "264"),
+            // SETTINGS a second time: H3_FRAME_UNEXPECTED.
+            (b"\x04\x00", "261"),
+            // As it was, or further that way, and a push that was allowed;
+            // then DATA on the control stream.
+            (b"\x0d\x01\x05\x07\x01\x04\x03\x01\x05\x00\x00", "261"),
+            // H3_FRAME_ERROR.
+            (b"\x07\x02\x04\x04", "262"),
+        ];
+        for (bytes, code) in control {
+            let mut client = told(&open).await;
+            client.control.write_all(bytes).await.unwrap();
+            let seen = closed_with(&client).await;
+            assert!(seen.contains(code), "{bytes:?}: {seen}");
+        }
+        // A second stream of each critical kind: H3_STREAM_CREATION_ERROR.
+        for kind in [0x00, 0x02, 0x03] {
+            let client = told(&open).await;
+            let mut second = client.conn.open_uni().await.unwrap();
+            second.write_all(&[kind]).await.unwrap();
+            let seen = closed_with(&client).await;
+            assert!(seen.contains("259"), "{kind}: {seen}");
+        }
+        // The end of one: H3_CLOSED_CRITICAL_STREAM.
+        let mut client = told(&open).await;
+        client.control.finish().unwrap();
+        let seen = closed_with(&client).await;
+        assert!(seen.contains("260"), "{seen}");
+        let mut client = told(&open).await;
+        client.control.reset(0);
+        let seen = closed_with(&client).await;
+        assert!(seen.contains("260"), "{seen}");
+        // An urgency for the request before the park: nothing to keep for
+        // it, so the connection parks again.
+        let mut client = told(&open).await;
+        let before = parks();
+        let update = priority_update(kind::PRIORITY_UPDATE_REQUEST, 0, "u=0");
+        client.control.write_all(&update).await.unwrap();
+        parked(before + 1).await;
+        // What the QPACK streams may not carry without a dynamic table.
+        for (kind, bytes, code) in [
+            (0x02, &[0x3f, 0xff, 0x01][..], "513"),
+            (0x03, &[0x01], "514"),
+        ] {
+            let client = connect_to(Server::new().park_idle_after(PARK)).await;
+            let mut qpack = client.conn.open_uni().await.unwrap();
+            qpack.write_all(&[kind]).await.unwrap();
+            let before = parks();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            parked(before + 1).await;
+            qpack.write_all(bytes).await.unwrap();
+            let seen = closed_with(&client).await;
+            assert!(seen.contains(code), "{kind}: {seen}");
+        }
+    });
+}
+
+#[test]
+fn a_connection_in_the_middle_of_something_does_not_park() {
+    run_parking(|| async {
+        // Each of these holds something of the client's that would be lost.
+        let server = || Server::new().park_idle_after(PARK);
+        // A request being answered.
+        let sleeping = connect_to(server()).await;
+        let (mut send, mut answer) = sleeping.conn.open_bi().await.unwrap();
+        send.write_all(&post("/upload", &[])).await.unwrap();
+        // A frame on the control stream of which a part has come, read or
+        // skipped.
+        let mut cut = Vec::new();
+        for part in [&b"\x0d"[..], b"\x07\x02\x40", b"\x21\x04ab"] {
+            let mut client = connect_to(server()).await;
+            client.control.write_all(part).await.unwrap();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            cut.push(client);
+        }
+        // A stream that has not said what it is.
+        let unsaid = connect_to(server()).await;
+        let mut stream = unsaid.conn.open_uni().await.unwrap();
+        stream.write_all(&[0x40]).await.unwrap();
+        assert_eq!(roundtrip(&unsaid, get("/")).await.unwrap().status(), 200);
+        // An urgency for a request that is still to come.
+        let mut urgent = connect_to(server()).await;
+        let update = priority_update(kind::PRIORITY_UPDATE_REQUEST, 4, "u=0");
+        urgent.control.write_all(&update).await.unwrap();
+        assert_eq!(roundtrip(&urgent, get("/")).await.unwrap().status(), 200);
+        // A control stream before its SETTINGS.
+        let (bare, _endpoint) = connect_bare(server()).await;
+        let mut control = bare.open_uni().await.unwrap();
+        control.write_all(&[0x00]).await.unwrap();
+        // Later than all of them, one that parks, and once more after ten
+        // times the wait.
+        let last = connect_parked(Server::new()).await;
+        assert_eq!(roundtrip(&last, get("/")).await.unwrap().status(), 200);
+        parked(2).await;
+        // Longer than the count of odd frames holds a connection up.
+        giong::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(parks(), 2);
+        // They go on where they were, and then park.
+        send.write_all(&data(b"abc")).await.unwrap();
+        send.finish().unwrap();
+        let reply = parse(&answer.read_to_end(1 << 20).await.unwrap());
+        assert_eq!(&reply.body[..], b"3 294");
+        parked(3).await;
+        for (client, rest) in cut.iter_mut().zip([&b"\x01\x05"[..], b"\x04", b"cd"]) {
+            client.control.write_all(rest).await.unwrap();
+        }
+        // Stream type 0x2f, unknown: refused, and no more said of it.
+        stream.write_all(&[0x2f]).await.unwrap();
+        // The request the urgency was for.
+        assert_eq!(roundtrip(&urgent, get("/")).await.unwrap().status(), 200);
+        let mut settings = Vec::new();
+        Settings::write_frame(&mut settings, 1 << 20, 0);
+        control.write_all(&settings).await.unwrap();
+        parked(9).await;
+        for client in cut.iter().chain([&sleeping, &unsaid, &urgent]) {
+            assert_eq!(roundtrip(client, get("/")).await.unwrap().status(), 200);
+        }
+    });
+}
+
+/// What comes in the very turn in which the connection is to park, before the
+/// task that reads it has run, is not lost with that task.
+#[test]
+fn what_arrives_as_a_connection_parks_is_not_lost() {
+    run_parking(|| async {
+        for round in 0..12 {
+            let mut client = connect_to(Server::new().park_idle_after(PARK)).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            // MAX_PUSH_ID 5, cut. It is on its way after some turns; then
+            // nothing runs until it is past time to park.
+            client.control.write_all(b"\x0d").await.unwrap();
+            for _ in 0..round {
+                giong::yield_now().await;
+            }
+            std::thread::sleep(2 * PARK);
+            giong::time::sleep(PARK / 3).await;
+            client.control.write_all(b"\x01\x05").await.unwrap();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            // Allowed since; the next is not.
+            client.control.write_all(b"\x03\x01\x05").await.unwrap();
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            client.control.write_all(b"\x03\x01\x06").await.unwrap();
+            assert!(closed_with(&client).await.contains("264"));
+        }
+    });
+}
+
+/// So is the end of the connection, by the client or for a fault of the
+/// client's: it gives its place up.
+#[test]
+fn a_connection_that_ends_as_it_parks_gives_its_place_up() {
+    run_parking(|| async {
+        let (addr, cfg) = one_place(TransportConfig::default());
+        let mut before: Option<Client> = None;
+        for round in 0..24 {
+            let start = Instant::now();
+            let mut client = connect_at(addr, &cfg).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            assert!(start.elapsed() < Duration::from_secs(20), "round {round}");
+            drop(before.take());
+            if round % 2 == 0 {
+                client.conn.close(0x100, b"");
+            } else {
+                // DATA on the control stream.
+                client.control.write_all(&[0x00; 3]).await.unwrap();
+            }
+            for _ in 0..round / 2 {
+                giong::yield_now().await;
+            }
+            std::thread::sleep(2 * PARK);
+            // Says nothing more, but is there.
+            before = Some(client);
+        }
+    });
+}
+
+/// It parks when it has had no request for so long, not when it had none at
+/// the last look.
+#[test]
+fn a_connection_that_is_asked_often_never_parks() {
+    run_parking(|| async {
+        let client = connect_to(Server::new().park_idle_after(PARK)).await;
+        // The last two times it was asked something.
+        let (mut asked, mut before) = ([Instant::now(); 2], parks());
+        for i in 0..80 {
+            // Not in step with the server's looks.
+            giong::time::sleep(PARK / 9 * (1 + i % 4)).await;
+            // It may have, if the machine paused. The server's time for the
+            // last request is that of the start of its turn, which was
+            // after the request before.
+            assert!(parks() == before || asked[0].elapsed() >= PARK);
+            (asked, before) = ([asked[1], Instant::now()], parks());
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        }
+    });
+}
+
+/// How many unknown frames a client may send in a second is counted on the
+/// connection: it does not park before that second is over.
+#[test]
+fn a_connection_does_not_park_to_get_a_new_budget() {
+    run_parking(|| async {
+        let mut client = connect_to(Server::new().park_idle_after(PARK)).await;
+        let sent = Instant::now();
+        client.control.write_all(&[0x21, 0x01, 0x00]).await.unwrap();
+        assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+        parked(1).await;
+        assert!(sent.elapsed() >= Duration::from_secs(1));
+    });
+}
+
+/// At its start, not when the time for the last requests is over.
+#[test]
+fn a_parked_connection_is_told_of_a_shutdown_at_once() {
+    run_parking(|| async {
+        let linger = Duration::from_secs(60);
+        let client = connect_parked(Server::new().shutdown_linger(linger)).await;
+        let mut control = ControlStream::accept(&client.conn).await;
+        giong::handle().shutdown();
+        let asked = Instant::now();
+        assert_eq!(control.goaway().await, (1 << 62) - 4);
+        assert!(asked.elapsed() < linger / 2);
+        client.conn.close(0x100, b"");
+    });
+}
+
+#[test]
+fn a_parked_connection_is_told_of_a_shutdown() {
+    run_parking(|| async {
+        // Longer than the machine pauses: the request must come within it.
+        let linger = Duration::from_secs(2);
+        let client = connect_parked(Server::new().shutdown_linger(linger)).await;
+        let mut control = ControlStream::accept(&client.conn).await;
+        giong::handle().shutdown();
+        assert_eq!(control.goaway().await, (1 << 62) - 4);
+        // Still taken: stream 4, after one before the park. Being answered
+        // (/upload) it keeps the connection open after the second GOAWAY.
+        let (mut send, mut answer) = client.conn.open_bi().await.unwrap();
+        send.write_all(&post("/upload", &[])).await.unwrap();
+        assert_eq!(control.goaway().await, 8);
+        send.finish().unwrap();
+        let reply = parse(&answer.read_to_end(1 << 20).await.unwrap());
+        assert_eq!(&reply.body[..], b"0 0");
+        let end = closed_after_shutdown(&client).await;
+        assert!(end.contains("closed by peer: 256"), "{end}");
+    });
+}
+
+/// A server that parks and has a place for one connection: the next one is
+/// served once the one before has given it up.
+fn one_place(transport: TransportConfig) -> (std::net::SocketAddr, ClientConfig) {
+    let (server_tls, client_tls) = tls();
+    let config = ServerConfig::new(server_tls).unwrap().transport(transport);
+    let endpoint = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    drop(giong::spawn(async move {
+        let server = Server::new().max_connections(1).park_idle_after(PARK);
+        server.serve_h3(endpoint, App).await;
+    }));
+    (addr, ClientConfig::new(client_tls).unwrap())
+}
+
+async fn connect_at(addr: std::net::SocketAddr, cfg: &ClientConfig) -> Client {
+    let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint.connect(addr, "localhost", cfg).await.unwrap();
+    let control = conn.open_uni().await.unwrap();
+    Client {
+        conn: Rc::new(conn),
+        control,
+        _endpoint: endpoint,
+    }
+}
+
+#[test]
+fn a_parked_connection_gives_its_place_up_once_it_is_over() {
+    run_parking(|| async {
+        // Closed by the server's idle timeout, too.
+        let transport = TransportConfig::default().idle_timeout(Duration::from_secs(1));
+        let (addr, cfg) = one_place(transport);
+        for round in 0..3 {
+            let client = connect_at(addr, &cfg).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            parked(round + 1).await;
+            if round == 0 {
+                client.conn.close(0x100, b"");
+            } else {
+                // Not a word from the client any more, if it is dropped with
+                // its endpoint before the close is sent; or its close.
+                drop(client);
+            }
+        }
     });
 }

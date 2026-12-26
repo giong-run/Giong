@@ -23,7 +23,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use giong::time::timeout;
+use giong::time::{timeout, turn_clock, Alarm, Rang};
+use giong::JoinHandle;
 use giong_quic::{Connection, RecvStream, SendStream};
 
 use super::frame::{
@@ -35,10 +36,11 @@ use crate::body::{Failure, Next, Pipe, RateClock};
 use crate::budget::{self, Charge};
 use crate::h2::hpack::Index;
 use crate::h2::request::{Builder, Built, TrailerBlock};
+use crate::park::{AnyParking, Parkable, Parking, Reserved, LONGEST_IDLE};
 use crate::priority::{self, DEFAULT_URGENCY};
 use crate::request::BodyBytes;
 use crate::response::{Body, Response};
-use crate::server::{catching, drop_quietly, panicked, Config, Handler};
+use crate::server::{catching, drop_quietly, panicked, Config, Handler, Slot};
 use crate::trailers::Trailers;
 
 /// The largest SETTINGS frame read. The three settings HTTP/3 defines take
@@ -107,9 +109,15 @@ struct Conn {
     max_push_id: Cell<Option<u64>>,
     /// The identifier in the client's last GOAWAY.
     goaway: Cell<Option<u64>>,
+    /// The lowest request stream not accepted yet: what GOAWAY announces.
+    next_id: Cell<u64>,
     /// Request streams being served, and who waits for there to be none.
     active: Cell<usize>,
     idle: Cell<Option<Waker>>,
+    /// When the last of them ended (or the connection came).
+    idle_since: Cell<Instant>,
+    /// The client's unidirectional streams, which [`peer_streams`] reads.
+    peer: RefCell<PeerStreams>,
     /// Response bytes the streams hold that QUIC has not taken yet, and how
     /// many they may hold before handlers wait: the rule of HTTP/2 (see
     /// `h2::budget`). Every handler of a connection runs at once, each in
@@ -169,6 +177,20 @@ impl Conn {
     fn fail(&self, e: Error) {
         if !self.closed.replace(true) {
             self.quic.close(e.code as u32, e.what.as_bytes());
+        }
+    }
+
+    /// Request `id` is not read to its end, so it may have a field section
+    /// nobody decodes: the client's encoder is told not to wait for its
+    /// acknowledgment, or it could never evict what the section refers to
+    /// (RFC 9204, section 2.2.2.2). A client that reads none of it while its
+    /// requests go on is one that never reads the decoder stream.
+    fn unread(&self, id: u64) {
+        if let Some(decoder) = &self.qpack {
+            decoder.cancel(id);
+            if let Err(e) = decoder.unread() {
+                self.fail(e);
+            }
         }
     }
 
@@ -269,6 +291,7 @@ impl Drop for Active {
     fn drop(&mut self) {
         let conn = &self.0;
         conn.active.set(conn.active.get() - 1);
+        conn.idle_since.set(turn_clock());
         if let Some(waker) = conn.idle.take() {
             waker.wake();
         }
@@ -283,6 +306,9 @@ struct Reader {
     at: usize,
     /// The stream's end was read.
     ended: bool,
+    /// A field section waits for insertions. Given up then, the decoder has
+    /// told the encoder already.
+    qpack_waiting: bool,
 }
 
 impl Reader {
@@ -292,6 +318,7 @@ impl Reader {
             buf: Vec::new(),
             at: 0,
             ended: false,
+            qpack_waiting: false,
         }
     }
 
@@ -441,39 +468,83 @@ async fn race<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Output> 
     .await
 }
 
-/// Serves one HTTP/3 connection until it ends, and holds `held` as long.
+/// A connection to serve.
+pub(crate) enum Start {
+    New(Connection),
+    /// One that was parked.
+    Again(Away),
+}
+
+/// Serves one HTTP/3 connection until it ends or parks, and holds its place,
+/// `slot`, as long.
 ///
 /// Not an `async fn`: its arguments would stay in the task beside what is
 /// made of them, 350 bytes more for each connection.
 pub(crate) fn serve<H: Handler>(
-    quic: Connection,
+    start: Start,
     cfg: Config,
     handler: Rc<H>,
-    held: impl Sized,
+    slot: Slot,
 ) -> impl Future<Output = ()> {
-    let conn = Rc::new(Conn {
+    let (quic, kept) = match start {
+        Start::New(quic) => (quic, None),
+        Start::Again(away) => {
+            let (quic, kept) = away.back();
+            (quic, Some(kept))
+        }
+    };
+    let conn = Conn {
         quic,
         cfg,
         closed: Cell::new(false),
         max_push_id: Cell::new(None),
         goaway: Cell::new(None),
+        next_id: Cell::new(0),
         active: Cell::new(0),
         idle: Cell::new(None),
+        idle_since: Cell::new(turn_clock()),
+        peer: RefCell::new(PeerStreams::default()),
         unsent: Cell::new(0),
         unsent_budget: crate::h2::budget(&cfg),
         parked: RefCell::new(VecDeque::new()),
         qpack: (cfg.qpack_table_size > 0).then(|| Rc::new(Decoder::new(cfg.qpack_table_size))),
         priorities: RefCell::new(Vec::new()),
-    });
+    };
+    let (control, patient) = match kept {
+        Some(kept) => {
+            conn.next_id.set(kept.next_id);
+            conn.max_push_id.set(kept.max_push_id);
+            conn.goaway.set(kept.goaway);
+            conn.peer.replace(kept.peer);
+            let soon = cfg.park_after.saturating_mul(BACK_SOON);
+            (Some(kept.control), kept.parked_at.elapsed() < soon)
+        }
+        None => (None, false),
+    };
+    let conn = Rc::new(conn);
     async move {
-        // Given back last.
-        let _held = held;
-        let (conn, handler) = (conn, handler);
-        serve_conn(&conn, &handler).await;
+        // Given back last, unless the connection parks with it.
+        let slot = slot;
+        if let Some((reserved, away)) = serve_conn(conn, handler, control, patient, &slot).await {
+            let parking = parking(&slot).expect("parks only with a Parking");
+            parking.park(reserved, away, slot, None, None);
+        }
     }
 }
 
-async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
+/// Where the connection in `slot` parks, if it may.
+fn parking(slot: &Slot) -> Option<Rc<Parking<Away>>> {
+    let parking: Rc<dyn AnyParking> = slot.parking()?.clone();
+    parking.into_any().downcast().ok()
+}
+
+async fn serve_conn<H: Handler>(
+    mut conn: Rc<Conn>,
+    handler: Rc<H>,
+    control: Option<SendStream>,
+    patient: bool,
+    slot: &Slot,
+) -> Option<(Reserved, Away)> {
     // The decoder's stream writer and the requests waiting for insertions
     // end with the connection, however `serve` ends.
     let _qpack = conn.qpack.clone().map(|decoder| {
@@ -481,14 +552,95 @@ async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
         drop(giong::spawn(async move { writer.write(&conn.quic).await }));
         EndQpack(decoder)
     });
-    // The control stream, which stays open for as long as the connection
-    // does: closing it is a connection error (section 6.2.1).
-    // A client that gives no credit for it (no unidirectional stream, or
-    // no bytes on one) would hold the connection without being served:
-    // it must allow three (section 6.2), so it is closed after the write
-    // timeout.
-    // Boxed, as the shutdown is below: what they need would otherwise be
-    // part of the task for as long as the connection is open.
+    let mut control = match control {
+        Some(control) => control,
+        // Boxed, as the shutdown is below: what they need would otherwise be
+        // part of the task for as long as the connection is open.
+        None => Box::pin(open_control(&conn)).await?,
+    };
+    let mut peer = giong::spawn(peer_streams(conn.clone()));
+
+    // How long the connection is idle before it parks. One that came back
+    // soon after it had parked waits longer: its requests may well come at
+    // regular times.
+    let wait = match conn.cfg.park_after {
+        after if patient => after.saturating_mul(PATIENT_PARK),
+        after => after,
+    };
+    let mut alarm = Alarm::new();
+    // Never before the connection has been idle for `wait`; looked at again
+    // then, so that a request costs nothing for it.
+    let mut look_at = slot.parking().map(|_| turn_clock() + wait);
+    // The alarm is set for it, and needs no more until then: this is one
+    // task's.
+    let mut armed = false;
+    let mut shutdown = giong::shutdown_signal();
+    loop {
+        let next = poll_fn(|cx| {
+            if Pin::new(&mut shutdown).poll(cx).is_ready() {
+                return Poll::Ready(Woken::Shutdown);
+            }
+            loop {
+                match pin!(conn.quic.accept_bi()).poll(cx) {
+                    Poll::Ready(Ok(streams)) => take(&conn, &handler, streams),
+                    Poll::Ready(Err(_)) => return Poll::Ready(Woken::Over),
+                    Poll::Pending => break,
+                }
+            }
+            let Some(at) = look_at else {
+                return Poll::Pending;
+            };
+            if std::mem::replace(&mut armed, true) && turn_clock() < at {
+                return Poll::Pending;
+            }
+            // Late by up to a quarter of `wait`, with the others that can go
+            // then: the worker wakes up, and finds what it needs, once for
+            // them all.
+            alarm
+                .poll_until_within(at, wait / 4, cx)
+                .map(|rang| match rang {
+                    Rang::Deadline => Woken::Look,
+                    Rang::Shutdown => Woken::Shutdown,
+                })
+        })
+        .await;
+        match next {
+            Woken::Over => return None,
+            Woken::Shutdown => break,
+            Woken::Look => armed = false,
+        }
+        let now = turn_clock();
+        let since = conn.idle_since.get();
+        if conn.active.get() == 0 && since + wait <= now {
+            (conn, control) = match rest(conn, control, &mut peer, &handler, slot) {
+                Ok(parks) => return Some(parks),
+                Err(stays) => stays,
+            };
+            look_at = Some(now + wait);
+        } else {
+            look_at = Some(if conn.active.get() == 0 { since } else { now } + wait);
+        }
+    }
+    Box::pin(finish(&conn, control, &handler)).await;
+    None
+}
+
+/// Why a connection's task goes on.
+enum Woken {
+    /// The connection is over.
+    Over,
+    Shutdown,
+    /// To see whether the connection is to park.
+    Look,
+}
+
+/// Opens the control stream, which stays open for as long as the connection
+/// does: closing it is a connection error (section 6.2.1). `None` if the
+/// connection is over, or was closed: a client that gives no credit for it
+/// (no unidirectional stream, or no bytes on one) would hold the connection
+/// without being served. It must allow three (section 6.2), so it is closed
+/// after the write timeout.
+async fn open_control(conn: &Conn) -> Option<SendStream> {
     let opened = timeout(conn.cfg.write_timeout, async {
         let mut out = Vec::with_capacity(16);
         write_varint(&mut out, StreamType::CONTROL);
@@ -501,59 +653,236 @@ async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
         control.write_all(&out).await?;
         std::io::Result::Ok(control)
     });
-    let control = match Box::pin(opened).await {
+    match opened.await {
         Ok(Ok(mut control)) => {
             // Ahead of every response: a GOAWAY is not held back by them.
             control.set_priority(i32::MAX);
-            control
+            Some(control)
         }
-        Ok(Err(_)) => return,
+        Ok(Err(_)) => None,
         Err(_) => {
             conn.closed.set(true);
             conn.quic.close(
                 Code::ExcessiveLoad as u32,
                 b"no credit for the control stream",
             );
-            return;
+            None
         }
-    };
-    drop(giong::spawn(peer_streams(conn.clone())));
+    }
+}
 
-    // The lowest request stream not accepted yet: what GOAWAY announces.
-    let next_id = Cell::new(0);
-    let take = |(mut send, mut recv): (SendStream, RecvStream)| {
-        next_id.set(send.id() + 4);
-        let delay = conn.cfg.max_queue_delay_us;
-        if crate::memlimit::refusing(conn.cfg.memory_exempt)
-            || (delay != 0 && !crate::overload::admit(delay))
-        {
-            // Not processed: the client may send it again (RFC 9114,
-            // section 4.1.1).
-            send.reset(Code::RequestRejected as u32);
-            recv.stop(Code::RequestRejected as u32);
-            return;
+/// Serves a request stream the client opened, in a task of its own.
+fn take<H: Handler>(
+    conn: &Rc<Conn>,
+    handler: &Rc<H>,
+    (mut send, mut recv): (SendStream, RecvStream),
+) {
+    conn.next_id.set(send.id() + 4);
+    let delay = conn.cfg.max_queue_delay_us;
+    if crate::memlimit::refusing(conn.cfg.memory_exempt)
+        || (delay != 0 && !crate::overload::admit(delay))
+    {
+        // Not processed: the client may send it again (RFC 9114,
+        // section 4.1.1).
+        send.reset(Code::RequestRejected as u32);
+        recv.stop(Code::RequestRejected as u32);
+        conn.unread(send.id());
+        return;
+    }
+    conn.active.set(conn.active.get() + 1);
+    let active = Active(conn.clone());
+    drop(giong::spawn(request(active, send, recv, handler.clone())));
+}
+
+/// A connection back within so many times `park_after` of its last park
+/// waits `PATIENT_PARK` times as long before the next, as over HTTP/2 (see
+/// `h2::server`).
+const BACK_SOON: u32 = 8;
+const PATIENT_PARK: u32 = 10;
+
+/// What a parked connection keeps ([`Parking`]): the numbers of what is open
+/// and what the client has said, for a new task to go on from. Everything
+/// else is as in a new connection ([`Conn::at_rest`]).
+pub(crate) struct Away {
+    quic: giong_quic::Parked,
+    parked_at: Instant,
+    /// Our control stream.
+    control: u64,
+    next_id: u64,
+    /// The client's control stream, QPACK encoder stream and QPACK decoder
+    /// stream: those it opened, which are open still, or the connection were
+    /// closed.
+    peer: [u64; 3],
+    max_push_id: u64,
+    goaway: u64,
+}
+
+/// For what there is not, in [`Away`]: no stream or push has this number (it
+/// is no varint).
+const NONE: u64 = u64::MAX;
+
+/// What is made of an [`Away`], but for the connection.
+struct Kept {
+    parked_at: Instant,
+    control: SendStream,
+    next_id: u64,
+    peer: PeerStreams,
+    max_push_id: Option<u64>,
+    goaway: Option<u64>,
+}
+
+impl Away {
+    fn back(self) -> (Connection, Kept) {
+        let some = |n: u64| (n != NONE).then_some(n);
+        let ids: Vec<u64> = self.peer.iter().copied().filter_map(some).collect();
+        let (quic, control, recv) = self.quic.unpark(self.control, &ids);
+        let mut critical = 0;
+        let mut recv = recv.into_iter();
+        let mut open = Vec::with_capacity(ids.len());
+        for (at, _) in self.peer.iter().enumerate().filter(|(_, &id)| id != NONE) {
+            let kind = match at {
+                0 => PeerKind::Control(Control {
+                    settled: true,
+                    ..Control::new()
+                }),
+                1 => PeerKind::QpackEncoder,
+                _ => PeerKind::QpackDecoder,
+            };
+            critical |= 1 << at;
+            open.push(PeerStream {
+                r: Reader::new(recv.next().expect("one for each number")),
+                kind,
+            });
         }
-        conn.active.set(conn.active.get() + 1);
-        let active = Active(conn.clone());
-        drop(giong::spawn(request(active, send, recv, handler.clone())));
-    };
-    let mut shutdown = giong::shutdown_signal();
-    let lost = poll_fn(|cx| {
-        if Pin::new(&mut shutdown).poll(cx).is_ready() {
-            return Poll::Ready(false);
-        }
-        loop {
-            match pin!(conn.quic.accept_bi()).poll(cx) {
-                Poll::Ready(Ok(streams)) => take(streams),
-                // The connection is over.
-                Poll::Ready(Err(_)) => return Poll::Ready(true),
-                Poll::Pending => return Poll::Pending,
+        let kept = Kept {
+            parked_at: self.parked_at,
+            control,
+            next_id: self.next_id,
+            peer: PeerStreams { open, critical },
+            max_push_id: some(self.max_push_id),
+            goaway: some(self.goaway),
+        };
+        (quic, kept)
+    }
+}
+
+impl Parkable for Away {
+    const COMES_BACK: bool = true;
+
+    fn parked(&mut self, _: &Waker) {}
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    const KIND: u8 = 0;
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    async fn detach(self) -> Result<crate::handoff::Outgoing, Self> {
+        Err(self)
+    }
+
+    #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+    fn attach(
+        _: std::os::fd::OwnedFd,
+        _: crate::handoff::Secret,
+    ) -> std::io::Result<(Self, Vec<u8>)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Conn {
+    /// Whether an [`Away`] holds all there is to the connection, of which no
+    /// request is open and which has no QPACK table (neither is looked at):
+    /// the client's streams are between two frames, and it said nothing of
+    /// requests to come.
+    fn at_rest(&self) -> bool {
+        // An urgency for a request that has ended is of no more use.
+        let next = self.next_id.get();
+        let mut priorities = self.priorities.borrow_mut();
+        priorities.retain(|&(id, _)| id >= next);
+        let open = &self.peer.borrow().open;
+        priorities.is_empty() && open.iter().all(PeerStream::at_rest)
+    }
+}
+
+impl PeerStream {
+    fn at_rest(&self) -> bool {
+        self.r.rest().is_empty()
+            && match &self.kind {
+                PeerKind::Unsaid => false,
+                PeerKind::Control(c) => c.settled && c.frame.is_none() && c.unknown.full(),
+                PeerKind::QpackEncoder | PeerKind::QpackDecoder => true,
             }
+    }
+}
+
+/// An idle connection's time to park has come: it parks if it is at rest.
+/// Its streams are polled once more, with the waker of its place, by the task
+/// that ends then: the one that read the client's streams, `peer`, is over.
+///
+/// Out of line, so that the connection's task keeps no room for it.
+#[cold]
+#[inline(never)]
+fn rest<H: Handler>(
+    conn: Rc<Conn>,
+    control: SendStream,
+    peer: &mut JoinHandle<()>,
+    handler: &Rc<H>,
+    slot: &Slot,
+) -> Result<(Reserved, Away), (Rc<Conn>, SendStream)> {
+    let Some(parking) = parking(slot).filter(|_| conn.at_rest()) else {
+        return Err((conn, control));
+    };
+    peer.abort();
+    // QUIC has its own idle timeout, and wakes the connection for it.
+    let (reserved, waker) = parking.reserve(turn_clock() + LONGEST_IDLE);
+    let mut cx = Context::from_waker(&waker);
+    // What it finds wrong closes the connection, as the next poll says.
+    let _ = poll_peer_streams(&conn, &mut cx);
+    let news = match pin!(conn.quic.accept_bi()).poll(&mut cx) {
+        Poll::Ready(Ok(streams)) => {
+            take(&conn, handler, streams);
+            true
         }
-    })
-    .await;
-    if !lost {
-        Box::pin(finish(conn, control, take, &next_id)).await;
+        Poll::Ready(Err(_)) => true,
+        Poll::Pending => false,
+    };
+    let conn = if news || !conn.at_rest() {
+        Err(conn)
+    } else {
+        Rc::try_unwrap(conn)
+    };
+    match conn {
+        Ok(conn) => Ok((reserved, conn.away(control, &waker))),
+        Err(conn) => {
+            parking.unreserve(reserved);
+            *peer = giong::spawn(peer_streams(conn.clone()));
+            Err((conn, control))
+        }
+    }
+}
+
+impl Conn {
+    fn away(self, control: SendStream, waker: &Waker) -> Away {
+        let mut peer = [NONE; 3];
+        let open = self.peer.into_inner().open;
+        for stream in &open {
+            let at = match stream.kind {
+                PeerKind::Control(_) | PeerKind::Unsaid => 0,
+                PeerKind::QpackEncoder => 1,
+                PeerKind::QpackDecoder => 2,
+            };
+            peer[at] = stream.r.recv.id();
+        }
+        let id = control.id();
+        let recv = open.into_iter().map(|stream| stream.r.recv);
+        Away {
+            quic: self.quic.park(control, recv, waker),
+            parked_at: Instant::now(),
+            control: id,
+            next_id: self.next_id.get(),
+            peer,
+            max_push_id: self.max_push_id.get().unwrap_or(NONE),
+            goaway: self.goaway.get().unwrap_or(NONE),
+        }
     }
 }
 
@@ -563,13 +892,8 @@ async fn serve_conn<H: Handler>(conn: &Rc<Conn>, handler: &Rc<H>) {
 /// two steps: a first GOAWAY that refuses nothing stops new requests, and
 /// those already on their way, sent before the client heard of it, are
 /// still taken for that long (at least a round trip) before the GOAWAY that
-/// names the first one refused, `next_id`.
-async fn finish(
-    conn: &Conn,
-    mut control: SendStream,
-    take: impl Fn((SendStream, RecvStream)),
-    next_id: &Cell<u64>,
-) {
+/// names the first one refused, `Conn::next_id`.
+async fn finish<H: Handler>(conn: &Rc<Conn>, mut control: SendStream, handler: &Rc<H>) {
     let linger = conn.cfg.shutdown_linger;
     if !linger.is_zero() {
         if !goaway(conn, &mut control, LAST_REQUEST_ID).await {
@@ -580,13 +904,13 @@ async fn finish(
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match timeout(left, conn.quic.accept_bi()).await {
-                Ok(Ok(streams)) => take(streams),
+                Ok(Ok(streams)) => take(conn, handler, streams),
                 Ok(Err(_)) => return,
                 Err(_) => break,
             }
         }
     }
-    if !goaway(conn, &mut control, next_id.get()).await {
+    if !goaway(conn, &mut control, conn.next_id.get()).await {
         return;
     }
     loop {
@@ -638,35 +962,43 @@ async fn goaway(conn: &Conn, control: &mut SendStream, id: u64) -> bool {
 /// for as long as the connection lasts. One task for the three it has: what
 /// waits for more costs a task of its own the most memory.
 async fn peer_streams(conn: Rc<Conn>) {
-    let mut open: Vec<PeerStream> = Vec::new();
-    // Which of the critical streams there are or were: control (1), QPACK
-    // encoder (2), QPACK decoder (4).
-    let mut critical = 0;
-    poll_fn(|cx| {
-        // giong-quic keeps the waker of a wait that is dropped.
-        loop {
-            match pin!(conn.quic.accept_uni()).poll(cx) {
-                Poll::Ready(Ok(recv)) => open.push(PeerStream {
-                    r: Reader::new(recv),
-                    kind: PeerKind::Unsaid,
-                }),
-                // The connection is over.
-                Poll::Ready(Err(_)) => return Poll::Ready(()),
-                Poll::Pending => break,
-            }
+    poll_fn(|cx| poll_peer_streams(&conn, cx)).await
+}
+
+/// Ready once the connection is over.
+fn poll_peer_streams(conn: &Conn, cx: &mut Context<'_>) -> Poll<()> {
+    let PeerStreams { open, critical } = &mut *conn.peer.borrow_mut();
+    // giong-quic keeps the waker of a wait that is dropped.
+    loop {
+        match pin!(conn.quic.accept_uni()).poll(cx) {
+            Poll::Ready(Ok(recv)) => open.push(PeerStream {
+                r: Reader::new(recv),
+                kind: PeerKind::Unsaid,
+            }),
+            // The connection is over.
+            Poll::Ready(Err(_)) => return Poll::Ready(()),
+            Poll::Pending => break,
         }
-        open.retain_mut(|stream| match stream.poll(&conn, &mut critical, cx) {
-            Poll::Pending => true,
-            Poll::Ready(result) => {
-                if let Err(Stop::Conn(e)) = result {
-                    conn.fail(e);
-                }
-                false
+    }
+    open.retain_mut(|stream| match stream.poll(conn, critical, cx) {
+        Poll::Pending => true,
+        Poll::Ready(result) => {
+            if let Err(Stop::Conn(e)) = result {
+                conn.fail(e);
             }
-        });
-        Poll::Pending
-    })
-    .await
+            false
+        }
+    });
+    Poll::Pending
+}
+
+/// The unidirectional streams of the client that are open.
+#[derive(Default)]
+struct PeerStreams {
+    open: Vec<PeerStream>,
+    /// Which of the critical streams there are or were, by the bits of
+    /// [`PeerKind`].
+    critical: u8,
 }
 
 /// One unidirectional stream of the client.
@@ -681,6 +1013,13 @@ enum PeerKind {
     Control(Control),
     QpackEncoder,
     QpackDecoder,
+}
+
+impl PeerKind {
+    /// The critical streams' bits, in [`PeerStreams::critical`].
+    const CONTROL: u8 = 1;
+    const QPACK_ENCODER: u8 = 2;
+    const QPACK_DECODER: u8 = 4;
 }
 
 impl PeerStream {
@@ -715,9 +1054,9 @@ impl PeerStream {
             };
             r.consume(used);
             let (bit, kind) = match StreamType::from_id(id) {
-                StreamType::Control => (1, PeerKind::Control(Control::new())),
-                StreamType::QpackEncoder => (2, PeerKind::QpackEncoder),
-                StreamType::QpackDecoder => (4, PeerKind::QpackDecoder),
+                StreamType::Control => (PeerKind::CONTROL, PeerKind::Control(Control::new())),
+                StreamType::QpackEncoder => (PeerKind::QPACK_ENCODER, PeerKind::QpackEncoder),
+                StreamType::QpackDecoder => (PeerKind::QPACK_DECODER, PeerKind::QpackDecoder),
                 // Only a server pushes (section 6.2.2).
                 StreamType::Push => {
                     return Err(fatal(
@@ -962,7 +1301,11 @@ async fn request<H: Handler>(
 ) {
     let conn = &*active.0;
     let mut r = Reader::new(recv);
-    match exchange(conn, &mut send, &mut r, &*handler).await {
+    let ended = exchange(conn, &mut send, &mut r, &*handler).await;
+    if !(r.qpack_waiting || r.ended && r.rest().is_empty()) {
+        conn.unread(r.recv.id());
+    }
+    match ended {
         // Answered. What the client still sends of a request that was
         // answered early is not wanted (section 4.1.2).
         Ok(()) => r.recv.stop(Code::NoError as u32),
@@ -1022,17 +1365,12 @@ async fn body_piece(
             kind::DATA if header.len > 0 => st.left = header.len,
             kind::HEADERS => {
                 st.trailers = true;
-                let id = r.recv.id();
                 if header.len > max_head as u64 {
-                    if let Some(decoder) = qpack {
-                        decoder.cancel(id);
-                    }
                     return Err(Stop::Stream(Code::ExcessiveLoad));
                 }
                 let block = r.exact(header.len as usize).await?;
-                let mut trailers = TrailerBlock::new(st.keep);
-                decode_section(qpack, id, &block, |name, value| trailers.field(name, value))
-                    .await?;
+                let mut trailers = TrailerBlock::new(max_head, st.keep.is_some());
+                decode_section(qpack, r, &block, |name, value| trailers.field(name, value)).await?;
                 if trailers.error.is_some() {
                     return Err(Stop::Stream(Code::MessageError));
                 }
@@ -1084,37 +1422,39 @@ async fn read_head(conn: &Conn, r: &mut Reader) -> Result<(Built, u8), Stop> {
     // limit that was announced. Answered at once: the rest of the stream,
     // which a client may announce as a gigabyte, is not read (the stream
     // is stopped once the answer is out).
-    let id = r.recv.id();
     if header.len > max_head as u64 {
-        if let Some(decoder) = conn.qpack.as_deref() {
-            decoder.cancel(id);
-        }
         return Ok((Built::Status(431), DEFAULT_URGENCY));
     }
     let block = r.exact(header.len as usize).await?;
     let mut builder = Builder::with_scratch(max_head, Vec::new()).http3();
-    decode_section(conn.qpack.as_deref(), id, &block, |name, value| {
+    decode_section(conn.qpack.as_deref(), r, &block, |name, value| {
         builder.field(name, value)
     })
     .await?;
     // Read for each request: a client that moves (a NAT rebinding, or a
-    // new network) is seen where it is now. For a request that came in
-    // 0-RTT data the address is not validated yet and may be forged.
+    // new network) is seen at its new address once it has answered from
+    // there. For a request that came in 0-RTT data the address is not
+    // validated yet and may be forged.
     let urgency = builder.urgency();
     Ok((builder.finish(Some(conn.quic.remote_addr())), urgency))
 }
 
-/// Decodes a field section of request stream `id`: with the dynamic
+/// Decodes a field section of the request `r` reads: with the dynamic
 /// table if the client is allowed one, waiting for the insertions it
 /// needs; with the static table alone otherwise.
 async fn decode_section(
     qpack: Option<&Decoder>,
-    id: u64,
+    r: &mut Reader,
     block: &[u8],
     field: impl FnMut(&[u8], &[u8]),
 ) -> Result<(), Error> {
     match qpack {
-        Some(decoder) => decoder.decode(id, block, field).await,
+        Some(decoder) => {
+            r.qpack_waiting = true;
+            let decoded = decoder.decode(r.recv.id(), block, field).await;
+            r.qpack_waiting = false;
+            decoded
+        }
         None => qpack::decode(block, field),
     }
 }

@@ -1,43 +1,56 @@
 [package]
 name = "giong-durable"
-version = "0.1.0"
+version = "1.6.37"
 edition = "2021"
-# The `sqlite` feature needs Rust 1.89 (rusqlite 0.41 and later, the first
-# with a current SQLite); everything else builds on giong's 1.80. See
-# scripts/msrv.sh.
-rust-version = "1.80"
-description = "Durable workflows on giong, journaled in SQLite or in the application's own PostgreSQL transactions"
+# Async closures, which steps are written as. See scripts/msrv.sh.
+rust-version = "1.85"
+description = "Durable workflows on giong: async functions that go on after a crash, journaled in your PostgreSQL or in a file"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/giong-run/Giong"
+documentation = "https://docs.rs/giong-durable"
+keywords = ["workflow", "durable", "postgres", "async", "giong"]
+categories = ["asynchronous", "database"]
 publish = false
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
-# The SQLite journal (bundled SQLite, WAL, group commit per worker tick).
-sqlite = ["dep:rusqlite"]
 # The PostgreSQL journal, and steps whose record commits in the step's own
 # transaction.
 postgres = ["dep:giong-postgres"]
 # HTTP requests as steps (`Run::http`), through giong-http's client, each with
 # the step's idempotency key.
 http = ["dep:giong-http"]
-# PostgreSQL LISTEN/NOTIFY for waiting workflows: `PgJournal::with_notifications`
-# and `PgJournal::listener`, so messages and finishes from other processes wake
-# `Run::recv` and `Run::join` at once.
+# PostgreSQL LISTEN/NOTIFY for waiting workflows: `PgJournal::with_notifications`,
+# so messages and finishes from other processes wake `Run::recv` and `Run::join`
+# at once.
 listen = ["postgres", "giong-postgres/listen"]
+# `Json<T>`: any serde type as an input, an output or a step's value.
+json = ["dep:serde", "dep:giong-json"]
 
 [dependencies]
-giong = { path = ".." }
-giong-http = { path = "../giong-http", features = ["client"], optional = true }
-giong-postgres = { path = "../giong-postgres", optional = true }
-rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+giong = { path = "..", version = "1.6.37" }
+giong-json = { path = "../giong-json", version = "1.6.37", features = ["serde"], optional = true }
+serde = { version = "1.0.200", optional = true }
+giong-http = { path = "../giong-http", version = "1.6.37", features = ["client"], optional = true }
+giong-postgres = { path = "../giong-postgres", version = "1.6.37", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `flock`, so that one journal file has one writer.
 libc = "0.2.172"
 
 [dev-dependencies]
+# Capability grants, for the test that a caller's do not reach the journal.
+giong = { path = "..", features = ["unstable-grants"] }
+serde = { version = "1.0.200", features = ["derive"] }
 libc = "0.2.172"
 # Holds a port bound and not listening, for a request that is refused.
 socket2 = "0.6"
 tempfile = "3"
+
+[lints.rust]
+# Set by `scripts/check.sh tsan`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_tsan)'] }

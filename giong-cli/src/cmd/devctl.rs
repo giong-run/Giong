@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use super::dev::{is_runner, is_service, unix_ms};
+use super::dev::{is_process, is_runner, is_service, unix_ms};
 use crate::args::Args;
 use crate::code::Code;
 use crate::procs;
@@ -127,6 +127,9 @@ pub fn read_state(root: &Path) -> Option<Value> {
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
+/// Not above the checkout's own top: a git worktree is often kept inside the
+/// main checkout (`.claude/worktrees/<name>`), and `giong dev stop` in it must
+/// not stop the main one's runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
@@ -135,25 +138,83 @@ fn root_here() -> Result<PathBuf, Failure> {
             "run giong from inside a project",
         )
     })?;
-    if let Some(dir) = cwd.ancestors().find(|d| {
-        d.join(".giong").join("dev.json").is_file() || d.join(".giong").join("dev.log").is_file()
-    }) {
-        return Ok(dir.to_path_buf());
+    if let Some(dir) = served_above(&cwd) {
+        return Ok(dir);
     }
     Ok(Project::at(&cwd)?.root)
+}
+
+/// The nearest directory at or above `start`, in the same checkout, where
+/// `giong dev` runs or ran.
+fn served_above(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let state = dir.join(".giong");
+        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if crate::watch::checkout_top(dir) {
+            return None;
+        }
+    }
+    None
+}
+
+/// How long after its answer a request that failed is in `dev.json`:
+/// giong-web writes its log every 10 ms and the runner passes on what it read
+/// at every slice of its wait (25 ms), with some room for both.
+const LOG_DELAY: Duration = Duration::from_millis(50);
+
+/// Waits until `dev.json` holds the errors of the requests answered before
+/// now, when the service serves: `curl` and then `giong dev status` is how a
+/// `500` is looked into, and nothing says that a log line is on its way.
+/// (`--all`, which lists projects, does not wait.) Whether the runner lives
+/// is not asked: only one that was killed leaves a `dev.json` that says it
+/// serves.
+pub(crate) fn let_the_log_arrive(root: &Path) {
+    let state = read_state(root).unwrap_or(Value::Null);
+    if state["service_pid"].is_u64() {
+        std::thread::sleep(LOG_DELAY);
+    }
+}
+
+/// How long the runner gets to write what became of a service that ended.
+/// It looks every 250 ms ([`crate::watch::POLL`]), and reads the last output
+/// first.
+const END_WRITTEN: Duration = Duration::from_secs(3);
+
+/// `dev.json`, whether its runner runs, and the pid of its service when that
+/// runs too. A pid counts only while it is still the process `dev.json`
+/// names: a killed runner leaves the file behind, and its pids get reused.
+///
+/// The file is read before the processes are looked at, and a service may end
+/// in between. The runner writes `building` before it ends one for the next
+/// build, and why when one ended by itself, so a file that says "serves"
+/// about a service that is gone is an old one: it is read again (#1220).
+fn state_and_processes(root: &Path) -> (Value, bool, Option<u64>) {
+    let until = Instant::now() + END_WRITTEN;
+    loop {
+        let state = read_state(root).unwrap_or(Value::Null);
+        let runner = state["pid"].as_u64();
+        let running = is_runner(runner, &state["pid_started"]);
+        let named = state["service_pid"].as_u64().filter(|_| running);
+        let when = &state["service_started"];
+        let service = named.filter(|p| is_service(Some(*p), when, runner.unwrap_or(0)));
+        // Not for one that runs and cannot be taken for the runner's (under a
+        // debugger on macOS, which becomes its parent).
+        let gone = named.is_some() && when.is_string() && !is_process(named, when);
+        let says_serves = state["build"]["state"] != "building" && state["starting"] != true;
+        if !(gone && says_serves) || Instant::now() > until {
+            return (state, running, service);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// What runs for `root`: the fields of `giong dev status`, and findings when
 /// its runner runs but does not serve.
 pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
-    let state = read_state(root).unwrap_or(Value::Null);
+    let (state, running, service_pid) = state_and_processes(root);
     let pid = state["pid"].as_u64();
-    // A pid counts only while it is still the process dev.json names: a
-    // killed runner leaves the file behind, and its pids get reused.
-    let running = is_runner(pid, &state["pid_started"]);
-    let service_pid = state["service_pid"]
-        .as_u64()
-        .filter(|p| running && is_service(Some(*p), &state["service_started"], pid.unwrap_or(0)));
     let addresses: Vec<String> = state["addresses"]
         .as_array()
         .or_else(|| state["listen"].as_array())
@@ -253,9 +314,9 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
         "background": background,
         "started_at": if running { state["started_at"].clone() } else { Value::Null },
         "processes": processes,
-        // The last panics of the build that serves, read from its output
-        // (with the request when giong-web's Logger said which), and the
-        // first warnings of the last build.
+        // The last panics and 5xx answers of the build that serves (or of
+        // the last one started, when none does), read from its output, and
+        // the first warnings of the last build.
         "recent_errors": if running && state["recent_errors"].is_array() {
             state["recent_errors"].clone()
         } else {
@@ -336,16 +397,19 @@ fn status_lines(p: &Value) -> Vec<String> {
             }
             Some("starting") => "is starting the service".to_string(),
             _ => match p["failure"]["stage"].as_str() {
-                Some("build") => {
-                    "runs, but nothing serves: the last build failed (the build before it was \
-                     stopped, so no old code answers)"
-                        .to_string()
-                }
-                Some("start") => {
-                    "runs, but nothing serves: the new build stopped before it served (the \
-                     build before it was stopped, so no old code answers)"
-                        .to_string()
-                }
+                Some(stage @ ("build" | "start")) => format!(
+                    "runs, but nothing serves: {}{}",
+                    if stage == "build" {
+                        "the last build failed"
+                    } else {
+                        "the new build stopped before it served"
+                    },
+                    if p["failure"]["stopped_pid"].is_u64() {
+                        " (the build before it was stopped, so no old code answers)"
+                    } else {
+                        ""
+                    }
+                ),
                 Some(_) => "runs, but nothing serves: the service stopped".to_string(),
                 None => "runs, but nothing serves".to_string(),
             },
@@ -361,7 +425,15 @@ fn status_lines(p: &Value) -> Vec<String> {
             p["restarts"].as_u64().unwrap_or(0),
         ));
         for e in p["recent_errors"].as_array().into_iter().flatten() {
-            out.push(format!("  Panicked: {}", runtime_error_line(e)));
+            // The panic that stopped the service is the finding below, with
+            // its backtrace: once is enough.
+            let message = e["message"].as_str().unwrap_or("");
+            let told = p["failure"]["detail"]
+                .as_str()
+                .is_some_and(|d| e["method"].is_null() && d.contains(message));
+            if !told {
+                out.push(format!("  {}", runtime_error_line(e)));
+            }
         }
         let warnings = p["warnings"]["count"].as_u64().unwrap_or(0);
         if warnings > 0 {
@@ -410,21 +482,37 @@ fn status_lines(p: &Value) -> Vec<String> {
     out
 }
 
-/// One runtime error of `recent_errors`, for people: the request when it
-/// is known, the message and the place.
+/// One runtime error of `recent_errors`, for people, on one line: what
+/// happened, the request when it is known, the message and the place.
 fn runtime_error_line(e: &Value) -> String {
-    let request = match (e["method"].as_str(), e["path"].as_str()) {
-        (Some(m), Some(p)) => match e["route"].as_str() {
-            Some(r) if r != p => format!("{m} {p} (route {r}): "),
-            _ => format!("{m} {p}: "),
-        },
+    let what = match (e["kind"].as_str(), e["status"].as_u64()) {
+        (Some("error"), Some(status)) => format!("Answered {status}"),
+        _ => "Panicked".to_string(),
+    };
+    let request = match (
+        e["method"].as_str(),
+        e["path"].as_str(),
+        e["route"].as_str(),
+    ) {
+        (Some(m), Some(p), Some(r)) if r != p => format!("{m} {p} (route {r}): "),
+        (Some(m), Some(p), _) => format!("{m} {p}: "),
+        // An app without a Logger: its log line names the route only.
+        (Some(m), None, Some(r)) => format!("{m} (route {r}): "),
         _ => String::new(),
     };
     let at = match (e["file"].as_str(), e["line"].as_u64()) {
         (Some(f), Some(l)) => format!(" at {f}:{l}:{}", e["column"].as_u64().unwrap_or(1)),
         _ => String::new(),
     };
-    format!("{request}{}{at}", e["message"].as_str().unwrap_or(""))
+    // What a client sent can be in the cause: no control character of it
+    // reaches the terminal.
+    let message: Vec<&str> = e["message"]
+        .as_str()
+        .unwrap_or("")
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect();
+    format!("{what}: {request}{}{at}", message.join(" "))
 }
 
 /// `giong dev status [--all]`.
@@ -450,6 +538,7 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
         return Ok(report);
     }
     let root = root_here()?;
+    let_the_log_arrive(&root);
     let (p, findings) = project_status(&root);
     for l in status_lines(&p) {
         report.line(l);
@@ -516,7 +605,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
             "check that the project directory is writable and that .giong is a folder of its own, not a link",
         )
     })?;
-    loop {
+    let (p, findings) = loop {
         let state = read_state(&root).unwrap_or(Value::Null);
         if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
             return Err(not_running(format!(
@@ -528,7 +617,11 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
         // answer (the files changed again after the waiter asked).
         let settled = state["build"]["state"] != "building" && state["starting"] != true;
         if settled && state["synced_at"].as_u64().is_some_and(|at| at >= asked) {
-            break;
+            // Such a build may have begun since, or the runner ended.
+            let told = project_status(&root);
+            if matches!(told.0["state"].as_str(), Some("serving" | "failed")) {
+                break told;
+            }
         }
         if started.elapsed() >= limit {
             let _ = fs::remove_file(&request);
@@ -544,9 +637,8 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     let waited = started.elapsed();
-    let (p, findings) = project_status(&root);
     let mut report = Report::new("dev");
     report.line(if findings.is_empty() {
         format!(
@@ -1273,26 +1365,7 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
             .output()
             .ok()?;
         let pid = netstat_listener(&String::from_utf8_lossy(&out.stdout), port)?;
-        let out = Process::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok();
-        let name = out
-            .and_then(|o| {
-                let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                // "giong.exe","1234","Console","1","10,000 K"
-                let first = text
-                    .lines()
-                    .next()?
-                    .split("\",\"")
-                    .next()?
-                    .trim_matches('"')
-                    .to_string();
-                (!first.is_empty() && !first.starts_with("INFO:")).then_some(first)
-            })
-            .unwrap_or_default();
+        let name = crate::winproc::program_name(u64::from(pid)).unwrap_or_default();
         Some((pid, name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -1391,8 +1464,9 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
             [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)));
         if ours {
             return Some(format!(
-                "giong dev of {} listens there ({shown}): stop it with giong dev stop in that \
-                 project (or giong dev stop --all), or set another LISTEN in .env",
+                "giong dev of {} listens there ({shown}): serve this one on another port, with \
+                 --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
+                 done with it, run giong dev stop in that project",
                 root.display()
             ));
         }
@@ -1413,6 +1487,40 @@ mod tests {
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    /// A command in a submodule is about the project around it, which serves
+    /// its files too; one in another checkout kept there is not.
+    #[test]
+    fn the_runner_above_is_found_from_a_submodule_and_not_from_another_checkout() {
+        let d = std::env::temp_dir().join(format!("giong-cli-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".giong")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join(".giong/dev.json"), "{}").unwrap();
+        for (dir, gitdir, found) in [
+            ("libs/a", Some("../../.git/modules/libs/a"), true),
+            (
+                "libs/w",
+                Some("/w/.git/worktrees/w/modules/libs/w\r\n"),
+                true,
+            ),
+            ("wt/b", Some("/w/.git/worktrees/b"), false),
+            ("wt/c", Some("/w/.git/modules/c/worktrees/c"), false),
+            ("elsewhere", Some("/srv/git/elsewhere.git"), false),
+            ("clone", None, false),
+        ] {
+            let inside = d.join(dir).join("src");
+            std::fs::create_dir_all(&inside).unwrap();
+            let git = d.join(dir).join(".git");
+            match gitdir {
+                Some(folder) => std::fs::write(git, format!("gitdir: {folder}\n")).unwrap(),
+                None => std::fs::create_dir(git).unwrap(),
+            }
+            let expected = found.then(|| d.clone());
+            assert_eq!(served_above(&inside), expected, "{dir}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1497,6 +1605,40 @@ mod tests {
         quiet["recent_errors"] = json!([]);
         quiet["warnings"] = json!({"count": 0, "first": []});
         assert_eq!(status_lines(&quiet).len(), 2, "{:#?}", status_lines(&quiet));
+    }
+
+    /// A `5xx` with its cause, on one line each; and the panic that stopped
+    /// the service only in the failure, which has its backtrace.
+    #[test]
+    fn status_lines_say_why_a_request_failed_and_nothing_twice() {
+        let mut p = json!({"root": "/p", "running": true, "pid": 7, "service_pid": 8,
+                       "state": "serving", "urls": ["http://127.0.0.1:8080"], "restarts": 0,
+                       "background": true, "failure": null, "processes": [],
+                       "recent_errors": [
+                           {"kind": "error", "status": 500, "message": "no such column: nme",
+                            "method": "GET", "path": "/users/1", "route": "/users/{id}"},
+                           {"kind": "error", "status": 503, "message": "busy\u{1b}]0;x\u{7}", "method": "POST",
+                            "path": null, "route": "/orders"},
+                           {"kind": "panic", "status": 500, "method": "GET", "path": "/sum",
+                            "route": "/sum", "file": "src/sum.rs", "line": 4, "column": 5,
+                            "message": "assertion failed: the sum\n  left: 1\n right: 2"},
+                           {"kind": "panic", "message": "no config", "file": "src/main.rs",
+                            "line": 9, "column": 1}]});
+        let lines = status_lines(&p);
+        assert_eq!(
+            lines[1..5],
+            [
+                "  Answered 500: GET /users/1 (route /users/{id}): no such column: nme",
+                "  Answered 503: POST (route /orders): busy ]0;x",
+                "  Panicked: GET /sum: assertion failed: the sum left: 1 right: 2 at \
+                 src/sum.rs:4:5",
+                "  Panicked: no config at src/main.rs:9:1",
+            ]
+        );
+        p["failure"] = json!({"stage": "exited", "detail": "thread 'main' panicked\nno config"});
+        let lines = status_lines(&p);
+        assert!(lines[3].contains("the sum"), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("no config")), "{lines:#?}");
     }
 
     #[test]

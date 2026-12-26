@@ -29,9 +29,9 @@
 //! ```
 //!
 //! The companion crates (giong-http, giong-web, giong-tls, giong-postgres,
-//! giong-mysql, giong-redis, giong-mcp, giong-compat) use the same codes, so one `match` covers them
-//! all. Codes are never reused or renumbered; a code that is no longer raised
-//! keeps its page.
+//! giong-mysql, giong-redis, giong-mcp, giong-mcp-server, giong-compat) use the
+//! same codes, so one `match` covers them all. Codes are never reused or
+//! renumbered; a code that is no longer raised keeps its page.
 
 use std::borrow::Cow;
 use std::error::Error as StdError;
@@ -57,8 +57,8 @@ macro_rules! codes {
         /// giong-durable, `E11xx`
         /// giong-http, `E12xx` giong-web, `E13xx` giong-mcp, `E14xx`
         /// giong-compat, `E2xxx` giong-tls, `E30xx` giong-postgres, `E31xx`
-        /// giong-mysql, `E32xx` giong-redis and `E41xx` giong-grpc. Each
-        /// has a page under `docs/errors/` in the repository;
+        /// giong-mysql, `E32xx` giong-redis, `E41xx` giong-grpc and `E45xx`
+        /// giong-mcp-server. Each has a page under `docs/errors/` in the repository;
         /// [`url`](Code::url) links to it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[non_exhaustive]
@@ -217,6 +217,17 @@ codes! {
     /// kernel's error is the [`source`](std::error::Error::source), so
     /// `raw_os_error` stays reachable.
     NetworkBuffersExhausted = 28, OutOfMemory, "the system ran out of network buffers";
+
+    // --------------------------------------------------------- wait guard
+    /// A task waited for a lock, a permit or a channel's free slot of
+    /// [`giong::sync`](crate::sync) longer than the wait guard's threshold
+    /// ([`Builder::wait_guard`](crate::Builder::wait_guard)), and the guard
+    /// found why: it was handed to a future that nobody polls, the task took
+    /// the lock itself, tasks wait for each other in a circle, or the lock is
+    /// held or taken for too long. Reported on stderr and in
+    /// [`Handle::stuck_waits`](crate::Handle::stuck_waits), never returned as
+    /// an error.
+    WaitStuck = 29, TimedOut, "a task was stuck waiting for a lock";
 
     // ----------------------------------------------------- record, replay
     /// A recording (feature `unstable-record`, `Builder::record` or
@@ -441,15 +452,27 @@ codes! {
     DurableDivergence = 701, InvalidData, "the workflow took another path than its journal";
     /// A recorded step value does not decode.
     DurableDecode = 702, InvalidData, "a recorded step value does not decode";
-    /// A transactional step failed and was rolled back.
-    DurableStep = 703, Other, "a transactional step failed and was rolled back";
+    /// Every attempt at a step failed, and that is recorded.
+    DurableStep = 703, Other, "a step failed after its last attempt";
     /// The workflow was already started.
     DurableAlreadyStarted = 705, AlreadyExists, "the workflow was already started";
     /// Another execution of the workflow recorded this step.
     DurableConflict = 706, AlreadyExists, "another execution of the workflow recorded this step";
-    /// A request step (`Run::http`) failed before it had a response;
-    /// nothing was recorded.
-    DurableRequest = 707, Other, "a request step failed before it had a response";
+    /// No attempt at a request step (`Run::http`) got a response.
+    DurableRequest = 707, Other, "a request step got no response";
+    /// The workflow finished with a failure, which is recorded.
+    DurableWorkflowFailed = 708, Other, "the workflow failed";
+    /// A message was sent to a workflow that never started or has finished.
+    DurableNotRunning = 709, NotFound, "no running workflow has that id";
+    /// The engine was asked for a workflow nobody registered with it.
+    DurableUnknownWorkflow = 710, InvalidInput, "no workflow is registered under that name";
+    /// A workflow's name or id or a message's topic cannot be used, or a
+    /// name is registered twice.
+    DurableConfig = 711, InvalidInput, "a workflow's name or id, or a topic, is not valid";
+    /// The durable engine was shut down before the call.
+    DurableClosed = 712, Other, "the durable engine was shut down";
+    /// A workflow's code panicked; the step it was in recorded nothing.
+    DurablePanicked = 713, Other, "a workflow panicked";
 
     // ------------------------------------------------- giong-http client
     /// The URL, a header, the method or the client's settings are not
@@ -936,6 +959,28 @@ codes! {
     /// The server has no such gRPC service or method. The call ends with
     /// `UNIMPLEMENTED`.
     GrpcUnimplemented = 4110, Unsupported, "gRPC method not found";
+
+    // -------------------------------------------------- giong-mcp-server
+    /// A tool of an MCP server cannot be declared as written: two tools
+    /// share a name, an argument type has no named fields, or a name is
+    /// given for an argument that does not exist. It panics with this code
+    /// where the server is built, since the declaration is a bug in the
+    /// program.
+    McpServerInvalid = 4500, InvalidInput, "invalid MCP server declaration";
+    /// A tool was called with arguments it does not take: one is missing,
+    /// unknown or of another type. The model reads which, and may call
+    /// again.
+    McpServerArguments = 4501, InvalidInput, "the arguments do not fit";
+    /// A tool failed with an error that is not for the model, or panicked.
+    /// The cause is in the server's log.
+    McpServerFailed = 4502, Other, "the call failed";
+    /// A tool answered with something other than what `Tool::returns`
+    /// declares. The answer is not sent; the log says what is wrong with
+    /// it.
+    McpServerOutput = 4503, InvalidData, "the tool's answer is not what it declares";
+    /// The answer to an MCP request is larger than giong-mcp-server sends
+    /// (4 MiB).
+    McpServerAnswerTooLarge = 4504, InvalidData, "the MCP answer is too large";
 }
 
 impl Code {

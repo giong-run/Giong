@@ -21,7 +21,7 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
+use crate::executor::{drop_quietly, Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -187,7 +187,10 @@ impl WorkerShared {
             self.closed.store(true, Ordering::Release);
             mem::take(&mut *queue)
         };
-        drop(dropped);
+        // One by one, and quietly, as the tasks themselves are: a panic in
+        // what a job captured would cut short the teardown this is part of,
+        // and a second one end the process.
+        dropped.into_iter().for_each(drop_quietly);
     }
 }
 
@@ -219,6 +222,8 @@ pub(crate) struct RuntimeShared {
     hang_guard: bool,
     /// What the hang guard has reported (see [`Handle::hangs`]).
     pub(crate) hangs: observe::HangReports,
+    /// What the wait guard has reported (see [`Handle::stuck_waits`]).
+    pub(crate) waits: observe::WaitReports,
     /// The memory limit (see [`Builder::memory_limit`]); `None` without one.
     pub(crate) memory: Option<Arc<observe::MemoryState>>,
 }
@@ -268,6 +273,9 @@ pub(crate) const RECORDING: u8 = 4;
 /// [`Builder::max_send_delay`], whose turns take the measured path, so that
 /// a runtime without it pays nothing for it.
 pub(crate) const SENDS_EARLY: u8 = 8;
+/// In [`RuntimeShared::measuring`]: a wait guard runs (see
+/// [`Builder::wait_guard`]), so a worker notes which task it polls.
+pub(crate) const WATCHING: u8 = 16;
 
 impl RuntimeShared {
     fn new(
@@ -295,6 +303,7 @@ impl RuntimeShared {
             by_cpu_time,
             hang_guard,
             hangs: observe::HangReports::default(),
+            waits: observe::WaitReports::default(),
             memory,
         }))
     }
@@ -408,6 +417,32 @@ impl RuntimeShared {
             load.queued.load(Ordering::Relaxed),
             load.incoming.load(Ordering::Relaxed),
         )
+    }
+
+    /// The process-wide id of worker `i`.
+    pub(crate) fn uid_of(&self, i: usize) -> usize {
+        self.workers[i].uid
+    }
+
+    /// Runs `f` on worker `i`, from any thread, unless it has stopped.
+    pub(crate) fn run_on(&self, i: usize, f: Box<dyn FnOnce() + Send>) {
+        self.sending(i);
+        if !self.workers[i].inject(Inject::Run(f)) {
+            self.received(i);
+        }
+    }
+
+    /// Whether worker `i` of this runtime is the one with the number `uid` in
+    /// the process.
+    pub(crate) fn has(&self, i: usize, uid: usize) -> bool {
+        self.workers.get(i).is_some_and(|w| w.uid == uid)
+    }
+
+    /// Whether worker `i` sleeps and nothing has been sent to it that it has
+    /// not taken: it has polled every task that it had to poll.
+    pub(crate) fn idle(&self, i: usize) -> bool {
+        let bell = &self.workers[i].bell;
+        bell.looks_asleep() && !bell.peek()
     }
 
     /// How many workers the runtime has.
@@ -607,8 +642,8 @@ impl RuntimeShared {
             self.jobs_len.taken();
         }
         // Outside the lock: dropping a job cancels its handle, which wakes
-        // whoever awaits it.
-        drop(stranded);
+        // whoever awaits it. Quietly, as in `WorkerShared::close`.
+        stranded.into_iter().for_each(drop_quietly);
         self.lanes.stop();
     }
 
@@ -870,13 +905,13 @@ thread_local! {
     /// non-blocking from the start (see `Driver::nonblocking_sockets`):
     /// asked once per connection, so kept here rather than behind the
     /// worker's `RefCell`s.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     static NONBLOCKING_SOCKETS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// See `Driver::nonblocking_sockets`: `false` outside a worker, and while
 /// replaying.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[inline]
 pub(crate) fn nonblocking_sockets() -> bool {
     #[cfg(feature = "unstable-record")]
@@ -998,7 +1033,8 @@ struct OwedWakes {
     spare: Vec<crate::net::Owed>,
 }
 
-/// Polls after which a busy worker on epoll looks for I/O again.
+/// Polls after which a busy worker looks for I/O again, where that takes a
+/// system call (every driver but io_uring).
 const IO_POLL_INTERVAL: usize = 61;
 
 impl Worker {
@@ -1204,8 +1240,9 @@ impl Worker {
             }
             *slot = Some(self.clone());
         });
+        observe::waits::set_worker(self.shared.uid);
         CURRENT_UID.with(|c| c.set(self.shared.uid));
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         NONBLOCKING_SOCKETS.with(|c| c.set(self.driver.borrow().nonblocking_sockets()));
 
         // Tear down on every exit path, including a panic in the main future.
@@ -1395,7 +1432,9 @@ impl Worker {
         }
         let mut done = false;
         let mut tick: u32 = 0;
-        let readiness = matches!(self.driver_kind, DriverKind::Epoll | DriverKind::Kqueue);
+        // Only io_uring reads its completions from memory; every other
+        // driver asks the kernel for them.
+        let asks_kernel = self.driver_kind != DriverKind::IoUring;
         loop {
             self.shared.counters.tick();
             self.close_deferred();
@@ -1408,7 +1447,7 @@ impl Worker {
                 self.take_balanced_job();
             }
             self.publish_load();
-            let batch = if readiness {
+            let batch = if asks_kernel {
                 self.queue.borrow().len()
             } else {
                 0
@@ -1428,13 +1467,14 @@ impl Worker {
             }
 
             if !self.queue.borrow().is_empty() {
-                // More tasks are runnable. On a readiness driver, looking for
-                // I/O costs a system call (`epoll_wait`, `kevent`) however
-                // little is ready, so with small batches (tasks handing work
-                // to each other) it waits until IO_POLL_INTERVAL polls have
-                // run since the last look, as Tokio does. io_uring reads its
-                // completions from memory.
-                if readiness {
+                // More tasks are runnable. On the other drivers, looking for
+                // I/O costs a system call (`epoll_wait`, `kevent`,
+                // `GetQueuedCompletionStatusEx`) however little is ready, so
+                // with small batches (tasks handing work to each other) it
+                // waits until IO_POLL_INTERVAL polls have run since the last
+                // look, as Tokio does. io_uring reads its completions from
+                // memory.
+                if asks_kernel {
                     let polled = self.polled_since_io.get() + batch;
                     if polled < IO_POLL_INTERVAL {
                         self.polled_since_io.set(polled);
@@ -2270,6 +2310,7 @@ impl Worker {
         crate::record::close();
         let _ = WORKER.try_with(|w| w.borrow_mut().take());
         let _ = CURRENT_UID.try_with(|c| c.set(0));
+        observe::waits::set_worker(0);
         #[cfg(target_os = "linux")]
         let _ = NONBLOCKING_SOCKETS.try_with(|c| c.set(false));
     }
@@ -2320,6 +2361,8 @@ pub struct Builder {
     by_cpu_time: bool,
     /// `Duration::ZERO`: no hang guard.
     hang_guard: Duration,
+    /// See [`Builder::wait_guard`]; zero without one.
+    wait_guard: Duration,
     /// `None`: no memory limit; `Some(0)`: the cgroup's.
     memory_limit: Option<u64>,
     sandbox: Option<crate::sandbox::Sandbox>,
@@ -2368,6 +2411,7 @@ impl Builder {
             recv_bundles: false,
             by_cpu_time: false,
             hang_guard: Duration::ZERO,
+            wait_guard: Duration::ZERO,
             memory_limit: None,
             sandbox: None,
             #[cfg(feature = "unstable-grants")]
@@ -2771,6 +2815,78 @@ impl Builder {
         self
     }
 
+    /// Reports tasks that wait in [`giong::sync`](crate::sync) for `after`
+    /// or longer, with the reason. Off by default.
+    ///
+    /// No thread is blocked and no task computes while a task waits for a
+    /// lock that never comes, so the [hang guard](Self::hang_guard) sees
+    /// nothing. A thread of the runtime, `giong-wait-guard`, looks four times
+    /// per `after` and writes one JSON line on stderr per stuck lock, and
+    /// another when nobody is stuck there any more:
+    ///
+    /// ```json
+    /// {"giong":"stuck-wait","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":5003,"worker":0,"task":"src/main.rs:40:9","waiters":1,"value":"my_app::Cache","holder":{"worker":0,"task":"src/main.rs:40:9","same_task":true},"fix":"...","docs":"..."}
+    /// {"giong":"stuck-wait-end","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":9120,"worker":0,"task":"src/main.rs:40:9"}
+    /// ```
+    ///
+    /// [`Handle::stuck_waits`] lists the last ones, and giong-mcp's
+    /// `overview` shows them. `cause` is one of
+    /// ([`GIONG-E0029`](crate::error::Code::WaitStuck)):
+    ///
+    /// - `not-polled`, a *futurelock*: the lock, the permit or the free slot
+    ///   of a bounded channel was handed to a future that its task keeps and
+    ///   does not poll, such as the `&mut` arm of a `select!` while another
+    ///   arm awaits. Everybody behind it waits, often the task itself.
+    /// - `own-task`: the task waits for a mutex it took itself.
+    /// - `circle`: tasks that took a mutex each wait for each other's.
+    /// - `held`: the lock has been held all this time.
+    /// - `busy`: the lock changes hands, but the queue is long.
+    ///
+    /// The first three seldom end by themselves. The guard knows tasks, not
+    /// the branches of one: under `join!` or in a
+    /// [`Scope`](crate::task::Scope), the branch that has the lock can still
+    /// let it go. If the reason changes to a worse one, the report changes
+    /// with it and is written again.
+    ///
+    /// A long wait for a semaphore or a channel is ordinary (idle workers
+    /// waiting for jobs, a slow receiver), so for those only `not-polled` is
+    /// reported.
+    ///
+    /// `after` is at least 20 ms and at most ten minutes; `Duration::ZERO`
+    /// turns the guard off. Choose more than the longest time the program
+    /// means to hold a lock; 5 seconds suits most services. While the guard
+    /// runs, a worker notes which task it polls (some 35 instructions per
+    /// turn of its loop, and a few per poll) and a wait that queues is entered
+    /// in a list that all workers share (some 700 instructions); a lock taken
+    /// at once costs what it does without a guard. A task that has
+    /// waited a quarter of `after` for a mutex is woken once, to look again
+    /// at who has it.
+    ///
+    /// The guard looks four times in `after` and reports what two looks agree
+    /// on, so a report comes some time after the threshold, and later still on
+    /// a loaded machine.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// giong::Builder::new()
+    ///     .wait_guard(Duration::from_secs(5))
+    ///     .build()?
+    ///     .run(|_| async {
+    ///         giong::shutdown_signal().await;
+    ///     })
+    /// # }
+    /// ```
+    pub fn wait_guard(mut self, after: Duration) -> Self {
+        self.wait_guard = if after.is_zero() {
+            Duration::ZERO
+        } else {
+            after.clamp(observe::WAIT_MIN, observe::WAIT_MAX)
+        };
+        self
+    }
+
     /// Keeps the process under a memory limit of `bytes`, or under its
     /// cgroup's limit for `0` (a container's `--memory`, systemd's
     /// `MemoryMax=`). Off by default.
@@ -2790,6 +2906,11 @@ impl Builder {
     ///   bytes, also the process's resident memory not mapped from files. With both, whichever leaves the
     ///   smaller share of its limit counts, so a limit above the cgroup's is
     ///   the cgroup's.
+    /// - A cgroup's limit that changes under the running process (a
+    ///   Kubernetes pod resized in place, `docker update --memory`) counts
+    ///   within a tenth of a second, lowered or raised.
+    ///   Lowered below what the process holds already, the kernel may kill
+    ///   it before anything can be given back.
     /// - The stages ([`observe::MemoryStage`]), by the share of the limit
     ///   left: at 20% or under, or when the kernel reports memory pressure
     ///   (PSI) of 10% or more, every worker gives back the memory it keeps
@@ -3296,6 +3417,7 @@ impl Builder {
             .memory
             .clone()
             .and_then(|state| observe::MemoryWatcher::start(rt.clone(), state));
+        let _waits = start_wait_guard(&rt, self.wait_guard);
         let _guard = (!self.hang_guard.is_zero())
             .then(|| observe::HangGuard::start(rt, self.hang_guard))
             .flatten();
@@ -3537,6 +3659,10 @@ impl Runtime {
         // then no worker runs, and its panic is raised below, now rather
         // than when the others end.
         let go = first_err.is_none() && reported == threads.len();
+        // Before any task runs, so that it knows of every wait.
+        let waits = go
+            .then(|| start_wait_guard(&self.shared, self.builder.wait_guard))
+            .flatten();
         gate.open(go);
         // Stopped (and joined) once the workers have ended.
         let guard = (go && !self.builder.hang_guard.is_zero())
@@ -3556,6 +3682,7 @@ impl Runtime {
             }
         }
         drop(memory);
+        drop(waits);
         drop(guard);
         drop(signals);
 
@@ -4066,6 +4193,31 @@ impl Handle {
         self.rt.hangs.list()
     }
 
+    /// The waits the runtime's wait guard has reported (see
+    /// [`Builder::wait_guard`]), oldest first: the last 32, of which those
+    /// that are over give way first. Empty without a wait guard.
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// let rt = giong::Builder::new()
+    ///     .wait_guard(Duration::from_secs(5))
+    ///     .build()?;
+    /// let handle = rt.handle();
+    /// rt.run(|_| async {
+    ///     giong::shutdown_signal().await;
+    /// })?;
+    /// for wait in handle.stuck_waits() {
+    ///     println!("{:?} waited {:?} for {:?}: {:?}", wait.task, wait.waited, wait.on, wait.cause);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stuck_waits(&self) -> Vec<observe::StuckWait> {
+        self.rt.waits.list()
+    }
+
     /// The runtime's memory limit, what is used against it, the kernel's
     /// memory pressure and the stage giong is at (see
     /// [`Builder::memory_limit`]), as the runtime last read them: at most
@@ -4271,13 +4423,16 @@ impl Future for ShutdownSignal {
             if w.shutting_down() {
                 return None;
             }
+            // Declared first, so dropped once the list is not borrowed: the
+            // last waker of a task may take a signal of its own with it.
+            let _old;
             let uid = w.shared.uid;
             let mut waiters = w.shutdown_waiters.borrow_mut();
             if let Some((key, owner)) = registered {
                 if owner == uid {
                     if let Some(waker) = waiters.get_mut(key) {
                         if !waker.will_wake(cx.waker()) {
-                            *waker = cx.waker().clone();
+                            _old = mem::replace(waker, cx.waker().clone());
                         }
                         return Some((key, uid));
                     }
@@ -4520,6 +4675,15 @@ pub(crate) mod fake_cpu {
 /// for giong's own threads to go back to.
 static UNPINNED: OnceLock<Vec<usize>> = OnceLock::new();
 
+/// Starts the wait guard of `rt` for waits of `after`, unless that is zero.
+fn start_wait_guard(rt: &Arc<RuntimeShared>, after: Duration) -> Option<observe::WaitGuard> {
+    if after.is_zero() {
+        return None;
+    }
+    rt.set_measuring(WATCHING, true);
+    observe::WaitGuard::start(rt.clone(), after)
+}
+
 /// Starts one of giong's own threads (blocking pools, the accept and signal
 /// threads, a recording's writer) on every CPU the process could use before
 /// workers were pinned. A thread inherits the CPUs of the thread that starts
@@ -4614,6 +4778,71 @@ mod tests {
             .unwrap_or("");
         assert!(message.contains("failed to start"), "{message:?}");
         assert_eq!(ran.load(Ordering::SeqCst), 0, "workers ran user code");
+    }
+
+    /// Aborted tasks are done too: a server that drops its task groups has
+    /// as much to give back as one whose tasks end by themselves.
+    #[test]
+    fn a_burst_of_aborted_tasks_counts_as_done() {
+        crate::block_on(async {
+            let looking = || super::with_worker(|w| w.park_work.get() & super::PARK_QUIET != 0);
+            let tasks: Vec<_> = (0..super::QUIET_TASKS)
+                .map(|_| crate::spawn(std::future::pending::<()>()))
+                .collect();
+            assert!(!looking());
+            for task in &tasks {
+                task.abort();
+                // A second abort counts nothing.
+                task.abort();
+            }
+            let done = super::with_worker(|w| w.tasks_done.get());
+            assert_eq!(done, super::QUIET_TASKS);
+            assert!(looking());
+        });
+    }
+
+    /// The buffer of a burst of work from other threads is given back once
+    /// the burst is over, neither buffer of the pair kept.
+    #[test]
+    fn a_burst_of_injected_work_leaves_no_large_buffer() {
+        crate::block_on(async {
+            for _ in 0..4 * super::INJECTED_KEPT {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+            }
+            // Each turn swaps the two buffers.
+            for _ in 0..3 {
+                super::with_worker(|w| w.shared.inject(super::Inject::Poke));
+                crate::yield_now().await;
+            }
+            super::with_worker(|w| {
+                let drained = w.injected.take();
+                let room = drained
+                    .capacity()
+                    .max(super::lock(&w.shared.injector).capacity());
+                assert!(room <= super::INJECTED_KEPT, "room for {room} items kept");
+            });
+        });
+    }
+
+    /// A server makes a shutdown signal for every wait: one that is dropped
+    /// takes its place in the worker's list with it.
+    #[test]
+    fn a_dropped_shutdown_signal_leaves_the_list() {
+        use std::future::Future;
+        crate::block_on(async {
+            let listed = || super::with_worker(|w| w.shutdown_waiters.borrow().len());
+            let before = listed();
+            for _ in 0..3 {
+                let mut signal = std::pin::pin!(super::shutdown_signal());
+                std::future::poll_fn(|cx| {
+                    assert!(signal.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(listed(), before + 1);
+            }
+            assert_eq!(listed(), before);
+        });
     }
 
     /// Every kind of deferred work keeps `close_deferred` from skipping the

@@ -102,6 +102,12 @@ Files: `src/pq/` of giong-tls and of giong-quic, `giong-tls/src/key_process.rs`.
   `Builder::hang_guard(Duration::from_millis(100))` reports a worker held that way on
   stderr (`GIONG-E0027`, one JSON line with the task, its CPU time and the system call it
   waits in) and in `Handle::hangs()`; giong-mcp's `overview` lists them.
+- **A future kept but not polled.** A `giong::sync` lock (or a bounded channel's free slot)
+  goes to the first waiter in line, also when its task has stopped polling it: the `&mut`
+  arm of a `select!` whose other arm awaits the same lock hangs the task for good. Drop such
+  a future or spawn it before awaiting anything else. `Builder::wait_guard(Duration::from_secs(5))`
+  reports it and other stuck locks (`GIONG-E0029`) on stderr, in `Handle::stuck_waits()` and
+  in giong-mcp's `overview`.
 - **One tenant starving the others.** A server shared by tenants gives each a
   `giong::budget::Budget` and runs its requests in it (`budget.spawn`, `budget.enter`, or
   `budget.reserve` and `budget.spawn_compute` in the handler). The waiting forms are the

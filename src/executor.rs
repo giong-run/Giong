@@ -574,8 +574,12 @@ impl<T> JoinHandle<T> {
             }
         })
         .flatten();
-        // Dropped outside of the task table borrow: destructors may spawn.
-        drop_quietly(task);
+        if task.is_some() {
+            // Dropped outside of the task table borrow: destructors may spawn.
+            drop_quietly(task);
+            // A task that is done, as one that ended by itself.
+            runtime::try_with_worker(|w| w.note_done());
+        }
     }
 
     /// `true` once the task has completed, panicked or been cancelled.
@@ -710,6 +714,9 @@ impl<T: Send + 'static> RemoteJoinHandle<T> {
             }
             #[cfg(feature = "unstable-grants")]
             let _grant = grant.as_ref().map(crate::grant::enter);
+            if crate::observe::waits::on() {
+                crate::observe::waits::no_task();
+            }
             match panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(fut) => drop(runtime::with_worker(|w| {
                     w.spawn_local(RemoteTask::new(fut, guard), location)
@@ -968,7 +975,7 @@ fn panicked_in_drop<T>(
 
 /// Drops a value, swallowing a panic from its destructor so that one broken
 /// task cannot take the whole worker thread down.
-fn drop_quietly<T>(value: T) {
+pub(crate) fn drop_quietly<T>(value: T) {
     let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(value)));
 }
 
@@ -1424,10 +1431,13 @@ impl Worker {
     /// test for all of them.
     #[inline(never)]
     fn run_long_or_measured(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
-        // The slot and nothing else: no other mode to look at. Both calls
-        // are tail calls, so that this test is all a turn pays here.
+        // The slot, or a wait guard, and nothing else: no other mode to look
+        // at. The calls are tail calls, so that these tests are all a turn
+        // pays here.
         if mode == runtime::LIFO_SLOT {
             self.run_lifo_turn(poll_main, budget);
+        } else if mode == runtime::WATCHING {
+            self.run_watched_turn(poll_main, budget);
         } else {
             self.run_modes(poll_main, mode, budget);
         }
@@ -1441,8 +1451,15 @@ impl Worker {
         self.run_lifo::<false, false, false>(poll_main, 0, budget);
     }
 
+    /// [`run_batch`](Self::run_batch) for a turn with a wait guard and no
+    /// other mode.
+    #[inline(never)]
+    fn run_watched_turn(&self, poll_main: &mut dyn FnMut(), budget: usize) {
+        self.run_batch::<true, false, false, false, 0>(poll_main, runtime::WATCHING, budget);
+    }
+
     /// [`run_long_or_measured`](Self::run_long_or_measured) for every mode
-    /// but the slot alone.
+    /// but the slot or a wait guard alone.
     #[inline(never)]
     fn run_modes(&self, poll_main: &mut dyn FnMut(), mode: u8, budget: usize) {
         // With `Builder::max_send_delay`, in a turn of several tasks a long
@@ -1456,6 +1473,9 @@ impl Worker {
                 | runtime::LIFO_SLOT);
         // `short_polls_first` orders each turn itself: the slot is left out.
         let lifo = mode & (runtime::LIFO_SLOT | runtime::SHORT_FIRST) == runtime::LIFO_SLOT;
+        if timed == runtime::WATCHING && self.run_watched(poll_main, mode, budget, flush) {
+            return;
+        }
         if timed != 0 {
             self.set_tracing(timed & runtime::TRACING != 0);
             // A recording (and its replay) polls without the slot: a replay
@@ -1478,7 +1498,7 @@ impl Worker {
             return;
         }
         if mode & runtime::SHORT_FIRST != 0 {
-            self.run_short_first(poll_main, budget, flush);
+            self.run_short_first::<false>(poll_main, budget, flush);
             return;
         }
         // Many runnable tasks among many live ones: each is likely cold in
@@ -1501,6 +1521,31 @@ impl Worker {
             (false, true) => self.run_batch::<false, false, false, true, 0>(poll_main, 0, budget),
             (false, false) => self.run_batch::<false, false, false, false, 0>(poll_main, 0, budget),
         }
+    }
+
+    /// A turn with a wait guard ([`runtime::WATCHING`]) and nothing else to
+    /// measure, in the modes that measuring leaves out: the guard is meant
+    /// to stay on, so they work beside it. `false` if none is on.
+    #[inline(never)]
+    fn run_watched(
+        &self,
+        poll_main: &mut dyn FnMut(),
+        mode: u8,
+        budget: usize,
+        flush: bool,
+    ) -> bool {
+        if mode & runtime::SHORT_FIRST != 0 {
+            self.run_short_first::<true>(poll_main, budget, flush);
+            return true;
+        }
+        let prefetch = mode & (runtime::MANY_TASKS | runtime::LIFO_SLOT) == runtime::MANY_TASKS
+            && budget >= PREFETCH_MIN_BATCH
+            && self.tasks.borrow().len() >= runtime::MANY_TASKS_SLOTS;
+        if prefetch && !flush {
+            self.run_batch::<true, false, false, true, 0>(poll_main, runtime::WATCHING, budget);
+            return true;
+        }
+        false
     }
 
     /// A turn with [`Builder::lifo_slot`](crate::Builder::lifo_slot):
@@ -1706,22 +1751,34 @@ impl Worker {
     /// for the rest of the turn. Long tasks woken meanwhile wait for the
     /// next turn, so each long task is polled once per turn and none
     /// starves.
+    ///
+    /// `WATCHED` with a wait guard, which wants to know which task is polled.
     #[inline(never)]
-    fn run_short_first(&self, poll_main: &mut dyn FnMut(), budget: usize, flush: bool) {
+    fn run_short_first<const WATCHED: bool>(
+        &self,
+        poll_main: &mut dyn FnMut(),
+        budget: usize,
+        flush: bool,
+    ) {
+        let measuring = if WATCHED { runtime::WATCHING } else { 0 };
         if flush {
-            self.run_batch::<false, false, true, false, SHORT_PASS>(poll_main, 0, budget);
+            self.run_batch::<WATCHED, false, true, false, SHORT_PASS>(poll_main, measuring, budget);
         } else {
-            self.run_batch::<false, false, false, false, SHORT_PASS>(poll_main, 0, budget);
+            self.run_batch::<WATCHED, false, false, false, SHORT_PASS>(
+                poll_main, measuring, budget,
+            );
         }
         let mut heavy = self.heavy.borrow().len();
         while heavy > 0 {
             heavy -= 1;
-            self.run_batch::<false, false, false, false, HEAVY_PASS>(poll_main, 0, 1);
+            self.run_batch::<WATCHED, false, false, false, HEAVY_PASS>(poll_main, measuring, 1);
             self.exchange_io();
             let woken = self.queue.borrow().len();
             if woken > 0 {
                 // Long tasks among them go to `heavy`, behind this turn's.
-                self.run_batch::<false, false, false, false, SHORT_PASS>(poll_main, 0, woken);
+                self.run_batch::<WATCHED, false, false, false, SHORT_PASS>(
+                    poll_main, measuring, woken,
+                );
             }
         }
         // Long tasks woken during the long ones: the next turn's.
@@ -1749,14 +1806,34 @@ impl Worker {
         if measuring & runtime::RECORDING != 0 {
             crate::record::poll_task(id);
         }
-        crate::observe::clear_entered();
-        #[cfg(feature = "unstable-record")]
-        return (measuring & (runtime::PROFILING | runtime::TRACING) != 0).then(Instant::now);
-        #[cfg(not(feature = "unstable-record"))]
-        {
-            let _ = (id, measuring);
-            Some(Instant::now())
+        if measuring & runtime::WATCHING != 0 {
+            crate::observe::waits::set_task(self.number_of(id));
+            if measuring == runtime::WATCHING {
+                return None;
+            }
         }
+        crate::observe::clear_entered();
+        (measuring & (runtime::PROFILING | runtime::TRACING) != 0).then(Instant::now)
+    }
+
+    /// The number of the task in slot `id`, unlike the slot never used
+    /// again; 0 for the main future.
+    #[inline]
+    fn number_of(&self, id: usize) -> u64 {
+        self.tasks.borrow().get(id).map_or(0, |slot| slot.uid)
+    }
+
+    /// Where the task that `tag` names was spawned, if it is still there
+    /// (see [`crate::observe::waits`]).
+    pub(crate) fn task_named(&self, tag: usize) -> Option<Location> {
+        if crate::observe::waits::names(tag, 0) {
+            return Some(self.main_location());
+        }
+        self.tasks
+            .borrow()
+            .iter()
+            .find(|slot| crate::observe::waits::names(tag, slot.uid))
+            .map(|slot| slot.location())
     }
 
     /// One timed poll is over: adds it to the profile, and notes it for

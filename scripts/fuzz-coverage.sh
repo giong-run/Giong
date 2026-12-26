@@ -22,7 +22,8 @@ CRATES=("$@")
 if [ ${#CRATES[@]} -eq 0 ]; then
     # What reads bytes from the network or a peer process.
     CRATES=(giong giong-http giong-quic giong-tls giong-postgres giong-mysql giong-redis
-        giong-grpc giong-web giong-mcp giong-json giong-flate giong-proto giong-gateway)
+        giong-grpc giong-web giong-mcp giong-mcp-server giong-json giong-flate giong-proto
+        giong-gateway)
 fi
 FUZZ_SECS="${FUZZ_SECS:-0}"
 # A C library linked twice into one target (giong-web's libdeflate oracle)

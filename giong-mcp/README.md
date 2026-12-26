@@ -4,8 +4,8 @@ An [MCP](https://modelcontextprotocol.io) server that lets an AI agent look insi
 
 ```toml
 [dependencies]
-giong = "1.6.37"
-giong-mcp = "1.6.37"
+giong = "1.6.38"
+giong-mcp = "1.6.38"
 ```
 
 ```rust,no_run
@@ -57,7 +57,7 @@ In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)`
 
 | Tool | Answers |
 |---|---|
-| `overview` | The process (resident memory, threads, open descriptors against the limit, uptime), the limits a container puts on it (on Linux: CPUs, CPU quota, memory, `pids.max`, soft and hard open files), the runtime (workers and `workers_from`: one per CPU, one per whole CPU of the quota, or set by the program; shutdown, profiling), each worker's state, I/O driver, live tasks, busy share and polls per second over the last second, the hangs the runtime's hang guard reported (`Builder::hang_guard`: worker, task, how long, CPU time, the system call it waited in), the memory limit when `Builder::memory_limit` is on (limit, use, pressure and stage, with a warning past `normal`), and warnings. |
+| `overview` | The process (resident memory, threads, open descriptors against the limit, uptime), the limits a container puts on it (on Linux: CPUs, CPU quota, memory, `pids.max`, soft and hard open files), the runtime (workers and `workers_from`: one per CPU, one per whole CPU of the quota, or set by the program; shutdown, profiling), each worker's state, I/O driver, live tasks, busy share and polls per second over the last second, the hangs the runtime's hang guard reported (`Builder::hang_guard`: worker, task, how long, CPU time, the system call it waited in), the waits in `giong::sync` its wait guard found stuck (`Builder::wait_guard`: the cause, what is waited for, the task that waits and the one that holds the lock), the memory limit when `Builder::memory_limit` is on (limit, use, pressure and stage, with a warning past `normal`), and warnings. |
 | `workers` | Each worker in detail: counters since start (event-loop turns, polls, sleeps, idle time, spawned tasks), rates over the last second, timers, I/O operations in flight, receive buffers, draining, and the task a blocked worker is stuck in. |
 | `tasks` | Live tasks grouped by the line that spawned them, across workers or for one (`worker`, `limit`). A count that keeps growing at one line is a leak. |
 | `sources` | What registered sources report, summed over workers and per worker: giong-postgres, giong-mysql and giong-redis pools (open, taken, connecting, in flight, waiting, opened, connect errors, timeouts), giong-gateway's models (`waiting`, `broken_streams`) and engines (`in_flight`, `slots`, `healthy`, `failures`, `loading`, and `running` for one it starts), and anything registered with `giong::observe::register`. |
@@ -66,7 +66,7 @@ In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)`
 | `profile` | Times every task poll for `duration_ms` (100 to 10,000, default 1,000), then lists the spawn locations the workers spent their time in: polls, total, share of the window, mean and longest poll. |
 | `slow_requests` | Why requests are slow. Traces every request for `duration_ms` (100 to 30,000, default 5,000), then answers per route (`route` narrows it, `limit` caps it): requests, p50, p90, p99 and max, where the time of the requests past `quantile` (default 0.99) went compared with the faster half, a verdict with its evidence, confidence and suggested fix, and the slowest requests in full. |
 
-The answer that matters most is the one other tools cannot give: **which task blocks a worker.** giong runs many tasks on one thread, so a task that calls a blocking function or computes for a long time without `.await` stalls every other task on its worker. The server samples each worker ten times a second; a worker that is awake but has not moved on is reported with the spawn location of the task it is in:
+The answer that matters most: **which task blocks a worker.** giong runs many tasks on one thread, so a task that calls a blocking function or computes for a long time without `.await` stalls every other task on its worker. The server samples each worker ten times a second; a worker that is awake but has not moved on is reported with the spawn location of the task it is in:
 
 ```json
 "warnings": [

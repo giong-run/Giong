@@ -1,7 +1,7 @@
 //! The benchmark lab's load generator (bench/lab/README.md).
 //!
-//! HTTP/1.1, one request at a time per connection, on raw epoll and threads,
-//! so that it uses none of the runtimes it measures.
+//! HTTP/1.1, one request at a time per connection, on raw epoll (kqueue on macOS)
+//! and threads, so that it uses none of the runtimes it measures.
 //!
 //! * Closed loop (`--rate 0`): each connection sends its next request as soon
 //!   as the answer to the last one is in. Measures throughput.
@@ -13,7 +13,7 @@
 //! * Hold (`--hold`): opens the connections, answers one request on each and
 //!   keeps them open and quiet until stdin closes. For memory per connection.
 //!
-//! With `--spin` the threads never sleep in `epoll_wait`. Over loopback the
+//! With `--spin` the threads never sleep while they wait. Over loopback the
 //! sender of an answer wakes the thread that waits for it, so a load
 //! generator that sleeps is woken on the server's CPU time, more or less
 //! often by how the server batches its answers; one that spins is not.
@@ -28,6 +28,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod queue;
+use queue::{Queue, HUP, IN, OUT};
 
 const SUB: u64 = 128;
 const BUCKETS: usize = (SUB + 57 * SUB + SUB) as usize;
@@ -124,7 +127,7 @@ struct Args {
     body: usize,
     src_ips: u32,
     hold: bool,
-    /// `--spin`: the threads never sleep in `epoll_wait`, so that an answer
+    /// `--spin`: the threads never sleep while they wait, so that an answer
     /// never has to wake one. Over loopback the wake-up is done by the
     /// sender, the server under test, and is charged to it.
     spin: bool,
@@ -276,12 +279,22 @@ fn cvt(r: i32) -> std::io::Result<i32> {
 
 fn open_socket(addr: SocketAddrV4, src: Option<Ipv4Addr>) -> std::io::Result<i32> {
     unsafe {
+        #[cfg(target_os = "linux")]
         let fd = cvt(libc::socket(
             libc::AF_INET,
             libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
             0,
         ))?;
         let one: i32 = 1;
+        #[cfg(target_os = "macos")]
+        let fd = {
+            let fd = cvt(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))?;
+            libc::ioctl(fd, libc::FIONBIO, &one);
+            let size = std::mem::size_of_val(&one) as u32;
+            let nosigpipe = &one as *const _ as *const libc::c_void;
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, nosigpipe, size);
+            fd
+        };
         libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,
@@ -290,7 +303,9 @@ fn open_socket(addr: SocketAddrV4, src: Option<Ipv4Addr>) -> std::io::Result<i32
             4,
         );
         let sa = |ip: Ipv4Addr, port: u16| libc::sockaddr_in {
-            sin_family: libc::AF_INET as u16,
+            #[cfg(target_os = "macos")]
+            sin_len: 16,
+            sin_family: libc::AF_INET as _,
             sin_port: port.to_be(),
             sin_addr: libc::in_addr { s_addr: u32::from(ip).to_be() },
             sin_zero: [0; 8],
@@ -315,14 +330,6 @@ fn open_socket(addr: SocketAddrV4, src: Option<Ipv4Addr>) -> std::io::Result<i32
     }
 }
 
-fn epoll_add(ep: i32, fd: i32, token: u64) {
-    let mut ev = libc::epoll_event {
-        events: (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET | libc::EPOLLRDHUP) as u32,
-        u64: token,
-    };
-    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) };
-}
-
 /// Parses an HTTP/1.1 response head: status and Content-Length.
 fn parse_head(head: &[u8]) -> Option<(u16, usize, bool)> {
     let status = head.get(9..12)?;
@@ -344,8 +351,7 @@ struct Worker<'a> {
     sh: &'a Shared,
     /// CLOCK_MONOTONIC at `Shared::base`, for the timer.
     base_mono: u64,
-    ep: i32,
-    timer: i32,
+    queue: Queue,
     conns: Vec<Conn>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     rng: u64,
@@ -380,7 +386,7 @@ impl Worker<'_> {
             Ok(fd) => {
                 self.conns[i].fd = fd;
                 self.conns[i].state = State::Connecting;
-                epoll_add(self.ep, fd, i as u64);
+                self.queue.add(fd, i as u64);
             }
             Err(_) => {
                 self.t.connect_errors += 1;
@@ -437,17 +443,7 @@ impl Worker<'_> {
                 return;
             }
             self.armed = at;
-            let abs = self.base_mono + at;
-            let spec = libc::itimerspec {
-                it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-                it_value: libc::timespec {
-                    tv_sec: (abs / 1_000_000_000) as i64,
-                    tv_nsec: (abs % 1_000_000_000) as i64,
-                },
-            };
-            unsafe {
-                libc::timerfd_settime(self.timer, libc::TFD_TIMER_ABSTIME, &spec, std::ptr::null_mut())
-            };
+            self.queue.arm(self.base_mono + at);
         }
     }
 
@@ -598,7 +594,7 @@ impl Worker<'_> {
             return;
         }
         if state == State::Connecting {
-            if ev & libc::EPOLLOUT as u32 == 0 && ev & (libc::EPOLLERR | libc::EPOLLHUP) as u32 == 0 {
+            if ev & (OUT | HUP) == 0 {
                 return;
             }
             let mut err: i32 = 0;
@@ -612,17 +608,17 @@ impl Worker<'_> {
                     &mut len,
                 )
             };
-            if err != 0 || ev & (libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0 {
+            if err != 0 || ev & HUP != 0 {
                 return self.fail(i);
             }
             self.conns[i].state = State::Idle;
             let now = now_ns(self.sh.base);
             return self.schedule(i, now);
         }
-        if ev & libc::EPOLLOUT as u32 != 0 && self.conns[i].state == State::Writing {
+        if ev & OUT != 0 && self.conns[i].state == State::Writing {
             self.write(i);
         }
-        if ev & (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0 {
+        if ev & (IN | HUP) != 0 {
             match self.conns[i].state {
                 State::Head | State::Body => self.read(i),
                 // An idle or held connection the server closed.
@@ -639,8 +635,7 @@ impl Worker<'_> {
     }
 
     fn timer_fired(&mut self) {
-        let mut buf = [0u8; 8];
-        unsafe { libc::read(self.timer, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+        self.queue.timer_seen();
         self.armed = 0;
         let now = now_ns(self.sh.base);
         while let Some(&Reverse((at, i))) = self.heap.peek() {
@@ -656,9 +651,6 @@ impl Worker<'_> {
     }
 
     fn run(&mut self) {
-        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 1024];
-        let timer_token = u64::MAX;
-        epoll_add(self.ep, self.timer, timer_token);
         // Open the connections in batches, so that the listen queue keeps up.
         let mut next = 0;
         while !self.sh.stop.load(Ordering::Relaxed) || self.sh.args.hold {
@@ -672,10 +664,10 @@ impl Worker<'_> {
             if self.sh.args.hold && self.sh.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let n = unsafe { libc::epoll_wait(self.ep, events.as_mut_ptr(), events.len() as i32, if self.sh.args.spin { 0 } else { 20 }) };
-            for e in &events[..n.max(0) as usize] {
-                let (tok, ev) = (e.u64, e.events);
-                if tok == timer_token {
+            let n = self.queue.wait(if self.sh.args.spin { 0 } else { 20 });
+            for e in 0..n {
+                let (tok, ev) = self.queue.event(e);
+                if tok == queue::TIMER {
                     self.timer_fired();
                 } else {
                     self.event(tok as usize, ev);
@@ -702,7 +694,7 @@ impl Worker<'_> {
     }
 }
 
-fn mono_ns() -> u64 {
+pub(crate) fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -762,10 +754,7 @@ fn main() {
             let mut w = Worker {
                 sh: s,
                 base_mono: sh.base_mono,
-                ep: unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) },
-                timer: unsafe {
-                    libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
-                },
+                queue: Queue::new(),
                 conns: mine
                     .iter()
                     .map(|&c| {

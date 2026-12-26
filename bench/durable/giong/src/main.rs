@@ -10,23 +10,22 @@
 //! - `--steps tx`: each step runs `UPDATE accounts SET balance = balance + 1
 //!   WHERE id = $1` in its own PostgreSQL transaction.
 //!
-//! `--journal none` runs the same steps with no journal (the baseline),
-//! `sqlite` journals into one SQLite file per worker (a `tx` step's record is
-//! a separate SQLite commit after the PostgreSQL one), `pg` journals into
-//! PostgreSQL (a `tx` step's record commits in the step's own transaction),
-//! `pg-notify` and `pg-fold-notify` are `pg` and `pg-fold` with
-//! `PgJournal::with_notifications`: each finish also sends a `pg_notify`.
-//! `pg-fold` also folds the start and finish records into the first and last
-//! steps' transactions (`tx` steps only).
+//! `--journal none` runs the same steps with no journal (the baseline);
+//! `pg` journals into PostgreSQL (a `tx` step's record commits in the step's
+//! own transaction, the start's in the first step's); `pg-notify` is `pg` with
+//! `PgJournal::with_notifications`, so that each finish is also told to the
+//! other processes; `file` journals into one new log file per worker in the
+//! directory `--dir` (a `tx` step then commits first and is recorded after).
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use giong_durable::postgres::{PgJournal, TABLE};
-use giong_durable::sqlite::SqliteJournal;
-use giong_durable::{Durable, GroupStats, Journal};
+use giong_durable::file::FileJournal;
+use giong_durable::postgres::{PgJournal, INBOX, STEPS, WORKERS, WORKFLOWS};
+use giong_durable::{Durable, Failure, Journal, Run};
 use giong_postgres::{Config, Pool};
 
 #[derive(Clone)]
@@ -52,7 +51,7 @@ fn args() -> Args {
         warmup: 2,
         workers: 2,
         pg: "postgres://postgres@127.0.0.1:5433/postgres".into(),
-        dir: "/home/user/durable-journal".into(),
+        dir: ".".into(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -94,64 +93,36 @@ fn account(id: u64, step: u32) -> i32 {
     ((id.wrapping_mul(2654435761) + step as u64) % ACCOUNTS as u64) as i32
 }
 
-/// One workflow, any journal: plain steps, or tx steps whose record is
-/// written after the application's own transaction.
-async fn workflow<J: Journal>(d: &Durable<J>, pool: &Pool, a: &Args, id: u64) {
-    let mut run = d.start(id, &id).await.unwrap();
+/// Plain steps, on any journal.
+async fn plain<J: Journal>(run: &mut Run<J>, id: u64, nsteps: u32) -> Result<u64, Failure> {
     let mut v = id;
-    for s in 0..a.nsteps {
+    for s in 0..nsteps {
         let name = STEP_NAMES[s as usize % STEP_NAMES.len()];
-        v = if a.steps == "tx" {
-            run.step(name, || app_tx(pool, account(id, s)))
-                .await
-                .unwrap()
-        } else {
-            run.step(name, || async move { v + 1 }).await.unwrap()
-        };
+        v = run.step(name, async |_| Ok(v + 1)).await?;
     }
-    run.finish(v).await.unwrap();
+    Ok(v)
 }
 
-/// tx steps on the PostgreSQL journal: the record commits in the step's
-/// transaction.
-fn update<'t>(
-    tx: &'t giong_postgres::Transaction<'t>,
-    acct: i32,
-) -> giong_durable::postgres::TxFuture<'t, u64> {
-    Box::pin(async move {
-        let row = tx
-            .query_one(
-                "UPDATE accounts SET balance = balance + 1 WHERE id = $1 RETURNING balance",
-                &[&acct],
-            )
+/// Steps that write to the application's tables, whose records commit with
+/// what they write.
+async fn tx(run: &mut Run<PgJournal>, id: u64, nsteps: u32) -> Result<u64, Failure> {
+    let mut v = id;
+    for s in 0..nsteps {
+        let name = STEP_NAMES[s as usize % STEP_NAMES.len()];
+        let account = account(id, s);
+        v = run
+            .tx_step(name, async |tx| {
+                let row = tx
+                    .query_one(
+                        "UPDATE accounts SET balance = balance + 1 WHERE id = $1 RETURNING balance",
+                        &[&account],
+                    )
+                    .await?;
+                Ok(row.get::<i64>(0)? as u64)
+            })
             .await?;
-        row.get::<i64>(0).map(|b| b as u64)
-    })
-}
-
-async fn workflow_pg_tx(d: &Durable<PgJournal>, a: &Args, id: u64) {
-    // `pg-fold`: the start record rides in the first step's transaction and
-    // the finish in the last one's (start_deferred + tx_finish).
-    let fold = a.journal.starts_with("pg-fold");
-    let mut run = if fold {
-        d.start_deferred(id, &id)
-    } else {
-        d.start(id, &id).await.unwrap()
-    };
-    let mut v = id;
-    for s in 0..a.nsteps {
-        let name = STEP_NAMES[s as usize % STEP_NAMES.len()];
-        if fold && s + 1 == a.nsteps {
-            let acct = account(id, s);
-            run.tx_finish(name, move |tx| update(tx, acct))
-                .await
-                .unwrap();
-            return;
-        }
-        let acct = account(id, s);
-        v = run.tx_step(name, move |tx| update(tx, acct)).await.unwrap();
     }
-    run.finish(v).await.unwrap();
+    Ok(v)
 }
 
 /// The same work with no journal.
@@ -171,23 +142,33 @@ const STEP_NAMES: [&str; 5] = ["validate", "reserve", "charge", "ship", "notify"
 
 enum J {
     None,
-    Sqlite(Durable<SqliteJournal>),
     Pg(Durable<PgJournal>),
+    File(Durable<FileJournal>, PathBuf),
 }
 
-impl J {
-    fn stats(&self) -> GroupStats {
-        match self {
-            J::None => GroupStats::default(),
-            J::Sqlite(d) => d.journal().stats(),
-            J::Pg(d) => d.journal().stats(),
-        }
-    }
-}
-
-struct Out {
-    lat_us: Vec<u32>,
-    stats: GroupStats,
+/// A new file, for this process and worker only.
+async fn file(a: &Args, pool: &Pool, worker: usize) -> J {
+    let name = format!("durable-bench-{}-{worker}.journal", std::process::id());
+    let path = Path::new(&a.dir).join(name);
+    let b = Durable::builder(FileJournal::open(&path).unwrap());
+    let (nsteps, pool) = (a.nsteps, pool.clone());
+    let b = if a.steps == "tx" {
+        b.workflow("w", async move |run: &mut Run<FileJournal>, id: u64| {
+            let mut v = id;
+            for s in 0..nsteps {
+                let name = STEP_NAMES[s as usize % STEP_NAMES.len()];
+                v = run
+                    .step(name, async |_| Ok(app_tx(&pool, account(id, s)).await))
+                    .await?;
+            }
+            Ok(v)
+        })
+    } else {
+        b.workflow("w", async move |run: &mut Run<FileJournal>, id: u64| {
+            plain(run, id, nsteps).await
+        })
+    };
+    J::File(b.open().await.unwrap(), path)
 }
 
 fn main() {
@@ -201,17 +182,17 @@ fn main() {
             pool.batch_execute(&format!(
                 "CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, balance BIGINT NOT NULL);
                  INSERT INTO accounts SELECT g, 0 FROM generate_series(0, {}) g ON CONFLICT DO NOTHING;
-                 TRUNCATE {TABLE};",
+                 TRUNCATE {WORKFLOWS}, {STEPS}, {INBOX}, {WORKERS};",
                 ACCOUNTS - 1
             ))
             .await
             .unwrap();
+            // Puts its own rows back.
+            PgJournal::migrate(&pool).await.unwrap();
         }
     });
-    let _ = std::fs::remove_dir_all(&a.dir);
-    std::fs::create_dir_all(&a.dir).unwrap();
 
-    let out: Arc<Mutex<Vec<Out>>> = Arc::new(Mutex::new(Vec::new()));
+    let out: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
     let start = Instant::now();
     let warm_end = start + Duration::from_secs(a.warmup);
     let end = warm_end + Duration::from_secs(a.secs);
@@ -225,14 +206,25 @@ fn main() {
             let pool = Pool::new(Config::from_url(&a.pg).unwrap(), clients + 2);
             let j = Rc::new(match a.journal.as_str() {
                 "none" => J::None,
-                "sqlite" => J::Sqlite(Durable::new(
-                    SqliteJournal::open(format!("{}/journal-{w}.db", a.dir)).unwrap(),
-                )),
-                "pg" | "pg-fold" => J::Pg(Durable::new(PgJournal::new(pool.clone()))),
-                // The same, notifying waiting workflows of each finish.
-                "pg-notify" | "pg-fold-notify" => J::Pg(Durable::new(
-                    PgJournal::new(pool.clone()).with_notifications(),
-                )),
+                "pg" | "pg-notify" => {
+                    let mut journal = PgJournal::new(pool.clone());
+                    if a.journal == "pg-notify" {
+                        journal = journal.with_notifications();
+                    }
+                    let nsteps = a.nsteps;
+                    let b = Durable::builder(journal);
+                    let b = if a.steps == "tx" {
+                        b.workflow("w", async move |run: &mut Run<PgJournal>, id: u64| {
+                            tx(run, id, nsteps).await
+                        })
+                    } else {
+                        b.workflow("w", async move |run: &mut Run<PgJournal>, id: u64| {
+                            plain(run, id, nsteps).await
+                        })
+                    };
+                    J::Pg(b.open().await.unwrap())
+                }
+                "file" => file(&a, &pool, w).await,
                 other => panic!("unknown journal {other}"),
             });
             let lat = Rc::new(RefCell::new(Vec::<u32>::with_capacity(1 << 20)));
@@ -252,9 +244,12 @@ fn main() {
                             J::None => {
                                 std::hint::black_box(workflow_none(&pool, &a, id).await);
                             }
-                            J::Sqlite(d) => workflow(d, &pool, &a, id).await,
-                            J::Pg(d) if a.steps == "tx" => workflow_pg_tx(d, &a, id).await,
-                            J::Pg(d) => workflow(d, &pool, &a, id).await,
+                            J::Pg(d) => {
+                                d.call::<_, u64>("w", id, &id).await.unwrap();
+                            }
+                            J::File(d, _) => {
+                                d.call::<_, u64>("w", id, &id).await.unwrap();
+                            }
                         }
                         let done = Instant::now();
                         if t >= warm_end && done <= end {
@@ -272,17 +267,22 @@ fn main() {
             for h in hs {
                 h.await.unwrap();
             }
-            let lat_us = std::mem::take(&mut *lat.borrow_mut());
-            out.lock().unwrap().push(Out {
-                lat_us,
-                stats: j.stats(),
-            });
+            match &*j {
+                J::None => {}
+                J::Pg(d) => d.shutdown(Duration::ZERO).await.unwrap(),
+                J::File(d, path) => {
+                    d.shutdown(Duration::ZERO).await.unwrap();
+                    std::fs::remove_file(path).unwrap();
+                    let _ = std::fs::remove_file(path.with_extension("journal.lock"));
+                }
+            }
+            out.lock().unwrap().push(lat.take());
         }
     })
     .unwrap();
 
     let outs = out.lock().unwrap();
-    let mut lat: Vec<u32> = outs.iter().flat_map(|o| o.lat_us.iter().copied()).collect();
+    let mut lat: Vec<u32> = outs.iter().flatten().copied().collect();
     lat.sort_unstable();
     let pct = |p: f64| {
         if lat.is_empty() {
@@ -291,15 +291,8 @@ fn main() {
             lat[((lat.len() - 1) as f64 * p) as usize]
         }
     };
-    let (commits, entries, max_batch) = outs.iter().fold((0, 0, 0), |(c, e, m), o| {
-        (
-            c + o.stats.commits,
-            e + o.stats.entries,
-            m.max(o.stats.max_batch),
-        )
-    });
     println!(
-        "{{\"system\":\"giong\",\"journal\":\"{}\",\"steps\":\"{}\",\"nsteps\":{},\"conc\":{},\"workers\":{},\"secs\":{},\"workflows\":{},\"wf_per_s\":{:.1},\"p50_us\":{},\"p90_us\":{},\"p99_us\":{},\"group_commits\":{},\"group_entries\":{},\"group_max_batch\":{}}}",
+        "{{\"system\":\"giong\",\"journal\":\"{}\",\"steps\":\"{}\",\"nsteps\":{},\"conc\":{},\"workers\":{},\"secs\":{},\"workflows\":{},\"wf_per_s\":{:.1},\"p50_us\":{},\"p90_us\":{},\"p99_us\":{}}}",
         a.journal,
         a.steps,
         a.nsteps,
@@ -310,9 +303,6 @@ fn main() {
         lat.len() as f64 / a.secs as f64,
         pct(0.5),
         pct(0.9),
-        pct(0.99),
-        commits,
-        entries,
-        max_batch
+        pct(0.99)
     );
 }

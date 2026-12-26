@@ -5,11 +5,13 @@ that reruns only the jobs that failed for a reason outside the code.
     python3 scripts/ci-gate.py requested --run-id N
     python3 scripts/ci-gate.py completed --run-id N --attempt K
     python3 scripts/ci-gate.py watch
+    python3 scripts/ci-gate.py turn --run-id N
     python3 scripts/ci-gate.py classify --jobs JOBS.json [--annotations DIR] [--logs DIR]
         [--attempt K] [--flakes FILE] [--open-issues N,N]
 
 .github/workflows/ci-gate.yml runs the first two when a run of CI starts and when it
-ends, .github/workflows/queue-watch.yml `watch` while the merge queue tests anything.
+ends, .github/workflows/queue-watch.yml `watch` while the merge queue tests anything, and
+the `plan` job of a dispatched run of CI `turn` before the run takes its machines.
 `classify` reads saved API answers and prints the decision, for the tests in
 scripts/test_ci_gate.py and for looking at a past run by hand.
 
@@ -27,7 +29,10 @@ What counts as outside the code, and so is rerun, at most twice per run:
     one of GitHub's own setup steps (checkout, the toolchain, caches, artifacts);
   - a job the runner lost (GitHub's annotation says it received a shutdown signal or
     lost communication), or that never got a runner;
-  - a job that ran out of time inside such a step.
+  - a job that ran out of time inside such a step;
+  - once, a job that ran out of time while cargo still compiled, before its step ran a test.
+    That is a slow machine: on 2026-12-26 one took 10 min 40 s for a clippy that takes others
+    2 min 20 s, and threw a pull request out twice. With a test under way it may be a hang.
 
 Everything else fails the gate at once: a test, a lint, a build, and a job that ran out
 of time anywhere else (a hang is a bug). A failing test is never rerun to make it pass
@@ -62,11 +67,19 @@ is there. A job that ran out of time, a lost runner, a network step and a known 
 for the end of the run, which may rerun them. Runs on pull requests, on `main` and
 dispatched ones are never cancelled here, and no other workflow's.
 
+`turn` makes a run of CI that somebody dispatched on a branch wait until the merge queue does
+not need the runners: they are shared, GitHub hands them out in the order of asking, and a
+full run asks for all of them. It returns when every queue run going on has started its last
+wave of Linux jobs (the tests, which wait for the build) and none waits for a runner, and no
+run dispatched earlier is still going on; and after an hour whatever goes on, so that a busy
+queue only delays a dispatched run. It decides nothing about any run.
+
 The jobs that only collect others' results (`all-checks`, `fallback`, `tsan`, `miri`, the
 macOS and Windows `*-checks`) fail with them and are rerun with them; they decide nothing
 here.
 """
 import argparse
+import calendar
 import json
 import os
 import re
@@ -83,6 +96,13 @@ MAX_ATTEMPTS = 3
 # Seconds between two looks of `watch`, and how long one job of it lasts at most.
 LOOK = 60
 WATCH = 5 * 3600
+# Seconds a dispatched run waits at most for its `turn`, and between two of its looks: GitHub
+# allows a token so many requests an hour (5,000 on 2026-12-24), which the gate needs too.
+TURN = 3600
+TURN_LOOK = 180
+# Seconds after which a run that has not ended is not waited for: no run lasts so long, and
+# GitHub leaves some as "queued" for good (one of 2026-12-07 still was on 2026-12-24).
+STALE = 6 * 3600
 
 # Steps that GitHub or an action runs to set a job up or tear it down. A failure there
 # is the platform's (a git fetch, a toolchain download, the cache or artifact service).
@@ -130,6 +150,10 @@ FAILURE_NAME = re.compile(r"^    (\S+)$")
 PROGRESS_FAILED = re.compile(r"^(?:test )?([\w:]+)(?: - should panic)?(?: --- | \.\.\. )FAILED\s*$")
 
 
+# What scripts/ci-watch.py says of a test that never ended: libtest lists only those that did.
+HUNG = re.compile(r"^ci-watch: hung test: (\S+)$")
+
+
 def step_kind(name):
     if name.startswith(NEEDS_STEPS):
         return "needs"
@@ -143,12 +167,12 @@ def failed_tests(log):
     its output and once without; a name is kept once), and those of its progress lines.
     The `kernels` jobs keep only the progress lines: the list of a test that failed inside
     the virtual machine never reaches the log, and until 2026-12-22 a known flake was no
-    known flake there (#1084 ejected two pull requests)."""
+    known flake there (#1084 ejected two pull requests). A test that hung is one too."""
     names = []
     listing = False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
-        m = PROGRESS_FAILED.match(line)
+        m = PROGRESS_FAILED.match(line) or HUNG.match(line)
         if m and m.group(1) not in names:
             names.append(m.group(1))
         if line.strip() == "failures:":
@@ -206,6 +230,14 @@ def classify_job(job, annotations):
     return "code", "stopped without a failed step or a known reason"
 
 
+def still_compiling(log):
+    """Whether the step that GitHub stopped at the job's time limit was only building."""
+    before = log.split("##[error]The operation was canceled.")[0]
+    step = re.sub(r"\x1b\[[0-9;]*m", "", before.rsplit("##[group]Run ", 1)[-1])
+    return bool(re.search(r" Compiling \S+ v\d", step)) and not re.search(
+        r"^\S+ (\s*Running |running \d+ tests?$|.*has been running for over)", step, re.M)
+
+
 def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
     """What to do with a failed run: ("rerun" | "fail", summary, rows).
 
@@ -216,7 +248,11 @@ def decide(jobs, attempt, annotations_of, log_of, flakes, issue_open):
     for job in jobs:
         if job.get("conclusion") in (None, "success", "skipped", "neutral"):
             continue
-        kind, why = classify_job(job, annotations_of(job))
+        annotations = annotations_of(job)
+        kind, why = classify_job(job, annotations)
+        if (kind == "code" and attempt == 1 and job["conclusion"] == "cancelled"
+                and any(TIMED_OUT in a for a in annotations) and still_compiling(log_of(job))):
+            kind, why = "infra", "ran out of time while compiling: a slow machine"
         rows.append([job["name"], kind, why])
         if kind == "code":
             code.append((job, rows[-1]))
@@ -300,6 +336,9 @@ def excerpt(log, name, lines=20):
     out, inside = [], False
     for raw in log.splitlines():
         line = LOG_PREFIX.sub("", raw)
+        m = HUNG.match(line)
+        if m and m.group(1) == name:
+            return "It did not end. The end of the step's log shows its threads."
         if line.startswith("---- "):
             inside = line.startswith(f"---- {name} ")
             continue
@@ -359,11 +398,15 @@ class Api:
     def __init__(self, repo, token):
         self.repo = repo
         self.token = token
+        # What GitHub said last of the requests left this hour, and the runs whose jobs it
+        # does not list 100 at a time.
+        self.left = "unknown"
+        self.small_pages = set()
 
-    def call(self, method, path, body=None, raw=False):
+    def call(self, method, path, body=None, raw=False, tries=5):
         url = path if path.startswith("https://") else f"https://api.github.com/repos/{self.repo}/{path}"
         data = json.dumps(body).encode() if body is not None else None
-        for attempt in range(5):
+        for attempt in range(tries):
             req = urllib.request.Request(url, data=data, method=method)
             req.add_header("Accept", "application/vnd.github+json")
             req.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -374,23 +417,39 @@ class Api:
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     out = resp.read()
+                    if "x-ratelimit-remaining" in resp.headers:
+                        self.left = f"{resp.headers['x-ratelimit-remaining']} of {resp.headers['x-ratelimit-limit']}"
                     if raw:
                         return out.decode("utf-8", "replace")
                     return json.loads(out) if out else None
             except urllib.error.HTTPError as e:
-                if e.code in (404, 409, 422) or attempt == 4:
+                if e.code in (404, 409, 422) or attempt == tries - 1:
                     raise
             except (urllib.error.URLError, TimeoutError):
-                if attempt == 4:
+                if attempt == tries - 1:
                     raise
             time.sleep(5 * 2**attempt)
 
     def jobs(self, run_id, attempt):
+        # 100 a page takes the fewest requests. But some runs' pages of 100 get a 502 every
+        # time they are asked for (one blinded the gate and `watch` for 25 minutes on
+        # 2026-12-23), and never one of 50.
+        if run_id not in self.small_pages:
+            try:
+                return self.pages_of_jobs(run_id, attempt, 100, 2)
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    raise
+                self.small_pages.add(run_id)
+        return self.pages_of_jobs(run_id, attempt, 50, 5)
+
+    def pages_of_jobs(self, run_id, attempt, size, tries):
         out, page = [], 1
         while True:
-            got = self.call("GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
+            got = self.call("GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page={size}&page={page}",
+                            tries=tries)
             out += got["jobs"]
-            if len(got["jobs"]) < 100:
+            if len(got["jobs"]) < size:
                 return out
             page += 1
 
@@ -449,6 +508,11 @@ class Api:
         got = self.call("GET", "actions/runs?event=merge_group&per_page=50")["workflow_runs"]
         return [r for r in got if r["name"] == "CI" and r["status"] != "completed"]
 
+    def dispatched(self):
+        """The dispatched runs of CI that have not ended."""
+        got = self.call("GET", "actions/workflows/ci.yml/runs?event=workflow_dispatch&per_page=50")["workflow_runs"]
+        return [r for r in got if r["status"] != "completed"]
+
     def cancel(self, run_id):
         try:
             self.call("POST", f"actions/runs/{run_id}/cancel")
@@ -503,7 +567,7 @@ def watch(api, listed, sleep=time.sleep, now=time.time):
     tests nothing. A later run of CI starts it again."""
     end = now() + WATCH
     seen = {}
-    idle = 0
+    idle = looks = 0
     while idle < 2 and now() < end:
         before, seen = seen, {}
         try:
@@ -514,6 +578,9 @@ def watch(api, listed, sleep=time.sleep, now=time.time):
                 look(api, run, listed, before.get(key), lambda what: seen.__setitem__(key, what))
         except (urllib.error.URLError, TimeoutError) as e:
             print(f"looking again in {LOOK} seconds: {e}")
+        looks += 1
+        if looks % 10 == 0:
+            print(f"{time.strftime('%H:%M', time.gmtime())} requests left this hour: {api.left}")
         sleep(LOOK)
     return 0
 
@@ -541,6 +608,49 @@ def look(api, run, listed, before, found):
         api.status(run["head_sha"], "failure", why, run["html_url"])
         api.report(run, jobs, flakes)
     api.cancel(run["id"])
+
+
+def served(jobs):
+    """Whether a run has the Linux runners it needs: its tests, which wait for its build, are
+    among its jobs, and none of its jobs waits for one."""
+    linux = [j for j in jobs if any("ubuntu" in label for label in j.get("labels") or [])]
+    return (any(j["name"].startswith("test (") for j in linux)
+            and all(j["status"] in ("in_progress", "completed") for j in linux))
+
+
+def ahead(api, run_id, now):
+    """What a dispatched run waits for now (see the top), or None."""
+    def fresh(run):
+        return now - calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) < STALE
+
+    for run in api.dispatched():
+        if run["id"] < run_id and fresh(run):
+            return f"run {run['id']}, dispatched earlier on {run['head_branch']}"
+    for run in api.queue_runs():
+        if fresh(run) and not served(api.jobs(run["id"], run["run_attempt"])):
+            return f"run {run['id']} of the merge queue"
+    return None
+
+
+def turn(api, run_id, sleep=time.sleep, now=time.time):
+    start = now()
+    said = None
+    while True:
+        try:
+            what = ahead(api, run_id, now())
+        except (urllib.error.URLError, TimeoutError) as e:
+            what = f"an answer from GitHub ({e})"
+        waited = f"after {round((now() - start) / 60)} minutes"
+        if what is None:
+            print(f"this run's turn, {waited}; requests left this hour: {api.left}")
+            return 0
+        if now() - start >= TURN:
+            print(f"going on {waited}, though {what} is still ahead; requests left this hour: {api.left}")
+            return 0
+        if what != said:
+            print(f"waiting for {what}")
+            said = what
+        sleep(TURN_LOOK)
 
 
 def completed(api, run_id, attempt, flakes):
@@ -638,6 +748,8 @@ def main():
     c.add_argument("--run-id", type=int, required=True)
     c.add_argument("--attempt", type=int, required=True)
     sub.add_parser("watch")
+    t = sub.add_parser("turn")
+    t.add_argument("--run-id", type=int, required=True)
     k = sub.add_parser("classify")
     k.add_argument("--jobs", required=True)
     k.add_argument("--annotations")
@@ -651,6 +763,8 @@ def main():
     api = Api(os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_TOKEN"))
     if args.cmd == "requested":
         return requested(api, args.run_id)
+    if args.cmd == "turn":
+        return turn(api, args.run_id)
     listed = read_flakes(ROOT / ".github/known-flakes.txt")
     if args.cmd == "watch":
         return watch(api, listed)

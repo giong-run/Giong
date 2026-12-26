@@ -380,8 +380,13 @@ fn finding_text(f: &Finding, out: &mut String) {
         f.code,
         f.title
     ));
-    if !f.detail.is_empty() {
-        out.push_str(&format!("  {}\n", f.detail));
+    // Every line of it, so that what the compiler points at stays under what
+    // it points to, and the detail stands apart from the next finding.
+    for line in f.detail.lines() {
+        let line = line.trim_end();
+        out.push_str(if line.is_empty() { "" } else { "  " });
+        out.push_str(line);
+        out.push('\n');
     }
     if !f.fix.is_empty() {
         out.push_str(&format!("  Fix: {}\n", f.fix));
@@ -459,6 +464,25 @@ mod tests {
         };
         assert_eq!(f.to_json()["file"], want);
         assert_eq!(f.to_json()["edits"][0]["file"], want);
+    }
+
+    /// The compiler points at code with columns: every line of a detail moves
+    /// by the same two, and an empty one stays empty.
+    #[test]
+    fn a_detail_of_several_lines_keeps_its_columns() {
+        let mut r = Report::new("check");
+        r.push(
+            Finding::new(Code::BUILD_FAILED, Severity::Error, "mismatched types")
+                .detail("49 | let n: u32 = s;\n   |              ^\n\n   = note: x")
+                .fix("f"),
+        );
+        assert!(
+            r.to_text().contains(
+                "types\n  49 | let n: u32 = s;\n     |              ^\n\n     = note: x\n  Fix: f\n"
+            ),
+            "{}",
+            r.to_text()
+        );
     }
 
     /// One mistake can give the same finding many times (a misplaced `use`

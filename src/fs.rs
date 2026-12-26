@@ -60,6 +60,9 @@ use crate::op::Op;
 use crate::runtime;
 use crate::sys;
 
+#[cfg(any(target_os = "macos", giong_libkqueue))]
+mod whole;
+
 fn os_err(res: i32) -> io::Error {
     io::Error::from_raw_os_error(-res)
 }
@@ -926,7 +929,21 @@ impl Root {
     /// Cancel safe for a regular file: if the future is dropped, nothing
     /// changes and the file is closed.
     pub async fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
-        read_all(self.open(path).await?).await
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        if whole::in_one_job() {
+            let path = path.as_ref();
+            let flags = OpenOptions::new().read(true).flags()?;
+            let name = self.allowed(path, flags)?.get().clone();
+            match whole::read_beneath(Rc::clone(&self.dir), name, flags).await {
+                Ok((data, None)) => return Ok(data),
+                Ok((data, Some(file))) => return read_all(file, data).await,
+                // Something was renamed on the way: `open_beneath` tries
+                // again.
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+                Err(e) => return Err(self.refused(path, e)),
+            }
+        }
+        read_all(self.open(path).await?, Vec::new()).await
     }
 
     /// Size, type and modification time of what is at `path` beneath the
@@ -1001,11 +1018,11 @@ impl Root {
         Ok(())
     }
 
-    /// The descriptor of what is at `path` beneath the root, opened with
-    /// `flags` and `mode`.
-    async fn open_beneath(&self, path: &Path, flags: i32, mode: u32) -> io::Result<RawFd> {
+    /// `path` for the kernel, if it may be opened with `flags` beneath the
+    /// root: by its form, the runtime's sandbox and the grants in force.
+    fn allowed(&self, path: &Path, flags: i32) -> io::Result<KernelBox<CString>> {
         self.check(path)?;
-        let mut name = c_path(path)?;
+        let name = c_path(path)?;
         let (need, what) = open_need(flags);
         crate::sandbox::check(need, what, name.get())?;
         #[cfg(feature = "unstable-grants")]
@@ -1016,6 +1033,13 @@ impl Root {
                 what,
             })?;
         }
+        Ok(name)
+    }
+
+    /// The descriptor of what is at `path` beneath the root, opened with
+    /// `flags` and `mode`.
+    async fn open_beneath(&self, path: &Path, flags: i32, mode: u32) -> io::Result<RawFd> {
+        let mut name = self.allowed(path, flags)?;
         let mut how = KernelBox::new(sys::open_how(flags, mode));
         let mut attempts = 1;
         loop {
@@ -1182,11 +1206,19 @@ pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 /// Cancel safe for a regular file: if the future is dropped, nothing changes
 /// and the file is closed.
 pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    read_all(File::open(path).await?).await
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    if whole::in_one_job() {
+        let (data, rest) = whole::read(path.as_ref()).await?;
+        return match rest {
+            None => Ok(data),
+            Some(file) => read_all(file, data).await,
+        };
+    }
+    read_all(File::open(path).await?, Vec::new()).await
 }
 
-/// The whole of `file`, from its start.
-async fn read_all(file: File) -> io::Result<Vec<u8>> {
+/// The whole of `file`, of which `data` is the start (mostly nothing yet).
+async fn read_all(file: File, mut data: Vec<u8>) -> io::Result<Vec<u8>> {
     // The size is only a hint: files in /proc report 0, and a file may grow
     // while it is being read.
     // Read with a plain `fstat` (see `File::len`): one system call instead
@@ -1195,8 +1227,8 @@ async fn read_all(file: File) -> io::Result<Vec<u8>> {
     // Every allocation is fallible: a file that claims more than memory
     // holds (a sparse disk image, a core dump) gives an error, not an
     // abort of the whole process.
-    let mut data = Vec::new();
-    reserve(&mut data, hint.saturating_add(1))?;
+    let room = hint.saturating_add(1).saturating_sub(data.len());
+    reserve(&mut data, room)?;
     let mut chunk = Vec::new();
     loop {
         if data.len() == data.capacity() {
@@ -1253,6 +1285,16 @@ fn file_too_large(have: usize, more: usize) -> io::Error {
 /// Not cancel safe: if the future is dropped, the file may have been created or
 /// emptied and only part of `data` written.
 pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, data: B) -> io::Result<()> {
+    #[cfg(any(target_os = "macos", giong_libkqueue))]
+    if whole::in_one_job() {
+        return match whole::write(path.as_ref(), data).await? {
+            None => Ok(()),
+            Some((file, data)) => {
+                file.write_all_at(data, 0).await.0?;
+                file.close().await
+            }
+        };
+    }
     let file = File::create(path).await?;
     file.write_all_at(data, 0).await.0?;
     file.close().await

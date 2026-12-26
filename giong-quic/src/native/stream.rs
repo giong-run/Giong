@@ -5,7 +5,8 @@
 //! `write_chunk` costs no copy until the frame is written into the packet)
 //! and kept until acknowledged, so lost ranges can go again.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -13,7 +14,7 @@ use bytes::Bytes;
 use super::assemble::{Assembler, Refused};
 use super::frame::{code, MAX_STREAMS};
 use super::pack::Pack;
-use super::ranges::RangeSet;
+use super::ranges::{shed, RangeSet};
 use super::varint;
 
 /// Who opened a stream.
@@ -63,6 +64,61 @@ impl StreamId {
     }
 }
 
+/// What is kept for each stream, by its ID. A small request looks its
+/// stream up a dozen times and more, so this has to be cheap.
+pub(crate) type StreamMap<T> = HashMap<StreamId, T, BuildHasherDefault<IdHasher>>;
+
+/// The hasher of stream IDs, of a connection's own counters and of the
+/// connection IDs made here: a multiply, the high half of the product
+/// first, where every bit of the ID counts. Not keyed: a peer opens its
+/// streams in order, no more at once than it is allowed, so the worst it
+/// can pick to leave open costs a lookup a walk over that many.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n.into());
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(32);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// Takes `id` out, and gives back the room of a burst of streams once it
+/// is over: the map of an idle connection does not stay as large as its
+/// busiest moment.
+pub(crate) fn remove_stream<T>(map: &mut StreamMap<T>, id: StreamId) -> Option<T> {
+    let gone = map.remove(&id);
+    if map.capacity() > 28 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.capacity() / 4);
+    }
+    gone
+}
+
 /// A stream-level error, as the connection closes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -77,8 +133,14 @@ fn err(code: u64, reason: &'static str) -> Error {
 /// Bytes queued on a send stream, from the first unacknowledged offset.
 #[derive(Debug, Default)]
 pub struct SendBuf {
-    /// Chunks in order; the first starts at `base`.
-    chunks: VecDeque<Bytes>,
+    /// The first chunk, which starts at `base`; empty when there is none.
+    /// In place, as a small request or answer is one chunk.
+    head: Bytes,
+    /// The chunks after it, in order, each with its offset.
+    rest: VecDeque<(u64, Bytes)>,
+    /// The chunk the last frame ended in, `head` being 0: the next one
+    /// mostly starts there.
+    cursor: usize,
     base: u64,
     /// Offset after the last byte queued.
     end: u64,
@@ -92,7 +154,9 @@ impl SendBuf {
     /// The buffer of a connection at rest, everything in it acknowledged.
     fn pack(&mut self, p: &mut Pack<'_>) {
         let SendBuf {
-            chunks: _,
+            head: _,
+            rest: _,
+            cursor: _,
             base,
             end,
             next,
@@ -105,8 +169,21 @@ impl SendBuf {
 
     pub fn push(&mut self, data: Bytes) {
         if !data.is_empty() {
+            let at = self.end;
             self.end += data.len() as u64;
-            self.chunks.push_back(data);
+            if self.head.is_empty() {
+                self.head = data;
+            } else {
+                self.rest.push_back((at, data));
+            }
+        }
+    }
+
+    /// The chunk of that number, and its offset.
+    fn chunk(&self, i: usize) -> Option<(u64, &Bytes)> {
+        match i.checked_sub(1) {
+            None => (!self.head.is_empty()).then_some((self.base, &self.head)),
+            Some(i) => self.rest.get(i).map(|(at, c)| (*at, c)),
         }
     }
 
@@ -132,6 +209,11 @@ impl SendBuf {
         self.next < self.end
     }
 
+    /// Where [`SendBuf::next_range`] starts, if it has one.
+    pub fn next_start(&self) -> u64 {
+        self.lost.min().unwrap_or(self.next)
+    }
+
     /// The next range to send, of at most `max` bytes: lost bytes first;
     /// new ones only below `limit` (flow control). Marks it sent.
     pub fn next_range(&mut self, max: u64, limit: u64) -> Option<Range<u64>> {
@@ -155,33 +237,68 @@ impl SendBuf {
 
     /// The bytes of `range` (inside what is queued and unacknowledged), as
     /// the slices of the chunks that hold them.
-    pub fn slices(&self, range: Range<u64>) -> impl Iterator<Item = &[u8]> {
-        let mut at = self.base;
-        self.chunks.iter().filter_map(move |c| {
-            let (s, e) = (at, at + c.len() as u64);
-            at = e;
-            let (lo, hi) = (range.start.max(s), range.end.min(e));
-            (lo < hi).then(|| &c[(lo - s) as usize..(hi - s) as usize])
-        })
+    pub fn slices(&mut self, range: Range<u64>) -> impl Iterator<Item = &[u8]> {
+        let first = self.chunk_at(range.start);
+        // Found from the end the frame will have: a buffer of many small
+        // writes is walked once as it is sent, not once for each packet.
+        self.cursor = first;
+        while let Some((at, c)) = self.chunk(self.cursor) {
+            if at + c.len() as u64 >= range.end {
+                break;
+            }
+            self.cursor += 1;
+        }
+        let head = (first == 0).then_some((self.base, &self.head));
+        let rest = self.rest.range(first.saturating_sub(1)..);
+        head.into_iter()
+            .chain(rest.map(|(at, c)| (*at, c)))
+            .take_while(move |(at, _)| *at < range.end)
+            .map(move |(at, c)| {
+                let lo = range.start.saturating_sub(at) as usize;
+                let hi = (range.end - at).min(c.len() as u64) as usize;
+                &c[lo.min(hi)..hi]
+            })
+    }
+
+    /// The index of the chunk that holds the byte at `offset`.
+    fn chunk_at(&self, offset: u64) -> usize {
+        let holds = |i: usize| {
+            self.chunk(i)
+                .is_some_and(|(at, c)| (at..at + c.len() as u64).contains(&offset))
+        };
+        // In order: the chunk the last frame ended in, or the next.
+        for i in [self.cursor, self.cursor + 1] {
+            if holds(i) {
+                return i;
+            }
+        }
+        self.rest.partition_point(|(at, _)| *at <= offset)
     }
 
     pub fn on_acked(&mut self, range: Range<u64>) {
-        self.acked.insert(range);
-        let done = self.acked.contiguous_from(self.base);
-        while let Some(c) = self.chunks.front_mut() {
-            let len = c.len() as u64;
-            if self.base + len <= done {
-                self.base += len;
-                self.chunks.pop_front();
-            } else {
-                if done > self.base {
-                    let _ = c.split_to((done - self.base) as usize);
-                    self.base = done;
-                }
+        let done = if self.acked.is_empty() && range.start <= self.base {
+            // In order, as almost always.
+            range.end
+        } else {
+            self.acked.insert(range);
+            self.acked.contiguous_from(self.base)
+        };
+        let done = done.min(self.end);
+        if done <= self.base {
+            return;
+        }
+        while !self.head.is_empty() {
+            let end = self.base + self.head.len() as u64;
+            if done < end {
+                let _ = self.head.split_to((done - self.base) as usize);
+                self.base = done;
                 break;
             }
+            self.base = end;
+            self.head = self.rest.pop_front().map_or(Bytes::new(), |(_, c)| c);
+            self.cursor = self.cursor.saturating_sub(1);
         }
-        self.base = self.base.max(done.min(self.end));
+        shed!(self.rest);
         self.acked.remove_below(self.base);
         self.lost.remove_below(self.base);
     }
@@ -190,12 +307,9 @@ impl SendBuf {
     /// goes again.
     pub fn on_lost(&mut self, range: Range<u64>) {
         let mut at = range.start.max(self.base);
-        for a in self.acked.iter() {
+        for a in self.acked.iter_from(at) {
             if a.start >= range.end {
                 break;
-            }
-            if a.end <= at {
-                continue;
             }
             if a.start > at {
                 self.lost.insert(at..a.start);
@@ -207,9 +321,55 @@ impl SendBuf {
         }
     }
 
+    /// Lets go of everything queued, sent or not: only the offset sending
+    /// got to is left, the stream's final size. Returns how many bytes
+    /// were held.
+    fn clear(&mut self) -> u64 {
+        let held = self.unacked();
+        *self = SendBuf {
+            base: self.next,
+            end: self.next,
+            next: self.next,
+            ..SendBuf::default()
+        };
+        held
+    }
+
     /// Whether every byte queued was acknowledged.
     pub fn all_acked(&self) -> bool {
         self.base == self.end
+    }
+}
+
+/// Whether the peer was told that a limit of its holds us up (RFC 9000, 4.1
+/// and 4.6): once for each limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blocked {
+    #[default]
+    No,
+    Due,
+    Told,
+}
+
+impl Blocked {
+    fn pack(&mut self, p: &mut Pack<'_>) {
+        let mut hit = *self != Blocked::No;
+        let mut told = *self == Blocked::Told;
+        p.flags([&mut hit, &mut told]);
+        *self = match (hit, told) {
+            (false, _) => Blocked::No,
+            (true, false) => Blocked::Due,
+            (true, true) => Blocked::Told,
+        };
+    }
+
+    /// The limit holds something up. Whether that is news.
+    pub fn hit(&mut self) -> bool {
+        let news = *self == Blocked::No;
+        if news {
+            *self = Blocked::Due;
+        }
+        news
     }
 }
 
@@ -226,14 +386,22 @@ pub struct Send {
     pub fin_acked: bool,
     /// RESET_STREAM to send or sent, with its error code.
     pub reset: Option<u64>,
+    /// The peer acknowledged it.
+    pub reset_acked: bool,
+    /// The application finished or reset the stream. One the peer asked to
+    /// stop is reset at once, but goes only when the application, too, is
+    /// done with it.
+    pub let_go: bool,
     /// The peer asked us to stop (STOP_SENDING), with its error code.
     pub stop_requested: Option<u64>,
-    /// The limit at which STREAM_DATA_BLOCKED was last sent.
-    pub blocked_at: Option<u64>,
+    /// It asked in a packet that is being read, or before: once is enough.
+    pub stop_heard: bool,
     /// Streams with higher priorities send first (0 to start with).
     pub priority: i32,
     /// In the connection's [`SendQueue`].
     pub queued: bool,
+    /// STREAM_DATA_BLOCKED with `max_data`.
+    pub blocked: Blocked,
 }
 
 /// The streams that may have something to send, highest priority first,
@@ -247,6 +415,14 @@ pub struct SendQueue {
 }
 
 impl SendQueue {
+    /// Queues stream `id`, whose half `s` may have something to send now.
+    pub fn queue(&mut self, id: StreamId, s: &mut Send) {
+        if !s.queued && s.reset.is_none() {
+            s.queued = true;
+            self.push_back(s.priority, id);
+        }
+    }
+
     /// Queues `id` last among those of `priority`.
     pub fn push_back(&mut self, priority: i32, id: StreamId) {
         let at = self.level(priority);
@@ -292,7 +468,13 @@ impl SendQueue {
         self.levels.clear();
     }
 
+    /// Whether `f` holds for a queued stream, asked in the order they send.
+    pub fn any(&self, mut f: impl FnMut(StreamId) -> bool) -> bool {
+        self.levels.iter().any(|(_, q)| q.iter().any(|&id| f(id)))
+    }
+
     /// Every queued stream, in the order they send.
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = StreamId> + '_ {
         self.levels.iter().flat_map(|(_, q)| q.iter().copied())
     }
@@ -310,7 +492,9 @@ impl SendQueue {
     /// The next stream of the `level`-th priority, and that priority.
     pub fn pop_at(&mut self, level: usize) -> Option<(i32, StreamId)> {
         let (p, q) = self.levels.get_mut(level)?;
-        Some((*p, q.pop_front()?))
+        let id = q.pop_front()?;
+        shed!(q);
+        Some((*p, id))
     }
 }
 
@@ -329,17 +513,20 @@ impl Send {
             fin_sent,
             fin_acked,
             reset,
+            reset_acked,
+            let_go,
             stop_requested,
-            blocked_at,
+            stop_heard,
             priority,
             queued: _,
+            blocked,
         } = self;
         buf.pack(p);
         p.u64(max_data);
-        p.flags([fin, fin_sent, fin_acked]);
-        for v in [reset, stop_requested, blocked_at] {
-            p.option_u64(v);
-        }
+        p.flags([fin, fin_sent, fin_acked, reset_acked, let_go, stop_heard]);
+        blocked.pack(p);
+        p.option_u64(reset);
+        p.option_u64(stop_requested);
         p.i32(priority);
     }
 
@@ -358,14 +545,37 @@ impl Send {
     /// MAX_STREAM_DATA from the peer; only raises. Whether it did.
     pub fn on_max_data(&mut self, max: u64) -> bool {
         let raised = max > self.max_data;
-        self.max_data = self.max_data.max(max);
+        if raised {
+            self.max_data = max;
+            self.blocked = Blocked::No;
+        }
         raised
     }
 
-    /// Whether the stream is done: everything and the FIN acknowledged, or
-    /// reset.
+    /// Abandons the stream with `error`: what is queued goes. Returns how
+    /// many bytes that was; `None` if it was reset before, or is over: the
+    /// peer has everything (RFC 9000, 3.1).
+    pub fn abandon(&mut self, error: u64) -> Option<u64> {
+        if self.reset.is_some() || self.is_over() {
+            return None;
+        }
+        self.reset = Some(error);
+        Some(self.buf.clear())
+    }
+
+    /// Whether the peer has it all: everything and the FIN acknowledged, or
+    /// the reset.
+    pub fn is_over(&self) -> bool {
+        if self.reset.is_some() {
+            self.reset_acked
+        } else {
+            self.fin_acked && self.buf.all_acked()
+        }
+    }
+
+    /// Whether nothing needs this half any more, on either side.
     pub fn is_done(&self) -> bool {
-        self.reset.is_some() || (self.fin_acked && self.buf.all_acked())
+        self.is_over() && self.let_go
     }
 }
 
@@ -381,6 +591,10 @@ pub struct Recv {
     final_size: Option<u64>,
     /// The peer reset the stream, with its error code.
     pub reset: Option<u64>,
+    /// The application was told of it.
+    pub reset_seen: bool,
+    /// The application read up to the FIN.
+    end_seen: bool,
     /// A MAX_STREAM_DATA is due.
     pub max_data_due: bool,
     /// The application stopped reading (STOP_SENDING): what comes is
@@ -402,6 +616,8 @@ impl Recv {
             window,
             final_size,
             reset,
+            reset_seen,
+            end_seen,
             max_data_due,
             stopped,
         } = self;
@@ -409,7 +625,7 @@ impl Recv {
         p.u64s([max_data, window]);
         p.option_u64(final_size);
         p.option_u64(reset);
-        p.flags([max_data_due, stopped]);
+        p.flags([reset_seen, end_seen, max_data_due, stopped]);
     }
 
     pub fn new(window: u64) -> Recv {
@@ -419,6 +635,8 @@ impl Recv {
             window,
             final_size: None,
             reset: None,
+            reset_seen: false,
+            end_seen: false,
             max_data_due: false,
             stopped: false,
         }
@@ -431,8 +649,9 @@ impl Recv {
     }
 
     /// A STREAM frame. Returns how much `highest` grew, for the
-    /// connection's flow control.
-    pub fn on_data(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, Error> {
+    /// connection's flow control, and whether the data was kept: with too
+    /// many gaps waiting it is not, and must come again.
+    pub fn on_data(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<(u64, bool), Error> {
         let end = offset + data.len() as u64;
         if end > self.max_data {
             return Err(err(
@@ -443,18 +662,17 @@ impl Recv {
         let before = self.highest();
         self.check_final(end, fin)?;
         if self.reset.is_some() {
-            return Ok(0);
+            return Ok((0, true));
         }
         // The flow control check above already bounds the buffer.
-        self.asm
-            .insert(offset, data, u64::MAX)
-            .map_err(|e| match e {
-                Refused::Exceeded => err(code::FLOW_CONTROL_ERROR, "stream offset overflow"),
-                // As quinn-proto: the peer did nothing a frame can name as
-                // wrong, but its pieces cannot be held.
-                Refused::Fragmented => err(code::INTERNAL_ERROR, "too many gaps in stream data"),
-            })?;
-        Ok(self.highest().saturating_sub(before))
+        let kept = match self.asm.insert(offset, data, u64::MAX) {
+            Ok(()) => true,
+            Err(Refused::Fragmented) => false,
+            Err(Refused::Exceeded) => {
+                return Err(err(code::FLOW_CONTROL_ERROR, "stream offset overflow"))
+            }
+        };
+        Ok((self.highest().saturating_sub(before), kept))
     }
 
     fn check_final(&mut self, end: u64, fin: bool) -> Result<(), Error> {
@@ -468,14 +686,18 @@ impl Recv {
             )),
             None if fin => {
                 self.final_size = Some(end);
+                // More credit is of no use to it (RFC 9000, 13.3).
+                self.max_data_due = false;
                 Ok(())
             }
             _ => Ok(()),
         }
     }
 
-    /// RESET_STREAM. Returns how much `highest` grew.
-    pub fn on_reset(&mut self, error: u64, final_size: u64) -> Result<u64, Error> {
+    /// RESET_STREAM. Returns how much `highest` grew, and how much of the
+    /// connection's window is free again: what was not read is thrown away
+    /// (RFC 9000, 3.2 and 3.5).
+    pub fn on_reset(&mut self, error: u64, final_size: u64) -> Result<(u64, u64), Error> {
         if final_size > self.max_data {
             return Err(err(
                 code::FLOW_CONTROL_ERROR,
@@ -483,37 +705,75 @@ impl Recv {
             ));
         }
         let before = self.highest();
+        let finished = self.is_finished();
         self.check_final(final_size, true)?;
+        if finished {
+            // The application read it to its end: too late (RFC 9000, 3.2).
+            return Ok((0, 0));
+        }
         self.reset.get_or_insert(error);
-        Ok(self.highest().saturating_sub(before))
+        let unread = final_size.saturating_sub(self.asm.read_offset());
+        self.asm.skip_to(final_size);
+        Ok((self.highest().saturating_sub(before), unread))
     }
 
     /// Hands the next bytes in order to `f`; returns how many, so the
     /// connection can credit its own window.
     pub fn read(&mut self, f: impl FnMut(&[u8])) -> usize {
         let n = self.asm.read(f);
+        self.end_seen = self.is_finished();
+        self.open_window();
+        n
+    }
+
+    /// [`Recv::read`], as one piece of its own.
+    pub fn read_bytes(&mut self) -> Option<Bytes> {
+        let b = self.asm.read_bytes();
+        self.end_seen = self.is_finished();
+        self.open_window();
+        b
+    }
+
+    fn open_window(&mut self) {
         // Open the window again once an eighth of it was consumed: a
         // sender held by a small window gets new credit within a round
         // trip, not once per half window (16 KiB windows over 30 ms: 38 s
         // for 10 MB with half, 23 s with an eighth, as quinn-proto).
         let read = self.asm.read_offset();
-        if self.final_size.is_none() && self.max_data - read <= self.window - self.window / 8 {
+        if self.final_size.is_none() && is_due(self.window, self.max_data - read) {
             self.max_data = read + self.window;
             self.max_data_due = true;
         }
-        n
+    }
+
+    /// The peer lost what we last told it of its credit: it hears it again,
+    /// unless the final size is known (RFC 9000, 13.3). Whether that is
+    /// due now, and was not.
+    pub fn on_credit_lost(&mut self) -> bool {
+        let again = self.final_size.is_none() && !self.max_data_due;
+        self.max_data_due |= again;
+        again
     }
 
     /// Whether the reader got everything up to the FIN.
     pub fn is_finished(&self) -> bool {
-        self.final_size == Some(self.asm.read_offset())
+        self.reset.is_none() && self.final_size == Some(self.asm.read_offset())
     }
 
-    /// Whether nothing more will come or be read: everything was read,
-    /// the peer reset the stream, or the application stopped reading and
-    /// the final size is known.
+    /// Whether the final size is known and everything up to it came or will
+    /// never come.
+    pub fn is_over(&self) -> bool {
+        self.is_finished() || self.reset.is_some()
+    }
+
+    /// Whether nothing needs this half any more, on either side: the
+    /// application read it to its end, or the final size is known and it
+    /// stopped reading or knows of the reset. Until then a stream the peer opened
+    /// counts against the limit it was given: one that is opened and reset
+    /// again and again does not get past what the application takes (the
+    /// QUIC form of CVE-2023-44487).
     pub fn is_done(&self) -> bool {
-        self.is_finished() || self.reset.is_some() || (self.stopped && self.final_size.is_some())
+        self.end_seen || (self.final_size.is_some() && (self.stopped || self.reset_seen))
     }
 
     /// Bytes up to the final size that were never read: when the half
@@ -524,6 +784,13 @@ impl Recv {
     }
 }
 
+/// Whether an eighth of a window was consumed since the peer was told of
+/// it, `left` of it being left: at least a byte, or a window of less than
+/// eight is always due and what waits for it to become so never comes.
+fn is_due(window: u64, left: u64) -> bool {
+    left <= window - (window / 8).max(1).min(window)
+}
+
 /// Connection-level flow control (RFC 9000, 4.1).
 #[derive(Debug)]
 pub struct ConnFlow {
@@ -531,6 +798,8 @@ pub struct ConnFlow {
     pub send_max: u64,
     /// New stream bytes sent (each offset counted once).
     pub sent: u64,
+    /// DATA_BLOCKED with `send_max`.
+    pub blocked: Blocked,
     /// The MAX_DATA we advertised.
     pub recv_max: u64,
     /// Sum over streams of the highest offset received.
@@ -546,6 +815,7 @@ impl ConnFlow {
         let ConnFlow {
             send_max,
             sent,
+            blocked,
             recv_max,
             received,
             consumed,
@@ -553,6 +823,7 @@ impl ConnFlow {
             max_data_due,
         } = self;
         p.u64s([send_max, sent, recv_max, received, consumed, window]);
+        blocked.pack(p);
         p.flags([max_data_due]);
     }
 
@@ -560,6 +831,7 @@ impl ConnFlow {
         ConnFlow {
             send_max,
             sent: 0,
+            blocked: Blocked::No,
             recv_max: window,
             received: 0,
             consumed: 0,
@@ -575,7 +847,10 @@ impl ConnFlow {
     /// MAX_DATA from the peer; only raises. Whether it did.
     pub fn on_max_data(&mut self, max: u64) -> bool {
         let raised = max > self.send_max;
-        self.send_max = self.send_max.max(max);
+        if raised {
+            self.send_max = max;
+            self.blocked = Blocked::No;
+        }
         raised
     }
 
@@ -585,6 +860,7 @@ impl ConnFlow {
         if self.received > self.recv_max {
             return Err(err(code::FLOW_CONTROL_ERROR, "data beyond MAX_DATA"));
         }
+        self.open_if_used_up();
         Ok(())
     }
 
@@ -592,8 +868,22 @@ impl ConnFlow {
     /// eighth of it was consumed, as a stream's does.
     pub fn on_consumed(&mut self, n: u64) {
         self.consumed += n;
-        if self.recv_max - self.consumed <= self.window - self.window / 8 {
+        // (More than `recv_max` if a peer sent past it: the connection is
+        // closing then.)
+        if is_due(self.window, self.recv_max.saturating_sub(self.consumed)) {
             self.recv_max = self.consumed + self.window;
+            self.max_data_due = true;
+        }
+        self.open_if_used_up();
+    }
+
+    /// A peer that used up the window gets what is free of it at once,
+    /// however little: with the rest on streams nobody reads, an eighth
+    /// may never be consumed, and the others would wait for good.
+    fn open_if_used_up(&mut self) {
+        let max = self.consumed + self.window;
+        if self.received >= self.recv_max && max > self.recv_max {
+            self.recv_max = max;
             self.max_data_due = true;
         }
     }
@@ -606,6 +896,8 @@ pub struct Limits {
     pub local_max: u64,
     /// Streams we opened.
     pub local_opened: u64,
+    /// STREAMS_BLOCKED with `local_max`.
+    pub blocked: Blocked,
     /// Streams the peer may open (our MAX_STREAMS).
     pub remote_max: u64,
     /// Streams the peer opened (the highest index + 1 seen).
@@ -622,6 +914,7 @@ impl Limits {
         let Limits {
             local_max,
             local_opened,
+            blocked,
             remote_max,
             remote_opened,
             remote_closed,
@@ -629,6 +922,7 @@ impl Limits {
             max_streams_due,
         } = self;
         p.u64s([local_max, local_opened, remote_max]);
+        blocked.pack(p);
         p.u64s([remote_opened, remote_closed, remote_window]);
         p.flags([max_streams_due]);
     }
@@ -637,6 +931,7 @@ impl Limits {
         Limits {
             local_max,
             local_opened: 0,
+            blocked: Blocked::No,
             remote_max: remote_window,
             remote_opened: 0,
             remote_closed: 0,
@@ -646,7 +941,7 @@ impl Limits {
     }
 
     /// Opens a stream of ours: its index, or `None` when the peer's limit
-    /// is reached (STREAMS_BLOCKED is then due).
+    /// is reached.
     pub fn open_local(&mut self) -> Option<u64> {
         if self.local_opened >= self.local_max {
             return None;
@@ -669,7 +964,11 @@ impl Limits {
 
     /// MAX_STREAMS from the peer; only raises.
     pub fn on_max_streams(&mut self, max: u64) {
-        self.local_max = self.local_max.max(max.min(MAX_STREAMS));
+        let max = max.min(MAX_STREAMS);
+        if max > self.local_max {
+            self.local_max = max;
+            self.blocked = Blocked::No;
+        }
     }
 
     /// A peer stream is fully closed: raise its allowance by one.
@@ -745,7 +1044,7 @@ mod tests {
         );
     }
 
-    fn collect(b: &SendBuf, r: Range<u64>) -> Vec<u8> {
+    fn collect(b: &mut SendBuf, r: Range<u64>) -> Vec<u8> {
         b.slices(r).flatten().copied().collect()
     }
 
@@ -758,7 +1057,7 @@ mod tests {
         // Flow control stops new data at 8.
         assert_eq!(b.next_range(100, 8), Some(4..8));
         assert_eq!(b.next_range(100, 8), None);
-        assert_eq!(collect(&b, 2..9), b"llo wor");
+        assert_eq!(collect(&mut b, 2..9), b"llo wor");
         b.on_acked(0..4);
         assert_eq!(b.unacked(), 7);
         b.on_lost(4..8);
@@ -766,16 +1065,119 @@ mod tests {
         assert_eq!(b.next_range(10, 8), Some(6..8));
         assert_eq!(b.next_range(10, 100), Some(8..11));
         b.on_acked(6..11);
-        assert_eq!(collect(&b, 4..6), b"o ");
+        assert_eq!(collect(&mut b, 4..6), b"o ");
         b.on_acked(4..6);
-        assert!(b.all_acked() && b.chunks.is_empty());
+        assert!(b.all_acked() && b.head.is_empty() && b.rest.is_empty());
+    }
+
+    /// What is acknowledged does not go again, whichever was heard of first.
+    /// A connection asks for neither order today: it ignores an ACK of a
+    /// packet it has declared lost (`Space::on_ack`), and bytes are in one
+    /// packet at a time.
+    #[test]
+    fn acknowledged_bytes_do_not_go_again() {
+        let sent = || {
+            let mut b = SendBuf::default();
+            b.push(Bytes::from(vec![7; 100]));
+            assert_eq!(b.next_range(100, u64::MAX), Some(0..100));
+            b
+        };
+        // The ACK comes after the loss.
+        let mut b = sent();
+        b.on_lost(0..60);
+        b.on_acked(0..60);
+        assert!(!b.has_lost());
+        assert_eq!(b.next_range(100, u64::MAX), None);
+        // It comes before: the copy is lost after the first arrived.
+        let mut b = sent();
+        b.on_acked(0..40);
+        b.on_acked(70..80);
+        b.on_lost(20..90);
+        assert_eq!(b.next_range(100, u64::MAX), Some(40..70));
+        assert_eq!(b.next_range(100, u64::MAX), Some(80..90));
+        b.on_lost(75..85);
+        assert_eq!(b.next_range(100, u64::MAX), Some(80..85));
+        assert_eq!(b.next_range(100, u64::MAX), None);
+    }
+
+    /// A stream stands in the queue once, however often it is woken.
+    #[test]
+    fn a_stream_is_queued_once() {
+        let (mut queue, mut s) = (SendQueue::default(), Send::new(100));
+        for _ in 0..3 {
+            queue.queue(StreamId(4), &mut s);
+        }
+        assert_eq!(queue.len_at(0), 1);
+        // Not one that was reset (RFC 9000, 3.1).
+        let mut reset = Send::new(100);
+        reset.abandon(1);
+        queue.queue(StreamId(8), &mut reset);
+        assert_eq!(queue.iter().count(), 1);
+    }
+
+    /// Writes of any size, sent in frames of any size, acknowledged and lost
+    /// in any order: what goes out for an offset is always the byte written
+    /// there, and nothing is left at the end.
+    #[test]
+    fn a_send_buffer_gives_out_what_was_written() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for _ in 0..200 {
+            let mut b = SendBuf::default();
+            let mut flying: Vec<Range<u64>> = Vec::new();
+            let mut written = 0;
+            while written < 2000 || !b.all_acked() {
+                if written < 2000 && random(3) == 0 {
+                    let n = random(90);
+                    b.push((written..written + n).map(|i| i as u8).collect());
+                    written += n;
+                }
+                if let Some(r) = b.next_range(1 + random(120), u64::MAX) {
+                    let want: Vec<_> = r.clone().map(|i| i as u8).collect();
+                    assert_eq!(collect(&mut b, r.clone()), want, "{r:?} of {b:?}");
+                    flying.push(r);
+                }
+                if !flying.is_empty() && random(2) == 0 {
+                    let r = flying.swap_remove(random(flying.len() as u64) as usize);
+                    match random(3) {
+                        0 => b.on_lost(r),
+                        _ => b.on_acked(r),
+                    }
+                }
+            }
+            assert_eq!((b.end(), b.unacked()), (written, 0));
+            assert!(b.head.is_empty() && b.rest.is_empty());
+        }
+    }
+
+    /// The map is as large as what is in it calls for, also after a burst.
+    #[test]
+    fn a_stream_map_shrinks_after_a_burst() {
+        let mut m = StreamMap::default();
+        let ids = |r: Range<u64>| r.map(|i| StreamId::new(Initiator::Client, Dir::Bi, i));
+        for id in ids(0..1000) {
+            m.insert(id, id.0);
+        }
+        for id in ids(0..1000).filter(|id| id.index() % 300 != 0) {
+            assert_eq!(remove_stream(&mut m, id), Some(id.0));
+        }
+        assert!(m.capacity() <= 56, "room for {}", m.capacity());
+        assert!(ids(0..4).map(|i| 300 * i.index()).all(|i| {
+            let id = StreamId::new(Initiator::Client, Dir::Bi, i);
+            m.get(&id) == Some(&id.0)
+        }));
     }
 
     #[test]
     fn receive_flow_control_and_final_size() {
         let mut r = Recv::new(100);
-        assert_eq!(r.on_data(0, &[1; 50], false), Ok(50));
-        assert_eq!(r.on_data(90, &[2; 10], false), Ok(50));
+        assert_eq!(r.on_data(0, &[1; 50], false), Ok((50, true)));
+        assert_eq!(r.on_data(90, &[2; 10], false), Ok((50, true)));
         assert_eq!(
             r.on_data(95, &[3; 6], false).unwrap_err().code,
             code::FLOW_CONTROL_ERROR
@@ -792,13 +1194,13 @@ mod tests {
         assert_eq!(r.read(|p| got += p.len()), 50);
         assert!(r.max_data_due && r.max_data == 150);
         // FIN at 120, then data past it or another final size: errors.
-        assert_eq!(r.on_data(110, &[4; 10], true), Ok(20));
+        assert_eq!(r.on_data(110, &[4; 10], true), Ok((20, true)));
         assert_eq!(
             r.on_data(115, &[4; 10], false).unwrap_err().code,
             code::FINAL_SIZE_ERROR
         );
         assert_eq!(r.on_reset(0, 119).unwrap_err().code, code::FINAL_SIZE_ERROR);
-        assert_eq!(r.on_reset(7, 120), Ok(0));
+        assert_eq!(r.on_reset(7, 120), Ok((0, 70)));
         assert_eq!(r.reset, Some(7));
         // A FIN below data already received.
         let mut r = Recv::new(100);
@@ -813,6 +1215,23 @@ mod tests {
         let mut out = Vec::new();
         r.read(|p| out.extend_from_slice(p));
         assert!(r.is_finished() && out == b"abc");
+        // Read to its end, it takes no reset any more (RFC 9000, 3.2).
+        assert!(r.is_over() && r.is_done());
+        assert_eq!(r.on_reset(7, 3), Ok((0, 0)));
+        assert_eq!(r.reset, None);
+        // One nobody reads stays until its final size, which counts in the
+        // connection's window, is known, and that is under the limit as
+        // data is (4.5).
+        let mut r = Recv::new(100);
+        r.stopped = true;
+        assert!(!r.is_over() && !r.is_done());
+        assert_eq!(
+            r.on_reset(7, 101).unwrap_err().code,
+            code::FLOW_CONTROL_ERROR
+        );
+        assert_eq!(r.on_reset(7, 100), Ok((100, 100)));
+        assert!(r.is_over() && r.is_done());
+        assert_eq!(r.unread(), 0);
     }
 
     #[test]

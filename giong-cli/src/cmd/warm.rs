@@ -25,11 +25,12 @@
 //! been idle, and finds that work done.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
+use crate::leash::{kill_tree, leashed, Priority};
 use crate::state;
 
 /// The file in `.giong/` by which `giong check` and `giong test` ask the
@@ -315,7 +316,7 @@ impl Warm {
             }
         }
         let cargo = crate::project::cargo().get_program().to_os_string();
-        let mut cmd = leashed(&cargo);
+        let mut cmd = leashed(&cargo, Priority::Lowest);
         cmd.args(&words)
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             // giong check and giong test run in the user's shell, not
@@ -357,108 +358,6 @@ pub(crate) fn make_way(root: &Path) {
     }
 }
 
-/// What [`leashed`] has `sh` run before the build. The build's standard
-/// input is a pipe whose other end only the runner holds, and a process of
-/// the build's group reads it: when the runner goes, however it goes, the
-/// read ends and the whole group is killed. The build itself reads nothing,
-/// and runs at the lowest priority where there is a `nice`.
-#[cfg(unix)]
-const LEASH: &str = r#"exec 3<&0 </dev/null
-(read -r _ <&3; kill -KILL 0) &
-exec 3<&-
-command -v nice >/dev/null 2>&1 && exec nice -n 19 "$@"
-exec "$@"
-"#;
-
-/// The command that runs `program` as a warm build: at low priority, in a
-/// process group of its own, so that [`kill_tree`] stops all of it with one
-/// signal to the group and no signal reaches the runner's group.
-///
-/// On Unix the group is on a leash ([`LEASH`]): outside the runner's group,
-/// Ctrl-C in the terminal no longer reaches the build, so the build ends
-/// when the runner's end of its standard input closes (the runner exits,
-/// or drops the [`Child`]).
-fn leashed(program: &std::ffi::OsStr) -> Process {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let mut cmd = Process::new("sh");
-        cmd.args(["-c", LEASH, "sh"])
-            .arg(program)
-            .stdin(Stdio::piped())
-            .process_group(0);
-        cmd
-    }
-    #[cfg(not(unix))]
-    {
-        let mut cmd = Process::new(program);
-        cmd.stdin(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // Its children (rustc) get the same class.
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-            cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-        }
-        cmd
-    }
-}
-
-/// Stops `child` and every process under it (cargo, rustc, a build script,
-/// the linker), and reaps it.
-///
-/// On Unix `child` leads a process group ([`leashed`]), and the group is
-/// killed, with no process stopped first. Stopping the tree, to walk it by
-/// parent, is what this did before, inside the runner's own group, and it
-/// could end the runner: a group that the kernel finds orphaned while it
-/// has a stopped member gets SIGHUP, every process of it. On macOS the
-/// kernel can find that when a process whose parent was just killed exits,
-/// and a test process that stopped and killed such a tree died of SIGHUP.
-fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let group = child.id();
-        signal_group(group);
-        let _ = child.kill();
-        let _ = child.wait();
-        // Off Linux, a process forked while the signal went to the group
-        // can miss it (on Linux a fork with a fatal signal pending fails):
-        // again until the group is empty, a few times at most.
-        #[cfg(not(target_os = "linux"))]
-        for _ in 0..10 {
-            if !signal_group(group) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = Process::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-/// SIGKILL to every process of `group`. False when it has none, and from
-/// BusyBox's `kill` always: it signals the group, but answers with a failure
-/// for the `--` before it, which it takes for a process id it cannot read.
-/// Only the repeats off Linux go by the answer.
-#[cfg(unix)]
-fn signal_group(group: u32) -> bool {
-    Process::new("kill")
-        .args(["-s", "KILL", "--", &format!("-{group}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// Every process under `root`, by parent: from `/proc` on Linux, from
 /// `ps` elsewhere.
 #[cfg(all(test, unix))]
@@ -498,7 +397,7 @@ fn parents() -> Vec<(u32, u32)> {
 
 #[cfg(all(test, unix, not(target_os = "linux")))]
 fn parents() -> Vec<(u32, u32)> {
-    let Ok(out) = Process::new("ps")
+    let Ok(out) = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -644,7 +543,7 @@ mod tests {
     /// under it (the four of the tree and the one that holds the leash).
     #[cfg(unix)]
     fn tree() -> (Child, Vec<u32>) {
-        let mut cmd = leashed(std::ffi::OsStr::new("sh"));
+        let mut cmd = leashed(std::ffi::OsStr::new("sh"), Priority::Lowest);
         let child = cmd
             .args([
                 "-c",
@@ -665,19 +564,19 @@ mod tests {
         (child, under)
     }
 
-    /// Killed, and a zombie at most until init reaps it.
+    /// Killed, and at most a zombie until init reaps it (X while it does).
     #[cfg(unix)]
     fn gone(pid: u32) -> bool {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         let state = stat
             .rfind(')')
             .and_then(|i| stat[i + 1..].split_whitespace().next().map(String::from));
-        !Process::new("kill")
+        !std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-            || state.as_deref() == Some("Z")
+            || matches!(state.as_deref(), Some("Z" | "X"))
     }
 
     #[cfg(unix)]
@@ -710,7 +609,7 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     fn group_of(pid: u32) -> u32 {
-        let out = Process::new("ps")
+        let out = std::process::Command::new("ps")
             .args(["-o", "pgid=", "-p", &pid.to_string()])
             .stdin(Stdio::null())
             .output()

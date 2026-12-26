@@ -84,6 +84,9 @@ pub struct Scope<'env, E: 'env = io::Error> {
     children: RefCell<Slab<Child<'env>>>,
     deadline: Option<Instant>,
     running: Cell<bool>,
+    /// A run has ended: what `shared` says of a cancel or an error is about
+    /// that run, and the next one starts without it.
+    ended: Cell<bool>,
     /// The capability grant the scope's work runs under (`unstable-grants`).
     #[cfg(feature = "unstable-grants")]
     grant: Option<crate::grant::Grant>,
@@ -175,6 +178,7 @@ impl<'env, E: 'env> Scope<'env, E> {
             children: RefCell::new(Slab::new()),
             deadline,
             running: Cell::new(false),
+            ended: Cell::new(false),
             #[cfg(feature = "unstable-grants")]
             grant: None,
         }
@@ -240,6 +244,8 @@ impl<'env, E: 'env> Scope<'env, E> {
 
     /// Cancels the scope: every child is dropped at the next poll of
     /// [`run`](Self::run), and so is the body if it has not returned yet.
+    /// Before the scope's first run, that run then starts nothing; after a
+    /// run has ended, it changes nothing for the next one.
     pub fn cancel(&self) {
         self.shared().flags.cancel();
     }
@@ -440,6 +446,7 @@ impl<'s, 'env, E: 'env, T, B> Run<'s, 'env, E, T, B> {
         if this.started {
             this.started = false;
             this.scope.running.set(false);
+            this.scope.ended.set(true);
         }
     }
 }
@@ -463,9 +470,15 @@ where
             // The body has not been polled yet.
             this.body_solo = true;
             if let Some(shared) = scope.shared.get() {
-                shared.failure.borrow_mut().take();
-                shared.flags.cancelled.set(false);
-                shared.flags.failed.set(false);
+                if scope.ended.get() {
+                    shared.failure.borrow_mut().take();
+                    shared.flags.cancelled.set(false);
+                    shared.flags.failed.set(false);
+                } else if shared.flags.cancelled.get() {
+                    // Cancelled before its first run started.
+                    self.as_mut().finish();
+                    return Poll::Ready(Err(E::from(Cancelled::requested())));
+                }
             }
         }
         if let Some(at) = scope.deadline {

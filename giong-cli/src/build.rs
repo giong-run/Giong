@@ -3,12 +3,14 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use giong_json::Value;
 
 use crate::code::Code;
+use crate::leash::{kill_tree, leashed, let_go, Priority};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
 
@@ -34,10 +36,81 @@ pub struct Outcome {
 /// same to the `giong check` it runs ahead.
 pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 
+/// How often [`run_unless`] asks whether to give the build up.
+const ASK_EVERY: Duration = Duration::from_millis(25);
+
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
+    set_up(&mut cmd, dir, subcommand, args);
+    let mut child = cmd.spawn().map_err(cargo_missing)?;
+    let err_thread = read_stderr(&mut child);
+    let mut out = Outcome::default();
+    let stdout = child.stdout.take().expect("piped");
+    for line in lossy_lines(stdout) {
+        message(&line, dir, &mut out);
+    }
+    let status = child.wait().map_err(cargo_missing)?;
+    finish(&mut out, status, err_thread, start);
+    Ok(out)
+}
+
+/// [`run`], but given up, with every process cargo started, as soon as
+/// `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
+pub fn run_unless(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Option<Outcome>, Failure> {
+    let start = Instant::now();
+    let program = cargo().get_program().to_os_string();
+    let mut cmd = leashed(&program, Priority::Normal);
+    set_up(&mut cmd, dir, subcommand, args);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        // No `sh` to hold the leash.
+        Err(_) => return run(dir, subcommand, args).map(Some),
+    };
+    let err_thread = read_stderr(&mut child);
+    let stdout = child.stdout.take().expect("piped");
+    let (lines, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lossy_lines(stdout) {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut out = Outcome::default();
+    let mut asked = Instant::now();
+    loop {
+        match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
+            Ok(line) => message(&line, dir, &mut out),
+            Err(RecvTimeoutError::Timeout) => {}
+            // Cargo's messages end when cargo does.
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if asked.elapsed() >= ASK_EVERY {
+            if give_up() {
+                kill_tree(&mut child);
+                return Ok(None);
+            }
+            asked = Instant::now();
+        }
+    }
+    let_go(&mut child);
+    let status = child.wait().map_err(cargo_missing)?;
+    // What `sh` says when there is no such program.
+    if status.code() == Some(127) && out.findings.is_empty() {
+        return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
+    }
+    finish(&mut out, status, err_thread, start);
+    Ok(Some(out))
+}
+
+fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String]) {
     cmd.arg(subcommand)
         .arg(MESSAGE_FORMAT)
         .args(args)
@@ -47,10 +120,16 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
     // The unit tests build small projects inside `cargo test`: not with the
     // outer run's sanitizer flags or target directory.
     #[cfg(test)]
-    crate::cmd::test::without_outer_build(&mut cmd);
-    let mut child = cmd.spawn().map_err(cargo_missing)?;
+    crate::cmd::test::without_outer_build(cmd);
+}
+
+/// The last lines of cargo's standard error, and its warnings about a
+/// manifest among them.
+type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
+
+fn read_stderr(child: &mut Child) -> Stderr {
     let stderr = child.stderr.take().expect("piped");
-    let err_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut tail: Vec<String> = Vec::new();
         let mut manifest = ManifestWarnings::default();
         for line in lossy_lines(stderr) {
@@ -61,17 +140,17 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
             }
         }
         (tail, manifest.finish())
-    });
-    let mut out = Outcome::default();
-    let stdout = child.stdout.take().expect("piped");
-    for line in lossy_lines(stdout) {
-        let Ok(v) = giong_json::parse(&line) else {
-            continue;
-        };
-        absorb(&v, dir, &mut out);
+    })
+}
+
+fn message(line: &str, dir: &Path, out: &mut Outcome) {
+    if let Ok(v) = giong_json::parse(line) {
+        absorb(&v, dir, out);
     }
-    let status = child.wait().map_err(cargo_missing)?;
-    (out.stderr_tail, out.manifest) = err_thread.join().unwrap_or_default();
+}
+
+fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant) {
+    (out.stderr_tail, out.manifest) = stderr.join().unwrap_or_default();
     out.ok = status.success();
     out.took = start.elapsed();
     if !out.ok && !out.findings.iter().any(|f| f.severity == Severity::Error) {
@@ -91,7 +170,6 @@ pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Fai
                 ),
         );
     }
-    Ok(out)
 }
 
 /// Cargo's warnings about a manifest, from its stderr: a block that starts

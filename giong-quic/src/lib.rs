@@ -43,6 +43,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use engine::{Dir, Engine, Sid};
 
+mod common;
 mod config;
 mod crypto;
 #[cfg(feature = "unstable-native-quic")]
@@ -56,6 +57,7 @@ pub mod native;
 mod pq;
 mod proto;
 mod route;
+mod sessions;
 
 pub use config::{ClientConfig, ServerConfig, TransportConfig};
 pub use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -85,7 +87,10 @@ impl Endpoint {
         })
     }
 
-    /// A client endpoint bound to `addr` (`0.0.0.0:0` for any port).
+    /// A client endpoint bound to `addr` (`0.0.0.0:0` for any port). One
+    /// bound to `[::]` reaches IPv4 servers too, where the system's IPv6
+    /// sockets take IPv4 (macOS, and Linux unless `net.ipv6.bindv6only` is
+    /// set there; not Windows).
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             sh: Engine::client(addr)?,
@@ -251,6 +256,21 @@ impl Connection {
         self.sh.handshake(self.h).await
     }
 
+    /// The peer's address: the last one it has answered from. A packet that
+    /// only says it comes from another address does not change it, as anyone
+    /// can write any address on a packet. A client that has moved and does
+    /// not answer from there so keeps its old address, though what it sends
+    /// is still read: from eight such addresses in a row, and one more each
+    /// second. Past that it is dropped.
+    ///
+    /// An endpoint bound to `[::]` has an IPv4 peer mapped into IPv6
+    /// (`::ffff:192.0.2.1`): [`IpAddr::to_canonical`] gives the IPv4 address.
+    ///
+    /// [`IpAddr::to_canonical`]: std::net::IpAddr::to_canonical
+    ///
+    /// A connection accepted with [early data](ServerConfig::early_data)
+    /// has the address it began from until the handshake is over, and
+    /// nothing has proven that one yet.
     pub fn remote_addr(&self) -> SocketAddr {
         self.sh.remote_addr(self.h)
     }
@@ -284,6 +304,13 @@ impl Connection {
     }
 
     /// Closes the connection with an application error code and reason.
+    ///
+    /// The packet that tells the peer is sent by the endpoint's own task,
+    /// which ends with the runtime: a program that ends right after this,
+    /// or after dropping its connections, leaves the peer to its idle
+    /// timeout. With [`giong::Builder::shutdown_grace`] the task finishes
+    /// first; without it, drop every handle and wait until
+    /// [`Endpoint::connections`] is 0.
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.sh.close_conn(self.h, code, reason);
     }
@@ -291,7 +318,101 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.sh.release(self.h);
+        if self.h != PUT_AWAY {
+            self.sh.release(self.h);
+        }
+    }
+}
+
+/// In place of the connection of a handle whose own is put away
+/// ([`Connection::park`]).
+const PUT_AWAY: usize = usize::MAX;
+
+/// A silent connection without its handles, which cost more than what is
+/// left of it: see [`Connection::park`]. Dropping it closes the connection.
+///
+/// For the crates of Gióng, outside the semver promise.
+#[doc(hidden)]
+pub struct Parked {
+    sh: Engine,
+    h: usize,
+}
+
+impl Endpoint {
+    /// Whether its connections can [`park`](Connection::park): on Gióng's
+    /// own engine.
+    #[doc(hidden)]
+    pub fn can_park(&self) -> bool {
+        self.sh.can_park()
+    }
+}
+
+impl Connection {
+    /// Puts the connection away with the only streams of it that still have
+    /// handles. `waker` is woken, once, when the peer opens a stream, sends
+    /// on one or gives one up, or the connection is over.
+    ///
+    /// Every handle has just been polled with nothing to give:
+    /// [`accept_bi`](Self::accept_bi), [`accept_uni`](Self::accept_uni) and
+    /// the reads of `recv`. What came before that wakes nobody.
+    ///
+    /// # Panics
+    ///
+    /// Unless its endpoint says that it [can](Endpoint::can_park).
+    #[doc(hidden)]
+    pub fn park(
+        mut self,
+        send: SendStream,
+        recv: impl IntoIterator<Item = RecvStream>,
+        waker: &std::task::Waker,
+    ) -> Parked {
+        let h = std::mem::replace(&mut self.h, PUT_AWAY);
+        send.put_away();
+        recv.into_iter().for_each(RecvStream::put_away);
+        self.sh.park(h, waker);
+        let sh = self.sh.clone();
+        Parked { sh, h }
+    }
+}
+
+impl Parked {
+    /// The connection with its streams, by their numbers.
+    #[doc(hidden)]
+    pub fn unpark(mut self, send: u64, recv: &[u64]) -> (Connection, SendStream, Vec<RecvStream>) {
+        let h = std::mem::replace(&mut self.h, PUT_AWAY);
+        let ids = recv.iter().copied().chain([send]);
+        let epoch = self.sh.unpark(h, ids);
+        let sid = |id| Sid {
+            id,
+            epoch,
+            early: false,
+        };
+        let conn = Connection {
+            sh: self.sh.clone(),
+            h,
+        };
+        let send = SendStream {
+            sh: self.sh.clone(),
+            h,
+            id: sid(send),
+            finished: false,
+            was_reset: false,
+        };
+        let recv = recv.iter().map(|&id| RecvStream {
+            sh: self.sh.clone(),
+            h,
+            id: sid(id),
+            done: false,
+        });
+        (conn, send, recv.collect())
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if self.h != PUT_AWAY {
+            self.sh.abandon(self.h);
+        }
     }
 }
 
@@ -411,12 +532,13 @@ impl SendStream {
     /// (`STOP_SENDING`) and gives the code it sent: a sender with nothing
     /// to write yet learns that nothing more is wanted without writing.
     /// Fails, as [`write_all`](Self::write_all) would, when the connection
-    /// ends first.
+    /// ends first, or once all that was sent and its end, or its reset, is
+    /// acknowledged: nobody can stop the stream then.
     ///
     /// Cancel safe: it only waits, and a dropped future leaves the stream
     /// as it was.
     pub async fn stopped(&mut self) -> io::Result<u64> {
-        self.sh.stopped(self.h, self.id).await
+        self.sh.stopped(self.h, self.id, self.was_reset).await
     }
 
     /// Waits until the peer has acknowledged everything written to the
@@ -432,7 +554,8 @@ impl SendStream {
         self.sh.acknowledged(self.h, self.id, self.was_reset).await
     }
 
-    /// Ends the stream after what was written.
+    /// Ends the stream after what was written. Fails with the peer's code
+    /// when it asked to stop sending: the stream is then abandoned.
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
             self.finished = true;
@@ -442,8 +565,18 @@ impl SendStream {
     }
 }
 
+impl SendStream {
+    /// Lets the handle go without a word to the stream.
+    fn put_away(mut self) {
+        self.h = PUT_AWAY;
+    }
+}
+
 impl Drop for SendStream {
     fn drop(&mut self) {
+        if self.h == PUT_AWAY {
+            return;
+        }
         if !self.finished {
             self.sh.sent(self.h, self.id);
             self.sh.reset(self.h, self.id, 0);
@@ -476,7 +609,7 @@ impl RecvStream {
     }
 
     /// Asks the peer to stop sending, with `code` (`STOP_SENDING`). What
-    /// arrives afterwards is dropped.
+    /// arrives afterwards is dropped, a reset too: `read` returns `None`.
     pub fn stop(&mut self, code: u32) {
         if !self.done {
             self.done = true;
@@ -515,8 +648,18 @@ impl RecvStream {
     }
 }
 
+impl RecvStream {
+    /// Lets the handle go without a word to the stream.
+    fn put_away(mut self) {
+        self.h = PUT_AWAY;
+    }
+}
+
 impl Drop for RecvStream {
     fn drop(&mut self) {
+        if self.h == PUT_AWAY {
+            return;
+        }
         if !self.done {
             self.sh.stop(self.h, self.id, 0);
         }

@@ -7,6 +7,7 @@ The cases come from the merge-queue runs of release 1.4.1 on 2026-11-23.
 import importlib.util
 import re
 import subprocess
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -105,6 +106,27 @@ class Decisions(unittest.TestCase):
             [job("test", conclusion="cancelled", cancelled="Run scripts/check.sh test")],
             annotations={"test": ["The job has exceeded the maximum execution time of 60m0s"]})[2][0][2])
 
+    def test_a_machine_too_slow_to_finish_compiling_reruns_once(self):
+        # Runs of #1153 on 2026-12-26: 28 minutes in, no test had started.
+        name = "windows / crates (windows-2025)"
+        slow = job(name, conclusion="cancelled", cancelled="Run if [ -n")
+        limit = {name: ["The job has exceeded the maximum execution time of 45m0s",
+                        "The operation was canceled."]}
+        t = "2026-12-26T00:09:30.6929192Z "
+        head = (f"{t}##[group]Run cargo test -p before\n{t}running 3 tests\n{t}##[group]Run if [ -n\n"
+                f"{t}##[endgroup]\n{t}\x1b[1m\x1b[92m   Compiling\x1b[0m giong-mysql v1.6.38 (D:\\a)\r\n")
+        end = f"{t}##[error]The operation was canceled.\n{t}##[group]Run post\n"
+        def verdict(log, attempt=1):
+            return decide([slow, ALL_CHECKS], attempt=attempt, annotations=limit, logs={name: log})[0]
+        self.assertEqual(verdict(head + end), "rerun")
+        self.assertEqual(verdict(head + end, attempt=2), "fail")
+        # A test under way may be one that hangs, and a silent step says nothing.
+        for started in ("     Running tests\\net.rs (target\\net.exe)", "running 12 tests", "running 1 test",
+                        "..test late has been running for over 60 seconds"):
+            self.assertEqual(verdict(f"{head}{t}{started}\n{end}"), "fail", started)
+        self.assertEqual(verdict(f"{t}##[group]Run scripts/check.sh test\n{end}"), "fail")
+        self.assertEqual(verdict(""), "fail")
+
     def test_a_lost_runner_reruns(self):
         verdict, _, _ = decide(
             [job("kernels (6.1.155)", cancelled="Run scripts/kernels.sh 6.1.155"), ALL_CHECKS],
@@ -162,6 +184,13 @@ class KnownFlakes(unittest.TestCase):
         self.assertEqual(gate.failed_tests(log), ["driver::uring::tests::a_read_that_waited"])
         self.assertEqual(gate.failed_tests("test pool::late - should panic ... FAILED\ntest a ... ok\n"),
                          ["pool::late"])
+
+    def test_a_test_that_hung_is_a_failed_test(self):
+        # What scripts/ci-watch.py writes when it ends such a step.
+        log = ("2026-12-25T17:14:27.0Z ...test a::late has been running for over 60 seconds\n"
+               "2026-12-25T17:29:27.0Z ci-watch: hung test: a::late\n")
+        self.assertEqual(gate.failed_tests(log), ["a::late"])
+        self.assertIn("did not end", gate.excerpt(log, "a::late"))
 
     def test_a_kernels_job_keeps_what_the_failed_test_printed(self):
         guest = ("[    1.234567] a line of the kernel\n"
@@ -298,7 +327,7 @@ class FakeApi:
 
     def __init__(self, looks, logs=None, event="merge_group"):
         self.looks, self.logs, self.at = looks, logs or {}, -1
-        self.did, self.states = [], ["pending"]
+        self.did, self.states, self.left = [], ["pending"], "unknown"
         self.run = {"id": 7, "run_attempt": 1, "head_sha": "abc", "event": event, "name": "CI", "conclusion": None,
                     "head_branch": "gh-readonly-queue/main/pr-12-def", "html_url": "https://x/7"}
 
@@ -402,6 +431,124 @@ class Watch(unittest.TestCase):
         api.states.append("failure")
         self.assertEqual(gate.completed(api, 7, 1, []), 0)
         self.assertEqual(api.did, [])
+
+
+
+class Turn(unittest.TestCase):
+    """When a dispatched run may take the runners."""
+
+    LINUX, MAC = ["ubuntu-24.04"], ["macos-15"]
+
+    def going(self, name, status, labels=None):
+        return {"name": name, "status": status, "labels": labels or self.LINUX}
+
+    def api(self, looks):
+        """At each look: the runs dispatched and not over, and the jobs of each queue run."""
+        test = self
+
+        def at(seconds):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+        class Fake:
+            at = -1
+            left = "unknown"
+
+            def dispatched(self):
+                self.at += 1
+                look = looks[min(self.at, len(looks) - 1)]
+                if isinstance(look, Exception):
+                    raise look
+                # Dispatched when the clock said 0, or, with a minus, a day before.
+                return [{"id": abs(n), "head_branch": "b", "created_at": at(0 if n > 0 else -86400)} for n in look[0]]
+
+            def queue_runs(self):
+                return [{"id": i, "run_attempt": 1, "created_at": at(0)} for i in range(len(looks[min(self.at, len(looks) - 1)][1]))]
+
+            def jobs(self, run_id, attempt):
+                test.assertEqual(attempt, 1)
+                return looks[min(self.at, len(looks) - 1)][1][run_id]
+
+        return Fake()
+
+    def waits(self, *looks):
+        """How many looks a run with the id 7 waits."""
+        clock = [0]
+        api = self.api(looks)
+        self.assertEqual(gate.turn(api, 7, sleep=lambda s: clock.__setitem__(0, clock[0] + s), now=lambda: clock[0]), 0)
+        self.assertEqual(clock[0], api.at * gate.TURN_LOOK)
+        return api.at
+
+    def test_with_nothing_ahead_it_starts_at_once(self):
+        self.assertEqual(self.waits(([7], [])), 0)
+        # Its own run and those dispatched later are not ahead of it.
+        self.assertEqual(self.waits(([9, 8, 7], [])), 0)
+
+    def test_it_waits_for_the_runs_dispatched_before_it(self):
+        self.assertEqual(self.waits(([7, 5, 3], []), ([7, 5], []), ([7], [])), 2)
+
+    def test_a_run_github_never_ended_is_not_waited_for(self):
+        self.assertEqual(self.waits(([7, -5], [])), 0)
+        self.assertEqual(self.waits(([7, -5, 3], []), ([7, -5], [])), 1)
+
+    def test_it_waits_until_the_queue_has_its_runners(self):
+        build = self.going("release-build (1)", "in_progress")
+        built = self.going("release-build (1)", "completed")
+        waiting, running = self.going("test (round 1)", "queued"), self.going("test (round 1)", "in_progress")
+        late = self.going("tsan (epoll, run 1)", "queued")
+        mac = self.going("macos / test", "queued", self.MAC)
+        self.assertEqual(self.waits(([7], [[build]]), ([7], [[built, waiting]]), ([7], [[built, running, late]]),
+                                    ([7], [[built, running, mac]])), 3)
+        # Every run of the queue, not the first.
+        self.assertEqual(self.waits(([7], [[running], [build]]), ([7], [[running], [running]])), 1)
+
+    def test_a_busy_queue_only_delays_it(self):
+        self.assertEqual(self.waits(([7, 5], [])), gate.TURN / gate.TURN_LOOK)
+
+    def test_an_api_error_is_neither_a_turn_nor_an_end(self):
+        down = urllib.error.HTTPError("x", 502, "Bad Gateway", {}, None)
+        self.assertEqual(self.waits(down, down, ([7], [])), 2)
+        self.assertEqual(self.waits(down), gate.TURN / gate.TURN_LOOK)
+
+
+class Pages(unittest.TestCase):
+    def api(self, count, broken=0, code=502):
+        """A run of `count` jobs whose pages of more than `broken` answer `code`, if given."""
+        api = gate.Api("o/r", None)
+        api.asked = []
+
+        def call(method, path, tries=5):
+            size, page = (int(x) for x in re.search(r"per_page=(\d+)&page=(\d+)", path).groups())
+            api.asked.append(size)
+            if broken and size > broken:
+                raise urllib.error.HTTPError(path, code, "no", {}, None)
+            return {"jobs": list(range(count))[(page - 1) * size:page * size]}
+
+        api.call = call
+        return api
+
+    def test_every_page_of_a_runs_jobs_is_read(self):
+        for n in (0, 49, 50, 98, 100, 120):
+            for broken in (0, 50):
+                with self.subTest(n=n, broken=broken):
+                    self.assertEqual(self.api(n, broken).jobs(7, 1), list(range(n)))
+
+    def test_small_pages_only_where_large_ones_fail(self):
+        api = self.api(98)
+        api.jobs(7, 1)
+        self.assertEqual(api.asked, [100])
+        api = self.api(98, broken=50)
+        api.jobs(7, 1)
+        self.assertEqual(api.asked, [100, 50, 50])
+        # The next look at the same run does not try again; another run does.
+        api.jobs(7, 1)
+        self.assertEqual(api.asked[3:], [50, 50])
+        api.jobs(8, 1)
+        self.assertEqual(api.asked[5:], [100, 50, 50])
+
+    def test_a_missing_run_is_not_asked_for_again(self):
+        api = self.api(98, broken=50, code=404)
+        self.assertRaises(urllib.error.HTTPError, api.jobs, 7, 1)
+        self.assertEqual(api.asked, [100])
 
 
 if __name__ == "__main__":

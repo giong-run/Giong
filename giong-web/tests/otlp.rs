@@ -254,7 +254,16 @@ fn spans_reach_the_collector_with_their_context() {
         let status = bytes(&s, 15);
         assert_eq!(int(&status, 3), 2, "STATUS_CODE_ERROR");
 
-        let text = registry.encode();
+        // They are counted once the collector has answered, which is after it
+        // has them.
+        let mut text = String::new();
+        for _ in 0..400 {
+            text = registry.encode();
+            if text.contains("giong_otlp_spans_exported_total 3") {
+                break;
+            }
+            giong::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(text.contains("giong_otlp_spans_exported_total 3"), "{text}");
         assert!(
             text.contains("giong_otlp_export_failures_total 0"),

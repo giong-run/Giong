@@ -59,7 +59,7 @@ impl Decoder {
     }
 
     /// What our decoder stream holds is over [`MAX_UNSENT`].
-    fn unread(&self) -> Result<(), Error> {
+    pub(crate) fn unread(&self) -> Result<(), Error> {
         if self.out.borrow().len() > MAX_UNSENT {
             return Err(Error::new(
                 Code::ExcessiveLoad,
@@ -127,6 +127,13 @@ impl Decoder {
                 }
                 let mut list = self.waiting.borrow_mut();
                 if !list.iter().any(|w| w.will_wake(cx.waker())) {
+                    // No more than that wait at once, so one of these has
+                    // given up (a request has a time limit), and its waker
+                    // keeps the memory of its task. Who still waits comes
+                    // back.
+                    if list.len() as u64 >= BLOCKED_STREAMS {
+                        list.drain(..).for_each(Waker::wake);
+                    }
                     list.push(cx.waker().clone());
                 }
                 Poll::Pending
@@ -227,5 +234,56 @@ impl Drop for Waiting<'_> {
         if !self.done {
             d.cancel(self.stream);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A field section that is one insertion of the peer's.
+    const NEEDS_ONE: [u8; 3] = [0x02, 0x00, 0x80];
+
+    /// Requests that give up while their field sections wait leave no more
+    /// behind than may wait at once, and one that goes on waiting is woken.
+    #[test]
+    fn sections_given_up_do_not_pile_up() {
+        giong::block_on(async {
+            let decoder = Rc::new(Decoder::new(4096));
+            let d = decoder.clone();
+            let patient = giong::spawn(async move {
+                let mut got = Vec::new();
+                let field = |name: &[u8], value: &[u8]| got.push((name.to_vec(), value.to_vec()));
+                d.decode(0, &NEEDS_ONE, field).await.map(|()| got)
+            });
+            for round in 0..20 {
+                let tasks: Vec<_> = (1..BLOCKED_STREAMS)
+                    .map(|n| {
+                        let d = decoder.clone();
+                        giong::spawn(async move {
+                            let stream = 4 * (round * BLOCKED_STREAMS + n);
+                            let waits = d.decode(stream, &NEEDS_ONE, |_, _| {});
+                            giong::time::timeout(Duration::from_millis(1), waits).await
+                        })
+                    })
+                    .collect();
+                for task in tasks {
+                    assert!(task.await.unwrap().is_err(), "it did not wait");
+                }
+                // As the peer reads what it is told of them.
+                decoder.out.borrow_mut().clear();
+            }
+            assert_eq!(decoder.blocked.get(), 1);
+            let kept = decoder.waiting.borrow().len();
+            assert!(kept as u64 <= BLOCKED_STREAMS, "{kept} wakers");
+            // A table of 4,096 bytes, and `a: b` in it.
+            let says = [0x3f, 0xe1, 0x1f, 0x41, b'a', 1, b'b'];
+            assert_eq!(decoder.encoder_stream(&says).unwrap(), says.len());
+            let got = patient.await.unwrap().unwrap();
+            assert_eq!(got, [(b"a".to_vec(), b"b".to_vec())]);
+        });
     }
 }
