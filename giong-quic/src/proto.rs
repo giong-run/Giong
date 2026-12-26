@@ -4,9 +4,9 @@
 //! quinn-proto; connection and stream handles reach the state through an
 //! `Rc<RefCell<..>>`. Everything stays on the worker that made it, so there
 //! is no lock or channel anywhere (quinn on Tokio has a mutex per
-//! connection and channels between endpoint and connections). The one
-//! atomic is the flag of [`Closable`], which quinn-proto requires to be
-//! `Send`; only its own worker touches it.
+//! connection and channels between endpoint and connections). The only
+//! atomics are the flags of [`Closable`], which quinn-proto requires to be
+//! `Send`; only its own worker touches them.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -16,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -28,6 +28,9 @@ use quinn_proto::{
     EndpointEvent, Event, ReadError, StreamEvent, StreamId, WriteError,
 };
 
+use crate::common::{
+    add_waker, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
+};
 use crate::engine::Sid;
 use crate::error;
 use crate::native::cid::Home;
@@ -69,8 +72,8 @@ struct Wakers {
     /// again: quinn-proto tells it once, and then the end of the stream.
     reset: Option<u64>,
     /// The code the peer stopped the stream with, once `finish` was refused
-    /// for it or this side reset it: the acknowledgement of the reset ends
-    /// the stream for quinn-proto.
+    /// for it or this side reset it: the reset ends the stream for
+    /// quinn-proto.
     stopped: Option<u64>,
     /// The sending half was finished or reset by this side.
     sent: bool,
@@ -89,6 +92,8 @@ struct Conn {
     answers: u64,
     /// quinn-proto took another address for the peer's since the last turn.
     moved: bool,
+    /// The peer was told that it is closed.
+    said: bool,
     /// When the last of the moves is forgotten that nothing has proven: a
     /// second for each (see [`Conn::comes_from`]).
     unproven: Option<Instant>,
@@ -116,6 +121,8 @@ struct Conn {
     /// Live handles (the `Connection` and its streams).
     refs: usize,
     dirty: bool,
+    /// In `State::line`.
+    in_line: bool,
     /// Server side: handed to `accept` once connected.
     incoming: bool,
     /// Handed to `accept` already (a server endpoint with early data hands
@@ -134,9 +141,8 @@ struct Conn {
     /// Server: bidirectional streams the peer opened before the handshake
     /// ended, so in 0-RTT data, taken ahead of `accept_bi` to remember it.
     early_bi: VecDeque<StreamId>,
-    /// Set once the connection is over, so that its CONNECTION_CLOSE is
-    /// not held back by congestion control (see [`Closable`]).
-    closing: Arc<AtomicBool>,
+    /// What its congestion controllers are told (see [`Closable`]).
+    told: Arc<Told>,
     /// Server: the peer opened a stream in 0-RTT data.
     saw_early: bool,
     /// Server: when the client must be done with its handshake, until it
@@ -225,6 +231,18 @@ impl Conn {
             self.answers = self.c.stats().frame_rx.path_response;
             self.unproven = self.unproven.and_then(|at| at.checked_sub(A_MOVE));
         }
+    }
+
+    /// The bytes the pacer would have let go in the time the connection
+    /// `waited` for the socket. It counts from when it was asked last, and
+    /// no more than ten datagrams or two milliseconds: a connection it holds
+    /// back, and then the socket, would get no further than that each time
+    /// there is room.
+    fn due(&self, waited: Duration) -> u64 {
+        let window = self.c.congestion_state().window();
+        let rtt = self.c.rtt().as_nanos().max(1);
+        let due = u128::from(window) * 5 / 4 * waited.as_nanos() / rtt;
+        due.min(window.into()) as u64
     }
 
     /// The address quinn-proto is told a datagram from `from` came from, if
@@ -331,26 +349,14 @@ impl Conn {
         (6 * self.c.rtt()).clamp(Duration::from_secs(1), Duration::from_secs(5))
     }
 
+    /// The packets quinn-proto waits for an answer to, or once did.
+    fn counted(&self) -> u64 {
+        self.c.stats().path.sent_packets
+    }
+
     /// Which path it is on, by its congestion controller: each has its own.
     fn path(&self) -> *const () {
         std::ptr::from_ref(self.c.congestion_state()).cast()
-    }
-
-    /// Has the peer told of the places its streams left. quinn-proto waits
-    /// until they are more than an eighth of all, which a peer with most of
-    /// its streams open for long may never see: at its limit it would wait
-    /// for good for the few that are free.
-    fn tell_places(&mut self) {
-        for dir in [Dir::Bi, Dir::Uni] {
-            let max = self.c.max_concurrent_streams(dir);
-            if max >= 8 && self.c.streams().remote_open_streams(dir) + max / 8 >= max {
-                let max = quinn_proto::VarInt::from_u64(max).expect("a limit of ours");
-                // With a limit of one any place is worth telling. It takes
-                // back none, and the limit is what it was before one closes.
-                self.c.set_max_concurrent_streams(dir, 1u32.into());
-                self.c.set_max_concurrent_streams(dir, max);
-            }
-        }
     }
 
     /// Every stream this side finished or reset is acknowledged (or the
@@ -425,6 +431,21 @@ struct State {
     early_data: bool,
     scratch: Vec<u8>,
     sends: Vec<Send>,
+    /// What this turn has put there, against [`MADE_AT_ONCE`].
+    made: usize,
+    /// A send did not go at once: a task waits for it, and then sends what
+    /// is in `waiting`, in order. Datagrams sent past those that wait look
+    /// to the peer as if the others were lost.
+    full: bool,
+    waiting: VecDeque<Send>,
+    /// The socket had no room for it (see [`sent`]), and there are still
+    /// some in line since.
+    slow: bool,
+    /// Connections that may have something to send, while the socket is
+    /// full: built now, it would lie here and count as in flight, and the
+    /// windows would grow to hold ever more of it. They are served before any
+    /// that comes later.
+    line: Line,
     segments: usize,
     spare: Vec<Vec<u8>>,
     /// When connections next want `handle_timeout`, earliest first, by
@@ -446,7 +467,7 @@ impl Conn {
         if self.lost.is_none() {
             self.lost = Some(reason);
         }
-        self.closing.store(true, Ordering::Relaxed);
+        self.told.closing.store(true, Ordering::Relaxed);
         wake_all(&mut self.waiters);
         wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
@@ -458,6 +479,23 @@ impl Conn {
             if let Some(w) = w.write.take() {
                 w.wake();
             }
+        }
+    }
+}
+
+/// Has the peer told of the places its streams left. quinn-proto waits
+/// until they are more than an eighth of all, which a peer with most of
+/// its streams open for long may never see: at its limit it would wait
+/// for good for the few that are free.
+pub(crate) fn tell_places(c: &mut quinn_proto::Connection) {
+    for dir in [Dir::Bi, Dir::Uni] {
+        let max = c.max_concurrent_streams(dir);
+        if max >= 8 && c.streams().remote_open_streams(dir) + max / 8 >= max {
+            let max = quinn_proto::VarInt::from_u64(max).expect("a limit of ours");
+            // With a limit of one any place is worth telling. It takes
+            // back none, and the limit is what it was before one closes.
+            c.set_max_concurrent_streams(dir, 1u32.into());
+            c.set_max_concurrent_streams(dir, max);
         }
     }
 }
@@ -474,7 +512,7 @@ fn hand_over(
 ) {
     if closed {
         conn.c.close(now, 0u32.into(), Bytes::new());
-        conn.closing.store(true, Ordering::Relaxed);
+        conn.told.closing.store(true, Ordering::Relaxed);
         return;
     }
     conn.handed = true;
@@ -482,70 +520,6 @@ fn hand_over(
     conn.refs += 1;
     accepted.push_back(i);
     wake_all(accept_wakers);
-}
-
-/// Tasks that wait for something, to be woken when it is there.
-#[derive(Default)]
-struct Waiters {
-    list: Vec<Waker>,
-    /// When they were woken last to see which of them still wait.
-    asked: Option<Instant>,
-}
-
-/// So many may be over and still in a list of [`Waiters`].
-const MAY_BE_OVER: usize = 32;
-/// Who waits is woken no more often than this only to say so.
-const ASK_AFTER: Duration = Duration::from_secs(1);
-
-/// Adds `w`, unless the last one added wakes the same task: a future polled
-/// again and again before anything happens would otherwise add itself
-/// each time. So would two tasks that ask in turns, each under a time limit:
-/// before the list grows, those that wake the same task become one. (They
-/// do not leave with the future that put them there: a caller may poll one
-/// once, drop it and count on being woken.)
-///
-/// Nor does a waker say whether its task still lives, and it keeps the
-/// task's memory. A program that gives each request a task and a time limit
-/// would have all of them kept while the peer lets no stream be opened. So
-/// before the list grows, but not twice in [`ASK_AFTER`], everyone in it is
-/// woken: who still waits comes back.
-fn add_waker(waiting: &mut Waiters, w: &Waker) {
-    let list = &mut waiting.list;
-    if list.last().is_some_and(|last| last.will_wake(w)) {
-        return;
-    }
-    if list.len() == list.capacity() {
-        let mut seen = std::collections::HashSet::new();
-        list.retain(|w| seen.insert((w.data(), std::ptr::from_ref(w.vtable()))));
-        if list.len() > MAY_BE_OVER {
-            let now = Instant::now();
-            if waiting.asked.is_none_or(|at| now >= at + ASK_AFTER) {
-                waiting.asked = Some(now);
-                list.drain(..).for_each(Waker::wake);
-                list.shrink_to(MAY_BE_OVER);
-            }
-        }
-        // Room for as many again, so that this is not done for each one.
-        list.reserve_exact(list.len().max(4));
-    }
-    list.push(w.clone());
-}
-
-fn wake_all(waiting: &mut Waiters) {
-    for w in waiting.list.drain(..) {
-        w.wake();
-    }
-}
-
-impl Waiters {
-    fn is_empty(&self) -> bool {
-        self.list.is_empty()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.list.len()
-    }
 }
 
 impl Conn {
@@ -599,7 +573,7 @@ impl State {
         c: quinn_proto::Connection,
         incoming: Option<Instant>,
         early: bool,
-        closing: Arc<AtomicBool>,
+        told: Arc<Told>,
     ) -> usize {
         let slot = self.free.pop().unwrap_or_else(|| {
             self.conns.push(None);
@@ -619,6 +593,7 @@ impl State {
             at: c.remote_address(),
             answers: 0,
             moved: false,
+            said: false,
             unproven: None,
             came: 0,
             went: 0,
@@ -632,13 +607,14 @@ impl State {
             streams: HashMap::new(),
             refs: usize::from(!incoming),
             dirty: false,
+            in_line: false,
             incoming,
             handed: false,
             queued: false,
             early,
             epoch: 0,
             early_bi: VecDeque::new(),
-            closing,
+            told,
             saw_early: false,
             ends_by,
             given_up: false,
@@ -656,6 +632,9 @@ impl State {
     }
 
     fn out(&mut self, t: &quinn_proto::Transmit, data: &[u8]) {
+        if self.waiting.len() >= ANSWERS_WAITING {
+            return;
+        }
         let mut v = self.spare.pop().unwrap_or_default();
         v.extend_from_slice(data);
         self.sends.push(Send {
@@ -753,9 +732,9 @@ impl State {
                             }
                         }
                     } else {
-                        let closing = Arc::new(AtomicBool::new(false));
+                        let told = Arc::<Told>::default();
                         // Only the answer to send is kept of a refusal.
-                        let accepted = Closable::building_for(&closing, || {
+                        let accepted = Closable::building_for(&told, || {
                             self.ep
                                 .accept(inc, now, &mut self.scratch, None)
                                 .map_err(|e| e.response)
@@ -763,7 +742,7 @@ impl State {
                         match accepted {
                             Ok((ch, c)) => {
                                 let early = self.early_data;
-                                self.insert(ch, c, Some(now), early, closing);
+                                self.insert(ch, c, Some(now), early, told);
                                 if let Some(old) = gives_way {
                                     self.give_up(old, now, "too many clients at once");
                                 }
@@ -805,8 +784,8 @@ impl State {
                         if let Some(ev) = ev {
                             let handshaking = c.c.is_handshaking();
                             let was = c.c.remote_address();
-                            let closing = c.closing.clone();
-                            Closable::building_for(&closing, || c.c.handle_event(ev));
+                            let told = c.told.clone();
+                            Closable::building_for(&told, || c.c.handle_event(ev));
                             c.followed(was, from, size, now);
                             self.stays = self.stays.max(c.stays_until());
                             c.take_early(handshaking);
@@ -887,6 +866,7 @@ impl State {
         #[cfg(test)]
         tests::TURNS.with(|n| n.set(n.get() + 1));
         self.wake = false;
+        self.made = 0;
         while let Some(&Reverse((at, i))) = self.timers.peek() {
             if at > now {
                 break;
@@ -910,7 +890,7 @@ impl State {
                 // Done, by a datagram that just came.
                 c.ends_by = None;
             }
-            if c.dirty && (c.moved || c.closing.load(Ordering::Relaxed)) {
+            if c.dirty && (c.moved || c.told.closing.load(Ordering::Relaxed)) {
                 // Closed since the last turn: the peer is told first. The
                 // timers may be over already, after a turn that was long in
                 // coming, and with them the connection. They come up again
@@ -927,13 +907,14 @@ impl State {
             #[cfg(test)]
             tests::LOOKS.with(|n| n.set(n.get() + 1));
             if c.c.poll_timeout().is_some_and(|t| t <= now) {
-                let closing = c.closing.clone();
+                let told = c.told.clone();
                 let path = c.path();
-                Closable::building_for(&closing, || c.c.handle_timeout(now));
+                Closable::building_for(&told, || c.c.handle_timeout(now));
                 if c.path() != path {
                     // No answer from the new one, so it is back on the one
                     // before: a packet there sets that timer anew, too.
                     c.c.ping();
+                    c.moved = true;
                 }
                 self.mark(i);
             } else {
@@ -942,8 +923,35 @@ impl State {
             }
         }
         self.wake = false;
+        while !self.full && self.made < MADE_AT_ONCE {
+            let Some((i, waited)) = self.line.pop(now) else {
+                break;
+            };
+            if let Some(Some(c)) = self.conns.get_mut(i) {
+                c.in_line = false;
+                // Not worth it after a turn that had only made enough.
+                if self.slow {
+                    let due = c.due(waited);
+                    c.told.due.store(due, Ordering::Relaxed);
+                }
+                self.process_one(i, now);
+                if let Some(c) = &self.conns[i] {
+                    c.told.due.store(0, Ordering::Relaxed);
+                }
+            }
+        }
         while let Some(i) = self.dirty.pop() {
+            if let Some(c) = self.conns[i].as_ref().filter(|c| !c.in_line) {
+                if c.told.rests.load(Ordering::Relaxed) {
+                    c.told.burst.store(0, Ordering::Relaxed);
+                }
+            }
             self.process_one(i, now);
+        }
+        if !self.full {
+            // More than went into this turn: another follows at once.
+            self.wake |= !self.line.is_empty();
+            self.slow &= !self.line.is_empty();
         }
         self.timers.peek().map(|&Reverse((at, _))| at)
     }
@@ -981,13 +989,23 @@ impl State {
         }
     }
 
+    /// The socket has no room. Those in line hear it now, the others when
+    /// they get there.
+    fn fill(&mut self) {
+        if !std::mem::replace(&mut self.slow, true) {
+            for c in self.line.iter().filter_map(|i| self.conns[i].as_ref()) {
+                c.told.turned_away.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn process_one(&mut self, i: usize, now: Instant) {
         let Some(conn) = self.conns[i].as_mut() else {
             return;
         };
         let ch = conn.ch;
         conn.dirty = false;
-        conn.moved = false;
+        let mut moved = std::mem::take(&mut conn.moved);
         if !conn.flushed.is_empty() && conn.is_flushed() {
             wake_all(&mut conn.flushed);
         }
@@ -998,8 +1016,8 @@ impl State {
             let mut again = false;
             while let Some(ev) = conn.c.poll_endpoint_events() {
                 if let Some(cev) = self.ep.handle_event(ch, ev) {
-                    let closing = conn.closing.clone();
-                    Closable::building_for(&closing, || conn.c.handle_event(cev));
+                    let told = conn.told.clone();
+                    Closable::building_for(&told, || conn.c.handle_event(cev));
                     again = true;
                 }
             }
@@ -1083,27 +1101,58 @@ impl State {
                 }
             }
             let drained = conn.c.is_drained();
-            conn.tell_places();
+            tell_places(&mut conn.c);
             loop {
+                // What it has to send waits when the socket is full or this
+                // turn has made enough. Not the first datagram on a new path
+                // (see `process`), nor the one that says it is closed, as the
+                // connection may be gone by then. But quinn-proto makes that
+                // one again for all that still comes from the peer: once it
+                // is said, only while few wait.
+                let busy = self.full || self.made >= MADE_AT_ONCE;
+                let few = self.waiting.len() < ANSWERS_WAITING;
+                let goodbye = conn.c.is_closed() && (few || !conn.said);
+                if busy && !moved && !goodbye {
+                    if self.slow {
+                        conn.told.turned_away.store(true, Ordering::Relaxed);
+                    }
+                    if !conn.in_line {
+                        conn.in_line = true;
+                        let sent = conn.told.burst.load(Ordering::Relaxed);
+                        self.line.push(i, sent, now);
+                    }
+                    break;
+                }
                 self.scratch.clear();
                 let before = conn.moving();
                 let away = conn.c.remote_address() != conn.at;
                 if away && before.is_none() && conn.held() {
                     break;
                 }
-                let segments = if away { 1 } else { self.segments };
+                let due = conn.told.due.load(Ordering::Relaxed) / u64::from(conn.c.current_mtu());
+                let segments = match due as usize {
+                    _ if away || moved => 1,
+                    0 => self.segments,
+                    due => due.min(self.segments),
+                };
+                let counted = moved.then(|| conn.counted());
                 match conn.c.poll_transmit(now, segments, &mut self.scratch) {
                     Some(t) => {
                         conn.sent(before, t.destination);
+                        // Not a PATH_CHALLENGE to the path before, which may
+                        // have the same address: it sets no timer.
+                        moved = counted.is_some_and(|n| n == conn.counted());
                         if !conn.may_go(t.destination, t.size) {
                             continue;
                         }
+                        conn.said |= conn.c.is_closed();
                         // The packets go out from the buffer they were
                         // built in: it is swapped for a spare one rather
                         // than copied (a GSO batch is up to 10 datagrams).
                         let spare = self.spare.pop().unwrap_or_default();
                         let mut v = std::mem::replace(&mut self.scratch, spare);
                         v.truncate(t.size);
+                        self.made += made(t.size);
                         self.sends.push(Send {
                             data: v,
                             to: t.destination,
@@ -1201,6 +1250,10 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
             (deadline, std::mem::take(&mut st.sends), done)
         };
         for s in sends {
+            if sh.st.borrow().full {
+                sh.st.borrow_mut().waiting.push_back(s);
+                continue;
+            }
             // Polled once here: a send the socket has room for completes in
             // that poll (giong sends a datagram at once when it can), which
             // spares a task per datagram batch. One that has to wait goes on
@@ -1211,7 +1264,8 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
             if send.as_mut().poll(&mut cx).is_pending() {
                 #[cfg(test)]
                 tests::SPAWNED_SENDS.with(|n| n.set(n.get() + 1));
-                giong::spawn(send);
+                sh.st.borrow_mut().full = true;
+                giong::spawn(send_waiting(sh.clone(), send));
             }
         }
         if done {
@@ -1320,28 +1374,50 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
     }
 }
 
+impl quinn_proto::TokenStore for Tokens {
+    fn insert(&self, server_name: &str, token: Bytes) {
+        Tokens::insert(self, server_name, token);
+    }
+
+    fn take(&self, server_name: &str) -> Option<Bytes> {
+        Tokens::take(self, server_name)
+    }
+}
+
+/// Ends the send that did not go at once, sends what waited behind it, then
+/// has the driver go on.
+async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
+    let full = || sh.st.borrow_mut().fill();
+    sent(first, full).await;
+    loop {
+        let next = sh.st.borrow_mut().waiting.pop_front();
+        let Some(next) = next else { break };
+        sent(send(sh.clone(), next), full).await;
+    }
+    let mut st = sh.st.borrow_mut();
+    st.full = false;
+    if !st.line.is_empty() {
+        st.mark(usize::MAX);
+    }
+}
+
 /// Sends one transmit, then gives its buffer back to the spare ones.
 async fn send(sh: Rc<Shared>, s: Send) {
     let mut options = SendOptions::new().segment_size(s.segment).ecn(s.ecn);
     if let Some(src) = s.src {
         options = options.source(src);
     }
+    #[cfg(test)]
+    crate::common::slow::room(&sh.sock, s.data.len()).await;
     let (sent, mut v) = sh.sock.send_to_with(s.data, s.to, &options).await;
-    if s.segment > 0 && s.segment < v.len() && gso_refused(&sent) {
-        // The route may refuse segmentation offload (no
-        // checksum offload on a tun, VPN or veth device). EINVAL
-        // also comes from a source address the machine no
-        // longer has, so one datagram is sent alone first: if
-        // that goes, it was the offload, and every send is one
-        // datagram from now on.
-        let options = options.segment_size(0);
-        let mut ones = v.chunks(s.segment);
-        let first = ones.next().unwrap_or_default().to_vec();
-        let (alone, _) = sh.sock.send_to_with(first, s.to, &options).await;
-        if alone.is_ok() {
-            sh.st.borrow_mut().segments = 1;
-            for one in ones {
-                let _ = sh.sock.send_to_with(one.to_vec(), s.to, &options).await;
+    if s.segment > 0 && s.segment < v.len() {
+        if let Some(refused) = Refused::of(&sent) {
+            let options = options.segment_size(0);
+            if refused
+                .one_by_one(&sh.sock, &v, s.segment, s.to, &options)
+                .await
+            {
+                sh.st.borrow_mut().segments = 1;
             }
         }
     }
@@ -1362,6 +1438,9 @@ pub(crate) fn bind(
     // GRO needs 64 KiB receive buffers; without them datagrams come one by
     // one, which is correct, only slower.
     let _ = sock.set_gro(true);
+    // No datagram is cut in two on the way (RFC 9000, 14): a probe of the
+    // path's MTU that arrived in pieces would prove nothing.
+    let _ = sock.set_dont_fragment(true);
     // Windows before 11 and Server 2022 has no ECN: QUIC works without it,
     // and its ECN validation (RFC 9000, section 13.4.2) sees that none comes.
     if let Err(e) = sock.set_recv_ecn(true) {
@@ -1398,7 +1477,7 @@ pub(crate) fn bind(
         Some((member, _)) => member.home(),
         None => Home { worker, place: 0 },
     };
-    endpoint.cid_generator(move || Box::new(route::HomeCids(home)));
+    endpoint.cid_generator(move || Box::new(route::HomeCids::new(home)));
     let ep = quinn_proto::Endpoint::new(Arc::new(endpoint), config.map(Arc::new), true, None);
     let sh = Rc::new(Shared {
         sock,
@@ -1422,6 +1501,11 @@ pub(crate) fn bind(
             early_data: server.is_some_and(|s| s.early_data),
             scratch: Vec::with_capacity(65_536),
             sends: Vec::new(),
+            made: 0,
+            full: false,
+            slow: false,
+            waiting: VecDeque::new(),
+            line: Line::default(),
             segments,
             spare: Vec::new(),
             timers: BinaryHeap::new(),
@@ -1490,7 +1574,7 @@ impl Shared {
             c.refs -= 1;
             if c.lost.is_none() {
                 c.c.close(now, 0u32.into(), Bytes::new());
-                c.closing.store(true, Ordering::Relaxed);
+                c.told.closing.store(true, Ordering::Relaxed);
             }
             st.mark(h);
         }
@@ -1529,12 +1613,12 @@ impl Shared {
     ) -> io::Result<usize> {
         let h = {
             let mut st = self.st.borrow_mut();
-            let closing = Arc::new(AtomicBool::new(false));
+            let told = Arc::<Told>::default();
             let (ch, c) =
-                Closable::building_for(&closing, || st.ep.connect(Instant::now(), cfg, to, name))
+                Closable::building_for(&told, || st.ep.connect(Instant::now(), cfg, to, name))
                     .map_err(error::connect)?;
             let early = early && c.has_0rtt();
-            let h = st.insert(ch, c, None, early, closing);
+            let h = st.insert(ch, c, None, early, told);
             if early {
                 return Ok(h);
             }
@@ -1573,6 +1657,12 @@ impl Shared {
         Ok(h)
     }
 
+    /// Batches of datagrams that wait for a full socket.
+    #[cfg(all(test, feature = "unstable-native-quic"))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.st.borrow().waiting.len()
+    }
+
     /// Connections this endpoint still holds (open, closing or draining).
     pub(crate) fn connections(&self) -> usize {
         self.st.borrow().conns.iter().flatten().count()
@@ -1580,6 +1670,12 @@ impl Shared {
 
     pub(crate) fn remote_addr(&self, h: usize) -> SocketAddr {
         self.st.borrow_mut().conn(h).at
+    }
+
+    /// STREAM frames that came on connection `h`.
+    #[cfg(all(test, feature = "unstable-native-quic"))]
+    pub(crate) fn stream_frames(&self, h: usize) -> u64 {
+        self.st.borrow_mut().conn(h).c.stats().frame_rx.stream
     }
 
     pub(crate) fn stats(&self, h: usize) -> crate::ConnectionStats {
@@ -1834,8 +1930,8 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            // The peer's stop does not end the wait for a reset, and its code
-            // is kept after the stream is over.
+            // The peer's stop does not end the wait for a reset, and one that
+            // `finish` was refused for is kept after the stream is over.
             let owed = if reset {
                 c.c.send_stream(qid(s)).stopped().map(|_| None)
             } else {
@@ -1995,7 +2091,7 @@ impl Shared {
         if c.refs == 0 && c.lost.is_none() {
             c.c.close(Instant::now(), 0u32.into(), Bytes::new());
             // Like any close, not held back by congestion control.
-            c.closing.store(true, Ordering::Relaxed);
+            c.told.closing.store(true, Ordering::Relaxed);
         }
         st.mark(h);
     }
@@ -2021,20 +2117,42 @@ impl Shared {
     }
 }
 
-thread_local! {
-    /// The flag of the connection whose call into quinn-proto is running on
-    /// this thread, for the controllers [`Closable`] builds during it.
-    static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+/// What the driver tells a connection's congestion controllers.
+#[derive(Default)]
+struct Told {
+    /// The connection is over.
+    closing: AtomicBool,
+    /// It had more to send, which waits for a full socket.
+    turned_away: AtomicBool,
+    /// What it may send now, whatever the pacer says (see [`Conn::due`]).
+    due: AtomicU64,
+    /// Told by them: the peer has everything there was to send, and the
+    /// bytes sent since it was found so last while not in line.
+    rests: AtomicBool,
+    burst: AtomicU64,
 }
 
-/// Builds quinn-proto's default congestion controller (CUBIC) behind a
-/// flag that lifts the congestion window once the connection is over.
+thread_local! {
+    /// What the connection is told whose call into quinn-proto is running
+    /// on this thread, for the controllers [`Closable`] builds during it.
+    static CURRENT: RefCell<Option<Arc<Told>>> = const { RefCell::new(None) };
+}
+
+/// Builds quinn-proto's default congestion controller (CUBIC) and tells it
+/// two things that quinn-proto does not know.
 ///
-/// quinn-proto holds a CONNECTION_CLOSE back like data when the
-/// connection still has stream data or frames to send and its window is
-/// full, and it stops the timers that would free the window: the close is
-/// then never sent and the peer waits for its idle timeout. Seen when a
-/// server closed a connection right after writing a large response.
+/// The connection is over: the congestion window is lifted. quinn-proto
+/// holds a CONNECTION_CLOSE back like data when the connection still has
+/// stream data or frames to send and its window is full, and it stops the
+/// timers that would free the window: the close is then never sent and the
+/// peer waits for its idle timeout. Seen when a server closed a connection
+/// right after writing a large response.
+///
+/// The socket is full: the window does not grow for what is acknowledged
+/// while that, and not the window, holds the connection back (RFC 9002,
+/// 7.8). quinn-proto takes a connection for limited by its window that was
+/// not asked for all it has. The window grew to all that was ever sent, and
+/// flooded the path as soon as the socket was no longer its narrowest place.
 pub(crate) struct Closable(Arc<quinn_proto::congestion::CubicConfig>);
 
 impl Closable {
@@ -2042,14 +2160,13 @@ impl Closable {
         Arc::new(Closable(Arc::default()))
     }
 
-    /// Runs a call into quinn-proto for the connection whose flag is
-    /// `closing`: every controller built during it (the first one, and the
-    /// new ones of a path change or of its revert) shares that one flag, so
-    /// that setting it covers whichever controller the connection ends with.
-    /// quinn-proto builds controllers only inside such calls, on the
-    /// endpoint's thread.
-    fn building_for<R>(closing: &Arc<AtomicBool>, call: impl FnOnce() -> R) -> R {
-        CURRENT.with(|c| *c.borrow_mut() = Some(closing.clone()));
+    /// Runs a call into quinn-proto for the connection that is told `told`:
+    /// every controller built during it (the first one, and the new ones of
+    /// a path change or of its revert) shares that, so that it reaches
+    /// whichever controller the connection ends with. quinn-proto builds
+    /// controllers only inside such calls, on the endpoint's thread.
+    fn building_for<R>(told: &Arc<Told>, call: impl FnOnce() -> R) -> R {
+        CURRENT.with(|c| *c.borrow_mut() = Some(told.clone()));
         let r = call();
         CURRENT.with(|c| *c.borrow_mut() = None);
         r
@@ -2063,24 +2180,69 @@ impl quinn_proto::congestion::ControllerFactory for Closable {
         current_mtu: u16,
     ) -> Box<dyn quinn_proto::congestion::Controller> {
         // Outside a call of `building_for` (none is known) the controller
-        // gets a flag of its own, which nothing sets.
-        let closing = CURRENT
-            .with(|c| c.borrow().clone())
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        // is told nothing.
+        let told = CURRENT.with(|c| c.borrow().clone()).unwrap_or_default();
         Box::new(ClosableController {
             inner: self.0.clone().build(now, current_mtu),
-            closing,
+            told,
+            mtu: current_mtu.into(),
+            in_flight: 0,
+            full: false,
+            filled: None,
+            sent: None,
+            held: None,
         })
     }
 }
 
 struct ClosableController {
     inner: Box<dyn quinn_proto::congestion::Controller>,
-    closing: Arc<AtomicBool>,
+    told: Arc<Told>,
+    mtu: u64,
+    /// As of the last ACK, and what was sent since.
+    in_flight: u64,
+    /// That fills the window.
+    full: bool,
+    /// When the last packet went that filled it.
+    filled: Option<Instant>,
+    /// When the last packet went, and the last one before the socket held
+    /// the connection back.
+    sent: Option<Instant>,
+    held: Option<Instant>,
+}
+
+impl ClosableController {
+    /// Nothing went since it was told, so that was after the last packet.
+    fn listen(&mut self) {
+        if self.told.turned_away.load(Ordering::Relaxed) {
+            self.told.turned_away.store(false, Ordering::Relaxed);
+            self.held = self.sent;
+        }
+    }
+
+    fn now_in_flight(&mut self, bytes: u64) {
+        self.in_flight = bytes;
+        // Three for the one that does not fit any more: an MTU probe may be
+        // in flight too, and the controller is not told of it.
+        self.full = bytes + 3 * self.mtu >= self.inner.window();
+    }
 }
 
 impl quinn_proto::congestion::Controller for ClosableController {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.listen();
+        self.sent = Some(now);
+        self.told.rests.store(false, Ordering::Relaxed);
+        let burst = self.told.burst.load(Ordering::Relaxed);
+        self.told.burst.store(burst + bytes, Ordering::Relaxed);
+        let due = self.told.due.load(Ordering::Relaxed);
+        self.told
+            .due
+            .store(due.saturating_sub(bytes), Ordering::Relaxed);
+        self.now_in_flight(self.in_flight + bytes);
+        if self.full {
+            self.filled = Some(now);
+        }
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -2092,7 +2254,12 @@ impl quinn_proto::congestion::Controller for ClosableController {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+        self.listen();
+        // The socket had no room for what came after that packet, and the
+        // window had, both while the packet was in flight and now.
+        let held = self.held >= Some(sent) && self.filled < Some(sent) && !self.full;
+        self.inner
+            .on_ack(now, sent, bytes, app_limited || held, rtt);
     }
 
     fn on_end_acks(
@@ -2102,6 +2269,9 @@ impl quinn_proto::congestion::Controller for ClosableController {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        self.now_in_flight(in_flight);
+        let rests = in_flight == 0 && app_limited;
+        self.told.rests.store(rests, Ordering::Relaxed);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -2118,14 +2288,22 @@ impl quinn_proto::congestion::Controller for ClosableController {
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu.into();
         self.inner.on_mtu_update(new_mtu);
     }
 
     fn window(&self) -> u64 {
-        if self.closing.load(Ordering::Relaxed) {
+        let window = self.inner.window();
+        // quinn-proto does not pace a window of more than 4 GiB. There has
+        // to be room in this one all the same for the batch it builds, which
+        // it tells of when that is done.
+        let due = self.told.due.load(Ordering::Relaxed);
+        let batch = due.min(GSO_SEGMENTS as u64 * self.mtu);
+        let unpaced = due >= self.mtu && self.in_flight + batch + 3 * self.mtu < window;
+        if unpaced || self.told.closing.load(Ordering::Relaxed) {
             u64::MAX / 2
         } else {
-            self.inner.window()
+            window
         }
     }
 
@@ -2136,7 +2314,8 @@ impl quinn_proto::congestion::Controller for ClosableController {
     fn clone_box(&self) -> Box<dyn quinn_proto::congestion::Controller> {
         Box::new(ClosableController {
             inner: self.inner.clone_box(),
-            closing: self.closing.clone(),
+            told: self.told.clone(),
+            ..*self
         })
     }
 
@@ -2147,18 +2326,6 @@ impl quinn_proto::congestion::Controller for ClosableController {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
     }
-}
-
-/// Whether a send failed because the route refuses `UDP_SEGMENT`: Linux
-/// answers `EIO` where the device has no checksum offload, `EINVAL` where
-/// the segments do not fit it.
-pub(crate) fn gso_refused(sent: &io::Result<usize>) -> bool {
-    #[cfg(unix)]
-    const REFUSED: [i32; 2] = [5, 22]; // EIO, EINVAL
-                                       // WSAEINVAL, and WSAEOPNOTSUPP from a route that cannot segment.
-    #[cfg(windows)]
-    const REFUSED: [i32; 2] = [10022, 10045];
-    matches!(sent, Err(e) if e.raw_os_error().is_some_and(|c| REFUSED.contains(&c)))
 }
 
 /// Where the last long-header Handshake packet of a datagram ends, when
@@ -2217,7 +2384,8 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_waker, handshake_end, Arc, Rc, Shared, SocketAddr, Waiters, Waker, ASK_AFTER};
+    use super::{handshake_end, Arc, Bytes, Ordering, Rc, Shared, SocketAddr};
+    use super::{made, ANSWERS_WAITING, MADE_AT_ONCE};
     use crate::crypto::forger::{Forger, Frames};
     use quinn_proto::crypto::rustls::QuicClientConfig;
     use std::cell::Cell;
@@ -2361,84 +2529,6 @@ mod tests {
         p
     }
 
-    #[test]
-    // Two different wakers are needed, which `Waker::noop` cannot give.
-    #[allow(clippy::manual_noop_waker)]
-    fn a_task_polled_again_is_not_added_again() {
-        struct Task;
-        impl std::task::Wake for Task {
-            fn wake(self: Arc<Self>) {}
-        }
-        let a = Waker::from(Arc::new(Task));
-        let b = Waker::from(Arc::new(Task));
-        let mut list = Waiters::default();
-        for _ in 0..100 {
-            add_waker(&mut list, &a);
-        }
-        assert_eq!(list.len(), 1);
-        add_waker(&mut list, &b);
-        add_waker(&mut list, &b);
-        assert_eq!(list.len(), 2);
-        // Many of them, in turns: the list stays within twice their number,
-        // and has all of them, the first first.
-        let tasks: Vec<_> = (0..20).map(|_| Waker::from(Arc::new(Task))).collect();
-        let mut list = Waiters::default();
-        for w in tasks.iter().cycle().take(2000) {
-            add_waker(&mut list, w);
-        }
-        assert!(list.len() <= 2 * tasks.len(), "{}", list.len());
-        for (kept, w) in list.list.iter().zip(&tasks) {
-            assert!(kept.will_wake(w));
-        }
-    }
-
-    /// What a list of [`Waiters`] keeps of tasks that are over, each of which
-    /// waited once, is bounded; those that still wait are woken for it, but
-    /// not again and again.
-    #[test]
-    fn tasks_that_are_over_do_not_pile_up() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Default)]
-        struct Task(AtomicUsize);
-        impl std::task::Wake for Task {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let mut list = Waiters::default();
-        // They wait for good, and ask again when they are woken.
-        let waiting: Vec<Arc<Task>> = (0..100).map(|_| Arc::default()).collect();
-        let mut woken = vec![0; waiting.len()];
-        let mut over = Vec::new();
-        for round in 0..10_000 {
-            for (task, was) in waiting.iter().zip(&mut woken) {
-                let is = task.0.load(Ordering::Relaxed);
-                if is > *was || round == 0 {
-                    *was = is;
-                    add_waker(&mut list, &task.clone().into());
-                }
-            }
-            let task = Arc::<Task>::default();
-            over.push(Arc::downgrade(&task));
-            add_waker(&mut list, &task.into());
-            // A hundred of them a second.
-            if round % 100 == 99 {
-                list.asked = list.asked.and_then(|at| at.checked_sub(ASK_AFTER));
-            }
-        }
-        let kept = over.iter().filter(|t| t.strong_count() > 0).count();
-        assert!(kept <= 400, "{kept} of {} tasks kept", over.len());
-        for (n, task) in waiting.iter().enumerate() {
-            let w = Waker::from(task.clone());
-            assert!(
-                list.list.iter().any(|k| k.will_wake(&w)),
-                "the {n}th is not there"
-            );
-        }
-        assert!(woken.iter().all(|&n| n <= 100), "{woken:?}");
-    }
-
     /// A server on this worker with `places`, and a client's configuration
     /// for it; the idle timeout does not end what either leaves.
     fn server_with(places: usize) -> (Rc<Shared>, crate::ClientConfig) {
@@ -2499,7 +2589,7 @@ mod tests {
             let tls = QuicClientConfig::try_from(cc.tls.clone()).unwrap();
             let tls = Forger(Arc::new(tls), frames.clone());
             let mut config = quinn_proto::ClientConfig::new(Arc::new(tls));
-            let mut transport = cc.transport.to_proto().unwrap();
+            let mut transport = cc.transport.to_proto();
             // It may send without an answer.
             let mut window = quinn_proto::congestion::CubicConfig::default();
             window.initial_window(1 << 30);
@@ -2703,6 +2793,372 @@ mod tests {
         });
     }
 
+    /// While the socket is full nothing is made but the first datagram on a
+    /// new path (see `process`) and the one that says a connection is
+    /// closed, and few answers to strangers are kept. Who has waited for it
+    /// goes before who comes now, and a turn makes no more than
+    /// [`MADE_AT_ONCE`].
+    #[test]
+    fn connections_wait_in_line_for_a_full_socket() {
+        const N: usize = 20;
+        giong::block_on(async {
+            let (sh, cc) = server_with(N);
+            let at: Vec<SocketAddr> = (0..N)
+                .map(|n| {
+                    let mut peer = Peer::new(&sh, &cc, &format!("203.0.113.66:{}", n + 1));
+                    peer.starts(&sh);
+                    for _ in 0..3 {
+                        peer.send(&sh);
+                        peer.is_answered(&sh, peer.now());
+                    }
+                    peer.from
+                })
+                .collect();
+            // Later, so that the pacer lets the window go at once.
+            let now = Instant::now() + Duration::from_secs(1);
+            let mut st = sh.st.borrow_mut();
+            let turn = |st: &mut super::State| {
+                st.process(now);
+                std::mem::take(&mut st.sends)
+            };
+            // The timers due until then.
+            turn(&mut st);
+            for h in 0..N {
+                let c = &mut st.conn(h).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 100_000]).unwrap();
+            }
+            st.full = true;
+            let told = &st.conn(N - 1).told;
+            told.burst.store(1 << 20, Ordering::Relaxed);
+            told.rests.store(false, Ordering::Relaxed);
+            st.conn(N - 2).moved = true;
+            st.mark(N - 2);
+            st.mark(N - 1);
+            let sends = turn(&mut st);
+            let sends: Vec<_> = sends.iter().map(|s| (s.to, s.segment)).collect();
+            assert_eq!(sends, [(at[N - 2], 0)]);
+
+            st.full = false;
+            (0..N - 2).for_each(|h| st.mark(h));
+            let sends = turn(&mut st);
+            let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
+            served.dedup();
+            // The first in line has sent more than the second.
+            assert_eq!(served[..2], [at[N - 2], at[N - 1]]);
+            let bytes: usize = sends.iter().map(|s| made(s.data.len())).sum();
+            let most = MADE_AT_ONCE + 20_000;
+            assert!((MADE_AT_ONCE..most).contains(&bytes), "{bytes}");
+            assert!(served.len() < N && st.wake, "{served:?}");
+            // The rest in turns that follow at once.
+            for _ in 0..N {
+                served.extend(turn(&mut st).iter().map(|s| s.to));
+            }
+            at.iter().for_each(|a| assert!(served.contains(a), "{a}"));
+            assert!(st.line.is_empty() && !st.wake);
+
+            st.full = true;
+            let c = st.conn(0);
+            c.c.close(now, 0u32.into(), Bytes::new());
+            c.told.closing.store(true, Ordering::Relaxed);
+            st.mark(0);
+            let sends: Vec<_> = turn(&mut st).iter().map(|s| s.to).collect();
+            assert_eq!(sends, [at[0]]);
+            for _ in 0..2 * ANSWERS_WAITING {
+                // Of a version there is not.
+                let mut d = [0x8a; 1200];
+                d[5] = 8;
+                d[14] = 8;
+                st.handle(now, at[0], None, 0, d[..].into(), None);
+                let answers = std::mem::take(&mut st.sends);
+                st.waiting.extend(answers);
+            }
+            assert_eq!(st.waiting.len(), ANSWERS_WAITING);
+        });
+    }
+
+    /// However many wait for a full socket, a connection that closes says
+    /// so: it may be gone when there is room.
+    #[test]
+    fn a_full_socket_keeps_no_goodbye_back() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, id) = settled(&sh, &cc);
+            let now = peer.now();
+            let mut st = sh.st.borrow_mut();
+            st.process(now);
+            st.sends.clear();
+            st.full = true;
+            let place = |n| super::Send {
+                data: Vec::new(),
+                to: SocketAddr::from(([203, 0, 113, 1], n)),
+                segment: 0,
+                ecn: 0,
+                src: None,
+            };
+            st.waiting = (1..=ANSWERS_WAITING as u16).map(place).collect();
+            drop(st);
+            sh.close_conn(0, 0, b"");
+            for told in [1, 0, 0] {
+                let mut st = sh.st.borrow_mut();
+                st.process(now);
+                let to: Vec<_> = std::mem::take(&mut st.sends).iter().map(|s| s.to).collect();
+                assert_eq!(to, vec![peer.from; told]);
+                drop(st);
+                peer.says(&sh, id, peer.from);
+            }
+        });
+    }
+
+    /// What comes for a closed connection has quinn-proto say once more that
+    /// it is closed. A peer that goes on sending while the socket is full
+    /// does not fill the memory with that.
+    #[test]
+    fn a_closed_connection_leaves_little_to_a_full_socket() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, id) = settled(&sh, &cc);
+            let now = peer.now();
+            sh.st.borrow_mut().process(now);
+            sh.close_conn(0, 0, b"");
+            let mut st = sh.st.borrow_mut();
+            st.sends.clear();
+            st.full = true;
+            let place = |n| super::Send {
+                data: Vec::new(),
+                to: SocketAddr::from(([203, 0, 113, 1], n)),
+                segment: 0,
+                ecn: 0,
+                src: None,
+            };
+            st.waiting = (3..ANSWERS_WAITING as u16).map(place).collect();
+            drop(st);
+            for _ in 0..10 {
+                peer.says(&sh, id, peer.from);
+                let mut st = sh.st.borrow_mut();
+                st.process(now);
+                let sends = std::mem::take(&mut st.sends);
+                st.waiting.extend(sends);
+            }
+            let mut st = sh.st.borrow_mut();
+            assert_eq!(st.waiting.len(), ANSWERS_WAITING);
+            // It is told once more when there is room.
+            st.waiting.clear();
+            st.full = false;
+            st.process(now);
+            let to: Vec<_> = st.sends.iter().map(|s| s.to).collect();
+            assert_eq!(to, [peer.from]);
+        });
+    }
+
+    /// A turn that has made enough says nothing about the socket. Only one
+    /// that is full holds the windows back, also of those already in line.
+    #[test]
+    fn a_long_turn_does_not_hold_a_window_back() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (peer, _) = settled(&sh, &cc);
+            let told = |st: &mut super::State| {
+                let told = &st.conn(0).told.turned_away;
+                told.swap(false, Ordering::Relaxed)
+            };
+            {
+                let mut st = sh.st.borrow_mut();
+                st.made = MADE_AT_ONCE;
+                st.process_one(0, peer.now());
+                assert!(st.conn(0).in_line && !told(&mut st));
+                st.fill();
+                assert!(told(&mut st));
+                st.process_one(0, peer.now());
+                assert!(told(&mut st));
+                // Room again: those in line go on at once, and nothing is left
+                // of the socket that was full.
+                (st.full, st.wake) = (true, false);
+            }
+            super::send_waiting(sh.clone(), std::future::ready(())).await;
+            let mut st = sh.st.borrow_mut();
+            assert!(st.wake && !st.full);
+            st.process(peer.now());
+            assert!(st.line.is_empty());
+            st.made = MADE_AT_ONCE;
+            st.process_one(0, peer.now());
+            assert!(!told(&mut st));
+        });
+    }
+
+    /// What is acknowledged grows the window if it was full, even when the
+    /// socket was too, and not when only the socket held the connection
+    /// back.
+    #[test]
+    fn a_window_that_a_full_socket_leaves_unused_does_not_grow() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let window = || sh.st.borrow_mut().conn(0).c.stats().path.cwnd;
+            let mut acknowledged = |moved: bool| {
+                // The pacer lets the window go at once.
+                let now = peer.now() + Duration::from_secs(1);
+                peer.still = Some(now);
+                sh.st.borrow_mut().conn(0).moved = moved;
+                sh.st.borrow_mut().mark(0);
+                peer.is_answered(&sh, now);
+                sh.st.borrow_mut().full = true;
+                sh.st.borrow_mut().fill();
+                sh.st.borrow_mut().mark(0);
+                peer.is_answered(&sh, now);
+                peer.still = Some(now + Duration::from_millis(30));
+                peer.c.handle_timeout(peer.now());
+                peer.send(&sh);
+                window()
+            };
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 100_000]).unwrap();
+            }
+            let before = window();
+            let grown = acknowledged(false);
+            assert!(grown > before, "{before} and {grown}");
+            // One datagram goes, and the socket is full.
+            assert_eq!(acknowledged(true), grown);
+        });
+    }
+
+    /// A flight that filled the window grows it by all that is acknowledged
+    /// of it, though the socket is full before the second ACK comes.
+    #[test]
+    fn a_full_window_grows_for_each_ack_while_the_socket_is_full() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let window = || sh.st.borrow_mut().conn(0).c.stats().path.cwnd;
+            peer.still = Some(peer.now() + Duration::from_secs(1));
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 100_000]).unwrap();
+                st.mark(0);
+                st.process(peer.now());
+                st.full = true;
+                st.fill();
+            }
+            let sends = std::mem::take(&mut sh.st.borrow_mut().sends);
+            let (before, mut acks) = (window(), 0);
+            for s in &sends {
+                let size = if s.segment > 0 {
+                    s.segment
+                } else {
+                    s.data.len()
+                };
+                for d in s.data.chunks(size) {
+                    let first = peer.c.stats().frame_tx.acks;
+                    peer.receive(&sh, d);
+                    peer.send(&sh);
+                    acks += peer.c.stats().frame_tx.acks - first;
+                    sh.st.borrow_mut().process(peer.now());
+                }
+            }
+            let sent: usize = sends.iter().map(|s| s.data.len()).sum();
+            let grown = window() - before;
+            assert!(
+                acks > 2 && grown * 10 > sent as u64 * 7,
+                "{acks}: {grown} of {sent}"
+            );
+        });
+    }
+
+    /// The time in line counts for the pacer: it would have let that much go.
+    #[test]
+    fn who_has_waited_in_line_is_not_paced_for_it() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let ms = Duration::from_millis(1);
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 2_000_000]).unwrap();
+                st.mark(0);
+            }
+            // Some round trips of 100 ms, for a window of many datagrams.
+            let path = || sh.st.borrow_mut().conn(0).c.stats().path;
+            while path().cwnd < 100_000 {
+                peer.is_answered(&sh, peer.now());
+                peer.still = Some(peer.now() + 100 * ms);
+                peer.c.handle_timeout(peer.now());
+                peer.send(&sh);
+            }
+            let path = path();
+            let mut st = sh.st.borrow_mut();
+            let mut sent = |now, full| {
+                st.full = full;
+                st.slow |= full;
+                st.mark(0);
+                st.process(now);
+                let sends = std::mem::take(&mut st.sends);
+                sends.iter().map(|s| s.data.len()).sum::<usize>()
+            };
+            let now = peer.now();
+            let burst = sent(now, false);
+            assert!(burst > 5_000 && sent(now, false) == 0, "{burst}");
+            assert_eq!(sent(now + 20 * ms, true), 0);
+            let waited = sent(now + 40 * ms, false);
+            let rate = path.cwnd as f64 * 1.25 / path.rtt.as_secs_f64();
+            let due = (rate * 0.02) as usize;
+            assert!(waited > due && waited < due + 20_000, "{waited} for {due}");
+            // And no more: the pacer is asked again.
+            assert_eq!(sent(now + 40 * ms, false), 0);
+        });
+    }
+
+    /// What a connection has sent counts until the peer has all there was, and
+    /// not less while it stands in line.
+    #[test]
+    fn a_connection_at_rest_has_sent_nothing() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let burst = || {
+                sh.st
+                    .borrow_mut()
+                    .conn(0)
+                    .told
+                    .burst
+                    .load(Ordering::Relaxed)
+            };
+            let turn = |full, write: usize| {
+                let mut st = sh.st.borrow_mut();
+                st.full = full;
+                if write > 0 {
+                    let c = &mut st.conn(0).c;
+                    let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                    c.send_stream(id).write(&vec![7; write]).unwrap();
+                    st.mark(0);
+                }
+            };
+            let acknowledges = |peer: &mut Peer| {
+                peer.still = Some(peer.now() + Duration::from_millis(30));
+                peer.c.handle_timeout(peer.now());
+                peer.send(&sh);
+                sh.st.borrow_mut().process(peer.now());
+            };
+            turn(false, 5_000);
+            peer.is_answered(&sh, peer.now());
+            turn(true, 1);
+            sh.st.borrow_mut().process(peer.now());
+            assert!(sh.st.borrow_mut().conn(0).in_line);
+            acknowledges(&mut peer);
+            assert!(burst() > 5_000, "{}", burst());
+            turn(false, 0);
+            peer.is_answered(&sh, peer.now());
+            acknowledges(&mut peer);
+            assert_eq!(burst(), 0);
+        });
+    }
+
     /// A stream that is stopped after the peer has ended it gives its place
     /// back at once: a peer that waits for it with nothing under way sends
     /// nothing that would have quinn-proto look.
@@ -2737,12 +3193,15 @@ mod tests {
 
     /// The server comes to a move late, and nothing it sends is answered.
     /// quinn-proto then has no packet of the path it is on in flight, and
-    /// the timer for one is still set, which it asserts never happens.
+    /// the timer for one is still set, which it asserts never happens. Nor
+    /// does it with a socket that is full all the time.
     #[test]
     fn a_move_leaves_no_timer_behind() {
         // The round-trip time, and with it the timers, is that of before.
         let next = "203.0.113.66:2".parse().unwrap();
-        for (back, answers, late) in (0..16).map(|n| (n & 1 > 0, n & 2 > 0, n >> 2)) {
+        for (back, answers, full, late) in
+            (0..32).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0, n >> 3))
+        {
             giong::block_on(async {
                 let (sh, cc) = server_with(4);
                 let (mut peer, id) = settled(&sh, &cc);
@@ -2766,6 +3225,7 @@ mod tests {
                 if back {
                     peer.says(&sh, id, home);
                 }
+                sh.st.borrow_mut().full = full;
                 let late = now + Duration::from_millis([1, 20, 100, 400][late]);
                 for n in 0..600 {
                     unheard(&sh, late + n * Duration::from_millis(10), [home]);
@@ -3758,22 +4218,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_segmentation_offload_is_told_from_other_errors() {
-        use std::io::{Error, ErrorKind};
-        #[cfg(unix)]
-        let (refused, other) = ([5, 22], 11);
-        // WSAEINVAL and WSAEOPNOTSUPP; WSAEWOULDBLOCK is something else.
-        #[cfg(windows)]
-        let (refused, other) = ([10022, 10045], 10035);
-        for code in refused {
-            assert!(super::gso_refused(&Err(Error::from_raw_os_error(code))));
-        }
-        assert!(!super::gso_refused(&Err(Error::from_raw_os_error(other))));
-        assert!(!super::gso_refused(&Err(Error::from(ErrorKind::Other))));
-        assert!(!super::gso_refused(&Ok(1200)));
-    }
-
-    #[test]
     fn the_boundary_after_a_handshake_packet_is_found() {
         let mut d = long(0, 30);
         d.extend(long(2, 50));
@@ -3792,5 +4236,92 @@ mod tests {
         other[4] = 2;
         assert_eq!(handshake_end(&other), None);
         assert_eq!(handshake_end(&[]), None);
+    }
+
+    #[cfg(feature = "unstable-native-quic")]
+    mod strangers {
+        use super::super::*;
+        use crate::native::conn::tests::strangers::{self, Sent};
+
+        impl strangers::Server for Rc<Shared> {
+            fn hears(&self, now: Instant, from: SocketAddr, data: &[u8]) -> Sent {
+                let mut st = self.st.borrow_mut();
+                st.handle(now, from, None, 0, data.into(), None);
+                goes_out(&mut st)
+            }
+
+            fn turns(&self, now: Instant) -> (Sent, Option<Instant>) {
+                let mut st = self.st.borrow_mut();
+                let next = st.process(now);
+                let some = st.conns.iter().any(Option::is_some);
+                (goes_out(&mut st), next.filter(|_| some))
+            }
+
+            fn takes(&self, write: usize) -> Option<usize> {
+                let h = strangers::at_once(self.accept())??;
+                let mut st = self.st.borrow_mut();
+                let c = &mut st.conn(h).c;
+                if let Some(id) = c.streams().open(Dir::Uni).filter(|_| write > 0) {
+                    let _ = c.send_stream(id).write(&vec![3; write]);
+                }
+                st.mark(h);
+                Some(h)
+            }
+
+            fn drops(&self, now: Instant, h: usize) {
+                let mut st = self.st.borrow_mut();
+                let c = st.conn(h);
+                c.refs -= 1;
+                if c.lost.is_none() {
+                    c.c.close(now, 0u32.into(), Bytes::new());
+                    c.told.closing.store(true, Ordering::Relaxed);
+                }
+                st.mark(h);
+            }
+
+            fn holds(&self) -> [usize; 2] {
+                let st = self.st.borrow();
+                [st.unaccepted.len(), st.conns.iter().flatten().count()]
+            }
+
+            fn late(&self, now: Instant) -> Option<(Instant, String)> {
+                let mut st = self.st.borrow_mut();
+                let conns = st.conns.iter_mut().flatten();
+                let due = conns.filter_map(|c| Some((c.c.poll_timeout()?, &c.c)));
+                let first = due.min_by_key(|&(at, _)| at)?;
+                (first.0 <= now).then(|| (first.0, format!("{:?}", first.1)))
+            }
+
+            fn audit(&self) -> Result<(), String> {
+                let st = self.st.borrow();
+                // One that has drained may have handles still.
+                let held = st.conns.iter().flatten();
+                let held = held.filter(|c| !c.c.is_drained());
+                let known = st.ep.open_connections();
+                match held.count() {
+                    held if held == known => Ok(()),
+                    held => Err(format!("{known} connections, {held} held")),
+                }
+            }
+        }
+
+        fn goes_out(st: &mut State) -> Sent {
+            let mut out = Vec::new();
+            for s in std::mem::take(&mut st.sends) {
+                let size = if s.segment > 0 { s.segment } else { 1 << 16 };
+                out.extend(s.data.chunks(size).map(|d| (s.to, d.to_vec())));
+            }
+            out
+        }
+
+        /// As in `drive.rs`.
+        #[test]
+        fn strangers_get_no_more_than_they_should() {
+            strangers::play(true, |sc| {
+                let sh = bind("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+                sh.st.borrow_mut().places = strangers::PLACES;
+                sh
+            });
+        }
     }
 }

@@ -1,8 +1,8 @@
 # giong-quic: design and status
 
-Prototype on the `feat/quic-prototype` branch. Nothing here lands on `main`
-before `v1.0.0` (0.5 to 1.0 adds no features). Plan: sections 4, 5 (1.3
-HTTP/3) and 11-13 of the 1.1-1.4 plan.
+Sections 1 to 5 were written as the prototype was built (branch
+`feat/quic-prototype`, before 1.0) and as its milestones were done. Section 6
+is where Gióng's own engine stands against the default one, quinn-proto.
 
 ## 1. What the decision benchmark says (cloud, November 2026)
 
@@ -93,7 +93,7 @@ win and GSO/GRO either way.
 The public API (`Endpoint`, `Connection`, `SendStream`, `RecvStream`,
 `ServerConfig`, `ClientConfig`, `TransportConfig`) names no quinn-proto
 type; configuration takes rustls configs directly; errors are giong error
-codes `GIONG-E3601`..`E3604`. `src/proto.rs` is the only file that knows
+codes `GIONG-E3601`..`E3605`. `src/proto.rs` is the only file that knows
 quinn-proto. The native engine will implement the same internal surface
 (`bind`, `accept`, `connect`, `stream`, `read`, `write`, `finish`, `stop`,
 `close`) and replace it by a cargo feature first, then by default once it
@@ -115,8 +115,10 @@ at a pinned upstream commit (`scripts/interop/quic-interop-runner.md`). The clou
 IPv6, which the runner's network simulator needs (quinn's own image fails
 there too), so it runs in the `QUIC interop` workflow, by hand or on a pull
 request that changes the endpoint. Two settings only the runner needs come
-from the environment, native engine only: `GIONG_QUIC_RETRY=always` and
-`GIONG_QUIC_KEY_UPDATE_AFTER=<packets>`. Outside Docker the endpoint passes
+from the environment, on the native engine and only in a build with
+`--cfg giong_quic_interop`, which `run.sh` makes: `GIONG_QUIC_RETRY=always`
+and `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>`. Other builds do not read them.
+Outside Docker the endpoint passes
 handshake, transfer, retry, resumption, zerortt, http3, multiconnect,
 chacha20 and keyupdate against itself on both engines; it does not take v2
 or connectionmigration (no preferred address yet).
@@ -210,13 +212,16 @@ Done on the branch:
     the application's stream calls. Its first minute found a panic on a
     late frame for a stream already dropped, now fixed.
 - Native, milestone 3 (loss recovery and congestion control, RFC 9002):
-  - `native::recovery`: the RTT estimate, the packet and time thresholds,
-    the probe timeout with backoff (capped), persistent congestion,
-    CUBIC (RFC 9438, the default) and NewReno, and a token-bucket pacer
-    (5/4 of window / smoothed RTT, bursts of ten datagrams).
+  - `native::recovery`: the RTT estimate, the packet and time thresholds
+    (which rise on a path that reorders, section 6), the probe timeout with
+    backoff (capped), persistent congestion, CUBIC (RFC 9438, the default)
+    and NewReno, and a token-bucket pacer (5/4 of window / smoothed RTT, in
+    bursts of what that is in 2 ms, 10 datagrams at least and 256 at most).
   - In `native::conn`: lost CRYPTO, STREAM and control frames go again
-    with current values; up to two probes per PTO, resending the oldest
-    data in flight or a PING; the client's anti-deadlock probe; a full
+    with current values; two probes per PTO with new data, or else what the
+    oldest packets in flight carry, or a PING, and the first leaves out a
+    packet number, which draws its ACK at once; the client's anti-deadlock
+    probe; a full
     window or the pacer lets only ACKs out; a closing endpoint answers
     each datagram with another CONNECTION_CLOSE; draining lasts three PTOs
     and the idle timeout is at least three.
@@ -224,13 +229,16 @@ Done on the branch:
     PING probes from 1,200 bytes up to `Config::max_mtu` (1,452) and the
     peer's max_udp_payload_size; the first probe tries the ceiling, the
     rest bisect; a size lost three times lowers the ceiling; lost probes
-    are not congestion.
+    are not congestion. Three losses of large datagrams, with only smaller
+    ones acknowledged in between, are a black hole: back to 1,200 bytes
+    for a minute.
   - ECN (RFC 9000 13.4, RFC 9002 7.1): received codepoints are counted
     per space and reported in ACK frames (a CE mark is acknowledged at
-    once); once the handshake is confirmed the first ten datagrams go out
-    ECT(0), and marking goes on only if the peer's counts add up to the
-    marked packets it acknowledges (no counts, ECT(1), counts that drop or
-    exceed what was sent, or every marked packet lost turn it off); a CE
+    once); from the first packet on, ten ack-eliciting datagrams go out
+    ECT(0), fewer if a probe timeout comes first, and marking goes on only
+    if the peer's counts add up to the marked packets it acknowledges (no
+    counts, ECT(1), counts that drop or exceed what was sent, or every
+    marked packet lost turn it off); a CE
     count that rises is a congestion event. `Connection::handle_ecn` and
     `poll_transmit_ecn` carry the codepoints, `Config::ecn` turns it off.
   - Checked: lossy in-memory paths (one datagram in ten lost, bursts of
@@ -336,7 +344,7 @@ Done on the branch:
   - Connection IDs (RFC 9000, 5.1): `cids_wanted` and `add_cid` issue
     spare IDs (NEW_CONNECTION_ID, up to the peer's
     `active_connection_id_limit` or 8); packets to any of them are ours;
-    the peer's are kept up to `Config::active_cid_limit` (4), and a raised
+    the peer's are kept up to `Config::active_cid_limit` (5), and a raised
     retire_prior_to moves us to its lowest remaining ID and retires the
     rest (RETIRE_CONNECTION_ID); a peer retiring ours gives
     `Event::CidRetired` for the endpoint to forget it. Sequence numbers
@@ -352,20 +360,24 @@ Done on the branch:
     endpoint forgot our client, by quinn-proto's client taking our
     server's reset, and by the `conn` fuzz target forging resets with
     the ends' key.
-  - Path validation and migration (RFC 9000, 8.2 and 9): datagrams come
-    in with `handle_from` (the sender's address) and go out with
-    `poll_transmit_to` (`Transmit::to`). A server follows its client to a
-    new address when a packet from there is the newest yet and carries
-    more than probing frames: it moves to a fresh ID of the client's,
-    keeps congestion control and RTT when only the port changed (a NAT
-    rebinding) and starts both afresh otherwise, holds to three times
-    what it received there until a padded PATH_CHALLENGE is answered,
-    and goes back to the last validated path if none is (three PTOs, at
-    least 2 s). Probes from elsewhere are answered there and move
-    nothing; clients drop datagrams from anywhere but the server, and no
-    one moves before the handshake is confirmed. A client whose socket
-    moved calls `migrate` (a new server ID, fresh congestion control, a
-    PATH_CHALLENGE), unless the server sent disable_active_migration.
+  - Path validation and migration (RFC 9000, 8.2 and 9): datagrams come in with
+    `handle_from` (the sender's address) and go out with `poll_transmit_to`
+    (`Transmit::to`). A server follows its client to a new address when a
+    packet from there is the newest yet and carries more than probing frames:
+    it moves to a fresh ID of the client's, keeps congestion control and RTT
+    when only the port changed (a NAT rebinding) and starts both afresh
+    otherwise, holds to three times what it received there until a padded
+    PATH_CHALLENGE is answered, and goes back to the last validated path if
+    none is (three PTOs, at least 3 s). It follows 64 moves in a row without
+    an ACK of anything sent since the last one, and no more until such an ACK
+    comes: every path has a window of its own, and what went out on the ones
+    before is remembered until something newer is acknowledged. A client from
+    elsewhere is not followed to a loopback address (21.5.6). Probes from
+    elsewhere are answered there and move nothing; clients drop datagrams from
+    anywhere but the server, and no one moves before the handshake is
+    confirmed. A client whose socket moved calls `migrate` (a new server ID,
+    fresh congestion control, a PATH_CHALLENGE), unless the server sent
+    disable_active_migration.
     Checked in memory (rebinding mid-transfer, a client moving, probes
     from elsewhere, an attacker's forwarded copy that fails validation),
     against quinn-proto both ways (our client moving under a quinn
@@ -385,14 +397,20 @@ Done on the branch:
     quinn-proto's do through `route::HomeCids`), and a client's
     Initial is routed by the ID it chose until the handshake ends. A
     first Initial of 1,200 bytes or more makes a connection, draws a
-    Retry once `retry_above` connections wait to be accepted, or a
-    CONNECTION_REFUSED past `max_unaccepted` or once the endpoint is
-    closed (the quinn-proto engine's bounds, 64 and 1,024). An unknown
+    Retry once `retry_above` connections wait to be accepted, and past
+    `max_unaccepted` takes the place of one that gives way
+    (`native/waiting.rs`) or draws a CONNECTION_REFUSED, as it does once
+    the endpoint is closed (the quinn-proto engine's bounds, 64 and
+    1,024). An unknown
     version draws a version negotiation; a short packet for an ID laid
     out as ours that is no longer known draws a stateless reset one byte
     smaller than it, at most one per 20 ms; one that ends in the reset
-    token of a connection's peer goes to that connection first (a map
-    by token, not a look at every connection). Spare IDs are issued as
+    token of a connection's peer, and comes from the last address that
+    peer has proven, goes to that connection first (a map by token, not a
+    look at every connection). The address matters because the peer picks
+    the token: one of zeros would otherwise catch every datagram that is
+    filled up with them. Proven, because anyone can put any address on a
+    packet. Spare IDs are issued as
     each connection takes them and stop being routed when the peer
     retires them. Checked in memory (a connection, Retry, refusal,
     version negotiation, a forgotten connection reset, a client moving
@@ -442,10 +460,482 @@ h3spec found three things, fixed:
     handshake that had failed could complete on the next packet. It now
     only answers with its CONNECTION_CLOSE again (RFC 9000, 10.2.1).
 
-Next, in order: the interop runner against quiche, ngtcp2 and msquic and
-the benchmarks against quinn-proto over real sockets (milestone 6); then
-the native engine as the default, and the eBPF steering measurement.
+The interop runner against quiche, ngtcp2 and msquic: `interop/RESULTS.md`.
+Not started: the eBPF steering measurement.
 
-Not decided: giong-quic's MSRV. quinn-proto 0.11.19 needs Rust 1.85
-(giong's libraries: 1.80); either pin an older quinn-proto for the fallback
-or give giong-quic its own MSRV.
+## 6. The native engine against the default one (December 2026)
+
+Both engines were read side by side against the RFCs, area by area, and run
+through the same tests, the same simulated paths and the same loopback
+benchmark. Each difference that was a fault got a test that failed first,
+then its fix. By area, what the native engine did wrong or slowly:
+
+- **Speed.** An ACK cost a pass over everything in flight, and a frame a
+  search through the stream's writes from the start: at 1 Gbit/s and 100 ms
+  the sender spent most of its time there. Received data was copied twice.
+- **Small requests.** A stream was looked up some twenty times for a request
+  of one packet, in a B-tree by the engine and in a SipHash map by the
+  driver; it is a hash map with a one-multiply hasher now, asked less often.
+  A connection's ID, its state and its next timeout cost as much for every
+  datagram, and are looked at once a turn. A server of 100-byte requests, 128
+  at a time over 8 connections, took 15,500 instructions for one in user
+  space and takes 11,000 (quinn-proto 14,400; callgrind, `bench/quic`).
+- **Recovery and congestion control** (RFC 9002, 9438). Slow start ran on
+  until it had lost up to a window of packets (HyStart++, RFC 9406, ends it
+  when the round trip grows). The window grew in units of 1,200 bytes
+  whatever datagrams the path carries, went on along the CUBIC curve while
+  idle, and could be overrun by one datagram. The pacer lost a tick to every
+  timer that fired late. A path that began to drop large datagrams stopped
+  the connection for good (black hole detection, RFC 8899, 4.3). After more
+  than 1,024 gaps, which a loss burst from 100 Mbit/s and 100 ms up can
+  leave, the connection was closed: past the bound it now takes the packet
+  for lost, and whole packets do not count against it. A peer that
+  acknowledges what was never sent to it is found out by skipped packet
+  numbers (RFC 9000, 21.4). The slower growth HyStart++ falls back to
+  outlived the first slow start, so one after persistent congestion took
+  three times the round trips (RFC 9406, 4.3). An MTU probe carried the ACK
+  that was due, and took it along where the path dropped the probe.
+  Losses of one flight declared one by one passed for a black hole, and the
+  datagrams of a path with 5% loss were small for a minute; one lost probe
+  of the largest size kept them 15 bytes short of it for good. What was lost
+  waited, after a reduction, until a third of a window was acknowledged: one
+  packet goes at once now, except into a queue that just overflowed. What
+  was sent in the instant of the reduction counted as sent before it (RFC
+  9002, 7.3.2; its pseudocode in B.5 has it so). The Reno-friendly window
+  grew slower for the part of a datagram a small window cannot send. An ACK
+  waited 25 ms for a second packet that a sender with a small window did not
+  have: 1 ms after a hole in the data of a stream. One in the packet numbers
+  is no sign of a loss, as senders leave numbers out on purpose.
+  At 10% loss and more the engine lost time in four places. A probe timeout
+  sent old data again although new data waited (6.2.4 asks for new data). A
+  lone probe waited for the peer's delayed acknowledgement; it now skips a
+  packet number, which draws one at once (RFC 9000, 13.2.1). The second probe
+  was a PING where one packet was in flight. And a flight that had filled the
+  window did not make it grow once the data had ended (7.8). Apart from
+  speed, CUBIC's curve went on through a pause behind a full window; it
+  stands still now from the moment the data ends until the window or the
+  pacer holds data back again (RFC 9438, 5.8).
+- **Paths that reorder** (RFC 9002, 6.1; RFC 9438, 4.9.2). Three packets
+  acknowledged ahead of another made it lost and the window smaller, and the
+  ACK that came for it a moment later was passed over: with 1% of the packets
+  overtaken by 1 to 20 later ones, and none lost, 100 Mbit/s and 50 ms gave
+  3.6 Mbit/s. quinn-proto 0.11.19 has the same fault, still there (3.3). A
+  late ACK now makes the path more patient by a step: a packet is given up
+  after 12, 48 and then 192 later ones instead of 3, or after 5/4 and then 3/2
+  round trips instead of 9/8 (`recovery::Reordering`). Once every packet
+  declared lost since the last reduction is acknowledged, within a probe
+  timeout of it, the controller is what it was before: 81.0 Mbit/s, of 81.3
+  without reordering. One packet that stays lost, a CE mark, persistent
+  congestion or another path makes the reduction final. An ACK does not prove
+  that the packet came: a peer can acknowledge what was lost once its data
+  came again, and a hole in the stream tells it such a packet from a number
+  left out. With an undo each time, such a peer took 66 to 75% of a link
+  shared with quinn-proto. So a reduction is taken back only along with a
+  step, three times on a path, also if the peer goes elsewhere and returns.
+  What is left to it is that its losses are found a little later: 56 to 59%.
+  Reordering by more than 192 packets or half a round trip still costs most
+  of the rate. The receiver put a late packet in front of the data that
+  waited byte by byte, 26,000 instructions each; it copies slices now.
+- **Streams.** A stream that was reset kept what it had queued; writers
+  waiting for room did not hear of room a reset made; a stream closed by a
+  FIN of its own kept its credit; streams opened and reset before the
+  application took them, empty ones too, did not count against the limit
+  (the QUIC form of Rapid Reset, CVE-2023-44487). A STOP_SENDING for a
+  stream the peer had acknowledged in full, or acknowledged behind it in the
+  same packet, turned it into a reset one. One stream with much to write
+  took all the room in the send buffer each time, and the others waited
+  until it was done: whoever waits longest goes first now. A DATAGRAM larger
+  than the path had come to carry held up those behind it.
+- **Paths** (RFC 9000, 8 and 9). ACKs and losses of the old path moved the
+  new one's window; the amplification limit missed MTU probes and closes
+  and, where it held something due, left a deadline in the past; the path a
+  peer seemed to leave was not challenged; the application was shown an
+  address not validated yet. A client whose packets came from two addresses
+  in turn got a fresh window at each change, which is no congestion control
+  at all: each path keeps its own window, pacing and packets in flight, and
+  its MTU search, for when it is back. The answer to a challenge in the
+  packet that moved the path came on top of the three times that address
+  may be sent. A path was challenged with the same eight bytes again and
+  again, tens of times a second and hundreds of times on a short path, and
+  one validated by a challenge below 1,200 bytes was not tried with a full
+  one (8.2.1, 8.2.3), and could be the one to fall back to. Challenges
+  double their distance, so few of them go, and a good new path under loss
+  was given up for want of room: what the server sent used up the three times
+  that address may have. Room for three short challenges is kept now, and a
+  path given up is asked again while the old one is silent. Of 400 downloads
+  whose client moves to a new network at 30% loss each way, 55 were given up
+  instead of 160 at 40 kB and 69 instead of 201 at 400 kB; at 10%, 4 instead
+  of 69 and 3 instead of 72. At 40 kB 130 of the 400 still end at 30% (267
+  before): for 106 of them nothing from the new address ever reached the
+  server. The answer to a challenge waited behind a
+  congestion window full of lost packets for the next probe, by then tens of
+  seconds away: the path failed validation until it came. A client's probe
+  was answered to the connection ID of the path in use, which links the two,
+  and probes from two addresses to one ID (9.5).
+- **Handshake.** Early data went a round trip late behind a ClientHello of
+  two datagrams, and was not sent again after a Retry; client datagrams
+  could be shorter than 1,200 bytes; the previous key was dropped too early
+  after a key update; an idle timeout of zero was over at once, and without
+  one a keep-alive to a peer that is gone was sent, and remembered, for as
+  long as the connection stood; new CRYPTO
+  data was taken at a level already left (RFC 9001, 4.1.3), a message in
+  clear text among it that came before the ServerHello. A Finished
+  behind a CONNECTION_CLOSE in one datagram brought the connection back,
+  with nobody to end it. Packets of version 2 were taken on a version 1
+  connection.
+- **What goes on the wire** (RFC 9000, 10.3, 17 and 19; RFC 9287). The QUIC
+  bit was never clear for a peer that greases it, the spin bit always was; a
+  PING was too short for a stateless reset to answer it; CONNECTION_CLOSE
+  did not name the frame that broke a stream rule. A stateless reset with a
+  long header, or of a server without connection IDs, went unnoticed.
+- **Endpoint and driver.** One damaged first Initial kept a client out until
+  the idle timeout; noise filled the places of clients that wait; early data
+  behind the Finished, and a late copy of the first Initial, went astray;
+  forged source addresses, and copies sent to another address of the
+  server, changed the address answers go out from. A closed connection was
+  kept for as long as its peer went on sending. A client that kept its
+  handshake going without finishing it kept its place, and 1,024 of them
+  kept everyone else out: a handshake has 30 seconds now, whatever comes,
+  and when no place is free the network that holds the most gives one up,
+  or a handshake older than three (`native/waiting.rs`, the rule of both
+  engines).
+- **Moving a server between the engines.** Tickets outlive the process, and
+  quinn's client remembers the server's limits with them: ours offered to
+  keep 4 connection IDs where quinn-proto offers 5, and a quinn client with
+  early data failed its connection over it (RFC 9000, 7.4.1). It is 5 now,
+  and `native/interop.rs` checks a ticket from one engine on the other.
+  A server that restarts on the other engine with the same
+  `stateless_reset_key`, either way round, ends the connections from before
+  at once. The tickets and address tokens of the server before are of no
+  use to it, as after any restart (each makes keys of its own): it refuses
+  the early data, passes over the token and completes the handshake
+  (`tests/switch.rs`).
+- **Setting up a connection** cost more than it had to: the padding of every
+  datagram was read a byte at a time, the keys of the next key phase were made
+  with the first (`conn::NEXT_KEYS_AT` now waits until a connection lasts),
+  CRYPTO data was copied in and out of the reassembly buffer, each connection
+  ID was a system call, and a client kept what it had sent in its handshake.
+  A full handshake takes 22% (client) and 38% (server) fewer instructions
+  than on quinn-proto; more than 95% of what is left is rustls and
+  cryptography. The next phase's keys are put off, not saved: a connection
+  that lasts holds them as before
+  ([measured](../bench/results/quic/native-engine-2026-12/README.md#setting-up-a-connection)).
+- **After a transfer** a connection stayed as large as its busiest moment:
+  94 kB for a client and 84 kB for a server after 1 MB each way (quinn-proto
+  35 and 34), and 2.7 MB for both ends of a stream left open after a megabyte
+  in 50-byte writes. The room goes back at the end of the turn a burst is
+  over in (`shed!`): 16 and 11 kB are left, and the driver frees send buffers
+  nobody used for a second. Under way, a sender holds 64 kB beside the data at
+  100 Mbit/s and 50 ms (quinn-proto 80), a receiver 2.3 kB (41).
+- **Full datagrams are all of one size.** They went 11 bytes short of the
+  MTU, and a lost piece that had travelled with an ACK left a few bytes more
+  when it went again without one. Such a datagram, a little smaller than those
+  a full queue dropped, told the MTU search of a black hole, and a two-way
+  transfer went on in 1,200-byte datagrams for a minute. The STREAM header is
+  measured now, and a packet that streams fill is padded over the bytes no
+  frame fits in. The search must stay strict: one that took a datagram a few
+  bytes smaller as a sign against a black hole left a stream standing still
+  for good on a path narrower by eight bytes, where the application's own
+  datagrams just fitted.
+- **What a peer with a connection of its own could do.** It picked a
+  stateless reset token that swallowed other clients' first packets; had
+  twelve times what it sent go to an address not validated, when its early
+  data came late in several packets of one datagram; had what it was sent
+  remembered without a bound by changing its address with every packet and
+  acknowledging nothing, or only what is not remembered; and a handshake not finished held up to 256 KiB of
+  1-RTT packets that came too early. Each has a test and a row in
+  [docs/ATTACKS.md](../docs/ATTACKS.md).
+
+**Sentence by sentence.** RFC 9001, 9002, 9221 and 9368 were then gone
+through for what binds an endpoint, and what no test held got one where it
+shows without sockets (`native/conn/tests/rfc.rs`). That found:
+
+- **A handshake that never ended.** A server answers early data before the
+  client can read the answer, and the answer fills the window. Handshake
+  data found lost then waited for room in it, with no timer to say when: 5
+  of 1,000 simulated handshakes at 10% loss, with 10,000 bytes to send, sat
+  until the idle timeout. It arms the probe timeout now, which needs no room.
+  quinn-proto 0.11.19 has a fault with the same outcome, still there: with it
+  on both ends 12 of 2,000 such connections at 10% loss were given up. It
+  takes a server that accepts early data, which is off unless asked for.
+- **Probe timeouts** bring what the next packet number space has in flight
+  along (RFC 9002, 6.2.4): 2,000 requests through 30% loss took 474 ms on
+  average instead of 577, and 4 s instead of 6 at the 99th percentile.
+  It is not better everywhere: of 10,000 full handshakes with a small
+  certificate at 20% loss the mean fell from 1,210 to 1,157 ms and the 99th
+  percentile rose from 4.8 to 5.4 s, since the probes are fuller and fewer.
+- **Persistent congestion** was not seen where the endpoint also sent ACKs,
+  left out a packet number or lost an MTU probe meanwhile.
+- **Keys.** A key update below a packet of the old phase was followed; a
+  forged packet with an old number in the other phase was dropped without
+  being opened, which shows in the time it takes (RFC 9001, 9.5); the
+  CONNECTION_CLOSE of a used up key went past its limit.
+- **Versions.** The parser reads version 2, for the endpoint to answer, and
+  a connection took version 2 packets sealed with the version 1 keys. The
+  version a peer says it chose was not compared with the one in use.
+- **Copies.** A packet with stream data past the limit on gaps was handled
+  without a note of its number, so each copy delivered its datagram again.
+- **The rest.** HANDSHAKE_DONE went out behind the first MTU probe; two TLS
+  messages QUIC forbids closed with an alert instead of PROTOCOL_VIOLATION;
+  a `max_datagram_frame_size` of 0 was taken for a limit; an ACK of early
+  data the server had refused went by.
+
+Left as they are: a ticket whose `max_early_data_size` is 0 is accepted
+(RFC 9001, 4.6.1), since rustls 0.23.46 lets it through and 0.23.48 does
+not; a burst of the pacer may be longer than the initial window (RFC 9002,
+7.7, a SHOULD), since a millisecond at 1 Gbit/s is ten times that window;
+the initial window stays at 12,000 bytes when larger datagrams are found
+(RFC 9002, 7.2); and the read key before the last goes with the first packet
+after three probe timeouts, not by a timer (RFC 9001, 6.5), which would wake
+idle connections for a key no later one derives from.
+
+Both engines had these, fixed in both: several tasks waiting in `accept`
+(one was woken), many polls that waited piling up wakers, a GSO batch
+refused for its size, datagrams that could be fragmented on the way, and what
+the drivers did when the socket was full, which is most of the time where the
+interface is slower than the server: each batch waited for room in a task of
+its own and later ones passed it, which looked like loss, and the windows of
+all connections went into that queue. The batches wait in order now, a
+connection builds nothing while there are any, and those that have more stand
+in line. First in it is the one that has sent least since the peer last had
+everything, in classes from 64 KiB to 16 MiB, each four times the one before;
+those of a class take turns, and every fourth place is for whoever has waited
+longest. In turn alone, an answer of 1 MB beside 20 downloads got a 21st of
+the link and took 4.6 s. The windows do not grow meanwhile, but for what was in
+flight while they were full (RFC 9002, 7.8): the false losses had kept them
+small. And the time in line counts for the pacer, or a connection would get no
+further than one burst each time there is room. quinn-proto knows none of
+that. It takes a connection that was not asked for all it has for limited by
+its window, so the controller around its CUBIC is told, and gives it a window
+too large to be paced for as many datagrams as the pacer would have let go.
+On an interface of 50 Mbit/s that lost nothing, 20 downloads had 1,700 to 2,100
+packets declared lost, a request of 100 bytes beside them took up to 3.3 s, and
+a new client up to 12 s to connect; none, 0.06 s and 0.05 s now. An answer of
+1 MB beside them, with 100 ms on the way, took 0.9 to 4.3 s and takes 1.1 s.
+Beside 3 downloads it took 0.8 s and takes 1.1 s, too: the false losses had
+kept those at 37 MB in 12 s, they get 62 MB now, and what the socket holds adds
+35 ms to each round trip (`bench/results/quic/native-engine-2026-12`).
+`idle_timeout(0)` was a fault of each in its own way: the default engine's
+server answered nobody, the native one ended every connection at once.
+`SendStream::acknowledged` after a reset failed on the default engine with
+the peer's code if the peer had stopped the stream and the acknowledgement
+was not there yet. A server whose limits went down while its TLS session
+store lived on took early data all the same, and the client closed the
+connection (RFC 9000, 7.4.1): sessions are kept with the limits they were
+made under, and one from higher limits is not found, so that client does a
+full handshake. A token of the server's that leaves no room for the handshake
+in the client's Initial packets, from a Retry or kept from a NEW_TOKEN frame,
+was a fault of each in its own way too: `connect` never returned on the
+default engine and ran to its timeout on the native one. It fails at once
+with the reason now, and a token of more than 512 bytes is not kept. The
+native engine counts the room beside the longest connection ID there is, as
+the server may change its own after the Retry: it takes a Retry token of up
+to 1,125 bytes.
+
+**What RFC 9000 requires**, sentence by sentence, with the function that does
+it and its tests, is in [docs/rfc9000.md](docs/rfc9000.md), what is not met,
+or in part, first.
+
+**How the two are held together.** `tests/parity.rs` is the behaviour users
+see, the same on both. CI runs giong-quic's integration tests, giong-http's
+HTTP/3 tests and attacks, h3spec and `scripts/h3-interop.sh` on each engine
+(`native_quic` in `scripts/check.sh`, and `ci.yml`). The `conn` fuzz target
+also checks that no deadline stays in the past once it was served, and that
+the server never sends an address it has not validated more than three times
+what came from it.
+
+Mutation testing (December 2026, on the engine as it was before the work on
+heavy loss, reordering and memory was merged): 800 changes of one spot each in
+`src/native`, all in one binary and chosen at run time. The unit tests, 45 of
+them new or extended for this, notice 589; 211 go unnoticed. Two of those were
+in lines that did nothing and are gone; the others are equivalent, in lines
+that only save time or memory, or without a test, and most have not been
+sorted into these three. Of the 209, 66 were also run against the slow
+simulations, which noticed none. No change showed a fault in the engine. Three
+older tests could not fail for what they claimed and were repaired.
+
+`src/native/conn/tests/hostile.rs` plays a client that was let in and sends
+what it likes from its own addresses and from others', and counts for each
+address what came from it and what went there until it answered.
+
+`src/native/conn/tests/strangers.rs` plays with the driver of either engine
+as clients it does not know yet do, many at once: honest ones, and hostile
+ones that send first packets of any size, cut, damaged, late, twice and from
+others' addresses, versions nobody speaks, packets for no connection, early
+data and tokens again and again, and stop anywhere. It counts for each address
+as well, and checks the timers, the places, the heap, that the honest clients
+get in, and that nothing is left once all are gone.
+
+`src/native/torture.rs` plays whole hosts against each other, each on either
+engine: endpoints with several connections, applications that act at random
+and a network that loses, copies, damages, cuts, delays and reroutes, on
+virtual time and from a seed. After every step the engine's books, every
+byte and every end of a stream are checked; then the network turns good and
+everything has to end. A failure names its seed, which does the same again;
+`GIONG_TORTURE_RUNS=20000` runs more than the few seeds of the test.
+It knows these faults of quinn-proto 0.11.19 and steps around them: a server
+whose data before the end of the handshake fills the congestion window and is
+all lost falls silent for good, HANDSHAKE_DONE unsent; so does one whose
+client's address changes while what it sent on the old path fills the window;
+the end of an empty stream sent as early data is not sent again after a Retry;
+a connection closed by its first datagram has no idle timeout; after
+a key update of its own it may start another before the peer has followed, if
+the peer updates at the same moment (it is only told to where the peer has); a
+server ends a handshake for a Retry, which nothing protects, so that one
+changed bit in a Handshake packet is enough; and a server gives a client's new
+port three probe timeouts of the old path to prove itself, which starts over
+for ever where the round trip takes longer; and a RESET_STREAM that comes twice
+has the bytes that never came counted twice, so that with the window used up
+the peer is told of a FLOW_CONTROL_ERROR it did not make.
+
+`GIONG_TORTURE_HARD=1` plays a harder game with each seed: windows of a few
+hundred bytes, streams that pause before their end or are left unread while the
+others have to go on, one direction silent for seconds, clocks that stand
+still, clients that move back and forth, new keys all the time. On the good
+network at its end no connection may be silent for longer than a round trip and
+a delayed ACK. It found a stream that stood still for good where the path came
+to carry less and nothing but ACKs alone got through, and a client with early
+data that waited 26 ms after a Retry.
+
+The driver of the default engine (`src/proto.rs`) steps around more of them,
+and the simulation does as it does:
+
+- The loss timer of a server whose client's address changes stays as it was
+  for the old path. It could wait for ever, and in debug builds it failed an
+  assertion that ended the driver (`State::process` sends on the new path
+  before it looks at the timers, and has a path taken back answer a PING).
+- A peer is followed to eight addresses in a row that it does not answer
+  from, and to one more each second. What comes from yet another is read as if
+  from the address it has (`Conn::comes_from`).
+- An address nobody has answered from is sent three times what came from it.
+  quinn-proto counts whatever names the connection, from any address: 13,200
+  bytes went out for 1,516. It is not asked for more than that (`Conn::held`),
+  one datagram at a time, as one it has made and that is not sent counts as
+  lost and holds the PATH_CHALLENGE back. During the handshake it gets
+  nothing from another address, which it does not read but sends the first one
+  three times as much for: 7,400 bytes for 1,200, and more for more.
+- The answer to a PATH_CHALLENGE from elsewhere goes if at least 400 bytes
+  came from there (`Conn::may_go`): it has 1,200, whatever came.
+- A closed connection that nobody has a handle to goes after six round trips,
+  a second at least and five at most (`Conn::lingers`). Its closing period
+  has the client's max_ack_delay in it three times, up to 49 seconds, and
+  quinn-proto keeps all it had to send for that time.
+- A stream that was reset is not stopped again, which gave its unread bytes
+  back to the connection's window twice, and one that is stopped after the
+  peer has ended it gives its place back at once (`Shared::stop`). The peer
+  hears of each free place when it is near its limit (`tell_places`).
+- A stream the peer has stopped is reset when `finish` is refused for it
+  (`Shared::finish`).
+
+What stays, as only quinn-proto can change it:
+
+- A client that is let in draws a PATH_CHALLENGE of 1,200 bytes, 1,452 where
+  the server has data for it, to an address it forges with a packet of 33 (RFC
+  9000, 8.1, allows 99), for as many addresses as it is followed to.
+- An address that is not proven is sent up to one datagram more than three
+  times what came from it: 4,410 bytes for a new client's 1,243. quinn-proto
+  starts a datagram while anything is left of the limit.
+- A client whose packets go out by two addresses in turns, more often than its
+  answers take, loses about half of those from the second one: each return
+  begins the proof anew.
+- Up to an eighth of the connection's window is held back until more is read:
+  with more than seven eighths of it full of data nobody reads, the other
+  streams stall though there is room. The native engine tells a peer that has
+  used the window up of whatever is free, at the price of a MAX_DATA frame for
+  each read while the window stays full.
+- A datagram with the end of the handshake and the first packet of a client's
+  new address counts for the old one, so that nothing may go to the new one
+  before more comes from it. If the loss timer goes off meanwhile, a debug
+  build stops at an assertion; a release build goes on.
+
+**What neither does:** QUIC v2, a server's preferred address, and waiting
+before the next receive when the socket keeps failing. **Where they differ:**
+both send DATA_BLOCKED and STREAM_DATA_BLOCKED when the peer's limits hold a
+write up; the native engine also sends STREAMS_BLOCKED, each once for a limit.
+The native engine holds a writer to its stream's credit and the send buffer,
+not to the connection's credit; data past that waits in the buffer. CUBIC's
+Reno-friendly window, which decides where a path loses 3% of its packets and
+more, grows by the bytes acknowledged on the native engine, as RFC 9438 (4.3)
+has it, and by the time since the loss on quinn-proto, as RFC 8312 had it.
+That time runs on while the sender recovers and while ACKs are held back, and
+quinn-proto rounds the window up to whole datagrams. At 3 and 5% all else in
+recovery is level: with quinn-proto's CUBIC in it the native engine has
+quinn-proto's goodput. Sending to quinn-proto its goodput is 1% lower at 3%
+loss and 5% lower at 5%, and higher up to 1%; the native engine on both sides
+is ahead up to 3% and level at 5% ([measured, with the
+account](../bench/results/quic/native-engine-2026-12/README.md#heavy-loss-where-the-difference-comes-from)).
+With more random loss quinn-proto is still faster with a long transfer: 1 MiB
+from the native engine takes 12% longer at 5% and 2 ms of round trip and 6% at
+10 ms, and on every path 1.15 to 1.69 times as long at 10%, 1.39 to 2.97 times
+at 20% and 1.59 to 3.23 times at 30%, the most at 2 ms (a quinn-proto
+receiver, 40 seeds). quinn-proto's window grows with time,
+also while the sender waits for a probe timeout; RFC 9438 lets it grow with
+what is acknowledged. Answers of 1 kB take the same time on both within the
+error, or a little less on the native engine; those of 10 kB take 8 to 24%
+longer on it at 5 to 20% loss, those of 100 kB 15 to 49% longer from 5% on
+([measured](../bench/results/quic/native-engine-2026-12/README.md#10-loss-and-more-and-short-round-trips)).
+On a path that reorders, the native engine tells a late packet from a lost one
+and quinn-proto does not, so of two flows on such a path the native one gets
+more: 75% at 20 Mbit/s and 50 ms with 0.1% of the packets reordered.
+
+**What is not known yet.** The native engine has had two hours of HTTP/3
+connections that come and go on each driver (8.7 million requests, none
+failed), no longer soak and no run on bare metal: every number here is from
+loopback, from the simulated path or counted instructions. quinn-proto stays
+the default until both are done.
+
+What else a program can notice when its engine changes. The public items were
+called on both engines side by side, with either at the other end, and what
+both must answer alike is in `tests/parity.rs`, for HTTP/3 in
+`giong-http/tests/h3_engines.rs`. These are the differences found and left; a
+call in a state nobody tried may hold another:
+
+- A stream the peer stopped is reset by the native engine at once, with the
+  peer's code (RFC 9000, 3.5), and by quinn-proto when the program calls
+  `finish`, resets or drops it. After a `reset` of the program's own that was
+  acknowledged, `SendStream::stopped`, `write` and `finish` still give the
+  peer's code on the native engine (`GIONG-E3604`) where quinn-proto has
+  forgotten the stream (`GIONG-E3603`).
+- A unidirectional stream gives its place back when its last byte was read
+  on the native engine, on quinn-proto once the read after it has said that
+  the stream is over.
+- `Connection::set_priority` of a stream the peer has not opened yet is
+  `false`, as documented, on the native engine and `true` on quinn-proto.
+- `Connection::stats`: a server on quinn-proto leaves the client's first
+  datagram out of what it received.
+- A server on quinn-proto gives its clients no address tokens (NEW_TOKEN),
+  as giong-quic builds it without the cargo feature that needs; the native
+  one gives two. So with a flood of clients a known one is asked for its
+  address again (a Retry, one round trip) on quinn-proto only.
+- `TransportConfig::keep_alive` of a nanosecond has quinn-proto send as fast
+  as it can (1,300 to 3,000 datagrams in 200 ms, as the machine allowed), the
+  native engine 8 datagrams in that time. Zero is no keep-alive on both.
+- `Connection::remote_addr` of a client that moved is its new address when it
+  has answered from there on the native engine, on quinn-proto with the next
+  packet the server sends after that.
+- `Endpoint::connect` to an address where nobody is ends 75 ms later on the
+  native engine when the idle timeout is under three seconds (3.075 s, not
+  3.0): it counts the peer's longest delay of an ACK into the three PTOs it
+  waits at least, quinn-proto only once the handshake is over.
+- `TransportConfig::max_streams`: quinn-proto makes room for every stream it
+  allows when a connection starts, the native engine for those there are.
+- quinn-proto writes `tracing` events and the native engine none. What a
+  subscriber loses is mostly the packets: a connection that opens, closes or
+  times out shows on quinn-proto at TRACE only (171 events for one that opens,
+  both ends together). A failed handshake is a line at DEBUG with the reason,
+  without the peer's address.
+- A quinn-proto server also takes the drafts 29 to 34 of QUIC, the native
+  one version 1 alone.
+- Seven transport error codes read shorter on the native engine:
+  PROTOCOL_VIOLATION is "detected an error with protocol compliance", without
+  quinn-proto's "that was not covered by more specific error codes". The
+  `GIONG-E` codes and the reason after them are the same.
+
+The same on both: the endpoint's task sends the CONNECTION_CLOSE and ends with
+its runtime. A program that ends with connections open, or right after closing
+them, tells no peer, and they wait for their idle timeouts. With
+`Builder::shutdown_grace`, or once every handle is dropped and
+`Endpoint::connections` is 0, all were told (`tests/parity.rs`).
+
+giong-quic needs Rust 1.85, above giong's 1.80, for as long as quinn-proto
+is a dependency.

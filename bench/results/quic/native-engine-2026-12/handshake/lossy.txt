@@ -1,0 +1,8 @@
+burst=3 server=native client=native runs=5000 failed=5 p50=157 p75=379 p90=3062 p95=3166 p99=7212 mean=706 ms {'native side lost the connection: Idle': 5}
+burst=3 server=native client=quinn runs=5000 failed=24 p50=65 p75=379 p90=3062 p95=4056 p99=9019 mean=862 ms {'quinn side lost the connection: timed out': 21, 'native side lost the connection: Idle': 3}
+burst=3 server=quinn client=native runs=5000 failed=26 p50=160 p75=457 p90=5090 p95=5423 p99=21079 mean=1413 ms {'native side lost the connection: Idle': 8, 'quinn side lost the connection: timed out': 18}
+burst=3 server=quinn client=quinn runs=5000 failed=58 p50=65 p75=519 p90=5090 p95=7036 p99=22002 mean=1608 ms {'quinn side lost the connection: timed out': 57, 'no end after 120s': 1}
+burst=1 server=native client=native runs=5000 failed=0 p50=1063 p75=1159 p90=2062 p95=3062 p99=5494 mean=930 ms 
+burst=1 server=native client=quinn runs=5000 failed=32 p50=1063 p75=1312 p90=2374 p95=3602 p99=14587 mean=1352 ms {'quinn side lost the connection: timed out': 14, 'native side lost the connection: Idle': 18}
+burst=1 server=quinn client=native runs=5000 failed=6 p50=1064 p75=1253 p90=2289 p95=4178 p99=10054 mean=1224 ms {'quinn side lost the connection: timed out': 4, 'native side lost the connection: Idle': 2}
+burst=1 server=quinn client=quinn runs=5000 failed=19 p50=1064 p75=1576 p90=3061 p95=5381 p99=14546 mean=1525 ms {'quinn side lost the connection: timed out': 19}

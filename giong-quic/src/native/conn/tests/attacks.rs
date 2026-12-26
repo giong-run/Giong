@@ -15,6 +15,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use super::*;
+use crate::native::endpoint::{Endpoint, EndpointConfig, Received};
 use crate::native::varint;
 
 // ------------------------------------------------------------------ heap
@@ -72,6 +73,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// The heap this thread holds now.
+pub(crate) fn held() -> i64 {
+    LIVE.with(Cell::get)
+}
+
 /// The CPU time this thread has used: the clock on the wall also counts the
 /// time a busy machine gave to others, or stood still.
 #[cfg(unix)]
@@ -100,7 +106,7 @@ struct Mark {
 }
 
 fn mark() -> Mark {
-    let live = LIVE.with(Cell::get);
+    let live = held();
     PEAK.with(|p| p.set(live));
     Mark { live, start: ran() }
 }
@@ -185,13 +191,13 @@ impl Pair {
             return;
         }
         if let Err(e) = conn.handle_payload(self.now, space, kind, pn, payload) {
-            conn.fail(e);
+            conn.fail(self.now, e);
         }
     }
 
     /// The transport error the server closed with, if it did.
     fn server_closed_with(&self) -> Option<u64> {
-        self.server.close.as_ref().map(|(_, e)| e.code)
+        self.server.close.as_ref().map(|c| c.code)
     }
 }
 
@@ -274,10 +280,87 @@ fn a_long_retry_token_rustsec_2026_0524() {
                 break;
             }
         }
+        // With no room for the handshake beside the token the attempt is
+        // over now, not at the idle timeout, and says why.
+        assert_eq!(client.has_ended(), len >= 1_150, "token of {len}");
+        if client.has_ended() {
+            let closed = Event::Closed(Closed::Local {
+                code: code::PROTOCOL_VIOLATION,
+                app: false,
+                reason: "Initial token leaves insufficient packet space".into(),
+            });
+            assert!(events(&mut client).contains(&closed), "token of {len}");
+        }
+        assert!(sent > 0, "token of {len}: nothing sent");
         m.within(
             64 * KIB + 2 * len as i64,
             10 * MS,
             &format!("Retry token of {len}"),
+        );
+    }
+}
+
+/// The lengths where the handshake just fits beside the token of a Retry,
+/// or just does not: either the attempt is over at once, or a piece of the
+/// ClientHello is in every Initial, also when the server goes on with the
+/// longest connection ID there is.
+#[test]
+fn a_retry_token_leaves_room_for_the_handshake_or_ends_the_attempt() {
+    for (retry_scid, len) in [0, 8, 20]
+        .into_iter()
+        .flat_map(|scid| (1_100..=1_160).map(move |len| (vec![9; scid], len)))
+    {
+        let what = format!("token of {len}, {} byte ID", retry_scid.len());
+        let (_, cc) = configs();
+        let mut now = Instant::now();
+        let name = "localhost".try_into().unwrap();
+        let config = Config::default();
+        let mut client = Connection::connect(cc, config, name, cid(1), cid(7), now).unwrap();
+        let mut buf = vec![0; 2048];
+        client.poll_transmit(now, &mut buf).unwrap();
+        let mut retry = [0; 2048];
+        let token = vec![0xab; len];
+        let r = packet::write_retry(&mut retry, &cid(1), &retry_scid, &cid(7), &token).unwrap();
+        client.handle(now, &mut retry[..r]);
+        let keys = initial_keys(&retry_scid, rustls::Side::Server).remote;
+        // How many datagrams go out, each with a piece of the handshake.
+        let mut pieces = |client: &mut Connection, now| {
+            let mut sent = 0;
+            while let Some(n) = client.poll_transmit(now, &mut buf) {
+                let mut open = buf[..n].to_vec();
+                let h = packet::parse(&buf[..n], 8).unwrap();
+                let (hp, key) = (keys.header.as_ref(), keys.packet.as_ref());
+                let (_, payload) = packet::open(&mut open, &h, hp, key, Some(1)).unwrap();
+                let crypto = frame::frames(&open[payload])
+                    .any(|f| matches!(f, Ok(Frame::Crypto { data, .. }) if !data.is_empty()));
+                assert!(
+                    crypto,
+                    "{what}: an Initial without a piece of the ClientHello"
+                );
+                sent += 1;
+            }
+            sent
+        };
+        if client.has_ended() {
+            assert!(len > 1_120, "{what}: refused");
+            continue;
+        }
+        assert!(pieces(&mut client, now) > 0, "{what}: nothing sent");
+        let mut first = super::handshake::made_initial(
+            rustls::Side::Server,
+            &retry_scid,
+            (&cid(1), &[5; 20]),
+            b"",
+            0,
+            &[0x01, 0, 0, 0],
+        );
+        client.handle(now, &mut first);
+        while client.poll_transmit(now, &mut [0; 2048]).is_some() {}
+        now = client.next_timeout().unwrap();
+        client.on_timeout(now);
+        assert!(
+            pieces(&mut client, now) > 0,
+            "{what}: nothing after the ID changed"
         );
     }
 }
@@ -316,8 +399,8 @@ fn a_long_address_token() {
 /// the first byte, so nothing can be read or merged. Per piece the
 /// receiver kept bookkeeping much larger than the piece: quinn let ~125
 /// MB of flow-control credit pin ~3 GB. Here: 6-byte pieces, 1-byte gaps.
-/// One stream past the cap of gaps closes the connection; just under the
-/// cap on every stream the peer may open, and one byte at the far end of
+/// Past the cap of gaps on one stream, packets are dropped as if lost; just
+/// under the cap on every stream the peer may open, and one byte at the far end of
 /// every stream's window, the connection holds little.
 #[test]
 fn gapped_stream_pieces_rustsec_2026_0185_0341() {
@@ -337,17 +420,18 @@ fn gapped_stream_pieces_rustsec_2026_0185_0341() {
     let (mut pn, mut payload) = (PN, Vec::new());
     let mut pieces = 0;
     let mut offset = 1;
-    while p.server_closed_with().is_none() && pieces < 10 * gaps {
+    while pieces < 10 * gaps {
         fr(&mut payload, 0x0e, &[client_bidi(0), offset, 6], &[0x5a; 6]);
         offset += 7;
         pieces += 1;
         send(&mut p, &mut pn, &mut payload, false);
     }
     send(&mut p, &mut pn, &mut payload, true);
-    eprintln!("gapped pieces: closed after {pieces}");
-    assert_eq!(p.server_closed_with(), Some(code::INTERNAL_ERROR));
-    assert!(pieces <= gaps + 300, "{pieces} pieces taken");
-    m.within(256 * KIB, 5 * MS, "gapped stream pieces, one stream");
+    assert_eq!(p.server_closed_with(), None);
+    let last = p.server.spaces[2].largest_received().unwrap();
+    eprintln!("gapped pieces: {} packets of {} taken", last - PN, pn - PN);
+    assert!((last - PN) * 100 < gaps + 300, "{last}: too many taken");
+    m.within(256 * KIB, 20 * MS, "gapped stream pieces, one stream");
 
     // Just under the cap on all 100 streams.
     let mut p = Pair::established(Config::default());
@@ -845,9 +929,9 @@ fn stream_frames_in_conflicting_orders_quic_attacker() {
 /// 1.93.0) caps the pieces a reassembly buffer holds, per buffer and for
 /// the connection, and its tests write one byte at every other offset
 /// until the stream is reset or, for CRYPTO, the connection closes. The
-/// same here: on a stream of either kind and on the CRYPTO stream of each
-/// packet number space the connection closes one piece past the cap
-/// (`MAX_RANGES`), long before the window; just under the cap on every
+/// same here: on a stream of either kind the pieces past the cap
+/// (`MAX_RANGES`) are not kept nor acknowledged, and on the CRYPTO stream of
+/// each packet number space the connection closes at the first; just under the cap on every
 /// stream the peer may open, 200 of them, it holds what the bound says.
 #[test]
 fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
@@ -861,15 +945,18 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
         let mut p = Pair::established(Config::default());
         let m = mark();
         let mut pieces = 0;
-        while p.server_closed_with().is_none() && pieces < 4 * cap {
+        while pieces < 4 * cap {
             let mut payload = Vec::new();
             fr(&mut payload, 0x0e, &[id, 1 + 2 * pieces, 1], b"z");
             p.inject(PN + pieces, &payload);
             pieces += 1;
         }
-        eprintln!("one-byte pieces, {name}: closed after {pieces}");
-        assert_eq!(p.server_closed_with(), Some(code::INTERNAL_ERROR), "{name}");
-        assert_eq!(pieces, cap + 1, "{name}");
+        assert_eq!(p.server_closed_with(), None, "{name}");
+        assert_eq!(
+            p.server.spaces[2].largest_received(),
+            Some(PN + cap - 1),
+            "{name}: the pieces past the cap are not acknowledged"
+        );
         m.within(256 * KIB, 20 * MS, &format!("one-byte pieces, {name}"));
     }
 
@@ -897,11 +984,13 @@ fn one_byte_pieces_at_every_other_offset_rustsec_2026_0676() {
             pieces += 1;
         }
         eprintln!("one-byte CRYPTO pieces, {name}: closed after {pieces}");
-        // After the handshake a client has nothing to say in TLS: the first
-        // piece is one too many.
+        // After its ClientHello a client has nothing to say in the clear,
+        // and after the handshake nothing at all: the first piece is one
+        // too many (RFC 9001, 4.1.3).
         let (closed_with, at) = match space {
+            SpaceId::Initial => (code::PROTOCOL_VIOLATION, 1),
             SpaceId::Data => (code::CRYPTO_ERROR + 10, 1),
-            _ => (code::CRYPTO_BUFFER_EXCEEDED, cap + 1),
+            SpaceId::Handshake => (code::CRYPTO_BUFFER_EXCEEDED, cap + 1),
         };
         assert_eq!(p.server_closed_with(), Some(closed_with), "{name}");
         assert_eq!(pieces, at, "{name}");
@@ -997,7 +1086,10 @@ fn packets_numbered_with_gaps() {
         most <= crate::native::space::MAX_ACK_RANGES,
         "{most} ranges"
     );
-    assert_eq!(p.server.spaces[2].sent().count(), 0, "ACKs are not tracked");
+    // But for one with a PING that asks for an ACK of the ranges, and its
+    // probes.
+    let tracked = p.server.spaces[2].sent().count();
+    assert!(tracked <= 16, "{tracked} ACKs tracked");
     m.within(64 * KIB, 1_000 * MS, "gapped packet numbers");
 }
 
@@ -1110,6 +1202,125 @@ fn a_peer_that_never_acknowledges() {
     assert!(tracked <= 64, "{tracked} packets tracked");
     assert!(datagrams <= 64, "{datagrams} datagrams");
     m.within(64 * KIB, 100 * MS, "never acknowledged, a response");
+}
+
+/// 1-RTT packets that come before the handshake is over wait, and nothing
+/// says yet whose they are. A datagram may have 64 KiB, and a server has a
+/// thousand handshakes going at once.
+#[test]
+fn packets_that_wait_for_the_end_of_the_handshake() {
+    let mut p = before_finished();
+    let mut d = vec![0x40; 65_000];
+    d[1..9].copy_from_slice(&p.server.local_cid);
+    let m = mark();
+    for _ in 0..10 {
+        p.server.handle(p.now, &mut d);
+    }
+    assert!(!p.server.has_ended());
+    m.within(17 * KIB, 100 * MS, "1-RTT packets before the Finished");
+}
+
+/// A client that acknowledges nothing and comes from another network with
+/// each packet: every path starts with a window of its own, and what went to
+/// the ones before it was remembered for good.
+#[test]
+fn a_peer_on_the_move_that_never_acknowledges() {
+    let mut buf = vec![0; 2048];
+    let mut p = Pair::established(Config::default());
+    p.server.remote = Some("192.0.2.7:4433".parse().unwrap());
+    let before = p.server.spaces[2].sent().count();
+    let m = mark();
+    let mut sent = 0u64;
+    for i in 0..200_000u32 {
+        let at = std::net::Ipv6Addr::from(u128::from(i) | 0x2001_0db8 << 96);
+        let at = SocketAddr::new(at.into(), 4433);
+        // As `handle_from` does with a PING from there.
+        (p.server.rx_from, p.server.rx_len) = (Some(at), 1200);
+        p.inject(PN + u64::from(i), &[1]);
+        p.server.on_peer_migrated(p.now, at);
+        while p.server.poll_transmit_to(p.now, &mut buf).is_some() {
+            sent += 1;
+        }
+        if i % 100 == 99 {
+            p.now += Duration::from_millis(1);
+            p.server.on_timeout(p.now);
+        }
+    }
+    let tracked = p.server.spaces[2].sent().count() - before;
+    eprintln!("never acknowledged, on the move: {tracked} packets tracked of {sent}");
+    assert_eq!(p.server_closed_with(), None);
+    assert!(tracked <= 512, "{tracked} packets tracked");
+    m.within(128 * KIB, 2_000 * MS, "never acknowledged, on the move");
+    // One that hears something on its new path is followed again.
+    let there = "192.0.2.8:4433".parse().unwrap();
+    p.server.on_peer_migrated(p.now, there);
+    assert_ne!(p.server.remote, Some(there));
+    // Not `next_pn() - 1`, which may be a number left out on purpose.
+    let newest = p.server.spaces[2].sent().last().unwrap().pn;
+    let newest = 0x8000_0000 | newest as u32;
+    let ack = [&[2][..], &newest.to_be_bytes(), &[0, 0, 0]].concat();
+    p.inject(2 * PN, &ack);
+    p.server.on_peer_migrated(p.now, there);
+    assert_eq!(p.server.remote, Some(there));
+}
+
+/// The same from a client that goes back home each time, where the address it
+/// left is asked whether it is still there, and acknowledges that question
+/// alone: it is not among the packets remembered, so an ACK of it takes none
+/// of the others out.
+#[test]
+fn a_peer_on_the_move_that_acknowledges_what_is_not_remembered() {
+    let mut buf = vec![0; 2048];
+    let mut p = Pair::established(Config::default());
+    let home = "192.0.2.7:4433".parse().unwrap();
+    p.server.remote = Some(home);
+    let before = p.server.spaces[2].sent().count();
+    let m = mark();
+    for i in 0..20_000u32 {
+        let at = std::net::Ipv6Addr::from(u128::from(i) | 0x2001_0db8 << 96);
+        let at = SocketAddr::new(at.into(), 4433);
+        (p.server.rx_from, p.server.rx_len) = (Some(at), 1200);
+        p.inject(PN + 2 * u64::from(i), &[1]);
+        p.server.on_peer_migrated(p.now, at);
+        let mut asked = None;
+        loop {
+            let pn = p.server.spaces[2].next_pn();
+            let Some(t) = p.server.poll_transmit_to(p.now, &mut buf) else {
+                break;
+            };
+            if t.to == Some(home) {
+                asked = Some(pn);
+            }
+        }
+        if let Some(pn) = asked {
+            let mut ack = Vec::new();
+            fr(&mut ack, 0x02, &[pn, 0, 0, 0], &[]);
+            (p.server.rx_from, p.server.rx_len) = (Some(home), 1200);
+            p.inject(PN + 2 * u64::from(i) + 1, &ack);
+            p.server.on_peer_migrated(p.now, home);
+        }
+        if i % 100 == 99 {
+            p.now += Duration::from_millis(1);
+            p.server.on_timeout(p.now);
+        }
+    }
+    let tracked = p.server.spaces[2].sent().count() - before;
+    eprintln!("on the move, acknowledging what is not remembered: {tracked} packets tracked");
+    assert_eq!(p.server_closed_with(), None);
+    assert!(tracked <= 512, "{tracked} packets tracked");
+    m.within(
+        128 * KIB,
+        2_000 * MS,
+        "on the move, acknowledging what is not remembered",
+    );
+    // Nor is it held to the bound for good: so does a client whose packets
+    // someone copies and sends on from elsewhere (RFC 9000, 9.3.3), and
+    // when it moves itself the server has to follow.
+    let there = "192.0.2.8:4433".parse().unwrap();
+    (p.server.rx_from, p.server.rx_len) = (Some(there), 1200);
+    p.inject(PN + 2 * 20_000, &[1]);
+    p.server.on_peer_migrated(p.now, there);
+    assert_eq!(p.server.remote, Some(there));
 }
 
 /// ACK frames that acknowledge nothing new, against a large set of
@@ -1239,11 +1450,9 @@ fn a_peer_that_never_acknowledges_quinn_proto() {
         let m = mark();
         let (mut datagrams, mut bytes) = (0u64, 0u64);
         for i in 0..5_000u64 {
-            ours.challenge = Some(Challenge {
-                data: i.to_be_bytes(),
-                next_send: now,
-                deadline: now + Duration::from_secs(3600),
-            });
+            let mut ask = Challenge::new(now, Duration::from_secs(3600));
+            ask.data = i.to_be_bytes();
+            ours.challenge = Some(Box::new(ask));
             let n = ours.poll_transmit(now, &mut buf).expect("a challenge");
             quinn.handle(now, &buf[..n], &mut replies);
             for (d, _, _) in quinn.transmit_to(now) {
@@ -1267,4 +1476,533 @@ fn a_peer_that_never_acknowledges_quinn_proto() {
         assert!(datagrams <= 64, "{what}: {datagrams} datagrams");
         m.within(64 * KIB, 3_000 * MS, what);
     }
+}
+
+/// RFC 9001, 4.1.3: once TLS reads from the Handshake level, an Initial
+/// packet may bring no CRYPTO data not seen before.
+#[test]
+fn new_crypto_data_at_an_old_encryption_level() {
+    let (sc, cc) = configs();
+    let (mut p, flight) = unstarted(sc, cc);
+    for mut d in flight {
+        p.server.handle(p.now, &mut d);
+    }
+    let mut buf = vec![0; 2048];
+    let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
+    // The server's Initial packet alone, without what is coalesced.
+    let first = packet::parse(&buf[..n], 8).unwrap();
+    assert_eq!(first.kind, Kind::Initial);
+    let len = first.len;
+    p.client.handle(p.now, &mut buf[..len]);
+    assert!(p.client.keys[1].is_some(), "Handshake keys");
+    assert!(!p.client.discarded[0], "Initial keys still there");
+    // An EncryptedExtensions in clear text: no extensions.
+    let end = p.client.hs.crypto_received(SpaceId::Initial);
+    let mut forged = Vec::new();
+    fr(&mut forged, 0x06, &[end, 6], &[8, 0, 0, 2, 0, 0]);
+    let r = p
+        .client
+        .handle_payload(p.now, SpaceId::Initial, Kind::Initial, 1_000, &forged);
+    assert_eq!(r.map_err(|e| e.code), Err(code::PROTOCOL_VIOLATION));
+}
+
+/// A datagram of the client's that asks for an answer: its length.
+fn ping(p: &mut Pair, buf: &mut [u8]) -> usize {
+    p.client.probes[2] = 1;
+    p.client.poll_transmit_to(p.now, buf).unwrap().len
+}
+
+/// An MTU probe of the old path, acknowledged after the
+/// peer moved to another network, says nothing about the new path.
+#[test]
+fn an_mtu_probe_of_the_old_path_does_not_raise_the_new_ones() {
+    let mut p = addressed_pair();
+    let mut buf = vec![0; 2048];
+    // The old path's search is still under way, its probe on the wire.
+    p.server.mtu = MtuSearch::new(1_200, 1_452);
+    let probe = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
+    assert_eq!(probe.len, 1_452);
+    let probe_pn = p.server.spaces[2].sent().last().unwrap().pn;
+    let n = ping(&mut p, &mut buf);
+    p.server
+        .handle_from(p.now, at("203.0.113.9:4433"), &mut buf[..n], None);
+    assert_eq!(p.server.mtu.current(), 1_200);
+    let mut ack = Vec::new();
+    fr(&mut ack, 0x02, &[probe_pn, 0, 0, 0], &[]);
+    p.inject(PN, &ack);
+    assert_eq!(p.server.mtu.current(), 1_200, "no probe answered here");
+}
+
+/// Nor does one that was lost.
+#[test]
+fn a_lost_mtu_probe_of_the_old_path_is_no_loss_of_the_new_ones() {
+    let mut p = addressed_pair();
+    let mut buf = vec![0; 2048];
+    p.server.mtu = MtuSearch::new(1_200, 1_452);
+    let probe = p.server.poll_transmit_to(p.now, &mut buf).unwrap();
+    assert_eq!(probe.len, 1_452);
+    let n = ping(&mut p, &mut buf);
+    p.server
+        .handle_from(p.now, at("203.0.113.9:4433"), &mut buf[..n], None);
+    // The new path has a probe of the same size on its way.
+    p.server.mtu.on_probe_sent(1_452);
+    let last = lose_all_but_the_next(&mut p);
+    assert!(p.server.spaces[2].sent().all(|s| s.pn + 3 > last));
+    assert_eq!(p.server.mtu.next_probe(p.now), None, "it is still out");
+}
+
+/// The server sends three more packets, of which the last is acknowledged:
+/// all before them are lost. Returns its number.
+fn lose_all_but_the_next(p: &mut Pair) -> u64 {
+    let mut last = 0;
+    for _ in 0..3 {
+        last = p.server.spaces[2].on_sent(p.now, 40, true, true, u32::MAX, false);
+        p.server.in_flight += 40;
+    }
+    let mut ack = Vec::new();
+    fr(&mut ack, 0x02, &[last, 0, 0, 0], &[]);
+    p.inject(PN, &ack);
+    last
+}
+
+/// RFC 9000, 13.4.2: where every marked packet is lost the marks are what
+/// loses them, and no more go out.
+#[test]
+fn marks_that_never_arrive_are_given_up() {
+    let mut p = addressed_pair();
+    p.server.ecn = EcnValidation::new(true);
+    let id = p.server.open(Dir::Uni).unwrap();
+    assert!(p.server.write(id, Bytes::from_static(b"x")));
+    let t = p.server.poll_transmit_to(p.now, &mut [0; 2048]).unwrap();
+    assert!(t.ecn.is_some());
+    p.server.ecn.on_pto();
+    assert!(!p.server.ecn.is_failed());
+    lose_all_but_the_next(&mut p);
+    assert!(p.server.ecn.is_failed());
+}
+
+/// Losses of small packets say nothing about the size a path carries: they
+/// are no sign of a black hole (RFC 8899, 4.3).
+#[test]
+fn lost_small_packets_do_not_shrink_the_mtu() {
+    let mut p = addressed_pair();
+    let mtu = p.server.mtu.current();
+    assert!(mtu > MIN_INITIAL);
+    let mut buf = vec![0; 2048];
+    for _ in 0..5 {
+        p.server.probes[2] = 1;
+        while p.server.poll_transmit_to(p.now, &mut buf).is_some() {}
+        lose_all_but_the_next(&mut p);
+        // A larger one passes in between, or they count as one flight.
+        p.server.mtu.on_acked(mtu - 1);
+        p.now += Duration::from_secs(1);
+    }
+    assert!(p.server.lost_packets >= 5);
+    assert_eq!(p.server.mtu.current(), mtu);
+}
+
+/// MAX_DATA one byte higher each time, 280 frames a packet, with the
+/// default 100 streams open and unfinished.
+#[test]
+fn max_data_raised_byte_by_byte() {
+    let mut p = Pair::established(Config::default());
+    let mut payload = Vec::new();
+    for s in 0..100 {
+        fr(&mut payload, 0x0a, &[client_bidi(s), 1], b"x");
+    }
+    p.inject(PN, &payload);
+    assert_eq!(p.server.streams.len(), 100);
+    let mut max = p.server.flow.send_max;
+    let m = mark();
+    for pn in (PN + 1..).take(2_000) {
+        payload.clear();
+        for _ in 0..280 {
+            max += 1;
+            fr(&mut payload, 0x10, &[max], &[]);
+        }
+        p.inject(pn, &payload);
+        while p.server.poll_event().is_some() {}
+    }
+    assert_eq!(p.server_closed_with(), None);
+    m.within(64 * KIB, 200 * MS, "560,000 raises of MAX_DATA");
+}
+
+/// A client that opens streams and resets and stops each one at once, 13
+/// bytes of frames a stream, and acknowledges nothing: the RESET_STREAM
+/// frames that answer them wait for the congestion window, and the
+/// streams' allowance must not come back before they are acknowledged
+/// (RFC 9000, 3.1), or the list of them grows for ever.
+#[test]
+fn reset_and_stopped_streams_never_acknowledged() {
+    let mut buf = vec![0; 2048];
+    let mut p = Pair::established(Config::default());
+    let m = mark();
+    let (mut pn, mut payload) = (PN, Vec::new());
+    for s in 0..200_000 {
+        // As many as the server allows at once.
+        let last = s + 1 == p.server.bidi.remote_max;
+        fr(&mut payload, 0x04, &[client_bidi(s), 1, 0], &[]);
+        fr(&mut payload, 0x05, &[client_bidi(s), 1], &[]);
+        if payload.len() > 1380 || last {
+            p.inject(pn, &payload);
+            pn += 1;
+            payload.clear();
+            while p.server.accept_stream().is_some() {}
+            while p.server.poll_event().is_some() {}
+            while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+            p.now += Duration::from_micros(100);
+            p.server.on_timeout(p.now);
+        }
+        if s + 1 >= p.server.bidi.remote_max {
+            break;
+        }
+    }
+    assert_eq!(p.server_closed_with(), None);
+    assert!(p.server.bidi.remote_max <= 200, "the allowance came back");
+    m.within(256 * KIB, 500 * MS, "resets never acknowledged");
+}
+
+/// A packet of `c`'s with these frames, sealed with its keys: what a
+/// client with a stack of its own may send.
+fn made(c: &mut Connection, kind: Kind, pn: u64, payload: &[u8]) -> Vec<u8> {
+    let (dcid, scid) = (c.remote_cid, c.local_cid);
+    let at = match kind {
+        Kind::Short => 1 + dcid.len() + 4,
+        _ => packet::long_header_len(kind, dcid.len(), scid.len(), 0, 4),
+    };
+    let mut out = vec![0; at + payload.len() + 16];
+    out[at..at + payload.len()].copy_from_slice(payload);
+    let (_, pn_offset) = match kind {
+        Kind::Short => packet::write_short(&mut out, &dcid, c.key_phase, pn, 4),
+        _ => packet::write_long(
+            &mut out,
+            kind,
+            packet::V1,
+            &dcid,
+            &scid,
+            b"",
+            pn,
+            4,
+            payload.len(),
+            16,
+        ),
+    }
+    .unwrap();
+    let keys = c.keys[if kind == Kind::Short { 2 } else { 1 }]
+        .as_ref()
+        .expect("keys");
+    packet::seal(&mut out, pn_offset, pn, &keys.local).unwrap();
+    out
+}
+
+/// A client that knows the server's first flight and has not answered it.
+fn before_finished() -> Pair {
+    let mut p = pair(Config::default());
+    let mut buf = vec![0; 65536];
+    while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+        p.client.handle(p.now, &mut buf[..n]);
+    }
+    assert!(p.client.is_established() && !p.server.is_established());
+    p
+}
+
+/// A draining connection only waits (RFC 9000, 10.2.2): what comes behind
+/// a CONNECTION_CLOSE in the same datagram does not bring it back.
+#[test]
+fn a_finished_behind_a_connection_close() {
+    let mut p = before_finished();
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x1c, &[0, 0, 0], &[]);
+    let mut datagram = made(&mut p.client, Kind::Handshake, 1_000, &payload);
+    // The client's Finished behind it, first in a packet of its own.
+    let hs = p.client.hs.crypto_send(SpaceId::Handshake).unwrap();
+    let (offset, finished) = hs.next_piece(1_000).unwrap();
+    payload.clear();
+    fr(
+        &mut payload,
+        0x06,
+        &[offset, finished.len() as u64],
+        finished,
+    );
+    datagram.extend(made(&mut p.client, Kind::Handshake, 1_001, &payload));
+    p.server.handle(p.now, &mut datagram);
+    let mut buf = vec![0; 65536];
+    let seen = events(&mut p.server);
+    // An hour later, with a PING from the client every 20 seconds.
+    let mut alive = Duration::ZERO;
+    for i in 0..180u64 {
+        p.now += Duration::from_secs(20);
+        p.server.on_timeout(p.now);
+        if p.server.is_closed() {
+            break;
+        }
+        alive += Duration::from_secs(20);
+        let mut d = made(&mut p.client, Kind::Short, 1_000 + i, &[1]);
+        p.server.handle(p.now, &mut d);
+        while p.server.poll_transmit(p.now, &mut buf).is_some() {}
+    }
+    assert!(
+        !seen.contains(&Event::Connected) && alive.is_zero(),
+        "closed, and still there {alive:?} later: {seen:?}"
+    );
+}
+
+/// The same for 1-RTT packets: behind the CONNECTION_CLOSE in its datagram,
+/// and where they waited for the end of the handshake; and no more than a
+/// few wait, whoever sent them (RFC 9001, 5.7).
+#[test]
+fn nothing_behind_a_connection_close_is_read() {
+    let frame = |ty, fields: &[u64], bytes: &[u8]| {
+        let mut out = Vec::new();
+        fr(&mut out, ty, fields, bytes);
+        out
+    };
+    let close = frame(0x1c, &[0, 0, 0], &[]);
+    let stream_of = |id| frame(0x0a, &[id, 1], b"x");
+    let opened = |c: &mut Connection| {
+        let seen = events(c);
+        assert!(matches!(seen.last(), Some(Event::Closed(_))), "{seen:?}");
+        seen.iter().any(|e| matches!(e, Event::StreamOpened(_)))
+    };
+    // In one datagram, to a client: the handshake's keys, then 1-RTT ones.
+    let mut p = before_finished();
+    let mut datagram = made(&mut p.server, Kind::Handshake, 1_000, &close);
+    datagram.extend(made(&mut p.server, Kind::Short, 1_000, &stream_of(1)));
+    p.client.handle(p.now, &mut datagram);
+    assert!(!opened(&mut p.client));
+    // In one packet.
+    let mut p = Pair::established(Config::default());
+    events(&mut p.server);
+    p.inject(1_000, &[close.clone(), stream_of(0)].concat());
+    assert!(!opened(&mut p.server));
+    // Waiting for the client's Finished.
+    let mut p = before_finished();
+    for (pn, payload) in [(1_000, close), (1_001, stream_of(0))] {
+        let mut d = made(&mut p.client, Kind::Short, pn, &payload);
+        p.server.handle(p.now, &mut d);
+    }
+    for _ in 0..100 {
+        p.server.handle(p.now, &mut [0x40; 1_200]);
+    }
+    assert!(p.server.early_short.len() <= EARLY_SHORT_KEPT);
+    let mut buf = vec![0; 65536];
+    while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+        p.server.handle(p.now, &mut buf[..n]);
+    }
+    assert!(!opened(&mut p.server));
+}
+
+/// What still comes on a stream we stopped is nobody's: its bytes go back to
+/// the connection's window, and the stream goes with its end.
+#[test]
+fn data_on_a_stopped_stream_costs_no_credit() {
+    let mut p = Pair::established(Config::default());
+    let id = StreamId(2);
+    let data = |offset: u64, fin| {
+        let mut out = Vec::new();
+        let ty = 0x0e | u64::from(fin);
+        fr(&mut out, ty, &[id.0, offset, 100], &[7; 100]);
+        out
+    };
+    p.inject(PN, &data(0, false));
+    assert_eq!(p.server.accept_stream(), Some(id));
+    assert!(p.server.stop(id, 0));
+    p.inject(PN + 1, &data(100, false));
+    p.inject(PN + 2, &data(200, true));
+    p.server.audit_quiet().unwrap();
+}
+
+/// A stream that is told readable is not told so again for each frame until
+/// the application was given the event: a byte each would fill the memory.
+#[test]
+fn many_small_frames_make_one_event() {
+    let mut p = Pair::established(Config::default());
+    events(&mut p.server);
+    for i in 0..100 {
+        let mut out = Vec::new();
+        fr(&mut out, 0x0e, &[2, i, 1], b"x");
+        p.inject(PN + i, &out);
+    }
+    let seen = events(&mut p.server);
+    let id = StreamId(2);
+    assert_eq!(seen, [Event::StreamOpened(id), Event::Readable(id)]);
+}
+
+/// A server that sends one NEW_TOKEN after the other fills nobody's memory:
+/// the client remembers a few, to know them when they come again.
+#[test]
+fn a_flood_of_tokens_is_not_remembered() {
+    let mut p = Pair::established(Config::default());
+    events(&mut p.client);
+    for i in 0..100u8 {
+        for again in 0..2 {
+            let mut token = Vec::new();
+            fr(&mut token, 0x07, &[4], &[i, 0, 0, 0]);
+            let pn = PN + 2 * u64::from(i) + again;
+            p.client
+                .handle_payload(p.now, SpaceId::Data, Kind::Short, pn, &token)
+                .unwrap();
+        }
+    }
+    assert_eq!(p.client.new_tokens.len(), NEW_TOKENS_KEPT);
+    assert_eq!(events(&mut p.client).len(), 100);
+}
+
+/// Clients that never finish their handshakes do not keep others out for
+/// good.
+#[test]
+fn handshakes_kept_up_and_never_finished() {
+    let (sc, cc) = configs();
+    let mut now = Instant::now();
+    let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
+    config.max_unaccepted = 4;
+    let mut server = Endpoint::new(config);
+    let connect = |n: u8, now| {
+        let name = "localhost".try_into().unwrap();
+        Connection::connect(
+            cc.clone(),
+            Config::default(),
+            name,
+            cid(n),
+            cid(100 + n),
+            now,
+        )
+        .unwrap()
+    };
+    let mut buf = vec![0; 65536];
+    let mut answer = vec![0; 2048];
+    let mut attackers = Vec::new();
+    for n in 0..4 {
+        let mut c = connect(n, now);
+        let mut slot = None;
+        while let Some(len) = c.poll_transmit(now, &mut buf) {
+            match server.handle(now, at(CLIENT_AT), &mut buf[..len], None, &mut answer) {
+                Received::New(s) => slot = Some(s),
+                r => assert!(matches!(r, Received::Conn(_)), "{r:?}"),
+            }
+        }
+        let slot = slot.expect("a connection");
+        while let Some(t) = server.poll_transmit(slot, now, &mut buf) {
+            c.handle(now, &mut buf[..t.len]);
+        }
+        // It could answer with its Finished now, and does not.
+        assert!(c.is_established());
+        attackers.push((slot, c));
+    }
+    let mut sent = 0;
+    let start = now;
+    for i in 0..30 {
+        now += Duration::from_secs(20);
+        for (slot, c) in &mut attackers {
+            // As the driver has it.
+            if !server.slots().any(|s| s == *slot) {
+                continue;
+            }
+            server.conn(*slot).on_timeout(now);
+            let over = server.conn(*slot).is_closed();
+            let limit = crate::native::waiting::HANDSHAKE_TIMEOUT;
+            assert_eq!(over, now - start >= limit, "after {:?}", now - start);
+            if over {
+                server.remove(*slot);
+                continue;
+            }
+            let mut d = made(c, Kind::Handshake, 1_000 + i, &[1]);
+            sent += d.len();
+            server.handle(now, at(CLIENT_AT), &mut d, None, &mut answer);
+            while server.poll_transmit(*slot, now, &mut buf).is_some() {}
+        }
+    }
+    assert_eq!(server.slots().count(), 0, "kept for ten minutes");
+    // Ten minutes later, somebody else.
+    let mut c = connect(50, now);
+    let n = c.poll_transmit(now, &mut buf).unwrap();
+    let r = server.handle(now, at("192.0.2.77:4000"), &mut buf[..n], None, &mut answer);
+    assert!(
+        matches!(r, Received::New(_)),
+        "{r:?}: {} connections not accepted, kept for ten minutes with {sent} bytes",
+        server.unaccepted()
+    );
+}
+
+/// Streams without a byte in them count, too, until the application took
+/// them.
+#[test]
+fn empty_streams_reset_before_they_are_taken() {
+    let mut p = pair(Config::default());
+    p.run(|_, _| {});
+    let mut opened = 0;
+    let mut bytes = 0;
+    for pn in PN..PN + 1_000 {
+        let mut payload = Vec::new();
+        while payload.len() < 1_100 {
+            if opened == p.server.uni.remote_max {
+                break;
+            }
+            let id = opened << 2 | 2;
+            // STREAM with a length and FIN, and nothing in it.
+            fr(&mut payload, 0x0b, &[id, 0], &[]);
+            fr(&mut payload, 0x04, &[id, 0, 0], &[]);
+            opened += 1;
+        }
+        if payload.is_empty() {
+            break;
+        }
+        bytes += payload.len();
+        p.inject(pn, &payload);
+        assert!(p.server.is_established(), "{:?}", events(&mut p.server));
+    }
+    assert!(
+        opened <= 100,
+        "{opened} streams opened with {bytes} bytes, {} waiting to be taken, {} known",
+        p.server.accept_queue.len(),
+        p.server.streams.len(),
+    );
+    // Taken and read, they make room.
+    while let Some(id) = p.server.accept_stream() {
+        assert_eq!(p.server.read_chunk(id), None);
+        assert!(p.server.is_finished(id));
+    }
+    assert_eq!(p.server.streams.len(), 0);
+    assert!(p.server.uni.remote_max > 100);
+}
+
+/// A client that stops one stream over and over in one datagram as large
+/// as UDP takes: what is kept for it does not grow with the frames.
+#[test]
+fn one_stream_stopped_again_and_again() {
+    let mut p = Pair::established(Config::default());
+    let id = client_bidi(0);
+    let mut payload = Vec::new();
+    fr(&mut payload, 0x0a, &[id, 2], b"hi");
+    p.inject(PN, &payload);
+    let m = mark();
+    payload.clear();
+    while payload.len() + 3 <= 65_507 - 1 - 20 - 4 - 16 {
+        fr(&mut payload, 0x05, &[id, 1], &[]);
+    }
+    p.inject(PN + 1, &payload);
+    assert_eq!(p.server_closed_with(), None);
+    while p.server.poll_event().is_some() {}
+    // The datagram itself is the first 64 KiB.
+    m.within(80 * KIB, 20 * MS, "one stream stopped 21,800 times");
+}
+
+/// A peer that raises the stream limit by one 19,000 times in one datagram:
+/// the application is told once, and nothing is kept for the rest.
+#[test]
+fn stream_limit_raised_one_by_one() {
+    let mut p = Pair::established(Config::default());
+    let mut max = p.server.bidi.local_max;
+    while p.server.poll_event().is_some() {}
+    let mut payload = Vec::new();
+    while payload.len() + 5 <= 65_507 - 1 - 20 - 4 - 16 {
+        max += 1;
+        fr(&mut payload, 0x12, &[max], &[]);
+    }
+    let m = mark();
+    p.inject(PN, &payload);
+    assert_eq!(p.server_closed_with(), None);
+    let told = std::iter::from_fn(|| p.server.poll_event()).count();
+    assert_eq!(told, 1);
+    m.within(80 * KIB, 20 * MS, "MAX_STREAMS raised 19,000 times");
 }

@@ -7,7 +7,10 @@
 //! updating keys, sending datagrams and issuing connection IDs; stateless
 //! resets forged with the ends' own reset key; the client's address
 //! changing (with or without its knowing) and datagrams forwarded from
-//! elsewhere. Never panic, never loop, and never send a datagram larger than allowed.
+//! elsewhere. Never panic, never loop, never leave a driver with a deadline
+//! that stays in the past, never send a datagram larger than allowed, and
+//! never send an address that has not answered more than three times what
+//! came from it.
 //!
 //! The first byte is the mode: bit 0, the handshake completes cleanly
 //! before the fuzzer's operations (else they start from the client's first
@@ -19,7 +22,7 @@
 //! operation, some followed by their arguments; 0xff ends the warm-up's.
 #![no_main]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +131,9 @@ struct Net {
     path_mtu: usize,
     /// The ends' addresses: the client's moves.
     at: [SocketAddr; 2],
+    /// The server's bytes from and to each address, until it validated it
+    /// (`None`).
+    counted: HashMap<SocketAddr, Option<(usize, usize)>>,
 }
 
 impl Net {
@@ -141,6 +147,9 @@ impl Net {
                 };
                 let n = t.len;
                 assert!(n <= config().max_mtu, "a datagram of {n} bytes");
+                if let (1, Some(to)) = (i, t.to) {
+                    self.count(to, 0, n);
+                }
                 // To an address the other end left: gone.
                 let there = !t.to.is_some_and(|to| to != self.at[1 - i]);
                 let inbox = &mut self.ends[1 - i].inbox;
@@ -151,17 +160,60 @@ impl Net {
         }
     }
 
-    fn deliver(&mut self, i: usize) {
-        if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
-            self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+    /// The server got `rx` bytes from `addr`, or sent `tx` there: at most
+    /// three times as much, unless the address proved to be the client's
+    /// (RFC 9000, 8.1 and 9.3.1).
+    fn count(&mut self, addr: SocketAddr, rx: usize, tx: usize) {
+        let server = &self.ends[1].c;
+        // The path's address, or while that is not validated the last one
+        // that was, if any.
+        let (known, now) = (server.validated_addr(), server.remote_addr());
+        if let Some(theirs) = known.filter(|_| server.path_validated() || known != now) {
+            self.counted.insert(theirs, None);
+        }
+        if let Some((got, sent)) = self.counted.entry(addr).or_insert(Some((0, 0))) {
+            *got += rx;
+            *sent += tx;
+            assert!(*sent <= 3 * *got, "{sent} bytes to {addr} for {got}");
         }
     }
 
+    fn deliver(&mut self, i: usize) {
+        if let Some((d, ecn, from)) = self.ends[i].inbox.pop_front() {
+            self.receive(i, d, ecn, from);
+        }
+    }
+
+    fn receive(&mut self, i: usize, mut d: Vec<u8>, ecn: Option<EcnCodepoint>, from: SocketAddr) {
+        if i == 1 {
+            self.count(from, d.len(), 0);
+        }
+        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+        // An answer that came from a third address proves the path it was
+        // asked on and leaves it, in one datagram (RFC 9000, 8.2.3).
+        if let (1, Some(left)) = (i, self.ends[1].c.left_addr()) {
+            self.counted.insert(left, None);
+        }
+    }
+
+    /// The clock moves, and each end is driven as the driver does it: what
+    /// there is to send goes out, and a deadline that is due is served,
+    /// until the next one is ahead.
     fn advance(&mut self, by: Duration) {
         self.now += by;
-        for e in &mut self.ends {
-            if e.c.next_timeout().is_some_and(|t| t <= self.now) {
-                e.c.on_timeout(self.now);
+        for i in 0..2 {
+            for turn in 0.. {
+                let c = &mut self.ends[i].c;
+                let Some(t) = c.next_timeout().filter(|t| *t <= self.now) else {
+                    break;
+                };
+                assert!(
+                    turn < 64,
+                    "end {i}: a deadline stays {:?} ago",
+                    self.now - t
+                );
+                c.on_timeout(self.now);
+                self.pump();
             }
         }
     }
@@ -229,7 +281,7 @@ impl Net {
             }
             7 => e.c.close(self.now, u64::from(ops.byte()), "fuzz"),
             8 => {
-                let _ = e.c.initiate_key_update(self.now);
+                let _ = e.c.initiate_key_update();
             }
             9 => {
                 let n = usize::from(ops.u16() % 1500);
@@ -293,6 +345,7 @@ impl Net {
                 SocketAddr::from(([10, 0, 0, 1], 40_000)),
                 SocketAddr::from(([10, 0, 0, 2], 443)),
             ],
+            counted: HashMap::new(),
         }
     }
 
@@ -323,8 +376,8 @@ impl Net {
                 52..=55 => {
                     // Remarked: CE, ECT(1), or bleached.
                     let ecn = EcnCodepoint::from_bits(ops.byte());
-                    if let Some((mut d, _, from)) = self.ends[i].inbox.pop_front() {
-                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+                    if let Some((d, _, from)) = self.ends[i].inbox.pop_front() {
+                        self.receive(i, d, ecn, from);
                     }
                 }
                 48..=51 => {
@@ -340,15 +393,14 @@ impl Net {
                     if let Some((mut d, ecn, from)) = self.ends[i].inbox.pop_front() {
                         let n = d.len();
                         d[at % n] ^= x;
-                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+                        self.receive(i, d, ecn, from);
                     }
                 }
                 64..=71 => {
                     // Made up whole.
                     let n = usize::from(ops.u16() % 1500);
-                    let mut d = ops.bytes(n).to_vec();
-                    let from = self.at[1 - i];
-                    self.ends[i].c.handle_from(self.now, from, &mut d, None);
+                    let d = ops.bytes(n).to_vec();
+                    self.receive(i, d, None, self.at[1 - i]);
                 }
                 72..=95 => {
                     // Frames of a hostile peer, in an authenticated packet.
@@ -360,7 +412,17 @@ impl Net {
                     let pn = u64::from(ops.u16());
                     let n = usize::from(ops.byte()) * 4;
                     let payload = ops.bytes(n).to_vec();
-                    self.ends[i].c.fuzz_frames(self.now, space, pn, &payload);
+                    let c = &mut self.ends[i].c;
+                    let from = c.remote_addr();
+                    if (i, from) == (1, None) {
+                        // A server is made by a datagram, which says where
+                        // it came from.
+                        continue;
+                    }
+                    let n = c.fuzz_frames(self.now, space, pn, &payload);
+                    if let (1, Some(from)) = (i, from) {
+                        self.count(from, n, 0);
+                    }
                 }
                 108..=111 => {
                     // The client's address changes: a NAT rebinding (a new
@@ -383,10 +445,9 @@ impl Net {
                     // datagram from its own address, ahead of the original.
                     let b = ops.byte();
                     if let Some((d, ecn, _)) = self.ends[i].inbox.front() {
-                        let mut d = d.clone();
-                        let ecn = *ecn;
+                        let (d, ecn) = (d.clone(), *ecn);
                         let from = SocketAddr::from(([198, 18, 0, b], 4433));
-                        self.ends[i].c.handle_from(self.now, from, &mut d, ecn);
+                        self.receive(i, d, ecn, from);
                     }
                 }
                 104..=107 => {
@@ -405,10 +466,8 @@ impl Net {
                     random.resize(len - 16, 0x40);
                     let mut d = vec![0; len];
                     if let Some(n) = packet::write_stateless_reset(&mut d, len, &token, &random) {
-                        let from = self.at[1 - i];
-                        self.ends[i]
-                            .c
-                            .handle_from(self.now, from, &mut d[..n], None);
+                        d.truncate(n);
+                        self.receive(i, d, None, self.at[1 - i]);
                     }
                 }
                 96..=103 => {

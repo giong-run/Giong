@@ -29,7 +29,7 @@ use bytes::BytesMut;
 use giong::sync::mpsc::{bounded, Receiver, Sender, TrySendError};
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 
-use crate::native::cid::{self, owner, Home};
+use crate::native::cid::{self, owner, Entropy, Home};
 
 /// Datagrams one endpoint holds from the others before it drops new ones, as a
 /// full socket buffer would.
@@ -390,16 +390,23 @@ impl Drop for Member {
 }
 
 /// Connection IDs that name the endpoint that issued them.
-pub(crate) struct HomeCids(pub(crate) Home);
+pub(crate) struct HomeCids {
+    home: Home,
+    entropy: Entropy,
+}
+
+impl HomeCids {
+    pub(crate) fn new(home: Home) -> HomeCids {
+        HomeCids {
+            home,
+            entropy: Entropy::default(),
+        }
+    }
+}
 
 impl ConnectionIdGenerator for HomeCids {
     fn generate_cid(&mut self) -> ConnectionId {
-        let mut random = [0; cid::LEN];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut random)
-            .expect("the system's random generator");
-        ConnectionId::new(&cid::issue(self.0, random))
+        ConnectionId::new(&cid::issue(self.home, self.entropy.draw()))
     }
 
     // Any connection ID laid out as giong issues them, whichever endpoint it
@@ -687,14 +694,14 @@ mod tests {
 
     #[test]
     fn ids_name_their_endpoint_and_any_giong_id_validates() {
-        let mut cids = HomeCids(home(9));
+        let mut cids = HomeCids::new(home(9));
         let id = cids.generate_cid();
         assert_eq!(id.len(), cid::LEN);
         assert_eq!(cid::home_of(&id), Some(home(9)));
         assert!(cids.validate(&id).is_ok());
         // Another worker's: valid, so that it can be answered with a
         // stateless reset when that worker is gone.
-        assert!(HomeCids(home(8)).validate(&id).is_ok());
+        assert!(HomeCids::new(home(8)).validate(&id).is_ok());
         // Not laid out as giong issues them.
         assert!(cids.validate(&ConnectionId::new(&[0; 7])).is_err());
         assert_ne!(id, cids.generate_cid());

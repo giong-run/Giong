@@ -2,7 +2,8 @@
 # (github.com/quic-interop/quic-interop-runner). The binary is built
 # outside, for the image's glibc (Ubuntu 24.04), by `run.sh`:
 #
-#   cargo build --release -p giong-http --example qns \
+#   RUSTFLAGS="--cfg giong_quic_interop" \
+#       cargo build --release -p giong-http --example qns \
 #       --features http3,client,giong-quic/unstable-native-quic
 #
 # ENGINE picks the QUIC engine: `native` (giong's own) or `quinn`

@@ -13,7 +13,7 @@
 //! stateless resets, path validation and migration.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::rc::Rc;
@@ -21,17 +21,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rustls::quic::{self as rq, DirectionalKeys, Keys, Secrets};
+use rustls::quic::{self as rq, DirectionalKeys, Keys, PacketKeySet, Secrets};
 
 use super::cid::ConnectionId;
 use super::frame::{self, code, ty, Close, Frame};
 use super::mtu::MtuSearch;
 use super::packet::{self, Kind};
 use super::params::TransportParams;
-use super::recovery::{self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Rtt};
+use super::ranges::shed;
+use super::recovery::{
+    self, Congestion, Controller, EcnCodepoint, EcnValidation, Pacer, Reordering, Rtt,
+};
 use super::space::{AckPolicy, SpaceId, Spaces};
-use super::stream::{self, ConnFlow, Dir, Initiator, Limits, Recv, Send, SendQueue, StreamId};
+use super::stream::{
+    self, Blocked, ConnFlow, Dir, IdHasher, Initiator, Limits, Recv, Send, SendQueue, StreamId,
+    StreamMap,
+};
 use super::tls::{self, Event as TlsEvent, Handshake};
+use super::waiting::HANDSHAKE_TIMEOUT;
 
 /// The smallest datagram a client may send an Initial packet in, and the
 /// size every endpoint must support (RFC 9000, 14.1).
@@ -108,7 +115,9 @@ impl Default for Config {
             key_update_after: None,
             datagram_frame_size: None,
             datagram_buffer: 1 << 20,
-            active_cid_limit: 4,
+            // As quinn-proto's: a client that kept a ticket from a server
+            // on that engine takes less for a violation (RFC 9000, 7.4.1).
+            active_cid_limit: 5,
             reset_key: None,
             send_buffer: 8 << 20,
             keep_alive: None,
@@ -182,14 +191,77 @@ pub struct Transmit {
     pub to: Option<SocketAddr>,
 }
 
-/// A PATH_CHALLENGE in progress (RFC 9000, 8.2).
+/// The validation of a path in progress (RFC 9000, 8.2).
 #[derive(Clone, Copy, Debug)]
 struct Challenge {
+    /// What the next PATH_CHALLENGE carries: each has data of its own (RFC
+    /// 9000, 8.2.1 and 13.3).
     data: [u8; 8],
-    /// When it goes (again).
+    /// What the last ones carried, the newest first, and whether each went
+    /// in a datagram of 1,200 bytes. The peer may answer any of them.
+    sent: [Option<([u8; 8], bool)>; CHALLENGES_KEPT],
+    /// The peer answered one that went in a shorter datagram: the address
+    /// is its own, and what is left to find out is whether the path
+    /// carries 1,200 bytes (RFC 9000, 8.2.3).
+    answered: bool,
+    /// When the first went.
+    since: Instant,
+    /// When the next goes.
     next_send: Instant,
     /// When the path counts as failed.
     deadline: Instant,
+}
+
+/// PATH_CHALLENGEs whose answer is still taken. Each goes twice as long
+/// after the first as the one before.
+const CHALLENGES_KEPT: usize = 4;
+
+impl Challenge {
+    /// The first goes `now`; without an answer the path fails after `wait`.
+    fn new(now: Instant, wait: Duration) -> Challenge {
+        Challenge {
+            data: super::random(),
+            sent: [None; CHALLENGES_KEPT],
+            answered: false,
+            since: now,
+            next_send: now,
+            deadline: now + wait,
+        }
+    }
+
+    /// The one due went `now`, in a datagram of 1,200 bytes or a shorter
+    /// one. The next goes after `pto`, and after twice as long each time,
+    /// as an Initial packet would (RFC 9000, 8.2.1).
+    fn on_sent(&mut self, now: Instant, whole: bool, pto: Duration) {
+        self.sent.rotate_right(1);
+        self.sent[0] = Some((self.data, whole));
+        self.data = super::random();
+        self.next_send = now + pto.max(now.saturating_duration_since(self.since));
+    }
+}
+
+/// A PATH_CHALLENGE for a path that is not in use: the one the peer
+/// apparently left, or one given up.
+#[derive(Clone, Copy, Debug)]
+struct OldPath {
+    to: SocketAddr,
+    dcid: ConnectionId,
+    data: [u8; 8],
+    /// Bytes that may go there: no limit for an address that was validated
+    /// (RFC 9000, 8.1).
+    room: usize,
+}
+
+/// A path that failed validation, for as long as the one gone back to has
+/// not answered: loss may have eaten the answers.
+#[derive(Clone, Copy, Debug)]
+struct GivenUp {
+    to: SocketAddr,
+    /// What may still be sent there of three times what came from it.
+    room: usize,
+    /// The peer had not changed our connection ID there, as after a NAT
+    /// rebinding, so its own stays the same as well (RFC 9000, 9.5).
+    same_cid: bool,
 }
 
 /// What a path learned, kept to go back to if the next one fails
@@ -197,10 +269,20 @@ struct Challenge {
 #[derive(Clone, Debug)]
 struct PrevPath {
     remote: Option<SocketAddr>,
+    /// The peer's connection ID last used on it, and ours that the peer did.
+    cid: ConnectionId,
+    dcid: ConnectionId,
+    /// Its number ([`Space::path`]), which is the one in use too if only
+    /// the peer's port changed.
+    path: u32,
     rtt: Rtt,
     cc: Controller,
+    reordering: Reordering,
+    pacer: Pacer,
     mtu: MtuSearch,
     ecn: EcnValidation,
+    /// What went out on it and is still neither acknowledged nor lost.
+    in_flight: u64,
 }
 
 /// The frames of a packet sent only to probe or answer on a path.
@@ -211,7 +293,32 @@ struct PathFrames {
     /// Sent to another address than the path's: outside its congestion
     /// control.
     off_path: bool,
+    /// The peer's connection ID to send to, if not the one in use.
+    dcid: Option<ConnectionId>,
+    /// With a PING, which makes the packet more than a probe.
+    ping: bool,
+    /// No longer than it has to be, not padded to the room there is.
+    short: bool,
 }
+
+/// A short packet is as much longer than the connection IDs we gave out
+/// (RFC 9000, 10.3).
+const RESET_ROOM: usize = 22;
+
+/// No datagram is built with less room than this.
+const SMALLEST_ROOM: usize = 64;
+
+/// No CRYPTO frame is written with less room than this.
+const LEAST_CRYPTO: usize = 16;
+/// A peer that moves is followed this many times in a row without having
+/// acknowledged what leaves nothing in flight from before it moved last.
+const MAX_MOVES_UNHEARD: u32 = 64;
+/// A PATH_CHALLENGE alone, in a packet no longer than it has to be, but with
+/// the longest connection ID and packet number: one that is due must fit.
+const CHALLENGE_ROOM: usize = 1 + 20 + 4 + PATH_FRAME + 16;
+
+/// A PATH_CHALLENGE or PATH_RESPONSE frame.
+const PATH_FRAME: usize = 9;
 
 /// PATH_RESPONSEs owed to other addresses than the path's, at most.
 const MAX_OFF_PATH_RESPONSES: usize = 4;
@@ -277,6 +384,10 @@ enum State {
 /// completed.
 const EARLY_SHORT_KEPT: usize = 4;
 
+/// None of them longer than this: a datagram may hold 64 KiB, and the
+/// client has proven nothing yet.
+const EARLY_SHORT_LEN: usize = 4096;
+
 /// A client remembers this many of the server's last tokens.
 const NEW_TOKENS_KEPT: usize = 8;
 
@@ -305,6 +416,27 @@ enum Retx {
     NewCid(u64),
     /// RETIRE_CONNECTION_ID of the peer's ID with this sequence number.
     RetireCid(u64),
+    /// A 1-RTT ACK of several ranges, up to this packet: never sent again.
+    Ack(u64),
+    /// DATA_BLOCKED, STREAM_DATA_BLOCKED or STREAMS_BLOCKED.
+    Blocked(Scope),
+}
+
+/// What a limit of the peer's is for.
+#[derive(Clone, Copy, Debug)]
+enum Scope {
+    Connection,
+    Stream(StreamId),
+    Streams(Dir),
+}
+
+impl Retx {
+    /// Whether a probe leaves it in the packet that carried it. A token: the
+    /// peer would have it twice if the packet was only late, and it goes
+    /// again once lost. An MTU probe or ACK.
+    fn stays(&self) -> bool {
+        matches!(self, Retx::MtuProbe(_) | Retx::NewToken(_) | Retx::Ack(_))
+    }
 }
 
 /// What a connection goes by of the peer's transport parameters, once it
@@ -324,6 +456,7 @@ struct PeerParams {
     active_connection_id_limit: u64,
     max_datagram_frame_size: Option<u64>,
     disable_active_migration: bool,
+    grease_quic_bit: bool,
 }
 
 impl From<&TransportParams> for PeerParams {
@@ -342,8 +475,35 @@ impl From<&TransportParams> for PeerParams {
             active_connection_id_limit: p.active_connection_id_limit,
             max_datagram_frame_size: p.max_datagram_frame_size,
             disable_active_migration: p.disable_active_migration,
+            grease_quic_bit: p.grease_quic_bit,
         }
     }
+}
+
+/// Eight bits nobody can tell in advance, for the header bits that mean
+/// nothing. No secret hangs on them.
+fn noise() -> u8 {
+    // Tests: the same bits for the same seed.
+    #[cfg(test)]
+    return super::random::<1>()[0];
+    #[cfg(not(test))]
+    noise_of_thread()
+}
+
+#[cfg(not(test))]
+fn noise_of_thread() -> u8 {
+    thread_local! {
+        static STATE: std::cell::Cell<u64> = std::cell::Cell::new(u64::from_le_bytes(super::random()) | 1);
+    }
+    STATE.with(|s| {
+        // xorshift64*
+        let mut x = s.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s.set(x);
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+    })
 }
 
 /// The `ack_delay_exponent` we announce.
@@ -361,6 +521,14 @@ struct StreamState {
     /// grow the queue by an event a frame).
     readable_queued: bool,
     writable_queued: bool,
+}
+
+impl StreamState {
+    /// Whether nothing needs either half any more.
+    fn is_done(&self) -> bool {
+        !self.send.as_ref().is_some_and(|x| !x.is_done())
+            && !self.recv.as_ref().is_some_and(|r| !r.is_done())
+    }
 }
 
 /// What a queued datagram counts against [`Config::datagram_buffer`]: its
@@ -388,22 +556,35 @@ impl TransportError {
     }
 }
 
-impl From<stream::Error> for TransportError {
-    fn from(e: stream::Error) -> TransportError {
-        TransportError::new(e.code, 0, e.reason)
-    }
-}
-
 impl From<tls::Error> for TransportError {
     fn from(e: tls::Error) -> TransportError {
         TransportError::new(e.code, ty::CRYPTO, e.reason)
     }
 }
 
+/// Packets kept back from a key's confidentiality limit for the
+/// CONNECTION_CLOSE: it goes again as the 1st, 2nd, 4th, .. packet comes in,
+/// at most 32 times ([`Connection::heard_closing`]).
+const CLOSES: u64 = 64;
+
+/// What the CONNECTION_CLOSE of a connection closed here says.
+#[derive(Clone)]
+struct Closing {
+    /// The application closed it, with a code of its own.
+    app: bool,
+    code: u64,
+    frame_type: u64,
+    reason: Vec<u8>,
+}
+
 /// Header fields copied out of a received packet before it is opened in
 /// place.
 struct Parsed {
     kind: Kind,
+    /// 0 for a short header.
+    version: u32,
+    /// Whether an Initial carries a token.
+    token: bool,
     scid: ConnectionId,
     dcid: ConnectionId,
     pn_offset: usize,
@@ -420,8 +601,9 @@ pub struct Connection {
     keys: [Option<Keys>; 3],
     /// 1-RTT secrets the next key updates derive from.
     next_secrets: Option<Secrets>,
-    /// The keys of the next key phase, ready for the peer's update.
-    next_keys: Option<rustls::quic::PacketKeySet>,
+    /// The keys of the next key phase, for the peer's update: ready from
+    /// the packet [`NEXT_KEYS_AT`] on, made when first wanted before that.
+    next_keys: Option<PacketKeySet>,
     /// The peer's previous key, for packets reordered across an update.
     prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
     key_phase: bool,
@@ -439,8 +621,10 @@ pub struct Connection {
     /// packet in the other phase above it is the peer's update, one below
     /// it was sent before the update (RFC 9001, 6.5).
     phase_first_received: Option<u64>,
-    /// When the peer's previous key goes: three PTOs after the update
-    /// (RFC 9001, 6.5).
+    /// When the peer's previous key goes: three PTOs after its first packet
+    /// under the next one (RFC 9001, 6.5). Not before: a peer that has not
+    /// heard of our update, over a path that stalls, still sends with the
+    /// old key, and nothing it sends could be read.
     prev_remote_until: Option<Instant>,
     /// The AEAD's confidentiality and integrity limits (RFC 9001, 6.6),
     /// and the packets received so far that failed authentication.
@@ -449,8 +633,10 @@ pub struct Connection {
     discarded: [bool; 3],
     /// 0-RTT (RFC 9001, 4.6): a client resuming with early data seals with
     /// these keys until 1-RTT keys come; a server that took the early data
-    /// opens with them until the first 1-RTT packet.
+    /// opens with them until three PTOs after the first 1-RTT packet, for
+    /// early packets the network held back (RFC 9001, 4.9.3).
     zero_rtt: Option<DirectionalKeys>,
+    zero_rtt_until: Option<Instant>,
     /// Client: it offered early data; server: it took it.
     early: bool,
     /// Client: the server accepted the early data.
@@ -481,6 +667,9 @@ pub struct Connection {
     /// The reset token of the ID we send to (`remote_cids[remote_seq]`),
     /// looked at for every datagram.
     remote_token: Option<[u8; 16]>,
+    /// Which of the spare ones went to an address off the path, in the
+    /// answer to a probe from there.
+    probed: Vec<(u64, SocketAddr)>,
     retire_prior_to: u64,
     retires_due: Vec<u64>,
     /// The Destination Connection ID of the packet being handled.
@@ -491,8 +680,9 @@ pub struct Connection {
     original_dcid: ConnectionId,
     /// A client takes the server's Source Connection ID once.
     remote_cid_set: bool,
-    /// Client: the Source Connection ID of the server's first Initial.
-    server_scid: Option<ConnectionId>,
+    /// The Source Connection ID of the peer's long packets, once settled:
+    /// packets with another are not its (RFC 9000, 7.2).
+    peer_scid: Option<ConnectionId>,
     /// The token every Initial carries: the one of the server's Retry
     /// after it came (RFC 9000, 17.2.5), before that the one an earlier
     /// connection got in a NEW_TOKEN frame ([`Connection::set_token`]).
@@ -501,14 +691,14 @@ pub struct Connection {
     pub(crate) retry_scid: Option<ConnectionId>,
     peer_params: Option<PeerParams>,
     state: State,
-    close: Option<(bool, TransportError)>,
-    /// Boxed: a node of the map has room for eleven.
-    streams: BTreeMap<StreamId, Box<StreamState>>,
+    close: Option<Closing>,
+    /// Boxed: the map has places to spare.
+    streams: StreamMap<Box<StreamState>>,
     accept_queue: VecDeque<StreamId>,
     bidi: Limits,
     uni: Limits,
     flow: ConnFlow,
-    retx: HashMap<u32, Vec<Retx>, BuildHasherDefault<TokenHasher>>,
+    retx: HashMap<u32, Vec<Retx>, BuildHasherDefault<IdHasher>>,
     /// Emptied record lists, for the next packets.
     retx_spare: Vec<Vec<Retx>>,
     next_token: u32,
@@ -522,6 +712,9 @@ pub struct Connection {
     confirmed: bool,
     /// The data of the peer's PATH_CHALLENGEs on the path not answered yet.
     path_response: VecDeque<[u8; 8]>,
+    /// One of them went although the window was full, and no probe timeout
+    /// has passed since.
+    answered_past_window: bool,
     /// The peer's address on the path in use, once known.
     remote: Option<SocketAddr>,
     /// Where the datagram being handled came from, and its length.
@@ -530,11 +723,24 @@ pub struct Connection {
     /// Whether the packet being handled carried a frame other than the
     /// probing ones (RFC 9000, 9.1).
     rx_non_probing: bool,
+    /// The packet being read brought stream data that could not be kept.
+    rx_refused: bool,
     /// PATH_RESPONSEs owed to other addresses, with the length of the
-    /// datagram that challenged (three times it may go back).
-    off_path_responses: Vec<(SocketAddr, [u8; 8], usize)>,
-    challenge: Option<Challenge>,
+    /// datagram that challenged (three times it may go back), which one
+    /// it was, by [`Stats::received_datagrams`], and whether it came to
+    /// another connection ID than the path in use does: the peer probes.
+    off_path_responses: Vec<(SocketAddr, [u8; 8], usize, u64, bool)>,
+    /// Boxed: paths change seldom.
+    challenge: Option<Box<Challenge>>,
     prev_path: Option<Box<PrevPath>>,
+    /// The PATH_CHALLENGE due on the path the peer left.
+    old_path: Option<OldPath>,
+    /// Moves followed in a row with something sent before the last one still
+    /// remembered, and the first packet number after that one.
+    moves: (u32, u64),
+    path_given_up: Option<GivenUp>,
+    /// Paths used so far: the number of the last one.
+    paths: u32,
     /// Set while a path packet is built.
     path_only: Option<PathFrames>,
     /// The packet being handled is a 0-RTT one.
@@ -561,16 +767,26 @@ pub struct Connection {
     /// error) frames to send.
     resets_due: Vec<(StreamId, u64, u64)>,
     stops_due: Vec<(StreamId, u64)>,
+    /// STOP_SENDING (stream, error) frames of the packet being read, for
+    /// after its other frames: an ACK behind one may say that the peer has
+    /// the whole stream.
+    stops_heard: Vec<(StreamId, u64)>,
     /// Streams with something to send, in the order they send it.
     send_queue: SendQueue,
-    /// Streams whose RESET_STREAM is not acknowledged yet: sent again
-    /// when lost, even once the stream itself is gone.
-    resets_unacked: Vec<StreamId>,
+    /// MAX_DATA went up in the datagram being read: writers may go on.
+    wake_writers: bool,
     /// When a PING keeps the connection alive ([`Config::keep_alive`]).
     keep_alive_at: Option<Instant>,
     /// Streams whose MAX_STREAM_DATA may be due (some may no longer be).
     windows_due: Vec<StreamId>,
+    /// The limits the peer may have to be told of that they hold us up
+    /// (some may have gone up meanwhile).
+    blocked_due: Vec<Scope>,
     close_sent: bool,
+    /// Another client has its place: over once the CONNECTION_CLOSE went.
+    given_up: bool,
+    /// Datagrams heard since the connection was closed.
+    heard_closing: u32,
     /// Anti-amplification (RFC 9000, 8.1): a server sends at most three
     /// times what it received until the client's address is validated.
     validated: bool,
@@ -579,17 +795,29 @@ pub struct Connection {
     /// may be a stateless reset.
     opened: u64,
     bytes_out: u64,
-    idle_deadline: Instant,
+    /// `None` for an established connection without an idle timeout.
+    idle_deadline: Option<Instant>,
+    /// Server: when the client must be done with its handshake, whatever
+    /// it sends meanwhile.
+    handshake_until: Option<Instant>,
+    /// Nothing ack-eliciting was sent since the last packet came: the next
+    /// such packet starts the idle timer again (RFC 9000, 10.1).
+    idle_restart: bool,
     drain_deadline: Option<Instant>,
     events: VecDeque<Event>,
     // Loss recovery and congestion control (RFC 9002).
     rtt: Rtt,
     cc: Controller,
+    /// What the path in use showed of packets that overtake each other.
+    reordering: Reordering,
     pacer: Pacer,
     /// When the pacer lets the next datagram go, while it holds one back.
     paced_until: Option<Instant>,
     /// Bytes of packets in flight.
     in_flight: u64,
+    /// The bytes sent since [`rest`](Self::rest) found the peer to have
+    /// everything.
+    pub(crate) burst: u64,
     /// Probe timeouts in a row without an acknowledgement.
     pto_count: u32,
     /// Ack-eliciting probe packets owed per space after a PTO.
@@ -603,9 +831,17 @@ pub struct Connection {
     pub(crate) lost_packets: u64,
     /// Set while the congestion window is full: packets carry ACKs only.
     ack_only: bool,
+    /// The window was just made smaller for a loss, and one packet may go
+    /// past it, so that what was lost goes again at once (RFC 9002, 7.3.2).
+    resend_now: bool,
     /// The last time the connection could have sent more than it did, it
     /// had nothing to send (RFC 9002, 7.8): the window does not grow.
     app_limited: bool,
+    /// The 1-RTT packets below this number were in flight, or before that,
+    /// when the congestion window was last full.
+    window_filled: u64,
+    /// And those when the socket last had no room for what came next.
+    pub(crate) held_back: u64,
     mtu: MtuSearch,
     /// Set while a path MTU probe is built: PING and padding only.
     probe_only: bool,
@@ -620,6 +856,17 @@ pub struct Connection {
     pub(crate) ce_events: u64,
 }
 
+/// At most `n` bytes of a close reason, whole characters if it is text.
+fn cut(reason: &[u8], mut n: usize) -> &[u8] {
+    // A character's later bytes, three at most.
+    for _ in 0..3 {
+        if n > 0 && reason.get(n).is_some_and(|b| b & 0xc0 == 0x80) {
+            n -= 1;
+        }
+    }
+    &reason[..n.min(reason.len())]
+}
+
 fn sidx(s: SpaceId) -> usize {
     match s {
         SpaceId::Initial => 0,
@@ -627,6 +874,20 @@ fn sidx(s: SpaceId) -> usize {
         SpaceId::Data => 2,
     }
 }
+
+/// Room a datagram must have left for the next packet to go in it: a long
+/// header with the longest connection IDs, the AEAD tag and a few frames.
+const NEXT_PACKET: usize = 128;
+
+/// The peer's 1-RTT packet number from which on the keys of the next phase
+/// are kept ready. RFC 9001 (6.3) wants them there before the peer's update,
+/// so that the time a packet takes does not tell its key phase bit. But they
+/// are as much work as the 1-RTT keys, and 1.2 kB: a client that never
+/// finishes its handshake, or closes after a request or two, is spared them.
+/// An update that comes sooner (the same section allows it) has them made
+/// then, once: the time that takes can tell the key phase bit of one packet
+/// in the connection, no more.
+const NEXT_KEYS_AT: u64 = 16;
 
 /// Handshake retransmissions per connection that go before their PTO
 /// ([`Connection::speed_up`]).
@@ -637,27 +898,43 @@ const SPACES: [SpaceId; 3] = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Dat
 /// Emptied record lists a connection keeps for its next packets: about a
 /// window's worth of packets in flight at a time.
 const RETX_SPARE: usize = 256;
+/// And with fewer packets than that in flight, at most this many.
+const RETX_SPARE_QUIET: usize = 8;
 
-/// The hasher of packet tokens: a connection's own counter, never the
-/// peer's choice, so a multiply spreads them well enough (SipHash cost
-/// more than 1% of a bulk send).
-#[derive(Default)]
-struct TokenHasher(u64);
-
-impl Hasher for TokenHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.0 = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
+/// Writes a server's refusal of a connection it does not make: a
+/// CONNECTION_CLOSE with `error` in an Initial packet (RFC 9000, 10.2.3),
+/// from `local` to a client at `scid` whose Initial went to `dcid`.
+pub(super) fn write_refusal(
+    out: &mut [u8],
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    local: &ConnectionId,
+    error: u64,
+) -> Option<usize> {
+    let close = Frame::ConnectionClose(Close {
+        error,
+        frame_type: Some(0),
+        reason: b"",
+    });
+    let (pn_len, tag) = (1, 16);
+    let header = packet::long_header_len(Kind::Initial, scid.len(), local.len(), 0, pn_len);
+    let len = close.encode(out.get_mut(header..)?)?;
+    let end = header + len + tag;
+    let (_, pn_offset) = packet::write_long(
+        out,
+        Kind::Initial,
+        packet::V1,
+        scid,
+        local,
+        &[],
+        0,
+        pn_len,
+        len,
+        tag,
+    )?;
+    let keys = initial_keys(dcid, rustls::Side::Server).local;
+    packet::seal(out.get_mut(..end)?, pn_offset, 0, &keys).ok()?;
+    Some(end)
 }
 
 /// Our connection IDs the peer holds at most, whatever its limit.
@@ -671,14 +948,7 @@ const MAX_RETIRES_DUE: usize = 64;
 fn reset_token(config: &Config, cid: &[u8]) -> [u8; 16] {
     match &config.reset_key {
         Some(k) => k.token(cid),
-        None => {
-            use ring::rand::SecureRandom;
-            let mut t = [0; 16];
-            ring::rand::SystemRandom::new()
-                .fill(&mut t)
-                .expect("the system's random source");
-            t
-        }
+        None => super::random(),
     }
 }
 
@@ -688,19 +958,21 @@ fn same_token(a: &[u8; 16], b: &[u8]) -> bool {
     b.len() == 16 && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The keys of the next key phase, made from `secrets` if they are not yet.
+fn made<'a>(
+    keys: &'a mut Option<PacketKeySet>,
+    secrets: &mut Option<Secrets>,
+) -> Option<&'a PacketKeySet> {
+    if keys.is_none() {
+        *keys = Some(secrets.as_mut()?.next_packet_keys());
+    }
+    keys.as_ref()
+}
+
 fn initial_keys(dcid: &[u8], side: rustls::Side) -> Keys {
-    let suite = rustls::crypto::ring::default_provider()
-        .cipher_suites
-        .iter()
-        .find_map(|s| match s {
-            rustls::SupportedCipherSuite::Tls13(t)
-                if t.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 =>
-            {
-                Some(*t)
-            }
-            _ => None,
-        })
-        .expect("ring provides TLS13_AES_128_GCM_SHA256");
+    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .expect("a TLS 1.3 suite");
     Keys::initial(
         rq::Version::V1,
         suite,
@@ -726,6 +998,8 @@ impl Connection {
             ack_delay_exponent: ACK_DELAY_EXPONENT,
             max_ack_delay: config.ack.max_delay.as_millis() as u64,
             max_datagram_frame_size: config.datagram_frame_size,
+            // See `packet::parse`.
+            grease_quic_bit: true,
             ..TransportParams::default()
         }
     }
@@ -768,6 +1042,7 @@ impl Connection {
             auth_failures: 0,
             discarded: [false; 3],
             zero_rtt: None,
+            zero_rtt_until: None,
             datagrams_in: VecDeque::new(),
             datagrams_in_bytes: 0,
             datagrams_out: VecDeque::new(),
@@ -784,19 +1059,20 @@ impl Connection {
             remote_cids: BTreeMap::new(),
             remote_seq: 0,
             remote_token: None,
+            probed: Vec::new(),
             retire_prior_to: 0,
             retires_due: Vec::new(),
             rx_dcid: local_cid,
             path_dcid: local_cid,
             original_dcid,
             remote_cid_set: false,
-            server_scid: None,
+            peer_scid: None,
             token: Vec::new(),
             retry_scid: None,
             peer_params: None,
             state: State::Handshaking,
             close: None,
-            streams: BTreeMap::new(),
+            streams: StreamMap::default(),
             accept_queue: VecDeque::new(),
             bidi: Limits::new(0, config.max_streams_bidi),
             uni: Limits::new(0, config.max_streams_uni),
@@ -809,13 +1085,19 @@ impl Connection {
             new_tokens: Vec::new(),
             confirmed: false,
             path_response: VecDeque::new(),
+            answered_past_window: false,
             remote: None,
             rx_from: None,
             rx_len: 0,
             rx_non_probing: false,
+            rx_refused: false,
             off_path_responses: Vec::new(),
             challenge: None,
             prev_path: None,
+            old_path: None,
+            moves: (0, 0),
+            path_given_up: None,
+            paths: 0,
             path_only: None,
             rx_zero_rtt: false,
             early_short: Vec::new(),
@@ -828,30 +1110,46 @@ impl Connection {
             stats: Stats::default(),
             resets_due: Vec::new(),
             stops_due: Vec::new(),
+            stops_heard: Vec::new(),
             send_queue: SendQueue::default(),
-            resets_unacked: Vec::new(),
+            wake_writers: false,
             keep_alive_at: None,
             windows_due: Vec::new(),
+            blocked_due: Vec::new(),
             close_sent: false,
+            given_up: false,
+            heard_closing: 0,
             validated: side == Initiator::Client,
             bytes_in: 0,
             opened: 0,
             bytes_out: 0,
-            idle_deadline: now + config.idle_timeout,
+            idle_deadline: now.checked_add(match config.idle_timeout {
+                Duration::ZERO => HANDSHAKE_TIMEOUT,
+                t => t,
+            }),
+            handshake_until: (side == Initiator::Server)
+                .then(|| now.checked_add(HANDSHAKE_TIMEOUT))
+                .flatten(),
+            idle_restart: true,
             drain_deadline: None,
             events: VecDeque::new(),
             rtt: Rtt::default(),
             cc: Controller::new(config.congestion, config.max_datagram),
+            reordering: Reordering::default(),
             pacer: Pacer::new(),
             paced_until: None,
             in_flight: 0,
+            burst: 0,
             pto_count: 0,
             probes: [0; 3],
             speedups: HANDSHAKE_SPEEDUPS,
             last_sent: now,
             lost_packets: 0,
             ack_only: false,
+            resend_now: false,
             app_limited: true,
+            window_filled: 0,
+            held_back: 0,
             mtu: MtuSearch::new(config.max_datagram, config.max_mtu),
             probe_only: false,
             ecn: EcnValidation::new(config.ecn),
@@ -907,6 +1205,11 @@ impl Connection {
     /// if the peer takes no datagrams (or has not said yet).
     pub fn max_datagram_size(&self) -> Option<usize> {
         let peer = self.peer_params.as_ref()?.max_datagram_frame_size?;
+        // 0 says the same as no parameter (RFC 9221, 3), and an empty
+        // datagram takes 2 bytes: its type and its length.
+        if peer < 2 {
+            return None;
+        }
         // Type and a length of up to 4 bytes; a short header with the
         // longest packet number, and the AEAD tag.
         let frame = usize::try_from(peer)
@@ -944,6 +1247,7 @@ impl Connection {
     /// The next datagram received, oldest first.
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
         let d = self.datagrams_in.pop_front()?;
+        shed!(self.datagrams_in);
         self.datagrams_in_bytes -= queued_size(&d);
         Some(d)
     }
@@ -990,6 +1294,7 @@ impl Connection {
             now,
         );
         c.remote_cid_set = true;
+        c.peer_scid = Some(client_scid);
         Ok(c)
     }
 
@@ -1025,6 +1330,7 @@ impl Connection {
             now,
         );
         c.remote_cid_set = true;
+        c.peer_scid = Some(client_scid);
         c.validated = true;
         Ok(c)
     }
@@ -1034,7 +1340,7 @@ impl Connection {
     /// carries a token. The client starts over towards the Retry's Source
     /// Connection ID, with new Initial keys and the token, and sends its
     /// handshake again; packet numbers go on.
-    fn on_retry(&mut self, buf: &[u8], p: &Parsed) {
+    fn on_retry(&mut self, buf: &[u8], p: &Parsed) -> Result<(), TransportError> {
         if self.side != Initiator::Client
             || self.remote_cid_set
             || self.retry_scid.is_some()
@@ -1042,21 +1348,36 @@ impl Connection {
             || p.scid == self.remote_cid
             || !packet::retry_is_valid(&self.original_dcid, buf)
         {
-            return;
+            return Ok(());
         }
         let Ok(h) = packet::parse(buf, self.local_cid.len()) else {
-            return;
+            return Ok(());
         };
         if h.token.is_empty() {
-            return;
+            return Ok(());
+        }
+        // Every Initial from now on has the token, the tag and a piece of
+        // the handshake, whichever connection ID the server goes on with.
+        // With no room for them nothing would follow, until the timeout.
+        let (scid, token) = (self.local_cid.len(), h.token.len());
+        let header = packet::long_header_len(Kind::Initial, packet::MAX_CID, scid, token, 4);
+        if header + 16 + LEAST_CRYPTO > self.config.max_datagram {
+            return Err(TransportError::new(
+                code::PROTOCOL_VIOLATION,
+                0,
+                "Initial token leaves insufficient packet space",
+            ));
         }
         self.token = h.token.to_vec();
         self.retry_scid = Some(p.scid);
         self.remote_cid = p.scid;
         self.keys[0] = Some(initial_keys(&p.scid, rustls::Side::Client));
-        // What went out under the old keys goes again under the new ones;
-        // the timers start over (RFC 9002, 6.3).
-        for sent in self.spaces[0].discard() {
+        // What went out under the old keys goes again under the new ones,
+        // and so does the early data, which the server dropped with the
+        // Initial (RFC 9000, 17.2.5.3); the timers and congestion control
+        // start over (RFC 9002, 6.3).
+        let early = self.spaces[2].discard();
+        for sent in self.spaces[0].discard().into_iter().chain(early) {
             if sent.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
             }
@@ -1069,6 +1390,11 @@ impl Connection {
         }
         self.pto_count = 0;
         self.probes = [0; 3];
+        // The window is as it was, with nothing acknowledged yet. The pacer
+        // let out as much as it may at once, and what comes back at the
+        // round trip assumed so far is a datagram in 26 ms.
+        self.pacer = Pacer::new();
+        Ok(())
     }
 
     /// A Version Negotiation packet (RFC 9000, 6.2): taken only by a
@@ -1155,7 +1481,10 @@ impl Connection {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        let e = self.events.pop_front()?;
+        let Some(e) = self.events.pop_front() else {
+            shed!(self.events);
+            return None;
+        };
         match e {
             Event::Readable(id) => {
                 if let Some(s) = self.streams.get_mut(&id) {
@@ -1214,6 +1543,9 @@ impl Connection {
         self.rx_ecn = ecn;
         self.handle_datagram(now, datagram);
         self.rx_ecn = None;
+        if self.wake_writers {
+            self.wake_writers();
+        }
     }
 
     /// [`Connection::handle_ecn`] for a datagram from `from`. A server
@@ -1231,8 +1563,13 @@ impl Connection {
         match self.remote {
             None => self.remote = Some(from),
             Some(r) if r != from => {
-                // Not before the handshake is confirmed (RFC 9000, 9).
-                if self.side == Initiator::Client || !self.confirmed {
+                // Not before the handshake is confirmed (RFC 9000, 9), and
+                // a client from elsewhere is not on this machine now: it
+                // is someone who wants the server to send there (21.5.6),
+                // unless that is the address it has proven.
+                let local = |a: SocketAddr| a.ip().to_canonical().is_loopback();
+                let lured = local(from) && !local(r) && self.validated_addr() != Some(from);
+                if self.side == Initiator::Client || !self.confirmed || lured {
                     return;
                 }
             }
@@ -1248,19 +1585,29 @@ impl Connection {
         self.remote = Some(addr);
     }
 
-    /// Server: refuses the connection before reading anything of the
-    /// handshake, with a CONNECTION_CLOSE of CONNECTION_REFUSED in an
-    /// Initial packet (RFC 9000, 10.2.3).
-    pub(super) fn refuse(&mut self, now: Instant) {
-        self.close = Some((false, TransportError::new(code::CONNECTION_REFUSED, 0, "")));
-        self.state = State::Closing;
-        self.drain_deadline = Some(now + self.drain_time());
+    /// Packets authenticated so far: none, and nothing says that what came
+    /// was a client's.
+    pub(super) fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    /// Server: tokens sent, or to be sent, that the client has not
+    /// acknowledged.
+    pub(super) fn tokens_outstanding(&self) -> usize {
+        self.new_tokens.len().max(self.new_tokens_due.len())
     }
 
     /// The stateless reset token of the peer's connection ID in use: a
-    /// short packet ending in it ends the connection.
+    /// datagram that cannot be read and ends in it ends the connection.
     pub(super) fn peer_reset_token(&self) -> Option<[u8; 16]> {
         self.remote_token
+    }
+
+    /// Where a stateless reset of the peer's may come from: the address of
+    /// the last path it has proven, as anyone can put any on a packet.
+    pub(super) fn reset_addr(&self) -> Option<SocketAddr> {
+        self.validated_addr()
+            .filter(|_| self.validated || self.prev_path.is_some())
     }
 
     /// The peer's address on the path in use, once
@@ -1272,7 +1619,7 @@ impl Connection {
     /// Whether the path in use is validated: the handshake did it for the
     /// first one, a PATH_RESPONSE for later ones.
     pub fn path_validated(&self) -> bool {
-        self.validated && self.challenge.is_none()
+        self.validated && self.challenge.as_ref().is_none_or(|c| c.answered)
     }
 
     /// The peer's address on the last path that was validated, which the
@@ -1284,6 +1631,50 @@ impl Connection {
             Some(prev) if !self.path_validated() => prev.remote,
             _ => self.remote,
         }
+    }
+
+    /// The path just left, if a PATH_RESPONSE had proven its address: a
+    /// short one is enough for that, but not to fall back to.
+    #[cfg(any(test, fuzzing))]
+    #[doc(hidden)]
+    pub fn left_addr(&self) -> Option<SocketAddr> {
+        let proven = self.old_path.filter(|old| old.room == usize::MAX);
+        proven.map(|old| old.to)
+    }
+
+    /// Bytes that may be sent before the peer's address is validated (RFC
+    /// 9000, 8.1); no limit after that.
+    fn allowance(&self) -> usize {
+        if self.validated {
+            return usize::MAX;
+        }
+        let left = (3 * self.bytes_in).saturating_sub(self.bytes_out);
+        usize::try_from(left).unwrap_or(usize::MAX)
+    }
+
+    /// What of that is for anything but path frames. While the peer's address
+    /// is not proven, room for three PATH_CHALLENGEs is kept: the answer to
+    /// one lifts the limit, and the first may be lost. A client that only
+    /// acknowledges leaves room for little more. A PATH_RESPONSE may use it
+    /// up: it goes in 1,200 bytes wherever the limit lets it (8.2.2), to a
+    /// client that says more than ACKs.
+    fn room(&self) -> usize {
+        let kept = match self.challenge {
+            Some(_) if !self.validated => 3 * CHALLENGE_ROOM,
+            _ => 0,
+        };
+        self.allowance().saturating_sub(kept)
+    }
+
+    /// Held by that limit: nothing goes before more comes from the peer,
+    /// whatever is due, but for path frames.
+    fn held(&self) -> bool {
+        self.room() < SMALLEST_ROOM
+    }
+
+    /// Whether a PATH_CHALLENGE on the path in use may go.
+    fn may_challenge(&self) -> bool {
+        self.allowance() >= CHALLENGE_ROOM
     }
 
     /// A client whose socket moved (a new local address or port: the
@@ -1301,11 +1692,16 @@ impl Connection {
                 .peer_params
                 .as_ref()
                 .is_some_and(|p| !p.disable_active_migration)
-            || !self.switch_remote_cid()
+            || self
+                .remote_cids
+                .range(self.remote_seq + 1..)
+                .next()
+                .is_none()
         {
             return false;
         }
         self.save_path();
+        self.switch_remote_cid(None);
         self.reset_path_state();
         self.start_challenge(now);
         true
@@ -1314,8 +1710,42 @@ impl Connection {
     /// The peer moved to `from`: the path follows (RFC 9000, 9.3).
     #[cold]
     fn on_peer_migrated(&mut self, now: Instant, from: SocketAddr) {
+        self.path_given_up = None;
+        if self
+            .prev_path
+            .as_ref()
+            .is_some_and(|p| p.remote == Some(from))
+        {
+            // Back on the path it was validated on: it never left, someone
+            // sent a copy of its packet from elsewhere (RFC 9000, 9.3.3),
+            // or it returned.
+            self.restore_path();
+            self.path_dcid = self.rx_dcid;
+            self.take_responses(from);
+            return;
+        }
+        // Each path starts with a window of its own: a client that has a
+        // network of addresses to come from and acknowledges nothing would
+        // have what went to all of them remembered. An ACK of what went out
+        // after the last move leaves nothing of the paths before it, but for
+        // one of a packet that is not remembered itself, a PATH_CHALLENGE to
+        // the address left: so it is asked whether anything is left.
+        let data = &self.spaces[sidx(SpaceId::Data)];
+        let heard = data.sent().next().is_none_or(|p| p.pn >= self.moves.1);
+        let unheard = if heard { 0 } else { self.moves.0 };
+        if unheard == MAX_MOVES_UNHEARD {
+            return;
+        }
+        self.moves = (unheard + 1, data.next_pn());
+        let was_validated = self.path_validated();
         self.save_path();
         let old = self.remote.replace(from);
+        self.old_path = old.filter(|_| was_validated).map(|to| OldPath {
+            to,
+            dcid: self.remote_cid,
+            data: super::random(),
+            room: usize::MAX,
+        });
         if old.map(|o| o.ip()) != Some(from.ip()) {
             // A new path; only a port change (a NAT rebinding) keeps what
             // the old one learned (RFC 9000, 9.4).
@@ -1330,53 +1760,128 @@ impl Connection {
         // a trace of the path, which may not have seen the frames that
         // gave the next one, can still follow it.
         if self.rx_dcid != self.path_dcid {
-            self.switch_remote_cid();
+            self.switch_remote_cid(Some(from));
         }
         self.path_dcid = self.rx_dcid;
+        self.take_responses(from);
         self.start_challenge(now);
     }
 
-    /// Keeps the path in use to go back to, if it is validated.
+    /// The answers owed to `from`, where the path leads now, are the
+    /// path's: they count against what may be sent there before it is
+    /// validated. Those owed to where it led are not for `from`.
+    #[cold]
+    fn take_responses(&mut self, from: SocketAddr) {
+        self.path_response.clear();
+        self.off_path_responses.retain(|&(to, data, ..)| {
+            if to == from {
+                self.path_response.push_back(data);
+            }
+            to != from
+        });
+    }
+
+    /// Keeps the path in use to go back to, if it is validated in full: one
+    /// proven by a short challenge alone may not carry what QUIC needs (RFC
+    /// 9000, 8.2.3). If it is not, but is the last validated one but for the
+    /// peer's port, what was learned since is kept with that.
     #[cold]
     fn save_path(&mut self) {
-        if !self.path_validated() {
-            return;
-        }
+        let path = self.data_path();
+        let remote = match &self.prev_path {
+            _ if self.validated && self.challenge.is_none() => self.remote,
+            Some(prev) if prev.path == path => prev.remote,
+            _ => return,
+        };
+        let mut mtu = self.mtu.clone();
+        mtu.forget_probe();
         self.prev_path = Some(Box::new(PrevPath {
-            remote: self.remote,
+            remote,
+            cid: self.remote_cid,
+            dcid: self.path_dcid,
+            path,
             rtt: self.rtt,
             cc: self.cc.clone(),
-            mtu: self.mtu.clone(),
+            reordering: self.reordering.settled(),
+            pacer: self.pacer.clone(),
+            mtu,
             ecn: self.ecn.clone(),
+            in_flight: self.in_flight,
         }));
     }
 
+    /// Another path is in use from here on: what was sent before says
+    /// nothing about it, neither about its congestion nor its round trip
+    /// (RFC 9000, 9.4). Only the 1-RTT space is left when paths change.
     #[cold]
     fn reset_path_state(&mut self) {
+        self.paths += 1;
+        self.spaces[sidx(SpaceId::Data)].path = self.paths;
+        self.in_flight = 0;
+        self.pto_count = 0;
         self.rtt = Rtt::default();
         self.cc = Controller::new(self.config.congestion, self.config.max_datagram);
+        self.reordering = Reordering::default();
         self.mtu = MtuSearch::new(self.config.max_datagram, self.config.max_mtu);
         if let Some(p) = &self.peer_params {
             self.mtu.set_peer_max(p.max_udp_payload_size);
         }
-        self.ecn = EcnValidation::new(self.config.ecn);
+        self.ecn.move_to(None, self.config.ecn);
         self.pacer = Pacer::new();
+    }
+
+    /// The number of the path 1-RTT packets go out on ([`Space::path`]).
+    fn data_path(&self) -> u32 {
+        self.spaces[sidx(SpaceId::Data)].path
+    }
+
+    /// A packet that went out on another path than the one in use left the
+    /// network. It counts for the path to go back to, if that is its own.
+    fn left_other_path(&mut self, p: &super::space::Sent) -> Option<&mut PrevPath> {
+        let prev = self.prev_path.as_mut().filter(|prev| prev.path == p.path)?;
+        if p.in_flight {
+            prev.in_flight = prev.in_flight.saturating_sub(p.size.into());
+        }
+        Some(prev)
     }
 
     #[cold]
     fn start_challenge(&mut self, now: Instant) {
-        use ring::rand::SecureRandom;
-        let mut data = [0; 8];
-        ring::rand::SystemRandom::new()
-            .fill(&mut data)
-            .expect("the system's random source");
-        // RFC 9000, 8.2.4: three PTOs, and no less than six initial RTTs.
-        let wait = (self.pto() * 3).max(Duration::from_millis(6 * 333));
-        self.challenge = Some(Challenge {
-            data,
-            next_send: now,
-            deadline: now + wait,
-        });
+        self.challenge = Some(Box::new(Challenge::new(now, self.challenge_wait())));
+    }
+
+    /// How long a path has to answer (RFC 9000, 8.2.4): three times the
+    /// larger of the PTO and that of a path nothing is known about.
+    fn challenge_wait(&self) -> Duration {
+        let unknown = Rtt::default().pto_base() + self.peer_max_ack_delay();
+        self.pto().max(unknown) * 3
+    }
+
+    /// A PATH_RESPONSE: to one of our challenges, or to nothing.
+    #[cold]
+    fn on_path_response(&mut self, now: Instant, data: [u8; 8]) {
+        let wait = self.challenge_wait();
+        let Some(c) = &mut self.challenge else {
+            return;
+        };
+        let Some(&(_, whole)) = c.sent.iter().flatten().find(|s| s.0 == data) else {
+            return;
+        };
+        self.validated = true;
+        if whole {
+            self.challenge = None;
+            self.prev_path = None;
+        } else if !c.answered {
+            // The limit of three times what came kept the challenge short.
+            // The address is validated; the path, by another challenge in
+            // 1,200 bytes (RFC 9000, 8.2.3), unless one is on its way.
+            c.answered = true;
+            c.deadline = now + wait;
+            if !c.sent.iter().flatten().any(|s| s.1) {
+                c.since = now;
+                c.next_send = now;
+            }
+        }
     }
 
     fn pto(&self) -> Duration {
@@ -1387,34 +1892,120 @@ impl Connection {
     /// end of the connection (RFC 9000, 9.3.2).
     #[cold]
     fn on_path_failed(&mut self) {
-        self.challenge = None;
-        match self.prev_path.take() {
-            Some(p) => {
-                self.remote = p.remote;
-                self.rtt = p.rtt;
-                self.cc = p.cc;
-                self.mtu = p.mtu;
-                self.ecn = p.ecn;
-                self.validated = true;
-            }
-            None => {
-                self.state = State::Closed;
-                self.events.push_back(Event::Closed(Closed::PathFailed));
-            }
+        let (to, room, cid) = (self.remote, self.allowance(), self.remote_cid);
+        if !self.restore_path() {
+            self.challenge = None;
+            self.state = State::Closed;
+            self.events.push_back(Event::Closed(Closed::PathFailed));
+            return;
         }
+        let same_cid = self.remote_cid == cid;
+        self.path_given_up =
+            to.filter(|_| to != self.remote)
+                .map(|to| GivenUp { to, room, same_cid });
     }
 
-    /// Moves to the peer's next unused connection ID and retires the one
-    /// in use. Returns whether there was one.
+    /// The path gone back to does not answer either. The one given up may
+    /// have been the right one, and a peer that only receives does not say
+    /// so: it is asked again with each probe timeout, for as long as what
+    /// came from there allows. A peer that is there answers with more than
+    /// a probe, and is followed again (RFC 9000, 9.3.3).
     #[cold]
-    fn switch_remote_cid(&mut self) -> bool {
-        let Some((&seq, &(cid, _))) = self.remote_cids.range(self.remote_seq + 1..).next() else {
+    fn ask_given_up(&mut self) {
+        let Some(g) = self.path_given_up.filter(|g| g.room >= CHALLENGE_ROOM) else {
+            return;
+        };
+        let dcid = if g.same_cid {
+            Some(self.remote_cid)
+        } else {
+            self.take_spare_cid(g.to)
+        };
+        self.old_path = dcid.map(|dcid| OldPath {
+            to: g.to,
+            dcid,
+            data: super::random(),
+            room: g.room,
+        });
+    }
+
+    /// Back to the last validated path, if there is one.
+    #[cold]
+    fn restore_path(&mut self) -> bool {
+        let Some(p) = self.prev_path.take() else {
             return false;
         };
-        let old = self.remote_seq;
-        if self.remote_cids.remove(&old).is_some() {
-            self.retires_due.push(old);
+        self.challenge = None;
+        self.old_path = None;
+        if self.remote_cid != p.cid {
+            // The path left for this one again has seen that ID, and the
+            // one used here is retired.
+            self.switch_remote_cid(p.remote);
         }
+        self.remote = p.remote;
+        // A peer that comes from the path left once more, still to the ID it
+        // took for that, has changed it.
+        self.path_dcid = p.dcid;
+        self.validated = true;
+        if p.path != self.data_path() {
+            // As it was left: what went out on it is still under way, and
+            // a peer that goes back and forth gets no more than one that
+            // stays.
+            self.spaces[sidx(SpaceId::Data)].path = p.path;
+            self.rtt = p.rtt;
+            self.cc = p.cc;
+            self.reordering = p.reordering;
+            self.pacer = p.pacer;
+            self.mtu = p.mtu;
+            self.ecn.move_to(Some(p.ecn), self.config.ecn);
+            self.in_flight = p.in_flight;
+            self.pto_count = 0;
+        }
+        true
+    }
+
+    /// The spare connection ID of the peer's to use towards `to`: the one
+    /// used there before, or the next one used nowhere (RFC 9000, 9.5: an ID
+    /// goes to one address).
+    fn spare_cid(&self, to: Option<SocketAddr>) -> Option<(u64, ConnectionId)> {
+        let used = |seq| self.probed.iter().find(|p| p.0 == seq).map(|p| p.1);
+        let mut unused = None;
+        for (&seq, &(cid, _)) in self.remote_cids.range(self.remote_seq + 1..) {
+            match used(seq) {
+                Some(at) if Some(at) == to => return Some((seq, cid)),
+                None if unused.is_none() => unused = Some((seq, cid)),
+                _ => {}
+            }
+        }
+        unused
+    }
+
+    /// [`Connection::spare_cid`], for a packet that goes to `to` off the
+    /// path in use: no other address gets that ID from now on.
+    fn take_spare_cid(&mut self, to: SocketAddr) -> Option<ConnectionId> {
+        let (seq, cid) = self.spare_cid(Some(to))?;
+        let held = &self.remote_cids;
+        self.probed
+            .retain(|p| p.0 != seq && held.contains_key(&p.0));
+        self.probed.push((seq, to));
+        Some(cid)
+    }
+
+    /// Moves to another of the peer's connection IDs, for a path to `to`,
+    /// and retires the one in use and those before the new one. With none
+    /// left but such that another address has seen, one of them has to do.
+    /// Returns whether there was one.
+    #[cold]
+    fn switch_remote_cid(&mut self, to: Option<SocketAddr>) -> bool {
+        let any = self.remote_cids.range(self.remote_seq + 1..).next();
+        let any = any.map(|(&seq, &(cid, _))| (seq, cid));
+        let Some((seq, cid)) = self.spare_cid(to).or(any) else {
+            return false;
+        };
+        while let Some(old) = self.remote_cids.first_entry().filter(|e| *e.key() < seq) {
+            self.retires_due.push(*old.key());
+            old.remove();
+        }
+        self.probed.retain(|p| p.0 > seq);
         self.remote_seq = seq;
         self.remote_cid = cid;
         self.sync_remote_token();
@@ -1445,7 +2036,7 @@ impl Connection {
                 (self.rx_from, self.rx_ecn, self.rx_len) = (from, ecn, packet.len());
                 if let Some(p) = Self::parse(&packet, self.local_cid.len()) {
                     if let Err(e) = self.handle_packet(now, &mut packet, &p) {
-                        self.fail(e);
+                        self.fail(now, e);
                     }
                 }
             }
@@ -1464,14 +2055,20 @@ impl Connection {
         self.stats.received_datagrams += 1;
         self.stats.received_bytes += datagram.len() as u64;
         if self.state == State::Closing {
-            // The peer did not hear our CONNECTION_CLOSE: one more for each
-            // datagram it sends, and nothing in it is read (RFC 9000,
-            // 10.2.1). Read, a handshake failed on one packet could still
+            // The peer did not hear our CONNECTION_CLOSE: one more, for the
+            // first datagram it still sends, the second, the fourth and so
+            // on, so that two ends that closed at once do not answer each
+            // other until both are gone. Nothing in them is read (RFC 9000,
+            // 10.2.1): a handshake failed on one packet could still
             // complete on the next.
-            self.close_sent = false;
+            self.heard_closing = self.heard_closing.saturating_add(1);
+            if self.heard_closing.is_power_of_two() {
+                self.close_sent = false;
+            }
             return;
         }
         let mut at = 0;
+        let mut first = None;
         while at < datagram.len() {
             let rest = &mut datagram[at..];
             let Some(p) = Self::parse(rest, self.local_cid.len()) else {
@@ -1481,6 +2078,10 @@ impl Connection {
                 return;
             };
             let len = p.len;
+            if *first.get_or_insert(p.dcid) != p.dcid {
+                // One datagram, one connection (RFC 9000, 12.2).
+                return;
+            }
             if p.kind == Kind::Short
                 && self.side == Initiator::Server
                 && self.state == State::Handshaking
@@ -1489,7 +2090,7 @@ impl Connection {
                 // complete (RFC 9001, 5.7): acknowledged, it would tell the
                 // client its handshake was confirmed, and a client whose
                 // Finished was lost would never send it again. A few wait.
-                if self.early_short.len() < EARLY_SHORT_KEPT {
+                if self.early_short.len() < EARLY_SHORT_KEPT && rest.len() <= EARLY_SHORT_LEN {
                     self.early_short
                         .push((rest.to_vec(), self.rx_from, self.rx_ecn));
                 }
@@ -1497,17 +2098,23 @@ impl Connection {
             }
             let opened = self.opened;
             if let Err(e) = self.handle_packet(now, rest, &p) {
-                self.fail(e);
+                self.fail(now, e);
                 return;
             }
-            if p.kind == Kind::Short {
+            let short = p.kind == Kind::Short;
+            if (at == 0 || short)
+                && self.opened == opened
+                && matches!(self.state, State::Handshaking | State::Established)
+            {
+                self.check_reset(now, datagram);
+            }
+            if short {
                 // The datagram's last packet.
-                if self.opened == opened {
-                    self.check_reset(now, datagram);
-                }
                 return;
             }
-            if len == 0 {
+            // The packet may have ended the connection: what came with it
+            // is not read (RFC 9000, 10.2.2).
+            if len == 0 || !matches!(self.state, State::Handshaking | State::Established) {
                 break;
             }
             at += len;
@@ -1517,48 +2124,49 @@ impl Connection {
     /// Fuzzing only: `payload` as the frames of an authenticated packet of
     /// `space` (packet number `pn`), so that a fuzz target reaches the frame
     /// handling past the AEAD it cannot forge. A space without keys (not
-    /// there yet, or discarded) takes nothing, as `handle` would.
+    /// there yet, or discarded) takes nothing, as `handle` would. Returns
+    /// the bytes it counted as received from the peer's address.
     #[cfg(fuzzing)]
     #[doc(hidden)]
-    pub fn fuzz_frames(&mut self, now: Instant, space: SpaceId, pn: u64, payload: &[u8]) {
+    pub fn fuzz_frames(&mut self, now: Instant, space: SpaceId, pn: u64, payload: &[u8]) -> usize {
         let i = sidx(space);
         if self.keys[i].is_none() || matches!(self.state, State::Draining | State::Closed) {
-            return;
+            return 0;
         }
         if self.spaces[i].is_duplicate(pn) {
-            return;
+            return 0;
         }
+        self.rx_len = payload.len() + 27;
+        self.bytes_in += self.rx_len as u64;
         let kind = match space {
             SpaceId::Initial => Kind::Initial,
             SpaceId::Handshake => Kind::Handshake,
             SpaceId::Data => Kind::Short,
         };
         if let Err(e) = self.handle_payload(now, space, kind, pn, payload) {
-            self.fail(e);
+            self.fail(now, e);
         }
+        self.rx_len
     }
 
-    /// The last 16 bytes of `datagram` if it could be a stateless reset
-    /// from the peer: long enough, a short header, and a token to compare
-    /// with.
+    /// Keeps [`Connection::peer_reset_token`] the one of the ID in use.
     fn sync_remote_token(&mut self) {
         self.remote_token = self.remote_cids.get(&self.remote_seq).and_then(|x| x.1);
     }
 
     /// Closes the connection if `datagram`, which nothing could be read
-    /// from, is a stateless reset: it looks like a short packet and ends in
-    /// the reset token of the connection ID we send to (RFC 9000, 10.3.1;
-    /// only that ID's, the others are not in use). A reset comes to an
-    /// unknown ID, so its tail is as it came: only a packet to one of ours
-    /// is decrypted in place, and a reset is not one but by a chance of
-    /// 2^-64.
+    /// from, is a stateless reset: it ends in the reset token of the
+    /// connection ID we send to (RFC 9000, 10.3.1; only that ID's, the
+    /// others are not in use). It may have either header (10.3). A reset
+    /// comes to an unknown ID, so its tail is as it came: only a packet to
+    /// one of ours is decrypted in place, and a reset is not one but by a
+    /// chance of 2^-64.
     #[cold]
     fn check_reset(&mut self, now: Instant, datagram: &[u8]) {
         let Some(token) = self.remote_token else {
             return;
         };
         if datagram.len() < packet::MIN_STATELESS_RESET
-            || datagram[0] & 0x80 != 0
             || !same_token(&token, &datagram[datagram.len() - 16..])
         {
             return;
@@ -1597,8 +2205,9 @@ impl Connection {
                     return Err(violation("a connection ID sequence number reused"));
                 }
             }
-            None if seq < self.retire_prior_to => {
-                // Retired before it arrived.
+            None if seq < self.retire_prior_to || seq < self.remote_seq => {
+                // Retired before it arrived, or left behind when we moved
+                // on to a later one and come again.
                 if !self.retires_due.contains(&seq) {
                     self.retires_due.push(seq);
                 }
@@ -1622,11 +2231,7 @@ impl Connection {
             if self.remote_seq < retire_prior_to {
                 // The frame's own ID is at least retire_prior_to, so one
                 // is left.
-                if let Some((&s, &(c, _))) = self.remote_cids.first_key_value() {
-                    self.remote_seq = s;
-                    self.remote_cid = c;
-                    self.sync_remote_token();
-                }
+                self.switch_remote_cid(self.remote);
             }
         }
         if self.remote_cids.len() as u64 > self.config.active_cid_limit.max(2)
@@ -1670,6 +2275,46 @@ impl Connection {
         }
         self.events.push_back(Event::CidRetired(cid));
         Ok(())
+    }
+
+    /// Server: gives the connection up, its place being needed for another
+    /// client's. The client is told, unless it is over already, and nothing
+    /// is kept for what it still sends.
+    pub(crate) fn give_up(&mut self, now: Instant) {
+        self.close_with(
+            now,
+            Closing {
+                app: false,
+                code: code::CONNECTION_REFUSED,
+                frame_type: 0,
+                reason: b"too many clients at once".to_vec(),
+            },
+        );
+        self.given_up = true;
+        // Not before it is told: timers may be served first. The room kept
+        // for PATH_CHALLENGEs is the close's too.
+        let room = self.allowance() >= SMALLEST_ROOM;
+        let tells = self.state == State::Closing && !self.close_sent && room;
+        if !tells && !self.is_closed() {
+            self.drain_deadline = Some(now);
+        }
+    }
+
+    /// The connection is over, and nobody is left to ask for its streams: what
+    /// they hold goes now. How long the closing or draining period takes is
+    /// the peer's to say, by the round trips it shows and its max_ack_delay,
+    /// which alone makes 49 seconds of it.
+    pub(crate) fn forget_streams(&mut self) {
+        debug_assert!(self.has_ended());
+        if self.streams.is_empty() && self.retx.is_empty() {
+            return;
+        }
+        self.streams = StreamMap::default();
+        self.send_queue.clear();
+        self.buffered = 0;
+        self.retx = HashMap::default();
+        self.retx_spare = Vec::new();
+        self.spaces[sidx(SpaceId::Data)].discard();
     }
 
     /// Whether this side closed the connection and has not let go of it yet.
@@ -1724,6 +2369,8 @@ impl Connection {
         let h = packet::parse(buf, cid_len).ok()?;
         Some(Parsed {
             kind: h.kind,
+            version: h.version,
+            token: !h.token.is_empty(),
             scid: ConnectionId::new(h.scid)?,
             dcid: ConnectionId::new(h.dcid)?,
             pn_offset: h.pn_offset,
@@ -1737,14 +2384,19 @@ impl Connection {
         buf: &mut [u8],
         p: &Parsed,
     ) -> Result<(), TransportError> {
+        if !matches!(p.kind, Kind::Short | Kind::VersionNegotiation) && p.version != self.version {
+            // Not of this connection (RFC 9000, 5.2). The parser reads
+            // version 2 as well, and who knows the Initial keys can seal a
+            // packet with them under any header.
+            return Ok(());
+        }
         let space = match p.kind {
             Kind::Initial => SpaceId::Initial,
             Kind::Handshake => SpaceId::Handshake,
             Kind::Short => SpaceId::Data,
             Kind::ZeroRtt if self.side == Initiator::Server => SpaceId::Data,
             Kind::Retry => {
-                self.on_retry(buf, p);
-                return Ok(());
+                return self.on_retry(buf, p);
             }
             Kind::VersionNegotiation => {
                 self.on_version_negotiation(buf, p);
@@ -1753,6 +2405,9 @@ impl Connection {
             _ => return Ok(()),
         };
         let zero = p.kind == Kind::ZeroRtt;
+        if self.zero_rtt_until.is_some_and(|t| now >= t) {
+            self.drop_0rtt_keys();
+        }
         if p.dcid != self.local_cid
             && !(self.side == Initiator::Server
                 && (space == SpaceId::Initial || zero)
@@ -1761,13 +2416,25 @@ impl Connection {
         {
             return Ok(());
         }
-        if p.kind != Kind::Short && self.server_scid.is_some_and(|scid| scid != p.scid) {
+        if p.kind != Kind::Short && self.peer_scid.is_some_and(|scid| scid != p.scid) {
             // After the server's first Initial with handshake data, a client
             // takes no long packet from another Source Connection ID (RFC
             // 9000, 7.2): a server that set up a second connection for a
             // copy of the ClientHello answers from it, and its ServerHello
-            // would bring transport parameters naming the other ID.
+            // would bring transport parameters naming the other ID. A
+            // server takes them from the ID of the client's first Initial.
             return Ok(());
+        }
+        if p.kind == Kind::Initial {
+            let bad = match self.side {
+                // Only a client's carries a token (RFC 9000, 17.2.2).
+                Initiator::Client => p.token,
+                // RFC 9000, 14.1.
+                Initiator::Server => self.rx_len < MIN_INITIAL,
+            };
+            if bad {
+                return Ok(());
+            }
         }
         let i = sidx(space);
         let (hp, current): (
@@ -1822,22 +2489,20 @@ impl Connection {
             Some(first) => u.pn > first,
             None => self.prev_remote.is_none(),
         };
-        let key: &dyn rustls::quic::PacketKey = if p.kind != Kind::Short || phase == self.key_phase
-        {
+        let short = p.kind == Kind::Short;
+        let key: &dyn rustls::quic::PacketKey = if !short || phase == self.key_phase {
             current
-        } else if newer {
-            match &self.next_keys {
-                Some(next) => {
-                    update = true;
-                    next.remote.as_ref()
-                }
-                None => return Ok(()),
-            }
+        } else if let (false, Some(prev)) = (newer, &self.prev_remote) {
+            prev.as_ref()
+        } else if let Some(next) = made(&mut self.next_keys, &mut self.next_secrets) {
+            // An old number whose key is gone goes this way as well: that
+            // the packet was not even tried would show in the time it
+            // takes, and with it the key phase bit under the header
+            // protection (RFC 9001, 9.5).
+            update = true;
+            next.remote.as_ref()
         } else {
-            match &self.prev_remote {
-                Some(prev) => prev.as_ref(),
-                None => return Ok(()),
-            }
+            return Ok(());
         };
         let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
             // Not authenticated: dropped without a word (RFC 9000, 12.2),
@@ -1863,18 +2528,40 @@ impl Connection {
             ));
         }
         let pn = u.pn;
+        // The first packet under new keys, below one that came under the
+        // old ones (RFC 9001, 6.4).
+        let first = update
+            || short
+                && phase == self.key_phase
+                && self.phase_first_received.is_none()
+                && self.prev_remote.is_some();
+        if first && largest.is_some_and(|l| pn <= l) {
+            return Err(TransportError::new(
+                code::KEY_UPDATE_ERROR,
+                0,
+                "newer keys for an older packet",
+            ));
+        }
         self.opened += 1;
         self.rx_dcid = p.dcid;
         if update {
-            self.update_keys(now);
+            self.update_keys();
         }
         if p.kind == Kind::Short {
             if phase == self.key_phase && self.phase_first_received.unwrap_or(u64::MAX) > pn {
+                if self.phase_first_received.is_none() && self.prev_remote.is_some() {
+                    self.prev_remote_until = Some(now + self.drain_time());
+                }
                 self.phase_first_received = Some(pn);
             }
-            // The client has its 1-RTT keys: no more 0-RTT (RFC 9001,
-            // 4.9.3).
-            self.zero_rtt = None;
+            if pn >= NEXT_KEYS_AT {
+                made(&mut self.next_keys, &mut self.next_secrets);
+            }
+            // The client has its 1-RTT keys: no more 0-RTT but what the
+            // network held back.
+            if self.zero_rtt.is_some() && self.zero_rtt_until.is_none() {
+                self.zero_rtt_until = Some(now + self.drain_time());
+            }
         }
         if self.spaces[i].is_duplicate(pn) {
             return Ok(());
@@ -1884,9 +2571,8 @@ impl Connection {
         // handshake data: msquic's server ACKs a ClientHello it cannot read
         // yet from the client's own Destination Connection ID, then sends
         // its ServerHello, and transport parameters, from another ID.
-        let pick_scid = self.side == Initiator::Client
-            && space == SpaceId::Initial
-            && self.server_scid.is_none();
+        let pick_scid =
+            self.side == Initiator::Client && space == SpaceId::Initial && self.peer_scid.is_none();
         if pick_scid {
             self.remote_cid = p.scid;
             self.remote_cid_set = true;
@@ -1898,7 +2584,8 @@ impl Connection {
             self.validated = true;
             self.discard(SpaceId::Initial);
         }
-        self.idle_deadline = now + self.idle_timeout();
+        self.restart_idle_timer(now);
+        self.idle_restart = true;
         // From another address than the path's: the peer may have moved.
         let moved = match (self.rx_from, self.remote) {
             (Some(from), Some(r)) if from != r && p.kind == Kind::Short => {
@@ -1911,7 +2598,7 @@ impl Connection {
         }
         self.handle_payload(now, space, p.kind, pn, &buf[payload])?;
         if pick_scid && self.hs.crypto_received(SpaceId::Initial) > 0 {
-            self.server_scid = Some(p.scid);
+            self.peer_scid = Some(p.scid);
         }
         if let Some((from, true)) = moved {
             if self.rx_non_probing && self.state == State::Established {
@@ -1940,6 +2627,7 @@ impl Connection {
         }
         let mut eliciting = false;
         self.rx_non_probing = false;
+        self.rx_refused = false;
         self.rx_zero_rtt = kind == Kind::ZeroRtt;
         for f in frame::frames(payload) {
             let f =
@@ -1958,6 +2646,15 @@ impl Connection {
                 return Ok(());
             }
         }
+        self.on_stops();
+        // Data that could not be kept: the packet counts as lost, and the
+        // peer sends it again, after what fills the gaps before it.
+        // quinn-proto closes the connection, which a plain download over a
+        // path with a long queue then does not survive.
+        if self.rx_refused {
+            self.spaces[i].on_refused(pn);
+            return Ok(());
+        }
         if !self.discarded[i] {
             self.spaces[i].on_received(now, pn, eliciting, &self.config.ack);
             if let Some(cp) = self.rx_ecn {
@@ -1967,6 +2664,33 @@ impl Connection {
         Ok(())
     }
 
+    /// The STOP_SENDING frames of the packet, after its others or in front
+    /// of its CONNECTION_CLOSE.
+    fn on_stops(&mut self) {
+        if self.stops_heard.is_empty() {
+            return;
+        }
+        for (id, error) in std::mem::take(&mut self.stops_heard) {
+            self.on_stopped(id, error);
+        }
+    }
+
+    /// The peer wants no more of a stream of ours (STOP_SENDING): once for
+    /// each, as `Send::stop_heard` lets no second frame through.
+    fn on_stopped(&mut self, id: StreamId, error: u64) {
+        let send = self.streams.get_mut(&id).and_then(|s| s.send.as_mut());
+        // Not of what it has already: it acknowledged all of it.
+        if let Some(send) = send.filter(|s| s.reset.is_some() || !s.is_over()) {
+            send.stop_requested = Some(error);
+            if let Some(held) = send.abandon(error) {
+                self.resets_due.push((id, error, send.buf.next_offset()));
+                self.release(held);
+            }
+            self.events.push_back(Event::StreamStopped(id, error));
+        }
+        self.maybe_drop_stream(id);
+    }
+
     fn handle_frame(
         &mut self,
         now: Instant,
@@ -1974,13 +2698,15 @@ impl Connection {
         f: Frame<'_>,
     ) -> Result<(), TransportError> {
         let t = f.ty();
-        let f_len = f.len() as u64;
+        // CONNECTION_CLOSE names the frame at fault (RFC 9000, 19.19).
+        let broken = |e: stream::Error| TransportError::new(e.code, t, e.reason);
         match f {
             Frame::Padding(_) | Frame::Ping => {}
             // The space went with this very packet: a frame before this one
             // confirmed the handshake.
             Frame::Ack(_) if self.discarded[sidx(space)] => {}
             Frame::Ack(ack) => {
+                let full = self.window_full();
                 let acked = self.spaces[sidx(space)].on_ack(now, &ack).map_err(|_| {
                     TransportError::new(code::PROTOCOL_VIOLATION, t, "ACK of an unsent packet")
                 })?;
@@ -1991,22 +2717,58 @@ impl Connection {
                 {
                     self.phase_acked = true;
                 }
+                let before = self.reordering.on_ack(now, space, &ack);
+                if let Some(before) = before.filter(|b| b.window() > self.cc.window()) {
+                    self.cc = before;
+                    self.cc.on_mtu(self.mtu.current());
+                }
                 if acked.packets.is_empty() {
+                    // It may name a packet that is not remembered (a
+                    // PATH_CHALLENGE to another address): what went long
+                    // before that one is lost, and waits for no other ACK.
+                    if acked.largest_increased {
+                        // Mostly an ACK alone, and never more than every
+                        // path carries: where all that is larger is lost,
+                        // nothing else may tell of a narrower path.
+                        self.mtu.on_acked(0);
+                        self.detect_lost(now, space);
+                    }
                     return Ok(());
                 }
+                // What left on another path says nothing about this one.
+                let path = self.spaces[sidx(space)].path;
+                let newest_here = acked.packets.last().is_some_and(|p| p.path == path);
                 if acked.largest_increased {
                     let marked = acked.packets.iter().filter(|p| p.ecn).count() as u64;
-                    if self.ecn.on_ack(sidx(space), marked, ack.ecn) {
+                    let here = acked.packets.iter().filter(|p| p.ecn && p.path == path);
+                    if self
+                        .ecn
+                        .on_ack(sidx(space), marked, here.count() as u64, ack.ecn)
+                    {
                         // A CE mark: a congestion event as of the newest
                         // packet acknowledged (RFC 9002, 7.1 and B.7).
-                        if let Some(p) = acked.packets.last() {
+                        if let Some(p) = acked.packets.last().filter(|_| newest_here) {
                             self.ce_events += 1;
                             self.stats.congestion_events += 1;
                             self.cc.on_congestion(now, p.time);
+                            self.reordering.no_undo();
                         }
                     }
                 }
-                if let Some(sample) = acked.rtt_sample {
+                // The window grows only while the sender is using it (RFC
+                // 9002, 7.8). A flight that filled it did, though the data
+                // ended since: an answer a little longer than the window is
+                // all sent when the first two packets are acknowledged.
+                // Nor does it when the socket had no room for what came
+                // after such a packet, unless the window has none either.
+                let limited = self.app_limited;
+                let (filled, held) = match space {
+                    SpaceId::Data if full => (self.window_filled, 0),
+                    SpaceId::Data => (self.window_filled, self.held_back),
+                    _ => (0, 0),
+                };
+                let unused = |pn| pn >= filled && (limited || pn < held);
+                if let Some(sample) = acked.rtt_sample.filter(|_| newest_here) {
                     // The peer's ack delay counts in the application space
                     // only (RFC 9002, 5.3).
                     let delay = if space == SpaceId::Data {
@@ -2020,28 +2782,39 @@ impl Connection {
                     };
                     let max = self.peer_max_ack_delay();
                     self.rtt.update(now, sample, delay, max, self.confirmed);
+                    if space == SpaceId::Data && !unused(ack.largest) {
+                        let next = self.spaces[sidx(space)].next_pn();
+                        self.cc.on_sample(sample, ack.largest, next);
+                    }
                 }
-                // The window grows only while the sender is using it (RFC
-                // 9002, 7.8).
-                let limited = self.app_limited;
                 for p in acked.packets {
-                    if p.in_flight {
+                    let here = p.path == path;
+                    if !here {
+                        self.left_other_path(&p);
+                    } else if p.in_flight {
                         self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
-                        self.cc
-                            .on_ack(now, p.time, u64::from(p.size), limited, &self.rtt);
+                        let size = p.size.into();
+                        self.cc.on_ack(now, p.time, size, unused(p.pn), &self.rtt);
+                        self.mtu.on_acked(p.size.into());
                     }
                     if let Some(mut records) = self.retx.remove(&p.token) {
                         for r in records.drain(..) {
-                            self.on_acked(r);
+                            if here || !matches!(r, Retx::MtuProbe(_)) {
+                                self.on_acked(r);
+                            }
                         }
                         self.recycle(records);
                     }
+                }
+                if limited {
+                    self.cc.on_out_of_data(now);
                 }
                 // A client's PTO backoff survives an Initial ACK until it
                 // knows the server validated its address (RFC 9002, 6.2.1).
                 if !(self.side == Initiator::Client && space == SpaceId::Initial) {
                     self.pto_count = 0;
                 }
+                self.path_given_up = None;
                 self.detect_lost(now, space);
             }
             Frame::Crypto { offset, data } => {
@@ -2070,15 +2843,22 @@ impl Connection {
                         "STREAM on a send-only stream",
                     ));
                 };
-                let grew = recv.on_data(s.offset, s.data, s.fin)?;
-                self.flow.on_received(grew)?;
+                let hole = s.offset > recv.highest();
+                let data = recv.on_data(s.offset, s.data, s.fin);
+                let (grew, kept) = data.map_err(broken)?;
+                if hole {
+                    self.spaces[sidx(space)].on_hole(&self.config.ack);
+                }
+                self.flow.on_received(grew).map_err(broken)?;
+                self.rx_refused |= !kept;
                 if recv.stopped {
                     // Nobody reads it: thrown away, the window kept open.
                     let n = recv.read(|_| {});
                     self.flow.on_consumed(n as u64);
                     self.maybe_drop_stream(id);
-                } else {
-                    self.readable(id);
+                } else if !st.readable_queued {
+                    st.readable_queued = true;
+                    self.events.push_back(Event::Readable(id));
                 }
             }
             Frame::ResetStream {
@@ -2100,11 +2880,14 @@ impl Connection {
                         "RESET_STREAM on a send-only stream",
                     ));
                 };
-                let first = recv.reset.is_none();
-                let grew = recv.on_reset(error, final_size)?;
-                self.flow.on_received(grew)?;
-                self.readable(id);
-                if first {
+                let before = recv.reset;
+                let end = recv.on_reset(error, final_size);
+                let (grew, unread) = end.map_err(broken)?;
+                let now_reset = before.is_none() && recv.reset.is_some();
+                self.flow.on_received(grew).map_err(broken)?;
+                self.flow.on_consumed(unread);
+                if now_reset {
+                    self.readable(id);
                     self.events.push_back(Event::StreamReset(id, error));
                 }
                 self.maybe_drop_stream(id);
@@ -2114,27 +2897,16 @@ impl Connection {
                 if !self.send_stream_frame(id, t)? {
                     return Ok(());
                 }
-                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
-                    let first = send.stop_requested.is_none();
-                    send.stop_requested = Some(error);
-                    if send.reset.is_none() {
-                        send.reset = Some(error);
-                        self.buffered -= send.buf.unacked();
-                        self.resets_due.push((id, error, send.buf.next_offset()));
-                        self.resets_unacked.push(id);
-                    }
-                    if first {
-                        self.events.push_back(Event::StreamStopped(id, error));
-                    }
+                let send = self.streams.get_mut(&id).and_then(|s| s.send.as_mut());
+                if let Some(send) = send.filter(|s| !s.stop_heard) {
+                    send.stop_heard = true;
+                    self.stops_heard.push((id, error));
                 }
-                self.maybe_drop_stream(id);
             }
             Frame::MaxData(max) => {
-                // Only a raise wakes anyone: the same MAX_DATA again would
-                // otherwise cost a pass over every stream.
-                if self.flow.on_max_data(max) {
-                    self.wake_writers();
-                }
+                // Only a raise wakes anyone, once for the datagram: it costs
+                // a pass over every stream.
+                self.wake_writers |= self.flow.on_max_data(max);
             }
             Frame::MaxStreamData { id, max } => {
                 let id = StreamId(id);
@@ -2144,6 +2916,9 @@ impl Connection {
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     if send.on_max_data(max) {
                         self.queue_send(id);
+                        if self.flow.credit() == 0 {
+                            self.held_at_once(id);
+                        }
                         self.writable(id);
                     }
                 }
@@ -2155,7 +2930,8 @@ impl Connection {
                 };
                 let was = limits.local_max;
                 limits.on_max_streams(max);
-                if limits.local_max > was {
+                // Once for raises in a row: a frame is 3 bytes.
+                if limits.local_max > was && self.events.back() != Some(&Event::StreamsAvailable) {
                     self.events.push_back(Event::StreamsAvailable);
                 }
             }
@@ -2195,8 +2971,17 @@ impl Connection {
             }
             Frame::PathChallenge(data) => match self.rx_from {
                 Some(from) if Some(from) != self.remote => {
-                    if self.off_path_responses.len() < MAX_OFF_PATH_RESPONSES {
-                        self.off_path_responses.push((from, data, self.rx_len));
+                    // One answer to a datagram, however many challenges
+                    // and packets are in it: each may be three times the
+                    // size of it, and only one may.
+                    let nth = self.stats.received_datagrams;
+                    let owed = &mut self.off_path_responses;
+                    if owed.last().is_some_and(|o| o.3 == nth) {
+                        owed.pop();
+                    }
+                    if owed.len() < MAX_OFF_PATH_RESPONSES {
+                        let probe = self.rx_dcid != self.path_dcid;
+                        owed.push((from, data, self.rx_len, nth, probe));
                     }
                 }
                 _ => {
@@ -2209,14 +2994,10 @@ impl Connection {
                     self.path_response.push_back(data);
                 }
             },
-            Frame::PathResponse(data) => {
-                if self.challenge.is_some_and(|c| c.data == data) {
-                    self.challenge = None;
-                    self.validated = true;
-                    self.prev_path = None;
-                }
-            }
+            Frame::PathResponse(data) => self.on_path_response(now, data),
             Frame::ConnectionClose(c) => {
+                // What the writers were stopped with comes first.
+                self.on_stops();
                 self.events.push_back(Event::Closed(Closed::Peer {
                     code: c.error,
                     app: c.frame_type.is_none(),
@@ -2235,10 +3016,10 @@ impl Connection {
                 }
                 self.confirm();
             }
-            Frame::Datagram(data) => {
+            Frame::Datagram(data) | Frame::LastDatagram(data) => {
                 let max = self.config.datagram_frame_size;
                 // The size counts the whole frame (RFC 9221, 3).
-                if !max.is_some_and(|m| f_len <= m) {
+                if !max.is_some_and(|m| f.len() as u64 <= m) {
                     return Err(TransportError::new(
                         code::PROTOCOL_VIOLATION,
                         t,
@@ -2260,8 +3041,10 @@ impl Connection {
                 }
             }
             Frame::AckFrequency { .. } | Frame::ImmediateAck => {
+                // Never offered here, so of an unknown type (RFC 9000,
+                // 12.4).
                 return Err(TransportError::new(
-                    code::PROTOCOL_VIOLATION,
+                    code::FRAME_ENCODING_ERROR,
                     t,
                     "ACK frequency not negotiated",
                 ));
@@ -2279,30 +3062,36 @@ impl Connection {
                 }
             }
             Retx::Stream { id, range, fin } => {
-                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
-                    let before = send.buf.unacked();
-                    send.buf.on_acked(range);
-                    if send.reset.is_none() {
-                        self.buffered -= before - send.buf.unacked();
-                    }
-                    if fin {
-                        send.fin_acked = true;
-                    }
-                    if send.reset.is_none() && send.is_done() {
-                        // Whoever waits for the acknowledgement of it all.
-                        self.writable(id);
-                    }
+                let Some(st) = self.streams.get_mut(&id) else {
+                    return;
+                };
+                let Some(send) = st.send.as_mut() else {
+                    return;
+                };
+                let before = send.buf.unacked();
+                send.buf.on_acked(range);
+                let freed = before - send.buf.unacked();
+                if fin {
+                    send.fin_acked = true;
+                    // Of two copies one may have been lost before.
+                    send.fin_sent = true;
                 }
-                if self.room_wanted && self.buffered < self.config.send_buffer {
-                    self.room_wanted = false;
-                    self.events.push_back(Event::WriteRoom);
+                // Whoever waits for the acknowledgement of it all.
+                if send.reset.is_none() && send.is_over() && !st.writable_queued {
+                    st.writable_queued = true;
+                    self.events.push_back(Event::Writable(id));
                 }
-                self.maybe_drop_stream(id);
+                let done = st.is_done();
+                self.release(freed);
+                if done {
+                    self.drop_stream(id);
+                }
             }
             Retx::ResetStream(id, ..) => {
-                if let Some(at) = self.resets_unacked.iter().position(|&x| x == id) {
-                    self.resets_unacked.swap_remove(at);
+                if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
+                    send.reset_acked = true;
                     self.writable(id);
+                    self.maybe_drop_stream(id);
                 }
             }
             Retx::NewToken(token) => self.new_tokens.retain(|t| *t != token),
@@ -2311,8 +3100,22 @@ impl Connection {
             | Retx::MaxStreams(_)
             | Retx::MaxStreamData(_)
             | Retx::StopSending(..) => {}
-            Retx::MtuProbe(size) => self.mtu.on_probe_acked(size),
-            Retx::NewCid(_) | Retx::RetireCid(_) => {}
+            Retx::MtuProbe(size) => {
+                self.mtu.on_probe_acked(size);
+                self.cc.on_mtu(self.mtu.current());
+            }
+            Retx::NewCid(_) | Retx::RetireCid(_) | Retx::Blocked(_) => {}
+            Retx::Ack(largest) => self.spaces[2].on_ack_acked(largest),
+        }
+    }
+
+    /// `bytes` queued on streams are held no more: there may be room again
+    /// for who waits to write.
+    fn release(&mut self, bytes: u64) {
+        self.buffered -= bytes;
+        if self.room_wanted && self.buffered < self.config.send_buffer {
+            self.room_wanted = false;
+            self.events.push_back(Event::WriteRoom);
         }
     }
 
@@ -2330,10 +3133,10 @@ impl Connection {
             Retx::Stream { id, range, fin } => {
                 if let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
                     if send.reset.is_none() {
-                        send.buf.on_lost(range.clone());
-                        // A FIN alone goes again by itself; one with data
-                        // rides on the data resent.
-                        if fin && range.is_empty() && !send.fin_acked {
+                        send.buf.on_lost(range);
+                        // It rides on the last of the data resent, or goes by
+                        // itself where another packet brought the data.
+                        if fin && !send.fin_acked {
                             send.fin_sent = false;
                         }
                         self.queue_send(id);
@@ -2351,32 +3154,46 @@ impl Connection {
             Retx::MaxStreams(Dir::Bi) => self.bidi.max_streams_due = true,
             Retx::MaxStreams(Dir::Uni) => self.uni.max_streams_due = true,
             Retx::MaxStreamData(id) => {
-                if let Some(r) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) {
-                    if !r.is_finished() && r.reset.is_none() && !r.max_data_due {
-                        r.max_data_due = true;
-                        self.windows_due.push(id);
-                    }
+                let recv = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut());
+                if recv.is_some_and(|r| r.on_credit_lost()) {
+                    self.windows_due.push(id);
                 }
             }
             Retx::ResetStream(id, error, size) => {
-                if self.resets_unacked.contains(&id) {
+                let due = self
+                    .streams
+                    .get(&id)
+                    .and_then(|s| s.send.as_ref())
+                    .is_some_and(|s| !s.reset_acked);
+                if due && !self.resets_due.contains(&(id, error, size)) {
                     self.resets_due.push((id, error, size));
                 }
             }
             Retx::MtuProbe(size) => self.mtu.on_probe_lost(size),
             Retx::NewCid(seq) => {
-                if self.local_cids.contains_key(&seq) {
+                if self.local_cids.contains_key(&seq) && !self.new_cids_due.contains(&seq) {
                     self.new_cids_due.push(seq);
                 }
             }
-            Retx::RetireCid(seq) => self.retires_due.push(seq),
+            Retx::RetireCid(seq) => {
+                if !self.retires_due.contains(&seq) {
+                    self.retires_due.push(seq);
+                }
+            }
+            Retx::Ack(_) => {}
+            Retx::Blocked(scope) => {
+                if let Some(told) = self.blocked(scope).filter(|b| **b == Blocked::Told) {
+                    *told = Blocked::Due;
+                    self.blocked_due.push(scope);
+                }
+            }
             Retx::StopSending(id, error) => {
                 let open = self
                     .streams
                     .get(&id)
                     .and_then(|s| s.recv.as_ref())
-                    .is_some_and(|r| !r.is_finished() && r.reset.is_none());
-                if open {
+                    .is_some_and(|r| !r.is_over());
+                if open && !self.stops_due.contains(&(id, error)) {
                     self.stops_due.push((id, error));
                 }
             }
@@ -2390,21 +3207,52 @@ impl Connection {
     /// Declares lost what the packet and time thresholds say is lost in
     /// `space`, sends its frames again and tells congestion control.
     fn detect_lost(&mut self, now: Instant, space: SpaceId) {
-        let lost = self.spaces[sidx(space)].detect_lost(now, self.rtt.loss_delay());
+        let delay = self.rtt.loss_delay(self.reordering.time_threshold());
+        let threshold = self.reordering.packet_threshold();
+        let lost = self.spaces[sidx(space)].detect_lost(now, delay, threshold);
         if lost.is_empty() {
             return;
         }
         let mut newest = None;
-        // Runs of consecutive lost ack-eliciting packets, for persistent
-        // congestion: (first sent, last sent, last pn).
-        let mut run: Option<(Instant, Instant, u64)> = None;
+        let mut newest_before = None;
+        // When the first ack-eliciting packet of an outage went out, for
+        // persistent congestion: one sent since the first round-trip sample,
+        // with nothing acknowledged that was sent after it. ACKs that are
+        // lost too, numbers left out and MTU probes do not end the outage.
+        let mut outage: Option<Instant> = None;
+        let mut heard = false;
         let mut persistent = false;
         let max_ack_delay = self.peer_max_ack_delay();
+        let mut smallest = u16::MAX;
+        // Those the window is made smaller for.
+        let mut congestion = Vec::new();
         for p in &lost {
+            if std::mem::replace(&mut heard, p.heard_after) {
+                outage = None;
+            }
             let mut records = self.retx.remove(&p.token).unwrap_or_default();
             // A lost MTU probe says the path is narrower, not congested
             // (RFC 9000, 14.4).
             let probe = records.iter().any(|r| matches!(r, Retx::MtuProbe(_)));
+            if p.path != self.spaces[sidx(space)].path {
+                // The frames go again. It is news of the path to go back
+                // to at most.
+                let prev = self.left_other_path(p);
+                if prev.is_some() && p.in_flight && !probe {
+                    newest_before = newest_before.max(Some(p.time));
+                }
+                for r in records.drain(..) {
+                    if !matches!(r, Retx::MtuProbe(_)) {
+                        self.on_lost(r);
+                    }
+                }
+                self.recycle(records);
+                if !probe {
+                    self.lost_packets += 1;
+                    self.stats.lost_bytes += u64::from(p.size);
+                }
+                continue;
+            }
             for r in records.drain(..) {
                 self.on_lost(r);
             }
@@ -2422,23 +3270,34 @@ impl Connection {
             self.stats.lost_bytes += u64::from(p.size);
             if p.in_flight {
                 newest = Some(newest.map_or(p.time, |t: Instant| t.max(p.time)));
+                smallest = smallest.min(p.size);
+                congestion.push(p.pn);
             }
-            if p.ack_eliciting {
-                run = match run {
-                    Some((first, _, pn)) if pn + 1 == p.pn => Some((first, p.time, p.pn)),
-                    _ => Some((p.time, p.time, p.pn)),
-                };
-                if let Some((first, last, _)) = run {
-                    persistent |=
-                        recovery::persistent_congestion(&self.rtt, max_ack_delay, first, last);
-                }
+            if p.ack_eliciting && self.rtt.first_sample.is_some_and(|t| p.time >= t) {
+                let first = *outage.get_or_insert(p.time);
+                persistent |=
+                    recovery::persistent_congestion(&self.rtt, max_ack_delay, first, p.time);
             }
+        }
+        if let (Some(sent), Some(prev)) = (newest_before, &mut self.prev_path) {
+            prev.cc.on_congestion(now, sent);
         }
         if let Some(sent) = newest {
             self.stats.congestion_events += 1;
-            self.cc.on_congestion(now, sent);
+            let before = self.cc.clone();
+            let reduced = self.cc.on_congestion(now, sent);
+            let (lost, before) = (congestion.into_iter(), reduced.then_some(before));
+            self.reordering
+                .on_lost(space, lost, before, now + self.pto());
+            // Not into a queue that just overflowed: it would be dropped.
+            self.resend_now |= reduced && !self.rtt.queued();
             if persistent {
                 self.cc.on_persistent_congestion();
+                self.reordering.no_undo();
+                self.rtt.renew_min();
+            }
+            if self.mtu.on_lost(now, smallest.into()) {
+                self.cc.on_mtu(self.mtu.current());
             }
         }
     }
@@ -2456,7 +3315,7 @@ impl Connection {
         }
         // A server held by the amplification limit sends nothing, so it
         // arms nothing either.
-        if !self.validated && 3 * self.bytes_in <= self.bytes_out {
+        if self.held() {
             return None;
         }
         let mut best: Option<(Instant, SpaceId)> = None;
@@ -2465,8 +3324,16 @@ impl Connection {
             if self.keys[i].is_none() {
                 continue;
             }
-            let Some(last) = self.spaces[i].last_eliciting() else {
-                continue;
+            let last = match self.spaces[i].last_eliciting() {
+                Some(last) => last,
+                // Handshake data found lost waits for the window, and what
+                // fills the window may be 1-RTT data that the peer cannot
+                // read before it has the handshake: then nothing else moves
+                // the connection on. A probe needs no room (RFC 9002, 7.5).
+                None if s != SpaceId::Data && self.hs_send_pending(s) && self.window_full() => {
+                    self.spaces[i].last_asked().unwrap_or(self.last_sent)
+                }
+                None => continue,
             };
             let mut base = self.rtt.pto_base();
             if s == SpaceId::Data {
@@ -2540,16 +3407,31 @@ impl Connection {
         true
     }
 
-    /// A PTO fired in `space`: up to two ack-eliciting probes, carrying the
-    /// data of the oldest packets in flight again when there is no new
-    /// data (RFC 9002, 6.2.4).
+    /// A PTO fired in `space`: two ack-eliciting probes, with new data where
+    /// there is some and else the data of the oldest packets in flight again
+    /// (RFC 9002, 6.2.4). Handshake data is no use to the peer before what
+    /// comes first in it, so there the oldest goes again in any case.
     fn on_pto(&mut self, space: SpaceId) {
         self.pto_count += 1;
+        self.answered_past_window = false;
         // Probes and what follows go unmarked until a marked packet is
         // answered: a path that drops marks must not hold the handshake.
         self.ecn.on_pto();
-        let i = sidx(space);
-        self.probes[i] = 2;
+        self.probes[sidx(space)] = 2;
+        if self.pto_count > 1 {
+            self.ask_given_up();
+        }
+        if space == SpaceId::Data {
+            // The peer may have had all that was sent before: with a number
+            // missing in front of it one probe is acknowledged at once, and
+            // does not wait for a second packet (RFC 9000, 13.2.1).
+            self.spaces[2].skip_number();
+            if self.frames_to_send() {
+                // Most often the ACK was lost, and what is in flight would
+                // arrive twice. If not, the ACK of a probe says what is lost.
+                return;
+            }
+        }
         if space == SpaceId::Handshake && self.keys[2].is_some() {
             // A client waiting for HANDSHAKE_DONE: its probes are Handshake
             // packets the server, done with those keys, no longer reads,
@@ -2558,15 +3440,50 @@ impl Connection {
             // off to the idle timeout while the client still answers.
             self.spaces[2].ack_again();
         }
+        self.send_oldest_again(space);
+    }
+
+    /// The next datagram is a probe: what the next space has in flight goes
+    /// along in the room that is left, in each of the two (RFC 9002, 6.2.4).
+    /// The peer may have the keys of one of the two spaces alone, and lost
+    /// with the same datagram it would wait for a timeout of its own, a
+    /// round trip later. A server's ACK of the ClientHello does so too.
+    fn probe_along(&mut self) {
+        let next = if self.probes[sidx(SpaceId::Initial)] > 0 {
+            // Not a client: servers that set up two connections for one
+            // ClientHello number their packets alike, and would take the
+            // ACK of one for that of the other.
+            if self.side == Initiator::Server {
+                self.spaces[sidx(SpaceId::Initial)].ack_again();
+            }
+            if self.keys[sidx(SpaceId::Handshake)].is_some() {
+                SpaceId::Handshake
+            } else if self.sends_0rtt() {
+                SpaceId::Data
+            } else {
+                return;
+            }
+        } else if self.probes[sidx(SpaceId::Handshake)] > 0 && self.keys[2].is_some() {
+            SpaceId::Data
+        } else {
+            return;
+        };
+        if !self.has_frames(next) {
+            self.send_oldest_again(next);
+        }
+    }
+
+    /// The data of the two oldest packets of `space` that still carry some
+    /// goes again, taken out of them (RFC 9002, 6.2.4): left in, the same
+    /// packets would be picked at every PTO, and what came after them, a
+    /// response say, never.
+    fn send_oldest_again(&mut self, space: SpaceId) {
+        let i = sidx(space);
         let tokens: Vec<u32> = self.spaces[i]
             .sent()
             .filter(|p| p.ack_eliciting)
             .map(|p| p.token)
             .collect();
-        // The data of the two oldest packets that still carry some goes
-        // again, taken out of them (RFC 9002, 6.2.4): left in, the same
-        // packets would be picked at every PTO, and what came after them,
-        // a response say, never.
         let mut taken = 0;
         for token in tokens {
             if taken == 2 {
@@ -2575,15 +3492,12 @@ impl Connection {
             let Some(records) = self.retx.get_mut(&token) else {
                 continue;
             };
-            // Not a token: the peer would have it twice if the packet was
-            // only late. It goes again once lost. Nor an MTU probe.
-            let stays = |r: &Retx| matches!(r, Retx::MtuProbe(_) | Retx::NewToken(_));
-            if records.iter().all(stays) {
+            if records.iter().all(Retx::stays) {
                 continue;
             }
             let mut again = self.retx_spare.pop().unwrap_or_default();
-            again.extend(records.iter().filter(|r| !stays(r)).cloned());
-            records.retain(stays);
+            again.extend(records.iter().filter(|r| !r.stays()).cloned());
+            records.retain(Retx::stays);
             if records.is_empty() {
                 if let Some(empty) = self.retx.remove(&token) {
                     self.recycle(empty);
@@ -2597,7 +3511,25 @@ impl Connection {
         }
     }
 
-    fn handshake_progress(&mut self, _now: Instant) -> Result<(), TransportError> {
+    /// Unless there is something to send in 1-RTT packets, queues the data of
+    /// the oldest packet in flight that still has some to go again, and
+    /// leaves it there: whichever of the two arrives will do.
+    #[cold]
+    fn data_again(&mut self) {
+        let tokens: Vec<u32> = self.spaces[2].sent().map(|p| p.token).collect();
+        for token in tokens {
+            if self.frames_to_send() {
+                return;
+            }
+            for r in self.retx.get(&token).cloned().unwrap_or_default() {
+                if !r.stays() {
+                    self.on_lost(r);
+                }
+            }
+        }
+    }
+
+    fn handshake_progress(&mut self, now: Instant) -> Result<(), TransportError> {
         // A client's rustls holds the remembered parameters until the
         // server's arrive with its Finished, before the 1-RTT keys.
         let server = self.side == Initiator::Server;
@@ -2615,13 +3547,13 @@ impl Connection {
         while let Some(e) = self.hs.poll_event() {
             match e {
                 TlsEvent::HandshakeKeys(keys) => self.keys[1] = Some(keys),
-                TlsEvent::OneRttKeys { keys, mut next } => {
+                TlsEvent::OneRttKeys { keys, next } => {
                     self.aead_limits = (
                         keys.local.packet.confidentiality_limit(),
                         keys.remote.packet.integrity_limit(),
                     );
                     self.keys[2] = Some(keys);
-                    self.next_keys = Some(next.next_packet_keys());
+                    self.spaces[2].skip_numbers();
                     self.next_secrets = Some(next);
                     if !server {
                         if let Some(params) = self.hs.peer_params() {
@@ -2631,7 +3563,13 @@ impl Connection {
                     }
                 }
                 TlsEvent::Complete => {
+                    if self.state != State::Handshaking {
+                        // Over already: the CONNECTION_CLOSE came first.
+                        continue;
+                    }
                     self.state = State::Established;
+                    self.handshake_until = None;
+                    self.restart_idle_timer(now);
                     self.events.push_back(Event::Connected);
                     if self.side == Initiator::Server {
                         // The server confirms the handshake when it completes
@@ -2665,6 +3603,8 @@ impl Connection {
                 || new.initial_max_stream_data_uni < old.initial_max_stream_data_uni
                 || new.initial_max_streams_bidi < old.initial_max_streams_bidi
                 || new.initial_max_streams_uni < old.initial_max_streams_uni
+                || new.max_datagram_frame_size.unwrap_or(0)
+                    < old.max_datagram_frame_size.unwrap_or(0)
             {
                 return Err(TransportError::new(
                     code::PROTOCOL_VIOLATION,
@@ -2672,11 +3612,32 @@ impl Connection {
                     "limits shrank under accepted 0-RTT data",
                 ));
             }
+            // The streams opened meanwhile got the remembered limits; the
+            // new ones may be higher, and the server, which counts from
+            // them, may not send MAX_STREAM_DATA before it is far past the
+            // old.
+            let mut raised: Vec<StreamId> = self
+                .streams
+                .iter_mut()
+                .filter(|(id, _)| id.initiator() == Initiator::Client)
+                .filter_map(|(id, s)| {
+                    let max = match id.dir() {
+                        Dir::Bi => new.initial_max_stream_data_bidi_remote,
+                        Dir::Uni => new.initial_max_stream_data_uni,
+                    };
+                    s.send.as_mut()?.on_max_data(max).then_some(*id)
+                })
+                .collect();
+            raised.sort_unstable();
+            for id in raised {
+                self.queue_send(id);
+                self.writable(id);
+            }
             return Ok(());
         }
         // Refused: the 0-RTT packets will never be acknowledged, and
         // nothing in them is sent again.
-        for sent in self.spaces[2].discard() {
+        for sent in self.spaces[2].refused_early() {
             if sent.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
             }
@@ -2685,8 +3646,8 @@ impl Connection {
         self.streams.clear();
         self.send_queue.clear();
         self.windows_due.clear();
-        self.resets_unacked.clear();
-        self.buffered = 0;
+        self.blocked_due.clear();
+        self.release(self.buffered);
         self.accept_queue.clear();
         self.resets_due.clear();
         self.stops_due.clear();
@@ -2720,12 +3681,33 @@ impl Connection {
                 return Err(bad("retry_source_connection_id does not match the Retry"));
             }
         }
-        if !self.remote_cid.is_empty() {
-            let token = match self.side {
-                Initiator::Client => p.stateless_reset_token,
-                Initiator::Server => None,
-            };
+        // RFC 9368, 4: so that nobody on the path changed the version.
+        let chosen = p.version_information.as_ref().map(|v| v.chosen);
+        if chosen.is_some_and(|v| v != self.version) {
+            return Err(TransportError::new(
+                code::VERSION_NEGOTIATION_ERROR,
+                0,
+                "the chosen version is not the one in use",
+            ));
+        }
+        let token = match self.side {
+            Initiator::Client => p.stateless_reset_token,
+            Initiator::Server => None,
+        };
+        if self.remote_cid.is_empty() {
+            // RFC 9000, 18.2: a preferred address needs an ID to go with.
+            if p.preferred_address.is_some() {
+                return Err(bad("a preferred address without connection IDs"));
+            }
+            // The one ID there will be, and it has a token too.
+            self.remote_token = token;
+        } else {
             self.remote_cids.insert(0, (self.remote_cid, token));
+            // The ID that comes with a preferred address is the second one
+            // (RFC 9000, 5.1.1), whether we ever go to that address or not.
+            if let Some(a) = p.preferred_address.as_ref() {
+                self.remote_cids.insert(1, (a.cid, Some(a.reset_token)));
+            }
             self.sync_remote_token();
         }
         self.mtu.set_peer_max(p.max_udp_payload_size);
@@ -2740,11 +3722,11 @@ impl Connection {
     /// is confirmed and a packet sent with the current key was
     /// acknowledged. Returns whether it started. Updates also start on
     /// their own after [`Config::key_update_after`] packets.
-    pub fn initiate_key_update(&mut self, now: Instant) -> bool {
+    pub fn initiate_key_update(&mut self) -> bool {
         if !self.may_update_keys() {
             return false;
         }
-        self.update_keys(now);
+        self.update_keys();
         self.own_key_updates += 1;
         true
     }
@@ -2755,37 +3737,39 @@ impl Connection {
     }
 
     fn may_update_keys(&self) -> bool {
-        self.confirmed && self.phase_acked && self.next_keys.is_some()
+        self.confirmed && self.phase_acked && self.next_secrets.is_some()
     }
 
     /// Packets one 1-RTT key protects before we update it.
     fn key_update_threshold(&self) -> u64 {
-        let limit = self.aead_limits.0;
+        let limit = self.aead_limits.0.saturating_sub(CLOSES);
         self.config
             .key_update_after
             .unwrap_or(limit - limit / 8)
             .min(limit)
     }
 
+    /// The server is done with early data.
+    fn drop_0rtt_keys(&mut self) {
+        self.zero_rtt = None;
+        self.zero_rtt_until = None;
+    }
+
     /// Moves to the next key phase (RFC 9001, 6), ours or the peer's: both
-    /// directions take the next keys, the peer's old key stays for three
-    /// PTOs for packets reordered across the update.
-    fn update_keys(&mut self, now: Instant) {
-        let keep_old = now + self.drain_time();
-        let (Some(next), Some(keys), Some(secrets)) = (
-            self.next_keys.take(),
-            self.keys[2].as_mut(),
-            self.next_secrets.as_mut(),
-        ) else {
+    /// directions take the next keys, the peer's old key stays for a while
+    /// (`prev_remote_until`), for packets it sent before it followed.
+    fn update_keys(&mut self) {
+        made(&mut self.next_keys, &mut self.next_secrets);
+        let (Some(next), Some(keys)) = (self.next_keys.take(), self.keys[2].as_mut()) else {
             return;
         };
         let old = std::mem::replace(&mut keys.remote.packet, next.remote);
         keys.local.packet = next.local;
         self.prev_remote = Some(old);
-        self.prev_remote_until = Some(keep_old);
+        self.prev_remote_until = None;
         self.key_phase = !self.key_phase;
         self.key_updates += 1;
-        self.next_keys = Some(secrets.next_packet_keys());
+        made(&mut self.next_keys, &mut self.next_secrets);
         self.phase_first_sent = None;
         self.phase_acked = false;
         self.phase_sent = 0;
@@ -2807,6 +3791,7 @@ impl Connection {
         if !self.discarded[i] {
             self.discarded[i] = true;
             self.keys[i] = None;
+            self.hs.discard(space);
             for p in self.spaces[i].discard() {
                 if p.in_flight {
                     self.in_flight = self.in_flight.saturating_sub(u64::from(p.size));
@@ -2818,17 +3803,23 @@ impl Connection {
         }
     }
 
-    /// The smaller of the two sides' idle timeouts, at least three PTOs so
-    /// that a slow path does not look idle (RFC 9000, 10.1).
-    fn idle_timeout(&self) -> Duration {
+    /// The smaller of the two sides' idle timeouts, where zero is none, at
+    /// least three PTOs so that a slow path does not look idle (RFC 9000,
+    /// 10.1). A handshake always has one: whoever started it may be gone,
+    /// or never was.
+    fn idle_timeout(&self) -> Option<Duration> {
         let peer = self.peer_params.as_ref().map_or(0, |p| p.max_idle_timeout);
-        let ours = self.config.idle_timeout;
-        let agreed = if peer == 0 {
-            ours
-        } else {
-            ours.min(Duration::from_millis(peer))
-        };
-        agreed.max((self.rtt.pto_base() + self.peer_max_ack_delay()) * 3)
+        let agreed = [self.config.idle_timeout, Duration::from_millis(peer)]
+            .into_iter()
+            .filter(|t| !t.is_zero())
+            .min()
+            .or((self.state == State::Handshaking).then_some(HANDSHAKE_TIMEOUT))?;
+        Some(agreed.max((self.rtt.pto_base() + self.peer_max_ack_delay()) * 3))
+    }
+
+    fn restart_idle_timer(&mut self, now: Instant) {
+        let idle = self.idle_timeout().and_then(|t| now.checked_add(t));
+        self.idle_deadline = idle.into_iter().chain(self.handshake_until).min();
     }
 
     /// Three times the current PTO (RFC 9000, 10.2).
@@ -2859,8 +3850,7 @@ impl Connection {
             }
             return Ok(false);
         }
-        self.open_remote(id, t)?;
-        Ok(self.streams.contains_key(&id))
+        self.open_remote(id, t)
     }
 
     /// Same for frames about the peer's sending half (STREAM,
@@ -2889,7 +3879,9 @@ impl Connection {
         self.known_stream(id, t)
     }
 
-    fn open_remote(&mut self, id: StreamId, t: u64) -> Result<(), TransportError> {
+    /// Opens stream `id` of the peer's and those before it. False if it was
+    /// open once and is gone.
+    fn open_remote(&mut self, id: StreamId, t: u64) -> Result<bool, TransportError> {
         let peer = self.peer_params.as_ref().ok_or_else(|| {
             TransportError::new(
                 code::PROTOCOL_VIOLATION,
@@ -2911,6 +3903,7 @@ impl Connection {
             Dir::Bi => self.config.stream_window,
             Dir::Uni => self.config.stream_window,
         };
+        let new = !opened.is_empty();
         for index in opened {
             let sid = StreamId::new(id.initiator(), id.dir(), index);
             self.streams.insert(
@@ -2926,61 +3919,78 @@ impl Connection {
             self.accept_queue.push_back(sid);
             self.events.push_back(Event::StreamOpened(sid));
         }
-        Ok(())
+        Ok(new)
     }
 
-    /// Wakes the writers that a raised MAX_DATA lets go on. One held back by
-    /// its stream's own limit waits for that: woken, it could only wait
-    /// again, and would take the peer to read a stream that it does not.
+    /// Tells of the streams that a raised MAX_DATA gives credit to (see
+    /// [`Connection::send_credit`]). One held back by its own limit is left
+    /// out: told of, it would take the peer to read a stream that it does
+    /// not. The driver's writers wait for room ([`Event::WriteRoom`]), not
+    /// for this.
     fn wake_writers(&mut self) {
+        self.wake_writers = false;
         let writes = |s: &Send| !s.fin && s.reset.is_none() && s.credit() > 0;
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .streams
             .iter()
             .filter(|(_, s)| s.send.as_ref().is_some_and(writes))
             .map(|(id, _)| *id)
             .collect();
+        ids.sort_unstable();
         for id in ids {
             self.writable(id);
         }
     }
 
     fn maybe_drop_stream(&mut self, id: StreamId) {
-        let done = self.streams.get(&id).is_some_and(|s| {
-            !s.send.as_ref().is_some_and(|x| !x.is_done())
-                && !s.recv.as_ref().is_some_and(|r| !r.is_done())
-        });
-        if done {
-            let gone = self.streams.remove(&id);
-            // What the application never read (reset or stopped) counts as
-            // read, or the connection's window would shrink for good.
-            if let Some(recv) = gone.and_then(|s| s.recv) {
-                self.flow.on_consumed(recv.unread());
+        if self.streams.get(&id).is_some_and(|s| s.is_done()) {
+            self.drop_stream(id);
+        }
+    }
+
+    /// Forgets a stream that is done.
+    fn drop_stream(&mut self, id: StreamId) {
+        let gone = stream::remove_stream(&mut self.streams, id);
+        // Its last packet was full: it holds a place for the next.
+        if let Some(send) = gone.as_ref().and_then(|s| s.send.as_ref()) {
+            if send.queued {
+                self.send_queue.remove(send.priority, id);
             }
-            if id.initiator() != self.side {
-                match id.dir() {
-                    Dir::Bi => self.bidi.on_remote_closed(),
-                    Dir::Uni => self.uni.on_remote_closed(),
-                }
+        }
+        // What the application never read (reset or stopped) counts as
+        // read, or the connection's window would shrink for good.
+        if let Some(recv) = gone.and_then(|s| s.recv) {
+            self.flow.on_consumed(recv.unread());
+        }
+        if id.initiator() != self.side {
+            match id.dir() {
+                Dir::Bi => self.bidi.on_remote_closed(),
+                Dir::Uni => self.uni.on_remote_closed(),
             }
         }
     }
 
     // ------------------------------------------------------------ streams
 
-    /// Opens a stream of ours, if the peer's limit allows.
+    /// Opens a stream of ours, if the peer's limit allows. A client that
+    /// sends early data may before the handshake completes, and a server
+    /// as soon as it has its 1-RTT keys (RFC 9001, 5.7).
     pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
-        let early = self.side == Initiator::Client && self.zero_rtt.is_some();
+        let early = match self.side {
+            Initiator::Client => self.zero_rtt.is_some(),
+            Initiator::Server => self.keys[2].is_some(),
+        };
         if self.state != State::Established && !early {
             return None;
         }
         let peer = self.peer_params.as_ref().or(self.remembered.as_deref())?;
-        let (index, send_max) = match dir {
-            Dir::Bi => (
-                self.bidi.open_local()?,
-                peer.initial_max_stream_data_bidi_remote,
-            ),
-            Dir::Uni => (self.uni.open_local()?, peer.initial_max_stream_data_uni),
+        let (limits, send_max) = match dir {
+            Dir::Bi => (&mut self.bidi, peer.initial_max_stream_data_bidi_remote),
+            Dir::Uni => (&mut self.uni, peer.initial_max_stream_data_uni),
+        };
+        let Some(index) = limits.open_local() else {
+            self.held_up(Scope::Streams(dir));
+            return None;
         };
         let id = StreamId::new(self.side, dir, index);
         let recv = (dir == Dir::Bi).then(|| Recv::new(self.config.stream_window));
@@ -2999,7 +4009,9 @@ impl Connection {
 
     /// The next stream the peer opened.
     pub fn accept_stream(&mut self) -> Option<StreamId> {
-        self.accept_queue.pop_front()
+        let id = self.accept_queue.pop_front()?;
+        shed!(self.accept_queue);
+        Some(id)
     }
 
     fn send_half(&mut self, id: StreamId) -> Option<&mut Send> {
@@ -3009,16 +4021,64 @@ impl Connection {
     /// Queues `data` on a stream. Flow control is the caller's to respect
     /// ([`Connection::send_credit`]); what is queued past it waits.
     pub fn write(&mut self, id: StreamId, data: Bytes) -> bool {
-        match self.send_half(id) {
+        let send = self.streams.get_mut(&id).and_then(|s| s.send.as_mut());
+        match send {
             Some(s) if !s.fin && s.reset.is_none() => {
-                let n = data.len() as u64;
+                self.buffered += data.len() as u64;
                 s.buf.push(data);
-                self.buffered += n;
-                self.queue_send(id);
+                self.send_queue.queue(id, s);
+                // Held up at once, it gets no turn to find that out.
+                if s.buf.next_offset() >= s.max_data || self.flow.credit() == 0 {
+                    self.held_at_once(id);
+                }
                 true
             }
             _ => false,
         }
+    }
+
+    /// The application has more to write to a stream than the peer's limit
+    /// on it takes ([`Connection::stream_credit`]).
+    pub(crate) fn wants_credit(&mut self, id: StreamId) {
+        self.held_up(Scope::Stream(id));
+    }
+
+    /// Whether the peer is still to be told that a limit holds us up.
+    pub(crate) fn tells_of_limits(&self) -> bool {
+        !self.blocked_due.is_empty()
+    }
+
+    /// [`Connection::held_up`] for what a stream could not send now, if there
+    /// is something.
+    #[cold]
+    fn held_at_once(&mut self, id: StreamId) {
+        match self.sending(id).filter(|s| s.buf.has_new()) {
+            Some(s) if s.buf.next_offset() >= s.max_data => self.held_up(Scope::Stream(id)),
+            Some(_) if self.flow.credit() == 0 => self.held_up(Scope::Connection),
+            _ => {}
+        }
+    }
+
+    /// A limit of the peer's holds something up: it is told, if it was not
+    /// (RFC 9000, 4.1 and 4.6).
+    #[cold]
+    fn held_up(&mut self, scope: Scope) {
+        if self.blocked(scope).is_some_and(Blocked::hit) {
+            self.blocked_due.push(scope);
+        }
+    }
+
+    /// What the peer was told of a limit, if it still matters.
+    fn blocked(&mut self, scope: Scope) -> Option<&mut Blocked> {
+        Some(match scope {
+            Scope::Connection => &mut self.flow.blocked,
+            Scope::Stream(id) => {
+                let send = self.send_half(id).filter(|s| s.reset.is_none())?;
+                &mut send.blocked
+            }
+            Scope::Streams(Dir::Bi) => &mut self.bidi.blocked,
+            Scope::Streams(Dir::Uni) => &mut self.uni.blocked,
+        })
     }
 
     /// Bytes [`Connection::write`] may still queue before the connection
@@ -3036,24 +4096,75 @@ impl Connection {
     /// none is there (see [`Connection::is_finished`] and
     /// [`Connection::recv_reset`]) or the stream has no receiving half.
     pub fn read_chunk(&mut self, id: StreamId) -> Option<Bytes> {
-        let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
-        let due = recv.max_data_due;
-        let mut out = bytes::BytesMut::new();
-        let n = recv.read(|b| out.extend_from_slice(b));
-        if n == 0 {
-            return None;
+        match self.read_next(id, false) {
+            Next::Chunk(chunk) => Some(chunk),
+            _ => None,
         }
+    }
+
+    /// [`Connection::read_chunk`], and where there is none, why: one look at
+    /// the stream for all the driver asks. With `told`, the reader hears of
+    /// a reset, as with [`Connection::take_reset`].
+    pub(crate) fn read_next(&mut self, id: StreamId, told: bool) -> Next {
+        let Some(st) = self.streams.get_mut(&id) else {
+            return Next::Gone;
+        };
+        let Some(recv) = st.recv.as_mut() else {
+            return Next::Gone;
+        };
+        let due = recv.max_data_due;
+        let chunk = recv.read_bytes();
         if recv.max_data_due && !due {
             self.windows_due.push(id);
         }
-        self.flow.on_consumed(n as u64);
-        self.maybe_drop_stream(id);
-        Some(out.freeze())
+        let next = match (chunk, recv.reset) {
+            (Some(chunk), _) => {
+                self.flow.on_consumed(chunk.len() as u64);
+                Next::Chunk(chunk)
+            }
+            (None, Some(code)) => {
+                recv.reset_seen |= told;
+                Next::Reset(code)
+            }
+            (None, None) if recv.stopped || recv.is_finished() => Next::End,
+            (None, None) => Next::Wait,
+        };
+        // Also without a chunk: the FIN may have come alone, after the rest
+        // was read, and this is where the stream ends for the application.
+        if st.is_done() {
+            self.drop_stream(id);
+        }
+        next
+    }
+
+    /// A stream's sending half: `None` when it is over and gone, or not
+    /// ours to send on.
+    pub(crate) fn sending(&self, id: StreamId) -> Option<&Send> {
+        self.streams.get(&id)?.send.as_ref()
     }
 
     /// The error code the peer reset a stream with (RESET_STREAM).
     pub fn recv_reset(&self, id: StreamId) -> Option<u64> {
         self.streams.get(&id)?.recv.as_ref()?.reset
+    }
+
+    /// [`Connection::recv_reset`] for the application, which thereby knows
+    /// that nothing more comes: the stream may go, and one the peer opened
+    /// makes room for another. [`Connection::stop`] does the same.
+    pub fn take_reset(&mut self, id: StreamId) -> Option<u64> {
+        let recv = self.streams.get_mut(&id)?.recv.as_mut()?;
+        let code = recv.reset?;
+        recv.reset_seen = true;
+        self.maybe_drop_stream(id);
+        Some(code)
+    }
+
+    /// Whether the application stopped reading a stream.
+    pub fn recv_stopped(&self, id: StreamId) -> bool {
+        self.streams
+            .get(&id)
+            .and_then(|s| s.recv.as_ref())
+            .is_some_and(|r| r.stopped)
     }
 
     /// The error code the peer asked a stream to stop with
@@ -3069,20 +4180,17 @@ impl Connection {
             .streams
             .get(&id)
             .and_then(|s| s.send.as_ref())
-            .is_some_and(|s| !s.is_done())
-            && !self.resets_unacked.contains(&id)
+            .is_some_and(|s| !s.is_over())
     }
 
     /// Every stream this side finished or reset is over: its bytes and
     /// FIN, or its RESET_STREAM, acknowledged. Streams still being
     /// written do not count.
     pub fn flushed(&self) -> bool {
-        self.resets_unacked.is_empty()
-            && self
-                .streams
-                .values()
-                .filter_map(|s| s.send.as_ref())
-                .all(|s| !s.fin || s.is_done())
+        self.streams
+            .values()
+            .filter_map(|s| s.send.as_ref())
+            .all(|s| !(s.fin || s.reset.is_some()) || s.is_over())
     }
 
     /// Server: the peer opened the stream in 0-RTT data.
@@ -3105,14 +4213,25 @@ impl Connection {
         self.send_half(id).map_or(0, |s| s.credit().min(conn))
     }
 
+    /// Ends a stream after what was written to it. `false`, and nothing
+    /// changes, when it was finished or reset before, or is gone.
     pub fn finish(&mut self, id: StreamId) -> bool {
-        match self.send_half(id) {
+        let send = self.streams.get_mut(&id).and_then(|s| s.send.as_mut());
+        match send {
+            Some(s) if s.fin => false,
             Some(s) if s.reset.is_none() => {
                 s.fin = true;
-                self.queue_send(id);
+                s.let_go = true;
+                self.send_queue.queue(id, s);
                 true
             }
-            _ => false,
+            Some(s) => {
+                // The peer asked to stop: there is nothing to finish.
+                s.let_go = true;
+                self.maybe_drop_stream(id);
+                false
+            }
+            None => false,
         }
     }
 
@@ -3141,31 +4260,44 @@ impl Connection {
     }
 
     /// Closes the connection with an application error.
-    pub fn close(&mut self, now: Instant, code: u64, reason: &str) {
-        if matches!(self.state, State::Closing | State::Draining | State::Closed) {
-            return;
-        }
-        self.close = Some((true, TransportError::new(code, 0, reason)));
-        self.state = State::Closing;
-        self.drain_deadline = Some(now + self.drain_time());
-        self.events.push_back(Event::Closed(Closed::Local {
-            code,
-            app: true,
-            reason: reason.into(),
-        }));
+    pub fn close(&mut self, now: Instant, code: u64, reason: impl AsRef<[u8]>) {
+        self.close_with(
+            now,
+            Closing {
+                app: true,
+                code,
+                frame_type: 0,
+                reason: reason.as_ref().to_vec(),
+            },
+        );
     }
 
-    fn fail(&mut self, e: TransportError) {
+    fn fail(&mut self, now: Instant, e: TransportError) {
+        self.close_with(
+            now,
+            Closing {
+                app: false,
+                code: e.code,
+                frame_type: e.frame_type,
+                reason: e.reason.into_bytes(),
+            },
+        );
+    }
+
+    fn close_with(&mut self, now: Instant, close: Closing) {
         if matches!(self.state, State::Closing | State::Draining | State::Closed) {
             return;
         }
         self.events.push_back(Event::Closed(Closed::Local {
-            code: e.code,
-            app: false,
-            reason: e.reason.clone(),
+            code: close.code,
+            app: close.app,
+            reason: String::from_utf8_lossy(&close.reason).into_owned(),
         }));
-        self.close = Some((false, e));
+        self.close = Some(close);
         self.state = State::Closing;
+        // Set here, not when the CONNECTION_CLOSE goes: the limit on what
+        // an address not validated gets may hold it back for good.
+        self.drain_deadline = Some(now + self.drain_time());
     }
 
     // ------------------------------------------------------------ timers
@@ -3176,23 +4308,28 @@ impl Connection {
             State::Closed => None,
             State::Draining | State::Closing => self.drain_deadline,
             _ => {
-                let mut t = self.idle_deadline;
-                if let Some(a) = self.spaces[2].ack_deadline() {
-                    t = t.min(a);
+                let c = self.challenge.as_ref();
+                let mut first = self.idle_deadline;
+                let mut also = |t: Option<Instant>| {
+                    if t.is_some_and(|t| first.is_none_or(|f| t < f)) {
+                        first = t;
+                    }
+                };
+                also(self.loss_timer().map(|(t, _, _)| t));
+                also(c.map(|c| c.deadline));
+                also(self.zero_rtt_until);
+                // While nothing may be sent, none of what is due to be sent
+                // may wake anyone: its time would stay in the past, and a
+                // driver that waits for it would never wait.
+                if !self.held() {
+                    also(self.spaces[2].ack_deadline());
+                    also(self.paced_until);
+                    also(self.keep_alive_at);
                 }
-                if let Some((l, _, _)) = self.loss_timer() {
-                    t = t.min(l);
+                if self.may_challenge() {
+                    also(c.map(|c| c.next_send));
                 }
-                if let Some(p) = self.paced_until {
-                    t = t.min(p);
-                }
-                if let Some(c) = &self.challenge {
-                    t = t.min(c.next_send).min(c.deadline);
-                }
-                if let Some(k) = self.keep_alive_at {
-                    t = t.min(k);
-                }
-                Some(t)
+                first
             }
         }
     }
@@ -3206,21 +4343,35 @@ impl Connection {
                 }
             }
             _ => {
-                if now >= self.idle_deadline {
+                if self.idle_deadline.is_some_and(|t| now >= t) {
                     self.state = State::Closed;
                     self.events.push_back(Event::Closed(Closed::Idle));
                     return;
                 }
-                if self.challenge.is_some_and(|c| now >= c.deadline) {
+                if self.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
                     self.on_path_failed();
                     if self.state == State::Closed {
                         return;
                     }
                 }
+                if self.zero_rtt_until.is_some_and(|t| now >= t) {
+                    self.drop_0rtt_keys();
+                }
                 if self.keep_alive_at.is_some_and(|k| now >= k) {
-                    // A probe of one: a PING if nothing else goes.
-                    self.keep_alive_at = None;
-                    self.probes[2] = self.probes[2].max(1);
+                    // A probe of one: a PING if nothing else goes. While an
+                    // answer is waited for, the probe timeout sends what is
+                    // needed: a PING each time as well would be remembered
+                    // for good where the peer is gone, and nothing ends the
+                    // connection without an idle timeout. A client whose
+                    // handshake is not confirmed has no such timeout for
+                    // application data, and asks until the window is full.
+                    let answered = self.spaces[2].last_eliciting().is_none();
+                    if !answered && (self.confirmed || self.window_full()) {
+                        self.keep_alive_at = self.config.keep_alive.map(|k| now + k);
+                    } else {
+                        self.keep_alive_at = None;
+                        self.probes[2] = self.probes[2].max(1);
+                    }
                 }
                 if let Some((t, space, loss)) = self.loss_timer() {
                     if now >= t {
@@ -3260,10 +4411,23 @@ impl Connection {
     /// sends with this, as PATH_RESPONSEs may go to other addresses than
     /// the path's.
     pub fn poll_transmit_to(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
-        let t = self.next_transmit(now, out)?;
+        let Some(t) = self.next_transmit(now, out) else {
+            self.shed();
+            return None;
+        };
         self.stats.sent_datagrams += 1;
         self.stats.sent_bytes += t.len as u64;
         Some(t)
+    }
+
+    /// Gives back the room of a burst that is over in what is kept for each
+    /// packet, at the end of a turn: what came was handled and what may go
+    /// is gone, so that a transfer that goes on keeps what it uses.
+    fn shed(&mut self) {
+        let spare = self.retx.len().max(RETX_SPARE_QUIET);
+        self.retx_spare.truncate(spare);
+        shed!(self.retx, self.retx_spare);
+        self.spaces[2].shed();
     }
 
     /// What a connection counted, with its path's round-trip time,
@@ -3280,6 +4444,7 @@ impl Connection {
 
     fn next_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         if self.challenge.is_some()
+            || self.old_path.is_some()
             || !self.off_path_responses.is_empty()
             || !self.path_response.is_empty()
         {
@@ -3306,32 +4471,56 @@ impl Connection {
 
     /// A packet of path frames alone in its datagram, when one is owed: a
     /// PATH_RESPONSE to another address, the path's PATH_CHALLENGE, or a
-    /// PATH_RESPONSE on the path. All are padded to 1,200 bytes so that
-    /// they also check the path carries that much (RFC 9000, 8.2.1 and
-    /// 8.2.2), as far as the anti-amplification limit allows. A peer that
-    /// gets its response in a smaller datagram may keep the path
-    /// unvalidated: quiche challenges again, and sends only what the
+    /// PATH_RESPONSE on the path; a server's on the path has an ACK too.
+    /// All are padded to 1,200 bytes so that they also check the path
+    /// carries that much (RFC 9000, 8.2.1 and 8.2.2), if the
+    /// anti-amplification limit allows; a challenge is as short as it can be
+    /// if not. A peer that gets its response in a smaller datagram may keep
+    /// the path unvalidated: quiche challenges again, and sends only what the
     /// anti-amplification limit lets it, until the connection idles out.
     #[cold]
     fn poll_path(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
-        if self.state != State::Established || self.keys[2].is_none() {
+        if self.keys[2].is_none() || !(self.state == State::Established || self.early_answer()) {
             return None;
         }
-        if let Some((to, data, len)) = self.off_path_responses.pop() {
+        if let Some((to, data, len, _, probe)) = self.off_path_responses.pop() {
             let size = MIN_INITIAL.min(3 * len).min(out.len());
+            // One ID goes to one address (RFC 9000, 9.5), so a probe is
+            // answered to the ID `switch_remote_cid` takes if the peer
+            // moves there. With none to spare it is the one in use.
+            let spare = probe.then(|| self.take_spare_cid(to)).flatten();
             let frames = PathFrames {
                 response: Some(data),
                 off_path: true,
+                dcid: spare,
                 ..PathFrames::default()
             };
             return self.build_path(now, &mut out[..size], frames, Some(to));
         }
-        let mut size = MIN_INITIAL.min(out.len());
-        if !self.validated {
-            let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
-            size = size.min(allowed as usize);
+        let size = MIN_INITIAL.min(out.len());
+        let due = self.challenge.as_ref().filter(|c| now >= c.next_send);
+        let due = due.map(|c| c.data).filter(|_| self.may_challenge());
+        if let Some(old) = self.old_path.take_if(|_| due.is_none()) {
+            // The path the peer seems to have left was validated, so no
+            // limit holds there. If the peer is still on it, it answers
+            // with more than a probe and is followed back (RFC 9000,
+            // 9.3.3).
+            let size = size.min(old.room);
+            let frames = PathFrames {
+                challenge: Some(old.data),
+                off_path: true,
+                dcid: Some(old.dcid),
+                short: size < MIN_INITIAL,
+                ..PathFrames::default()
+            };
+            let t = self.build_path(now, &mut out[..size], frames, Some(old.to));
+            if let (Some(t), Some(g)) = (t, &mut self.path_given_up) {
+                g.room = g.room.saturating_sub(t.len);
+            }
+            return t;
         }
-        let Some(c) = self.challenge.filter(|c| now >= c.next_send) else {
+        let size = size.min(self.allowance());
+        let Some(data) = due else {
             // The peer's challenge alone. Its answer elicits an ACK and
             // counts against the congestion window like any other packet
             // (RFC 9002, 7): with the window full it waits, the newest few
@@ -3339,12 +4528,25 @@ impl Connection {
             // peer that acknowledges nothing and keeps asking would
             // otherwise get a full-size datagram for each small packet,
             // and have every one of them tracked until it acknowledges.
+            //
+            // One goes at once where a probe timeout found nothing
+            // acknowledged: what fills the window is probably lost, the
+            // next probe is a backoff away, by now perhaps longer than the
+            // peer waits before it gives the path up, and only the ACK of
+            // something new opens the window again.
             let probing = self.probes.iter().any(|p| *p > 0);
-            if self.in_flight >= self.cc.window() && !probing {
-                return None;
+            if self.window_full() && !probing {
+                if self.pto_count == 0 || self.answered_past_window {
+                    return None;
+                }
+                self.answered_past_window = true;
             }
             let frames = PathFrames {
                 response: Some(*self.path_response.front()?),
+                // A server that asks on the path in use may have seen a
+                // copy of a packet of this client's come from elsewhere,
+                // and gone there: this brings it back (RFC 9000, 9.3.3).
+                ping: self.side == Initiator::Client,
                 ..PathFrames::default()
             };
             let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
@@ -3353,19 +4555,40 @@ impl Connection {
             self.last_sent = now;
             return Some(t);
         };
+        let answer = self.path_response.front().copied();
+        let answer = answer.filter(|_| size >= CHALLENGE_ROOM + PATH_FRAME);
         let frames = PathFrames {
-            challenge: Some(c.data),
-            response: self.path_response.pop_front(),
-            off_path: false,
+            challenge: Some(data),
+            response: answer,
+            // Below 1,200 bytes it proves the address alone, and what is
+            // left is for the next one, if this gets lost.
+            short: size < MIN_INITIAL,
+            ..PathFrames::default()
         };
         let t = self.build_path(now, &mut out[..size], frames, self.remote)?;
-        let again = now + self.pto();
+        if answer.is_some() {
+            self.path_response.pop_front();
+        }
+        let pto = self.pto();
         if let Some(c) = &mut self.challenge {
-            c.next_send = again;
+            c.on_sent(now, t.len >= MIN_INITIAL, pto);
         }
         self.bytes_out += t.len as u64;
         self.last_sent = now;
         Some(t)
+    }
+
+    /// Whether a server may answer a challenge that came in early data with
+    /// the handshake still going on (RFC 9000, 8.2.2: it does not wait).
+    /// The handshake goes first, and what may be sent to an address not
+    /// validated yet is left to it unless there is room for all 1,200 bytes.
+    fn early_answer(&self) -> bool {
+        self.state == State::Handshaking
+            && self.side == Initiator::Server
+            && self.allowance() >= MIN_INITIAL
+            && [SpaceId::Initial, SpaceId::Handshake]
+                .into_iter()
+                .all(|s| self.probes[sidx(s)] == 0 && !self.hs_send_pending(s))
     }
 
     fn build_path(
@@ -3375,21 +4598,48 @@ impl Connection {
         frames: PathFrames,
         to: Option<SocketAddr>,
     ) -> Option<Transmit> {
-        if out.len() < 64 {
+        let least = if frames.short {
+            CHALLENGE_ROOM
+        } else {
+            SMALLEST_ROOM
+        };
+        if out.len() < least {
             return None;
         }
         self.path_only = Some(frames);
-        let min = out.len();
+        let min = if frames.short { 0 } else { out.len() };
+        let dcid = frames.dcid.unwrap_or(self.remote_cid);
+        let in_use = std::mem::replace(&mut self.remote_cid, dcid);
         let built = self.build_packet(now, SpaceId::Data, out, min);
+        self.remote_cid = in_use;
         self.path_only = None;
         let (len, _) = built?;
         Some(Transmit { len, ecn: None, to })
     }
 
+    /// Whether one more datagram would go past the congestion window (RFC
+    /// 9002, 7).
+    fn window_full(&self) -> bool {
+        !self.resend_now && self.in_flight + self.mtu.current() as u64 > self.cc.window()
+    }
+
     fn transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         match self.state {
             State::Draining | State::Closed => return None,
-            State::Closing => return self.send_close(now, out),
+            State::Closing => {
+                // Nothing in the datagrams that draw a close is read, so
+                // the limit holds here above all (RFC 9000, 10.2.1).
+                let room = out.len().min(self.allowance());
+                if room < SMALLEST_ROOM {
+                    return None;
+                }
+                let n = self.send_close(now, &mut out[..room])?;
+                self.bytes_out += n as u64;
+                if self.given_up {
+                    self.drain_deadline = Some(now);
+                }
+                return Some(n);
+            }
             _ => {}
         }
         if let Some(n) = self.poll_mtu_probe(now, out) {
@@ -3397,19 +4647,26 @@ impl Connection {
             self.last_sent = now;
             return Some(n);
         }
-        let mut room = out.len().min(self.mtu.current());
-        if !self.validated {
-            let allowed = (3 * self.bytes_in).saturating_sub(self.bytes_out);
-            room = room.min(allowed as usize);
-        }
-        if room < 64 {
-            return None;
-        }
         // Congestion control: with the window full, only ACKs and probes go
         // out (RFC 9002, 7).
         let probing = self.probes.iter().any(|p| *p > 0);
-        self.ack_only = self.in_flight >= self.cc.window() && !probing;
+        if probing && !self.confirmed {
+            self.probe_along();
+        }
         self.paced_until = None;
+        // Probes ask what became of the packets before them: they go in
+        // datagrams every path carries, not in ones of a size that may be
+        // the very reason nothing came back.
+        let most = if probing {
+            self.config.max_datagram
+        } else {
+            self.mtu.current()
+        };
+        let room = out.len().min(most).min(self.room());
+        if room < SMALLEST_ROOM {
+            return None;
+        }
+        self.ack_only = self.window_full() && !probing;
         if !self.ack_only && !probing && self.config.pacing {
             if let Some(t) = self.pacer.delay(
                 now,
@@ -3441,7 +4698,13 @@ impl Connection {
         else {
             // Nothing may go: held back by the window or the pacer, or out
             // of data. Either says whether the window may grow.
-            self.note_limited(now);
+            if self.ack_only {
+                self.note_limited(now);
+            } else {
+                self.app_limited = true;
+                self.cc.on_out_of_data(now);
+            }
+            self.resend_now &= self.paced_until.is_some();
             return None;
         };
         // Marked from the first packet (RFC 9000, 13.4.2), so the peer's
@@ -3457,11 +4720,9 @@ impl Connection {
                 break;
             }
             let pad_to = if space == last {
-                let pad = has_initial || space == SpaceId::Initial;
-                let pad = pad
-                    && (self.side == Initiator::Client
-                        || initial_eliciting
-                        || space == SpaceId::Initial);
+                // Whether a lone Initial needs it, `build_packet` sees.
+                let pad = space == SpaceId::Initial
+                    || has_initial && (self.side == Initiator::Client || initial_eliciting);
                 if pad {
                     MIN_INITIAL.min(room)
                 } else {
@@ -3490,6 +4751,12 @@ impl Connection {
         if len == 0 {
             return None;
         }
+        debug_assert!(
+            !has_initial
+                || len >= MIN_INITIAL.min(room)
+                || (self.side == Initiator::Server && !initial_eliciting),
+            "a datagram of {len} bytes with an Initial in it"
+        );
         self.bytes_out += len as u64;
         self.last_sent = now;
         Some(len)
@@ -3499,10 +4766,17 @@ impl Connection {
     /// leave room for it: a PING padded to the size tried, alone in its
     /// datagram.
     fn poll_mtu_probe(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
-        if self.state != State::Established || !self.confirmed {
+        // An address not validated yet gets no more than three times what
+        // it sent, least of all a probe.
+        if self.state != State::Established || !self.confirmed || !self.path_validated() {
             return None;
         }
-        let size = self.mtu.next_probe()?;
+        // A client holds its Handshake keys until HANDSHAKE_DONE comes,
+        // which goes out as soon as it can (RFC 9001, 4.1.2).
+        if self.handshake_done_due {
+            return None;
+        }
+        let size = self.mtu.next_probe(now)?;
         if size > out.len()
             || self.probes.iter().any(|p| *p > 0)
             || self.in_flight + size as u64 > self.cc.window()
@@ -3549,14 +4823,39 @@ impl Connection {
         let blocked = self.ack_only;
         self.ack_only = false;
         let more = SPACES.into_iter().any(|s| self.has_to_send(now, s));
-        if blocked {
+        if blocked && !(paced && !more) {
             self.app_limited = false;
+            self.cc.on_window_used(now);
+            if !paced {
+                self.window_filled = self.spaces[2].next_pn();
+            }
         } else if !more {
             self.app_limited = true;
+            self.cc.on_out_of_data(now);
         }
         if paced && !more {
             self.paced_until = None;
         }
+    }
+
+    /// The connection does not wait for the socket. If the peer has all there
+    /// was to send, what comes next is counted anew.
+    pub(crate) fn rest(&mut self) {
+        if self.in_flight == 0 && self.app_limited {
+            self.burst = 0;
+        }
+    }
+
+    /// It goes on after it has `waited` for the socket: that time counts for
+    /// the pacer, too.
+    pub(crate) fn waited(&mut self, waited: Duration) {
+        self.pacer
+            .waited(waited, self.cc.window(), self.rtt.smoothed);
+    }
+
+    /// The socket has no room for what the connection has to send.
+    pub(crate) fn hold_back(&mut self) {
+        self.held_back = self.spaces[2].next_pn();
     }
 
     fn has_to_send(&self, now: Instant, space: SpaceId) -> bool {
@@ -3571,26 +4870,35 @@ impl Connection {
         if self.ack_only {
             return false;
         }
-        if self.probes[i] > 0 {
-            return true;
-        }
+        self.probes[i] > 0 || self.has_frames(space)
+    }
+
+    /// Whether anything but an ACK waits to be sent in `space`.
+    fn has_frames(&self, space: SpaceId) -> bool {
         if self.hs_send_pending(space) {
             return true;
         }
-        if space != SpaceId::Data {
-            return false;
-        }
+        space == SpaceId::Data && self.data_to_send()
+    }
+
+    /// Whether a 1-RTT packet has frames to carry besides an ACK or a probe.
+    fn data_to_send(&self) -> bool {
+        self.frames_to_send() || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
+    }
+
+    /// The same without DATAGRAM frames. They go out in probes too, but say
+    /// nothing of what is in flight, and may be too long for a probe.
+    fn frames_to_send(&self) -> bool {
         self.handshake_done_due
             || !self.new_tokens_due.is_empty()
-            || !self.path_response.is_empty()
-            || (!self.datagrams_out.is_empty() && self.keys[2].is_some())
             || self.flow.max_data_due
             || self.bidi.max_streams_due
             || self.uni.max_streams_due
             || !self.resets_due.is_empty()
             || !self.stops_due.is_empty()
             || !self.windows_due.is_empty()
-            || self.send_queue.iter().any(|id| {
+            || !self.blocked_due.is_empty()
+            || self.send_queue.any(|id| {
                 self.streams
                     .get(&id)
                     .and_then(|s| s.send.as_ref())
@@ -3614,19 +4922,18 @@ impl Connection {
 
     /// Resets our sending half of a stream (RESET_STREAM).
     pub fn reset(&mut self, id: StreamId, error: u64) -> bool {
-        match self.send_half(id) {
-            Some(s) if s.reset.is_none() => {
-                s.reset = Some(error);
-                let size = s.buf.next_offset();
-                let unacked = s.buf.unacked();
-                self.buffered -= unacked;
-                self.resets_due.push((id, error, size));
-                self.resets_unacked.push(id);
-                self.maybe_drop_stream(id);
-                true
-            }
-            _ => false,
-        }
+        let Some(s) = self.send_half(id) else {
+            return false;
+        };
+        s.let_go = true;
+        let Some(held) = s.abandon(error) else {
+            self.maybe_drop_stream(id);
+            return false;
+        };
+        let size = s.buf.next_offset();
+        self.resets_due.push((id, error, size));
+        self.release(held);
+        true
     }
 
     /// Asks the peer to stop sending on a stream (STOP_SENDING).
@@ -3636,11 +4943,14 @@ impl Connection {
         let Some(recv) = self.streams.get_mut(&id).and_then(|s| s.recv.as_mut()) else {
             return false;
         };
-        if !recv.stopped && !recv.is_done() {
+        if !recv.stopped {
             recv.stopped = true;
             let n = recv.read(|_| {});
+            let ask = !recv.is_over();
             self.flow.on_consumed(n as u64);
-            self.stops_due.push((id, error));
+            if ask {
+                self.stops_due.push((id, error));
+            }
         }
         self.maybe_drop_stream(id);
         true
@@ -3649,9 +4959,6 @@ impl Connection {
     fn send_close(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         if self.close_sent {
             return None;
-        }
-        if self.drain_deadline.is_none() {
-            self.drain_deadline = Some(now + self.drain_time());
         }
         // Before the handshake is confirmed the peer may not have the
         // keys of our newest space yet: the close goes in every space we
@@ -3721,15 +5028,19 @@ impl Connection {
         }
         if space == SpaceId::Data && self.state != State::Closing && !zero {
             if self.phase_sent >= self.key_update_threshold() {
-                self.initiate_key_update(now);
+                self.initiate_key_update();
             }
-            if self.phase_sent >= self.aead_limits.0 {
-                // No update possible and the key is used up (RFC 9001, 6.6).
-                self.fail(TransportError::new(
-                    code::AEAD_LIMIT_REACHED,
-                    0,
-                    "confidentiality limit reached without a key update",
-                ));
+            if self.phase_sent.saturating_add(CLOSES) >= self.aead_limits.0 {
+                // No update possible and the key is used up (RFC 9001,
+                // 6.6) but for what closing the connection takes.
+                self.fail(
+                    now,
+                    TransportError::new(
+                        code::AEAD_LIMIT_REACHED,
+                        0,
+                        "confidentiality limit reached without a key update",
+                    ),
+                );
                 return None;
             }
         }
@@ -3763,16 +5074,16 @@ impl Connection {
         let mut ack_sent = false;
 
         if self.state == State::Closing {
-            let (app, e) = self.close.clone()?;
+            let c = self.close.clone()?;
             // An application close before 1-RTT keys goes out as the
             // transport error APPLICATION_ERROR (RFC 9000, 10.2.3).
-            let c = if app && space == SpaceId::Data {
+            let mut c = if c.app && space == SpaceId::Data {
                 Close {
-                    error: e.code,
+                    error: c.code,
                     frame_type: None,
-                    reason: e.reason.as_bytes(),
+                    reason: &c.reason[..],
                 }
-            } else if app {
+            } else if c.app {
                 Close {
                     error: code::APPLICATION_ERROR,
                     frame_type: Some(0),
@@ -3780,20 +5091,20 @@ impl Connection {
                 }
             } else {
                 Close {
-                    error: e.code,
-                    frame_type: Some(e.frame_type),
-                    reason: e.reason.as_bytes(),
+                    error: c.code,
+                    frame_type: Some(c.frame_type),
+                    reason: &c.reason[..],
                 }
             };
-            let mut f = Frame::ConnectionClose(c);
-            if f.len() > end - w {
-                f = Frame::ConnectionClose(Close { reason: b"", ..c });
-            }
-            w += f.encode(&mut out[w..end])?;
+            // As much of the reason as fits.
+            let over = Frame::ConnectionClose(c).len().saturating_sub(end - w);
+            c.reason = cut(c.reason, c.reason.len().saturating_sub(over));
+            w += Frame::ConnectionClose(c).encode(&mut out[w..end])?;
         } else if let Some(pf) = self.path_only {
             for f in [
                 pf.challenge.map(Frame::PathChallenge),
                 pf.response.map(Frame::PathResponse),
+                pf.ping.then_some(Frame::Ping),
             ]
             .into_iter()
             .flatten()
@@ -3801,24 +5112,33 @@ impl Connection {
                 w += f.encode(&mut out[w..end])?;
                 eliciting = true;
             }
+            // The padding may take all that a server may send to an address
+            // not validated yet, and a client with a full window answers
+            // nothing before it gets an ACK. (A client's own challenge stays
+            // a probe: RFC 9000, 9.1.)
+            if self.side == Initiator::Server && !pf.off_path {
+                let n = self.write_ack(now, space, &mut out[w..end], &mut records);
+                w += n;
+                ack_sent = n > 0;
+            }
         } else {
-            // ACK first, when something new came since the last.
-            if self.spaces[i].ack_wanted(now) {
-                let (ranges, delay) = self.spaces[i].ack_frame(now);
-                let ranges: Vec<_> = ranges.collect();
-                let delay = if space == SpaceId::Data {
-                    (delay.as_micros() as u64) >> ACK_DELAY_EXPONENT
-                } else {
-                    0
-                };
-                let ecn = self.spaces[i].ecn_counts();
-                if let Some((n, _)) = frame::write_ack(&mut out[w..end], &ranges, delay, ecn) {
-                    w += n;
-                    ack_sent = true;
-                }
+            // ACK first, when something new came since the last. Not with
+            // an MTU probe, which is likely to be lost.
+            if !self.probe_only {
+                let n = self.write_ack(now, space, &mut out[w..end], &mut records);
+                w += n;
+                ack_sent = n > 0;
+            }
+            // A probe with nothing left to send brings what the one before
+            // it did, for the same reason.
+            if space == SpaceId::Data && self.probes[i] > 0 && !self.ack_only && !self.probe_only {
+                self.data_again();
             }
             if space == SpaceId::Data && !self.ack_only {
                 w = self.write_control(&mut out[..end], w, &mut records, &mut eliciting);
+                if !self.blocked_due.is_empty() {
+                    w = self.write_blocked(&mut out[..end], w, &mut records, &mut eliciting);
+                }
             }
             // A handshake probe with nothing new to send carries the
             // unacknowledged CRYPTO data again, so both probes of a PTO bring
@@ -3837,17 +5157,14 @@ impl Connection {
             // CRYPTO.
             loop {
                 let avail = end - w;
-                if self.ack_only || avail < 16 || !self.hs.has_crypto(space) {
+                if self.ack_only || avail < LEAST_CRYPTO || !self.hs.has_crypto(space) {
                     break;
                 }
                 let send = self.hs.crypto_send(space);
                 let Some((offset, data)) = send.and_then(|s| s.next_piece(avail - 11)) else {
                     break;
                 };
-                let f = Frame::Crypto {
-                    offset,
-                    data: &data,
-                };
+                let f = Frame::Crypto { offset, data };
                 w += f.encode(&mut out[w..end]).expect("sized above");
                 records.push(Retx::Crypto(space, offset..offset + data.len() as u64));
                 eliciting = true;
@@ -3857,9 +5174,17 @@ impl Connection {
             }
             if space == SpaceId::Data && !self.ack_only {
                 w = self.write_streams(&mut out[..end], w, &mut records, &mut eliciting);
+                // What the streams ran into just now.
+                if !self.blocked_due.is_empty() {
+                    w = self.write_blocked(&mut out[..end], w, &mut records, &mut eliciting);
+                }
             }
-            // A probe must elicit an ACK: PING when nothing else does.
-            if (self.probes[i] > 0 || self.probe_only) && !eliciting && end > w {
+            // A probe must elicit an ACK: PING when nothing else does. So,
+            // now and then, must an ACK alone.
+            let ask = self.probes[i] > 0
+                || self.probe_only
+                || (ack_sent && !self.ack_only && self.spaces[i].wants_ack_of_ack());
+            if ask && !eliciting && end > w {
                 w += Frame::Ping.encode(&mut out[w..end]).expect("room checked");
                 eliciting = true;
             }
@@ -3870,9 +5195,34 @@ impl Connection {
         if w == header_len {
             return None;
         }
+        // A datagram with an Initial in it goes in 1,200 bytes, a server's
+        // where the Initial asks for an answer (RFC 9000, 14.1). What comes
+        // after the Initial fills it up; where that would not fit any more
+        // (a ClientHello or ServerHello with post-quantum keys ends just
+        // there), the Initial does.
+        let whole = MIN_INITIAL.min(out.len());
+        let min_len = if kind != Kind::Initial || self.state == State::Closing {
+            min_len
+        } else if self.side == Initiator::Server && !eliciting {
+            0
+        } else if whole.saturating_sub(w + tag) < NEXT_PACKET {
+            whole
+        } else {
+            min_len
+        };
         // Header protection samples 16 bytes from 4 bytes after the start
         // of the packet number; pad short payloads, and up to `min_len`.
         let min_payload = 4usize.saturating_sub(pn_len);
+        // A stateless reset is shorter than what it answers, and has to be
+        // long enough to pass for a packet to one of our IDs (RFC 9000,
+        // 10.3). An ACK alone, a byte or two too short where the peer has
+        // no IDs, stays as it is: padded, it would be in flight, and
+        // nothing would tell when it no longer is.
+        let min_len = if kind == Kind::Short && eliciting {
+            min_len.max(self.local_cid.len() + RESET_ROOM)
+        } else {
+            min_len
+        };
         let want = (header_len + min_payload)
             .max(min_len.saturating_sub(tag))
             .min(end);
@@ -3899,6 +5249,16 @@ impl Connection {
             )?
         };
         debug_assert_eq!(h, header_len);
+        let noise = noise();
+        if self.peer_params.as_ref().is_some_and(|p| p.grease_quic_bit) {
+            // Either value, so that nothing on the path comes to rely on
+            // one (RFC 9287, 3.1).
+            out[0] ^= noise & 0x40;
+        }
+        if kind == Kind::Short {
+            // The spin bit, which is not spun here (RFC 9000, 17.4).
+            out[0] |= noise & 0x20;
+        }
         #[cfg(test)]
         if self.reserved_out > 0 {
             self.reserved_out -= 1;
@@ -3914,6 +5274,10 @@ impl Connection {
         packet::seal(&mut out[..total], pn_offset, pn, keys).ok()?;
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
+        if !eliciting {
+            // Not tracked: nobody would take them out again.
+            records.clear();
+        }
         if records.is_empty() {
             self.recycle(records);
         } else {
@@ -3939,23 +5303,68 @@ impl Connection {
         self.spaces[i].on_sent(now, total as u16, tracked, in_flight, token, self.tx_ecn);
         self.stats.sent_packets += 1;
         if in_flight {
+            self.resend_now = false;
+            self.burst += total as u64;
             self.in_flight += total as u64;
             self.pacer.on_sent(total as u64);
         }
         if eliciting {
+            if std::mem::take(&mut self.idle_restart) {
+                self.restart_idle_timer(now);
+            }
             self.probes[i] = self.probes[i].saturating_sub(1);
             if kind == Kind::Short {
                 self.keep_alive_at = self.config.keep_alive.map(|k| now + k);
             }
         }
         if ack_sent {
-            self.spaces[i].on_ack_sent();
+            self.spaces[i].on_ack_sent(eliciting);
         }
         Some((total, eliciting))
     }
 
-    /// HANDSHAKE_DONE, PATH_RESPONSE, flow control and stream control
-    /// frames, as many as fit.
+    /// An ACK at the front of `out`, if one is wanted and fits: its length.
+    fn write_ack(
+        &self,
+        now: Instant,
+        space: SpaceId,
+        out: &mut [u8],
+        records: &mut Vec<Retx>,
+    ) -> usize {
+        let sp = &self.spaces[sidx(space)];
+        if !sp.ack_wanted(now) {
+            return 0;
+        }
+        let (mut ranges, delay) = sp.ack_frame(now);
+        // One range, where nothing is missing: no list for it.
+        let (one, many): ([_; 1], Vec<_>);
+        let ranges = match (ranges.next(), ranges.next()) {
+            (Some(first), None) => {
+                one = [first];
+                &one[..]
+            }
+            (first, second) => {
+                many = first.into_iter().chain(second).chain(ranges).collect();
+                &many[..]
+            }
+        };
+        let delay = if space == SpaceId::Data {
+            (delay.as_micros() as u64) >> ACK_DELAY_EXPONENT
+        } else {
+            0
+        };
+        let Some((n, _)) = frame::write_ack(out, ranges, delay, sp.ecn_counts()) else {
+            return 0;
+        };
+        if space == SpaceId::Data && ranges.len() > 1 {
+            records.push(Retx::Ack(*ranges[0].end()));
+        }
+        n
+    }
+
+    /// HANDSHAKE_DONE, flow control and stream control frames, as many as
+    /// fit. A PATH_RESPONSE is not among them: it goes in a datagram of
+    /// 1,200 bytes (RFC 9000, 8.2.2), by [`Connection::poll_path`].
     fn write_control(
         &mut self,
         out: &mut [u8],
@@ -3987,12 +5396,6 @@ impl Connection {
                 }
                 records.push(Retx::NewToken(token));
             }
-        }
-        while let Some(&d) = self.path_response.front() {
-            if !put(&mut w, Frame::PathResponse(d)) {
-                break;
-            }
-            self.path_response.pop_front();
         }
         if self.flow.max_data_due && put(&mut w, Frame::MaxData(self.flow.recv_max)) {
             self.flow.max_data_due = false;
@@ -4039,8 +5442,14 @@ impl Connection {
                 }
             }
             self.windows_due.pop();
+            shed!(self.windows_due);
         }
         while let Some(&(id, error, final_size)) = self.resets_due.last() {
+            if !self.streams.contains_key(&id) {
+                // Another copy was acknowledged meanwhile.
+                self.resets_due.pop();
+                continue;
+            }
             if !put(
                 &mut w,
                 Frame::ResetStream {
@@ -4052,6 +5461,7 @@ impl Connection {
                 break;
             }
             self.resets_due.pop();
+            shed!(self.resets_due);
             records.push(Retx::ResetStream(id, error, final_size));
         }
         while let Some(&(id, error)) = self.stops_due.last() {
@@ -4059,6 +5469,7 @@ impl Connection {
                 break;
             }
             self.stops_due.pop();
+            shed!(self.stops_due);
             records.push(Retx::StopSending(id, error));
         }
         if !(self.new_cids_due.is_empty() && self.retires_due.is_empty()) && self.keys[2].is_some()
@@ -4091,19 +5502,65 @@ impl Connection {
         w
     }
 
-    /// STREAM frames, stream by stream, as much as fits and flow control
-    /// allows.
+    /// DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED, for limits
+    /// that hold something up and were not told of yet, as many as fit.
+    #[cold]
+    fn write_blocked(
+        &mut self,
+        out: &mut [u8],
+        mut w: usize,
+        records: &mut Vec<Retx>,
+        eliciting: &mut bool,
+    ) -> usize {
+        while let Some(&scope) = self.blocked_due.last() {
+            // Not due any more if the limit went up, or the stream is gone.
+            if self.blocked(scope).is_some_and(|b| *b == Blocked::Due) {
+                let frame = match scope {
+                    Scope::Connection => Frame::DataBlocked(self.flow.send_max),
+                    Scope::Stream(id) => Frame::StreamDataBlocked {
+                        id: id.0,
+                        limit: self.sending(id).map_or(0, |s| s.max_data),
+                    },
+                    Scope::Streams(Dir::Bi) => Frame::StreamsBlocked {
+                        dir: frame::Dir::Bi,
+                        limit: self.bidi.local_max,
+                    },
+                    Scope::Streams(Dir::Uni) => Frame::StreamsBlocked {
+                        dir: frame::Dir::Uni,
+                        limit: self.uni.local_max,
+                    },
+                };
+                let Some(n) = frame.encode(&mut out[w..]) else {
+                    break;
+                };
+                w += n;
+                *eliciting = true;
+                records.push(Retx::Blocked(scope));
+                if let Some(b) = self.blocked(scope) {
+                    *b = Blocked::Told;
+                }
+            }
+            self.blocked_due.pop();
+        }
+        w
+    }
+
     /// DATAGRAM frames, oldest first, as many as fit: ack-eliciting and in
-    /// flight, but with nothing to send again.
+    /// flight, but with nothing to send again. One the path does not carry
+    /// any more is dropped.
     fn write_datagrams(&mut self, out: &mut [u8], mut w: usize, eliciting: &mut bool) -> usize {
         while let Some(d) = self.datagrams_out.front() {
-            let Some(n) = Frame::Datagram(d).encode(&mut out[w..]) else {
+            if let Some(n) = Frame::Datagram(d).encode(&mut out[w..]) {
+                w += n;
+                *eliciting = true;
+            } else if self.max_datagram_size().is_some_and(|most| d.len() > most) {
+                self.datagrams_dropped += 1;
+            } else {
                 break;
-            };
-            w += n;
-            *eliciting = true;
+            }
             self.datagrams_out_bytes -= queued_size(d);
             self.datagrams_out.pop_front();
+            shed!(self.datagrams_out);
         }
         w
     }
@@ -4111,18 +5568,17 @@ impl Connection {
     /// Queues a stream that may have something to send now.
     fn queue_send(&mut self, id: StreamId) {
         if let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
-            if !s.queued && s.reset.is_none() {
-                s.queued = true;
-                self.send_queue.push_back(s.priority, id);
-            }
+            self.send_queue.queue(id, s);
         }
     }
 
     /// Sets a stream's priority: of the streams with something to send,
     /// those with the highest go first, and those of one priority take
-    /// turns, a packet each. False without a sending half.
+    /// turns, a packet each. False without a sending half, or once it is
+    /// over.
     pub fn set_priority(&mut self, id: StreamId, priority: i32) -> bool {
-        let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+        let send = self.streams.get_mut(&id).and_then(|s| s.send.as_mut());
+        let Some(s) = send.filter(|s| !s.is_done()) else {
             return false;
         };
         if s.priority != priority {
@@ -4139,6 +5595,10 @@ impl Connection {
     /// each stream fills what it can of the packet, then goes to the back
     /// of its priority's queue if it has more, so that streams of one
     /// priority share the connection a packet at a time.
+    ///
+    /// A packet they fill is padded over the last bytes no frame fits in: a
+    /// full datagram that arrives a little smaller than those a queue
+    /// dropped would tell the MTU search that the path got narrower.
     fn write_streams(
         &mut self,
         out: &mut [u8],
@@ -4146,6 +5606,7 @@ impl Connection {
         records: &mut Vec<Retx>,
         eliciting: &mut bool,
     ) -> usize {
+        let start = w;
         let mut level = 0;
         while level < self.send_queue.levels() {
             // Each stream queued now gets one turn: those that go to the
@@ -4156,18 +5617,19 @@ impl Connection {
                 };
                 let before = w;
                 match self.write_stream(id, out, &mut w, records, eliciting) {
-                    Turn::Over => {
-                        if let Some(s) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) {
-                            s.queued = false;
-                        }
-                    }
+                    // Out of the queue, and marked so.
+                    Turn::Over => {}
                     Turn::Waiting => self.send_queue.push_back(priority, id),
-                    Turn::Full if w == before => {
-                        self.send_queue.push_front(priority, id);
-                        return w;
-                    }
                     Turn::Full => {
-                        self.send_queue.push_back(priority, id);
+                        if w == before {
+                            self.send_queue.push_front(priority, id);
+                        } else {
+                            self.send_queue.push_back(priority, id);
+                        }
+                        if w > start {
+                            out[w..].fill(0);
+                            w = out.len();
+                        }
                         return w;
                     }
                 }
@@ -4186,77 +5648,84 @@ impl Connection {
         records: &mut Vec<Retx>,
         eliciting: &mut bool,
     ) -> Turn {
+        let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
+            return Turn::Over;
+        };
+        if send.reset.is_some() {
+            send.queued = false;
+            return Turn::Over;
+        }
         loop {
             let avail = out.len() - *w;
             // Type, ID, offset and length at their largest, plus a byte.
             let worst = 1 + 8 + 8 + 2;
             let credit = self.flow.credit();
-            let Some(send) = self.streams.get_mut(&id).and_then(|s| s.send.as_mut()) else {
-                return Turn::Over;
-            };
-            if send.reset.is_some() {
+            let was_next = send.buf.next_offset();
+            let limit = send.max_data.min(was_next + credit);
+            let fin_alone = send.fin && !send.fin_sent && !send.buf.has_new();
+            if !send.buf.has_lost() && was_next >= limit.min(send.buf.end()) && !fin_alone {
+                // New data the connection's limit holds back: the
+                // stream waits its turn for MAX_DATA. One its own
+                // limit holds back comes back with MAX_STREAM_DATA.
+                let held = send.buf.has_new() && was_next < send.max_data;
+                if held && credit == 0 {
+                    self.held_up(Scope::Connection);
+                    return Turn::Waiting;
+                }
+                send.queued = false;
+                if send.buf.has_new() {
+                    self.wants_credit(id);
+                }
                 return Turn::Over;
             }
             if avail <= worst {
                 return Turn::Full;
             }
-            let was_next = send.buf.next_offset();
-            let limit = send.max_data.min(was_next + credit);
-            let max = (avail - worst) as u64;
-            match send.buf.next_range(max, limit) {
-                Some(range) => {
-                    let len = (range.end - range.start) as usize;
-                    if range.start >= was_next {
-                        self.flow.sent += len as u64;
-                    }
-                    let fin = send.fin && range.end == send.buf.end();
-                    let h = frame::write_stream_header(
-                        &mut out[*w..],
-                        id.0,
-                        range.start,
-                        len,
-                        true,
-                        fin,
-                    )
-                    .expect("room checked");
-                    *w += h;
-                    for piece in send.buf.slices(range.clone()) {
-                        out[*w..*w + piece.len()].copy_from_slice(piece);
-                        *w += piece.len();
-                    }
-                    if fin {
-                        send.fin_sent = true;
-                    }
-                    records.push(Retx::Stream { id, range, fin });
-                    *eliciting = true;
-                }
-                None => {
-                    if send.fin && !send.fin_sent && !send.buf.has_new() {
-                        let at = send.buf.end();
-                        let h = frame::write_stream_header(&mut out[*w..], id.0, at, 0, true, true)
-                            .expect("room checked");
-                        *w += h;
-                        send.fin_sent = true;
-                        records.push(Retx::Stream {
-                            id,
-                            range: at..at,
-                            fin: true,
-                        });
-                        *eliciting = true;
-                    }
-                    // New data the connection's limit holds back: the
-                    // stream waits its turn for MAX_DATA. One its own
-                    // limit holds back comes back with MAX_STREAM_DATA.
-                    let held = send.buf.has_new() && send.buf.next_offset() < send.max_data;
-                    return if held && credit == 0 {
-                        Turn::Waiting
-                    } else {
-                        Turn::Over
-                    };
+            // To the last byte: datagrams of one size go out in one batch.
+            let start = send.buf.next_start();
+            let max = avail - frame::stream_header_len(id.0, start, avail, true);
+            let range = match send.buf.next_range(max as u64, limit) {
+                Some(range) => range,
+                None => send.buf.end()..send.buf.end(),
+            };
+            let len = (range.end - range.start) as usize;
+            if range.start >= was_next {
+                self.flow.sent += len as u64;
+            }
+            let fin = send.fin && range.end == send.buf.end();
+            *w += frame::write_stream_header(&mut out[*w..], id.0, range.start, len, true, fin)
+                .expect("room checked");
+            if len > 0 {
+                for piece in send.buf.slices(range.clone()) {
+                    out[*w..*w + piece.len()].copy_from_slice(piece);
+                    *w += piece.len();
                 }
             }
+            if fin {
+                send.fin_sent = true;
+            }
+            // Mostly the packet's only one: a list of four, the least a `Vec`
+            // grows to, would be a tenth of what is in flight.
+            if records.capacity() == 0 {
+                records.reserve_exact(1);
+            }
+            records.push(Retx::Stream { id, range, fin });
+            *eliciting = true;
         }
     }
+}
+
+/// What a reader of a stream gets next.
+pub(crate) enum Next {
+    Chunk(Bytes),
+    /// The peer reset it, with this code.
+    Reset(u64),
+    /// It was read to its end, or stopped.
+    End,
+    /// Nothing is there yet.
+    Wait,
+    /// The connection knows no such stream any more.
+    Gone,
 }
 
 /// How a stream's turn in [`Connection::write_streams`] ended.
@@ -4270,11 +5739,24 @@ enum Turn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::native::tls::tests::configs;
 
-    mod attacks;
+    pub(crate) mod attacks;
+    mod audit;
+    mod bulk;
+    mod handshake;
+    mod hostile;
+    mod hostile_server;
+    mod limits;
+    mod loss;
+    mod memory;
+    mod reorder;
+    mod rfc;
+    mod rfc9000;
+    pub(crate) mod strangers;
+    mod streams_paths;
 
     struct Pair {
         client: Connection,
@@ -5418,16 +6900,28 @@ mod tests {
     #[test]
     fn a_key_update_waits_for_an_ack_of_the_current_phase() {
         let mut p = pair(Config::default());
-        assert!(!p.client.initiate_key_update(p.now), "before confirmation");
+        assert!(!p.client.initiate_key_update(), "before confirmation");
         p.run(|_, _| {});
         let id = p.client.open(Dir::Bi).unwrap();
         p.client.write(id, Bytes::from(vec![1; 5000]));
         p.run(|_, _| {});
-        assert!(p.client.initiate_key_update(p.now));
-        assert!(!p.client.initiate_key_update(p.now), "nothing acked yet");
+        // A number that was sent: some are left out.
+        let last = p.client.spaces[2].largest_acked().unwrap();
+        assert!(p.client.initiate_key_update());
+        assert!(!p.client.initiate_key_update(), "nothing acked yet");
         p.client.write(id, Bytes::from(vec![2; 5000]));
+        let mut buf = vec![0; 65536];
+        let n = p.client.poll_transmit(p.now, &mut buf).unwrap();
+        // One of the last phase's packets, acknowledged late.
+        assert!(last < p.client.phase_first_sent.unwrap());
+        let ack = [0x02, 0x40 | (last >> 8) as u8, last as u8, 0, 0, 0];
+        p.client
+            .handle_payload(p.now, SpaceId::Data, Kind::Short, 0, &ack)
+            .unwrap();
+        assert!(!p.client.initiate_key_update(), "an ACK of the last phase");
+        p.server.handle(p.now, &mut buf[..n]);
         p.run(|_, _| {});
-        assert!(p.client.initiate_key_update(p.now));
+        assert!(p.client.initiate_key_update());
         p.client.write(id, Bytes::from(vec![3; 5000]));
         p.client.finish(id);
         p.run(|_, _| {});
@@ -5438,6 +6932,33 @@ mod tests {
         p.server.read(id, |b| got.extend_from_slice(b));
         assert_eq!(got.len(), 15_000);
         assert!(p.server.is_finished(id));
+    }
+
+    /// The keys of the next phase are as much work as the first, and most of
+    /// what a short connection holds: they are made once it lasts, and a
+    /// peer that updates before that is followed all the same.
+    #[test]
+    fn the_next_keys_wait_until_a_connection_lasts() {
+        for soon in [true, false] {
+            let mut p = pair(Config::default());
+            p.run(|_, _| {});
+            let id = p.client.open(Dir::Bi).unwrap();
+            p.client.write(id, Bytes::from(vec![1; 100]));
+            p.run(|_, _| {});
+            assert!(p.client.is_established() && p.server.is_established());
+            assert!(p.client.next_keys.is_none() && p.server.next_keys.is_none());
+            if soon {
+                assert!(p.client.initiate_key_update());
+                p.client.write(id, Bytes::from(vec![1; 100]));
+                p.run(|_, _| {});
+                assert_eq!((p.server.key_updates, p.server.own_key_updates), (1, 0));
+                assert!(p.client.keys[2].is_some() && p.client.phase_acked);
+            } else {
+                p.client.write(id, Bytes::from(vec![1; 40 * 1200]));
+                p.run(|_, _| {});
+                assert!(p.server.next_keys.is_some());
+            }
+        }
     }
 
     #[test]
@@ -5557,6 +7078,8 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Event::NewToken(_))));
         assert!(p.server.new_tokens_due.is_empty());
+        // Acknowledged, they make room for the next.
+        assert_eq!(p.server.tokens_outstanding(), 0);
     }
 
     #[test]
@@ -5578,15 +7101,16 @@ mod tests {
         let mut retry = [0; 256];
         // A wrong tag (made for another first Destination Connection ID),
         // an empty token, a Source Connection ID equal to the first
-        // Destination one: all dropped.
-        for (odcid, token, scid) in [
-            (cid(8), &b"tok"[..], cid(9)),
-            (cid(7), &b""[..], cid(9)),
-            (cid(7), &b"tok"[..], cid(7)),
+        // Destination one, one for another client: all dropped.
+        for (odcid, token, scid, dcid) in [
+            (cid(8), &b"tok"[..], cid(9), cid(1)),
+            (cid(7), &b""[..], cid(9), cid(1)),
+            (cid(7), &b"tok"[..], cid(7), cid(1)),
+            (cid(7), &b"tok"[..], cid(9), cid(3)),
         ] {
             let mut c = connect();
             c.poll_transmit(now, &mut buf).unwrap();
-            let r = packet::write_retry(&mut retry, &cid(1), &scid, &odcid, token).unwrap();
+            let r = packet::write_retry(&mut retry, &dcid, &scid, &odcid, token).unwrap();
             c.handle(now, &mut retry[..r]);
             assert_eq!(c.retry_scid, None);
         }
@@ -5772,6 +7296,29 @@ mod tests {
         assert!(!events(&mut p.client).contains(&Event::ZeroRttRejected));
     }
 
+    /// RFC 9001, 4.9.3: a server's 0-RTT keys go a while after the first
+    /// 1-RTT packet, whether or not anything more comes.
+    #[test]
+    fn the_keys_of_early_data_go_by_themselves() {
+        let (sc, cc) = early_configs(true);
+        let (mut p, _) = early_pair(sc, cc, b"early");
+        let mut buf = vec![0; 65536];
+        for _ in 0..5 {
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                p.client.handle(p.now, &mut buf[..n]);
+            }
+            while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+                p.server.handle(p.now, &mut buf[..n]);
+            }
+        }
+        assert!(p.server.zero_rtt.is_some());
+        let until = p.server.zero_rtt_until.expect("1-RTT packets came");
+        assert!(until <= p.now + p.server.drain_time());
+        assert!(p.server.next_timeout().unwrap() <= until);
+        p.server.on_timeout(until);
+        assert!(p.server.zero_rtt.is_none());
+    }
+
     #[test]
     fn refused_early_data_starts_the_streams_again() {
         let (sc, cc) = early_configs(false);
@@ -5781,6 +7328,9 @@ mod tests {
         p.run(|_, _| {});
         assert!(p.client.is_established() && !p.client.accepted_0rtt());
         assert!(events(&mut p.client).contains(&Event::ZeroRttRejected));
+        // Nothing of it is counted as under way or held any longer.
+        p.client.audit().unwrap();
+        assert_eq!(p.client.write_room(), p.client.config.send_buffer);
         // The stream is gone, and its number comes round again.
         assert!(!p.client.write(id, Bytes::from_static(b"x")));
         assert_eq!(p.client.open(Dir::Bi), Some(id));
@@ -5877,10 +7427,24 @@ mod tests {
 
     #[test]
     fn spare_connection_ids_go_out_and_retired_ones_come_back() {
-        let mut p = pair(Config::default());
+        let mut p = pair(Config {
+            active_cid_limit: 4,
+            ..Config::default()
+        });
+        // None for a client that may never finish.
+        assert!(p.server.peer_params.is_some() && !p.server.is_established());
+        assert_eq!(p.server.cids_wanted(), 0);
         p.run(|_, _| {});
         // Our limit is 4 each way: the handshake's ID and three more.
         assert_eq!(p.server.cids_wanted(), 3);
+        // However many the peer would keep, a few are enough.
+        let limit = |c: &mut Connection, n| {
+            let p = c.peer_params.as_mut().unwrap();
+            std::mem::replace(&mut p.active_connection_id_limit, n)
+        };
+        let was = limit(&mut p.server, crate::native::varint::MAX);
+        assert_eq!(p.server.cids_wanted() as u64, MAX_LOCAL_CIDS - 1);
+        limit(&mut p.server, was);
         assert!(!p.server.add_cid(ConnectionId::new(&[3; 9]).unwrap()));
         assert!(!p.server.add_cid(cid(2)));
         for (s, c) in [(20, 30), (21, 31), (22, 32)] {
@@ -5910,6 +7474,8 @@ mod tests {
         assert_eq!(retired, [cid(20), cid(2)]);
         assert_eq!(p.server.rx_dcid, cid(21));
         assert_eq!(p.server.local_cids().count(), 2);
+        // What it calls itself is one of them.
+        p.server.audit().unwrap();
         assert_eq!(p.server.state, State::Established);
         assert_eq!(p.client.state, State::Established);
         // Two more to fill the client's limit again.
@@ -5931,7 +7497,10 @@ mod tests {
 
     #[test]
     fn connection_id_frames_that_break_the_rules_close_the_connection() {
-        let mut p = pair(Config::default());
+        let mut p = pair(Config {
+            active_cid_limit: 4,
+            ..Config::default()
+        });
         p.run(|_, _| {});
         let now = p.now;
         let c = &mut p.client;
@@ -5955,6 +7524,11 @@ mod tests {
         );
         assert_eq!(
             code_of(c.handle_frame(now, SpaceId::Data, new_cid_frame(3, 0, &[43; 8], &[9; 16]))),
+            code::PROTOCOL_VIOLATION
+        );
+        // Nor is the same ID under another number.
+        assert_eq!(
+            code_of(c.handle_frame(now, SpaceId::Data, new_cid_frame(4, 0, &[43; 8], &[3; 16]))),
             code::PROTOCOL_VIOLATION
         );
         assert_eq!(
@@ -6001,14 +7575,11 @@ mod tests {
         let token = key.token(&cid(2));
         let random = [0x5a; 64];
         let mut out = [0; 64];
-        // Too short, a long header, or the wrong token: ignored.
+        // Too short or the wrong token: ignored.
         let mut bad = [0; 20];
         bad[4..].copy_from_slice(&token);
         bad[0] = 0x40;
         p.client.handle(p.now, &mut bad);
-        let n = packet::write_stateless_reset(&mut out, 40, &token, &random).unwrap();
-        out[0] |= 0x80;
-        p.client.handle(p.now, &mut out[..n]);
         let n = packet::write_stateless_reset(&mut out, 40, &[7; 16], &random).unwrap();
         p.client.handle(p.now, &mut out[..n]);
         assert!(events(&mut p.client).is_empty());
@@ -6019,6 +7590,10 @@ mod tests {
         assert_eq!(events(&mut p.client), [Event::Closed(Closed::Reset)]);
         assert_eq!(p.client.state, State::Draining);
         assert!(p.client.poll_transmit(p.now, &mut out).is_none());
+        // And is gone after three PTOs (RFC 9000, 10.2.2).
+        let gone = p.client.next_timeout().expect("an end of the draining");
+        p.client.on_timeout(gone);
+        assert!(p.client.is_closed());
     }
 
     const SERVER_AT: &str = "192.0.2.1:443";
@@ -6078,7 +7653,11 @@ mod tests {
     /// A pair with addresses, established, each side holding three spare
     /// IDs of the other's.
     fn addressed_pair() -> Pair {
-        let mut p = pair(Config::default());
+        addressed_pair_with(Config::default())
+    }
+
+    fn addressed_pair_with(config: Config) -> Pair {
+        let mut p = pair(config);
         let client = p.client.local_cid;
         let mut first = true;
         // The server learns the client's address from its next datagram.
@@ -6256,9 +7835,12 @@ mod tests {
             .zip(["198.51.100.7:61000", "198.51.100.7:61001"])
         {
             p.server.handle_from(p.now, at(to), &mut d, ecn);
-            challenges.push(p.server.challenge.unwrap().data);
+            challenges.push(p.server.challenge.as_ref().unwrap().data);
             while let Some(c) = p.server.poll_transmit_to(p.now, &mut buf) {
-                held.push((buf[..c.len].to_vec(), c.ecn));
+                // The client is not where it was before any more.
+                if c.to != Some(at(CLIENT_AT)) {
+                    held.push((buf[..c.len].to_vec(), c.ecn));
+                }
             }
         }
         for (mut d, ecn) in held {
@@ -6293,9 +7875,9 @@ mod tests {
         p.server
             .handle_from(p.now, at(CLIENT_AT), &mut buf[..t.len], None);
         assert_eq!(p.server.remote_addr(), Some(attacker));
-        // Nothing answers there: three PTOs (at least two seconds) later
+        // Nothing answers there: three PTOs (at least three seconds) later
         // the server is back with the client.
-        let deadline = p.server.challenge.unwrap().deadline;
+        let deadline = p.server.challenge.as_ref().unwrap().deadline;
         while p.server.poll_transmit_to(p.now, &mut buf).is_some() {}
         p.now = deadline;
         p.server.on_timeout(p.now);
@@ -6437,7 +8019,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_reset_goes_again_after_its_stream_is_gone() {
+    fn a_stream_goes_when_its_reset_is_acknowledged_and_the_application_done() {
         let mut p = pair(Config::default());
         p.run(|_, _| {});
         let id = p.client.open(Dir::Bi).unwrap();
@@ -6445,20 +8027,21 @@ mod tests {
         p.run(|_, _| {});
         while p.server.accept_stream().is_some() {}
         // The server resets its half and stops ours: the client's stream
-        // is over on both halves, so it goes, while its RESET_STREAM (sent
-        // for the STOP_SENDING) is lost once.
+        // is over on both halves, while its RESET_STREAM (sent for the
+        // STOP_SENDING) is lost once.
         assert!(p.server.reset(id, 1));
         assert!(p.server.stop(id, 2));
         let mut buf = vec![0; 65536];
         let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
         p.client.handle(p.now, &mut buf[..n]);
         assert!(p.client.poll_transmit(p.now, &mut buf).is_some());
-        // Both halves are over: the stream goes at once, its reset told in
-        // an event (which a driver keeps for a reader).
+        // The application is told of both and done with it.
         assert!(events(&mut p.client).contains(&Event::StreamReset(id, 1)));
-        assert!(!p.client.streams.contains_key(&id));
-        assert_eq!(p.client.recv_reset(id), None);
-        assert!(!p.client.send_done(id));
+        assert_eq!(p.client.recv_reset(id), Some(1));
+        assert_eq!(p.client.take_reset(id), Some(1));
+        assert_eq!(p.client.stop_requested(id), Some(2));
+        assert!(!p.client.reset(id, 0), "reset already");
+        assert!(!p.client.send_done(id) && !p.client.flushed());
         // Lost; the PTO sends it again.
         for _ in 0..20 {
             p.now += Duration::from_millis(100);
@@ -6469,8 +8052,177 @@ mod tests {
                 break;
             }
         }
-        assert!(p.client.send_done(id));
+        assert!(p.client.send_done(id) && p.client.flushed());
+        assert!(!p.client.streams.contains_key(&id));
         assert!(p.server.send_done(id));
+        assert!(!p.server.streams.contains_key(&id));
+    }
+
+    /// What a peer makes of streams nobody takes: opened, reset and asked
+    /// to stop, again and again, without acknowledging anything. They count
+    /// against its limit until the application took them and let go, so it
+    /// runs into the limit, not into this side's memory.
+    #[test]
+    fn streams_opened_and_reset_count_until_the_application_lets_go() {
+        let config = Config {
+            max_streams_bidi: 20,
+            max_streams_uni: 20,
+            ..Config::default()
+        };
+        for (dir, acks) in [(Dir::Bi, true), (Dir::Bi, false), (Dir::Uni, true)] {
+            let mut p = pair(config.clone());
+            p.run(|_, _| {});
+            let mut opened = Vec::new();
+            for _ in 0..100 {
+                while let Some(id) = p.client.open(dir) {
+                    p.client.write(id, Bytes::from_static(b"x"));
+                    opened.push(id);
+                }
+                for &id in &opened {
+                    p.client.reset(id, 1);
+                    p.client.stop(id, 2);
+                }
+                if acks {
+                    p.run(|_, _| {});
+                } else {
+                    let mut buf = vec![0; 2048];
+                    while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+                        p.server.handle(p.now, &mut buf[..n]);
+                    }
+                }
+            }
+            assert_eq!(opened.len(), 20, "{dir:?}, acks {acks}");
+            assert_eq!(p.server.accept_queue.len(), 20);
+            assert!(p.server.resets_due.len() <= 20);
+            // The application takes them: each it lets go of makes room.
+            while let Some(id) = p.server.accept_stream() {
+                assert_eq!(p.server.take_reset(id), Some(1));
+                if dir == Dir::Bi {
+                    p.server.reset(id, 0);
+                }
+            }
+            p.run(|_, _| {});
+            if acks {
+                assert_eq!(p.server.streams.len(), 0);
+                assert!(p.client.open(dir).is_some());
+            }
+        }
+    }
+
+    /// A FIN in a frame of its own, after everything was read: the stream
+    /// goes, and the peer gets its credit back.
+    #[test]
+    fn a_fin_alone_ends_the_stream() {
+        let config = Config {
+            max_streams_uni: 10,
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        for i in 0..100 {
+            let id = p.client.open(Dir::Uni).unwrap_or_else(|| {
+                panic!("no credit for stream {i}");
+            });
+            p.client.write(id, Bytes::from_static(b"data"));
+            p.run(|_, _| {});
+            assert_eq!(p.server.accept_stream(), Some(id));
+            assert_eq!(p.server.read_chunk(id).unwrap(), "data");
+            assert_eq!(p.server.read_chunk(id), None);
+            assert!(!p.server.is_finished(id));
+            p.client.finish(id);
+            p.run(|_, _| {});
+            assert_eq!(p.server.read_chunk(id), None);
+            assert!(p.server.is_finished(id));
+            assert_eq!(p.server.streams.len(), 0);
+            p.run(|_, _| {});
+        }
+    }
+
+    /// A reset that comes after the whole stream was read changes nothing
+    /// (RFC 9000, 3.2), and does not keep the stream.
+    #[test]
+    fn a_reset_after_the_end_was_read_is_too_late() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from_static(b"GET /"));
+        p.client.finish(id);
+        p.run(|_, _| {});
+        assert_eq!(p.server.accept_stream(), Some(id));
+        assert_eq!(p.server.read_chunk(id).unwrap(), "GET /");
+        assert_eq!(p.server.read_chunk(id), None);
+        assert!(p.server.is_finished(id));
+        events(&mut p.server);
+        // A client that gives up its request says both.
+        let reset = Frame::ResetStream {
+            id: id.0,
+            error: 7,
+            final_size: 5,
+        };
+        p.server.handle_frame(p.now, SpaceId::Data, reset).unwrap();
+        assert_eq!(events(&mut p.server), []);
+        assert!(p.server.is_finished(id));
+        assert_eq!(p.server.recv_reset(id), None);
+        p.server.reset(id, 0);
+        p.run(|_, _| {});
+        assert_eq!(p.server.streams.len(), 0);
+    }
+
+    /// Whatever empties the send buffer tells who waits for room in it.
+    #[test]
+    fn room_made_by_a_reset_or_a_stop_is_told() {
+        for stop in [false, true] {
+            let mut p = pair(Config {
+                send_buffer: 64 * 1024,
+                ..Config::default()
+            });
+            p.run(|_, _| {});
+            let id = p.client.open(Dir::Bi).unwrap();
+            // Past the peer's window, so that it stays.
+            p.client.write(id, Bytes::from(vec![7; 2 << 20]));
+            p.run(|_, _| {});
+            assert_eq!(p.client.write_room(), 0);
+            p.client.want_room();
+            events(&mut p.client);
+            if stop {
+                p.server.accept_stream();
+                p.server.stop(id, 1);
+                p.run(|_, _| {});
+            } else {
+                p.client.reset(id, 1);
+            }
+            assert!(events(&mut p.client).contains(&Event::WriteRoom), "{stop}");
+            assert_eq!(p.client.write_room(), 64 * 1024);
+            // And the bytes are gone, though the other half is open.
+            let send = p.client.streams[&id].send.as_ref().unwrap();
+            assert_eq!(send.buf.unacked(), 0);
+        }
+    }
+
+    /// The unread bytes of a stream the peer reset, and those that will
+    /// never come, are back in the connection's window at once, though the
+    /// answer on the other half goes on.
+    #[test]
+    fn a_reset_gives_the_window_back_while_the_answer_goes_on() {
+        let config = Config {
+            stream_window: 64 * 1024,
+            conn_window: 128 * 1024,
+            ..Config::default()
+        };
+        let mut p = pair(config);
+        p.run(|_, _| {});
+        for i in 0..10 {
+            let id = p.client.open(Dir::Bi).unwrap();
+            assert!(p.client.write(id, Bytes::from(vec![7; 60 * 1024])));
+            p.run(|_, _| {});
+            assert_eq!(p.server.accept_stream(), Some(id));
+            let recv = p.server.streams[&id].recv.as_ref().unwrap();
+            assert_eq!(recv.highest(), 60 * 1024, "stream {i} held back");
+            p.server.write(id, Bytes::from_static(b"on it"));
+            p.client.reset(id, 1);
+            p.run(|_, _| {});
+        }
+        assert_eq!(p.server.streams.len(), 10);
     }
 
     #[test]
@@ -6545,10 +8297,7 @@ mod tests {
         }
         let window = p.client.cc.window() as usize;
         assert_eq!(window, 12_000);
-        assert!(
-            sent <= window + MIN_INITIAL,
-            "{sent} bytes past a window of {window}"
-        );
+        assert!(sent <= window, "{sent} bytes past a window of {window}");
         assert!(
             sent >= window - MIN_INITIAL,
             "{sent} bytes, window {window}"
@@ -6561,6 +8310,41 @@ mod tests {
             probes += 1;
         }
         assert_eq!(probes, 2);
+    }
+
+    /// Losses early on leave no trace in the ACKs of a long download: the
+    /// receiver, which has nothing of its own to send, asks for an
+    /// acknowledgement of its ACKs and forgets the ranges they reported
+    /// (RFC 9000, 13.2.4). Kept, every ACK carried 64 of them for good.
+    #[test]
+    fn ack_ranges_do_not_pile_up_after_losses() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Uni).unwrap();
+        let data = Bytes::from(vec![7; 4 << 20]);
+        p.client.write(id, data.clone());
+        p.client.finish(id);
+        let mut got = 0;
+        let (mut most, mut last) = (0, 0);
+        p.run_lossy(
+            Duration::from_secs(300),
+            |dir, n, _| {
+                // One in twenty, in the first half.
+                if dir == 0 && n < 1500 && n % 20 == 7 {
+                    Fate::Drop
+                } else {
+                    Fate::Deliver
+                }
+            },
+            |_, s| {
+                last = s.spaces[2].ack_frame(Instant::now()).0.count();
+                most = most.max(last);
+                s.read(id, |b| got += b.len());
+                s.is_finished(id)
+            },
+        );
+        assert_eq!(got, data.len());
+        assert!(most <= 20 && last <= 4, "{most} ranges, {last} at the end");
     }
 
     #[test]
@@ -6590,6 +8374,76 @@ mod tests {
             "window {window} after 4 MiB: {:?}",
             p.client.stats()
         );
+    }
+
+    /// What is acknowledged grows the window if it was full, even when the
+    /// socket was too, and not when only the socket held the connection
+    /// back.
+    #[test]
+    fn a_window_that_a_full_socket_leaves_unused_does_not_grow() {
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![7; 4 << 20]));
+        let mut buf = vec![0; 2048];
+        let mut acknowledged = |datagrams: usize| {
+            for _ in 0..datagrams {
+                let Some(n) = p.client.poll_transmit(p.now, &mut buf) else {
+                    break;
+                };
+                p.server.handle(p.now, &mut buf[..n]);
+            }
+            p.client.hold_back();
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                p.client.handle(p.now, &mut buf[..n]);
+            }
+            p.client.cc.window()
+        };
+        let before = acknowledged(0);
+        let grown = acknowledged(usize::MAX);
+        assert!(grown > before, "{before} and {grown}");
+        assert_eq!(acknowledged(4), grown);
+        assert!(acknowledged(usize::MAX) > grown);
+    }
+
+    /// A flight that filled the window grows it by all that is acknowledged
+    /// of it, though the socket is full before the second ACK comes. What
+    /// has been sent counts until the peer has all there was.
+    #[test]
+    fn a_full_window_grows_for_each_ack_while_the_socket_is_full() {
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        p.client.rest();
+        assert_eq!(p.client.burst, 0);
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![7; 100_000]));
+        let (mut buf, mut acks, mut sent) = (vec![0; 2048], Vec::new(), 0);
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            sent += n as u64;
+            p.server.handle(p.now, &mut buf[..n]);
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                acks.push(buf[..n].to_vec());
+            }
+        }
+        let before = p.client.cc.window();
+        assert!(acks.len() > 2 && sent < 100_000);
+        for mut ack in acks {
+            p.client.hold_back();
+            p.client.handle(p.now, &mut ack);
+            p.client.rest();
+        }
+        let grown = p.client.cc.window() - before;
+        assert!(grown * 10 > sent * 7, "{grown} of {sent}");
+        assert!(p.client.burst >= sent);
+        p.run(|_, _| {});
+        p.client.rest();
+        assert_eq!(p.client.burst, 0);
     }
 
     #[test]
@@ -6868,8 +8722,10 @@ mod tests {
             let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
             p.client.handle(p.now, &mut buf[..n]);
         }
-        p.server
-            .fail(TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"));
+        p.server.fail(
+            p.now,
+            TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"),
+        );
         while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
             p.server.handle(p.now, &mut buf[..n]);
         }
@@ -6883,8 +8739,10 @@ mod tests {
         // keys the client does not, so the close must also go in Initial
         // and Handshake packets the client can read.
         let mut p = pair(Config::default());
-        p.server
-            .fail(TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"));
+        p.server.fail(
+            p.now,
+            TransportError::new(code::PROTOCOL_VIOLATION, 0, "test"),
+        );
         let mut buf = vec![0; 65536];
         let n = p.server.poll_transmit(p.now, &mut buf).unwrap();
         assert!(p.server.poll_transmit(p.now, &mut buf[n..]).is_none());

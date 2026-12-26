@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -18,18 +18,22 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
+use crate::common::{
+    add_waker, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
+};
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::engine::{Dir, Sid};
 use crate::error::{self, Why};
-use crate::native::conn::{Closed, Event};
+use crate::native::conn::{Closed, Event, Next};
 use crate::native::endpoint::{Endpoint, EndpointConfig, Received};
+use crate::native::frame::code;
 use crate::native::recovery::EcnCodepoint;
-use crate::native::stream::{self, Initiator, StreamId};
+use crate::native::stream::{self, StreamId, StreamMap};
 use crate::native::token::{ResetKey, TokenKey};
 use crate::route::{Door, Forwarded, Inbox, Member};
 
@@ -42,6 +46,9 @@ const RECV_BATCH: usize = 64;
 const MAX_UDP: usize = 2048;
 /// Send buffers kept for reuse once their send is done; more are freed.
 const SPARE_MAX: usize = 64;
+/// How long none of them may go unused: one for a batch of datagrams is up
+/// to 128 KiB, and an endpoint has a few dozen after a megabyte.
+const SPARE_FOR: Duration = Duration::from_secs(1);
 
 pub(crate) struct Shared {
     sock: UdpSocket,
@@ -58,30 +65,40 @@ struct StreamWait {
     /// The handles of the stream still held: two for a bidirectional
     /// stream, one for a unidirectional one. The entry goes with the last.
     halves: u8,
-    /// The peer's RESET_STREAM code: the stream itself may be gone by the
-    /// time the reader looks.
+    /// The peer's RESET_STREAM code, for a reader that asks again: the
+    /// engine lets go of the stream once it was told.
     reset: Option<u64>,
-    /// The peer's STOP_SENDING code, likewise.
+    /// The peer's STOP_SENDING code: the engine may be done with the stream
+    /// before its writer looks.
     stopped: Option<u64>,
+    /// This side stopped reading it: nothing more is read, whatever the
+    /// peer answers.
+    ended: bool,
+    /// The last place its writer had in `Conn::room`.
+    turn: Option<u64>,
 }
 
 struct Conn {
     connected: bool,
     /// Why the connection is over, and what to say about it.
     lost: Option<(Why, String)>,
-    /// Waiting for the handshake, a stream to accept or one to open.
-    waiters: Vec<Waker>,
-    /// Waiting for a unidirectional stream of the peer. Apart from the
+    /// Waiters for the handshake, a stream to accept or one to open.
+    waiters: Waiters,
+    /// Waiters for a unidirectional stream of the peer. Apart from the
     /// others, so that a request does not wake who reads control streams.
-    uni_waiters: Vec<Waker>,
-    streams: HashMap<u64, StreamWait>,
+    uni_waiters: Waiters,
+    streams: StreamMap<StreamWait>,
     /// Live handles (the `Connection` and its streams).
     refs: usize,
     dirty: bool,
+    /// In `State::line`.
+    in_line: bool,
     /// Server side: handed to `accept` once connected (or early).
     incoming: bool,
     /// Handed to `accept` already.
     handed: bool,
+    /// Closed by this side, and given a turn to say so.
+    closing: bool,
     /// In `State::accepted`, which holds a reference to it.
     queued: bool,
     /// Taken by the application with `accept`.
@@ -96,19 +113,25 @@ struct Conn {
     saw_early: bool,
     /// The deadline of this connection's live entry in `State::timers`.
     armed: Option<Instant>,
-    /// Waiting for every finished or reset stream to be acknowledged.
-    flushed: Vec<Waker>,
-    /// Writers waiting for room under the connection's send buffer.
-    room: Vec<Waker>,
+    /// Waiters for every finished or reset stream to be acknowledged.
+    flushed: Waiters,
+    /// Writers waiting for room under the connection's send buffer, by turn:
+    /// whoever waits longest is woken first, so that one which takes all
+    /// the room there is does not keep the others out.
+    room: BTreeMap<u64, Waker>,
+    /// The turn the next writer to wait gets.
+    turn: u64,
     /// Streams the peer opened, not yet taken.
     incoming_bi: VecDeque<u64>,
     incoming_uni: VecDeque<u64>,
-    /// The local address the peer's datagrams came to, on a wildcard
-    /// bind: the answers leave from it.
+    /// Server: the local address the peer's first datagram came to, on a
+    /// wildcard bind: the answers leave from it. A client does not move
+    /// to another address of the server (RFC 9000, 9), so a datagram that
+    /// comes to one is a copy, or its answers are for nobody.
     local: Option<IpAddr>,
     /// Client: where the tokens the server gives for later connections
     /// (NEW_TOKEN) are kept, and the server's name there.
-    tokens: Option<(Arc<crate::config::Tokens>, Box<str>)>,
+    tokens: Option<(Arc<Tokens>, Box<str>)>,
 }
 
 impl Conn {
@@ -116,21 +139,24 @@ impl Conn {
         Conn {
             connected: false,
             lost: None,
-            waiters: Vec::new(),
-            uni_waiters: Vec::new(),
-            streams: HashMap::new(),
+            waiters: Waiters::default(),
+            uni_waiters: Waiters::default(),
+            streams: StreamMap::default(),
             refs: usize::from(!incoming),
             dirty: false,
+            in_line: false,
             incoming,
             handed: false,
+            closing: false,
             queued: false,
             taken: false,
             early,
             epoch: 0,
             saw_early: false,
             armed: None,
-            flushed: Vec::new(),
-            room: Vec::new(),
+            flushed: Waiters::default(),
+            room: BTreeMap::new(),
+            turn: 0,
             incoming_bi: VecDeque::new(),
             incoming_uni: VecDeque::new(),
             local: None,
@@ -151,7 +177,7 @@ impl Conn {
         wake_all(&mut self.waiters);
         wake_all(&mut self.uni_waiters);
         wake_all(&mut self.flushed);
-        wake_all(&mut self.room);
+        self.wake_room();
         for w in self.streams.values_mut() {
             if let Some(w) = w.read.take() {
                 w.wake();
@@ -162,25 +188,16 @@ impl Conn {
         }
     }
 
+    fn wake_room(&mut self) {
+        for w in std::mem::take(&mut self.room).into_values() {
+            w.wake();
+        }
+    }
+
     fn lost_error(&self) -> Option<io::Error> {
         self.lost
             .as_ref()
             .map(|(why, what)| error::lost_because(*why, what))
-    }
-
-    /// The stream's entry, for an event about it: kept for the streams
-    /// with handles and those the peer opened that wait to be taken;
-    /// others are of no one's interest.
-    fn entry(&mut self, id: StreamId, side: Initiator) -> Option<&mut StreamWait> {
-        let waiting = id.initiator() != side
-            && match id.dir() {
-                stream::Dir::Bi => self.incoming_bi.contains(&id.0),
-                stream::Dir::Uni => self.incoming_uni.contains(&id.0),
-            };
-        if waiting {
-            return Some(self.streams.entry(id.0).or_default());
-        }
-        self.streams.get_mut(&id.0)
     }
 }
 
@@ -188,6 +205,13 @@ impl Conn {
 /// the words quinn-proto used (the same API, the same errors).
 fn describe(closed: &Closed) -> (Why, String) {
     match closed {
+        // Only a connection given up for another client's ends so: one that
+        // got no further in time.
+        Closed::Local {
+            code: code::CONNECTION_REFUSED,
+            app: false,
+            ..
+        } => (Why::TimedOut, "timed out".into()),
         // An error this side found in what the peer sent: what it was, as
         // quinn-proto's TransportError says it.
         Closed::Local {
@@ -266,18 +290,6 @@ fn transport_code(code: u64) -> String {
     text.into()
 }
 
-fn add_waker(list: &mut Vec<Waker>, w: &Waker) {
-    if !list.last().is_some_and(|last| last.will_wake(w)) {
-        list.push(w.clone());
-    }
-}
-
-fn wake_all(w: &mut Vec<Waker>) {
-    for w in w.drain(..) {
-        w.wake();
-    }
-}
-
 struct Send {
     data: Vec<u8>,
     to: SocketAddr,
@@ -293,7 +305,8 @@ struct State {
     conns: Vec<Option<Conn>>,
     dirty: Vec<usize>,
     accepted: VecDeque<usize>,
-    accept_waker: Option<Waker>,
+    /// Every task that waits in `accept`.
+    accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
     /// The `Endpoint` handle is gone: no new connections.
@@ -310,8 +323,27 @@ struct State {
     /// The endpoint's answers (Retry, refusal, stateless reset).
     answer: Vec<u8>,
     sends: Vec<Send>,
+    /// What this turn has put there, against [`MADE_AT_ONCE`].
+    made: usize,
+    /// A send did not go at once: a task waits for it, and then sends what
+    /// is in `waiting`, in order. Datagrams sent past those that wait look
+    /// to the peer as if the others were lost.
+    full: bool,
+    waiting: VecDeque<Send>,
+    /// The socket had no room for it (see [`sent`]), and there are still
+    /// some in line since.
+    slow: bool,
+    /// Connections that may have something to send, while the socket is
+    /// full: built now, it would lie here and count as in flight, and the
+    /// windows would grow to hold ever more of it. They are served before any
+    /// that comes later.
+    line: Line,
     segments: usize,
     spare: Vec<Vec<u8>>,
+    /// How many of `spare` nobody took since it was looked at last, and
+    /// when that is due again.
+    unused: usize,
+    shed_at: Option<Instant>,
     /// When connections next want `on_timeout`, earliest first, by slot;
     /// entries whose connection's `armed` no longer names them are left
     /// behind and skipped (as in `proto`).
@@ -364,7 +396,7 @@ impl State {
                 self.late.push(Forwarded {
                     data: (&one[..]).into(),
                     from,
-                    ecn: ecn.map_or(0, |e| e as u8),
+                    ecn: ecn.map_or(0, EcnCodepoint::bits),
                     segment: None,
                     local,
                 });
@@ -373,9 +405,6 @@ impl State {
             }
             match self.ep.handle(now, from, one, ecn, &mut self.answer) {
                 Received::Conn(i) => {
-                    if let Some(Some(c)) = self.conns.get_mut(i) {
-                        c.local = local;
-                    }
                     self.mark(i);
                 }
                 Received::New(i) => {
@@ -383,9 +412,13 @@ impl State {
                     c.local = local;
                     self.put(i, c);
                     self.mark(i);
+                    if let Some(i) = self.ep.evicted() {
+                        self.mark(i);
+                    }
                 }
+                Received::Answer(_) if self.waiting.len() >= ANSWERS_WAITING => {}
                 Received::Answer(n) => {
-                    let mut v = self.spare.pop().unwrap_or_default();
+                    let mut v = self.take_spare();
                     v.clear();
                     v.extend_from_slice(&self.answer[..n]);
                     self.sends.push(Send {
@@ -405,6 +438,7 @@ impl State {
     /// Returns the next deadline.
     fn process(&mut self, now: Instant) -> Option<Instant> {
         self.wake = false;
+        self.made = 0;
         while let Some(&Reverse((at, i))) = self.timers.peek() {
             if at > now {
                 break;
@@ -418,9 +452,11 @@ impl State {
             }
             c.armed = None;
             let conn = self.ep.conn(i);
-            if c.dirty && conn.is_closing() {
+            if c.dirty && conn.is_closing() && !c.closing {
                 // Closed since the last turn: the peer is told first (as in
-                // `proto`).
+                // `proto`). Once: a peer that keeps sending makes it dirty
+                // every turn, and would never be let go.
+                c.closing = true;
                 self.process_one(i, now);
                 continue;
             }
@@ -428,22 +464,84 @@ impl State {
                 conn.on_timeout(now);
                 self.mark(i);
             } else {
-                self.arm(i);
+                self.arm(i, now);
             }
         }
         self.wake = false;
+        while !self.full && self.made < MADE_AT_ONCE {
+            let Some((i, waited)) = self.line.pop(now) else {
+                break;
+            };
+            if let Some(Some(c)) = self.conns.get_mut(i) {
+                c.in_line = false;
+                // Not worth it after a turn that had only made enough.
+                if self.slow {
+                    self.ep.conn(i).waited(waited);
+                }
+                self.process_one(i, now);
+                if self.conns[i].is_some() {
+                    self.ep.conn(i).waited(Duration::ZERO);
+                }
+            }
+        }
         while let Some(i) = self.dirty.pop() {
+            if self.conns[i].as_ref().is_some_and(|c| !c.in_line) {
+                self.ep.conn(i).rest();
+            }
             self.process_one(i, now);
         }
-        self.timers.peek().map(|&Reverse((at, _))| at)
+        if !self.full {
+            // More than went into this turn: another follows at once.
+            self.wake |= !self.line.is_empty();
+            self.slow &= !self.line.is_empty();
+        }
+        let next = self.timers.peek().map(|&Reverse((at, _))| at);
+        next.into_iter().chain(self.shed(now)).min()
     }
 
-    fn arm(&mut self, i: usize) {
+    /// Frees the send buffers nobody took for [`SPARE_FOR`]. Returns when to
+    /// look again: not at all with none, or one for a datagram or two, so
+    /// that an endpoint at rest is not woken for it. The last one may have
+    /// had a whole batch, though, which takes up to 32 KiB.
+    fn shed(&mut self, now: Instant) -> Option<Instant> {
+        if self.shed_at.is_some_and(|at| at <= now) {
+            let used = self.spare.len().saturating_sub(self.unused);
+            self.spare.truncate(used);
+            self.waiting.shrink_to_fit();
+            self.shed_at = None;
+        }
+        let small = |v: &Vec<u8>| v.capacity() <= 4 * MAX_UDP;
+        if self.spare.len() < 2 && self.spare.iter().all(small) {
+            self.shed_at = None;
+        } else if self.shed_at.is_none() {
+            self.unused = self.spare.len();
+            self.shed_at = Some(now + SPARE_FOR);
+        }
+        self.shed_at
+    }
+
+    fn take_spare(&mut self) -> Vec<u8> {
+        let v = self.spare.pop().unwrap_or_default();
+        self.unused = self.unused.min(self.spare.len());
+        v
+    }
+
+    fn arm(&mut self, i: usize, now: Instant) {
         let Some(Some(c)) = self.conns.get_mut(i) else {
             return;
         };
         let Some(at) = self.ep.conn(i).next_timeout() else {
             return;
+        };
+        // All that was due was just done. A deadline still in the past
+        // would be a fault of the engine's, and must not keep this task
+        // from ever waiting: the worker would do nothing else. In line for a
+        // full socket, what is due to be sent has its time in the past; it
+        // is looked at for the other deadlines.
+        let at = if at > now {
+            at
+        } else {
+            now + Duration::from_millis(if c.in_line { 20 } else { 1 })
         };
         if c.armed.is_some_and(|armed| armed <= at) {
             return;
@@ -471,9 +569,7 @@ impl State {
         c.queued = true;
         c.refs += 1;
         self.accepted.push_back(i);
-        if let Some(w) = self.accept_waker.take() {
-            w.wake();
-        }
+        wake_all(&mut self.accept_wakers);
     }
 
     fn process_one(&mut self, i: usize, now: Instant) {
@@ -481,11 +577,6 @@ impl State {
             return;
         };
         c.dirty = false;
-        let side = if c.incoming {
-            Initiator::Server
-        } else {
-            Initiator::Client
-        };
         while let Some(ev) = self.ep.poll_event(i) {
             let c = self.conns[i].as_mut().expect("checked above");
             match ev {
@@ -521,17 +612,18 @@ impl State {
                     }
                 }
                 Event::Readable(id) => {
-                    if let Some(w) = c.streams.get_mut(&id.0).and_then(|w| w.read.take()) {
+                    if let Some(w) = c.streams.get_mut(&id).and_then(|w| w.read.take()) {
                         w.wake();
                     }
                 }
                 Event::Writable(id) => {
-                    if let Some(w) = c.streams.get_mut(&id.0).and_then(|w| w.write.take()) {
+                    if let Some(w) = c.streams.get_mut(&id).and_then(|w| w.write.take()) {
                         w.wake();
                     }
                 }
                 Event::StreamReset(id, code) => {
-                    if let Some(w) = c.entry(id, side) {
+                    // One not taken yet is asked when it is.
+                    if let Some(w) = c.streams.get_mut(&id) {
                         w.reset = Some(code);
                         if let Some(w) = w.read.take() {
                             w.wake();
@@ -539,18 +631,18 @@ impl State {
                     }
                 }
                 Event::StreamStopped(id, code) => {
-                    if let Some(w) = c.entry(id, side) {
+                    if let Some(w) = c.streams.get_mut(&id) {
                         w.stopped = Some(code);
                         if let Some(w) = w.write.take() {
                             w.wake();
                         }
                     }
                 }
-                Event::WriteRoom => wake_all(&mut c.room),
+                Event::WriteRoom => c.wake_room(),
                 Event::StreamsAvailable => wake_all(&mut c.waiters),
                 Event::NewToken(token) => {
                     if let Some((store, name)) = &c.tokens {
-                        quinn_proto::TokenStore::insert(&**store, name, token.into());
+                        store.insert(name, token.into());
                     }
                 }
                 Event::ZeroRttRejected => {
@@ -566,6 +658,7 @@ impl State {
                         }
                     }
                     c.streams.clear();
+                    c.wake_room();
                 }
                 Event::Closed(why) => {
                     let (why, what) = describe(&why);
@@ -590,20 +683,57 @@ impl State {
         self.transmit(i, now, src);
         let c = self.conns[i].as_mut().expect("checked above");
         if c.queued && c.lost.is_some() {
-            // Lost while waiting to be accepted: it leaves the queue.
+            // Lost while waiting to be accepted: it leaves the queue, and
+            // its place among those not accepted yet.
             c.queued = false;
             c.refs -= 1;
+            self.ep.accepted(i);
             if let Some(at) = self.accepted.iter().position(|&h| h == i) {
                 self.accepted.remove(at);
             }
         }
         let c = self.conns[i].as_mut().expect("checked above");
-        if c.refs == 0 && self.ep.conn(i).is_closed() {
+        let conn = self.ep.conn(i);
+        if c.refs == 0 && conn.is_closed() {
             self.conns[i] = None;
             self.ep.remove(i);
             return;
         }
-        self.arm(i);
+        if c.refs == 0 && conn.has_ended() {
+            conn.forget_streams();
+        }
+        self.arm(i, now);
+    }
+
+    /// The socket has no room. Those in line hear it now, the others when
+    /// they get there.
+    fn fill(&mut self) {
+        if !std::mem::replace(&mut self.slow, true) {
+            for i in self.line.iter() {
+                if self.conns[i].is_some() {
+                    self.ep.conn(i).hold_back();
+                }
+            }
+        }
+    }
+
+    /// Whether what the connection has to send, beside the `used` bytes of
+    /// the batch it is at, waits: the socket is full, or this turn has made
+    /// enough. The one datagram that says it is closed does not, as the
+    /// connection may be gone by then.
+    fn waits(&mut self, i: usize, now: Instant, used: usize) -> bool {
+        let busy = self.full || self.made + used >= MADE_AT_ONCE;
+        if !busy || self.ep.conn(i).is_closing() {
+            return false;
+        }
+        if self.slow {
+            self.ep.conn(i).hold_back();
+        }
+        if !std::mem::replace(&mut self.conn(i).in_line, true) {
+            let sent = self.ep.conn(i).burst;
+            self.line.push(i, sent, now);
+        }
+        true
     }
 
     /// The connection's datagrams, those of one size to one place batched
@@ -612,14 +742,14 @@ impl State {
     /// zeroed, and a datagram that starts a new batch is copied over
     /// rather than split off into a buffer of its own.
     fn transmit(&mut self, i: usize, now: Instant, src: Option<IpAddr>) {
-        let mut batch = self.spare.pop().unwrap_or_default();
+        let mut batch = self.take_spare();
         // The batch so far: its bytes, destination, ECN bits, datagram size
         // and count; a shorter datagram ends it.
         let mut used = 0;
         let mut head: Option<(SocketAddr, u8, usize)> = None;
         let mut count = 0;
         let mut ended = false;
-        loop {
+        while !self.waits(i, now, used) {
             let at = used;
             if batch.len() < at + MAX_UDP {
                 batch.resize(at + MAX_UDP, 0);
@@ -642,11 +772,12 @@ impl State {
                 used += t.len;
             } else {
                 // Starts a batch of its own, in another buffer.
-                let mut next = self.spare.pop().unwrap_or_default();
+                let mut next = self.take_spare();
                 next.clear();
                 next.extend_from_slice(&batch[at..at + t.len]);
                 batch.truncate(at);
                 let (hto, hecn, size) = head.expect("not the first");
+                self.made += made(batch.len());
                 self.sends.push(Send {
                     data: std::mem::replace(&mut batch, next),
                     to: hto,
@@ -663,6 +794,7 @@ impl State {
         match head {
             Some((to, ecn, size)) => {
                 batch.truncate(used);
+                self.made += made(used);
                 self.sends.push(Send {
                     data: batch,
                     to,
@@ -716,10 +848,15 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
             (deadline, std::mem::take(&mut st.sends), done)
         };
         for s in sends {
+            if sh.st.borrow().full {
+                sh.st.borrow_mut().waiting.push_back(s);
+                continue;
+            }
             let mut send = Box::pin(send(sh.clone(), s));
             let mut cx = std::task::Context::from_waker(Waker::noop());
             if send.as_mut().poll(&mut cx).is_pending() {
-                giong::spawn(send);
+                sh.st.borrow_mut().full = true;
+                giong::spawn(send_waiting(sh.clone(), send));
             }
         }
         if done {
@@ -832,46 +969,76 @@ fn here(
     st.recv = buf;
 }
 
+/// Ends the send that did not go at once, sends what waited behind it, then
+/// has the driver go on.
+async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
+    let full = || sh.st.borrow_mut().fill();
+    sent(first, full).await;
+    loop {
+        let next = sh.st.borrow_mut().waiting.pop_front();
+        let Some(next) = next else { break };
+        sent(send(sh.clone(), next), full).await;
+    }
+    let mut st = sh.st.borrow_mut();
+    st.full = false;
+    if !st.line.is_empty() {
+        st.mark(usize::MAX);
+    }
+}
+
 /// Sends one batch, then gives its buffer back to the spare ones.
 async fn send(sh: Rc<Shared>, s: Send) {
     let mut options = SendOptions::new().segment_size(s.segment).ecn(s.ecn);
     if let Some(src) = s.src {
         options = options.source(src);
     }
+    #[cfg(test)]
+    crate::common::slow::room(&sh.sock, s.data.len()).await;
     let (sent, v) = sh.sock.send_to_with(s.data, s.to, &options).await;
-    if s.segment > 0 && s.segment < v.len() && crate::proto::gso_refused(&sent) {
-        // As in `proto`: the route may refuse segmentation offload; if one
-        // datagram alone goes, every send is one datagram from now on.
-        let options = options.segment_size(0);
-        let mut ones = v.chunks(s.segment);
-        let first = ones.next().unwrap_or_default().to_vec();
-        let (alone, _) = sh.sock.send_to_with(first, s.to, &options).await;
-        if alone.is_ok() {
-            sh.st.borrow_mut().segments = 1;
-            for one in ones {
-                let _ = sh.sock.send_to_with(one.to_vec(), s.to, &options).await;
+    if s.segment > 0 && s.segment < v.len() {
+        if let Some(refused) = Refused::of(&sent) {
+            let options = options.segment_size(0);
+            if refused
+                .one_by_one(&sh.sock, &v, s.segment, s.to, &options)
+                .await
+            {
+                sh.st.borrow_mut().segments = 1;
             }
         }
     }
     sh.st.borrow_mut().give_back(v);
 }
 
-/// A number from the environment, for the settings the QUIC interop
-/// runner's test cases need and the API does not offer (see
-/// `giong-quic/interop`): `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>` starts a
-/// key update after that many 1-RTT packets, `GIONG_QUIC_RETRY=always` has
-/// a server send every client a Retry first. The native engine only.
-pub(crate) fn env_number(name: &str) -> Option<u64> {
-    std::env::var(name).ok()?.parse().ok()
+/// The settings the QUIC interop runner's test cases need and the API does
+/// not offer, from the environment (see `giong-quic/interop`). Only in a
+/// build with `--cfg giong_quic_interop`, which `interop/run.sh` makes: a
+/// variable that is in no manual must not change how a program's
+/// connections behave, or be looked up for each of them.
+#[cfg(giong_quic_interop)]
+pub(crate) mod interop {
+    /// `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>`: a key update after that
+    /// many 1-RTT packets.
+    pub(crate) fn key_update_after() -> Option<u64> {
+        let packets = std::env::var("GIONG_QUIC_KEY_UPDATE_AFTER").ok()?;
+        packets.parse().ok()
+    }
+
+    /// `GIONG_QUIC_RETRY=always`: a server sends every client a Retry
+    /// first.
+    pub(crate) fn always_retries() -> bool {
+        std::env::var_os("GIONG_QUIC_RETRY").is_some_and(|v| v == "always")
+    }
 }
 
 pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Result<Rc<Shared>> {
     if let Some(config) = server {
-        // The same checks, and refusals, as with quinn-proto.
-        config.to_proto()?;
+        config.check()?;
     }
     let sock = UdpSocket::bind(addr)?;
     let _ = sock.set_gro(true);
+    // No datagram is cut in two on the way (RFC 9000, 14): a probe of the
+    // path's MTU that arrived in pieces would prove nothing.
+    let _ = sock.set_dont_fragment(true);
     if let Err(e) = sock.set_recv_ecn(true) {
         if !cfg!(windows) {
             return Err(e);
@@ -907,7 +1074,8 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         config.token_key = Arc::new(TokenKey::new(&key));
         config.token_log = c.token_log.clone();
     }
-    if std::env::var_os("GIONG_QUIC_RETRY").is_some_and(|v| v == "always") {
+    #[cfg(giong_quic_interop)]
+    if interop::always_retries() {
         config.retry_above = 0;
     }
     let sh = Rc::new(Shared {
@@ -918,7 +1086,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             conns: Vec::new(),
             dirty: Vec::new(),
             accepted: VecDeque::new(),
-            accept_waker: None,
+            accept_wakers: Waiters::default(),
             driver_waker: None,
             wake: false,
             closed: false,
@@ -928,8 +1096,15 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             recv: Vec::with_capacity(65_536),
             answer: vec![0; MAX_UDP],
             sends: Vec::new(),
+            made: 0,
+            full: false,
+            slow: false,
+            waiting: VecDeque::new(),
+            line: Line::default(),
             segments,
             spare: Vec::new(),
+            unused: 0,
+            shed_at: None,
             timers: BinaryHeap::new(),
         }),
     });
@@ -996,9 +1171,7 @@ impl Shared {
             }
             st.mark(h);
         }
-        if let Some(w) = st.accept_waker.take() {
-            w.wake();
-        }
+        wake_all(&mut st.accept_wakers);
         st.mark(usize::MAX);
     }
 
@@ -1017,7 +1190,7 @@ impl Shared {
             if st.closed {
                 return Poll::Ready(None);
             }
-            st.accept_waker = Some(cx.waker().clone());
+            add_waker(&mut st.accept_wakers, cx.waker());
             Poll::Pending
         })
         .await
@@ -1030,11 +1203,12 @@ impl Shared {
         name: &str,
         early: bool,
     ) -> io::Result<usize> {
-        if config.tls.alpn_protocols.is_empty() {
-            return Err(crate::config::no_alpn_client());
+        config.check()?;
+        if to.port() == 0 || to.ip().is_unspecified() {
+            return Err(error::connect(format!("invalid remote address: {to}")));
         }
         let server_name = rustls::pki_types::ServerName::try_from(name.to_string())
-            .map_err(|e| error::connect(format!("invalid server name {name:?}: {e}")))?;
+            .map_err(|_| error::connect(format!("invalid server name: {name}")))?;
         let h = {
             let mut st = self.st.borrow_mut();
             let h = st
@@ -1049,7 +1223,7 @@ impl Shared {
                 .map_err(|e| error::connect(e.reason))?;
             // A token from an earlier connection to this server validates
             // our address with the first packet.
-            if let Some(token) = quinn_proto::TokenStore::take(&*config.tokens, name) {
+            if let Some(token) = config.tokens.take(name) {
                 st.ep.conn(h).set_token(token.to_vec());
             }
             let early = early && st.ep.conn(h).has_0rtt();
@@ -1086,6 +1260,12 @@ impl Shared {
         .await?;
         attempt.2 = true;
         Ok(h)
+    }
+
+    /// Batches of datagrams that wait for a full socket.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.st.borrow().waiting.len()
     }
 
     pub(crate) fn connections(&self) -> usize {
@@ -1171,16 +1351,14 @@ impl Shared {
             match id {
                 Some(id) => {
                     let halves = if dir == Dir::Bi { 2 } else { 1 };
-                    // A stream the peer opened may have its reset or stop
-                    // recorded already.
-                    c.streams.entry(id).or_default().halves = halves;
+                    c.streams.entry(StreamId(id)).or_default().halves = halves;
                     c.refs += usize::from(halves);
                     let sid = Sid {
                         id,
                         epoch: c.epoch,
                         early,
                     };
-                    st.mark(h);
+                    // Nothing to send for it yet: no turn of the driver's.
                     Poll::Ready(Ok(sid))
                 }
                 None => {
@@ -1193,6 +1371,9 @@ impl Shared {
                         &mut c.waiters
                     };
                     add_waker(list, cx.waker());
+                    if conn.tells_of_limits() {
+                        st.mark(h);
+                    }
                     Poll::Pending
                 }
             }
@@ -1211,22 +1392,35 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
-            let conn = st_ref.ep.conn(h);
-            if let Some(chunk) = conn.read_chunk(id) {
-                st.mark(h);
-                return Poll::Ready(Ok(Some(chunk)));
-            }
-            let recorded = c.streams.get(&s.id).and_then(|w| w.reset);
-            if let Some(code) = recorded.or_else(|| conn.recv_reset(id)) {
-                return Poll::Ready(Err(error::reset(code)));
-            }
-            if conn.is_finished(id) {
+            if c.streams.get(&id).is_some_and(|w| w.ended) {
+                // The peer's answer to the stop is a reset, not news.
                 return Poll::Ready(Ok(None));
+            }
+            let conn = st_ref.ep.conn(h);
+            match conn.read_next(id, true) {
+                Next::Chunk(chunk) => {
+                    st.mark(h);
+                    return Poll::Ready(Ok(Some(chunk)));
+                }
+                Next::Reset(code) => {
+                    c.streams.entry(id).or_default().reset = Some(code);
+                    st.mark(h);
+                    return Poll::Ready(Err(error::reset(code)));
+                }
+                Next::End | Next::Gone => {
+                    if let Some(code) = c.streams.get(&id).and_then(|w| w.reset) {
+                        return Poll::Ready(Err(error::reset(code)));
+                    }
+                    // Its end may have made room for another stream.
+                    st.mark(h);
+                    return Poll::Ready(Ok(None));
+                }
+                Next::Wait => {}
             }
             if let Some(e) = c.lost_error() {
                 return Poll::Ready(Err(e));
             }
-            c.streams.entry(s.id).or_default().read = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().read = Some(cx.waker().clone());
             Poll::Pending
         })
         .await
@@ -1247,6 +1441,8 @@ impl Shared {
 
     async fn write_from(self: &Rc<Self>, h: usize, s: Sid, mut src: impl Source) -> io::Result<()> {
         let id = StreamId(s.id);
+        // Its place among the writers that wait for room.
+        let mut turn = None;
         poll_fn(|cx| {
             let mut st = self.st.borrow_mut();
             let st_ref = &mut *st;
@@ -1256,9 +1452,15 @@ impl Shared {
             if c.stale(s) {
                 return Poll::Ready(Err(error::early_rejected()));
             }
+            if src.done() {
+                return Poll::Ready(Ok(()));
+            }
             let conn = st_ref.ep.conn(h);
-            let stopped = c.streams.get(&s.id).and_then(|w| w.stopped);
-            if let Some(code) = stopped.or_else(|| conn.stop_requested(id)) {
+            let stopped = match conn.sending(id) {
+                Some(half) => half.stop_requested,
+                None => c.streams.get(&id).and_then(|w| w.stopped),
+            };
+            if let Some(code) = stopped {
                 return Poll::Ready(Err(error::reset(code)));
             }
             if let Some(e) = c.lost_error() {
@@ -1274,33 +1476,43 @@ impl Shared {
                 // waits, and sees that it does.
                 let Some(credit) = conn.stream_credit(id) else {
                     // Finished, reset or gone.
-                    break Poll::Ready(Err(error::lost_because(
-                        Why::LocallyClosed,
-                        "the stream is closed",
-                    )));
+                    break Poll::Ready(Err(error::stream_closed()));
                 };
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
                 if credit == 0 {
-                    c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+                    conn.wants_credit(id);
+                    c.streams.entry(id).or_default().write = Some(cx.waker().clone());
                     break Poll::Pending;
                 }
                 let room = usize::try_from(conn.write_room()).unwrap_or(usize::MAX);
                 if room == 0 {
+                    // Told, too, when the peer asks this stream to stop.
                     conn.want_room();
-                    add_waker(&mut c.room, cx.waker());
+                    let w = c.streams.entry(id).or_default();
+                    // The last in line, unless it got none this time. A write
+                    // given up and tried again goes on in the same place.
+                    let tried = w.turn.filter(|at| c.room.contains_key(at));
+                    let at = match turn.or(tried) {
+                        Some(at) if !wrote => at,
+                        _ => {
+                            c.turn += 1;
+                            c.turn
+                        }
+                    };
+                    turn = Some(at);
+                    w.turn = turn;
+                    w.write = Some(cx.waker().clone());
+                    c.room.insert(at, cx.waker().clone());
                     break Poll::Pending;
                 }
                 let room = room.min(credit);
                 if !conn.write(id, src.take(room)) {
                     // Finished, reset or gone.
-                    break Poll::Ready(Err(error::lost_because(
-                        Why::LocallyClosed,
-                        "the stream is closed",
-                    )));
+                    break Poll::Ready(Err(error::stream_closed()));
                 }
                 wrote = true;
             };
-            if wrote {
+            if wrote || conn.tells_of_limits() {
                 st.mark(h);
             }
             out
@@ -1318,7 +1530,7 @@ impl Shared {
                 return Poll::Ready(Err(error::early_rejected()));
             }
             let conn = st.ep.conn(h);
-            let stopped = c.streams.get(&s.id).and_then(|w| w.stopped);
+            let stopped = c.streams.get(&id).and_then(|w| w.stopped);
             if let Some(code) = stopped.or_else(|| conn.stop_requested(id)) {
                 return Poll::Ready(Ok(code));
             }
@@ -1326,12 +1538,9 @@ impl Shared {
                 return Poll::Ready(Err(e));
             }
             if conn.send_done(id) {
-                return Poll::Ready(Err(error::lost_because(
-                    Why::LocallyClosed,
-                    "the stream is closed",
-                )));
+                return Poll::Ready(Err(error::stream_closed()));
             }
-            c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().write = Some(cx.waker().clone());
             Poll::Pending
         })
         .await
@@ -1341,7 +1550,7 @@ impl Shared {
         self: &Rc<Self>,
         h: usize,
         s: Sid,
-        _reset: bool,
+        was_reset: bool,
     ) -> io::Result<()> {
         let id = StreamId(s.id);
         poll_fn(|cx| {
@@ -1352,18 +1561,19 @@ impl Shared {
                 return Poll::Ready(Err(error::early_rejected()));
             }
             let conn = st.ep.conn(h);
-            let stopped = c.streams.get(&s.id).and_then(|w| w.stopped);
-            if let Some(code) = stopped.or_else(|| conn.stop_requested(id)) {
+            let stopped = c.streams.get(&id).and_then(|w| w.stopped);
+            let stopped = stopped.or_else(|| conn.stop_requested(id));
+            if let (Some(code), false) = (stopped, was_reset) {
                 return Poll::Ready(Err(error::reset(code)));
+            }
+            // Its bytes and FIN, or its reset, acknowledged: that stays so.
+            if conn.send_done(id) {
+                return Poll::Ready(Ok(()));
             }
             if let Some(e) = c.lost_error() {
                 return Poll::Ready(Err(e));
             }
-            // Its bytes and FIN, or its reset, acknowledged.
-            if conn.send_done(id) {
-                return Poll::Ready(Ok(()));
-            }
-            c.streams.entry(s.id).or_default().write = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().write = Some(cx.waker().clone());
             Poll::Pending
         })
         .await
@@ -1380,16 +1590,18 @@ impl Shared {
             return Err(error::early_rejected());
         }
         let conn = st_ref.ep.conn(h);
-        let stopped = c.streams.get(&s.id).and_then(|w| w.stopped);
-        let r = if let Some(code) = stopped.or_else(|| conn.stop_requested(id)) {
+        let stopped = match conn.sending(id) {
+            Some(half) => half.stop_requested,
+            None => c.streams.get(&id).and_then(|w| w.stopped),
+        };
+        // Also after a stop: the engine then knows the stream is let go of.
+        let finished = conn.finish(id);
+        let r = if let Some(code) = stopped {
             Err(error::reset(code))
-        } else if conn.finish(id) {
+        } else if finished {
             Ok(())
         } else {
-            Err(error::lost_because(
-                Why::LocallyClosed,
-                "the stream is closed",
-            ))
+            Err(error::stream_closed())
         };
         st.mark(h);
         r
@@ -1435,7 +1647,11 @@ impl Shared {
 
     pub(crate) fn stop(&self, h: usize, s: Sid, code: u32) {
         let mut st = self.st.borrow_mut();
-        if !st.conn(h).stale(s) {
+        let c = st.conn(h);
+        if !c.stale(s) {
+            if let Some(w) = c.streams.get_mut(&StreamId(s.id)) {
+                w.ended = true;
+            }
             st.ep.conn(h).stop(StreamId(s.id), code.into());
         }
         st.mark(h);
@@ -1443,15 +1659,10 @@ impl Shared {
 
     pub(crate) fn close_conn(&self, h: usize, code: u32, reason: &[u8]) {
         let mut st = self.st.borrow_mut();
-        st.ep.conn(h).close(
-            Instant::now(),
-            code.into(),
-            &String::from_utf8_lossy(reason),
-        );
+        st.ep.conn(h).close(Instant::now(), code.into(), reason);
         // No event comes for a close of our own: the tasks that wait on
         // this connection's streams are told here.
-        st.conn(h)
-            .lose(Why::LocallyClosed, "closed by this side".into());
+        st.conn(h).lose(Why::LocallyClosed, "closed".into());
         st.mark(h);
     }
 
@@ -1468,15 +1679,19 @@ impl Shared {
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
         if let Some(Some(c)) = self.st.borrow_mut().conns.get_mut(h) {
             if !c.stale(s) {
-                if let Some(w) = c.streams.get_mut(&s.id) {
+                let id = StreamId(s.id);
+                if let Some(w) = c.streams.get_mut(&id) {
                     if write {
                         w.write = None;
+                        if let Some(at) = w.turn.take() {
+                            c.room.remove(&at);
+                        }
                     } else {
                         w.read = None;
                     }
                     w.halves = w.halves.saturating_sub(1);
                     if w.halves == 0 {
-                        c.streams.remove(&s.id);
+                        stream::remove_stream(&mut c.streams, id);
                     }
                 }
             }
@@ -1489,7 +1704,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::ClientConfig;
+    use crate::native::conn::tests::strangers;
+    use crate::native::packet;
+    use crate::{ClientConfig, TransportConfig};
 
     #[test]
     fn an_error_found_here_is_named_and_a_close_by_the_application_is_not() {
@@ -1535,10 +1752,10 @@ mod tests {
             let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
             let kept = |config: &ClientConfig| {
                 let mut tokens = Vec::new();
-                tokens.extend(quinn_proto::TokenStore::take(&*config.tokens, "localhost"));
-                tokens.extend(quinn_proto::TokenStore::take(&*config.tokens, "localhost"));
+                tokens.extend(config.tokens.take("localhost"));
+                tokens.extend(config.tokens.take("localhost"));
                 for t in &tokens {
-                    quinn_proto::TokenStore::insert(&*config.tokens, "localhost", t.clone());
+                    config.tokens.insert("localhost", t.clone());
                 }
                 tokens
             };
@@ -1571,6 +1788,1062 @@ mod tests {
                 giong::time::sleep(Duration::from_millis(5)).await;
             }
             panic!("the second connection's tokens did not come");
+        });
+    }
+
+    /// How long a wait that must end may take, and one that must not end
+    /// is watched.
+    const LONG: Duration = Duration::from_secs(3);
+    const PAUSE: Duration = Duration::from_millis(300);
+
+    fn plain_configs() -> (ServerConfig, ClientConfig) {
+        configs(TransportConfig::default(), TransportConfig::default())
+    }
+
+    /// A server and a client of it over UDP, connected: the two endpoints
+    /// and the connection in each.
+    async fn native_pair() -> (Rc<Shared>, usize, Rc<Shared>, usize) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let server =
+            ServerConfig::from_pem(pem.as_bytes(), cert.key_pair.serialize_pem().as_bytes())
+                .unwrap()
+                .alpn(&[b"t"]);
+        let client = ClientConfig::with_root_pem(pem.as_bytes())
+            .unwrap()
+            .alpn(&[b"t"]);
+        let listener = bind("0.0.0.0:0".parse().unwrap(), Some(&server)).unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+        let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let c = ep.connect(&client, to, "localhost", false).await.unwrap();
+        let s = listener.accept().await.unwrap();
+        // The handshake confirmed and the spare IDs there.
+        giong::time::sleep(Duration::from_millis(100)).await;
+        (listener, s, ep, c)
+    }
+
+    /// While the socket is full nothing is made but the datagram that says a
+    /// connection is closed, and few answers to strangers are kept. Who has
+    /// waited for it goes before who comes now, and a turn makes no more
+    /// than [`MADE_AT_ONCE`].
+    #[test]
+    fn connections_wait_in_line_for_a_full_socket() {
+        const N: usize = 20;
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let any = || "127.0.0.1:0".parse().unwrap();
+            let listener = bind(any(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let mut all = Vec::new();
+            for _ in 0..N {
+                let ep = bind(any(), None).unwrap();
+                let c = ep.connect(&client, to, "localhost", false).await;
+                let s = listener.accept().await.unwrap();
+                all.push((s, ep.local_addr().unwrap(), ep, c.unwrap()));
+            }
+            giong::time::sleep(Duration::from_millis(100)).await;
+            // From here on nothing waits: the driver does not come between.
+            let turn = || {
+                let mut st = listener.st.borrow_mut();
+                st.process(Instant::now());
+                std::mem::take(&mut st.sends)
+            };
+            let id = listener.stream(all[1].0, true, Dir::Uni).await.unwrap();
+            listener.write(all[1].0, id, &[7; 100]).await.unwrap();
+            assert_eq!(turn().len(), 1);
+            listener.st.borrow_mut().ep.conn(all[1].0).burst = 1 << 20;
+            listener.st.borrow_mut().full = true;
+            for (n, (s, ..)) in all.iter().enumerate() {
+                if n == 2 {
+                    assert!(turn().is_empty());
+                    listener.st.borrow_mut().full = false;
+                }
+                let id = listener.stream(*s, true, Dir::Uni).await.unwrap();
+                listener.write(*s, id, &[7; 100_000]).await.unwrap();
+            }
+            let sends = turn();
+            let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
+            served.dedup();
+            // The first in line has sent more than the second.
+            assert_eq!(served[..2], [all[0].1, all[1].1]);
+            let bytes: usize = sends.iter().map(|s| made(s.data.len())).sum();
+            let most = MADE_AT_ONCE + 20_000;
+            assert!((MADE_AT_ONCE..most).contains(&bytes), "{bytes}");
+            assert!(served.len() < N && listener.st.borrow().wake, "{served:?}");
+            // The rest in turns that follow at once.
+            for _ in 0..N {
+                served.extend(turn().iter().map(|s| s.to));
+            }
+            all.iter()
+                .for_each(|(_, a, ..)| assert!(served.contains(a), "{a}"));
+            assert!(listener.st.borrow().line.is_empty());
+
+            listener.st.borrow_mut().full = true;
+            listener.close_conn(all[0].0, 0, b"");
+            let sends: Vec<_> = turn().iter().map(|s| s.to).collect();
+            assert_eq!(sends, [all[0].1]);
+            let mut st = listener.st.borrow_mut();
+            // Timers that are over are not looked at every millisecond.
+            let late = Instant::now() + Duration::from_secs(2);
+            let next = st.process(late).expect("a deadline") - late;
+            assert!(st.sends.is_empty() && next > Duration::from_millis(10));
+            for _ in 0..2 * ANSWERS_WAITING {
+                // Of a version there is not.
+                let mut d = [0x8a; 1200];
+                d[5] = 8;
+                d[14] = 8;
+                st.handle(Instant::now(), to, None, 0, &mut d, None);
+                let answers = std::mem::take(&mut st.sends);
+                st.waiting.extend(answers);
+            }
+            assert_eq!(st.waiting.len(), ANSWERS_WAITING);
+        });
+    }
+
+    /// A turn that has made enough says nothing about the socket. Only one
+    /// that is full holds the windows back, also of those already in line.
+    #[test]
+    fn a_long_turn_does_not_hold_a_window_back() {
+        giong::block_on(async {
+            let (listener, s, _ep, _c) = native_pair().await;
+            let told = |st: &mut State| std::mem::take(&mut st.ep.conn(s).held_back) > 0;
+            {
+                let mut st = listener.st.borrow_mut();
+                st.made = MADE_AT_ONCE;
+                st.process_one(s, Instant::now());
+                assert!(st.conn(s).in_line && !told(&mut st));
+                st.fill();
+                assert!(told(&mut st));
+                st.process_one(s, Instant::now());
+                assert!(told(&mut st));
+                // Room again: those in line go on at once, and nothing is left
+                // of the socket that was full.
+                (st.full, st.wake) = (true, false);
+            }
+            send_waiting(listener.clone(), std::future::ready(())).await;
+            let mut st = listener.st.borrow_mut();
+            assert!(st.wake && !st.full);
+            st.process(Instant::now());
+            assert!(st.line.is_empty());
+            st.made = MADE_AT_ONCE;
+            st.process_one(s, Instant::now());
+            assert!(!told(&mut st));
+        });
+    }
+
+    /// The last send buffer goes, too, if it had a whole batch and nobody
+    /// takes it. One for a datagram stays, and wakes nobody.
+    #[test]
+    fn the_last_buffer_does_not_stay_if_it_is_large() {
+        giong::block_on(async {
+            let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let mut st = ep.st.borrow_mut();
+            st.spare = vec![Vec::with_capacity(16 * MAX_UDP)];
+            st.waiting.reserve(64);
+            let at = st.shed(Instant::now()).expect("a look at it later");
+            assert!(st.shed(at).is_none() && st.spare.is_empty());
+            assert_eq!(st.waiting.capacity(), 0);
+            st.spare = vec![Vec::with_capacity(2 * MAX_UDP)];
+            assert!(st.shed(at).is_none() && st.spare.len() == 1);
+        });
+    }
+
+    /// Polls `f` once, and says whether that leaves the driver a frame to
+    /// send that tells the peer of a limit. Then sends it.
+    async fn tells(ep: &Rc<Shared>, c: usize, f: impl Future<Output = ()>) -> bool {
+        let mut f = std::pin::pin!(f);
+        poll_fn(|cx| {
+            assert!(f.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut st = ep.st.borrow_mut();
+        let due = st.ep.conn(c).tells_of_limits();
+        assert!(!due || st.dirty.contains(&c), "nobody sends it");
+        while st
+            .ep
+            .poll_transmit(c, Instant::now(), &mut [0; MAX_UDP])
+            .is_some()
+        {}
+        due
+    }
+
+    /// A writer and a task that opens streams are held by the peer's limits
+    /// here, before the connection sees it: the peer is told all the same
+    /// (RFC 9000, 4.1 and 4.6), each time once.
+    #[test]
+    fn who_waits_for_the_peers_limits_has_it_told() {
+        giong::block_on(async {
+            let (_listener, _s, ep, c) = native_pair().await;
+            let s = ep.stream(c, true, Dir::Uni).await.unwrap();
+            let all = vec![0; 1 << 20];
+            // As much as the stream takes: nobody waits.
+            ep.write(c, s, &all).await.unwrap();
+            assert!(!ep.st.borrow_mut().ep.conn(c).tells_of_limits());
+            // All of it acknowledged: the congestion window has room.
+            while ep.st.borrow_mut().ep.conn(c).write_room() < 8 << 20 {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            for first in [true, false] {
+                let write = async { ep.write(c, s, b"x").await.unwrap() };
+                assert_eq!(tells(&ep, c, write).await, first);
+            }
+            for _ in 1..100 {
+                ep.stream(c, true, Dir::Uni).await.unwrap();
+            }
+            assert!(!ep.st.borrow_mut().ep.conn(c).tells_of_limits());
+            for first in [true, false] {
+                let open = async {
+                    ep.stream(c, true, Dir::Uni).await.unwrap();
+                };
+                assert_eq!(tells(&ep, c, open).await, first);
+            }
+        });
+    }
+
+    /// Garbage sent to a connection's ID at another address of the server
+    /// does not change where the server's packets leave from.
+    #[test]
+    fn a_forged_datagram_does_not_move_the_source_address() {
+        giong::block_on(async {
+            let (listener, s, _ep, _c) = native_pair().await;
+            let mut st = listener.st.borrow_mut();
+            assert_eq!(st.conn(s).local, Some([127, 0, 0, 1].into()));
+            let mut garbage = [0x5a; 60];
+            garbage[1..9].copy_from_slice(st.ep.conn(s).local_cid());
+            let opened = st.ep.conn(s).stats().received_datagrams;
+            st.handle(
+                Instant::now(),
+                "203.0.113.66:9999".parse().unwrap(),
+                Some([192, 0, 2, 1].into()),
+                0,
+                &mut garbage,
+                None,
+            );
+            assert_eq!(st.ep.conn(s).stats().received_datagrams, opened + 1);
+            assert_eq!(st.conn(s).local, Some([127, 0, 0, 1].into()));
+        });
+    }
+
+    /// The address a request is taken to come from is one the client was
+    /// shown to have: not that of its last datagram, which it may forge.
+    #[test]
+    fn a_forged_source_is_not_the_address_of_a_request() {
+        giong::block_on(async {
+            let (listener, s, ep, c) = native_pair().await;
+            let honest = ep.local_addr().unwrap();
+            assert_eq!(listener.remote_addr(s), honest);
+            // The client's request, from a forged address.
+            let mut buf = vec![0; MAX_UDP];
+            let n = {
+                let mut st = ep.st.borrow_mut();
+                let conn = st.ep.conn(c);
+                let id = conn.open(stream::Dir::Bi).unwrap();
+                assert!(conn.write(id, Bytes::from_static(b"GET /admin")));
+                assert!(conn.finish(id));
+                let now = Instant::now();
+                st.ep.poll_transmit(c, now, &mut buf).unwrap().len
+            };
+            let forged = "203.0.113.66:9999".parse().unwrap();
+            let now = Instant::now();
+            {
+                let mut st = listener.st.borrow_mut();
+                st.handle(now, forged, None, 0, &mut buf[..n], None);
+                st.process(now);
+            }
+            // What giong-http's server does with a request.
+            let request = listener.stream(s, false, Dir::Bi).await.unwrap();
+            let read = listener.read(s, request).await.unwrap();
+            assert_eq!(read.as_deref(), Some(&b"GET /admin"[..]));
+            assert_eq!(listener.remote_addr(s), honest);
+        });
+    }
+
+    /// The client of a download, which has only ACKs to send. Someone on
+    /// the path sends a copy of its newest one to another address of the
+    /// server's, ahead of the original: the server's packets go on leaving
+    /// from the address the client connected to, the only one it takes
+    /// them from.
+    #[test]
+    fn a_copy_sent_to_another_address_does_not_move_the_source_address() {
+        for spoofed in [true, false] {
+            giong::block_on(async {
+                let (listener, s, ep, c) = native_pair().await;
+                let client = ep.local_addr().unwrap();
+                let home = Some([127, 0, 0, 1].into());
+                let mut out = listener.stream(s, true, Dir::Uni).await.unwrap();
+                listener.write(s, out, b"first").await.unwrap();
+                let in_ = ep.stream(c, false, Dir::Uni).await.unwrap();
+                assert!(ep.read(c, in_).await.unwrap().is_some());
+                giong::time::sleep(PAUSE).await;
+                // More of it, by hand: the client acknowledges it.
+                let mut buf = vec![0; MAX_UDP];
+                let now = Instant::now();
+                {
+                    let mut st = listener.st.borrow_mut();
+                    let mut cl = ep.st.borrow_mut();
+                    for _ in 0..2 {
+                        let id = StreamId(out.id);
+                        assert!(st.ep.conn(s).write(id, Bytes::from_static(b"second")));
+                        let n = st.ep.poll_transmit(s, now, &mut buf).unwrap().len;
+                        cl.handle(now, listener_at(&listener), None, 0, &mut buf[..n], None);
+                    }
+                    let n = cl.ep.poll_transmit(c, now, &mut buf).unwrap().len;
+                    let mut copy = buf[..n].to_vec();
+                    let from = if spoofed {
+                        client
+                    } else {
+                        "127.0.0.1:9".parse().unwrap()
+                    };
+                    let other = Some([127, 0, 0, 2].into());
+                    st.handle(now, from, other, 0, &mut copy, None);
+                    st.handle(now, client, home, 0, &mut buf[..n], None);
+                }
+                assert!(ep.read(c, in_).await.unwrap().is_some());
+                // The rest of the download.
+                out.early = false;
+                listener.write(s, out, b"third").await.unwrap();
+                let r = giong::time::timeout(LONG, ep.read(c, in_)).await;
+                assert!(
+                    matches!(&r, Ok(Ok(Some(b))) if b[..] == b"third"[..]),
+                    "spoofed {spoofed}: the client hears nothing more: {r:?}; the server sends \
+                     from {:?}",
+                    listener.st.borrow_mut().conn(s).local
+                );
+            });
+        }
+    }
+
+    fn listener_at(listener: &Shared) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()))
+    }
+
+    /// A closed connection goes when its time is up, whatever its peer
+    /// still sends to it.
+    #[test]
+    fn a_closed_connection_goes_though_its_peer_keeps_sending() {
+        giong::block_on(async {
+            let (listener, s, ep, _c) = native_pair().await;
+            let client = ep.local_addr().unwrap();
+            listener.release(s);
+            // Three probe timeouts are well under a second here. The peer
+            // sends on, a datagram each millisecond.
+            let mut st = listener.st.borrow_mut();
+            let start = Instant::now();
+            let mut datagram = [0x5a; 60];
+            datagram[1..9].copy_from_slice(st.ep.conn(s).local_cid());
+            for ms in 1..=20_000 {
+                let now = start + Duration::from_millis(ms);
+                st.handle(now, client, None, 0, &mut datagram, None);
+                st.process(now);
+                if st.conns[s].is_none() {
+                    return;
+                }
+            }
+            let due = st.ep.conn(s).next_timeout().unwrap();
+            panic!(
+                "closed 20 s ago, due to go after {:?}, and still there",
+                due - start
+            );
+        });
+    }
+
+    /// Two streams of one connection, its send buffer full: a small
+    /// response gets its turn while a large one goes on.
+    #[test]
+    fn a_small_write_does_not_wait_for_a_large_one_to_end() {
+        for native in [false, true] {
+            giong::block_on(async {
+                const K: u32 = 1024;
+                let (sc, cc) = configs(
+                    TransportConfig::default().windows(64 * K, 64 * K),
+                    TransportConfig::default().windows(1024 * K, 1024 * K),
+                );
+                let [server, client] = connected(native, &sc, &cc).await;
+                let written = Rc::new(std::cell::Cell::new(0));
+                let so_far = written.clone();
+                let mut large = server.open_uni().await.unwrap();
+                giong::spawn(async move {
+                    // As a handler with a body in memory writes it.
+                    for _ in 0..4096 {
+                        large.write_all(&[1; 16 * K as usize]).await.unwrap();
+                        so_far.set(so_far.get() + 16 * K);
+                    }
+                });
+                let mut r = client.accept_uni().await.unwrap();
+                giong::spawn(async move { while let Ok(Some(_)) = r.read().await {} });
+                while written.get() < 1024 * K {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+                let before = written.get();
+                let mut small = server.open_uni().await.unwrap();
+                small.write_all(&[2; 100]).await.unwrap();
+                let waited = written.get() - before;
+                assert!(
+                    waited <= 8 * 1024 * K,
+                    "{}: 100 bytes waited for {} KiB of another stream",
+                    engine(native),
+                    waited / K
+                );
+            });
+        }
+    }
+
+    /// The client has the whole answer and then wants no more of it, while
+    /// its own half stays open (an upload): the server is told that all of
+    /// it was acknowledged, not that the stream was stopped.
+    #[test]
+    fn an_answer_acknowledged_in_full_stays_so_when_the_client_stops_the_stream() {
+        for native in [false, true] {
+            giong::block_on(async {
+                let (sc, cc) = plain_configs();
+                let [server, client] = connected(native, &sc, &cc).await;
+                let (mut upload, mut answer) = client.open_bi().await.unwrap();
+                upload.write_all(b"upload").await.unwrap();
+                let (mut out, _in) = server.accept_bi().await.unwrap();
+                out.write_all(b"head").await.unwrap();
+                assert_eq!(answer.read().await.unwrap().as_deref(), Some(&b"head"[..]));
+                let crate::Engine::Quinn(sh) = &client.sh else {
+                    unreachable!("the client is quinn-proto's");
+                };
+                let frames = || sh.stream_frames(client.h);
+                let before = frames();
+                out.write_all(b"rest").await.unwrap();
+                out.finish().unwrap();
+                // It is all there, unread; its ACK goes with the
+                // STOP_SENDING, or before it.
+                while frames() == before {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+                answer.stop(0);
+                giong::time::sleep(PAUSE).await;
+                let r = giong::time::timeout(LONG, out.acknowledged()).await;
+                assert!(matches!(r, Ok(Ok(()))), "{}: {r:?}", engine(native));
+            });
+        }
+    }
+
+    /// The kernel picks a client's source address for each datagram: the
+    /// one it first had may be gone (Wi-Fi to cable, a VPN).
+    #[test]
+    fn a_client_does_not_hold_on_to_its_first_address() {
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            // As giong-http's client binds.
+            let ep = bind("0.0.0.0:0".parse().unwrap(), None).unwrap();
+            let h = ep.connect(&client, to, "localhost", false).await.unwrap();
+            assert_eq!(ep.st.borrow_mut().conn(h).local, None);
+        });
+    }
+
+    /// A connection its client closed while it waited to be accepted no
+    /// longer keeps others out.
+    #[test]
+    fn a_connection_lost_in_the_queue_gives_its_place_back() {
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let any = || "127.0.0.1:0".parse().unwrap();
+            let listener = bind(any(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let ep = bind(any(), None).unwrap();
+            let h = ep.connect(&client, to, "localhost", false).await.unwrap();
+            giong::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(listener.st.borrow().ep.unaccepted(), 1);
+            ep.close_conn(h, 0, b"");
+            giong::time::sleep(Duration::from_millis(10)).await;
+            let st = listener.st.borrow();
+            assert!(st.accepted.is_empty(), "the close came");
+            assert_eq!(st.ep.unaccepted(), 0);
+        });
+    }
+
+    /// A client that never finishes its handshake gives its place to the
+    /// next one, is told, and leaves nothing behind.
+    #[test]
+    fn an_unfinished_handshake_gives_way_and_is_gone() {
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let any = || "127.0.0.1:0".parse().unwrap();
+            let listener = bind(any(), Some(&server)).unwrap();
+            listener.st.borrow_mut().ep.bound(2);
+            let to = listener.local_addr().unwrap();
+            // A client elsewhere sends two first flights, and nothing more.
+            let config = EndpointConfig::new(TransportConfig::default().to_native(), None, 0);
+            let mut half = Endpoint::new(config);
+            let now = Instant::now();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let elsewhere = "203.0.113.66:6666".parse().unwrap();
+            let mut buf = vec![0; MAX_UDP];
+            for name in [&name, &name] {
+                let c = half.connect(now, client.tls.clone(), name.clone(), to);
+                let c = c.unwrap();
+                while let Some(t) = half.poll_transmit(c, now, &mut buf) {
+                    let mut st = listener.st.borrow_mut();
+                    st.handle(now, elsewhere, None, 0, &mut buf[..t.len], None);
+                }
+            }
+            assert_eq!(listener.st.borrow().ep.unaccepted(), 2);
+            let ep = bind(any(), None).unwrap();
+            let h = ep.connect(&client, to, "localhost", false).await.unwrap();
+            assert!(ep.st.borrow_mut().ep.conn(h).is_established());
+            giong::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(listener.st.borrow().ep.slots().count(), 2);
+        });
+    }
+
+    /// With early data the application has a connection before its
+    /// handshake is done. It counts until then, and gives way as others do.
+    #[test]
+    fn early_connections_that_go_no_further_give_way() {
+        giong::block_on(async {
+            let patient = || TransportConfig::default().idle_timeout(Duration::from_secs(600));
+            let (sc, cc) = configs(patient(), patient());
+            let (sc, cc) = (sc.early_data(true), cc.early_data(true));
+            let any = || "127.0.0.1:0".parse().unwrap();
+            let listener = bind(any(), Some(&sc)).unwrap();
+            listener.st.borrow_mut().ep.bound(4);
+            let to = listener.local_addr().unwrap();
+            let ep = bind(any(), None).unwrap();
+            let config = EndpointConfig::new(patient().to_native(), None, 0);
+            let mut half = Endpoint::new(config);
+            let mut buf = vec![0; MAX_UDP];
+            let mut taken = Vec::new();
+            for port in 1..=4 {
+                // A connection, for its ticket, and one that uses it.
+                ep.connect(&cc, to, "localhost", false).await.unwrap();
+                taken.push(listener.accept().await.unwrap());
+                let c = loop {
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    let c = half.connect(Instant::now(), cc.tls.clone(), name, to);
+                    let c = c.unwrap();
+                    if half.conn(c).has_0rtt() {
+                        break c;
+                    }
+                    half.remove(c);
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                };
+                let from = SocketAddr::from(([203, 0, 113, 66], port));
+                let now = Instant::now();
+                while let Some(t) = half.poll_transmit(c, now, &mut buf) {
+                    let mut st = listener.st.borrow_mut();
+                    st.handle(now, from, None, 0, &mut buf[..t.len], None);
+                }
+                taken.push(listener.accept().await.unwrap());
+                assert_eq!(listener.st.borrow().ep.unaccepted(), usize::from(port));
+            }
+            ep.connect(&cc, to, "localhost", false).await.unwrap();
+            // The oldest of them ended, for the application too.
+            assert!(listener.st.borrow_mut().conn(taken[1]).lost.is_some());
+            assert!(listener.st.borrow_mut().conn(taken[3]).lost.is_none());
+            let e = listener.stream(taken[1], false, Dir::Bi).await;
+            // In the words the default engine has for it.
+            let e = e.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("lost: timed out"), "{e}");
+        });
+    }
+
+    /// A closed endpoint passes a new client's packets on with the ECN bits
+    /// they came with.
+    #[test]
+    fn a_closed_endpoint_passes_on_the_ecn_bits() {
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let config = EndpointConfig::new(TransportConfig::default().to_native(), None, 0);
+            let mut new = Endpoint::new(config);
+            let now = Instant::now();
+            let name = "localhost".try_into().unwrap();
+            let c = new.connect(now, client.tls.clone(), name, to).unwrap();
+            let mut buf = vec![0; MAX_UDP];
+            let n = new.poll_transmit(c, now, &mut buf).unwrap().len;
+            let from = "203.0.113.66:6666".parse().unwrap();
+            let mut st = listener.st.borrow_mut();
+            st.closed = true;
+            for ecn in 0..4 {
+                st.handle(now, from, None, ecn, &mut buf[..n], None);
+            }
+            let passed: Vec<_> = st.late.iter().map(|d| d.ecn).collect();
+            assert_eq!(passed, [0b00, 0b01, 0b10, 0b11]);
+        });
+    }
+
+    /// Two tasks that wait on one connection and are polled in turn (each
+    /// in a `select!` with a timer) are two waiters, however often.
+    #[test]
+    fn tasks_that_poll_in_turn_do_not_pile_up() {
+        use std::future::Future;
+
+        /// Woken or not.
+        #[derive(Default)]
+        struct Task(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        giong::block_on(async {
+            let (server, client) = plain_configs();
+            let any = || "127.0.0.1:0".parse().unwrap();
+            let listener = bind(any(), Some(&server)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let ep = bind(any(), None).unwrap();
+            let h = ep.connect(&client, to, "localhost", false).await.unwrap();
+            let tasks = [Arc::<Task>::default(), Arc::default()].map(Waker::from);
+            for _ in 0..100 {
+                for task in &tasks {
+                    let mut cx = std::task::Context::from_waker(task);
+                    let mut wait = pin!(ep.stream(h, false, Dir::Bi));
+                    assert!(wait.as_mut().poll(&mut cx).is_pending());
+                }
+            }
+            let waiters = ep.st.borrow_mut().conn(h).waiters.len();
+            assert!(waiters <= 8, "{waiters} waiters");
+        });
+    }
+
+    /// A connection that is over and that nobody holds does not keep what it
+    /// had to send for as long as its peer makes the closing period last.
+    #[test]
+    fn a_closed_connection_keeps_nothing_it_had_to_send() {
+        use crate::native::conn::tests::attacks::held;
+
+        const MIB: u32 = 1 << 20;
+        giong::block_on(async {
+            let wide = || TransportConfig::default().windows(8 * MIB, 8 * MIB);
+            let (sc, cc) = configs(wide(), wide());
+            let s = endpoint(true, Some(&sc)).unwrap();
+            let c = endpoint(true, None).unwrap();
+            let to = s.local_addr().unwrap();
+            let client = c.connect(to, "localhost", &cc).await.unwrap();
+            let server = s.accept().await.unwrap();
+            let before = held();
+            let mut answer = server.open_uni().await.unwrap();
+            let body = Bytes::from(vec![7; 4 * MIB as usize]);
+            answer.write_chunk(body).await.unwrap();
+            answer.finish().unwrap();
+            drop((answer, server));
+            giong::yield_now().await;
+            giong::yield_now().await;
+            let kept = held() - before;
+            assert!(kept < i64::from(MIB), "{kept} bytes kept");
+            drop(client);
+        });
+    }
+
+    /// An endpoint of the public API on the engine named, so that one test
+    /// compares both in one process.
+    fn endpoint(native: bool, server: Option<&ServerConfig>) -> io::Result<crate::Endpoint> {
+        use crate::engine::Engine;
+        let at = "127.0.0.1:0".parse().unwrap();
+        let sh = if native {
+            Engine::Native(bind(at, server)?)
+        } else {
+            Engine::Quinn(crate::proto::bind(at, server)?)
+        };
+        Ok(crate::Endpoint { sh })
+    }
+
+    fn engine(native: bool) -> &'static str {
+        if native {
+            "native"
+        } else {
+            "quinn-proto"
+        }
+    }
+
+    fn configs(server: TransportConfig, client: TransportConfig) -> (ServerConfig, ClientConfig) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let key = cert.key_pair.serialize_pem();
+        (
+            ServerConfig::from_pem(pem.as_bytes(), key.as_bytes())
+                .unwrap()
+                .alpn(&[b"t"])
+                .transport(server),
+            ClientConfig::with_root_pem(pem.as_bytes())
+                .unwrap()
+                .alpn(&[b"t"])
+                .transport(client),
+        )
+    }
+
+    async fn connected(
+        native: bool,
+        server: &ServerConfig,
+        client: &ClientConfig,
+    ) -> [crate::Connection; 2] {
+        let s = endpoint(native, Some(server)).unwrap();
+        // The client is always quinn-proto's: what is tested is the server.
+        let c = endpoint(false, None).unwrap();
+        let conn = c
+            .connect(s.local_addr().unwrap(), "localhost", client)
+            .await
+            .unwrap();
+        let taken = giong::time::timeout(LONG, s.accept()).await;
+        let taken = taken.unwrap_or_else(|_| panic!("{}: nothing to accept", engine(native)));
+        [taken.unwrap(), conn]
+    }
+
+    /// A server may give tokens of any length (NEW_TOKEN), and the next
+    /// connection's Initial packets must carry the handshake too: one that
+    /// leaves no room for it is not used.
+    #[test]
+    fn a_token_too_long_to_send_does_not_stop_the_next_connection() {
+        for native in [false, true] {
+            giong::block_on(async {
+                let t = || TransportConfig::default().idle_timeout(Duration::from_secs(2));
+                let (sc, cc) = configs(t(), t());
+                for len in [512, 1150, 1400] {
+                    cc.tokens.insert("localhost", vec![7; len].into());
+                    let s = endpoint(native, Some(&sc)).unwrap();
+                    let c = endpoint(native, None).unwrap();
+                    let to = s.local_addr().unwrap();
+                    let r = giong::time::timeout(LONG, c.connect(to, "localhost", &cc)).await;
+                    let r = r.map(|r| r.map(drop).map_err(|e| e.to_string()));
+                    let what = engine(native);
+                    assert!(matches!(r, Ok(Ok(()))), "{what}, {len} bytes: {r:?}");
+                    while cc.tokens.take("localhost").is_some() {}
+                }
+            });
+        }
+    }
+
+    /// The same token in a Retry, which anyone who sees the client's first
+    /// packet can make: the attempt fails, at once and with the reason. At
+    /// 1,143 bytes there is room for a frame, but not for the handshake.
+    #[test]
+    fn a_retry_with_a_token_too_long_to_send_ends_the_attempt() {
+        for (native, len) in [(false, 1200), (false, 1143), (true, 1200), (true, 1143)] {
+            giong::block_on(async {
+                let wire = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let to = wire.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0; 2048];
+                    let (n, from) = wire.recv_from(&mut buf).unwrap();
+                    let h = packet::parse(&buf[..n], 8).unwrap();
+                    let mut retry = [0; 2048];
+                    let n = packet::write_retry(&mut retry, h.scid, &[9; 8], h.dcid, &vec![7; len]);
+                    wire.send_to(&retry[..n.unwrap()], from).unwrap();
+                });
+                let (_, cc) = plain_configs();
+                let c = endpoint(native, None).unwrap();
+                let r = giong::time::timeout(LONG, c.connect(to, "localhost", &cc)).await;
+                let r = r.map(|r| r.map(drop).map_err(|e| e.to_string()));
+                let Ok(Err(e)) = r else {
+                    panic!("{}, {len} bytes: {r:?}", engine(native));
+                };
+                assert!(
+                    e.contains(": Initial token leaves insufficient packet space."),
+                    "{e}"
+                );
+            });
+        }
+    }
+
+    /// The client reads nothing: the connection's credit (128 KiB) is used
+    /// up and the server's send buffer (64 KiB) is full. A response that
+    /// waits for room in it goes on once the client cancels the others.
+    #[test]
+    fn cancelled_streams_make_room_for_a_waiting_writer() {
+        for native in [false, true] {
+            giong::block_on(async {
+                const K: u32 = 1024;
+                let (sc, cc) = configs(
+                    TransportConfig::default().windows(64 * K, 64 * K),
+                    TransportConfig::default().windows(128 * K, 128 * K),
+                );
+                let [server, client] = connected(native, &sc, &cc).await;
+                let mut full = Vec::new();
+                for _ in 0..2 {
+                    let mut out = server.open_uni().await.unwrap();
+                    full.push(giong::spawn(async move {
+                        let r = out.write_all(&[1; 96 * K as usize]).await;
+                        // Held open, as by a handler with more to send.
+                        giong::time::sleep(Duration::from_secs(10)).await;
+                        r
+                    }));
+                }
+                let mut unread = Vec::new();
+                for _ in 0..2 {
+                    unread.push(client.accept_uni().await.unwrap());
+                }
+                giong::time::sleep(PAUSE).await;
+                let mut third = server.open_uni().await.unwrap();
+                let mut waiting = giong::spawn(async move { third.write_all(&[3; 1000]).await });
+                let early = giong::time::timeout(PAUSE, &mut waiting).await;
+                assert!(early.is_err(), "the buffer is full");
+                for r in &mut unread {
+                    r.stop(9);
+                }
+                let r = giong::time::timeout(LONG, waiting).await;
+                assert!(
+                    matches!(r, Ok(Ok(Ok(())))),
+                    "{}: the third writer still waits {LONG:?} after the others were \
+                     cancelled: {r:?}",
+                    engine(native)
+                );
+            });
+        }
+    }
+
+    /// A writer that waits for room in the send buffer is told when the
+    /// peer stops its own stream.
+    #[test]
+    fn a_writer_waiting_for_room_hears_its_stream_was_stopped() {
+        for native in [false, true] {
+            giong::block_on(async {
+                const K: u32 = 1024;
+                let (sc, cc) = configs(
+                    TransportConfig::default().windows(64 * K, 64 * K),
+                    TransportConfig::default().windows(1024 * K, 1024 * K),
+                );
+                let [server, client] = connected(native, &sc, &cc).await;
+                // The client takes 1 MiB, unread, of two streams; the rest of
+                // the second fills the buffer of 64 KiB. Stopping it gives
+                // back more than an eighth of the window (MAX_DATA).
+                let mut a = server.open_uni().await.unwrap();
+                a.write_all(&[1; 700 * K as usize]).await.unwrap();
+                let mut b = server.open_uni().await.unwrap();
+                let mut waiting =
+                    giong::spawn(async move { b.write_all(&[2; 512 * K as usize]).await });
+                let _a = client.accept_uni().await.unwrap();
+                let mut b = client.accept_uni().await.unwrap();
+                let early = giong::time::timeout(PAUSE, &mut waiting).await;
+                assert!(early.is_err(), "credit and buffer are used up");
+                b.stop(9);
+                let r = giong::time::timeout(LONG, waiting).await;
+                assert!(
+                    matches!(&r, Ok(Ok(Err(e))) if crate::reset_code(e) == Some(9)),
+                    "{}: STOP_SENDING did not reach the writer: {r:?}",
+                    engine(native)
+                );
+            });
+        }
+    }
+
+    /// A write given up and tried again, while the send buffer is full, keeps
+    /// its place in the line for room: it does not take one more each time.
+    #[test]
+    fn a_write_tried_again_and_again_waits_in_one_place() {
+        giong::block_on(async {
+            const K: usize = 1024;
+            let small = || TransportConfig::default().windows(64 * K as u32, 64 * K as u32);
+            let (sc, cc) = configs(small(), small());
+            let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&sc)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let c = ep.connect(&cc, to, "localhost", false).await.unwrap();
+            let full = ep.stream(c, true, Dir::Uni).await.unwrap();
+            ep.write(c, full, &vec![0; 64 * K]).await.unwrap();
+            let other = ep.stream(c, true, Dir::Uni).await.unwrap();
+            // Without a turn of the driver's in between.
+            for _ in 0..1000 {
+                let mut write = pin!(ep.write(c, other, b"x"));
+                assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+            }
+            assert_eq!(ep.st.borrow_mut().conn(c).room.len(), 1);
+            ep.write(c, other, b"x").await.unwrap();
+        });
+    }
+
+    /// A stream given up while its writer waits for room leaves nothing in
+    /// the line: a peer that never lets the buffer empty and asks each new
+    /// stream to stop would have it grow for good.
+    #[test]
+    fn a_stream_given_up_leaves_the_line_for_room() {
+        giong::block_on(async {
+            const K: usize = 1024;
+            let small = || TransportConfig::default().windows(64 * K as u32, 64 * K as u32);
+            let (sc, cc) = configs(small(), small());
+            let listener = bind("127.0.0.1:0".parse().unwrap(), Some(&sc)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let ep = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let c = ep.connect(&cc, to, "localhost", false).await.unwrap();
+            let full = ep.stream(c, true, Dir::Uni).await.unwrap();
+            ep.write(c, full, &vec![0; 64 * K]).await.unwrap();
+            for _ in 0..50 {
+                let s = ep.stream(c, true, Dir::Uni).await.unwrap();
+                {
+                    let mut write = pin!(ep.write(c, s, b"x"));
+                    assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+                }
+                assert_eq!(ep.st.borrow_mut().conn(c).room.len(), 1);
+                ep.forget_stream(c, s, true);
+            }
+            assert_eq!(ep.st.borrow_mut().conn(c).room.len(), 0);
+        });
+    }
+
+    /// A client writes more early data than its send buffer holds and waits
+    /// for room; the server refuses the early data, and the writer is told.
+    #[test]
+    fn a_writer_waiting_for_room_hears_its_early_data_was_refused() {
+        for native in [false, true] {
+            giong::block_on(async {
+                const K: u32 = 1024;
+                let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                let pem = cert.cert.pem();
+                let key = cert.key_pair.serialize_pem();
+                // Each has a session cache of its own: a ticket of the
+                // first means nothing to the second.
+                let server = || {
+                    let c = ServerConfig::from_pem(pem.as_bytes(), key.as_bytes()).unwrap();
+                    endpoint(false, Some(&c.alpn(&[b"t"]).early_data(true))).unwrap()
+                };
+                let (first, second) = (server(), server());
+                let cc = ClientConfig::with_root_pem(pem.as_bytes())
+                    .unwrap()
+                    .alpn(&[b"t"])
+                    .transport(TransportConfig::default().windows(64 * K, 64 * K))
+                    .early_data(true);
+                let c = endpoint(native, None).unwrap();
+                let to = first.local_addr().unwrap();
+                let conn = c.connect(to, "localhost", &cc).await.unwrap();
+                giong::time::sleep(PAUSE).await;
+                conn.close(0, b"");
+                let to = second.local_addr().unwrap();
+                let conn = c.connect_early(to, "localhost", &cc).await.unwrap();
+                let mut s = conn.open_uni().await.unwrap();
+                assert!(s.is_early());
+                // In a task of its own: only the driver wakes it.
+                let write = giong::spawn(async move { s.write_all(&[1; 512 * K as usize]).await });
+                let r = giong::time::timeout(LONG, write).await;
+                assert!(
+                    matches!(&r, Ok(Ok(Err(e))) if e.to_string().contains("GIONG-E3605")),
+                    "{}: the refusal did not reach the writer: {r:?}",
+                    engine(native)
+                );
+            });
+        }
+    }
+
+    /// `size` bytes each way on a stream of its own.
+    async fn echo(client: &crate::Connection, server: &Rc<crate::Connection>, size: usize) {
+        let taken = server.clone();
+        let answer = giong::spawn(async move {
+            let (mut send, mut recv) = taken.accept_bi().await.unwrap();
+            let got = recv.read_to_end(size).await.unwrap();
+            send.write_all(&got).await.unwrap();
+            send.finish().unwrap();
+        });
+        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        send.write_all(&vec![7; size]).await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(size).await.unwrap().len(), size);
+        answer.await.unwrap();
+    }
+
+    /// Two endpoints and their connection, once they are quiet, hold no
+    /// more for what they carried.
+    #[test]
+    fn a_transfer_leaves_nothing_behind_in_the_driver() {
+        use crate::native::conn::tests::attacks::held;
+        giong::block_on(async {
+            let (sc, cc) = plain_configs();
+            let s = endpoint(true, Some(&sc)).unwrap();
+            let c = endpoint(true, None).unwrap();
+            let to = s.local_addr().unwrap();
+            let client = c.connect(to, "localhost", &cc).await.unwrap();
+            let server = Rc::new(s.accept().await.unwrap());
+            // Past the packets that bring the keys of the next phase.
+            for _ in 0..40 {
+                echo(&client, &server, 100).await;
+            }
+            giong::time::sleep(PAUSE).await;
+            let before = held();
+            echo(&client, &server, 4 << 20).await;
+            let mut more = 0;
+            for _ in 0..300 {
+                giong::time::sleep(Duration::from_millis(100)).await;
+                more = held() - before;
+                if more < 32 * 1024 {
+                    return;
+                }
+            }
+            panic!("{more} bytes more than before");
+        });
+    }
+
+    impl strangers::Server for Rc<Shared> {
+        fn hears(&self, now: Instant, from: SocketAddr, data: &[u8]) -> strangers::Sent {
+            let mut st = self.st.borrow_mut();
+            st.handle(now, from, None, 0, &mut data.to_vec(), None);
+            goes_out(&mut st)
+        }
+
+        fn turns(&self, now: Instant) -> (strangers::Sent, Option<Instant>) {
+            let mut st = self.st.borrow_mut();
+            let next = st.process(now);
+            (
+                goes_out(&mut st),
+                next.filter(|_| st.ep.slots().count() > 0),
+            )
+        }
+
+        fn takes(&self, write: usize) -> Option<usize> {
+            let h = strangers::at_once(self.accept())??;
+            let mut st = self.st.borrow_mut();
+            let conn = st.ep.conn(h);
+            if let Some(id) = conn.open(stream::Dir::Uni).filter(|_| write > 0) {
+                conn.write(id, vec![3; write].into());
+            }
+            st.mark(h);
+            Some(h)
+        }
+
+        fn drops(&self, now: Instant, h: usize) {
+            let mut st = self.st.borrow_mut();
+            st.ep.conn(h).close(now, 0, "");
+            st.conn(h).refs -= 1;
+            st.mark(h);
+        }
+
+        fn holds(&self) -> [usize; 2] {
+            let st = self.st.borrow();
+            [st.ep.unaccepted(), st.ep.slots().count()]
+        }
+
+        fn late(&self, now: Instant) -> Option<(Instant, String)> {
+            let ep = &mut self.st.borrow_mut().ep;
+            let slots: Vec<_> = ep.slots().collect();
+            let due = slots.into_iter().map(|i| (ep.conn(i).next_timeout(), i));
+            let first = due.filter_map(|(at, i)| Some((at?, i))).min()?;
+            (first.0 <= now).then(|| (first.0, ep.conn(first.1).describe()))
+        }
+
+        fn audit(&self) -> Result<(), String> {
+            let ep = &mut self.st.borrow_mut().ep;
+            ep.audit()?;
+            for i in ep.slots().collect::<Vec<_>>() {
+                ep.conn(i).audit()?;
+            }
+            if ep.slots().count() == 0 {
+                ep.audit_empty()?;
+            }
+            Ok(())
+        }
+    }
+
+    fn goes_out(st: &mut State) -> strangers::Sent {
+        let mut out = Vec::new();
+        for s in std::mem::take(&mut st.sends) {
+            let size = if s.segment > 0 { s.segment } else { MAX_UDP };
+            out.extend(s.data.chunks(size).map(|d| (s.to, d.to_vec())));
+        }
+        out
+    }
+
+    /// What the server does for clients it does not know yet, and what they
+    /// can have it do.
+    #[test]
+    fn strangers_get_no_more_than_they_should() {
+        strangers::play(false, |sc| {
+            let sh = bind("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+            sh.st.borrow_mut().ep.bound(strangers::PLACES);
+            sh
         });
     }
 }
