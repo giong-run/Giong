@@ -700,8 +700,7 @@ fn a_listen_changed_in_dotenv_moves_the_service() {
         let line = ready.last().unwrap()["message"].as_str().unwrap();
         assert!(line.contains(&format!("http://{address}")), "{line}");
 
-        let third = free_port();
-        let taken = TcpListener::bind(("127.0.0.1", third)).unwrap();
+        let (taken, third) = held_ports(1);
         dir.write(file, &listen(third));
         let v = dev.wait(1);
         assert_eq!(v["findings"][0]["code"], "GIONG-E5014", "{v:#}");

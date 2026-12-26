@@ -1710,8 +1710,7 @@ fn a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port() {
     {
         return;
     }
-    let port = free_ports(8);
-    let _main = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (_main, port) = held_ports(8);
     let dir = project("devctl-left-worktree");
     let _stop = StopOnDrop(&dir);
     dir.write("src/main.rs", &service_by_listen());
