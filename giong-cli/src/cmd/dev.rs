@@ -1825,13 +1825,13 @@ impl Dev {
                 }
             }
         }
-        let incremental = !self.release && build::ci_turned_incremental_off(&self.project.root);
-        let env: &[(&str, &str)] = if incremental {
-            &[("CARGO_INCREMENTAL", "1")]
-        } else {
-            &[]
-        };
         let root = &self.project.root;
+        let env = if self.release {
+            None
+        } else {
+            build::incremental_in_ci(root, build::FOR_DEV)
+        };
+        let env = env.as_slice();
         let progress = Progress::start(&self.screen);
         let said = progress.as_ref().map(Progress::listener);
         let keys = self.keys.as_ref();

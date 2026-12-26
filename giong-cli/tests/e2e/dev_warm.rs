@@ -9,6 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,10 +46,15 @@ fn project(tag: &str) -> TempDir {
     dir
 }
 
+/// What the shell of the test run may set, and says how cargo builds.
+const ABOUT_THE_CACHE: [&str; 2] = ["CI", "CARGO_INCREMENTAL"];
+
 /// `giong <command> <words>` in the project, isolated from this machine's
 /// runners and from the outer build's target directory.
 fn in_project(dir: &TempDir, command: &str, words: &[&str], port: u16) -> Run {
-    let mut run = giong([command]);
+    let mut run = ABOUT_THE_CACHE
+        .into_iter()
+        .fold(giong([command]), Run::env_remove);
     for w in words {
         run = run.arg(w);
     }
@@ -122,18 +128,19 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Runs `cargo <args>` in the project as `giong check` and `giong test`
-/// would (the same environment) and gives the artifacts it had to build:
-/// none when warm builds did the work.
-fn rebuilt(dir: &TempDir, args: &[&str]) -> Vec<String> {
+/// would (the same environment, with `env` in it) and gives the artifacts it
+/// had to build: none when warm builds did the work.
+fn rebuilt(dir: &TempDir, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
     // The cargo on PATH, without the test run's own build settings (under
     // TSan its RUSTFLAGS, which no project's dependencies are built with),
     // as giong runs it.
     let mut cmd = Command::new("cargo");
-    for k in NOT_IN_A_SHELL {
+    for k in NOT_IN_A_SHELL.into_iter().chain(ABOUT_THE_CACHE) {
         cmd.env_remove(k);
     }
     let out = cmd
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(dir.path())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -171,26 +178,42 @@ fn clippy_installed() -> bool {
 /// commands succeed.
 #[test]
 fn after_a_warm_cycle_check_and_test_find_their_builds_done() {
-    if !has_command("dev") || !toolchain("after_a_warm_cycle_check_and_test_find_their_builds_done")
-    {
+    a_warm_cycle(
+        "after_a_warm_cycle_check_and_test_find_their_builds_done",
+        &[],
+    );
+}
+
+/// Cargo 1.99 and later builds without its incremental cache when `CI` is
+/// set, as the shell of a coding agent may have it, and keeps such builds
+/// apart: `giong dev` has the cache, so the tests have it too.
+#[test]
+fn a_warm_cycle_serves_a_shell_with_ci_set() {
+    a_warm_cycle("a_warm_cycle_serves_a_shell_with_ci_set", &[("CI", "1")]);
+}
+
+fn a_warm_cycle(test: &str, shell: &[(&str, &str)]) {
+    if !has_command("dev") || !toolchain(test) {
         return;
     }
-    let dir = project("devwarm-reuse");
+    let dir = project(test);
+    let in_shell = |command: &str, words: &[&str], port: u16| {
+        let run = in_project(&dir, command, words, port);
+        shell.iter().fold(run, |run, (k, v)| run.env(k, v))
+    };
     let _stop = StopOnDrop(&dir);
     let port = free_port();
     // The address, for a start that counts once the service accepts there
     // (a request follows `dev wait` at once): see dev_ctl's `known_address`.
     dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
-    in_project(&dir, "dev", &["--background", "--warm"], port)
+    in_shell("dev", &["--background", "--warm"], port)
         .run()
         .expect_code(0);
     let v = status(&dir, port);
     assert!(v["data"]["warm"].is_object(), "{v:#}");
 
     dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));
-    in_project(&dir, "dev", &["wait"], port)
-        .run()
-        .expect_code(0);
+    in_shell("dev", &["wait"], port).run().expect_code(0);
     assert!(answers(port, "warm-ok-2"));
     wait_for("the warm builds", &dir, Duration::from_secs(240), || {
         let v = status(&dir, port);
@@ -211,8 +234,14 @@ fn after_a_warm_cycle_check_and_test_find_their_builds_done() {
             "--workspace",
             "--all-targets",
         ],
+        shell,
     );
     assert!(left.is_empty(), "giong check would still build {left:?}");
+    let cached: Vec<(&str, &str)> = shell
+        .iter()
+        .copied()
+        .chain((!shell.is_empty()).then_some(("CARGO_INCREMENTAL", "1")))
+        .collect();
     let left = rebuilt(
         &dir,
         &[
@@ -221,14 +250,35 @@ fn after_a_warm_cycle_check_and_test_find_their_builds_done() {
             "--no-run",
             "--message-format=json",
         ],
+        &cached,
     );
     assert!(left.is_empty(), "giong test would still build {left:?}");
 
-    let out = in_project(&dir, "check", &[], port).run();
+    let out = in_shell("check", &[], port).run();
     out.expect_code(0);
-    let out = in_project(&dir, "test", &["--quick"], port).run();
+    let out = in_shell("test", &["--quick"], port).run();
     out.expect_code(0);
     assert_eq!(out.report("test")["data"]["runs"][0]["passed"], 1);
+    // The service, the warm build and the tests: the library was compiled for
+    // all of them at once.
+    let libraries = files_below(&dir.join("target"), &|name| {
+        name.starts_with("libdevwarm-") && name.ends_with(".rlib")
+    });
+    assert_eq!(libraries.len(), 1, "{libraries:?}");
+}
+
+/// The files below `dir` whose name is `wanted`. (What cargo removes
+/// meanwhile is none.)
+fn files_below(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
+    entries
+        .flatten()
+        .flat_map(|e| match e.path() {
+            dir if dir.is_dir() => files_below(&dir, wanted),
+            file if wanted(&e.file_name().to_string_lossy()) => vec![file],
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// A save while a warm build runs stops it at once, the processes it

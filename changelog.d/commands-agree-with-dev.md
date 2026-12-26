@@ -21,12 +21,8 @@
   `giong upgrade --dry-run` no longer says `Would nothing`, and `giong explain E0425` says when it
   is `rustc` that is missing.
 - **giong-cli**: an empty `GIONG_LATEST` counts as not set, where `giong upgrade` refused to run.
-- **giong-cli**: on Linux and macOS no `.giong` directory of another user, in `/tmp` for example, is
-  taken for the project's when a command looks for the running `giong dev` above the directory it is
-  said in. When that user left a `Cargo.toml` beside it, so that cargo takes the directory for a part
-  of that project, `giong dev` and its words fail with `GIONG-E5001`. In a project that several users
-  share they work in its root, unless everyone may write there. And `giong dev stop` stops only
-  containers that `giong db up` named, whatever a cloned project's `.giong/processes.json` lists.
+- **giong-cli**: `giong dev stop` stops only containers that `giong db up` named, whatever a cloned
+  project's `.giong/processes.json` lists.
 - **giong-cli**: in a project that several users share, the `giong dev` of another user counts as
   running. `giong dev status` called it stopped, `giong dev stop` deleted its state, and a second
   `giong dev` started beside it.
