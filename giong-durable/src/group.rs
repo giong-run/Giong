@@ -1,15 +1,33 @@
 //! Group commit per worker tick.
 //!
 //! Every `append` made by the tasks of one worker during one turn of its
-//! executor joins the same batch. A flusher task, spawned on the first append
-//! of a batch, yields once (so the other ready tasks get to append too), then
-//! hands the whole batch to the backend in one commit (one fsync) and wakes
-//! every task waiting on it. While a commit is in flight, new appends gather
-//! in the next batch.
+//! executor joins the same batch. The journal's flusher task, woken by the
+//! first append of a batch, yields once (so the other ready tasks get to
+//! append too), then hands the whole batch to the backend in one commit (one
+//! fsync) and wakes every task waiting on it. While a commit is in flight,
+//! new appends gather in the next batch.
+//!
+//! # Whose work a commit is
+//!
+//! A batch carries the records of many workflows, so its commit must not run
+//! as the work of one of them. [`giong::spawn`] gives a task the budget and
+//! the capability grant of the task that calls it: were the flusher started
+//! by whichever append comes first, one tenant's full budget would hold up
+//! every workflow's records, and a file or a connection that the backend
+//! opens could be refused by a grant that has nothing to do with it. So the
+//! flusher is started where the journal is opened, runs in the context of
+//! that place, and stays until the journal is dropped or closed.
+//!
+//! Without it (the journal was opened outside a runtime, or the runtime it
+//! was opened in has ended) an append starts a flusher that ends with its
+//! work. The context the journal was opened in is out of reach then, and
+//! that flusher runs in the append's.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::rc::Rc;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::pin;
+use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 
 use crate::Error;
@@ -27,71 +45,135 @@ pub(crate) trait Backend: 'static {
 
     /// The error for an item that was not written.
     fn refused(item: &Self::Item) -> Error;
+
+    /// Runs after each batch, when its appends have their results; the next
+    /// batch waits for it.
+    fn tidy(&self) -> impl Future<Output = ()> {
+        async {}
+    }
 }
 
-/// Counters, for the benchmarks.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GroupStats {
-    /// Commits made.
-    pub commits: u64,
-    /// Entries committed.
-    pub entries: u64,
-    /// The most entries one commit carried.
-    pub max_batch: u64,
-}
-
+/// Where an append waits for its batch.
 #[derive(Default)]
 struct Slot {
     result: Option<Result<(), Error>>,
     waker: Option<Waker>,
 }
 
+/// The appends waiting for one batch, in the order of its items. Each gets a
+/// result: the ones that have none when this is dropped (the flusher was
+/// dropped with its runtime) get an error, so that no append waits for ever.
+#[derive(Default)]
+struct Slots(Vec<Rc<RefCell<Slot>>>);
+
+impl Slots {
+    fn settle(&mut self, mut result: impl FnMut(usize) -> Result<(), Error>) {
+        for (i, slot) in self.0.drain(..).enumerate() {
+            let waker = {
+                let mut s = slot.borrow_mut();
+                s.result = Some(result(i));
+                s.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        self.settle(|_| {
+            Err(Error::journal(
+                "the runtime ended while the record was being written",
+            ))
+        });
+    }
+}
+
 struct State<T> {
     pending: Vec<T>,
-    slots: Vec<Rc<RefCell<Slot>>>,
-    flushing: bool,
-    stats: GroupStats,
+    slots: Slots,
+}
+
+/// What a journal and its flusher task share.
+#[derive(Default)]
+struct Flusher {
+    /// The task lives: an append need not start one.
+    running: Cell<bool>,
+    /// The task, while it has nothing to do.
+    waker: Cell<Option<Waker>>,
+    /// It ends when it has nothing to do.
+    closed: Cell<bool>,
+}
+
+impl Flusher {
+    fn wake(&self) {
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
 }
 
 pub(crate) struct GroupCommit<B: Backend> {
     backend: B,
     state: RefCell<State<B::Item>>,
+    flusher: Rc<Flusher>,
+    /// A batch is being committed.
+    committing: Cell<bool>,
+    /// A batch was committed.
+    done: giong::sync::Notify,
+}
+
+impl<B: Backend> Drop for GroupCommit<B> {
+    fn drop(&mut self) {
+        // It finds the journal gone, and ends.
+        self.flusher.wake();
+    }
 }
 
 impl<B: Backend> GroupCommit<B> {
+    /// Commits to `backend` in the context of the caller (see the
+    /// [module's documentation](self)).
     pub(crate) fn new(backend: B) -> Rc<Self> {
-        Rc::new(GroupCommit {
+        let gc = Rc::new(GroupCommit {
             backend,
             state: RefCell::new(State {
                 pending: Vec::new(),
-                slots: Vec::new(),
-                flushing: false,
-                stats: GroupStats::default(),
+                slots: Slots::default(),
             }),
-        })
+            flusher: Rc::default(),
+            committing: Cell::new(false),
+            done: giong::sync::Notify::new(),
+        });
+        if giong::try_worker_id().is_some() {
+            gc.start_flusher(true);
+        }
+        gc
     }
 
     pub(crate) fn backend(&self) -> &B {
         &self.backend
     }
 
-    pub(crate) fn stats(&self) -> GroupStats {
-        self.state.borrow().stats
-    }
-
-    /// Adds `entry` to the current batch and waits until it is durable.
-    pub(crate) async fn append(self: &Rc<Self>, entry: B::Item) -> Result<(), Error> {
+    /// Adds `entry` to the current batch, at once; what is returned waits
+    /// until it is durable, and holds nothing of it meanwhile.
+    pub(crate) fn append(
+        self: &Rc<Self>,
+        entry: B::Item,
+    ) -> impl Future<Output = Result<(), Error>> + use<B> {
         let slot = Rc::new(RefCell::new(Slot::default()));
         {
             let mut st = self.state.borrow_mut();
             st.pending.push(entry);
-            st.slots.push(slot.clone());
-            if !st.flushing {
-                st.flushing = true;
-                giong::spawn(flush(self.clone()));
-            }
+            st.slots.0.push(slot.clone());
         }
-        poll_fn(|cx| {
+        if self.flusher.running.get() {
+            self.flusher.wake();
+        } else {
+            self.start_flusher(false);
+        }
+        poll_fn(move |cx| {
             let mut s = slot.borrow_mut();
             match s.result.take() {
                 Some(r) => Poll::Ready(r),
@@ -101,38 +183,327 @@ impl<B: Backend> GroupCommit<B> {
                 }
             }
         })
-        .await
+    }
+
+    /// Starts the flusher task, which `stays` when it has nothing to do or
+    /// ends with its work.
+    fn start_flusher(self: &Rc<Self>, stays: bool) {
+        self.flusher.running.set(true);
+        giong::spawn(flush(
+            Running {
+                gc: Rc::downgrade(self),
+                flusher: self.flusher.clone(),
+            },
+            stays,
+        ));
+    }
+
+    /// Waits until what was appended so far is committed, or failed, and
+    /// ends the flusher task: it would hold up the end of a runtime that
+    /// waits for its tasks.
+    pub(crate) async fn close(&self) {
+        self.idle().await;
+        self.flusher.closed.set(true);
+        self.flusher.wake();
+        // It holds the journal while it looks for more: whoever drops the
+        // journal next has let its file go.
+        loop {
+            let done = self.done.notified();
+            if !self.flusher.running.get() {
+                return;
+            }
+            done.await;
+        }
+    }
+
+    /// Waits until what was appended so far is committed, or failed.
+    pub(crate) async fn idle(&self) {
+        loop {
+            let done = self.done.notified();
+            if !self.has_work() && !self.committing.get() {
+                return;
+            }
+            done.await;
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.state.borrow().pending.is_empty()
+    }
+
+    /// Commits what has gathered, in one batch.
+    async fn commit(&self) {
+        let (batch, mut slots) = {
+            let mut st = self.state.borrow_mut();
+            let batch = std::mem::take(&mut st.pending);
+            let slots = std::mem::take(&mut st.slots);
+            (batch, slots)
+        };
+        self.committing.set(true);
+        let result = {
+            let mut commit = pin!(self.backend.commit(&batch));
+            poll_fn(|cx| {
+                // A panic fails this batch and not the ones after it. The
+                // future that panicked is not polled again.
+                catch_unwind(AssertUnwindSafe(|| commit.as_mut().poll(cx)))
+                    .unwrap_or_else(|payload| Poll::Ready(Err(panicked(&*payload))))
+            })
+            .await
+        };
+        slots.settle(|i| match &result {
+            Ok(written) if written.get(i) == Some(&true) => Ok(()),
+            Ok(_) => Err(B::refused(&batch[i])),
+            Err(e) => Err(e.clone()),
+        });
+        drop(batch);
+        let mut tidy = pin!(self.backend.tidy());
+        poll_fn(|cx| {
+            // Nor does a panic here end the flusher.
+            catch_unwind(AssertUnwindSafe(|| tidy.as_mut().poll(cx))).unwrap_or(Poll::Ready(()))
+        })
+        .await;
+        self.committing.set(false);
+        self.done.notify_waiters();
     }
 }
 
-async fn flush<B: Backend>(gc: Rc<GroupCommit<B>>) {
-    loop {
-        // Let every other task that is ready this turn append first.
-        giong::yield_now().await;
-        let (batch, slots) = {
+/// The error for a batch whose commit panicked.
+fn panicked(payload: &(dyn std::any::Any + Send)) -> Error {
+    let why = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    Error::journal(format!("the journal's writer panicked: {why}"))
+}
+
+/// Held by the flusher task: when the task ends, or is dropped with its
+/// runtime, the next append starts another.
+struct Running<B: Backend> {
+    gc: Weak<GroupCommit<B>>,
+    flusher: Rc<Flusher>,
+}
+
+impl<B: Backend> Drop for Running<B> {
+    fn drop(&mut self) {
+        self.flusher.running.set(false);
+        // Only a task that was dropped leaves anything: it is not written
+        // later, when the workflows it is of may have been recovered.
+        if let Some(gc) = self.gc.upgrade() {
             let mut st = gc.state.borrow_mut();
-            if st.pending.is_empty() {
-                st.flushing = false;
-                return;
-            }
-            let batch = std::mem::take(&mut st.pending);
-            let slots = std::mem::take(&mut st.slots);
-            st.stats.commits += 1;
-            st.stats.entries += batch.len() as u64;
-            st.stats.max_batch = st.stats.max_batch.max(batch.len() as u64);
-            (batch, slots)
-        };
-        let result = gc.backend.commit(&batch).await;
-        for (i, slot) in slots.into_iter().enumerate() {
-            let mut s = slot.borrow_mut();
-            s.result = Some(match &result {
-                Ok(written) if written.get(i) == Some(&true) => Ok(()),
-                Ok(_) => Err(B::refused(&batch[i])),
-                Err(e) => Err(e.clone()),
-            });
-            if let Some(w) = s.waker.take() {
-                w.wake();
-            }
+            let (pending, slots) = (
+                std::mem::take(&mut st.pending),
+                std::mem::take(&mut st.slots),
+            );
+            drop(st);
+            drop((pending, slots));
+            gc.committing.set(false);
+            gc.done.notify_waiters();
         }
+    }
+}
+
+/// The flusher task.
+async fn flush<B: Backend>(this: Running<B>, stays: bool) {
+    loop {
+        // The journal, once it has something to commit; nothing when it is
+        // time to end.
+        let work = poll_fn(|cx| {
+            let Some(gc) = this.gc.upgrade() else {
+                return Poll::Ready(None);
+            };
+            if gc.has_work() {
+                return Poll::Ready(Some(gc));
+            }
+            if !stays || this.flusher.closed.get() {
+                return Poll::Ready(None);
+            }
+            this.flusher.waker.set(Some(cx.waker().clone()));
+            Poll::Pending
+        });
+        let Some(gc) = work.await else {
+            return;
+        };
+        loop {
+            // Let every other task that is ready this turn append first:
+            // before a batch, and after it the tasks it woke.
+            giong::yield_now().await;
+            if !gc.has_work() {
+                break;
+            }
+            gc.commit().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Code;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// Writes numbers; what each commit does next is up to the test.
+    #[derive(Default)]
+    struct Numbers {
+        written: RefCell<Vec<u32>>,
+        next: Cell<Next>,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum Next {
+        #[default]
+        Write,
+        Panic,
+        Hang,
+    }
+
+    impl Backend for Numbers {
+        type Item = u32;
+
+        async fn commit(&self, batch: &[u32]) -> Result<Vec<bool>, Error> {
+            giong::yield_now().await;
+            match self.next.take() {
+                Next::Write => {}
+                Next::Panic => panic!("the disk is on fire"),
+                Next::Hang => std::future::pending().await,
+            }
+            self.written.borrow_mut().extend(batch);
+            Ok(vec![true; batch.len()])
+        }
+
+        fn refused(_: &u32) -> Error {
+            unreachable!("nothing is refused")
+        }
+    }
+
+    /// `append`, with a limit that only a hang reaches.
+    async fn append(gc: &Rc<GroupCommit<Numbers>>, n: u32) -> Result<(), Error> {
+        giong::time::timeout(Duration::from_secs(30), gc.append(n))
+            .await
+            .expect("an append hangs")
+    }
+
+    #[test]
+    fn a_commit_that_panics_fails_its_batch_and_no_other() {
+        giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            append(&gc, 1).await.unwrap();
+            gc.backend().next.set(Next::Panic);
+            // Both in one batch.
+            let (mut two, mut three) = (pin!(append(&gc, 2)), pin!(append(&gc, 3)));
+            poll_fn(|cx| {
+                assert!(two.as_mut().poll(cx).is_pending());
+                assert!(three.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            for e in [two.await.unwrap_err(), three.await.unwrap_err()] {
+                assert_eq!(e.code(), Code::DurableJournal);
+                assert!(e.message().contains("the disk is on fire"), "{e}");
+            }
+            append(&gc, 4).await.unwrap();
+            assert_eq!(*gc.backend().written.borrow(), [1, 4]);
+        });
+    }
+
+    #[test]
+    fn idle_waits_for_what_was_appended() {
+        giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            gc.idle().await;
+            for n in 1..=2 {
+                let gc = gc.clone();
+                giong::spawn(async move { append(&gc, n).await.unwrap() });
+                giong::yield_now().await;
+            }
+            gc.idle().await;
+            assert_eq!(*gc.backend().written.borrow(), [1, 2]);
+        });
+    }
+
+    #[test]
+    fn a_journal_goes_on_after_the_runtime_it_was_opened_in_ended() {
+        let (gc, second, third) = giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            append(&gc, 1).await.unwrap();
+            // The runtime ends in the middle of a commit, with another
+            // append gathered behind it.
+            gc.backend().next.set(Next::Hang);
+            #[allow(clippy::async_yields_async)] // It hands over the wait.
+            let appending = async |n| {
+                let gc = gc.clone();
+                let mut append = Box::pin(async move { append(&gc, n).await });
+                poll_fn(|cx| {
+                    assert!(append.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                append
+            };
+            let second = appending(2).await;
+            // Until it hangs, not only until it began.
+            while !matches!(gc.backend().next.get(), Next::Write) {
+                giong::yield_now().await;
+            }
+            assert!(gc.committing.get());
+            let third = appending(3).await;
+            (gc.clone(), second, third)
+        });
+        giong::block_on(async {
+            // Whoever waits outlived the runtime, and hears of it.
+            for left in [second, third] {
+                let e = left.await.unwrap_err();
+                assert!(e.message().contains("the runtime ended"), "{e}");
+            }
+            gc.idle().await;
+            append(&gc, 4).await.unwrap();
+            assert_eq!(*gc.backend().written.borrow(), [1, 4]);
+        });
+    }
+
+    #[test]
+    fn the_flusher_ends_with_the_journal_or_when_it_is_closed() {
+        giong::block_on(async {
+            let tasks = || giong::observe::worker_stats().tasks;
+            let before = tasks();
+            let gc = GroupCommit::new(Numbers::default());
+            append(&gc, 1).await.unwrap();
+            assert_eq!(tasks(), before + 1);
+            drop(gc);
+            while tasks() > before {
+                giong::yield_now().await;
+            }
+        });
+        // Closed, the idle flusher ends though the journal is there, and
+        // what is appended after that still gets written.
+        giong::block_on(async {
+            let tasks = || giong::observe::worker_stats().tasks;
+            let before = tasks();
+            let gc = GroupCommit::new(Numbers::default());
+            let last = giong::spawn({
+                let gc = gc.clone();
+                async move { append(&gc, 1).await }
+            });
+            giong::yield_now().await;
+            gc.close().await;
+            last.await.unwrap().unwrap();
+            for n in 2..5 {
+                while tasks() > before {
+                    giong::yield_now().await;
+                }
+                append(&gc, n).await.unwrap();
+            }
+            assert_eq!(*gc.backend().written.borrow(), [1, 2, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn a_journal_opened_outside_a_runtime_works_in_one() {
+        let gc = GroupCommit::new(Numbers::default());
+        for n in 0..3 {
+            giong::block_on(append(&gc, n)).unwrap();
+        }
+        assert_eq!(*gc.backend().written.borrow(), [0, 1, 2]);
     }
 }

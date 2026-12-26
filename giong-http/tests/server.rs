@@ -1201,6 +1201,55 @@ fn at_the_connection_limit_new_clients_wait_their_turn() {
     }
 }
 
+/// The connection asked to make room may have received a request in that
+/// moment: while it serves that one, however long, another idle connection
+/// makes room.
+#[cfg(unix)]
+#[test]
+fn at_the_connection_limit_a_request_that_comes_late_keeps_no_room_from_others() {
+    static BLOCKED: AtomicBool = AtomicBool::new(false);
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    let server = TestServer::start(
+        Server::new().max_connections(2),
+        |req: Request| async move {
+            match req.path() {
+                // The worker sees nothing of what comes meanwhile.
+                "/block" => {
+                    BLOCKED.store(true, Ordering::SeqCst);
+                    while !GO_ON.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                "/long" => {
+                    while !RELEASED.load(Ordering::SeqCst) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                _ => {}
+            }
+            Response::text("done")
+        },
+    );
+    let mut first = server.client();
+    first.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    assert_eq!(first.reply().status, 200);
+    let mut other = server.client();
+    other.send("GET /block HTTP/1.1\r\nHost: t\r\n\r\n");
+    while !BLOCKED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The new client is there first, then the request.
+    let mut new = server.client();
+    new.send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    first.send("GET /long HTTP/1.1\r\nHost: t\r\n\r\n");
+    GO_ON.store(true, Ordering::SeqCst);
+    assert_eq!(other.reply().status, 200);
+    assert_eq!(new.reply().status, 200);
+    RELEASED.store(true, Ordering::SeqCst);
+    assert_eq!(first.reply().status, 200);
+}
+
 #[cfg(unix)]
 #[test]
 fn at_the_connection_limit_a_connection_mid_request_keeps_its_place() {
@@ -2412,6 +2461,9 @@ fn parked_connections_close_at_their_idle_timeout() {
 /// A connection that parks while the sweeper waits only for the release of
 /// a burst's memory (nothing else parked) still closes at its idle timeout,
 /// not at the release.
+///
+/// A busy machine closes it late too (Windows CI: 409 ms late once), so one
+/// close on time out of five is enough: at the release none is.
 #[test]
 fn a_parked_connection_closes_on_time_while_a_release_waits() {
     let server = TestServer::start(
@@ -2422,33 +2474,33 @@ fn a_parked_connection_closes_on_time_while_a_release_waits() {
     );
     let base = server.tasks();
     let request = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
-    // A burst of 64 parks, then 64 more within the release's wait (new
-    // connections: those of the first burst may reach their idle timeout
-    // first on a slow machine).
-    for _ in 0..2 {
-        let burst: Vec<Client> = (0..64)
-            .map(|_| {
-                let mut c = server.client();
-                c.send(request);
-                assert_eq!(c.reply().status, 200);
-                c
-            })
-            .collect();
-        server.wait_for_tasks(base);
-        drop(burst);
-        server.wait_for_tasks(base);
+    let mut took = Vec::new();
+    while !took.iter().any(|t| *t < Duration::from_millis(600)) {
+        assert!(took.len() < 5, "{took:?}");
+        // A burst of 64 parks, then 64 more within the release's wait (new
+        // connections: those of the first burst may reach their idle timeout
+        // first on a slow machine).
+        for _ in 0..2 {
+            let burst: Vec<Client> = (0..64)
+                .map(|_| {
+                    let mut c = server.client();
+                    c.send(request);
+                    assert_eq!(c.reply().status, 200);
+                    c
+                })
+                .collect();
+            server.wait_for_tasks(base);
+            drop(burst);
+            server.wait_for_tasks(base);
+        }
+        // Nothing parked any more, and the next release is up to 1 s away.
+        let mut c = server.client();
+        c.send(request);
+        assert_eq!(c.reply().status, 200);
+        let start = Instant::now();
+        c.expect_closed();
+        took.push(start.elapsed());
     }
-    // Nothing parked any more, and the next release is up to 1 s away.
-    let mut c = server.client();
-    c.send(request);
-    assert_eq!(c.reply().status, 200);
-    let start = Instant::now();
-    c.expect_closed();
-    assert!(
-        start.elapsed() < Duration::from_millis(600),
-        "{:?}",
-        start.elapsed()
-    );
 }
 
 /// The shutdown closes parked connections (after `shutdown_linger`).

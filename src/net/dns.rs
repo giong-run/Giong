@@ -34,7 +34,7 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 /// created should not stay missing for long).
 const MAX_MISSING_TTL: Duration = Duration::from_secs(30);
 /// Longest addresses of one family are cached when the query for the other
-/// family went unanswered: long enough that a server which never answers
+/// family failed or went unanswered: long enough that a server which never answers
 /// `AAAA` costs one short wait per half minute, short enough that a lost
 /// answer does not hide the other family for the full TTL.
 const MAX_PARTIAL_TTL: Duration = Duration::from_secs(30);
@@ -443,8 +443,11 @@ impl Resolver {
         }
         validate_name(host)?;
         let cfg = &self.inner.cfg;
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        if key == "localhost" || key.ends_with(".localhost") {
+        // With its trailing dot, if it has one: the search list does not
+        // apply to such a name, so its answer can be another one.
+        let key = host.to_ascii_lowercase();
+        let bare = key.strip_suffix('.').unwrap_or(&key);
+        if bare == "localhost" || bare.ends_with(".localhost") {
             return Ok(localhost(cfg.hosts_lookup(host)));
         }
         let found = cfg.hosts_lookup(host);
@@ -461,7 +464,15 @@ impl Resolver {
             let waiting = match self.inner.flights.borrow_mut().entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut flight) => {
                     let (tx, rx) = oneshot::channel();
-                    flight.get_mut().push(tx);
+                    let waiting = flight.get_mut();
+                    // Lookups given up leave their channel here. Dropped
+                    // before the list would grow, it stays within twice
+                    // the lookups that still wait.
+                    if waiting.len() == waiting.capacity() {
+                        waiting.retain(|tx| !tx.is_closed());
+                        waiting.reserve(waiting.len().max(4));
+                    }
+                    waiting.push(tx);
                     rx
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -790,7 +801,8 @@ async fn ask_both(server: SocketAddr, name: &str, wait: Duration) -> io::Result<
     }
     if !addrs.is_empty() {
         let mut ttl = Duration::from_secs(ttl.into());
-        if partial {
+        // A family whose query failed may have addresses too: ask again soon.
+        if partial || err.is_some() {
             ttl = ttl.min(MAX_PARTIAL_TTL);
         }
         return Ok(Outcome::Found(addrs, ttl));
@@ -1471,6 +1483,72 @@ pub(crate) mod fuzzing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DNS server on a thread that answers `A` queries with one address
+    /// (TTL 300) and `AAAA` queries with SERVFAIL, or nothing at all.
+    fn half_a_server(answers: bool) -> SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if !answers {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                if reply[n - 3] == TYPE_A as u8 {
+                    reply[7] = 1;
+                    reply.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
+                } else {
+                    reply[3] |= 2;
+                }
+                let _ = socket.send_to(&reply, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn a_family_whose_query_failed_is_asked_for_again_soon() {
+        let server = half_a_server(true);
+        crate::block_on(async {
+            let outcome = ask_both(server, "half.test", Duration::from_secs(20)).await;
+            let Ok(Outcome::Found(addrs, ttl)) = outcome else {
+                panic!("no addresses");
+            };
+            assert_eq!(addrs, [IpAddr::from([192, 0, 2, 1])]);
+            assert_eq!(ttl, MAX_PARTIAL_TTL);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn lookups_given_up_do_not_pile_up_behind_the_one_under_way() {
+        let server = half_a_server(false);
+        crate::block_on(async {
+            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
+            let mut under_way = pin!(r.lookup_ip("slow.test"));
+            let mut waits = pin!(r.lookup_ip("slow.test"));
+            let once = |mut f: Pin<&mut dyn Future<Output = _>>| {
+                let polled: Poll<io::Result<Vec<IpAddr>>> = f
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+                assert!(polled.is_pending());
+            };
+            once(under_way.as_mut());
+            once(waits.as_mut());
+            for _ in 0..5000 {
+                once(pin!(r.lookup_ip("slow.test")));
+            }
+            let flights = r.inner.flights.borrow();
+            let kept = &flights["slow.test"];
+            assert!(kept.len() < 100, "{} waiters kept", kept.len());
+            assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 1);
+        });
+    }
 
     #[cfg(windows)]
     #[test]

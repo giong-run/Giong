@@ -1,0 +1,48 @@
+name: MCP
+
+# giong-mcp-server against the official conformance suite of MCP
+# (scripts/mcp-conformance.sh). The crate's own tests, clippy, docs and MSRV
+# run in CI with the rest of the workspace.
+
+on:
+  # A draft skips these jobs (they are not required checks); marking it ready
+  # for review runs them.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "giong-mcp-server/**"
+      - "giong-http/**"
+      - "giong-json/**"
+      - "scripts/mcp-conformance.sh"
+      - ".github/workflows/mcp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The stable compiler of every job that does not name one (MSRV, nightly and
+  # instr name their own). Pinned, not `stable`, so that a new Rust release
+  # (new lints, a new target/ layout) cannot turn main red overnight and so that
+  # scripts/preflight.sh runs the same compiler locally. Raise it in a pull
+  # request of its own when a Rust release comes out.
+  RUST_STABLE: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      # The runner image ships Node.js; the suite needs 20 or later.
+      - run: node --version
+      - name: Run the conformance suite
+        run: scripts/mcp-conformance.sh

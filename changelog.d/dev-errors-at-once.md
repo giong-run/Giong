@@ -10,7 +10,9 @@
   shown. A build starts 10 ms after a save instead of 30 (macOS and Windows: 10 ms after the
   change is seen instead of 120), since it can be given up for the next one.
 - **giong-cli**: on macOS `giong dev` and `giong dev wait` ask the system about processes
-  themselves instead of starting `ps`, two for each of many looks a second, and `kill`.
+  themselves instead of starting `ps`, two for each of many looks a second, and `kill`. A giong of
+  1.6.38 or older, such as the `giong mcp` that an editor still runs, does not see a `giong dev`
+  of this version there: restart that one after the update.
 
 ### Fixed
 

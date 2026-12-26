@@ -77,6 +77,9 @@ pub(crate) fn wipe(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
+/// What [`header`] writes.
+pub(crate) const HEADER_LEN: usize = MAGIC.len() + 1;
+
 pub(crate) fn header(out: &mut Vec<u8>) {
     out.extend_from_slice(&MAGIC);
     out.push(VERSION);

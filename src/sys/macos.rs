@@ -4,6 +4,7 @@
 use std::io;
 use std::mem;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::Bell;
 
@@ -168,17 +169,25 @@ pub(crate) fn random_bytes(buf: &mut [u8]) -> bool {
     true
 }
 
-/// Accepts a connection as a close-on-exec, non-blocking descriptor;
-/// -1 with `errno` set on failure. macOS has no `accept4`, so the flags are
-/// set after the accept: a `fork` and `exec` on another thread in between
-/// would see the descriptor (the same window std has on macOS).
+/// Whether an accepted socket has its listener's `O_NONBLOCK`, as the first
+/// one accepted from a non-blocking listener showed: 0 not seen yet, 1 yes,
+/// 2 no.
+static INHERITS_NONBLOCK: AtomicU8 = AtomicU8::new(0);
+
+/// Accepts a connection from a non-blocking listener as a close-on-exec,
+/// non-blocking descriptor; -1 with `errno` set on failure. macOS has no
+/// `accept4`. The socket is non-blocking already, since macOS (as every BSD)
+/// gives it the listener's file status flags; the first accept makes sure.
+/// Close-on-exec is set after the accept: a `fork` and `exec` on another
+/// thread in between would see the descriptor (the same window std has on
+/// macOS).
 pub(crate) fn accept(fd: RawFd) -> isize {
     // SAFETY: null address pointers ask for no peer address.
     let new = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
     if new < 0 {
         return -1;
     }
-    if set_cloexec(new).is_err() || set_nonblocking(new).is_err() {
+    if set_cloexec(new).is_err() || accepted_nonblocking(new).is_err() {
         let e = io::Error::last_os_error();
         // SAFETY: the descriptor is ours and is closed once.
         unsafe { libc::close(new) };
@@ -189,12 +198,40 @@ pub(crate) fn accept(fd: RawFd) -> isize {
     new as isize
 }
 
+/// Makes sure that `fd`, just accepted from a non-blocking listener, is
+/// non-blocking.
+#[inline]
+fn accepted_nonblocking(fd: RawFd) -> io::Result<()> {
+    match INHERITS_NONBLOCK.load(Ordering::Relaxed) {
+        1 => return Ok(()),
+        2 => return set_nonblocking(fd),
+        _ => {}
+    }
+    // SAFETY: plain fcntl on a descriptor; the result is checked.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let inherits = flags & libc::O_NONBLOCK != 0;
+    INHERITS_NONBLOCK.store(if inherits { 1 } else { 2 }, Ordering::Relaxed);
+    if inherits {
+        return Ok(());
+    }
+    set_nonblocking(fd)
+}
+
+/// The most bytes one transfer asks for: more fails with `EINVAL` on macOS,
+/// where Linux transfers what it can. A little less, as in std, so that it
+/// stays a whole number of pages.
+const TRANSFER_MAX: usize = i32::MAX as usize & !0xffff;
+
 /// `pread(2)`.
 ///
 /// # Safety
 ///
 /// `buf` must be valid for `len` bytes of writes.
 pub(crate) unsafe fn pread(fd: RawFd, buf: *mut u8, len: usize, offset: u64) -> isize {
+    let len = len.min(TRANSFER_MAX);
     no_offsets_on_a_terminal(fd, libc::pread(fd, buf.cast(), len, offset as libc::off_t))
 }
 
@@ -226,6 +263,7 @@ fn no_offsets_on_a_terminal(fd: RawFd, res: isize) -> isize {
 ///
 /// `buf` must be valid for `len` bytes of reads.
 pub(crate) unsafe fn pwrite(fd: RawFd, buf: *const u8, len: usize, offset: u64) -> isize {
+    let len = len.min(TRANSFER_MAX);
     // Linux's pwrite appends on an `O_APPEND` descriptor whatever the
     // offset, which `OpenOptions::append` promises; macOS writes at the
     // offset. So an append-mode file is written with write(2).

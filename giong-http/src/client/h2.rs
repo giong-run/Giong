@@ -68,6 +68,8 @@ pub(crate) struct Settings {
 pub(crate) enum Event {
     /// A stream ended: there is room for another request.
     StreamClosed,
+    /// The server allows more streams at once than it did.
+    MoreStreams,
     /// The connection ended; it carries no more requests.
     Closed,
 }
@@ -647,6 +649,8 @@ struct State {
     /// waits for the next from its source.
     pulling: Vec<u32>,
     peer_max_streams: u32,
+    /// `peer_max_streams` grew, which the pool has not been told yet.
+    more_streams: bool,
     /// The server's `SETTINGS_INITIAL_WINDOW_SIZE`.
     peer_window: i64,
     peer_frame: usize,
@@ -688,6 +692,7 @@ impl State {
             sending: VecDeque::new(),
             pulling: Vec::new(),
             peer_max_streams: INITIAL_MAX_STREAMS,
+            more_streams: false,
             peer_window: i64::from(frame::DEFAULT_WINDOW),
             peer_frame: frame::DEFAULT_FRAME_SIZE,
             send_window: i64::from(frame::DEFAULT_WINDOW),
@@ -1588,7 +1593,10 @@ impl State {
                         "the server sent SETTINGS_ENABLE_PUSH other than 0",
                     ))
                 }
-                frame::MAX_CONCURRENT_STREAMS => self.peer_max_streams = value,
+                frame::MAX_CONCURRENT_STREAMS => {
+                    self.more_streams |= value > self.peer_max_streams;
+                    self.peer_max_streams = value;
+                }
                 frame::INITIAL_WINDOW_SIZE => {
                     let value = i64::from(value);
                     if value > frame::MAX_WINDOW {
@@ -1764,7 +1772,9 @@ impl State {
 /// response fields to the same rules (RFC 9114, section 4.2).
 pub(super) fn check_field(d: &mut Decoded, max: usize, name: &[u8], value: &[u8]) {
     d.size += name.len() + value.len() + 32;
-    if d.malformed.is_some() {
+    if d.malformed.is_some() || d.size > max {
+        // Past the limit, no field is read through: a short block can name
+        // a long field of the dynamic table thousands of times.
         return;
     }
     if let Some(pseudo) = name.strip_prefix(b":") {
@@ -1824,13 +1834,11 @@ pub(super) fn check_field(d: &mut Decoded, max: usize, name: &[u8], value: &[u8]
         }
         d.content_length = Some(n);
     }
-    if d.size <= max {
-        let start = d.bytes.len();
-        d.bytes.extend_from_slice(name);
-        let mid = d.bytes.len();
-        d.bytes.extend_from_slice(value);
-        d.fields.push((start..mid, mid..d.bytes.len()));
-    }
+    let start = d.bytes.len();
+    d.bytes.extend_from_slice(name);
+    let mid = d.bytes.len();
+    d.bytes.extend_from_slice(value);
+    d.fields.push((start..mid, mid..d.bytes.len()));
 }
 
 /// What woke the connection's task.
@@ -1857,7 +1865,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         write.set(Some(socket.write_all_back(Vec::new())));
     }
     loop {
-        let (out, over, reading, idle_since) = {
+        let (out, over, reading, idle_since, more_streams) = {
             let mut st = inner.state.borrow_mut();
             if !input.is_empty() && st.reading() {
                 let used = st.receive(&input);
@@ -1880,8 +1888,18 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             st.poked = false;
             // Once the connection is over, only the last write is waited for.
             let idle_since = st.is_idle().then_some(st.idle_since);
-            (out, st.dead.is_some(), st.reading(), idle_since)
+            let more_streams = mem::take(&mut st.more_streams);
+            (
+                out,
+                st.dead.is_some(),
+                st.reading(),
+                idle_since,
+                more_streams,
+            )
         };
+        if more_streams {
+            inner.notify(Event::MoreStreams);
+        }
         if let Some(out) = out {
             write.set(Some(socket.write_all_back(out)));
             write_stall = Some(Stall::new(turn_clock(), settings.write_timeout));
@@ -2587,6 +2605,22 @@ mod tests {
             check_field(&mut d, max, n, v);
         }
         d
+    }
+
+    /// Past the limit no field is read through (the invalid one goes unseen):
+    /// the size alone fails the response.
+    #[test]
+    fn a_head_past_the_limit_is_not_read_through() {
+        let status: (&[u8], &[u8]) = (b":status", b"200");
+        let big: (&[u8], &[u8]) = (b"x-a", &[b'v'; 65]);
+        let invalid: (&[u8], &[u8]) = (b"x-b", b"\0");
+        let d = decode_with(1000, &[status, big, invalid]);
+        assert!(d.malformed.is_some() && d.size <= 1000);
+        let mut fields = vec![status];
+        fields.extend([big; 10]);
+        fields.push(invalid);
+        let d = decode_with(1000, &fields);
+        assert!(d.malformed.is_none() && d.size > 1000);
     }
 
     #[test]

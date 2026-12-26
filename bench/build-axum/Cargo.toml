@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2021"
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["full"] }
+# Only what main.rs uses: neither side builds what the other has no part for. giong-web
+# compresses with gzip, so tower-http does here (compression-full adds brotli and zstd).
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 serde = { version = "1", features = ["derive"] }
-tower-http = { version = "0.6", features = ["compression-full", "timeout", "request-id", "trace", "util"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "timeout", "request-id", "trace"] }
 tracing-subscriber = "0.3"
 [profile.fastdev]
 inherits = "dev"

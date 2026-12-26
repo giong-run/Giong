@@ -1,5 +1,9 @@
 # Build time, disk and binary size: giong-web against axum
 
+> **Not the same work, and replaced** by [cloud-4vcpu-1.6.37](../cloud-4vcpu-1.6.37/summary.md).
+> The axum service was built with tower-http's `compression-full` and tokio's `full`, so it also
+> compiled brotli, zstd and parts of Tokio it never uses; giong-web compresses with gzip only.
+
 `bench/build.sh` on a 4-vCPU cloud VM, Rust 1.97 (default linker, rust-lld), 2026-11-22.
 The same three-route JSON service with the same layers (request ids, a log line per
 request, compression, a 10 s timeout): giong-web 1.3.0 from crates.io (`bench/build-giong`)

@@ -21,6 +21,7 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
     heavy   true when every job runs (scope full)
     rounds  how often scripts/check.sh repeats each suite
     round_lists  the same rounds as jobs side by side, as JSON: the ROUND_LIST of each
+    test_jobs  how many test binaries of a round run at once (TEST_JOBS of scripts/check.sh)
     tsan    the ThreadSanitizer matrix, as JSON
     fallback  the tiers of scripts/check.sh fallback to run, as JSON
     platform  with --platform: whether that platform's workflow runs (see below)
@@ -70,9 +71,14 @@ TSAN_FULL = [{"driver": "io_uring", "run": 1, "part": "all but flate"},
              {"driver": "epoll", "run": 1, "part": "all but flate"},
              {"driver": "io_uring", "run": 1, "part": "flate"}]
 TSAN_PR = TSAN_FULL[:1] + TSAN_FULL[2:3]
-# Round 1 also runs the doc tests, which take most as long as a round.
-ROUND_LISTS_FULL = ["1", "2 3", "4 5"]
+# One job for all five rounds: with four binaries at once a round takes a quarter of the
+# time (scripts/side-by-side.py). A pull request runs its round one binary after another, as
+# `cargo test` does for a developer: a test that needs company, or needs to be alone, is
+# met by both.
+ROUND_LISTS_FULL = ["1 2 3 4 5"]
 ROUND_LISTS_PR = ["1"]
+TEST_JOBS_FULL = 4
+TEST_JOBS_PR = 1
 FALLBACK_FULL = ["no-features", "coop", "basic", "epoll", "sandbox"]
 # On a pull request: the second driver, one round. The other tiers run in the queue.
 FALLBACK_PR = ["epoll"]
@@ -192,6 +198,7 @@ def main():
     print(f"heavy={'true' if heavy else 'false'}")
     print(f"rounds={5 if scope == 'full' else 1}")
     print(f"round_lists={json.dumps(ROUND_LISTS_FULL if scope == 'full' else ROUND_LISTS_PR)}")
+    print(f"test_jobs={TEST_JOBS_FULL if scope == 'full' else TEST_JOBS_PR}")
     print(f"tsan={json.dumps(TSAN_FULL if scope == 'full' else TSAN_PR)}")
     # Never empty: a matrix of nothing is an error even in a job that is skipped.
     fallback = FALLBACK_FULL if scope == "full" else FALLBACK_PR

@@ -1,8 +1,8 @@
-//! examples/rest-api on axum: the same routes, SQL, validation, cache-aside
-//! reads and middleware (request ids, gzip from 1 KiB at the fastest level,
-//! a 10 s timeout), with tokio-postgres + deadpool-postgres, redis-rs and
-//! rustls. Configured by the same environment variables; for
-//! bench/rest-api.sh.
+//! examples/rest-api on axum: the same routes except the export, and the
+//! same SQL, validation, cache-aside reads and middleware (request ids, gzip
+//! from 1 KiB at the fastest level, a 10 s timeout), with tokio-postgres +
+//! deadpool-postgres, redis-rs and rustls. Configured by the same
+//! environment variables; for bench/rest-api.sh.
 
 use std::time::Duration;
 

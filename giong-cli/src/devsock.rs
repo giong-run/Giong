@@ -148,12 +148,26 @@ mod tests {
         }
     }
 
+    /// Nothing keeps the port for this test once it is closed: another
+    /// program may be given it before the test asks again. Not ten times.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_closed_port_refuses_although_another_descriptor_holds_the_socket() {
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            match closed_and_bound_again() {
+                Ok(()) => return,
+                Err(e) => seen.push(e),
+            }
+        }
+        panic!("ten ports, and none was free again: {seen:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn closed_and_bound_again() -> io::Result<()> {
         let sock = listen_on("127.0.0.1:0".parse().unwrap()).unwrap();
         // As a service that still finishes its requests holds it.
-        let held = sock.try_clone().unwrap();
+        let _held = sock.try_clone().unwrap();
         let addr = std::net::TcpListener::from(sock.try_clone().unwrap())
             .local_addr()
             .unwrap();
@@ -161,11 +175,14 @@ mod tests {
         assert!(listen_on(addr).is_err(), "the port is taken");
         assert!(close_port(sock.as_fd()));
         drop(sock);
-        let refused = std::net::TcpStream::connect(addr).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-        let again = std::net::TcpListener::from(listen_on(addr).unwrap());
+        match std::net::TcpStream::connect(addr) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::other("still taken")),
+        }
+        let again = std::net::TcpListener::from(listen_on(addr)?);
         let _client = std::net::TcpStream::connect(addr).unwrap();
         again.accept().unwrap();
-        drop(held);
+        Ok(())
     }
 }

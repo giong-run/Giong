@@ -420,6 +420,12 @@ pub(crate) fn is_sealed() -> bool {
 /// because LeakSanitizer attaches to the process with `ptrace`; run sealed
 /// processes with `ASAN_OPTIONS=detect_leaks=0`.
 ///
+/// What says how much memory is left (`/proc/meminfo` and the memory limits
+/// and use of the process's cgroups) is opened before the layers are applied
+/// and stays open for reading, so that a server started after the seal still
+/// refuses new connections when memory runs out (giong-http's
+/// `Server::min_free_memory`).
+///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.
 /// Then the self-proof ([`Layer::SelfProof`]) tries what they forbid: by
@@ -483,6 +489,7 @@ pub async fn seal() -> io::Result<Report> {
     if sandbox.network == Network::Connect {
         warm_resolvers().await;
     }
+    crate::observe::keep_files();
     seal_layers(&sandbox);
     let proof = prove(&sandbox).await;
     {

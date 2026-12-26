@@ -244,7 +244,7 @@ impl Timers {
     /// already on the due list, moves now.
     ///
     /// [`expired`]: Self::expired
-    fn retarget(&mut self, key: TimerKey, at: u64, waker: &Waker) -> bool {
+    fn retarget(&mut self, key: TimerKey, at: u64, waker: &Waker, old: &mut Option<Waker>) -> bool {
         let Some(entry) = self.entries.get_mut(key.0) else {
             return false;
         };
@@ -252,7 +252,7 @@ impl Timers {
             return false;
         }
         if !entry.waker.will_wake(waker) {
-            entry.waker = waker.clone();
+            *old = Some(std::mem::replace(&mut entry.waker, waker.clone()));
         }
         if at >= entry.at && entry.level != DUE {
             // Every bound kept on the slot it is in (`earliest`) stays a
@@ -278,11 +278,17 @@ impl Timers {
     }
 
     /// Refreshes the waker of a registered timer, re-arming it if it is gone.
-    fn update(&mut self, key: TimerKey, deadline: Instant, waker: &Waker) -> TimerKey {
+    fn update(
+        &mut self,
+        key: TimerKey,
+        deadline: Instant,
+        waker: &Waker,
+        old: &mut Option<Waker>,
+    ) -> TimerKey {
         match self.entries.get_mut(key.0) {
             Some(entry) if entry.uid == key.1 => {
                 if !entry.waker.will_wake(waker) {
-                    entry.waker = waker.clone();
+                    *old = Some(std::mem::replace(&mut entry.waker, waker.clone()));
                 }
                 key
             }
@@ -652,11 +658,14 @@ impl Future for Sleep {
         }
         let deadline = self.deadline;
         let registered = self.key;
+        // Dropped once the timers are not borrowed: the last waker of a task
+        // may take a timer of its own with it.
+        let mut old = None;
         let key = runtime::with_worker(|w| {
             let mut timers = w.timers.borrow_mut();
             match registered {
                 Some((key, uid)) if uid == w.shared.uid => {
-                    (timers.update(key, deadline, cx.waker()), uid)
+                    (timers.update(key, deadline, cx.waker(), &mut old), uid)
                 }
                 _ => (timers.insert(deadline, cx.waker().clone()), w.shared.uid),
             }
@@ -818,17 +827,22 @@ impl Alarm {
             }
             let now = w.clock();
             let worker = w.shared.uid as u32;
+            // Declared first, so dropped once the timers are not borrowed:
+            // the last waker of a task may take a timer of its own with it.
+            let mut old = None;
             let mut timers = w.timers.borrow_mut();
             let armed = self.uid != 0 && self.worker == worker;
             if now >= deadline {
                 if armed {
-                    drop(timers.remove((self.idx as usize, self.uid)));
+                    let waker = timers.remove((self.idx as usize, self.uid));
+                    drop(timers);
+                    drop(waker);
                 }
                 self.uid = 0;
                 return Poll::Ready(Rang::Deadline);
             }
             let at = timers.within_range(timers.nanos(deadline) | step);
-            if armed && timers.retarget((self.idx as usize, self.uid), at, cx.waker()) {
+            if armed && timers.retarget((self.idx as usize, self.uid), at, cx.waker(), &mut old) {
                 return Poll::Pending;
             }
             let (idx, uid) = timers.insert_entry(at, cx.waker().clone(), true);
@@ -1017,7 +1031,7 @@ mod tests {
                         let entry = live.get_mut(&id).unwrap();
                         let deadline = start + Duration::from_nanos(deadline_ns as u64);
                         assert!(
-                            wheel.retarget(entry.1, wheel.place(deadline), &waker),
+                            wheel.retarget(entry.1, wheel.place(deadline), &waker, &mut None),
                             "seed {seed}: live timer {id} could not be moved"
                         );
                         entry.0 = deadline_ns;
@@ -1201,7 +1215,7 @@ mod tests {
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);
         let key = wheel.insert(at(100), waker.clone());
-        assert!(wheel.retarget(key, wheel.place(at(300)), &waker));
+        assert!(wheel.retarget(key, wheel.place(at(300)), &waker, &mut None));
         // Still where it was: the wheel may wake up for it, but it does not
         // fire until its new deadline.
         assert!(wheel.next_deadline().unwrap() <= at(300));
@@ -1210,7 +1224,7 @@ mod tests {
         assert!(wheel.next_deadline().unwrap() <= at(300));
         assert_eq!(wheel.expired(at(300)).len(), 1);
         assert!(
-            !wheel.retarget(key, wheel.place(at(400)), &waker),
+            !wheel.retarget(key, wheel.place(at(400)), &waker, &mut None),
             "a fired timer cannot be moved"
         );
         assert_eq!(wheel.len(), 0);
@@ -1284,14 +1298,14 @@ mod tests {
         let waker = Waker::from(Arc::new(Recorder(1, fired.clone())));
         let at = |ms| start + Duration::from_millis(ms);
         let key = wheel.insert(at(60_000), waker.clone());
-        assert!(wheel.retarget(key, wheel.place(at(20)), &waker));
+        assert!(wheel.retarget(key, wheel.place(at(20)), &waker, &mut None));
         assert!(wheel.next_deadline().unwrap() <= at(20));
         assert!(wheel.expired(at(19)).is_empty());
         assert_eq!(wheel.expired(at(20)).len(), 1);
         let key = wheel.insert(at(30), waker.clone());
         assert!(wheel.remove(key).is_some());
         assert!(
-            !wheel.retarget(key, wheel.place(at(40)), &waker),
+            !wheel.retarget(key, wheel.place(at(40)), &waker, &mut None),
             "a removed timer cannot be moved"
         );
     }
