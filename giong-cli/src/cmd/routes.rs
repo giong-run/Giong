@@ -7,7 +7,7 @@ use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::report::{Failure, Report};
-use crate::service::{self, DevState};
+use crate::service;
 
 pub const MCP_FLAG: Flag = Flag {
     name: "mcp",
@@ -97,6 +97,20 @@ pub fn parse(answer: &Value) -> Result<Vec<App>, Failure> {
         }
         out.push((workers, routes));
     }
+    // A worker that a handler holds cannot say what it serves: not the same
+    // as a service without routes.
+    let silent = answer["unanswered"].as_array().map_or(0, Vec::len);
+    if out.is_empty() && silent > 0 {
+        return Err(Failure::new(
+            Code::WORKER_BLOCKED,
+            format!(
+                "no worker of the service answered ({silent} asked): a task holds each of them, \
+                 such as a handler that blocks its thread"
+            ),
+            "giong top --once says for how long and where the task was spawned: look for a \
+             blocking call, a lock or a long loop in the handlers",
+        ));
+    }
     Ok(out)
 }
 
@@ -106,8 +120,7 @@ pub fn base_url(flag: Option<&str>) -> String {
     if let Some(b) = flag {
         return b.trim_end_matches('/').to_string();
     }
-    service::project_root()
-        .and_then(|root| DevState::read(&root))
+    service::dev_state()
         .and_then(|d| d.listen.into_iter().next())
         // DevState keeps only loopback host:port entries: a committed
         // dev.json cannot send requests (and replay's env values) elsewhere.
@@ -156,13 +169,14 @@ pub fn curl(base: &str, r: &Route) -> String {
 }
 
 /// `s` as one word for a POSIX shell: as it is when it holds only letters,
-/// digits, `-` and `_` (every method people write), else single-quoted. The
+/// digits and `-_./:,=` (every method people write, an address, a path),
+/// else single-quoted. The
 /// method comes from the service, which may be someone else's (`--mcp`), and
 /// HTTP allows `|`, `&`, `$` and a backquote in one.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:,=".contains(&b))
     {
         s.to_string()
     } else {
@@ -251,6 +265,25 @@ mod tests {
         assert_eq!(sample_path("/files/{*path}"), "/files/path/example");
         assert_eq!(sample_path("/"), "/");
         assert_eq!(sample_path("/health"), "/health");
+    }
+
+    /// `giong routes` said that no app was alive, with exit status 0, while a
+    /// blocking handler held every worker.
+    #[test]
+    fn workers_that_do_not_answer_are_not_a_service_without_routes() {
+        let held = giong_json::json!({"apps": [], "unanswered": [
+            {"worker": 0, "error": "no answer within 2 s"},
+            {"worker": 1, "error": "no answer within 2 s"},
+        ]});
+        let f = parse(&held).unwrap_err();
+        assert_eq!(f.code, Code::WORKER_BLOCKED);
+        assert!(f.what.contains("2 asked"), "{}", f.what);
+        let none = giong_json::json!({"apps": [], "unanswered": []});
+        assert_eq!(parse(&none).unwrap().len(), 0);
+        let one_left = giong_json::json!({
+            "apps": [{"workers": [0], "routes": []}], "unanswered": [{"worker": 1, "error": "no answer within 2 s"}]
+        });
+        assert_eq!(parse(&one_left).unwrap().len(), 1);
     }
 
     #[test]

@@ -65,13 +65,13 @@ fn failure(status: u16, f: &Failure) -> Resp {
 }
 
 fn dev_state(target: &Target) -> Option<DevState> {
-    target.root.as_deref().and_then(DevState::read)
+    target.root.as_deref().and_then(DevState::around)
 }
 
 /// `.giong/dev.json` as written, for the fields this command does not model
 /// (`build`, `restarts`, `started_at`).
 fn dev_raw(target: &Target) -> Option<Value> {
-    let root = target.root.as_deref()?;
+    let root = service::served_from(target.root.as_deref()?)?;
     let text = crate::state::read_to_string(&root.join(".giong").join("dev.json")).ok()?;
     giong_json::parse(&text).ok()
 }
@@ -519,7 +519,7 @@ fn record_save(req: &Req, target: &Target) -> Resp {
             "run giong dashboard inside the project",
         );
     };
-    let exe = match std::env::current_exe() {
+    let exe = match crate::project::this_giong() {
         Ok(e) => e,
         Err(e) => {
             return Resp::error(

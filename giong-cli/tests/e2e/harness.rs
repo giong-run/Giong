@@ -22,14 +22,15 @@ pub const GIONG: &str = env!("CARGO_BIN_EXE_giong");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Cargo sets these for the test binary (and a sanitizer job sets
-/// RUSTFLAGS for it); a person's shell does not, so giong runs without them.
-/// Tests that want them set them again.
-pub const NOT_IN_A_SHELL: [&str; 5] = [
+/// RUSTFLAGS for it, CI and the burn-in RUST_BACKTRACE); a person's shell does
+/// not, so giong runs without them. Tests that want them set them again.
+pub const NOT_IN_A_SHELL: [&str; 6] = [
     "CARGO",
     "RUSTC",
     "RUSTC_WRAPPER",
     "CARGO_TARGET_DIR",
     "RUSTFLAGS",
+    "RUST_BACKTRACE",
 ];
 
 /// How long a command may run before the test calls it hung. Commands that

@@ -21,8 +21,17 @@
 //!
 //! The addresses come from `--listen`, or `LISTEN` in the environment or in
 //! `.env`, or else in `.env.example` (a project fresh from `giong new` has
-//! no `.env`). Without one, or on a giong older than 1.5, or on Windows, the
-//! old build is stopped before the new one starts.
+//! no `.env`). They are read again at each start, so a `LISTEN` changed in
+//! `.env` moves the service. Without one, or on a giong older than 1.5, or on
+//! Windows, the old build is stopped before the new one starts.
+//!
+//! In a workspace the service gets the `.env` of the workspace's root and of
+//! its own package, whose values win.
+//!
+//! The files it watches are the project's and those of every package the
+//! service is built from that is read from disk (a path dependency outside
+//! the project, a `[patch]` with a path): cargo names them in each build
+//! ([`Dev::watch_packages`]).
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -39,7 +48,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -51,12 +60,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Value};
 
+use super::echo::Echo;
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
 use crate::build;
 use crate::code::Code;
 use crate::dotenv;
-use crate::project::Project;
+use crate::project::{self, Project};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
@@ -86,9 +96,10 @@ pub const COMMAND: Command = Command {
             than the files: a build that fails, or a new build that stops before it serves, stops \
             the running one too and closes the port, and giong dev status and the dashboard say \
             why; the next save builds and starts again. A change to .env alone restarts without \
-            building. The service \
-            gets the variables of .env, WORKERS=2 (unless set, or --prod-like), RUST_BACKTRACE=1 \
-            and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
+            building, on the new address when LISTEN changed. It watches the project and the \
+            path dependencies outside it. The service gets the variables of .env (in a \
+            workspace the root's, then its own package's), WORKERS=2 (unless set, or \
+            --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
             The listening addresses come from --listen or LISTEN (environment, then .env, then \
             .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
@@ -276,7 +287,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         return devctl::background(args, &argv);
     }
-    let project = Project::here()?;
+    let project = devctl::project_here()?;
     let mut dev = Dev::new(project, args)?;
     let result = dev.serve();
     dev.shutdown();
@@ -378,9 +389,23 @@ struct Dev {
     json: bool,
     package: String,
     bin: String,
+    /// The directory of the package that has the binary.
+    package_dir: PathBuf,
+    /// Whose `.env` and `.env.example` the service gets ([`dotenv::folders`]).
+    settings: Vec<PathBuf>,
+    /// The packages the service is built from that are read from disk, by
+    /// directory, as the last build named them ([`Dev::note_packages`]).
+    local: BTreeSet<PathBuf>,
+    /// They, or a Cargo.toml, changed, and the watcher was not told yet.
+    local_changed: bool,
+    /// When the last build began, by the clock of the file system.
+    build_began: SystemTime,
     release: bool,
     service_args: Vec<String>,
     workers: Option<String>,
+    /// The `WORKERS` the service gets, as of the last start; `None`: its own
+    /// choice.
+    given_workers: Option<String>,
     prod_like: bool,
     once: bool,
     grace: Duration,
@@ -388,10 +413,18 @@ struct Dev {
     ready_timeout: Duration,
     /// The dashboard's port, with --ui or --ui-port.
     ui: Option<u16>,
+    /// `--listen` as given, and `--lan`: what [`address`] reads besides the
+    /// environment and the settings.
+    listen_flag: Option<String>,
+    lan: bool,
+    /// The addresses whose sockets the service is handed; empty when it
+    /// binds by itself.
     listen: Vec<SocketAddr>,
     /// The addresses the service is told to listen on (`LISTEN`), after
     /// [`loopback_unless_lan`]; empty: the service's own choice.
     addresses: Vec<SocketAddr>,
+    /// The ones the settings name ([`address`]).
+    wanted: Vec<SocketAddr>,
     /// The addresses last told: the project's files name them, or a note did
     /// ([`Dev::say_other_ports`]).
     told: Vec<SocketAddr>,
@@ -447,6 +480,8 @@ struct Dev {
     /// The build store's pass over the last build (src/store.rs), running
     /// beside the service; stopped before the next build.
     store_pass: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
+    /// The cargo of the last build, while it exits ([`build::Outcome`]).
+    cargo_leaving: Option<std::thread::JoinHandle<()>>,
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
@@ -635,7 +670,7 @@ impl Dev {
             )
         })?;
         let left_over = refuse_if_running(&state_dir, &project.target_dir)?;
-        let (package, bin) = pick_binary(&project, args.value("bin"))?;
+        let (package, bin, package_dir) = pick_binary(&project, args.value("bin"))?;
         let workers = match args.number::<u32>("workers")? {
             Some(0) => {
                 return Err(Failure::new(
@@ -646,37 +681,9 @@ impl Dev {
             }
             n => n.map(|n| n.to_string()),
         };
-        let env_file = dotenv::read(&project.root.join(".env"))
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-        let mut listen = listen_addresses(args.value("listen"), &env_file)?;
-        // A project fresh from `giong new` has .env.example and no .env:
-        // its LISTEN is the address the service binds by default, and
-        // knowing it lets giong dev hand the socket down. Not with --once,
-        // for a program that may never listen.
-        let mut notes = Vec::new();
-        if listen.is_empty() && !args.has("once") {
-            let example = dotenv::read(&project.root.join(".env.example"))
-                .map(|(v, _)| v)
-                .unwrap_or_default();
-            match example_listen(&example) {
-                Ok(addrs) if !addrs.is_empty() => {
-                    let text: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-                    notes.push(format!(
-                        "no LISTEN in --listen, the environment or .env: serving on \
-                         .env.example's, {}",
-                        text.join(", ")
-                    ));
-                    listen = addrs;
-                }
-                Ok(_) => {}
-                Err(f) => notes.push(format!("{} (ignored)", f.what)),
-            }
-        }
-        let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
-        let shared_address = args.value("listen").is_none()
-            && !listen.is_empty()
-            && may_take_another_port(&project.root);
+        let settings = dotenv::folders(&project.root, &package_dir);
+        let (listen_flag, lan) = (args.value("listen").map(String::from), args.has("lan"));
+        let address = address(listen_flag.as_deref(), lan, args.has("once"), &settings)?;
         let log_path = state_dir.join("dev.log");
         let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
@@ -690,8 +697,14 @@ impl Dev {
             json: args.json(),
             package,
             bin,
+            package_dir,
+            settings,
+            local: BTreeSet::new(),
+            local_changed: false,
+            build_began: SystemTime::now(),
             release: args.has("release"),
             service_args: args.rest.clone(),
+            given_workers: workers.clone(),
             workers,
             prod_like: args.has("prod-like"),
             once: args.has("once"),
@@ -701,10 +714,13 @@ impl Dev {
                 Some(port) => Some(port),
                 None => args.has("ui").then_some(crate::dashboard::PORT),
             },
+            listen_flag,
+            lan,
             listen: Vec::new(),
-            addresses: listen.clone(),
-            told: listen,
-            other_ports: if shared_address { OTHER_PORTS } else { 0 },
+            addresses: Vec::new(),
+            wanted: Vec::new(),
+            told: Vec::new(),
+            other_ports: 0,
             #[cfg(unix)]
             listeners: Vec::new(),
             #[cfg(unix)]
@@ -729,8 +745,10 @@ impl Dev {
             report: Report::new("dev"),
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
+            cargo_leaving: None,
             filled_for: None,
-            warm: (args.has("warm") && !args.has("once")).then(|| warm::Warm::new(&project.root)),
+            warm: (args.has("warm") && !args.has("once"))
+                .then(|| warm::Warm::new(&project.root, project.settings_here())),
             missing_since: None,
             unbuilt: Vec::new(),
             given_up: 0,
@@ -745,22 +763,74 @@ impl Dev {
         let _ = fs::remove_file(state_dir.join(RESTART_FILE));
         let _ = fs::remove_file(state_dir.join(LET_GO_FILE));
         let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
-        for note in notes {
-            dev.say("note", note, json!({}));
+        if !left_over.is_empty() {
+            dev.finish_left_over(&left_over);
         }
-        for finding in network {
-            dev.say(
+        dev.set_address(address);
+        #[cfg(unix)]
+        dev.bind()?;
+        Ok(dev)
+    }
+
+    /// Takes `address` as where the service listens, and says what there is
+    /// to say about it. The sockets of the one before are closed; the new
+    /// ones are bound by [`Dev::bind`].
+    fn set_address(&mut self, address: Address) {
+        #[cfg(unix)]
+        {
+            self.listeners.clear();
+            self.closing.clear();
+        }
+        self.listen.clear();
+        // Said once, not again when the address moves.
+        let first = self.addresses.is_empty();
+        if let Some(note) = address.note {
+            self.say("note", note, json!({}));
+        }
+        let from_files = self.listen_flag.is_none() && !address.listen.is_empty();
+        self.other_ports = if from_files && may_take_another_port(&self.project.root) {
+            OTHER_PORTS
+        } else {
+            0
+        };
+        self.addresses.clone_from(&address.listen);
+        self.told.clone_from(&address.listen);
+        self.wanted = address.listen;
+        for finding in address.network {
+            self.say(
                 "warning",
                 finding.title.clone(),
                 json!({"code": finding.code.to_string(), "detail": finding.detail, "fix": finding.fix}),
             );
-            dev.report.push(finding);
+            self.report.push(finding);
         }
-        if !left_over.is_empty() {
-            dev.finish_left_over(&left_over);
+        if self.addresses.is_empty() {
+            if !self.once {
+                self.say(
+                    "note",
+                    "no LISTEN address (in --listen, the environment, .env or .env.example): each \
+                     restart stops the old build first, so connections are refused for a moment"
+                        .into(),
+                    json!({}),
+                );
+            }
+            return;
         }
-        dev.bind()?;
-        Ok(dev)
+        #[cfg(unix)]
+        if giong_takes_sockets(&self.project) {
+            self.listen = self.addresses.clone();
+            return;
+        }
+        if first {
+            let why = if cfg!(unix) {
+                "this project's giong is older than 1.5, which cannot share giong dev's sockets: \
+                 each restart stops the old build first"
+            } else {
+                "on Windows each restart stops the old build first"
+            };
+            self.say("note", why.into(), json!({}));
+        }
+        self.look_for_ports(&self.addresses.clone(), &[]);
     }
 
     /// Where the service binds by itself: serves `wanted`, each on the next
@@ -880,82 +950,66 @@ impl Dev {
         }
     }
 
-    /// Binds the listening sockets the service will share (Unix, and a giong
-    /// that takes them).
+    /// Binds the listening sockets the service will share, unless they are
+    /// open: they are closed while nothing can serve, or could not be
+    /// ([`Dev::stop_serving`]). The one that finds a port free is the one that
+    /// serves: a port let go again could be another giong dev's a moment later.
+    #[cfg(unix)]
     fn bind(&mut self) -> Result<(), Failure> {
-        if self.addresses.is_empty() {
-            if self.once {
-                return Ok(());
-            }
-            self.say(
-                "note",
-                "no LISTEN address (in --listen, the environment, .env or .env.example): each \
-                 restart stops the old build first, so connections are refused for a moment"
-                    .into(),
-                json!({}),
-            );
-            return Ok(());
+        if self.listeners.is_empty() {
+            self.listeners = std::mem::take(&mut self.closing);
         }
-        #[cfg(unix)]
-        {
-            if !giong_takes_sockets(&self.project) {
-                self.say(
-                    "note",
-                    "this project's giong is older than 1.5, which cannot share giong dev's \
-                     sockets: each restart stops the old build first"
-                        .into(),
-                    json!({}),
-                );
-                self.look_for_ports(&self.addresses.clone(), &[]);
-                return Ok(());
-            }
-            self.bind_sockets()
+        if self.listeners.is_empty() && !self.listen.is_empty() {
+            let bound = on_free_ports(&self.listen, self.other_ports, crate::devsock::listen_on)
+                .map_err(|(addr, e)| cannot_bind(addr, &e))?;
+            (self.listen, self.listeners) = bound.into_iter().unzip();
+            self.addresses.clone_from(&self.listen);
+            self.say_other_ports();
         }
-        #[cfg(not(unix))]
-        {
-            self.say(
-                "note",
-                "on Windows each restart stops the old build first".into(),
-                json!({}),
-            );
-            self.look_for_ports(&self.addresses.clone(), &[]);
-            Ok(())
-        }
+        Ok(())
     }
 
-    /// Binds the sockets that every build shares. The one that finds a port
-    /// free is the one that serves: a port let go again could be another
-    /// giong dev's a moment later.
-    #[cfg(unix)]
-    fn bind_sockets(&mut self) -> Result<(), Failure> {
-        let bound = on_free_ports(&self.addresses, self.other_ports, crate::devsock::listen_on)
-            .map_err(|(addr, e)| cannot_bind(addr, &e))?;
-        (self.listen, self.listeners) = bound.into_iter().unzip();
-        self.addresses.clone_from(&self.listen);
-        self.say_other_ports();
-        Ok(())
+    /// Where the service listens by the settings as they are now.
+    fn address_now(&self) -> Result<Address, Failure> {
+        address(
+            self.listen_flag.as_deref(),
+            self.lan,
+            self.once,
+            &self.settings,
+        )
+    }
+
+    /// Reads the settings again before a start: with another address in
+    /// them, what served is stopped and its sockets are closed, so that
+    /// nothing answers where the service no longer is. Gives the pid of the
+    /// build stopped for it.
+    fn follow_address(&mut self) -> Result<Option<u32>, Failure> {
+        let address = self.address_now()?;
+        if address.listen == self.wanted {
+            return Ok(None);
+        }
+        let stopped = self.current.as_ref().map(|old| old.pid);
+        self.stop_serving();
+        let (was, now) = (shown(&self.wanted), shown(&address.listen));
+        self.say(
+            "note",
+            match (was.is_empty(), now.is_empty()) {
+                (true, _) => format!("LISTEN is {now} now"),
+                (_, true) => format!("LISTEN is not set any more (it was {was})"),
+                _ => format!("LISTEN is {now} now (it was {was})"),
+            },
+            json!({"was": texts(&self.wanted), "listen": texts(&address.listen)}),
+        );
+        self.set_address(address);
+        Ok(stopped)
     }
 
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
         // Before the files are first looked at: giong db up writes .env.
         self.start_stopped_databases();
-        let roots = vec![self.project.root.clone()];
-        let mut watcher = Watcher::new(roots.clone());
-        for note in watcher.take_notes() {
-            self.say("note", note, json!({}));
-        }
-        if watcher.seen().truncated {
-            self.report.push(watch_limit());
-            self.say(
-                "warning",
-                format!(
-                    "more than {} files under the project: only the first are watched",
-                    watch::MAX_FILES
-                ),
-                json!({}),
-            );
-        }
+        let mut watcher = Watcher::new(vec![self.project.root.clone()]);
+        self.say_of_watcher(&mut watcher, false);
         if let Some(port) = self.ui {
             self.start_dashboard(port);
         }
@@ -967,14 +1021,19 @@ impl Dev {
         // The first build may have written Cargo.lock: not a change to build
         // again for, nor one of dependencies when it comes with a save made
         // during that build.
-        watcher.set_lock_seen(&Snapshot::take(&roots));
+        let now = Snapshot::take(watcher.roots());
+        watcher.set_lock_seen(&now);
+        // Something under a directory not watched before is newer than the
+        // build that read it: looked at without waiting for an event.
+        let mut look = self.watch_packages(&mut watcher);
         self.say(
             "watching",
             format!(
                 "watching {} for changes (Ctrl-C stops)",
-                self.project.root.display()
+                self.shown_roots(watcher.roots()).join(", ")
             ),
-            json!({"watch": watcher.mode()}),
+            json!({"watch": watcher.mode(),
+                   "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
         );
         let (mut asked, mut again) = (None, false);
         loop {
@@ -996,7 +1055,8 @@ impl Dev {
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = if asked.is_some() || again || !self.unbuilt.is_empty() {
+            let look_again = std::mem::take(&mut look);
+            let changes = if asked.is_some() || again || look_again || !self.unbuilt.is_empty() {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
@@ -1052,6 +1112,14 @@ impl Dev {
                         self.rebuild(Instant::now(), &[], None);
                     }
                 }
+            }
+            if self.local_changed {
+                let had = watcher.roots().to_vec();
+                look = self.watch_packages(&mut watcher);
+                self.say_new_roots(&had, watcher.roots());
+            }
+            // Not while a change waits for its build, or for a look.
+            if self.unbuilt.is_empty() && !look {
                 if let Some(at) = asked.take() {
                     self.synced_at = Some(at);
                     self.write_state();
@@ -1077,6 +1145,121 @@ impl Dev {
         Some(watch::Changes { files, seen_at })
     }
 
+    /// Says what the watcher has to say: why it polls, and that there are
+    /// more files than it watches unless `said` already.
+    fn say_of_watcher(&mut self, watcher: &mut Watcher, said: bool) {
+        for note in watcher.take_notes() {
+            self.say("note", note, json!({}));
+        }
+        if watcher.seen().truncated && !said {
+            self.report.push(watch_limit());
+            self.say(
+                "warning",
+                format!(
+                    "more than {} files under the project and its path dependencies: only the \
+                     first are watched",
+                    watch::MAX_FILES
+                ),
+                json!({}),
+            );
+        }
+    }
+
+    /// Has the watcher follow the packages of the last build, when they are
+    /// not those of the build before it. This comes after the build, from
+    /// cargo's own messages: it costs a save nothing, and nothing has to be
+    /// asked of cargo first. A file saved in a new directory while the build
+    /// ran is a change ([`Watcher::set_roots`]): true when there is one.
+    fn watch_packages(&mut self, watcher: &mut Watcher) -> bool {
+        if !std::mem::take(&mut self.local_changed) {
+            return false;
+        }
+        let mut roots = watch::roots(&self.project.root, &self.local);
+        if self.build.state == "failed" {
+            // What was read before may be what broke the build, by being gone.
+            let had = watcher.roots().iter().filter(|r| !roots.contains(r));
+            let had: Vec<PathBuf> = had.cloned().collect();
+            roots.extend(had);
+        }
+        if roots == watcher.roots() {
+            return false;
+        }
+        let said = watcher.seen().truncated;
+        let newer = watcher.set_roots(roots, self.build_began);
+        self.say_of_watcher(watcher, said);
+        newer
+    }
+
+    /// The directories watched, as people read them: the project's whole
+    /// path, then the others as seen from it.
+    fn shown_roots(&self, roots: &[PathBuf]) -> Vec<String> {
+        roots
+            .iter()
+            .map(|r| {
+                if *r == self.project.root {
+                    r.display().to_string()
+                } else {
+                    watch::relative(&self.project.root, r)
+                }
+            })
+            .collect()
+    }
+
+    /// Says which directories are watched since the last build, and which
+    /// no longer are.
+    fn say_new_roots(&self, had: &[PathBuf], has: &[PathBuf]) {
+        let only = |a: &[PathBuf], b: &[PathBuf]| -> Vec<PathBuf> {
+            a.iter().filter(|r| !b.contains(r)).cloned().collect()
+        };
+        for (word, roots) in [
+            ("watching", only(has, had)),
+            ("no longer watching", only(had, has)),
+        ] {
+            if !roots.is_empty() {
+                self.say(
+                    "note",
+                    format!("{word} {}", self.shown_roots(&roots).join(", ")),
+                    json!({"roots": has.iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
+                );
+            }
+        }
+    }
+
+    /// Keeps the packages that cargo named in a build ([`build::Outcome`]).
+    /// After a build that failed they may not be all of them: those of the
+    /// last build stay. Cargo names none when it cannot read a manifest, and
+    /// the package whose fix would mend that may be a new one: then what the
+    /// manifests name by path is added.
+    fn note_packages(&mut self, outcome: &mut build::Outcome) {
+        let mut local = std::mem::take(&mut outcome.local);
+        if !outcome.ok {
+            if local.is_empty() {
+                let from = [self.project.root.clone(), self.package_dir.clone()];
+                local = project::declared_packages(from);
+            }
+            local.extend(self.local.iter().cloned());
+        }
+        // As the watcher names the files in them.
+        let local = local.iter().map(|p| watch::resolved(p)).collect();
+        if local != self.local {
+            self.local = local;
+            self.local_changed = true;
+        }
+    }
+
+    /// Whether a changed file can matter to the service only through its
+    /// build ([`watch::build_only`]), by its place in its own package: a
+    /// path dependency's tests and documentation are like the project's.
+    fn build_only(&self, path: &Path) -> bool {
+        let packages = self.local.iter().chain(std::iter::once(&self.project.root));
+        // Outside of all of them there is the Cargo.toml of a dependency's
+        // workspace ([`watch::roots`]).
+        let package = watch::deepest(packages, path)
+            .map(PathBuf::as_path)
+            .or(path.parent());
+        package.is_some_and(|dir| watch::build_only(dir, path))
+    }
+
     /// Builds or restarts for what changed, as the change asks.
     fn changed(&mut self, changes: watch::Changes, before: &'static str, watcher: &mut Watcher) {
         let changed_at = changes.seen_at;
@@ -1084,12 +1267,7 @@ impl Dev {
         let shown: Vec<String> = changed
             .iter()
             .take(3)
-            .map(|p| {
-                p.strip_prefix(&self.project.root)
-                    .unwrap_or(p)
-                    .display()
-                    .to_string()
-            })
+            .map(|p| watch::relative(&self.project.root, p))
             .collect();
         let more = changed.len().saturating_sub(3);
         self.say(
@@ -1105,6 +1283,8 @@ impl Dev {
             ),
             json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
         );
+        // It may name another workspace to read settings from.
+        self.local_changed |= changed.iter().any(|p| p.ends_with("Cargo.toml"));
         match watch::classify(&changed) {
             // Without a binary of the code as it is (the last build
             // failed), a change to .env builds: the binary before the
@@ -1202,24 +1382,32 @@ impl Dev {
     fn start_stopped_databases(&mut self) {
         let root = self.project.root.clone();
         let stopped = crate::procs::stopped_by_dev(&root);
-        let names: Vec<String> = crate::procs::list(&root)
-            .into_iter()
-            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
-            .map(|e| e.name)
-            .collect();
-        if names.is_empty() {
-            return;
+        let packages = self.project.package_dirs();
+        let mut members: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        for e in crate::procs::list(&root) {
+            if e.kind == "db" && e.is_safe() && stopped.contains(&e.name) {
+                if let Some(dir) = e.folder(&root, &packages) {
+                    members.entry(dir).or_default().push(e.name);
+                }
+            }
         }
+        for (dir, names) in members {
+            self.start_databases_of(&dir, &names);
+        }
+    }
+
+    /// `giong db up` in `dir`, the package the containers `names` are for.
+    fn start_databases_of(&mut self, dir: &Path, names: &[String]) {
         let shown = names.join(", ");
         self.say(
             "note",
             format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
             json!({"containers": names}),
         );
-        let ran = std::env::current_exe().and_then(|exe| {
+        let ran = crate::project::this_giong().and_then(|exe| {
             Process::new(exe)
                 .args(["db", "up", "--json"])
-                .current_dir(&root)
+                .current_dir(dir)
                 .env_remove(devctl::BACKGROUND_VAR)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -1420,16 +1608,17 @@ impl Dev {
             self.write_state();
         }
         let took = changed_at.elapsed();
-        let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
+        let addrs = texts(&self.listen);
+        let on = texts(&self.addresses);
         self.say(
             "ready",
             format!(
                 "ready in {:.1} s{}{}",
                 took.as_secs_f64(),
-                if addrs.is_empty() {
+                if on.is_empty() {
                     String::new()
                 } else {
-                    format!(", on http://{}", addrs.join(", http://"))
+                    format!(", on http://{}", on.join(", http://"))
                 },
                 if kept {
                     " (the build that served is kept)"
@@ -1438,7 +1627,7 @@ impl Dev {
                 }
             ),
             json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs,
-                   "restarts": self.restarts, "kept": kept}),
+                   "addresses": on, "restarts": self.restarts, "kept": kept}),
         );
     }
 
@@ -1446,19 +1635,19 @@ impl Dev {
     /// service cannot read while it runs ([`watch::build_only`]) and the
     /// binary cargo just made has the same bytes as the one it runs: a
     /// restart would start the same program with the same environment. In
-    /// any doubt (no fingerprint, a file it cannot read) it restarts.
+    /// any doubt (no fingerprint, a file it cannot read) it restarts, and
+    /// when `.env.example` now names another address.
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
-        let serving = current.fingerprint?;
-        if changed.is_empty()
-            || !changed
-                .iter()
-                .all(|p| watch::build_only(&self.project.root, p))
-        {
+        let serving = current.fingerprint.as_ref()?;
+        if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
             return None;
         }
-        let built = fingerprint(self.exe.as_deref()?)?;
-        (built == serving).then_some(current.pid)
+        if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
+            return None;
+        }
+        let mut built = File::open(self.exe.as_deref()?).ok()?;
+        serving.is_of(&mut built).then_some(current.pid)
     }
 
     /// `--once`: the service runs until it exits.
@@ -1507,6 +1696,11 @@ impl Dev {
             w.building();
         }
         self.write_state();
+        // The time of the file just written is the file system's own clock,
+        // which runs a few milliseconds behind the system's.
+        self.build_began = fs::metadata(state::dir(&self.project.root).join("dev.json"))
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
         self.fill_from_store();
@@ -1542,19 +1736,37 @@ impl Dev {
             }
         }
         let root = &self.project.root;
+        let env = if self.release {
+            None
+        } else {
+            build::incremental_in_ci(root, build::FOR_DEV)
+        };
+        let env = env.as_slice();
         let ran = match watcher {
-            None => build::run(root, "build", &cargo_args).map(Some),
+            None => {
+                let began = Instant::now();
+                let mut told = 0;
+                let mut tell = |compiled: usize| {
+                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                        self.say("building", message, json!({"compiled": compiled}));
+                    }
+                };
+                build::run_for_service(root, "build", &cargo_args, env, &mut tell).map(Some)
+            }
             Some(w) => {
-                let ran =
-                    build::run_unless(root, "build", &cargo_args, &mut || w.saved_since(false));
-                match ran {
+                let mut saved = || w.saved_since(false);
+                match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
                     Ok(Some(_)) if w.saved_since(true) => Ok(None),
                     ran => ran,
                 }
             }
         };
         let outcome = match ran {
-            Ok(Some(o)) => o,
+            Ok(Some(mut o)) => {
+                self.note_packages(&mut o);
+                self.cargo_leaving = o.leaving.take();
+                o
+            }
             Ok(None) => return Built::GivenUp,
             Err(f) => {
                 self.build.state = "failed";
@@ -1681,8 +1893,11 @@ impl Dev {
         let Some(exe) = self.exe.clone() else {
             return;
         };
+        let mut stopped_first = match self.follow_address() {
+            Ok(stopped) => stopped,
+            Err(f) => return self.cannot_start(f, None),
+        };
         let shared = self.shares_sockets();
-        let mut stopped_first = None;
         if !shared {
             if let Some(old) = self.current.take() {
                 stopped_first = Some(old.pid);
@@ -1690,21 +1905,9 @@ impl Dev {
             }
             self.wait_for_stopped();
         }
-        // The sockets were closed when nothing could serve: bound again,
-        // unless they could not be.
         #[cfg(unix)]
-        if shared && self.listeners.is_empty() {
-            self.listeners = std::mem::take(&mut self.closing);
-        }
-        #[cfg(unix)]
-        if shared && self.listeners.is_empty() {
-            if let Err(f) = self.bind_sockets() {
-                let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
-                self.report.push(finding.clone());
-                let fields = json!({"finding": finding.to_json()});
-                self.fail("start_failed", "start", finding, fields, None);
-                return;
-            }
+        if let Err(f) = self.bind() {
+            return self.cannot_start(f, stopped_first);
         }
         let again = self.starts > 0;
         self.starting = true;
@@ -1744,6 +1947,15 @@ impl Dev {
                 self.fail("start_failed", "start", finding, fields, stopped_first);
             }
         }
+    }
+
+    /// A start that failed before the service was started: `LISTEN` is no
+    /// address, or it cannot be bound. The next save tries again.
+    fn cannot_start(&mut self, f: Failure, stopped: Option<u32>) {
+        let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
+        self.report.push(finding.clone());
+        let fields = json!({"finding": finding.to_json()});
+        self.fail("start_failed", "start", finding, fields, stopped);
     }
 
     /// The change did not serve, or the service stopped: the build that
@@ -1901,9 +2113,7 @@ impl Dev {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // .env, read again at each start: a change to it alone restarts.
-        let env_file = dotenv::read(&self.project.root.join(".env"))
-            .map(|(v, _)| v)
-            .unwrap_or_default();
+        let env_file = dotenv::of_service(&self.settings, ".env");
         let set =
             |key: &str| std::env::var_os(key).is_some() || env_file.iter().any(|v| v.key == key);
         for v in &env_file {
@@ -1916,14 +2126,18 @@ impl Dev {
         } else if !self.prod_like && !set("WORKERS") {
             cmd.env("WORKERS", "2");
         }
+        self.given_workers = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "WORKERS")
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            .or_else(|| std::env::var("WORKERS").ok());
         if !set("RUST_BACKTRACE") {
             cmd.env("RUST_BACKTRACE", "1");
         }
         // The addresses giong dev listens on, which may differ from .env's
         // (--listen, or loopback for 0.0.0.0): the service must bind these.
         if !self.addresses.is_empty() {
-            let text: Vec<String> = self.addresses.iter().map(|a| a.to_string()).collect();
-            cmd.env("LISTEN", text.join(","));
+            cmd.env("LISTEN", texts(&self.addresses).join(","));
         }
         let mcp_on = !set("GIONG_MCP");
         if mcp_on {
@@ -2245,16 +2459,29 @@ impl Dev {
             let root = self.project.root.clone();
             let pid = service.pid;
             let echo = !self.json;
+            let mut shown = Echo::new(&root, &service.mcp);
             let main_panicked = Arc::clone(&service.main_panicked);
             let spoke = Arc::clone(&service.spoke);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
                 let mut scan = PanicScan::default();
+                let print = |bytes: &[u8]| {
+                    let _ = if is_err {
+                        std::io::stderr().lock().write_all(bytes)
+                    } else {
+                        std::io::stdout().lock().write_all(bytes)
+                    };
+                };
                 loop {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            if echo {
+                                print(&shown.rest());
+                            }
+                            break;
+                        }
                         Ok(_) => {}
                     }
                     if !line.ends_with(b"\n") {
@@ -2265,13 +2492,13 @@ impl Dev {
                         f.write_line(&line);
                     }
                     if echo {
-                        let _ = if is_err {
-                            std::io::stderr().lock().write_all(&line)
-                        } else {
-                            std::io::stdout().lock().write_all(&line)
-                        };
+                        print(&shown.line(&line));
                     }
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    // Not one of the service's last words either.
+                    if shown.is_own(&text) {
+                        continue;
+                    }
                     // `thread 'main' panicked at`, or `thread 'main' (id)
                     // panicked at` from newer Rust.
                     if text.starts_with("thread 'main' ") && text.contains(" panicked at ") {
@@ -2508,18 +2735,43 @@ impl Dev {
             };
             let fix =
                 server_fix(&format!("{}: {}", e.code(), e.message)).unwrap_or_else(|| e.fix());
-            return place(Finding::new(e.code(), Severity::Error, title))
+            let finding = Finding::new(e.code(), Severity::Error, title)
                 .detail(tail)
                 .fix(fix);
+            return match e.place().filter(|_| panic.is_none()) {
+                Some((file, line)) => finding.at(self.path_from_root(file), line, 1),
+                None => place(finding),
+            };
         }
-        let fix = exit_fix(&tail, &self.log_path);
-        let title = match &panic {
-            Some(p) => format!("the service panicked: {}", p.message),
-            None => format!("the service stopped {how}"),
+        let said = why::said_as_it_failed(&lines, &self.bin, status.and_then(|s| s.code()))
+            .filter(|_| self.starting);
+        let title = match (&panic, &said) {
+            (Some(p), _) => format!("the service panicked: {}", p.message),
+            (None, Some(said)) => {
+                let said = why::clip(said, why::MESSAGE);
+                format!("the service stopped {how}: {said}")
+            }
+            (None, None) => format!("the service stopped {how}"),
         };
+        // A variable is named by the message that ended the service, not by
+        // any line before it.
+        let cause = panic.as_ref().map(|p| p.message.clone()).or(said);
+        let fix = exit_fix(&tail, cause.as_deref(), &self.log_path);
         place(Finding::new(Code::SERVICE_EXITED, Severity::Error, title))
             .detail(tail)
             .fix(fix)
+    }
+
+    /// A file that the service names from its own package, as other places
+    /// are given: relative to the root of the workspace. One that is not in
+    /// the package stays as the service said it.
+    fn path_from_root(&self, file: String) -> String {
+        let path = self.package_dir.join(&file);
+        if !path.is_file() {
+            return file;
+        }
+        let shown = path.strip_prefix(&self.project.root).unwrap_or(&path);
+        shown.display().to_string()
     }
 
     fn build_json(&self) -> Value {
@@ -2592,8 +2844,15 @@ impl Dev {
                 .filter(|s| !s.mcp.as_os_str().is_empty())
                 .map(|s| s.mcp.display().to_string()),
             "mcp_token": Value::Null,
-            "listen": self.listen.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            "addresses": self.addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "listen": texts(&self.listen),
+            "addresses": texts(&self.addresses),
+            // What it was asked to serve, for a second `giong dev
+            // --background` that asks for something else.
+            "package": self.package,
+            "bin": self.bin,
+            "release": self.release,
+            "workers": self.given_workers,
+            "asked": {"args": self.service_args, "prod_like": self.prod_like, "lan": self.lan},
             "background": self.background,
             "log": self.log_path.display().to_string(),
             "restarts": self.restarts,
@@ -2734,7 +2993,15 @@ impl Dev {
         let json = self.json;
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
+        let leaving = self.cargo_leaving.take();
         let handle = std::thread::spawn(move || {
+            // The pass gives up when it finds cargo's lock taken.
+            while leaving.as_ref().is_some_and(|cargo| !cargo.is_finished()) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             store_pass(&profile, &build_dir, &root, json, &stop);
         });
         self.store_pass = Some((handle, cancel));
@@ -2823,51 +3090,80 @@ fn running_binary(service: &Service) -> PathBuf {
     }
 }
 
-/// What a file holds, in brief: its length and two 64-bit hashes of its
-/// bytes. Not for an adversary, only to tell whether cargo wrote the same
-/// binary again (a debug build is tens of MB: this reads it at memory
-/// speed, where SHA-256 would take a tenth of a second).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a file holds, in brief: its length and two 64-bit hashes of each
+/// [`PART`] of its bytes. Not for an adversary, only to tell whether cargo
+/// wrote the same binary again (a debug build is tens of MB: this reads it at
+/// memory speed, where SHA-256 would take a tenth of a second).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprint {
     len: u64,
-    a: u64,
-    b: u64,
+    parts: Vec<(u64, u64)>,
+}
+
+/// How much of a file one entry of a [`Fingerprint`] stands for.
+const PART: usize = 64 << 10;
+
+impl Fingerprint {
+    /// Whether `file` holds the same bytes. It is read up to the first part
+    /// that differs, since a save waits for the answer: the linker writes an
+    /// ID made of the whole program near the start of the file, so another
+    /// program is told by its first part, and only the same one is read to
+    /// its end.
+    fn is_of(&self, file: &mut impl Read) -> bool {
+        let mut buf = vec![0u8; PART];
+        let mut len = 0;
+        for part in &self.parts {
+            match next_part(file, &mut buf) {
+                Ok((n, hashes)) if hashes == *part => len += n as u64,
+                _ => return false,
+            }
+        }
+        len == self.len
+    }
 }
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 1 << 20];
-    let (mut a, mut b, mut len) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64, 0u64);
+    let mut buf = vec![0u8; PART];
+    let (mut len, mut parts) = (0, Vec::new());
     loop {
-        // Fill the buffer, so that words never straddle two reads.
-        let mut filled = 0;
-        while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        let data = &buf[..filled];
-        let mut words = data.chunks_exact(8);
-        for w in &mut words {
-            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
-            b = (b ^ w.rotate_left(32))
-                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-                .rotate_left(31);
-        }
-        for (i, byte) in words.remainder().iter().enumerate() {
-            a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        }
-        len += filled as u64;
-        if filled < buf.len() {
-            break;
+        let (n, hashes) = next_part(&mut f, &mut buf).ok()?;
+        len += n as u64;
+        parts.push(hashes);
+        // The last part is the first that is not full, if only by being empty.
+        if n < buf.len() {
+            return Some(Fingerprint { len, parts });
         }
     }
-    Some(Fingerprint { len, a, b })
+}
+
+/// The length and the hashes of the next part of `file`, as long as `buf`
+/// unless the file ends in it.
+fn next_part(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<(usize, (u64, u64))> {
+    // Fill the buffer, so that words never straddle two reads.
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut a, mut b) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64);
+    let mut words = buf[..filled].chunks_exact(8);
+    for w in &mut words {
+        let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        b = (b ^ w.rotate_left(32))
+            .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            .rotate_left(31);
+    }
+    for (i, byte) in words.remainder().iter().enumerate() {
+        a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    }
+    Ok((filled, (a, b)))
 }
 
 /// Removes the copies [`runnable`] made of `exe` (Windows): one whose
@@ -2957,6 +3253,36 @@ fn start_failed(what: String) -> Finding {
         .fix("check that the binary was built and can run on this machine")
 }
 
+/// When a build that may compile dependencies first says that it still runs,
+/// and how often from then on.
+const TELL_AFTER: Duration = Duration::from_secs(4);
+const TELL_EVERY: Duration = Duration::from_secs(10);
+
+/// What to say of a build that has run for `elapsed`, when it is time to say
+/// something again: the first build of a project takes a minute or more, and
+/// without a word it looks as if nothing happened. `told` counts what was said.
+fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<String> {
+    let first = *told == 0;
+    if elapsed < TELL_AFTER + TELL_EVERY * *told {
+        return None;
+    }
+    // One line, however late it is asked.
+    *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
+    let crates = match compiled {
+        0 => "no crate compiled yet".to_string(),
+        1 => "1 crate compiled so far".to_string(),
+        n => format!("{n} crates compiled so far"),
+    };
+    Some(if first {
+        format!(
+            "still building: the dependencies are compiled once, later builds take only what \
+             changed ({crates})"
+        )
+    } else {
+        format!("still building after {} s ({crates})", elapsed.as_secs())
+    })
+}
+
 /// A service that returned from `main` (status 0) while giong dev watched.
 fn exited_by_itself(service: &Service) -> Finding {
     Finding::new(
@@ -2971,17 +3297,29 @@ fn exited_by_itself(service: &Service) -> Finding {
     )
 }
 
-/// What to do about a service that stopped, from its last lines: a missing
-/// database URL or a database that does not answer is fixed by `giong db
-/// up`, not by a change to the code.
-fn exit_fix(tail: &str, log: &Path) -> String {
-    server_fix(tail).unwrap_or_else(|| {
-        format!(
+/// What to do about a service that stopped, from its last lines and from
+/// `cause`, the message that ended it: a missing database URL or a database
+/// that does not answer is fixed by `giong db up`, and a variable that is not
+/// set in `.env`, neither by a change to the code.
+fn exit_fix(tail: &str, cause: Option<&str>, log: &Path) -> String {
+    if let Some(fix) = server_fix(tail) {
+        return fix;
+    }
+    match cause.and_then(why::variable_named) {
+        Some((name, true)) => format!(
+            "set {name} in .env, and name it in .env.example for whoever runs this next: giong \
+             dev starts the service again when .env changes"
+        ),
+        Some((name, false)) => format!(
+            "correct {name} in .env, or where giong env says it comes from: giong dev starts the \
+             service again when .env changes"
+        ),
+        None => format!(
             "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
              and line. Fix the code and save: giong dev builds and starts it again",
             log.display()
-        )
-    })
+        ),
+    }
 }
 
 /// The fix for a service that stopped for want of its database, when `text`
@@ -3192,9 +3530,7 @@ fn panic_message(lines: &[String]) -> Option<(String, &str)> {
             .iter()
             .map(|l| l.trim())
             .take_while(|l| {
-                !l.starts_with("note: ")
-                    && !l.starts_with("stack backtrace:")
-                    && !l.starts_with("thread ")
+                !l.starts_with("note: ") && !is_backtrace(l) && !l.starts_with("thread ")
             })
             .find(|l| !l.is_empty())?;
         Some((message.to_string(), place))
@@ -3449,19 +3785,32 @@ impl PanicScan {
     }
 }
 
+/// Whether a line of a backtrace names a frame (`  12: api::main`).
+pub(crate) fn is_frame(line: &str) -> bool {
+    line.trim_start()
+        .split_once(": ")
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where the frame of the line before is (`at ./src/main.rs:78:38`).
+pub(crate) fn frame_at(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("at ")
+}
+
+/// Whether a backtrace follows `line`: a panic writes it so, and anyhow with a
+/// capital letter, below its error and the causes.
+pub(crate) fn is_backtrace(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("stack backtrace:")
+}
+
 /// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
 /// cut to the frames of the project's own code: those whose file is
 /// relative (`at ./src/main.rs:78:38`) or under `root`. The standard
 /// library's and the dependencies' frames, often a hundred lines a panic,
 /// are counted in the backtrace's first line instead; `.giong/dev.log`
-/// keeps them all.
+/// keeps them all. The access log comes through a pipe of its own, so lines
+/// of it can be between two frames: they follow the backtrace.
 pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<String> {
-    let frame = |l: &str| {
-        let t = l.trim_start();
-        t.split_once(": ")
-            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let location = |l: &str| l.trim_start().strip_prefix("at ").map(str::to_string);
     let own = |path: &str| {
         !path.starts_with('/')
             && !path.starts_with('\\')
@@ -3471,29 +3820,42 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].trim() != "stack backtrace:" {
+        if !is_backtrace(&lines[i]) {
             out.push(lines[i].clone());
             i += 1;
             continue;
         }
+        // Each frame with its place, which is on the line after it.
+        let mut frames: Vec<(&String, Option<&String>)> = Vec::new();
+        let mut between = Vec::new();
+        let mut j = i + 1;
+        loop {
+            let logged = lines[j..].iter().take_while(|l| l.starts_with('{')).count();
+            let Some(l) = lines.get(j + logged) else {
+                break;
+            };
+            let ends = l.trim_start().starts_with("note: Some details are omitted");
+            match frames.last_mut() {
+                _ if ends => {}
+                _ if is_frame(l) => frames.push((l, None)),
+                Some((_, at @ None)) if frame_at(l).is_some() => *at = Some(l),
+                _ => break,
+            }
+            between.extend_from_slice(&lines[j..j + logged]);
+            j += logged + 1;
+            if ends {
+                break;
+            }
+        }
         let mut kept = Vec::new();
         let mut left_out = 0;
-        let mut j = i + 1;
-        while j < lines.len() && frame(&lines[j]) {
-            let at = lines.get(j + 1).and_then(|l| location(l));
-            if at.as_deref().is_some_and(own) {
-                kept.push(lines[j].clone());
-                kept.push(lines[j + 1].clone());
-            } else {
-                left_out += 1;
+        for (frame, at) in frames {
+            match at {
+                Some(at) if frame_at(at).is_some_and(own) => {
+                    kept.extend([frame.clone(), at.clone()]);
+                }
+                _ => left_out += 1,
             }
-            j += if at.is_some() { 2 } else { 1 };
-        }
-        if lines
-            .get(j)
-            .is_some_and(|l| l.trim_start().starts_with("note: Some details are omitted"))
-        {
-            j += 1;
         }
         out.push(if left_out == 0 {
             lines[i].clone()
@@ -3504,6 +3866,7 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
             )
         });
         out.extend(kept);
+        out.extend(between);
         i = j;
     }
     out
@@ -3732,13 +4095,42 @@ fn start_as(pid: u64, when: &str) -> Option<String> {
 /// start time alone could aim `giong dev stop` at another program). Never
 /// pid 0 or 1.
 pub(crate) fn is_runner(pid: Option<u64>, when: &Value) -> bool {
-    let own = std::env::current_exe()
+    let own = crate::project::this_giong()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     pid.is_some_and(|p| p > 1)
         && is_process(pid, when)
         && own.is_some()
         && program_name(pid.unwrap_or(0)) == own
+}
+
+/// The giong dev that `state`, the `dev.json` of `root`, tells of when it runs
+/// as another user, which users who share a project can meet: the system does
+/// not say which program that is, so it is none for [`is_runner`], and its
+/// files are not those of a runner that was killed.
+pub(crate) fn anothers_runner(root: &Path, state: &Value) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pid = state["pid"].as_u64()?;
+        let file = fs::symlink_metadata(state::dir(root).join("dev.json")).ok()?;
+        // macOS does not say either when it started.
+        let same = cfg!(target_os = "macos") || is_process(Some(pid), &state["pid_started"]);
+        let runs = u32::try_from(pid).is_ok_and(crate::unixproc::is_anothers);
+        (file.uid() != crate::unixproc::user() && same && runs).then_some(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, state);
+        None
+    }
+}
+
+/// Whether the giong dev that `state`, the `dev.json` of `root`, tells of runs,
+/// whoever started it.
+pub(crate) fn runs_here(root: &Path, state: &Value) -> bool {
+    is_runner(state["pid"].as_u64(), &state["pid_started"])
+        || anothers_runner(root, state).is_some()
 }
 
 /// Whether `pid` is the service of the runner `runner`: the start time
@@ -3897,7 +4289,9 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
         return Ok(Vec::new());
     };
     if let Some(pid) = v["pid"].as_u64() {
-        if is_runner(Some(pid), &v["pid_started"]) {
+        let root = state_dir.parent().unwrap_or(state_dir);
+        let other = anothers_runner(root, &v).is_some();
+        if other || is_runner(Some(pid), &v["pid_started"]) {
             let urls: Vec<String> = v["addresses"]
                 .as_array()
                 .into_iter()
@@ -3907,7 +4301,8 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
             return Err(Failure::new(
                 Code::DEV_RUNNING,
                 format!(
-                    "giong dev already serves this project (pid {pid}{})",
+                    "giong dev already serves this project (pid {pid}{}{})",
+                    if other { ", of another user" } else { "" },
                     if urls.is_empty() {
                         String::new()
                     } else {
@@ -3924,10 +4319,13 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
     Ok(left_over)
 }
 
-/// The package and binary to run: `--bin`, else the package of the current
-/// directory (or the only one with a binary), its `default-run` or its only
-/// binary.
-fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String), Failure> {
+/// The package and binary to run, and the package's directory: `--bin`, else
+/// the package of the current directory (or the only one with a binary), its
+/// `default-run` or its only binary.
+pub(crate) fn pick_binary(
+    project: &Project,
+    bin: Option<&str>,
+) -> Result<(String, String, PathBuf), Failure> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| project.root.clone());
     let mut candidates: Vec<(String, String, Option<String>, PathBuf)> = Vec::new();
     for p in project.packages() {
@@ -3961,7 +4359,7 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
         return candidates
             .iter()
             .find(|c| c.1 == bin)
-            .map(|c| (c.0.clone(), c.1.clone()))
+            .map(|c| (c.0.clone(), c.1.clone(), c.3.clone()))
             .ok_or_else(|| {
                 Failure::new(
                     Code::USAGE,
@@ -3996,11 +4394,11 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
     }
     if packages.len() == 1 {
         if pool.len() == 1 {
-            return Ok((pool[0].0.clone(), pool[0].1.clone()));
+            return Ok((pool[0].0.clone(), pool[0].1.clone(), pool[0].3.clone()));
         }
         if let Some(d) = &pool[0].2 {
             if let Some(c) = pool.iter().find(|c| &c.1 == d) {
-                return Ok((c.0.clone(), c.1.clone()));
+                return Ok((c.0.clone(), c.1.clone(), c.3.clone()));
             }
         }
     }
@@ -4012,6 +4410,67 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
             names(&pool)
         ),
     ))
+}
+
+/// Where the service listens, and what there is to say about it.
+struct Address {
+    /// Empty: no `LISTEN` anywhere, the service's own choice.
+    listen: Vec<SocketAddr>,
+    /// `.env.example` named it, or names one that cannot be used.
+    note: Option<String>,
+    /// The addresses that other machines could reach
+    /// ([`loopback_unless_lan`]).
+    network: Vec<Finding>,
+}
+
+/// The addresses of the service: `--listen`, else `LISTEN` in the
+/// environment, in the `.env` of `settings`, or in their `.env.example`. A
+/// project fresh from `giong new` has .env.example and no .env: its LISTEN
+/// is the address the service binds by default, and knowing it lets giong
+/// dev hand the socket down. Not with `--once`, for a program that may never
+/// listen.
+fn address(
+    flag: Option<&str>,
+    lan: bool,
+    once: bool,
+    settings: &[PathBuf],
+) -> Result<Address, Failure> {
+    let mut listen = listen_addresses(flag, &dotenv::of_service(settings, ".env"))?;
+    let mut note = None;
+    if listen.is_empty() && !once {
+        match example_listen(&dotenv::of_service(settings, ".env.example")) {
+            Ok(addrs) if !addrs.is_empty() => {
+                note = Some(format!(
+                    "no LISTEN in --listen, the environment or .env: serving on \
+                     .env.example's, {}",
+                    shown(&addrs)
+                ));
+                listen = addrs;
+            }
+            Ok(_) => {}
+            Err(f) => note = Some(format!("{} (ignored)", f.what)),
+        }
+    }
+    let (listen, network) = loopback_unless_lan(listen, lan);
+    Ok(Address {
+        listen,
+        note,
+        network,
+    })
+}
+
+/// The addresses a `giong dev --listen <flag>` serves on.
+pub(crate) fn listen_by_flag(flag: &str, lan: bool) -> Result<Vec<String>, Failure> {
+    let listen = listen_addresses(Some(flag), &[])?;
+    Ok(texts(&loopback_unless_lan(listen, lan).0))
+}
+
+fn texts(addrs: &[SocketAddr]) -> Vec<String> {
+    addrs.iter().map(|a| a.to_string()).collect()
+}
+
+fn shown(addrs: &[SocketAddr]) -> String {
+    texts(addrs).join(", ")
 }
 
 /// `--listen`, else `LISTEN` from the environment, else from `.env`.
@@ -4040,6 +4499,33 @@ fn example_listen(example: &[dotenv::Var]) -> Result<Vec<SocketAddr>, Failure> {
     }
 }
 
+/// What to write instead of `text`, which is no address: with the port it
+/// names, so that it can be copied.
+fn listen_fix(text: &str) -> String {
+    let (host, port) = match text.rsplit_once(':') {
+        // `::1` is an address without a port.
+        Some((host, _)) if host.ends_with(':') => ("", ""),
+        Some((host, port)) => (host, port),
+        None => ("", text),
+    };
+    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => format!(
+            "write 127.0.0.1:{p}{}",
+            if host.is_empty() {
+                ", an address and a port"
+            } else {
+                " (a name such as localhost can mean 127.0.0.1 or ::1, so giong dev cannot tell \
+                 which socket the service binds)"
+            }
+        ),
+        Err(_) if digits => {
+            "a port is a number from 1 to 65535: write 127.0.0.1:8080, say".to_string()
+        }
+        _ => "write the address as numbers, with a port, such as 127.0.0.1:8080".to_string(),
+    }
+}
+
 /// Comma-separated addresses with a fixed port; `from` names where they
 /// came from, for the error.
 fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
@@ -4049,8 +4535,7 @@ fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
             Failure::new(
                 Code::HOST_NAME_BIND,
                 format!("{from} is {part:?}, which is not an IP address and port"),
-                "write the address as numbers, such as 127.0.0.1:8080 (localhost can mean \
-                 127.0.0.1 or ::1, so giong dev cannot tell which socket the service binds)",
+                listen_fix(part),
             )
         })?;
         if addr.port() == 0 {
@@ -4557,6 +5042,46 @@ mod tests {
         }
     }
 
+    /// In a workspace the member's `.env` wins over the root's, and any
+    /// `.env` over every `.env.example`. `--listen` wins over all: a change to
+    /// a file then moves nothing.
+    #[test]
+    fn a_members_address_wins_and_listen_wins_over_every_file() {
+        if std::env::var_os("LISTEN").is_some() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("giong-dev-address-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let member = root.join("crates/api");
+        fs::create_dir_all(&member).unwrap();
+        let settings = dotenv::folders(&root, &member);
+        let set = |file: &Path, listen: &str| {
+            fs::write(file, format!("LISTEN={listen}\n")).unwrap();
+        };
+        let at = |flag: Option<&str>, lan: bool, once: bool| {
+            let a = address(flag, lan, once, &settings).unwrap();
+            (shown(&a.listen), a.note.is_some(), a.network.len())
+        };
+        let is = |listen: &str, note: bool| (listen.to_string(), note, 0);
+        assert_eq!(at(None, false, false), is("", false));
+        set(&root.join(".env.example"), "127.0.0.1:1");
+        assert_eq!(at(None, false, false), is("127.0.0.1:1", true));
+        assert_eq!(at(None, false, true), is("", false), "--once");
+        set(&member.join(".env.example"), "127.0.0.1:2");
+        assert_eq!(at(None, false, false), is("127.0.0.1:2", true));
+        set(&root.join(".env"), "127.0.0.1:3");
+        assert_eq!(at(None, false, false), is("127.0.0.1:3", false));
+        set(&member.join(".env"), "0.0.0.0:4");
+        assert_eq!(at(None, false, false).0, "127.0.0.1:4");
+        assert_eq!(at(None, true, false).0, "0.0.0.0:4", "--lan");
+        let flag = Some("127.0.0.1:5");
+        assert_eq!(at(flag, false, false), is("127.0.0.1:5", false));
+        set(&member.join(".env"), "nowhere");
+        assert!(address(None, false, false, &settings).is_err());
+        assert_eq!(at(flag, false, false), is("127.0.0.1:5", false));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn only_copies_of_the_same_binary_are_removed() {
         assert!(is_copy_of("app", "app-1234-1.exe"));
@@ -4581,25 +5106,61 @@ mod tests {
         fs::write(&two, &bytes).unwrap();
         let fp = fingerprint(&one).unwrap();
         assert_eq!(fp.len, bytes.len() as u64);
-        assert_eq!(Some(fp), fingerprint(&two));
-        for at in [0, 9, 1 << 20, bytes.len() - 1] {
+        let same = |path: &Path| fp.is_of(&mut File::open(path).unwrap());
+        assert!(same(&two));
+        for at in [0, 9, PART, 1 << 20, bytes.len() - 1] {
             let mut changed = bytes.clone();
             changed[at] ^= 1;
             fs::write(&two, &changed).unwrap();
-            assert_ne!(Some(fp), fingerprint(&two), "byte {at}");
+            assert!(!same(&two), "byte {at}");
         }
         // Two words swapped, and one byte more.
         let mut swapped = bytes.clone();
         swapped.swap(0, 8);
         swapped.swap(1, 9);
         fs::write(&two, &swapped).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
         let mut longer = bytes.clone();
         longer.push(0);
         fs::write(&two, &longer).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
+        fs::write(&two, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!same(&two));
+        // A whole number of parts, and the same with more after it.
+        fs::write(&two, &bytes[..2 * PART]).unwrap();
+        let whole = fingerprint(&two).unwrap();
+        assert!(whole.is_of(&mut &bytes[..2 * PART]));
+        assert!(!whole.is_of(&mut &bytes[..2 * PART + 1]));
+        assert!(!whole.is_of(&mut &bytes[..PART]));
         assert_eq!(fingerprint(&dir.join("missing")), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every save waits for this before the new build starts.
+    #[test]
+    fn a_changed_binary_is_told_by_its_first_part_that_differs() {
+        struct Counted<'a>(&'a [u8], usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let bytes = vec![7u8; 10 * PART + 5];
+        let path = std::env::temp_dir().join(format!("giong-dev-part-{}", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let serving = fingerprint(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        // The linker's ID of the program, near the start of the file.
+        let mut changed = bytes.clone();
+        changed[700] ^= 1;
+        let mut file = Counted(&changed, 0);
+        assert!(!serving.is_of(&mut file));
+        assert_eq!(file.1, PART, "of {} bytes", bytes.len());
+        let mut file = Counted(&bytes, 0);
+        assert!(serving.is_of(&mut file));
+        assert_eq!(file.1, bytes.len());
     }
 
     fn lines(text: &str) -> Vec<String> {
@@ -4752,6 +5313,21 @@ mod tests {
         // Lines that only look like a backtrace's are kept.
         let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
         assert_eq!(trim_backtraces(&plain, None), plain);
+
+        // Requests answered meanwhile: one line after a frame, two after a
+        // place, one before the note, and one after it.
+        let mut mixed: Vec<String> = lines(text);
+        for (at, request) in [(15, "e"), (14, "d"), (10, "c"), (10, "b"), (4, "a")] {
+            mixed.insert(at, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        let mut want = out;
+        for (n, request) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            want.insert(7 + n, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        assert_eq!(
+            trim_backtraces(&mixed, Some(Path::new("/home/k/api"))),
+            want
+        );
     }
 
     #[test]
@@ -4790,20 +5366,76 @@ mod tests {
         let log = Path::new(".giong/dev.log");
         let fix = exit_fix(
             "pg1: GIONG-E3002: cannot connect to 127.0.0.1:5432: Connection refused (os error 111)",
+            None,
             log,
         );
         assert!(fix.contains("giong db up"), "{fix}");
         let fix = exit_fix(
             "pg1: DATABASE_URL is not set; give postgres://user:password@host/db",
+            Some("DATABASE_URL is not set; give postgres://user:password@host/db"),
             log,
         );
         assert!(
             fix.contains("giong db up") && fix.contains("DATABASE_URL"),
             "{fix}"
         );
-        let fix = exit_fix("thread 'main' panicked at src/main.rs:3:5:\nboom", log);
+        let tail = "thread 'main' panicked at src/main.rs:3:5:\nboom";
+        let fix = exit_fix(tail, Some("boom"), log);
         assert!(fix.contains("a panic names the file"), "{fix}");
         assert!(!fix.contains("giong db up"), "{fix}");
+    }
+
+    #[test]
+    fn a_service_without_a_setting_is_told_where_to_set_it() {
+        let log = Path::new(".giong/dev.log");
+        for (said, name, verb) in [
+            ("API_KEY is not set", "API_KEY", "set"),
+            ("API_KEY: NotPresent", "API_KEY", "set"),
+            ("WORKERS=\"two\" is not a number", "WORKERS", "correct"),
+        ] {
+            let fix = exit_fix(&format!("shop: {said}"), Some(said), log);
+            assert!(fix.starts_with(&format!("{verb} {name} in .env")), "{fix}");
+        }
+        // Not when only a line before the last one names a variable.
+        let fix = exit_fix("RUST_LOG is not set\nshop: no disk", Some("no disk"), log);
+        assert!(!fix.contains("RUST_LOG"), "{fix}");
+    }
+
+    #[test]
+    fn an_address_that_is_none_gets_one_to_copy() {
+        for (text, want) in [
+            (
+                "localhost:3000",
+                "write 127.0.0.1:3000 (a name such as localhost",
+            ),
+            ("3000", "write 127.0.0.1:3000, an address and a port"),
+            (":3000", "write 127.0.0.1:3000, an address and a port"),
+            ("127.0.0.1:99999", "a port is a number from 1 to 65535"),
+            ("127.0.0.1", "write the address as numbers, with a port"),
+            ("::1", "write the address as numbers, with a port"),
+        ] {
+            let failure = parse_listen(text, "LISTEN").unwrap_err();
+            assert!(failure.fix.starts_with(want), "{text}: {}", failure.fix);
+        }
+    }
+
+    #[test]
+    fn a_long_first_build_says_that_it_goes_on() {
+        let at = |s: u64, told: &mut u32, n: usize| still_building(Duration::from_secs(s), told, n);
+        let mut told = 0;
+        assert_eq!(at(3, &mut told, 2), None);
+        let first = at(4, &mut told, 7).unwrap();
+        assert!(first.contains("dependencies are compiled once"), "{first}");
+        assert!(first.contains("7 crates compiled so far"), "{first}");
+        assert_eq!(at(13, &mut told, 9), None);
+        let second = at(14, &mut told, 1).unwrap();
+        assert_eq!(
+            second,
+            "still building after 14 s (1 crate compiled so far)"
+        );
+        // A machine that slept for a minute says it once, not six times.
+        assert!(at(80, &mut told, 0).is_some());
+        assert_eq!(at(81, &mut told, 0), None);
     }
 
     #[test]

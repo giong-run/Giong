@@ -317,7 +317,7 @@ AGENTS = dict(
         ("cmd", "giong check"),
         ("err", "src/users.rs:145:5: warning GIONG-E5006: std::thread::sleep blocks the worker inside an async function"),
         ("out", "every other task on this worker waits until it returns"),
-        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it on a thread of its own; "
+        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it with giong::spawn_blocking(|| ...).await; "
                "this check reads the source, so ignore it if this code never runs on a worker"),
     ],
     # The warning giong-mcp's `overview` gives, from its README.
@@ -434,8 +434,8 @@ DEVKIT_BENCH = dict(
     tables=[
         dict(title="From a save to the new code",
              note=("A project straight from `giong new`, 21 saves on a loaded 4-vCPU VM with Linux 6.18. "
-                   "`giong dev` itself adds 47 ms to cargo's build. macOS and Windows look for changes "
-                   "every 250 ms instead of being told."),
+                   "`giong dev` itself adds 47 ms to cargo's build. macOS tells it of a save too (not measured "
+                   "here); on Windows it looks for changes every 50 to 250 ms."),
              head=["Median", "Fastest", "Slowest"],
              rows=[["608 ms", "385 ms", "1,261 ms"]],
              src="bench/results/dev-loop/README.md"),

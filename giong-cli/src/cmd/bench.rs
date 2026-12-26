@@ -26,7 +26,9 @@ use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::dotenv;
 use crate::loadgen::{self, Outcome, Plan, Request, MAX_CONNS};
-use crate::project::{cargo, cargo_missing, find_manifest_dir, first_error, Project};
+use crate::project::{
+    cargo, cargo_missing, find_manifest_dir, first_error, settings_folders, Project,
+};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::service::{Endpoint, Service};
 
@@ -368,31 +370,30 @@ fn log_tail(log: &Path) -> String {
     s
 }
 
-/// The environment the service gets: `.env` under the process environment,
-/// a free `LISTEN`, no giong-mcp, and `WORKERS` only from the process
+/// The environment the service gets: the `.env` files of `settings`
+/// ([`dotenv::folders`]) under the process environment, a free `LISTEN`, no giong-mcp, and `WORKERS` only from the process
 /// environment or `--workers`. Returns the variables and notes for the
 /// report.
 fn service_env(
-    root: &Path,
+    settings: &[PathBuf],
     workers: Option<&str>,
 ) -> (Vec<(String, String)>, Vec<&'static str>, Vec<String>) {
     let mut set = Vec::new();
     let mut notes = Vec::new();
-    if let Some((vars, _)) = crate::state::read_to_string(&root.join(".env"))
-        .ok()
-        .map(|t| dotenv::parse(&t))
-    {
-        for v in vars {
-            if v.key == "WORKERS" {
-                if std::env::var_os("WORKERS").is_none() && workers.is_none() {
-                    notes.push("WORKERS from .env is ignored: the service runs one worker per core (--workers N to choose)".to_string());
-                }
-                continue;
+    // Never read through a link, as a cloned repository may hold one.
+    let files = settings
+        .iter()
+        .filter_map(|folder| crate::state::read_to_string(&folder.join(".env")).ok())
+        .map(|text| dotenv::parse(&text).0);
+    for v in dotenv::merge(files) {
+        if v.key == "WORKERS" {
+            if std::env::var_os("WORKERS").is_none() && workers.is_none() {
+                notes.push("WORKERS from .env is ignored: the service runs one worker per core (--workers N to choose)".to_string());
             }
-            if std::env::var_os(&v.key).is_none() {
-                set.retain(|(k, _): &(String, String)| *k != v.key);
-                set.push((v.key, v.value));
-            }
+            continue;
+        }
+        if std::env::var_os(&v.key).is_none() {
+            set.push((v.key, v.value));
         }
     }
     if let Some(w) = workers {
@@ -695,6 +696,18 @@ struct Worktree {
     path: PathBuf,
 }
 
+impl Worktree {
+    /// Where the directory `dir` of the repository is in it.
+    fn at(&self, dir: &Path) -> PathBuf {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let rel = canon(dir)
+            .strip_prefix(canon(&self.repo))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        self.path.join(rel)
+    }
+}
+
 impl Drop for Worktree {
     fn drop(&mut self) {
         let path = self.path.display().to_string();
@@ -704,7 +717,7 @@ impl Drop for Worktree {
     }
 }
 
-fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, String), Failure> {
+fn against(cwd: &Path, reference: &str) -> Result<(Worktree, String, String), Failure> {
     let fail = |what: String, fix: &str| Failure::new(Code::BENCH_AGAINST, what, fix);
     let top = git(cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
         fail(
@@ -753,12 +766,6 @@ fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, St
         repo: top.clone(),
         path,
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let rel = canon(cwd)
-        .strip_prefix(canon(&top))
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let dir = wt.path.join(rel);
     let head = git(cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
     let dirty = !git(cwd, &["status", "--porcelain", "--untracked-files=no"])
         .unwrap_or_default()
@@ -769,7 +776,7 @@ fn against(cwd: &Path, reference: &str) -> Result<(Worktree, PathBuf, String, St
         format!("HEAD {}", &head[..head.len().min(10)])
     };
     let base = format!("{reference} {short}");
-    Ok((wt, dir, base, change))
+    Ok((wt, base, change))
 }
 
 /// A number taken from one round's outcome.
@@ -1161,8 +1168,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             "run giong bench inside the service's project, or give the URL of a running service",
         )
     })?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-    let project = Project::at(&cwd)?;
+    let project = Project::at(&root)?;
     // --path says that the service answers there, whatever it looks like.
     if args.value("path").is_none() {
         takes_http(&project)?;
@@ -1181,13 +1187,13 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
     let mut worktree = None;
     if let Some(reference) = reference {
-        let (wt, dir, base_label, change_label) = against(&cwd, reference)?;
+        let (wt, base_label, change_label) = against(&root, reference)?;
         progress(talk, &format!("building {base_label} (release)"));
         // Its own target directory: sharing the project's would let cargo
         // take one build's binary for the other's (same package, same
         // output file, newer than the sources). Kept between runs.
         let base_target = project.target_dir.join("giong-bench-base");
-        let base_bin = build(&dir, Some(&base_target), bin, json_out).map_err(|f| {
+        let base_bin = build(&wt.at(&root), Some(&base_target), bin, json_out).map_err(|f| {
             Failure::new(
                 Code::BENCH_AGAINST,
                 format!("{reference} does not build: {}", f.what),
@@ -1196,18 +1202,18 @@ fn run(args: &Args) -> Result<Report, Failure> {
         })?;
         let base_bin = keep(&base_bin, &root, "base")?;
         progress(talk, &format!("building {change_label} (release)"));
-        let change_bin = keep(&build(&cwd, None, bin, json_out)?, &root, "change")?;
+        let change_bin = keep(&build(&root, None, bin, json_out)?, &root, "change")?;
         builds.push(Build {
             role: "base",
             label: base_label,
             binary: base_bin,
-            dir: dir.clone(),
+            dir: wt.at(&project.root),
         });
         builds.push(Build {
             role: "change",
             label: change_label,
             binary: change_bin,
-            dir: cwd.clone(),
+            dir: project.root.clone(),
         });
         worktree = Some(wt);
         let same_bytes =
@@ -1217,7 +1223,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         }
     } else {
         progress(talk, "building the service (release)");
-        let b = keep(&build(&cwd, None, bin, json_out)?, &root, "service")?;
+        let b = keep(&build(&root, None, bin, json_out)?, &root, "service")?;
         let label = b
             .file_name()
             .unwrap_or_default()
@@ -1227,7 +1233,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             role: "service",
             label,
             binary: b,
-            dir: cwd.clone(),
+            dir: project.root.clone(),
         });
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -1235,7 +1241,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "the load generator shares this machine's {cores} cores with the service, so both builds pay for it alike; absolute numbers that matter come from two machines"
     ));
 
-    let env = service_env(&root, args.value("workers"));
+    let env = service_env(&settings_folders(&root), args.value("workers"));
     notes.extend(env.2.iter().cloned());
 
     // The first build, once it has answered a first request: the probe or the
@@ -1531,7 +1537,7 @@ fn other_paths(
     env.0
         .push(("GIONG_MCP".into(), format!("unix:{}", socket.display())));
     let routes = match start(build, &env, log, "reading the routes") {
-        Ok(_running) => routes(&socket),
+        Ok(_running) => routes(&socket, ROUTES_WAIT),
         Err(_) => Vec::new(),
     };
     let _ = std::fs::remove_file(&socket);
@@ -1550,13 +1556,13 @@ fn other_paths(
 
 /// The routes the service's giong-mcp lists, once it listens; none when the
 /// service has no giong-mcp or serves no giong-web app.
-fn routes(socket: &Path) -> Vec<super::routes::Route> {
+fn routes(socket: &Path, wait: Duration) -> Vec<super::routes::Route> {
     let service = Service {
         endpoint: Endpoint::Unix(socket.to_path_buf()),
         token: None,
         found_in: "giong bench".into(),
     };
-    let deadline = Instant::now() + ROUTES_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         match service
             .call("routes", json!({}))
@@ -1565,8 +1571,11 @@ fn routes(socket: &Path) -> Vec<super::routes::Route> {
             Ok(apps) if apps.iter().any(|(_, routes)| !routes.is_empty()) => {
                 return apps.into_iter().flat_map(|(_, routes)| routes).collect();
             }
-            // It answers, without a routes tool.
-            Err(f) if f.code != Code::MCP_UNREACHABLE => return Vec::new(),
+            // It answers, without a routes tool; not a service whose workers
+            // are still busy with their start.
+            Err(f) if !matches!(f.code, Code::MCP_UNREACHABLE | Code::WORKER_BLOCKED) => {
+                return Vec::new()
+            }
             _ if Instant::now() > deadline => return Vec::new(),
             _ => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -1975,6 +1984,34 @@ mod tests {
             None
         );
         assert_eq!(median(vec![3.0, 1.0, 2.0, 10.0]), 2.5);
+    }
+
+    /// Its giong-mcp answers before the workers do, which open their database
+    /// first: that is no service without a routes tool.
+    #[cfg(unix)]
+    #[test]
+    fn the_routes_are_asked_for_again_until_a_worker_answers() {
+        // /tmp, not $TMPDIR: a socket path holds at most 104 bytes on macOS.
+        let socket = PathBuf::from(format!("/tmp/gc-routes-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let silent = json!([{"worker": 0, "error": "no answer within 500 ms"}]);
+        let app = json!({"workers": [0], "routes": [
+            {"method": "GET", "pattern": "/items", "params": [], "added_at": "src/lib.rs:5:10"}
+        ]});
+        let service = crate::service::fake(
+            listener,
+            [
+                json!({"apps": [], "unanswered": silent}),
+                json!({"apps": [app], "unanswered": []}),
+            ],
+        );
+        // With a limit that only a hang reaches.
+        let found = routes(&socket, Duration::from_secs(60));
+        assert_eq!(found.len(), 1, "no second question");
+        assert_eq!(found[0].pattern, "/items");
+        assert_eq!(service.join().unwrap(), ["routes"; 2]);
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]

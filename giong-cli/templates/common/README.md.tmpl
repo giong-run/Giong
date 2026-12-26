@@ -62,12 +62,19 @@ From Rust, call it with the client `build.rs` generates (`GreeterClient`), as
 `tests/grpc.rs` does.
 {{/if}}
 
-{{#if dev_background}}
+{{#if dev_background & servers}}
 Without the `giong` command (in CI, say), `cargo test` works too: the tests read `.env`
 themselves.
-{{#else}}
+{{/if}}
+{{#if dev_background & !servers}}
+Without the `giong` command (in CI, say), `cargo test` works too.
+{{/if}}
+{{#if !dev_background & servers}}
 Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 (the tests read `.env` themselves).
+{{/if}}
+{{#if !dev_background & !servers}}
+Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`.
 {{/if}}
 
 | Path | Holds |
@@ -96,8 +103,13 @@ Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 | `src/main.rs` | starts one gRPC server per core |
 | `src/lib.rs` | the service: one method per rpc |
 {{/if}}
-{{#if worker}}
+{{#if worker & db}}
 | `src/main.rs` | reads the configuration, starts one worker per core |
+{{/if}}
+{{#if worker & !db}}
+| `src/main.rs` | reads the configuration, starts the worker that runs the job |
+{{/if}}
+{{#if worker}}
 | `src/lib.rs` | the jobs and the loop that runs them |
 {{/if}}
 {{#if sql}}
@@ -109,7 +121,11 @@ Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 ## Configuration
 
 Everything comes from the environment; `.env.example` lists the variables. In
+{{#if servers}}
 development `giong dev` and the tests read `.env`; in production nothing reads it.
+{{#else}}
+development `giong dev` and `giong test` read `.env`; in production nothing reads it.
+{{/if}}
 {{#if !worker}}
 Without `LISTEN` the service listens on `127.0.0.1` only; the Dockerfile sets
 `LISTEN=0.0.0.0:{{default_port}}`, and a deployment without Docker sets it too.

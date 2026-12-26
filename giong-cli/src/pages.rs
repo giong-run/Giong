@@ -5181,10 +5181,14 @@ Raised by the `giong` command (giong-cli): commands that work on a project (`dev
 
 There is no `Cargo.toml` in the current directory or any directory above it, so there is no project to work on.
 
+`giong dev` and its words also give it when cargo takes the directory for a part of a project whose `.giong` folder is another user's, as in `/tmp` when somebody left a `Cargo.toml` there. The files in `.giong` name the processes and the containers that `giong dev stop` stops, so giong takes them only from you, from root, or from the owner of the directory the command is said in. In the project's root itself it takes them from any user, unless everyone may write there: who may write in the root may change the project's build script too. This holds on Linux and macOS; on Windows giong does not look at the owner.
+
 ## How to fix it
 
 - Change to the project's directory and run the command again.
 - Start a project with `giong new <name>`.
+- When the message names another user's `.giong` and you share the project with that user: run the command in the project's root. If it fails there too, everyone may write in that directory: end that with `chmod o-w`, and share the project through a group.
+- When the message names another user's `.giong` and the project is not that user's: move it out of the directory the message names, or, when it is in a directory below that one, give its `Cargo.toml` a `[workspace]` table of its own.
 
 [All error codes](README.md)
 "#),
@@ -5246,7 +5250,7 @@ The word given to `giong explain` is not an error code, or no giong crate of thi
 
 - Copy the code from the start of the error message, such as `GIONG-E0102`.
 - A code from a newer giong needs a newer command: `giong upgrade --self`.
-- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number.
+- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number. Without rustc on the PATH it says so: <https://doc.rust-lang.org/error_codes/> has the same texts.
 
 [All error codes](README.md)
 "#),
@@ -5261,14 +5265,14 @@ The code calls something that blocks the thread (`std::fs`, `std::net`, `std::th
 ## How to fix it
 
 - Use the giong equivalent: `giong::fs`, `giong::net`, `giong::time::sleep`.
-- Run heavy computation or a blocking library on `std::thread::spawn` and await a `giong::sync::oneshot` for the result.
-- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, in a thread of its own), the finding does not apply.
+- Run a blocking library with `giong::spawn_blocking(f).await` and heavy computation with `giong::spawn_compute(f).await`: both run it on another thread and give its result back.
+- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, inside `spawn_blocking`), the finding does not apply.
 
 [All error codes](README.md)
 "#),
     (5007, r#"# GIONG-E5007: binding a host name
 
-Raised by the `giong` command (giong-cli): `giong check`. In JSON output: `"code": "GIONG-E5007"`.
+Raised by the `giong` command (giong-cli): `giong check`, and `giong dev` for `--listen` and `LISTEN`. In JSON output: `"code": "GIONG-E5007"`.
 
 ## What happened
 
@@ -5277,7 +5281,7 @@ A listener binds a host name such as `"localhost:8080"`. giong binds IP addresse
 ## How to fix it
 
 - Bind an IP address: `"127.0.0.1:8080"` for this machine only, `"0.0.0.0:8080"` for every interface.
-- `giong fix` makes the change for `localhost`.
+- `giong fix` makes the change for `localhost` in the code. In `.env`, write the address: `LISTEN=127.0.0.1:8080`.
 
 [All error codes](README.md)
 "#),
@@ -5442,6 +5446,7 @@ When what ended the service is an error of giong with a code of its own (`GIONG-
 ## How to fix it
 
 - Read the last lines of its output in the finding: a panic message names the file and line.
+- When it names a variable that is not set, or whose value it cannot use, set it in `.env`: `giong env` shows each one and where it comes from. `giong dev` starts the service again when `.env` changes.
 - `giong dev logs` prints more of its output.
 - Fix the code and save: `giong dev` builds and starts it again.
 
@@ -5516,10 +5521,15 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 
 Another `giong dev` is running for the same project: `.giong/dev.json` names its process, and that process is alive. Two would fight over the same port and the same build directory.
 
+`giong dev --background` reports the one that runs and succeeds, since that is what it was asked for. It is this error when the start asks for something else than what runs: another binary (`--bin`, or the directory of another package of the workspace), `--release`, another `--listen`, `--workers`, `--lan`, `--prod-like` or other service arguments. The message says which binary runs and where; nothing was started or stopped.
+
+`giong dev stop` gives it when the one that runs is another user's, in a project that several users share: only that user can stop it.
+
 ## How to fix it
 
 - Use the one that runs: it rebuilds and restarts on every save. `giong dev status` says where it serves and how its last build went; `giong dev logs` prints the service's output (all of it is in `.giong/dev.log`).
-- To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`.
+- To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`. When you asked for something else, the fix names both commands.
+- One `giong dev` serves one binary of a workspace, not two at once. Let it serve the one you work on.
 
 [All error codes](README.md)
 "#),
@@ -6041,7 +6051,7 @@ The dashboard page asked the `giong` command for something it could not do: the 
 "#),
     (5055, r#"# GIONG-E5055: a worker of the service is stuck in one task
 
-Raised by the `giong` command (giong-cli): `giong top` and the dashboard. In JSON output: `"code": "GIONG-E5055"`.
+Raised by the `giong` command (giong-cli): `giong top`, `giong dev status` and the dashboard; and `giong routes` and `giong openapi`, when no worker can answer. In JSON output: `"code": "GIONG-E5055"`.
 
 ## What happened
 
@@ -6049,8 +6059,9 @@ giong-mcp saw a worker that is awake but has not moved on for a while: one task'
 
 ## How to fix it
 
+- `giong check` names the blocking calls it knows by file and line (`GIONG-E5006`).
 - Look for a blocking call in the code the task runs: `std::fs`, `std::thread::sleep`, `std::net`, a blocking client, a `Mutex` held long, or a loop that computes without `.await`.
-- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), move the work to a thread of its own, or let other tasks run with `giong::yield_now().await` inside long loops.
+- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), run a blocking call with `giong::spawn_blocking(f).await` and a computation with `giong::spawn_compute(f).await`, or let other tasks run with `giong::yield_now().await` inside long loops.
 - `giong top --profile 2000` shows where the workers spend their time.
 
 [All error codes](README.md)
@@ -6077,11 +6088,15 @@ Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `gio
 
 The command reads a running service through its giong-mcp server, and found none to ask: no `--mcp` flag, no `GIONG_MCP` in the environment, and no `giong dev` serving the project in the current directory (`.giong/dev.json`).
 
+`giong dev` can run and still have no service to ask: its last build failed, or no build serves yet. The message says which, and `giong dev status` shows the errors. Or `GIONG_MCP` is set for the service, in `.env` or where `giong dev` was started: its giong-mcp then listens there, and not on the socket that `giong dev` gives a service and these commands find.
+
 `giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
 
 ## How to fix it
 
 - For `giong dev wait`: start `giong dev --background` in the project, then wait.
+- When `giong dev` runs and its build failed: fix the code and save, run `giong dev wait`, then ask again.
+- When `GIONG_MCP` is set for the service: pass that address with `--mcp`, with the service's `GIONG_MCP_TOKEN`, or take `GIONG_MCP` out of `.env`.
 - Start the service with `giong dev` in the project and run the command from the same project.
 - Or run the service with `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` set (16 characters or more), keep `let _mcp = giong_mcp::start_from_env(&handle);` alive in it, and pass `--mcp 127.0.0.1:7777` with the same `GIONG_MCP_TOKEN`.
 - A service listening on a Unix socket: `--mcp unix:/path/to/mcp.sock` (no token needed).

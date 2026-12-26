@@ -5,7 +5,7 @@
 //! its job: exit status 2). A long-running command (`dev`) prints as it goes
 //! and returns its report when it stops.
 
-use crate::args::{closest, Args, Flag};
+use crate::args::{closest, edits, Args, Flag};
 use crate::code::Code;
 use crate::report::{Failure, Report};
 
@@ -19,6 +19,7 @@ pub mod db;
 pub mod dev;
 pub mod devctl;
 pub mod doctor;
+mod echo;
 pub mod env;
 pub mod explain;
 pub mod fix;
@@ -89,12 +90,21 @@ pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().copied().find(|c| c.name == name)
 }
 
-/// Words people type out of habit from npm, cargo, docker compose and Rails,
-/// with the command that does the job here. They are only said, never run: a
-/// word that ran something would be one more way to write each command.
+/// Words people type out of habit from npm, bun, deno, cargo, docker, Rails,
+/// Django, Laravel and dotnet, with the command that does the job here. They
+/// are only said, never run: a word that ran something would be one more way
+/// to write each command.
 const HABITS: &[(&[&str], &str)] = &[
     (
-        &["run", "start", "server", "watch", "develop"],
+        &[
+            "run",
+            "start",
+            "server",
+            "s",
+            "runserver",
+            "watch",
+            "develop",
+        ],
         "giong dev runs the service and restarts it on every save (giong dev --background \
          returns once it serves)",
     ),
@@ -108,7 +118,7 @@ const HABITS: &[(&[&str], &str)] = &[
          giong dev --background",
     ),
     (
-        &["status", "ps"],
+        &["status", "ps", "ls", "list"],
         "giong dev status says what runs here, and giong db status the same of the database",
     ),
     (
@@ -116,13 +126,25 @@ const HABITS: &[(&[&str], &str)] = &[
         "giong dev logs prints what the service wrote (--follow keeps printing)",
     ),
     (
+        &["stats", "monitor", "metrics", "profile", "trace"],
+        "giong top shows what the running service does (--profile <ms>: where its time goes)",
+    ),
+    (
+        &["ui", "open", "studio"],
+        "giong dashboard opens a local page about the running service",
+    ),
+    (
         &["build", "compile"],
         "cargo build builds it, giong dev builds and runs it on every save, and giong image \
          builds a container image",
     ),
     (
-        &["lint", "clippy", "vet"],
-        "giong check runs clippy and giong's own checks",
+        &["docker", "container", "pack", "package", "bundle"],
+        "giong image builds a container image of the service, without Docker",
+    ),
+    (
+        &["lint", "clippy", "vet", "typecheck", "tsc"],
+        "giong check runs the compiler, clippy and giong's own checks",
     ),
     (
         &["format", "fmt", "prettier"],
@@ -143,36 +165,79 @@ const HABITS: &[(&[&str], &str)] = &[
         "giong db migrate applies the migrations, and giong db new <name> writes the next one",
     ),
     (
-        &["db:reset", "db:setup", "db:drop"],
+        &["makemigrations", "make:migration"],
+        "giong db new <name> writes the next migration, and giong db migrate applies it",
+    ),
+    (
+        &[
+            "migrations",
+            "showmigrations",
+            "migrate:status",
+            "db:status",
+        ],
+        "giong db status lists the migrations, applied and pending",
+    ),
+    (
+        &["rollback", "db:rollback", "migrate:rollback"],
+        "migrations only go forward: giong db new <name> writes one that undoes the last, and \
+         giong db reset --yes starts the development database over",
+    ),
+    (
+        &["db:reset", "db:setup", "db:drop", "migrate:fresh"],
         "giong db reset --yes starts the development database over",
     ),
     (&["db:create"], "giong db up makes the development database"),
     (
-        &["init", "create", "generate", "scaffold"],
+        &["init", "create", "generate", "scaffold", "startproject"],
         "giong new <name> starts a project, and giong ai init writes the agent files into this \
          one",
     ),
-    (&["install", "add"], "cargo add <crate> adds a dependency"),
     (
-        &["uninstall", "remove"],
+        &["install", "add", "i", "ci", "restore"],
+        "cargo add <crate> adds a dependency, and every build fetches what Cargo.lock names",
+    ),
+    (
+        &["uninstall", "remove", "rm"],
         "cargo remove <crate> removes a dependency",
     ),
+    (
+        &["audit"],
+        "cargo audit checks the dependencies for known advisories (cargo install cargo-audit)",
+    ),
+    (&["tree"], "cargo tree shows the dependencies"),
     (
         &["update", "outdated"],
         "giong upgrade moves the project to the newest giong, and cargo update the other crates \
          within their versions",
     ),
     (
+        &["self", "self-update", "selfupdate"],
+        "giong upgrade --self updates this command",
+    ),
+    (
+        &["prune"],
+        "giong clean frees the disk that old builds of this project use, and giong cache gc that \
+         of the build store",
+    ),
+    (
         &["publish", "deploy", "push"],
         "giong image --push <name> builds a container image and sends it to a registry",
     ),
     (
-        &["config", "settings"],
-        "giong env shows the service's configuration and where each value comes from",
+        &["config", "settings", "get", "set", "secrets"],
+        "giong env shows the service's configuration and where each value comes from; .env sets it",
     ),
     (
         &["info"],
         "giong doctor checks this machine and project, and giong version prints the version",
+    ),
+    (
+        &["route:list", "endpoints"],
+        "giong routes lists the routes of the running service",
+    ),
+    (
+        &["swagger"],
+        "giong openapi writes the OpenAPI document of the running service",
     ),
     (
         &["doc", "docs"],
@@ -182,28 +247,21 @@ const HABITS: &[(&[&str], &str)] = &[
 ];
 
 /// The fix for a command `giong` does not have: what does the job of a word
-/// from another tool, else the closest name, misspelled words of other tools
-/// included (`stauts`).
+/// from another tool, else the closest name, else the word of another tool
+/// with one slip in it (`stauts`). Two would find a wrong one too easily:
+/// `audit` once got the answer for `quit`.
 pub fn unknown(name: &str) -> Failure {
-    let habit = |word: &str| {
+    let habit = |fits: &dyn Fn(&str) -> bool| {
         HABITS
             .iter()
-            .find(|(words, _)| words.contains(&word))
+            .find(|(words, _)| words.iter().any(|w| fits(w)))
             .map(|(_, fix)| fix.to_string())
     };
-    let fix = habit(name).unwrap_or_else(|| {
-        // The commands first: of two words as close, the one that exists.
-        let words: Vec<&str> = COMMANDS
-            .iter()
-            .map(|c| c.name)
-            .chain(HABITS.iter().flat_map(|(words, _)| words.iter().copied()))
-            .collect();
-        match closest(name, &words) {
-            Some(c) if find(c).is_some() => format!("did you mean giong {c}?"),
-            Some(word) => habit(word).unwrap_or_default(),
-            None => "giong --help lists the commands".to_string(),
-        }
-    });
+    let commands: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+    let fix = habit(&|w| w == name)
+        .or_else(|| closest(name, &commands).map(|c| format!("did you mean giong {c}?")))
+        .or_else(|| habit(&|w| w.len() > 2 && edits(w, name) == 1))
+        .unwrap_or_else(|| "giong --help lists the commands".to_string());
     Failure::new(Code::USAGE, format!("giong has no command {name:?}"), fix)
 }
 
@@ -211,8 +269,8 @@ pub fn unknown(name: &str) -> Failure {
 mod tests {
     use super::*;
 
-    /// A word from npm, cargo, docker compose or Rails is answered with the
-    /// command that does it here: `giong stop` once suggested `giong top`.
+    /// A word of another tool is answered with the command that does it
+    /// here: `giong stop` once suggested `giong top`.
     #[test]
     fn words_of_other_tools_name_the_command_that_does_it() {
         for (word, names) in [
@@ -230,6 +288,21 @@ mod tests {
             ("up", "giong db up"),
             ("db:migrate", "giong db migrate"),
             ("install", "cargo add"),
+            // Close to a word that says something else: these got the
+            // answers of quit, lint, vet, restart, doctor and ai.
+            ("audit", "cargo audit"),
+            ("list", "giong dev status"),
+            ("set", "giong env"),
+            ("restore", "cargo add"),
+            ("docker", "giong image"),
+            ("ci", "cargo add"),
+            ("ui", "giong dashboard"),
+            ("s", "giong dev runs"),
+            // Django's, Laravel's and dotnet's.
+            ("runserver", "giong dev"),
+            ("makemigrations", "giong db new"),
+            ("migrate:rollback", "giong db reset"),
+            ("route:list", "giong routes"),
             // A misspelled one as well.
             ("stauts", "giong dev status"),
             ("biuld", "cargo build"),
@@ -244,7 +317,10 @@ mod tests {
         assert_eq!(unknown("chek").fix, "did you mean giong check?");
         assert_eq!(unknown("docter").fix, "did you mean giong doctor?");
         assert_eq!(unknown("evn").fix, "did you mean giong env?");
-        assert_eq!(unknown("frobnicate").fix, "giong --help lists the commands");
+        for word in ["frobnicate", "login", "pull", "http", "shell", "task", "d"] {
+            let f = unknown(word);
+            assert_eq!(f.fix, "giong --help lists the commands", "{word}");
+        }
     }
 
     /// Every hint names a command of this `giong` or of cargo, and no word

@@ -40,7 +40,7 @@ use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::dotenv;
-use crate::project::find_manifest_dir;
+use crate::project::{find_manifest_dir, settings_folders};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::sha256;
 use crate::state;
@@ -60,7 +60,9 @@ pub const COMMAND: Command = Command {
             queries, and writes DATABASE_URL or REDIS_URL into .env (other keys untouched). Run \
             again, it reuses what it started. SQLite (a rusqlite dependency) starts nothing: up \
             writes DATABASE_URL=sqlite:data/<crate>.db into .env unless it names a file \
-            already, and migrate and status use the sqlite3 shell. down: stops and removes it; --volumes also \
+            already (a relative name counts from where giong dev starts the service: the \
+            project, or the root of its workspace), and migrate and status use the sqlite3 \
+            shell. down: stops and removes it; --volumes also \
             deletes its data. status: what runs, where, and which migrations are applied or \
             pending. new: writes migrations/NNNN_<name>.sql with the next number. migrate: \
             applies the pending migrations in order, each once, each in a transaction on \
@@ -1105,8 +1107,27 @@ fn client_missing_for_service(root: &Path, engine: Engine, mut f: Failure) -> Fa
     f
 }
 
+/// The value of `key` in the `.env` of `folders`, the last one that has it
+/// winning. Never read through a link.
+fn from_dotenv(folders: &[PathBuf], key: &str) -> Option<String> {
+    folders.iter().rev().find_map(|folder| {
+        let text = state::read_to_string(&folder.join(".env")).ok()?;
+        let vars = dotenv::merge([dotenv::parse(&text).0]);
+        let var = vars.into_iter().find(|v| v.key == key)?;
+        (!var.value.is_empty()).then_some(var.value)
+    })
+}
+
+/// Where `giong dev` starts the service of the package in `root`: the root of
+/// its workspace, or `root`. The service opens a relative SQLite path from
+/// there, whichever `.env` names it, so that is the file meant here too.
+fn service_dir(root: &Path) -> PathBuf {
+    let folders = settings_folders(root);
+    folders.into_iter().next().unwrap_or_else(|| root.into())
+}
+
 /// The runner for an engine: the container giong started, else the URL in
-/// the environment or `.env`.
+/// the environment or `.env` (a workspace member's own, then the root's).
 fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
     let started = read_state(root);
     let sql_started: Vec<&Started> = started
@@ -1133,13 +1154,7 @@ fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
     let url = std::env::var(key)
         .ok()
         .filter(|u| !u.is_empty())
-        .or_else(|| {
-            state::read_to_string(&root.join(".env"))
-                .ok()
-                .map(|t| dotenv::parse(&t))
-                .and_then(|(vars, _)| vars.into_iter().find(|v| v.key == key).map(|v| v.value))
-                .filter(|u| !u.is_empty())
-        })
+        .or_else(|| from_dotenv(&settings_folders(root), key))
         .or_else(|| default_sqlite_url(root).filter(|_| key == "DATABASE_URL"));
     let Some(url) = url else {
         return Err(Failure::new(
@@ -1152,8 +1167,7 @@ fn runner(root: &Path, want: Option<Engine>) -> Result<Runner, Failure> {
         if want.is_some_and(|w| w != Engine::Sqlite) {
             return Err(bad_url(&url));
         }
-        // Relative to the project, where giong dev starts the service.
-        let path = root.join(path);
+        let path = service_dir(root).join(path);
         return Ok(Runner::Local {
             engine: Engine::Sqlite,
             url: format!("sqlite:{}", path.display()),
@@ -1839,6 +1853,7 @@ fn up(args: &Args, root: &Path, project: &str, rep: &mut Report) -> Result<(), F
         ));
     }
     let runtime = container_runtime()?;
+    let home = service_dir(root);
     let mut state = read_state(root);
     for engine in engines {
         let existing = state.iter().find(|s| s.engine == engine).cloned();
@@ -1996,8 +2011,9 @@ fn up(args: &Args, root: &Path, project: &str, rep: &mut Report) -> Result<(), F
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
+            dir: member_dir(&home, root),
         };
-        crate::procs::add(root, entry).map_err(|e| io_failure(&procs_path(root), e))?;
+        crate::procs::add(&home, entry).map_err(|e| io_failure(&procs_path(&home), e))?;
         let took = wait_ready(&s, timeout)?;
         set_env(root, engine.env_key(), &s.url())?;
         rep.line(format!(
@@ -2041,8 +2057,13 @@ fn sqlite_up(root: &Path, project: &str, rep: &mut Report) -> Result<Value, Fail
             url
         }
     };
-    let file = sqlite_path(&url).unwrap_or_default();
-    let path = root.join(&file);
+    let mut file = sqlite_path(&url).unwrap_or_default();
+    let home = service_dir(root);
+    let path = home.join(&file);
+    if home != root {
+        // Not next to the .env that names it: said in full.
+        file = path.clone();
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io_failure(dir, e))?;
     }
@@ -2060,6 +2081,15 @@ fn sqlite_up(root: &Path, project: &str, rep: &mut Report) -> Result<Value, Fail
         "engine": "sqlite", "file": file.display().to_string(), "exists": made,
         "action": "none", "env_key": "DATABASE_URL", "url": url,
     }))
+}
+
+/// The member `root` of the workspace `home`, as a path from it, for
+/// `.giong/processes.json`, which one `giong dev` keeps for all of them; the
+/// whole path for a member that is not below the root, and empty for a project
+/// that is no workspace.
+fn member_dir(home: &Path, root: &Path) -> String {
+    let dir = root.strip_prefix(home).unwrap_or(root);
+    crate::report::portable(dir.display().to_string())
 }
 
 fn docker_run_args(s: &Started, root: &Path) -> Vec<String> {
@@ -2131,6 +2161,7 @@ fn start_failed(s: &Started, o: &std::process::Output) -> Failure {
 
 fn down(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     let state = read_state(root);
+    let home = service_dir(root);
     let label = format!("label=run.giong.project={}", root.display());
     // What the state file lists, plus anything else labelled for this
     // project (a state file deleted by hand, an earlier down without
@@ -2172,9 +2203,12 @@ fn down(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
         runtime.filter(|_| !containers.is_empty() || (args.has("volumes") && !volumes.is_empty()))
     else {
         // Containers removed by hand: nothing left for giong dev to stop.
-        for e in crate::procs::list(root).iter().filter(|e| e.kind == "db") {
-            crate::procs::remove(root, "db", &e.name)
-                .map_err(|err| io_failure(&procs_path(root), err))?;
+        for e in crate::procs::list(&home)
+            .iter()
+            .filter(|e| e.kind == "db" && e.dir == member_dir(&home, root))
+        {
+            crate::procs::remove(&home, "db", &e.name)
+                .map_err(|err| io_failure(&procs_path(&home), err))?;
         }
         rep.line("giong db up started nothing in this project.");
         rep.data("removed", json!([]));
@@ -2194,7 +2228,7 @@ fn down(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
                 format!("remove it by hand: {rt} rm -f {c}"),
             ));
         }
-        crate::procs::remove(root, "db", c).map_err(|e| io_failure(&procs_path(root), e))?;
+        crate::procs::remove(&home, "db", c).map_err(|e| io_failure(&procs_path(&home), e))?;
         rep.line(format!("removed {c}"));
         removed.push(json!(c));
     }
@@ -2261,6 +2295,7 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
         Ok(r) if r.engine().sql() => {
             if r.engine() == Engine::Sqlite {
                 let path = sqlite_file(&r);
+                rep.data("file", json!(path.display().to_string()));
                 match std::fs::metadata(&path) {
                     Ok(m) => rep.line(format!(
                         "sqlite: {} ({} KiB)",
@@ -2273,6 +2308,15 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
                              start, giong db migrate too)",
                             path.display()
                         ));
+                        if let Some(other) = beside_the_package(&path, root) {
+                            rep.line(format!(
+                                "{} is another file: the service opens it when it is started in \
+                                 {} (cargo run there), and giong dev starts it in the root of \
+                                 the workspace",
+                                other.display(),
+                                root.display()
+                            ));
+                        }
                         rep.data(
                             "pending",
                             json!(files.iter().map(|m| &m.file).collect::<Vec<_>>()),
@@ -2334,6 +2378,24 @@ fn status(root: &Path, rep: &mut Report) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What a new migration starts with: how it is applied, and what holds for
+/// PostgreSQL unless the project uses only other engines.
+fn migration_header(name: &str, engines: &[Engine]) -> String {
+    let mut text = format!(
+        "-- {name}\n-- Plain SQL, applied once and in order: by the service when it starts, if \
+         giong new wrote it,\n-- or by giong db migrate. Never edit it once applied: write a new \
+         migration.\n"
+    );
+    if engines.contains(&Engine::Postgres) || !engines.iter().any(|e| e.sql()) {
+        text.push_str(
+            "-- PostgreSQL runs the whole file in one transaction; make the first line\n\
+             -- `-- giong:no-transaction` for statements that cannot (CREATE INDEX CONCURRENTLY).\n",
+        );
+    }
+    text.push('\n');
+    text
+}
+
 fn new_migration(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     let Some(raw) = args.words.get(1) else {
         return Err(Failure::new(
@@ -2363,12 +2425,8 @@ fn new_migration(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failu
     state::check_dir(&dir).map_err(|e| io_failure(&dir, e))?;
     std::fs::create_dir_all(&dir).map_err(|e| io_failure(&dir, e))?;
     let path = dir.join(&file);
-    let text = format!(
-        "-- {name}\n-- Plain SQL, applied once by giong db migrate, in order. On PostgreSQL the \
-         whole file runs in one\n-- transaction; make the first line `-- giong:no-transaction` \
-         for statements that cannot\n-- (CREATE INDEX CONCURRENTLY). Never edit it once \
-         applied: write a new migration.\n\n"
-    );
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let text = migration_header(&name, &engines_in(&manifest));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2391,7 +2449,6 @@ fn reset(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
         ));
     }
     let state = read_state(root);
-    // A SQLite file is the project's own when it is inside the project.
     let file = runner(root, Some(Engine::Sqlite)).ok();
     if state.is_empty() && file.is_none() {
         return Err(Failure::new(
@@ -2443,7 +2500,7 @@ fn reset(args: &Args, root: &Path, rep: &mut Report) -> Result<(), Failure> {
     // After the containers, whose failure ends the reset: the file is then
     // still where it was.
     let moved = match &file {
-        Some(r) => reset_sqlite(r, held, root, rep)?,
+        Some(r) => reset_sqlite(r, held, root, service_dir(root) != root, rep)?,
         None => false,
     };
     if let Some(sql) = state.iter().find(|s| s.engine.sql()) {
@@ -2521,6 +2578,14 @@ fn sqlite_file(r: &Runner) -> PathBuf {
     }
 }
 
+/// The file of the same relative path in the member `root` of a workspace,
+/// when there is one: `cargo run` said there made it, or an older `giong db`.
+fn beside_the_package(path: &Path, root: &Path) -> Option<PathBuf> {
+    let home = service_dir(root);
+    let other = root.join(path.strip_prefix(&home).ok()?);
+    (home != root && other.is_file()).then_some(other)
+}
+
 /// Makes the directory of a SQLite file, which `sqlite3` does not.
 fn sqlite_dir(r: &Runner) -> Result<(), Failure> {
     if r.engine() != Engine::Sqlite {
@@ -2532,13 +2597,15 @@ fn sqlite_dir(r: &Runner) -> Result<(), Failure> {
     }
 }
 
-/// The SQLite file that a reset may move aside: one inside the project, and a
-/// database. `None` when it is not made yet.
+/// The SQLite file that a reset may move aside: a database, and one inside the
+/// project, which is all of the workspace for the member `root` of one, and
+/// that member when it lies beside the workspace. `None` when it is not made yet.
 fn resettable(r: &Runner, root: &Path) -> Result<Option<PathBuf>, Failure> {
     let Ok(file) = std::fs::canonicalize(sqlite_file(r)) else {
         return Ok(None);
     };
-    let Ok(shown) = file.strip_prefix(real(root)) else {
+    let folders = settings_folders(root);
+    let Some(shown) = folders.iter().find_map(|d| file.strip_prefix(real(d)).ok()) else {
         return Err(Failure::new(
             Code::DB_NOT_MANAGED,
             format!(
@@ -2651,11 +2718,13 @@ fn not_moved(file: &Path, root: &Path, why: impl std::fmt::Display) -> Failure {
 
 /// Moves what is in a SQLite file inside the project aside, with the files
 /// SQLite keeps next to it, under a name with the time in it: nothing is
-/// deleted, and `sqlite3` is not needed. Whether there was anything in it.
+/// deleted, and `sqlite3` is not needed. `full`: `root` is a member of a
+/// workspace, so paths are given in full. Whether there was anything in it.
 fn reset_sqlite(
     r: &Runner,
     held: Option<(File, PathBuf)>,
     root: &Path,
+    full: bool,
     rep: &mut Report,
 ) -> Result<bool, Failure> {
     let Some((db, file)) = held else {
@@ -2665,7 +2734,7 @@ fn reset_sqlite(
         ));
         return sqlite_dir(r).map(|()| false);
     };
-    let base = real(root);
+    let base = if full { PathBuf::new() } else { real(root) };
     let shown = file.strip_prefix(&base).unwrap_or(&file);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3181,6 +3250,25 @@ mod tests {
         assert_eq!(slug("ü"), "app");
     }
 
+    /// The comment spoke of PostgreSQL in a project with SQLite, and of
+    /// `giong db migrate` where the service applies the file as it starts.
+    #[test]
+    fn a_new_migration_says_how_this_project_applies_it() {
+        for (engines, postgres) in [
+            (&[Engine::Sqlite][..], false),
+            (&[Engine::Mysql, Engine::Redis], false),
+            (&[Engine::Postgres], true),
+            (&[], true),
+        ] {
+            let text = migration_header("add_age", engines);
+            assert!(text.starts_with("-- add_age\n"), "{text}");
+            assert!(text.contains("by the service when it starts"), "{text}");
+            assert_eq!(text.contains("PostgreSQL"), postgres, "{text}");
+            let comments = text.trim_end().lines().all(|l| l.starts_with("-- "));
+            assert!(comments && text.ends_with("\n\n"), "{text}");
+        }
+    }
+
     #[test]
     fn engines_come_from_dependencies() {
         let m = "[dependencies]\ngiong-postgres = \"1.5\"\n# giong-mysql = \"1\"\ngiong-redis = { version = \"1.5\" }\n";
@@ -3190,6 +3278,16 @@ mod tests {
             [Engine::Mysql]
         );
         assert!(engines_in("[dependencies]\ngiong-postgres-extra = \"1\"").is_empty());
+    }
+
+    /// Told apart from the root's own, which `giong db down` there takes off
+    /// the list.
+    #[test]
+    fn a_database_is_listed_under_its_member() {
+        let root = Path::new("/p/root");
+        assert_eq!(member_dir(root, root), "");
+        assert_eq!(member_dir(root, Path::new("/p/root/svc/api")), "svc/api");
+        assert_eq!(member_dir(root, Path::new("/p/beside")), "/p/beside");
     }
 
     #[test]
@@ -3304,6 +3402,30 @@ mod tests {
         assert_eq!(text(db.clone()), "");
         assert!(!beside(&db, "-wal").exists() && !beside(&db, "-journal").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a workspace a member's own `.env` is asked first, then the root's.
+    #[test]
+    fn a_members_database_is_its_own_or_the_workspaces() {
+        let root = std::env::temp_dir().join(format!("giongdb-member-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let member = root.join("crates/api");
+        std::fs::create_dir_all(&member).unwrap();
+        let folders = dotenv::folders(&root, &member);
+        let url = |key: &str| from_dotenv(&folders, key);
+        assert_eq!(url("DATABASE_URL"), None);
+        let all = "DATABASE_URL=sqlite:a.db\nDATABASE_URL=sqlite:b.db\nREDIS_URL=redis://h\n";
+        std::fs::write(root.join(".env"), all).unwrap();
+        std::fs::write(member.join(".env"), "DATABASE_URL=\n").unwrap();
+        // The last line of a file counts, as for the service.
+        let b = "sqlite:b.db".to_string();
+        assert_eq!(url("DATABASE_URL"), Some(b));
+        std::fs::write(member.join(".env"), "DATABASE_URL=sqlite:c.db\n").unwrap();
+        let c = "sqlite:c.db".to_string();
+        assert_eq!(url("DATABASE_URL"), Some(c));
+        let redis = "redis://h".to_string();
+        assert_eq!(url("REDIS_URL"), Some(redis));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A project on rusqlite alone has a database before `.env` exists:

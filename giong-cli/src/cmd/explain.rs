@@ -5,6 +5,7 @@ use giong_json::json;
 use super::Command;
 use crate::args::Args;
 use crate::code::Code;
+use crate::host::ToolError;
 use crate::pages::PAGES;
 use crate::report::{Failure, Report};
 
@@ -40,8 +41,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
     // rustc's codes too (`[E0425]` in giong check).
     let giongs = word.trim().to_ascii_uppercase().starts_with("GIONG-");
     let Some(page) = page(number) else {
-        if !giongs {
-            if let Some(r) = rustc_page(number) {
+        // rustc's own numbers end before 1000.
+        if !giongs && number < 1000 {
+            if let Some(r) = rustc_page(number)? {
                 return Ok(r);
             }
         }
@@ -87,18 +89,32 @@ fn run(args: &Args) -> Result<Report, Failure> {
 }
 
 /// The compiler's explanation of `E<number>`, from `rustc --explain`, as
-/// giong explain's report; `None` when rustc has none or is missing.
-fn rustc_page(number: u16) -> Option<Report> {
+/// giong explain's report; `None` when rustc has none. A rustc that does not
+/// run is said: that the code has no page here is not what stands in the way.
+fn rustc_page(number: u16) -> Result<Option<Report>, Failure> {
     let code = format!("E{number:04}");
+    let url = format!("https://doc.rust-lang.org/error_codes/{code}.html");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let out =
-        crate::host::run(std::process::Command::new(&rustc).args(["--explain", &code])).ok()?;
+    let out = match crate::host::run(std::process::Command::new(&rustc).args(["--explain", &code]))
+    {
+        Ok(out) => out,
+        Err(ToolError::Missing(e)) => {
+            return Err(Failure::new(
+                Code::UNKNOWN_CODE,
+                format!(
+                    "giong has no page for {code}, and {rustc}, which explains the \
+                         compiler's codes, could not be started: {e}"
+                ),
+                format!("read {url}, or install Rust: https://rustup.rs"),
+            ))
+        }
+        Err(_) => return Ok(None),
+    };
     let page = out.trim();
     if page.is_empty() {
-        return None;
+        return Ok(None);
     }
     let title = page.lines().next().unwrap_or("").trim().to_string();
-    let url = format!("https://doc.rust-lang.org/error_codes/{code}.html");
     let mut r = Report::new("explain");
     r.line(format!(
         "# {code} (the Rust compiler's, from rustc --explain {code})\n"
@@ -109,7 +125,7 @@ fn rustc_page(number: u16) -> Option<Report> {
     r.data("title", json!(title));
     r.data("page", json!(page));
     r.data("url", json!(url));
-    Some(r)
+    Ok(Some(r))
 }
 
 /// `GIONG-E0102`, `giong-e0102`, `E0102`, `e102`, `0102`, `102`.
