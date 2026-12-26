@@ -1207,6 +1207,19 @@ mod handoff {
             self.handshake.is_empty()
         }
 
+        /// The most bytes [`export`](Self::export) appends.
+        pub(crate) fn export_len(&self) -> usize {
+            // Its length, the key, the IV and the sequence number.
+            const KEY: usize = 1 + 32 + aead::NONCE_LEN + 8;
+            // Its length, and the two secrets of the longest hash.
+            const SECRETS: usize = 1 + 2 * 48;
+            let alpn = self.alpn.as_ref().map_or(0, |a| a.len());
+            let certs = self.peer_certificates.iter().flatten();
+            let certs: usize = certs.map(|c| 4 + c.len()).sum();
+            // The four flags and the record limit, then the two counts.
+            4 + 8 + 2 * KEY + 2 + alpn + 2 + certs + SECRETS
+        }
+
         /// Appends the state another process needs to go on with the
         /// connection (see `crate::handoff`).
         pub(crate) fn export(&self, out: &mut Vec<u8>) {

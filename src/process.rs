@@ -445,23 +445,32 @@ impl Drop for Child {
             // Exited (now reaped), or reaped by someone else.
             _ => return close(fd),
         }
-        // Still running: reap it when it exits, on this worker.
-        let spawned = runtime::try_with_worker(|_| {
+        // Still running: reap it when it exits, on this worker. Without one,
+        // or if the runtime ends first and drops the task, the child stays
+        // a zombie until this process exits, and only `fd` is closed.
+        let fd = CloseOnDrop(fd);
+        runtime::try_with_worker(|_| {
             crate::spawn(async move {
+                // The whole of it, not the number in it.
+                let fd = fd;
                 // Until it has been reaped (or something fails).
-                while let Ok(None) = sys::try_reap(fd) {
-                    if readable(fd).await.is_err() {
+                while let Ok(None) = sys::try_reap(fd.0) {
+                    if readable(fd.0).await.is_err() {
                         break;
                     }
                 }
-                close(fd);
             });
         });
-        if spawned.is_none() {
-            // No worker: the child stays a zombie until this process exits.
-            // SAFETY: we own `fd` and close it once.
-            unsafe { libc::close(fd) };
-        }
+    }
+}
+
+/// A descriptor of its own that a task keeps, closed when the task ends or
+/// is dropped.
+struct CloseOnDrop(RawFd);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        close(self.0);
     }
 }
 
