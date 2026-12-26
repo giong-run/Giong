@@ -16,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use quinn_proto::{
 };
 
 use crate::common::{
-    add_waker, made, sent, wake_all, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
+    add_waker, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
 };
 use crate::engine::Sid;
 use crate::error;
@@ -233,6 +233,18 @@ impl Conn {
         }
     }
 
+    /// The bytes the pacer would have let go in the time the connection
+    /// `waited` for the socket. It counts from when it was asked last, and
+    /// no more than ten datagrams or two milliseconds: a connection it holds
+    /// back, and then the socket, would get no further than that each time
+    /// there is room.
+    fn due(&self, waited: Duration) -> u64 {
+        let window = self.c.congestion_state().window();
+        let rtt = self.c.rtt().as_nanos().max(1);
+        let due = u128::from(window) * 5 / 4 * waited.as_nanos() / rtt;
+        due.min(window.into()) as u64
+    }
+
     /// The address quinn-proto is told a datagram from `from` came from, if
     /// it gets it at all. It follows the peer there: it sends a datagram of
     /// at least 1,200 bytes, 1,452 with much to send, to each address the
@@ -431,9 +443,9 @@ struct State {
     slow: bool,
     /// Connections that may have something to send, while the socket is
     /// full: built now, it would lie here and count as in flight, and the
-    /// windows would grow to hold ever more of it. They are served in turn,
-    /// before any that comes later.
-    line: VecDeque<usize>,
+    /// windows would grow to hold ever more of it. They are served before any
+    /// that comes later.
+    line: Line,
     segments: usize,
     spare: Vec<Vec<u8>>,
     /// When connections next want `handle_timeout`, earliest first, by
@@ -912,15 +924,28 @@ impl State {
         }
         self.wake = false;
         while !self.full && self.made < MADE_AT_ONCE {
-            let Some(i) = self.line.pop_front() else {
+            let Some((i, waited)) = self.line.pop(now) else {
                 break;
             };
             if let Some(Some(c)) = self.conns.get_mut(i) {
                 c.in_line = false;
+                // Not worth it after a turn that had only made enough.
+                if self.slow {
+                    let due = c.due(waited);
+                    c.told.due.store(due, Ordering::Relaxed);
+                }
                 self.process_one(i, now);
+                if let Some(c) = &self.conns[i] {
+                    c.told.due.store(0, Ordering::Relaxed);
+                }
             }
         }
         while let Some(i) = self.dirty.pop() {
+            if let Some(c) = self.conns[i].as_ref().filter(|c| !c.in_line) {
+                if c.told.rests.load(Ordering::Relaxed) {
+                    c.told.burst.store(0, Ordering::Relaxed);
+                }
+            }
             self.process_one(i, now);
         }
         if !self.full {
@@ -968,7 +993,7 @@ impl State {
     /// they get there.
     fn fill(&mut self) {
         if !std::mem::replace(&mut self.slow, true) {
-            for c in self.line.iter().filter_map(|&i| self.conns[i].as_ref()) {
+            for c in self.line.iter().filter_map(|i| self.conns[i].as_ref()) {
                 c.told.turned_away.store(true, Ordering::Relaxed);
             }
         }
@@ -1093,7 +1118,8 @@ impl State {
                     }
                     if !conn.in_line {
                         conn.in_line = true;
-                        self.line.push_back(i);
+                        let sent = conn.told.burst.load(Ordering::Relaxed);
+                        self.line.push(i, sent, now);
                     }
                     break;
                 }
@@ -1103,7 +1129,12 @@ impl State {
                 if away && before.is_none() && conn.held() {
                     break;
                 }
-                let segments = if away || moved { 1 } else { self.segments };
+                let due = conn.told.due.load(Ordering::Relaxed) / u64::from(conn.c.current_mtu());
+                let segments = match due as usize {
+                    _ if away || moved => 1,
+                    0 => self.segments,
+                    due => due.min(self.segments),
+                };
                 let counted = moved.then(|| conn.counted());
                 match conn.c.poll_transmit(now, segments, &mut self.scratch) {
                     Some(t) => {
@@ -1474,7 +1505,7 @@ pub(crate) fn bind(
             full: false,
             slow: false,
             waiting: VecDeque::new(),
-            line: VecDeque::new(),
+            line: Line::default(),
             segments,
             spare: Vec::new(),
             timers: BinaryHeap::new(),
@@ -2093,6 +2124,12 @@ struct Told {
     closing: AtomicBool,
     /// It had more to send, which waits for a full socket.
     turned_away: AtomicBool,
+    /// What it may send now, whatever the pacer says (see [`Conn::due`]).
+    due: AtomicU64,
+    /// Told by them: the peer has everything there was to send, and the
+    /// bytes sent since it was found so last while not in line.
+    rests: AtomicBool,
+    burst: AtomicU64,
 }
 
 thread_local! {
@@ -2151,6 +2188,7 @@ impl quinn_proto::congestion::ControllerFactory for Closable {
             mtu: current_mtu.into(),
             in_flight: 0,
             full: false,
+            filled: None,
             sent: None,
             held: None,
         })
@@ -2163,8 +2201,10 @@ struct ClosableController {
     mtu: u64,
     /// As of the last ACK, and what was sent since.
     in_flight: u64,
-    /// That filled the window.
+    /// That fills the window.
     full: bool,
+    /// When the last packet went that filled it.
+    filled: Option<Instant>,
     /// When the last packet went, and the last one before the socket held
     /// the connection back.
     sent: Option<Instant>,
@@ -2192,7 +2232,17 @@ impl quinn_proto::congestion::Controller for ClosableController {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.listen();
         self.sent = Some(now);
+        self.told.rests.store(false, Ordering::Relaxed);
+        let burst = self.told.burst.load(Ordering::Relaxed);
+        self.told.burst.store(burst + bytes, Ordering::Relaxed);
+        let due = self.told.due.load(Ordering::Relaxed);
+        self.told
+            .due
+            .store(due.saturating_sub(bytes), Ordering::Relaxed);
         self.now_in_flight(self.in_flight + bytes);
+        if self.full {
+            self.filled = Some(now);
+        }
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -2206,8 +2256,8 @@ impl quinn_proto::congestion::Controller for ClosableController {
     ) {
         self.listen();
         // The socket had no room for what came after that packet, and the
-        // window had when this ACK came.
-        let held = self.held >= Some(sent) && !self.full;
+        // window had, both while the packet was in flight and now.
+        let held = self.held >= Some(sent) && self.filled < Some(sent) && !self.full;
         self.inner
             .on_ack(now, sent, bytes, app_limited || held, rtt);
     }
@@ -2220,6 +2270,8 @@ impl quinn_proto::congestion::Controller for ClosableController {
         largest_packet_num_acked: Option<u64>,
     ) {
         self.now_in_flight(in_flight);
+        let rests = in_flight == 0 && app_limited;
+        self.told.rests.store(rests, Ordering::Relaxed);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -2241,10 +2293,17 @@ impl quinn_proto::congestion::Controller for ClosableController {
     }
 
     fn window(&self) -> u64 {
-        if self.told.closing.load(Ordering::Relaxed) {
+        let window = self.inner.window();
+        // quinn-proto does not pace a window of more than 4 GiB. There has
+        // to be room in this one all the same for the batch it builds, which
+        // it tells of when that is done.
+        let due = self.told.due.load(Ordering::Relaxed);
+        let batch = due.min(GSO_SEGMENTS as u64 * self.mtu);
+        let unpaced = due >= self.mtu && self.in_flight + batch + 3 * self.mtu < window;
+        if unpaced || self.told.closing.load(Ordering::Relaxed) {
             u64::MAX / 2
         } else {
-            self.inner.window()
+            window
         }
     }
 
@@ -2326,7 +2385,7 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{handshake_end, Arc, Bytes, Ordering, Rc, Shared, SocketAddr};
-    use super::{ANSWERS_WAITING, MADE_AT_ONCE};
+    use super::{made, ANSWERS_WAITING, MADE_AT_ONCE};
     use crate::crypto::forger::{Forger, Frames};
     use quinn_proto::crypto::rustls::QuicClientConfig;
     use std::cell::Cell;
@@ -2770,6 +2829,9 @@ mod tests {
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
             }
             st.full = true;
+            let told = &st.conn(N - 1).told;
+            told.burst.store(1 << 20, Ordering::Relaxed);
+            told.rests.store(false, Ordering::Relaxed);
             st.conn(N - 2).moved = true;
             st.mark(N - 2);
             st.mark(N - 1);
@@ -2782,13 +2844,16 @@ mod tests {
             let sends = turn(&mut st);
             let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
             served.dedup();
-            let waited = [at[N - 1], at[N - 2]];
-            assert!(waited.contains(&served[0]) && waited.contains(&served[1]));
-            let bytes: usize = sends.iter().map(|s| s.data.len()).sum();
-            assert!((120_000..150_000).contains(&bytes), "{bytes}");
+            // The first in line has sent more than the second.
+            assert_eq!(served[..2], [at[N - 2], at[N - 1]]);
+            let bytes: usize = sends.iter().map(|s| made(s.data.len())).sum();
+            let most = MADE_AT_ONCE + 20_000;
+            assert!((MADE_AT_ONCE..most).contains(&bytes), "{bytes}");
             assert!(served.len() < N && st.wake, "{served:?}");
-            // The rest at once.
-            served.extend(turn(&mut st).iter().map(|s| s.to));
+            // The rest in turns that follow at once.
+            for _ in 0..N {
+                served.extend(turn(&mut st).iter().map(|s| s.to));
+            }
             at.iter().for_each(|a| assert!(served.contains(a), "{a}"));
             assert!(st.line.is_empty() && !st.wake);
 
@@ -2957,6 +3022,140 @@ mod tests {
             assert!(grown > before, "{before} and {grown}");
             // One datagram goes, and the socket is full.
             assert_eq!(acknowledged(true), grown);
+        });
+    }
+
+    /// A flight that filled the window grows it by all that is acknowledged
+    /// of it, though the socket is full before the second ACK comes.
+    #[test]
+    fn a_full_window_grows_for_each_ack_while_the_socket_is_full() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let window = || sh.st.borrow_mut().conn(0).c.stats().path.cwnd;
+            peer.still = Some(peer.now() + Duration::from_secs(1));
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 100_000]).unwrap();
+                st.mark(0);
+                st.process(peer.now());
+                st.full = true;
+                st.fill();
+            }
+            let sends = std::mem::take(&mut sh.st.borrow_mut().sends);
+            let (before, mut acks) = (window(), 0);
+            for s in &sends {
+                let size = if s.segment > 0 {
+                    s.segment
+                } else {
+                    s.data.len()
+                };
+                for d in s.data.chunks(size) {
+                    let first = peer.c.stats().frame_tx.acks;
+                    peer.receive(&sh, d);
+                    peer.send(&sh);
+                    acks += peer.c.stats().frame_tx.acks - first;
+                    sh.st.borrow_mut().process(peer.now());
+                }
+            }
+            let sent: usize = sends.iter().map(|s| s.data.len()).sum();
+            let grown = window() - before;
+            assert!(
+                acks > 2 && grown * 10 > sent as u64 * 7,
+                "{acks}: {grown} of {sent}"
+            );
+        });
+    }
+
+    /// The time in line counts for the pacer: it would have let that much go.
+    #[test]
+    fn who_has_waited_in_line_is_not_paced_for_it() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let ms = Duration::from_millis(1);
+            {
+                let mut st = sh.st.borrow_mut();
+                let c = &mut st.conn(0).c;
+                let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.send_stream(id).write(&[7; 2_000_000]).unwrap();
+                st.mark(0);
+            }
+            // Some round trips of 100 ms, for a window of many datagrams.
+            let path = || sh.st.borrow_mut().conn(0).c.stats().path;
+            while path().cwnd < 100_000 {
+                peer.is_answered(&sh, peer.now());
+                peer.still = Some(peer.now() + 100 * ms);
+                peer.c.handle_timeout(peer.now());
+                peer.send(&sh);
+            }
+            let path = path();
+            let mut st = sh.st.borrow_mut();
+            let mut sent = |now, full| {
+                st.full = full;
+                st.slow |= full;
+                st.mark(0);
+                st.process(now);
+                let sends = std::mem::take(&mut st.sends);
+                sends.iter().map(|s| s.data.len()).sum::<usize>()
+            };
+            let now = peer.now();
+            let burst = sent(now, false);
+            assert!(burst > 5_000 && sent(now, false) == 0, "{burst}");
+            assert_eq!(sent(now + 20 * ms, true), 0);
+            let waited = sent(now + 40 * ms, false);
+            let rate = path.cwnd as f64 * 1.25 / path.rtt.as_secs_f64();
+            let due = (rate * 0.02) as usize;
+            assert!(waited > due && waited < due + 20_000, "{waited} for {due}");
+            // And no more: the pacer is asked again.
+            assert_eq!(sent(now + 40 * ms, false), 0);
+        });
+    }
+
+    /// What a connection has sent counts until the peer has all there was, and
+    /// not less while it stands in line.
+    #[test]
+    fn a_connection_at_rest_has_sent_nothing() {
+        giong::block_on(async {
+            let (sh, cc) = server_with(1);
+            let (mut peer, _) = settled(&sh, &cc);
+            let burst = || {
+                sh.st
+                    .borrow_mut()
+                    .conn(0)
+                    .told
+                    .burst
+                    .load(Ordering::Relaxed)
+            };
+            let turn = |full, write: usize| {
+                let mut st = sh.st.borrow_mut();
+                st.full = full;
+                if write > 0 {
+                    let c = &mut st.conn(0).c;
+                    let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                    c.send_stream(id).write(&vec![7; write]).unwrap();
+                    st.mark(0);
+                }
+            };
+            let acknowledges = |peer: &mut Peer| {
+                peer.still = Some(peer.now() + Duration::from_millis(30));
+                peer.c.handle_timeout(peer.now());
+                peer.send(&sh);
+                sh.st.borrow_mut().process(peer.now());
+            };
+            turn(false, 5_000);
+            peer.is_answered(&sh, peer.now());
+            turn(true, 1);
+            sh.st.borrow_mut().process(peer.now());
+            assert!(sh.st.borrow_mut().conn(0).in_line);
+            acknowledges(&mut peer);
+            assert!(burst() > 5_000, "{}", burst());
+            turn(false, 0);
+            peer.is_answered(&sh, peer.now());
+            acknowledges(&mut peer);
+            assert_eq!(burst(), 0);
         });
     }
 

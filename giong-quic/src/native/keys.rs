@@ -8,7 +8,7 @@
 //! them here: the same calls of ring as rustls' own, with a copy of what each
 //! was made of left for the connection to pick up ([`Raw::of`]). A connection
 //! whose TLS configuration has other suites keeps its keys expanded
-//! ([`super::conn::Connection::rest`]).
+//! ([`super::conn::Connection::try_rest`]).
 
 use std::cell::RefCell;
 use std::sync::OnceLock;

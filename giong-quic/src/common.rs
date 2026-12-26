@@ -92,6 +92,58 @@ pub(crate) fn made(len: usize) -> usize {
 /// number of those packets may come meanwhile, and more answers are dropped.
 pub(crate) const ANSWERS_WAITING: usize = 256;
 
+/// The connections that wait for room in the socket, by their slots in the
+/// driver. The one that has sent least goes first: a short answer, or a
+/// handshake, does not queue behind every download. How much that is counts
+/// from when the peer last had everything, in classes that each hold four
+/// times what the one before does; connections of one class take turns. One
+/// in [`OLDEST`] is whoever has waited longest, so that nobody waits for
+/// good.
+#[derive(Default)]
+pub(crate) struct Line {
+    /// Slots, and since when they wait.
+    classes: [VecDeque<(Instant, usize)>; 6],
+    len: usize,
+    served: u64,
+}
+
+/// See [`Line`].
+const OLDEST: u64 = 4;
+
+impl Line {
+    /// The connection in slot `i` waits, and has sent `sent` bytes.
+    pub(crate) fn push(&mut self, i: usize, sent: u64, now: Instant) {
+        // From 64 KiB to 16 MiB.
+        let class = (sent >> 16)
+            .checked_ilog2()
+            .map_or(0, |n| n as usize / 2 + 1);
+        self.classes[class.min(5)].push_back((now, i));
+        self.len += 1;
+    }
+
+    /// Who goes next, and how long it has waited.
+    pub(crate) fn pop(&mut self, now: Instant) -> Option<(usize, Duration)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.served += 1;
+        let oldest = self.served % OLDEST == 0;
+        let waiting = self.classes.iter_mut().filter(|c| !c.is_empty());
+        let class = waiting.min_by_key(|c| oldest.then(|| c[0].0));
+        self.len -= 1;
+        let (since, i) = class?.pop_front()?;
+        Some((i, now.saturating_duration_since(since)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.classes.iter().flatten().map(|&(_, i)| i)
+    }
+}
+
 /// Ends a send that did not go at its first poll, and calls `full` if that is
 /// for want of room in the socket. It may also be that the task had made all
 /// the system calls giong allows it in one poll, or that io_uring still had
@@ -363,6 +415,107 @@ mod tests {
     async fn take(c: &crate::Connection, len: usize) {
         let mut rx = c.accept_uni().await.unwrap();
         assert_eq!(rx.read_to_end(len).await.unwrap().len(), len);
+    }
+
+    /// RFC 9000, 14: the kernel must not fragment our datagrams.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn datagrams_are_not_to_be_fragmented() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        extern "C" {
+            fn getsockopt(fd: i32, level: i32, name: i32, val: *mut i32, len: *mut u32) -> i32;
+        }
+        // The descriptor is not public: the sockets bound to the port.
+        let check = |port: u16| {
+            let mut found = 0;
+            for fd in 3..1024 {
+                let is_open = std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists();
+                if !is_open {
+                    continue;
+                }
+                // SAFETY: only asked for its address and an option, and
+                // forgotten below, so its owner stays the one to close it.
+                let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+                let sock = std::net::UdpSocket::from(sock);
+                if sock.local_addr().is_ok_and(|a| a.port() == port) {
+                    let (mut val, mut len) = (-1, 4);
+                    // IPPROTO_IP, IP_MTU_DISCOVER.
+                    // SAFETY: `val` and `len` are valid for the call, and
+                    // `len` is the size of `val`.
+                    let r = unsafe { getsockopt(sock.as_raw_fd(), 0, 10, &mut val, &mut len) };
+                    assert_eq!(r, 0);
+                    // IP_PMTUDISC_DO is 2 and IP_PMTUDISC_PROBE 3;
+                    // IP_PMTUDISC_WANT, 1, fragments what is larger than the
+                    // route's MTU.
+                    assert!(val == 2 || val == 3, "IP_MTU_DISCOVER is {val}");
+                    found += 1;
+                }
+                std::mem::forget(sock);
+            }
+            assert!(found > 0, "the endpoint's socket");
+        };
+        giong::block_on(async move {
+            let at = "127.0.0.1:0".parse().unwrap();
+            let sh = crate::proto::bind(at, None).unwrap();
+            check(sh.local_addr().unwrap().port());
+            #[cfg(feature = "unstable-native-quic")]
+            {
+                let sh = crate::drive::bind(at, None).unwrap();
+                check(sh.local_addr().unwrap().port());
+            }
+        });
+    }
+
+    /// Each datagram of a refused batch goes on its own, and only a refusal
+    /// of the offload turns it off: a batch too large for the path says
+    /// nothing of the next one.
+    #[test]
+    fn a_batch_too_large_does_not_turn_the_offload_off() {
+        giong::block_on(async {
+            let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let from = UdpSocket::bind(at).unwrap();
+            let to = UdpSocket::bind(at).unwrap();
+            let addr = to.local_addr().unwrap();
+            let batch = [[1; 100], [2; 100], [3; 100]].concat();
+            for (why, off) in [(Refused::Size, false), (Refused::Offload, true)] {
+                let options = SendOptions::default();
+                let r = why.one_by_one(&from, &batch[..250], 100, addr, &options);
+                assert_eq!(r.await, off, "{why:?}");
+                for sent in batch[..250].chunks(100) {
+                    let (got, _) = to.recv_from().await.unwrap();
+                    assert_eq!(&got[..], sent);
+                }
+            }
+        });
+    }
+
+    /// Who has sent less goes first, the same in turn, and nobody waits for
+    /// good while others keep coming.
+    #[test]
+    fn a_short_answer_goes_before_downloads_and_none_starves() {
+        let (start, ms) = (Instant::now(), Duration::from_millis(1));
+        let mut line = Line::default();
+        assert!(line.is_empty() && line.pop(start).is_none());
+        for (i, sent) in [50 << 20, 200_000, 0, 20 << 20, 65_535, 70_000]
+            .into_iter()
+            .enumerate()
+        {
+            line.push(i, sent, start + ms * i as u32);
+        }
+        assert_eq!(line.iter().count(), 6);
+        let now = start + 10 * ms;
+        let order: Vec<_> = std::iter::from_fn(|| line.pop(now)).collect();
+        // The fourth is whoever has waited longest.
+        let waited = [2, 4, 1, 0, 5, 3].map(|i| (i, now - (start + ms * i as u32)));
+        assert_eq!(order, waited);
+        assert!(line.is_empty());
+
+        line.push(0, 1 << 30, start);
+        let pops = (1..100).find(|&n| {
+            line.push(n, 0, start + ms * n as u32);
+            line.pop(now).unwrap().0 == 0
+        });
+        assert!(pops.unwrap() as u64 <= OLDEST);
     }
 
     /// A sender faster than its interface: the socket is full most of the

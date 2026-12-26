@@ -634,7 +634,7 @@ pub struct Connection {
     /// with them; `raw_keys` always is then.
     next_keys: Option<PacketKeySet>,
     /// Server: what the 1-RTT keys above were made of, to put them away at
-    /// rest ([`Connection::rest`]).
+    /// rest ([`Connection::try_rest`]).
     raw_keys: Option<Box<Raw>>,
     /// The peer's previous key, for packets reordered across an update.
     prev_remote: Option<Box<dyn rustls::quic::PacketKey>>,
@@ -847,6 +847,9 @@ pub struct Connection {
     paced_until: Option<Instant>,
     /// Bytes of packets in flight.
     in_flight: u64,
+    /// The bytes sent since [`rest`](Self::rest) found the peer to have
+    /// everything.
+    pub(crate) burst: u64,
     /// Probe timeouts in a row without an acknowledgement.
     pto_count: u32,
     /// Ack-eliciting probe packets owed per space after a PTO.
@@ -1178,6 +1181,7 @@ impl Connection {
             pacer: Pacer::new(),
             paced_until: None,
             in_flight: 0,
+            burst: 0,
             pto_count: 0,
             probes: [0; 3],
             speedups: HANDSHAKE_SPEEDUPS,
@@ -2796,14 +2800,14 @@ impl Connection {
                 // ended since: an answer a little longer than the window is
                 // all sent when the first two packets are acknowledged.
                 // Nor does it when the socket had no room for what came
-                // after the packet, unless the window had none either.
+                // after such a packet, unless the window has none either.
                 let limited = self.app_limited;
                 let (filled, held) = match space {
                     SpaceId::Data if full => (self.window_filled, 0),
                     SpaceId::Data => (self.window_filled, self.held_back),
                     _ => (0, 0),
                 };
-                let unused = |pn| limited && pn >= filled || pn < held;
+                let unused = |pn| pn >= filled && (limited || pn < held);
                 if let Some(sample) = acked.rtt_sample.filter(|_| newest_here) {
                     // The peer's ack delay counts in the application space
                     // only (RFC 9002, 5.3).
@@ -4931,6 +4935,21 @@ impl Connection {
         }
     }
 
+    /// The connection does not wait for the socket. If the peer has all there
+    /// was to send, what comes next is counted anew.
+    pub(crate) fn rest(&mut self) {
+        if self.in_flight == 0 && self.app_limited {
+            self.burst = 0;
+        }
+    }
+
+    /// It goes on after it has `waited` for the socket: that time counts for
+    /// the pacer, too.
+    pub(crate) fn waited(&mut self, waited: Duration) {
+        self.pacer
+            .waited(waited, self.cc.window(), self.rtt.smoothed);
+    }
+
     /// The socket has no room for what the connection has to send.
     pub(crate) fn hold_back(&mut self) {
         self.held_back = self.spaces[2].next_pn();
@@ -5382,6 +5401,7 @@ impl Connection {
         self.stats.sent_packets += 1;
         if in_flight {
             self.resend_now = false;
+            self.burst += total as u64;
             self.in_flight += total as u64;
             self.pacer.on_sent(total as u64);
         }
@@ -8462,6 +8482,43 @@ pub(crate) mod tests {
         assert!(grown > before, "{before} and {grown}");
         assert_eq!(acknowledged(4), grown);
         assert!(acknowledged(usize::MAX) > grown);
+    }
+
+    /// A flight that filled the window grows it by all that is acknowledged
+    /// of it, though the socket is full before the second ACK comes. What
+    /// has been sent counts until the peer has all there was.
+    #[test]
+    fn a_full_window_grows_for_each_ack_while_the_socket_is_full() {
+        let mut p = pair(Config {
+            pacing: false,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        p.client.rest();
+        assert_eq!(p.client.burst, 0);
+        let id = p.client.open(Dir::Bi).unwrap();
+        p.client.write(id, Bytes::from(vec![7; 100_000]));
+        let (mut buf, mut acks, mut sent) = (vec![0; 2048], Vec::new(), 0);
+        while let Some(n) = p.client.poll_transmit(p.now, &mut buf) {
+            sent += n as u64;
+            p.server.handle(p.now, &mut buf[..n]);
+            while let Some(n) = p.server.poll_transmit(p.now, &mut buf) {
+                acks.push(buf[..n].to_vec());
+            }
+        }
+        let before = p.client.cc.window();
+        assert!(acks.len() > 2 && sent < 100_000);
+        for mut ack in acks {
+            p.client.hold_back();
+            p.client.handle(p.now, &mut ack);
+            p.client.rest();
+        }
+        let grown = p.client.cc.window() - before;
+        assert!(grown * 10 > sent * 7, "{grown} of {sent}");
+        assert!(p.client.burst >= sent);
+        p.run(|_, _| {});
+        p.client.rest();
+        assert_eq!(p.client.burst, 0);
     }
 
     #[test]

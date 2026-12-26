@@ -832,6 +832,8 @@ impl Reordering {
 #[derive(Clone, Debug)]
 pub struct Pacer {
     tokens: u64,
+    /// Beside those: see [`waited`](Self::waited).
+    due: u64,
     last: Option<Instant>,
 }
 
@@ -848,7 +850,12 @@ const PACING_MIN_RTT: Duration = Duration::from_micros(1);
 
 impl Pacer {
     pub fn pack(&mut self, p: &mut Pack<'_>) {
-        let Pacer { tokens, last } = self;
+        // Nothing is due: see `catches_up`.
+        let Pacer {
+            tokens,
+            due: _,
+            last,
+        } = self;
         p.u64(tokens);
         p.option_instant(last);
     }
@@ -856,6 +863,7 @@ impl Pacer {
     pub fn new() -> Pacer {
         Pacer {
             tokens: 0,
+            due: 0,
             last: None,
         }
     }
@@ -896,7 +904,7 @@ impl Pacer {
     ) -> Option<Instant> {
         // Enough left: no need for the refill's divisions (the bucket is
         // capped, so refilling later gives the same tokens).
-        if self.tokens >= size && self.last.is_some() {
+        if (self.tokens >= size || self.due >= size) && self.last.is_some() {
             return None;
         }
         self.refill(now, window, rtt, max_datagram);
@@ -910,7 +918,27 @@ impl Pacer {
     }
 
     pub fn on_sent(&mut self, size: u64) {
-        self.tokens = self.tokens.saturating_sub(size);
+        if self.due >= size {
+            self.due -= size;
+        } else {
+            self.tokens = self.tokens.saturating_sub(size);
+        }
+    }
+
+    /// The connection was held back for `waited` by something else: what
+    /// would have gone meanwhile may go now, beside what the bucket holds. A
+    /// connection held back by the pacer and then by the socket would get no
+    /// further than one bucket each time there is room. Taken back with a
+    /// time of zero.
+    pub fn waited(&mut self, waited: Duration, window: u64, rtt: Duration) {
+        let rtt = rtt.max(PACING_MIN_RTT).as_nanos();
+        let due = u128::from(window) * 5 * waited.as_nanos() / (4 * rtt);
+        self.due = due.min(window.into()) as u64;
+    }
+
+    /// Whether something is left of what [`waited`](Self::waited) gave.
+    pub fn catches_up(&self) -> bool {
+        self.due > 0
     }
 }
 
@@ -1529,6 +1557,20 @@ mod tests {
             p.on_sent(d);
         }
         assert!(p.delay(later, d, w, rtt, d).is_some());
+        // Something else held it back for 8 ms: ten more.
+        p.waited(8 * MS, w, rtt);
+        for _ in 0..10 {
+            assert_eq!(p.delay(later, d, w, rtt, d), None);
+            p.on_sent(d);
+        }
+        assert!(p.delay(later, d, w, rtt, d).is_some());
+        // What is left of that does not stay, and no wait is worth more than
+        // a window.
+        p.waited(8 * MS, w, rtt);
+        p.waited(Duration::ZERO, w, rtt);
+        assert!(p.delay(later, d, w, rtt, d).is_some());
+        p.waited(Duration::MAX, w, Duration::ZERO);
+        assert_eq!(p.due, w);
     }
 
     fn counts(ect0: u64, ce: u64) -> Option<Ecn> {
