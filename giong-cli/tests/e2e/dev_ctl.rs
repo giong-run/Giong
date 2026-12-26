@@ -2372,8 +2372,13 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
 /// program before its first run (macOS, #908) holds it back before `main`,
 /// so a moment after the spawn may find it not started at all. The program
 /// here begins `main` 150 ms late, as such a system would make it, and says
-/// so; the runner's `ready` event must come 300 ms after that line, unless
-/// the line came only after the runner stopped waiting for one.
+/// so; the runner's `ready` event must come 300 ms after that line.
+///
+/// A line that is written, or read, only as the runner stops waiting for one
+/// changes nothing: alive counts then, as it must, and on a busy machine that
+/// is one start or another (#1258). So up to eight are made, and one that
+/// counted from the line is enough. A runner that counts from the spawn makes
+/// none: its starts count 150 ms after the line and a look later, or sooner.
 #[test]
 fn a_start_without_an_address_counts_from_when_main_began() {
     if !has_command("dev") || !toolchain("a_start_without_an_address_counts_from_when_main_began") {
@@ -2385,60 +2390,80 @@ fn a_start_without_an_address_counts_from_when_main_began() {
         "src/main.rs",
         "fn main() {\n    std::thread::sleep(std::time::Duration::from_millis(150));\n    \
          let now = std::time::SystemTime::now();\n    \
-         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
-         eprintln!(\"main began at {}\", at.as_millis());\n    \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();\n    \
+         eprintln!(\"main of {} began at {at}\", std::process::id());\n    \
          loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    }\n}\n",
     );
     let port = free_port();
-    let out = dev(&dir, &["--background"], port).run();
-    assert_eq!(out.code(), 0, "{}", out.dump());
-    // On a busy machine `--background` can be back before the program has
-    // written its line: the start counted without it then.
+    // How long after the spawn the runner waits for a line.
+    let waits = if cfg!(target_os = "macos") { 2000 } else { 300 };
+    let (mut starts, mut in_time) = (Vec::new(), false);
+    while starts.len() < 8 {
+        if !starts.is_empty() {
+            let out = dev(&dir, &["stop"], port).run();
+            assert_eq!(out.code(), 0, "{}", out.dump());
+        }
+        let out = dev(&dir, &["--background"], port).run();
+        assert_eq!(out.code(), 0, "{}", out.dump());
+        let (built, ready, began) = built_ready_began(&dir, &out);
+        // The two stamps are wall-clock times of two processes, and a machine
+        // may set its clock while the test runs: a Windows runner had them
+        // 286 ms apart, although the runner waits its 300 ms by a clock that
+        // cannot go back (#1075). A start counted from the spawn would be
+        // 150 ms after `main` began, so half of that difference is the slack:
+        // 75 ms.
+        if ready + 75 >= began + 300 {
+            return;
+        }
+        // The spawn comes after the build. A line this long after the build
+        // may have come when the runner no longer waited.
+        in_time |= began + 75 < built + waits;
+        starts.push(format!(
+            "main began {} ms after the build, and the start counted {} ms after that",
+            began.saturating_sub(built),
+            ready as i64 - began as i64
+        ));
+    }
+    let starts = starts.join("\n");
+    assert!(
+        !in_time,
+        "giong dev counted no start 300 ms after the program's main began:\n{starts}"
+    );
+    eprintln!("the system held every start back until giong dev waited no more:\n{starts}");
+}
+
+/// When the build of the start `out` tells of was done, when that start
+/// counted, and when its `main` began by its own word, in Unix ms. On a busy
+/// machine `--background` can be back before the program has written its line:
+/// the start counted without it then.
+fn built_ready_began(dir: &TempDir, out: &Out) -> (u64, u64, u64) {
     let (mut runner, mut service) = (String::new(), String::new());
-    let (mut ready, mut began) = (None, None);
     let since = Instant::now();
-    while (ready.is_none() || began.is_none()) && since.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
+    while since.elapsed() < Duration::from_secs(60) {
         runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
         service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
-        ready = runner
+        let events: Vec<_> = runner
             .lines()
             .filter_map(|l| giong_json::parse(l).ok())
-            .filter(|v| v["event"] == "ready")
-            .filter_map(|v| v["time"].as_u64())
-            .next_back();
-        began = service
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("main began at "))
-            .filter_map(|ms| ms.parse::<u64>().ok())
-            .next_back();
+            .collect();
+        let last = |event: &str| events.iter().rfind(|v| v["event"] == event);
+        if let (Some(built), Some(ready)) = (last("built"), last("ready")) {
+            let line = format!("main of {} began at ", ready["pid"].as_u64().unwrap_or(0));
+            let began = service
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix(line.as_str()))
+                .find_map(|ms| ms.parse().ok());
+            if let (Some(built), Some(ready), Some(began)) =
+                (built["time"].as_u64(), ready["time"].as_u64(), began)
+            {
+                return (built, ready, began);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let (Some(ready), Some(began)) = (ready, began) else {
-        panic!(
-            "the logs do not say when the start counted and when main began:\n{}\nthe \
-             runner's log:\n{runner}\nthe service's output:\n{service}",
-            out.dump()
-        );
-    };
-    if began > ready {
-        // A machine so busy that the program's first line came after the
-        // runner stopped waiting for one: alive counted, as it must.
-        eprintln!(
-            "main began {} ms after the start counted; nothing to check",
-            began - ready
-        );
-        return;
-    }
-    // The two stamps are wall-clock times of two processes, and a machine
-    // may set its clock while the test runs: a Windows runner had them 286 ms
-    // apart, although the runner waits its 300 ms by a clock that cannot go
-    // back (#1075). A start counted from the spawn would be 150 ms after
-    // `main` began, so half of that difference is the slack: 75 ms.
-    assert!(
-        ready + 75 >= began + 300,
-        "giong dev counted the start {} ms after the program's main began, not 300:\n{}\nthe \
-         runner's log:\n{runner}\nthe service's output:\n{service}",
-        ready - began,
+    panic!(
+        "the logs do not say when the start counted and when main began:\n{}\nthe runner's \
+         log:\n{runner}\nthe service's output:\n{service}",
         out.dump()
     );
 }
