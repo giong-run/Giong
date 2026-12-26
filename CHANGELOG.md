@@ -8,6 +8,54 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+This release closes holes in three places: take it soon if you serve HTTP/3, use the sandbox, or
+share a `giong-postgres` pool between tasks that change role or settings. An HTTP/3 or
+`giong-quic` server on the default engine, in every release since 1.3.0, could be made to send to
+addresses that never asked: a client that can forge source addresses drew 2,526 bytes to each of
+any number of them for as little as 33. Now it is followed to a few addresses, and each gets no
+more than RFC 9000 allows. In the sandbox, on Linux 7.0 or newer, a service started by a process
+that was allowed more kept what that process was allowed, while the report said that its own
+limits applied: code that took over a `ReadOnly` service could still write and delete files,
+unless the service had called `seal()`. That is so since 1.6.0. And a sealed process with
+`Network::None` could still send to the machine's Unix datagram sockets, such as the system
+log's. In a `giong-postgres` pool, when the reset between two tasks failed, the next task's
+statements ran in the session of the one before, with its role and its settings; the server ends
+that session now. Two smaller ones are listed below.
+
+What changes for you: `Client::transaction()` of `giong-postgres` no longer waits for the answer
+to `BEGIN`, which saves a round trip, so an error from `BEGIN` comes from the transaction's first
+statement. The pool uses the connection that was used last, so one that you do not need reaches
+its idle timeout. `middleware::Jwt` remembers the signatures it has verified: on one core with
+1,000 tokens in use, 121,300 requests a second instead of 12,300 with `ES256`; a token seen for
+the first time costs up to 0.7 µs more. Two processes that bind one port at the same moment no
+longer both get it. A QUIC server with a session store that outlives the process does one full
+handshake more for each client after this update.
+
+New, all off until you ask for them: `Builder::wait_guard` reports tasks that wait in
+`giong::sync` for too long and names the reason; `Server::spread_connections` lets a worker with
+too much of the load shed connections; `BodySender::send_shared` sends one allocation to
+thousands of subscribers, with 65% less CPU for events of 64 KiB over HTTP/1.1;
+`Pool::max_pipeline` limits what one Postgres connection takes on; and
+`Listener::set_auto_reconnect(false)` leaves reconnecting to you. The last of these is by
+@concacotdua, who also proposed `send_shared`.
+
+An open event stream over HTTP/1.1 costs the server 1,359 bytes instead of 9,991. On macOS
+`giong-http` with one worker answers 9% more requests, and `fs::read` of 4 KB files is 1.6 to 1.9
+times as fast, measured on an M4; with four workers on that machine, which the load fills,
+servers answer 0.5% to 1.3% fewer. On Windows Server 2025, on one CPU, a server answers 23% more
+small requests over 16 connections, and `fs::read` of small files by 16 tasks is 2.1 times as
+fast; over 256 connections a bare server lost 15% and 17% on two of 16 Windows Server 2022
+machines and gained on the other 14. The fixes cost CPU: an HTTP/1.1 request takes 0.4% to 0.7%
+more instructions than in 1.6.38, and a Postgres query 0.7% to 0.8% more.
+
+`giong dev` says that a change does not compile after 124 ms instead of 346, `giong dev status`
+gives the cause of a failed build or a 5xx, each git worktree gets its own port, and a new
+project passes its own CI under any name. On macOS, restart programs that run an older `giong`,
+such as an editor's `giong mcp`: they do not see a `giong dev` of this version. The rest is
+fixes, more than a hundred of them, most in `giong::sync`, the default QUIC engine, the HTTP/3
+client and Redis failover: a wait that could last for ever, a statement that never got its turn
+in a busy database pool, memory kept for tasks that had given up, a write lost.
+
 ## [1.6.38] - 2026-12-25
 
 This release closes four security holes: take it soon if you serve HTTP/2 or HTTP/3, or use the
