@@ -3609,38 +3609,56 @@ impl Dev {
 /// The program to start for a build. On Windows a running program cannot be
 /// removed or replaced, so cargo's next build of it fails ("failed to remove
 /// file ... Access is denied") for as long as the service runs: each start
-/// runs a copy instead, in `giong-dev/` next to cargo's file. Elsewhere a new
-/// build replaces the file without touching the running process, which
-/// runs cargo's file itself.
+/// runs a copy instead ([`copy_to_run`]). Elsewhere a new build replaces the
+/// file without touching the running process, which runs cargo's file itself.
 fn runnable(exe: &Path, n: u64) -> Result<PathBuf, Finding> {
-    #[cfg(windows)]
-    {
-        let dir = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("giong-dev");
-        // Copies of earlier starts first (it removes the folder when empty).
-        remove_copies(exe);
-        let _ = fs::create_dir_all(&dir);
-        let stem = exe
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "service".into());
-        let copy = dir.join(format!("{stem}-{}-{n}.exe", std::process::id()));
-        fs::copy(exe, &copy).map_err(|e| {
-            start_failed(format!(
-                "{} cannot be copied to {} to run it: {e}",
-                exe.display(),
-                copy.display()
-            ))
-        })?;
-        Ok(copy)
+    if !cfg!(windows) {
+        return Ok(exe.to_path_buf());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = n;
-        Ok(exe.to_path_buf())
-    }
+    // Copies of earlier starts first (it removes the folder when empty).
+    remove_copies(exe);
+    let start = format!("{}-{n}", std::process::id());
+    copy_to_run(exe, &start).map_err(|e| {
+        start_failed(format!(
+            "{} cannot be copied to {} to run it: {e}",
+            exe.display(),
+            copies_of(exe).0.display()
+        ))
+    })
+}
+
+/// Copies `exe` into a folder of this start's own, `giong-dev/<name>-<start>/`
+/// next to cargo's file, together with its symbols: the linker writes only the
+/// name of the `.pdb` into the program, and Windows looks for that beside it.
+/// Without it a panic of the service prints `stack backtrace:` and not one
+/// frame. The symbols cannot be left where cargo wrote them and be named to
+/// the service, since a program that has read them keeps the file, and the
+/// next build could not write it.
+fn copy_to_run(exe: &Path, start: &str) -> std::io::Result<PathBuf> {
+    let (dir, name) = copies_of(exe);
+    let dir = dir.join(format!("{name}-{start}"));
+    fs::create_dir_all(&dir)?;
+    let copy = dir.join(exe.file_name().unwrap_or_default());
+    let symbols = exe.with_file_name(format!("{}.pdb", name.replace('-', "_")));
+    std::thread::scope(|s| {
+        // In the time the program's own copy takes. Not every build has them
+        // (`debug = false`, the GNU toolchain): then there are none to copy.
+        s.spawn(|| {
+            if let Some(file) = symbols.file_name() {
+                let _ = fs::copy(&symbols, dir.join(file));
+            }
+        });
+        fs::copy(exe, &copy)
+    })?;
+    Ok(copy)
+}
+
+/// The folder of the copies [`runnable`] makes of `exe`, and the name they
+/// begin with.
+fn copies_of(exe: &Path) -> (PathBuf, String) {
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let name = exe.file_stem().unwrap_or_default();
+    (dir.join("giong-dev"), name.to_string_lossy().into_owned())
 }
 
 /// The file a started build runs. On Linux the kernel's link to the very
@@ -3734,39 +3752,46 @@ fn next_part(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<(usize, (u
     Ok((filled, (a, b)))
 }
 
-/// Removes the copies [`runnable`] made of `exe` (Windows): one whose
-/// process still runs cannot be removed and stays until the next call.
+/// Removes the copies [`runnable`] made of `exe` (Windows). One whose process
+/// still runs cannot be removed and stays until the next call, with its
+/// symbols.
 fn remove_copies(exe: &Path) {
-    #[cfg(windows)]
-    {
-        let dir = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("giong-dev");
-        let stem = exe
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if is_copy_of(&stem, &entry.file_name().to_string_lossy()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let _ = fs::remove_dir(&dir);
+    if !cfg!(windows) {
+        return;
     }
-    #[cfg(not(windows))]
-    let _ = exe;
+    let (dir, name) = copies_of(exe);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if is_copy_of(&name, &entry.file_name().to_string_lossy()) {
+            remove_copy(&entry.path(), exe);
+        }
+    }
+    let _ = fs::remove_dir(&dir);
 }
 
-/// Whether `name` is a copy [`runnable`] made of the binary `stem`:
-/// `<stem>-<pid>-<n>.exe`, and not one of another binary whose name starts
-/// the same (`app` and `app-worker`).
-#[cfg_attr(not(windows), allow(dead_code))] // tested everywhere
-fn is_copy_of(stem: &str, name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix(stem)
-        .and_then(|r| r.strip_prefix('-'))
-        .and_then(|r| r.strip_suffix(".exe"))
+/// Removes one copy of `exe`: its folder, or the single file an older giong
+/// made. The program goes first, since only it cannot be removed while it
+/// runs.
+fn remove_copy(copy: &Path, exe: &Path) {
+    let program = copy.join(exe.file_name().unwrap_or_default());
+    match fs::remove_file(&program) {
+        Ok(()) => {}
+        Err(_) if !program.exists() => {}
+        Err(_) => return,
+    }
+    if fs::remove_file(copy).is_err() {
+        let _ = fs::remove_dir_all(copy);
+    }
+}
+
+/// Whether `entry` of `giong-dev/` is a copy [`runnable`] made of the binary
+/// `name`: `<name>-<pid>-<n>`, or that with `.exe` from an older giong, and
+/// not one of another binary whose name starts the same (`app` and
+/// `app-worker`).
+fn is_copy_of(name: &str, entry: &str) -> bool {
+    let entry = entry.strip_suffix(".exe").unwrap_or(entry);
+    let Some(rest) = entry
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
     else {
         return false;
     };
@@ -5733,6 +5758,42 @@ mod tests {
         assert!(!is_copy_of("app", "app-12a4-1.exe"));
         assert!(!is_copy_of("app", "app.exe"));
         assert!(is_copy_of("app-worker", "app-worker-9-3.exe"));
+        assert!(is_copy_of("app", "app-1234-1"));
+        assert!(!is_copy_of("app", "app-worker-1234-1"));
+        assert!(!is_copy_of("app", "app-1234"));
+    }
+
+    #[test]
+    fn a_copy_to_run_has_the_symbols_the_program_names() {
+        let root = std::env::temp_dir().join(format!("giong-dev-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // The linker names them after the crate, which has no hyphens.
+        let (exe, symbols) = (root.join("my-app.exe"), root.join("my_app.pdb"));
+        fs::write(&exe, "program").unwrap();
+        fs::write(&symbols, "symbols").unwrap();
+        let copy = copy_to_run(&exe, "7-1").unwrap();
+        let dir = root.join("giong-dev").join("my-app-7-1");
+        assert_eq!(copy, dir.join("my-app.exe"));
+        assert_eq!(fs::read(&copy).unwrap(), b"program");
+        assert_eq!(fs::read(dir.join("my_app.pdb")).unwrap(), b"symbols");
+        assert!(is_copy_of("my-app", "my-app-7-1"));
+
+        // A build without them starts all the same.
+        fs::remove_file(&symbols).unwrap();
+        let bare = copy_to_run(&exe, "7-2").unwrap();
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        assert_eq!(names(bare.parent().unwrap()), 1);
+
+        // Both go with all they hold, and so does what an older giong left.
+        let old = root.join("giong-dev").join("my-app-6-1.exe");
+        fs::write(&old, "program").unwrap();
+        for copy in [&dir, bare.parent().unwrap(), &old] {
+            remove_copy(copy, &exe);
+            assert!(!copy.exists(), "{}", copy.display());
+        }
+        assert!(copy_to_run(&root.join("none.exe"), "7-3").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5949,6 +6010,24 @@ mod tests {
                  \x20  4: api::util::helper\n\
                  \x20            at /home/k/api/src/util.rs:9:1\n\
                  after"
+            )
+        );
+        // As Windows writes one.
+        let windows = "stack backtrace:\n\
+                       \x20  0: std::panicking::panic_handler\n\
+                       \x20            at /rustc/abc/library\\std\\src\\panicking.rs:676\n\
+                       \x20  1: api::main\n\
+                       \x20            at .\\src\\main.rs:4\n\
+                       \x20  2: tiny::run\n\
+                       \x20            at C:\\Users\\k\\.cargo\\registry\\src\\tiny-1.0.0\\src\\lib.rs:9\n\
+                       \x20  3: core::ops::function::FnOnce::call_once<void (*)(),tuple$<> >\n\
+                       \x20            at /rustc/abc/library\\core\\src\\ops\\function.rs:250";
+        assert_eq!(
+            trim_backtraces(&lines(windows), None),
+            lines(
+                "stack backtrace (3 frames of the standard library and dependencies left out; .giong/dev.log has them):\n\
+                 \x20  1: api::main\n\
+                 \x20            at .\\src\\main.rs:4"
             )
         );
         // Lines that only look like a backtrace's are kept.
