@@ -213,6 +213,9 @@ struct State {
     taken: usize,
     connecting: usize,
     waiting: usize,
+    /// The statements that wait for a connection.
+    statements: Statements,
+    /// The tasks that wait in `get`.
     waiters: Vec<Waker>,
     /// The tasks waiting in `get`, oldest first.
     tickets: VecDeque<u64>,
@@ -237,6 +240,43 @@ struct State {
     reaper_waker: Option<Waker>,
     /// The pool was dropped.
     stopped: bool,
+}
+
+/// The shared statements that wait for a connection. All are woken at once.
+#[derive(Default)]
+struct Statements {
+    wakers: Vec<Waker>,
+    /// Those not woken: as many as `wakers`, less the ones that gave up.
+    asleep: usize,
+    /// Those woken that have not looked yet.
+    called: usize,
+    /// How often they were woken.
+    round: u64,
+}
+
+impl Statements {
+    /// One waits. Returns the round, for [`leave`](Self::leave).
+    fn wait(&mut self, waker: Waker) -> u64 {
+        self.wakers.push(waker);
+        self.asleep += 1;
+        self.round
+    }
+
+    /// One that waited since `round` looks again, or gives up.
+    fn leave(&mut self, round: u64) {
+        if round == self.round {
+            self.asleep -= 1;
+        } else {
+            self.called -= 1;
+        }
+    }
+
+    /// Those to wake now.
+    fn call(&mut self) -> Vec<Waker> {
+        self.round += 1;
+        self.called += std::mem::take(&mut self.asleep);
+        std::mem::take(&mut self.wakers)
+    }
 }
 
 /// An open connection that is not taken.
@@ -403,12 +443,29 @@ impl Drop for Connecting<'_> {
 }
 
 /// Undoes the `waiting` count however the wait ends.
-struct Waiting<'a>(&'a Pool);
+struct Waiting<'a> {
+    pool: &'a Pool,
+    /// Since when a statement waits: see [`Statements::wait`].
+    round: Option<u64>,
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.inner.state.borrow_mut().waiting -= 1;
+        let mut st = self.pool.inner.state.borrow_mut();
+        st.waiting -= 1;
+        if let Some(round) = self.round {
+            st.statements.leave(round);
+        }
     }
+}
+
+/// What a task waits with [`Pool::acquire`] for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiter {
+    /// A shared connection, for one statement.
+    Statement,
+    /// A connection of its own, in [`Pool::get`].
+    Get,
 }
 
 /// A task's place in the line for [`Pool::get`]: given up however the wait
@@ -638,7 +695,8 @@ impl Pool {
     /// shared statement goes on it) and handed over once the statements
     /// already on it are answered, so shared statements cannot keep it
     /// waiting. When the pool has room for more than one connection, one is
-    /// always left to the shared statements.
+    /// always left to the shared statements. Statements that wait for a
+    /// connection go before a task that asks for one anew.
     ///
     /// The connection goes back when the [`PooledClient`] is dropped, and its
     /// session is reset first if it may have changed (see the type's
@@ -652,7 +710,7 @@ impl Pool {
             number: Cell::new(None),
         };
         let client = self
-            .acquire(|st, max, _| {
+            .acquire(Waiter::Get, |st, max, _| {
                 let my_turn = match ticket.number.get() {
                     None => st.tickets.is_empty(),
                     Some(n) => st.tickets.front() == Some(&n),
@@ -758,7 +816,7 @@ impl Pool {
     /// it on that connection.
     async fn shared(&self) -> Result<Lent<'_>, Error> {
         let client = self
-            .acquire(|st, max, now| {
+            .acquire(Waiter::Statement, |st, max, now| {
                 let room = st.room(max);
                 // Busy means used by other tasks right now.
                 // A connection past its lifetime takes no new statement, so
@@ -819,11 +877,29 @@ impl Pool {
         })
     }
 
-    /// Wakes every task waiting for a connection, to look again.
+    /// Wakes every task waiting for a connection, to look again: the statements
+    /// first (see [`let_called_look`](Self::let_called_look)).
     fn notify(&self) {
-        let waiters = std::mem::take(&mut self.inner.state.borrow_mut().waiters);
-        for w in waiters {
+        let (statements, tasks) = {
+            let mut st = self.inner.state.borrow_mut();
+            (st.statements.call(), std::mem::take(&mut st.waiters))
+        };
+        for w in statements.into_iter().chain(tasks) {
             w.wake();
+        }
+    }
+
+    /// Before a task of `get` looks: a statement that was called for room looks
+    /// first. That task may be the one which made the room, and asks again at
+    /// once, over and over. Two turns, as a set of futures in one task may poll
+    /// a future again at once when it wakes itself, before the statement's task
+    /// runs; no more, as the statement may be a future that nobody polls.
+    async fn let_called_look(&self) {
+        for _ in 0..2 {
+            if self.inner.state.borrow().statements.called == 0 {
+                break;
+            }
+            giong::yield_now().await;
         }
     }
 
@@ -831,6 +907,7 @@ impl Pool {
     /// opened for the caller (`Err(client)`), or the wait times out.
     async fn acquire<T>(
         &self,
+        kind: Waiter,
         mut decide: impl FnMut(&mut State, usize, Instant) -> Decision<T>,
     ) -> Result<Result<T, Client>, Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Pool, "mysql");
@@ -841,6 +918,9 @@ impl Pool {
         let failed_before = self.inner.state.borrow().connect_errors;
         let mut waited = false;
         loop {
+            if kind == Waiter::Get {
+                self.let_called_look().await;
+            }
             let decision = {
                 let mut st = self.inner.state.borrow_mut();
                 let none_open = st.shared.is_empty() && st.draining.is_empty() && st.taken == 0;
@@ -891,7 +971,10 @@ impl Pool {
                 Decision::Wait => {
                     waited = true;
                     self.inner.state.borrow_mut().waiting += 1;
-                    let _waiting = Waiting(self);
+                    let mut waiting = Waiting {
+                        pool: self,
+                        round: None,
+                    };
                     let mut registered = false;
                     let woken = poll_fn(|cx| {
                         if registered {
@@ -899,7 +982,11 @@ impl Pool {
                         }
                         registered = true;
                         let mut st = self.inner.state.borrow_mut();
-                        st.waiters.push(cx.waker().clone());
+                        if kind == Waiter::Statement {
+                            waiting.round = Some(st.statements.wait(cx.waker().clone()));
+                        } else {
+                            st.waiters.push(cx.waker().clone());
+                        }
                         // A connection kept busy only by statements whose
                         // tasks stopped waiting (a timeout dropped them) is
                         // free once they are answered, which nothing else
@@ -964,7 +1051,9 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             st.rest(now, period);
             if room {
                 // Room for a new connection.
-                std::mem::take(&mut st.waiters)
+                let mut all = st.statements.call();
+                all.append(&mut st.waiters);
+                all
             } else {
                 Vec::new()
             }
@@ -1116,7 +1205,13 @@ impl Drop for PooledClient {
                     used: now,
                     expires: self.expires,
                 });
-                st.rebalance(self.pool.inner.max_size);
+                // The only connection goes to the statements that wait, and is
+                // set aside for the next task of `get` when that one looks,
+                // after them.
+                if self.pool.inner.max_size > 1 || st.statements.asleep + st.statements.called == 0
+                {
+                    st.rebalance(self.pool.inner.max_size);
+                }
             }
         }
         self.pool.notify();
