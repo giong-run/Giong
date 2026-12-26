@@ -21,6 +21,9 @@ use crate::watch;
 pub struct Outcome {
     pub ok: bool,
     pub findings: Vec<Finding>,
+    /// How many of `findings` are errors of the compiler: the first ones. One
+    /// mistake in a macro can make 100,000, too many to count for each.
+    errors: usize,
     /// Rendered diagnostics, for people, errors first.
     pub rendered: Vec<String>,
     /// Executables built (path, target name).
@@ -599,10 +602,8 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
                 // Errors first, in the order they came; `rendered` stays
                 // parallel to `findings`.
                 let at = if finding.severity == Severity::Error {
-                    out.findings
-                        .iter()
-                        .take_while(|f| f.severity == Severity::Error)
-                        .count()
+                    out.errors += 1;
+                    out.errors - 1
                 } else {
                     out.findings.len()
                 };
