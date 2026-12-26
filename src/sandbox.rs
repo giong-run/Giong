@@ -23,9 +23,10 @@
 //!   classic BPF filters on `openat` and `openat2` that refuse an open for
 //!   writing, creating or truncating, on the workers' rings and on new rings.
 //! - `Layer::ConnectFilters` (Linux 7.2.11, feature `unstable-grants`, only
-//!   with an effect manifest whose connect rules are all addresses and
-//!   ranges): a classic BPF filter on io_uring's `connect` that lets a ring
-//!   reach only those addresses and ports (and Unix sockets), from start-up.
+//!   on the io_uring driver and with an effect manifest whose connect rules
+//!   are all addresses and ranges): a classic BPF filter on io_uring's
+//!   `connect` that lets a ring reach only those addresses and ports (and
+//!   Unix sockets), from start-up.
 //!   [`seal`] then refuses `connect(2)` on an io_uring runtime, so that the
 //!   rings are the only way to connect. Kernels from 7.2 to 7.2.10 gave the
 //!   filter a zeroed end of some IPv6 addresses (CVE-2026-99042): giong uses
@@ -36,9 +37,11 @@
 //! [`Builder::block_on`], every worker, and every thread they or giong's
 //! thread pools start after. The kernel keeps these restrictions for the life
 //! of each thread: they outlive the runtime and cannot be lifted. Child
-//! processes inherit the per-task restrictions too, except across `execve`
-//! on Linux 7.0 to 7.1.7, which drop them (CVE-2026-80713, fixed in 7.1.8
-//! and 7.2; a sealed process cannot `execve`).
+//! processes inherit the per-task restrictions too, except that `execve` on
+//! Linux 7.0 to 7.1.7 drops them from a thread that has used io_uring
+//! (CVE-2026-80713, fixed in 7.1.8 and 7.2; a sealed process cannot
+//! `execve`). A child with a sandbox of its own that allows less adds
+//! filters to what it inherited.
 //!
 //! What the sandbox allows:
 //!
@@ -948,14 +951,18 @@ pub(crate) fn apply_thread(sandbox: &Sandbox) -> io::Result<Vec<LayerReport>> {
             if sandbox.mode == Mode::Require {
                 return Err(conflict(files, other));
             }
-            return Ok(vec![LayerReport {
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut lines = vec![LayerReport {
                 layer: Layer::TaskRestrictions,
                 state: LayerState::Unavailable,
                 detail: format!(
                     "another runtime of this process already restricted its threads with \
                      FileAccess::{other:?}, and a thread keeps the first restriction it gets"
                 ),
-            }]);
+            }];
+            #[cfg(target_os = "linux")]
+            lines.extend(linux::apply_beside(files, other));
+            return Ok(lines);
         }
     }
     Ok(apply_thread_here(files))
@@ -982,18 +989,41 @@ fn apply_thread_here(_files: FileAccess) -> Vec<LayerReport> {
     ]
 }
 
+/// The [`FileAccess`] of the thread layer this process applied, if any.
+fn thread_policy() -> Option<FileAccess> {
+    decode(THREAD_POLICY.load(Ordering::Acquire))
+}
+
+/// What a thread that the caller starts has from it: for [`note_given`] or
+/// [`cover_thread`], called on that thread.
+pub(crate) fn given_to_threads() -> u8 {
+    #[cfg(target_os = "linux")]
+    return linux::thread_filters();
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// Notes on a thread that giong starts what it has from the one that started
+/// it, before a sandbox is applied to it.
+pub(crate) fn note_given(given: u8) {
+    #[cfg(target_os = "linux")]
+    linux::note_given(given);
+    #[cfg(not(target_os = "linux"))]
+    let _ = given;
+}
+
 /// Gives a thread that giong starts (a blocking or compute thread) the
 /// thread layer this process applied, if any. A thread started by a covered
-/// thread already has it from its parent; this covers the others. Without a
-/// sandbox it is one atomic load.
-pub(crate) fn cover_thread() {
-    let Some(files) = decode(THREAD_POLICY.load(Ordering::Acquire)) else {
+/// thread already has it from its parent; this covers the others, and adds
+/// what the parent did not have (`given`). Without a sandbox it is one
+/// atomic load.
+pub(crate) fn cover_thread(given: u8) {
+    let Some(files) = thread_policy() else {
         return;
     };
+    note_given(given);
     #[cfg(target_os = "linux")]
-    {
-        let _ = linux::apply_thread(files);
-    }
+    let _ = linux::apply_thread(files);
     #[cfg(not(target_os = "linux"))]
     let _ = files;
 }
@@ -1056,7 +1086,23 @@ pub(crate) fn finish(
             // worker's ring and on new rings. The worst of the two counts.
             Layer::OpenFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
             #[cfg(feature = "unstable-grants")]
-            Layer::ConnectFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
+            Layer::ConnectFilters => {
+                let line = lines.max_by_key(|l| rank(l.state)).cloned();
+                // On the thread's new rings alone it says nothing of the
+                // worker's own connects.
+                let on_ring = ring.iter().any(|l| l.layer == layer);
+                line.map(|l| match l.state {
+                    LayerState::Applied if !on_ring => LayerReport {
+                        state: LayerState::Unavailable,
+                        detail: "this worker runs on the epoll driver and connects with \
+                                 connect(2), which no ring's filter sees: Landlock keeps \
+                                 connects to the manifest's ports"
+                            .into(),
+                        ..l
+                    },
+                    _ => l,
+                })
+            }
             _ => lines.next().cloned(),
         };
         layers.push(line.unwrap_or_else(|| LayerReport {
@@ -1289,5 +1335,40 @@ mod tests {
             w.report.layer(Layer::OpenFilters).unwrap().state,
             LayerState::Unavailable
         );
+    }
+
+    /// An epoll worker connects with connect(2): a filter on its thread's
+    /// new rings is no filter on its connects.
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    fn connect_filters_on_new_rings_alone_do_not_hold_a_worker() {
+        let line = |layer, state| LayerReport {
+            layer,
+            state,
+            detail: String::new(),
+        };
+        let connects = |ring, thread| {
+            let lines = |state: Option<_>| {
+                state
+                    .map(|s| line(Layer::ConnectFilters, s))
+                    .into_iter()
+                    .collect()
+            };
+            finish(&Sandbox::best_effort(), lines(ring), lines(thread))
+                .unwrap()
+                .report
+                .layer(Layer::ConnectFilters)
+                .unwrap()
+                .clone()
+        };
+        let applied = Some(LayerState::Applied);
+        assert_eq!(connects(applied, applied).state, LayerState::Applied);
+        let l = connects(None, applied);
+        assert_eq!(l.state, LayerState::Unavailable);
+        assert!(l.detail.contains("epoll"), "{}", l.detail);
+        // What the thread says is otherwise kept.
+        let l = connects(None, Some(LayerState::NotNeeded));
+        assert_eq!(l.state, LayerState::NotNeeded);
+        assert_eq!(l.detail, "");
     }
 }
