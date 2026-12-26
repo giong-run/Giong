@@ -206,7 +206,8 @@ OOM-killed or a well-behaved client mixed in stops getting answers
 ([scripts/slow-uploads.sh](../scripts/slow-uploads.sh)). The same job then runs it in 48 MiB
 and opens idle connections until it refuses them, and fails if the container is
 OOM-killed, if the connections it holds stop being served, or if it does not take new ones
-once those close ([scripts/idle-connections.sh](../scripts/idle-connections.sh)).
+once those close; and once more in 512 MiB lowered to 48 MiB while the server runs
+([scripts/idle-connections.sh](../scripts/idle-connections.sh)).
 
 ## Staying under the memory limit
 
@@ -239,6 +240,13 @@ let rt = giong::Builder::new()
 `memory_limit(0)` without a cgroup limit fails at `build()` with
 [GIONG-E0084](errors/E0084.md); pass a number of bytes there instead, which also counts the
 process's resident memory.
+
+The container's limit can change while the server runs: a Kubernetes pod resized in place, or
+`docker update --memory`. `memory_limit`, `min_free_memory` and the default
+`max_buffered_request_bytes` go by the new one within a tenth of a second, lowered or raised;
+a number of bytes you set yourself stays as set. Lowering the limit below what the
+container uses already can still get it killed by the kernel, so look at its use first
+(`memory.current` of its cgroup, `docker stats`).
 
 What it does and does not do, measured with attacks on giong-http in 64, 128 and 256 MiB
 containers ([bench/results/memory-limit](../bench/results/memory-limit/README.md)):

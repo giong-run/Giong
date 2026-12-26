@@ -339,6 +339,27 @@ fn recv_and_recv_with_fds_do_not_mix() {
     });
 }
 
+/// A datagram that carries descriptors nobody asked for arrives like any
+/// other, with `recv` and with `recv_from`: the kernel closes the
+/// descriptors, and no sender can make a server's receive fail by adding
+/// some.
+#[test]
+fn descriptors_nobody_asked_for_do_not_fail_a_receive() {
+    giong::block_on(async {
+        let (a, b) = UnixDatagram::pair().unwrap();
+        let (mut reader, writer) = os_pipe().unwrap();
+        for text in [&b"one"[..], &b"two"[..]] {
+            a.send_with_fds(text, &[writer.as_fd()]).await.0.unwrap();
+        }
+        drop(writer);
+        let (res, buf) = b.recv(Vec::with_capacity(16)).await;
+        assert_eq!((res.unwrap(), &buf[..]), (3, &b"one"[..]));
+        let (res, buf) = b.recv_from(Vec::with_capacity(16)).await;
+        assert_eq!((res.unwrap().0, &buf[..]), (3, &b"two"[..]));
+        assert!(all_writers_closed(&mut reader), "a descriptor leaked");
+    });
+}
+
 /// A receive whose future is dropped after the kernel delivered descriptors
 /// closes them; one dropped before leaves the message queued, and closing
 /// the socket closes them. Either way nothing leaks.

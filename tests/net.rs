@@ -1808,6 +1808,47 @@ fn a_port_shared_by_another_process_is_refused() {
     });
 }
 
+/// The same when this process holds the port on another address: that says
+/// nothing about who holds it on this one. The workers of this process, and
+/// its own sockets on every address, still share.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_held_on_one_address_is_not_shared_with_others_on_the_next() {
+    use socket2::{Domain, Socket, Type};
+    // Every address of 127.0.0.0/8 is this machine's.
+    let ip = |last: u8, port: u16| SocketAddr::from(([127, 0, 0, last], port));
+    let shared = |ty: Type, addr: SocketAddr| {
+        let sock = Socket::new(Domain::IPV4, ty, None)?;
+        sock.set_reuse_address(ty == Type::STREAM)?;
+        sock.set_reuse_port(true)?;
+        sock.bind(&addr.into())?;
+        std::io::Result::Ok(sock)
+    };
+    giong::block_on(async {
+        let mine = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = mine.local_addr().unwrap().port();
+        let other = shared(Type::STREAM, ip(2, port)).unwrap();
+        other.listen(16).unwrap();
+        let err = TcpListener::bind(ip(2, port)).expect_err("joined another process's listener");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+        // A second worker, a third address, and every address.
+        let _worker = TcpListener::bind(ip(1, port)).unwrap();
+        let _third = TcpListener::bind(ip(3, port)).unwrap();
+        drop(other);
+        let _all = TcpListener::bind(("0.0.0.0", port)).unwrap();
+        let _fourth = TcpListener::bind(ip(4, port)).unwrap();
+
+        let mine = giong::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = mine.local_addr().unwrap().port();
+        let mine = giong::net::UdpSocket::bind(ip(5, port)).unwrap();
+        let _other = shared(Type::DGRAM, ip(6, port)).unwrap();
+        let err = giong::net::UdpSocket::bind(ip(6, port)).expect_err("joined another's socket");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+        let _worker = giong::net::UdpSocket::bind(ip(5, port)).unwrap();
+        drop(mine);
+    });
+}
+
 /// Dropping a listener and binding the same address again at once works,
 /// although the socket is closed through the ring a moment later; and every
 /// listener bound meanwhile shares the port.

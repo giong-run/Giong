@@ -114,7 +114,8 @@ CRATES = {
                "TLS verified by default for remote hosts; SCRAM-SHA-256; `require_auth`",
                "Arrays as `&[T]` and `Vec<T>`; several hosts with failover and `target_session_attrs`",
                "Behind features: rows streamed (`stream`), `LISTEN`/`NOTIFY` (`listen`), `COPY` (`copy`)"],
-        fact="196.5k statements/s over one shared connection with `gather_answers` (off by default), Bun 146.8k"),
+        fact="196.5k one-row SELECTs/s over one shared connection with `gather_answers` (Bun 146.8k); without it, "
+             "the default, 49.9k against Bun's 130.6k"),
     "giong-mysql": dict(
         layer="clients", what="MySQL and MariaDB client and pool",
         short="MySQL and MariaDB client and pool, built the same way as giong-postgres.",
@@ -124,7 +125,7 @@ CRATES = {
                "Prepared statements on the binary protocol, cached per connection",
                "TLS; `caching_sha2_password` and `mysql_native_password`",
                "`query_sets` for every result set of a stored procedure; rows streamed behind `stream`"],
-        fact="100 rows per statement: 38.9k/s against SQLx's 10.4k"),
+        fact="One row by key: 185.8k statements/s against mysql_async's 117.0k"),
     "giong-redis": dict(
         layer="clients", what="Redis client, Cluster, Sentinel",
         short="Redis client on RESP3: pipelining across tasks, Pub/Sub, a pool.",
@@ -178,7 +179,7 @@ CRATES = {
                "Repeated keys, lone surrogates and too-deep nesting refused, each with a `GIONG-E43xx` code",
                "`giong_json::serde::{from_str, to_vec}` for any `Deserialize` or `Serialize` type",
                "Floats printed and read by its own code, byte for byte as serde_json writes them"],
-        fact="parses into a value 1.5 to 2.1 times as fast as serde_json, into structs from level to 1.65 times"),
+        fact="parses into a value 1.5 to 2.1 times as fast as serde_json with `preserve_order` and `float_roundtrip`, into structs from level to 1.65 times"),
     "giong-flate": dict(
         layer="protocols", what="deflate, zlib and gzip",
         short="deflate, zlib and gzip in safe Rust, in steps or at once, with limits against decompression bombs.",
@@ -248,7 +249,7 @@ HERO = dict(
 FIGURES = [
     ("2.80", "M/s", "requests on 8 cores",
      "One small hand-written server on each runtime, on bare metal over 25 Gbit/s, with giong 1.5: tuned "
-     "Monoio 2.74M, raw Tokio 2.42M. giong-http, the full server, 2.55M."),
+     "Monoio 2.74M, raw Tokio 2.42M, its cores not full. giong-http, the full server, 2.55M."),
     ("190", "bytes", "per idle HTTP/1.1 connection",
      "Of the process, after a second at rest. Bun takes 349, Node with Fastify 12,072 and Go 19,637, in the same run."),
     ("0.05", "", "system calls per request",
@@ -375,32 +376,32 @@ SCOREBOARD = dict(
     rows=[
         ("Memory per idle HTTP/2 connection", "giong-http", "axum",
          2.7, 23.8, "2.7 KiB", "23.8 KiB", "8.8×", "lower is better", "bench/h2.sh", "lower"),
-        ("File reads", "giong::fs", "tokio::fs",
-         1328, 163, "1.33M", "163k", "8×", "4 KiB reads/s, cached", "bench/fs.sh"),
-        ("MySQL", "giong-mysql", "SQLx",
-         150.7, 29.3, "150.7k", "29.3k", "5.1×", "statements/s, one row by key", "bench/mysql.sh"),
+        ("File reads", "giong::fs", "Tokio, spawn_blocking",
+         1212, 158, "1.21M", "158k", "7.7×", "4 KiB reads/s, cached", "bench/fs.sh"),
         ("HTTP/2 over TLS", "giong-http", "axum",
-         1658.9, 346.5, "1.66M", "347k", "4.8×", "requests/s, bare metal", "bench/h2.sh"),
+         1658.9, 346.5, "1.66M", "347k", "4.8×", "requests/s, 27-byte answers, bare metal", "bench/h2.sh"),
         ("PostgreSQL", "giong-postgres", "tokio-postgres, deadpool",
-         311.4, 93.8, "311.4k", "93.8k", "3.3×", "statements/s, one row by key", "bench/postgres.sh"),
+         390.6, 125.1, "390.6k", "125.1k", "3.1×", "statements/s, one row by key", "bench/postgres.sh"),
+        ("MySQL", "giong-mysql", "mysql_async",
+         185.8, 117.0, "185.8k", "117.0k", "1.6×", "statements/s, one row by key", "bench/mysql.sh"),
         ("gRPC", "giong-grpc", "tonic",
          259.0, 172.8, "259.0k", "172.8k", "1.5×", "100-byte unary calls/s, tonic's client", "bench/grpc.sh"),
         ("HTTPS", "giong-http + giong-tls", "axum + rustls",
-         393.2, 304.2, "393.2k", "304.2k", "1.3×", "requests/s, bare metal", "bench/tls.sh"),
+         393.2, 304.2, "393.2k", "304.2k", "1.3×", "requests/s, 27-byte answers, bare metal", "bench/tls.sh"),
         ("HTTP/3", "giong-http", "h3 on quinn",
-         395.7, 307.6, "395.7k", "307.6k", "1.3×", "requests/s, bare metal",
+         395.7, 307.6, "395.7k", "307.6k", "1.3×", "requests/s, 27-byte answers, bare metal",
          "bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md"),
         ("Routing and JSON", "giong-web", "axum",
          152.5, 118.3, "152.5k", "118.3k", "1.3×", "requests/s", "bench/web.sh"),
         ("Redis", "giong-redis", "redis-rs",
-         640, 492, "640k", "492k", "1.3×", "GETs/s, at half the CPU", "bench/redis.sh"),
+         640, 492, "640k", "492k", "1.3×", "GETs/s, at half the CPU per command", "bench/redis.sh"),
     ],
     losses=[
         "**Short requests beside long computations.** On two cores, with one request in twenty computing for a "
         "millisecond, p99 is 2.37 ms against Tokio's 1.29: Tokio moves waiting work to another core. "
         "giong-http does that only with `Server::rescue_after`, which costs throughput and is off by default.",
-        "**One core against tuned Monoio.** Level on small answers, 4% to 6% fewer requests on 16 KB answers "
-        "and 1 KB uploads over 16 connections, with a p99 24% to 42% higher.",
+        "**One core against Monoio.** Level over 64 connections. Over 16, giong serves 6% to 9% fewer 1 KB answers, "
+        "9% to 10% fewer 1 KB uploads and up to 7% fewer 16 KB answers, depending on Monoio's io_uring settings.",
         "**One PostgreSQL connection shared by every task.** 6% behind tokio-postgres (52.1k against 55.6k "
         "statements/s) unless `Config::gather_answers` is on.",
         "**A hand-written loop.** On one bare-metal core giong-http serves 488k requests/s; the same answer "
@@ -408,18 +409,23 @@ SCOREBOARD = dict(
         "**WebSocket.** Bun holds an idle one in 0.99 KB against giong's 1.25, and sends bursts to a "
         "thousand subscribers at almost twice the rate.",
         "**QUIC.** On one bare-metal core quinn moves 14.8 Gbit/s in bulk and a test server on giong's sockets 10.5, "
-        "and quinn answers 680k small requests/s against 498k. giong-quic itself has been measured only in a VM: "
-        "level on small requests, and in bulk 5% behind quinn over one connection and 14% ahead over four.",
+        "and quinn answers 680k small requests/s against 498k. giong-quic's own raw streams have been measured only "
+        "in a VM: level on small requests, and in bulk, both sending with `write_chunk`, 5% behind quinn over one "
+        "connection and 14% ahead over four (with `write_all` on both sides 24% behind and 8% ahead).",
     ],
-    foot=("One core per side on a 4-vCPU cloud VM, or on an 8-core AMD EPYC 4345P where a row says bare "
+    foot=("In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a "
+          "fixed string; the routing row compares like with like. On 8 KB answers HTTP/2 is 2.4 times axum and "
+          "HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres sends "
+          "the statements of 64 tasks over 3. "
+          "One core per side on a 4-vCPU cloud VM, or on an 8-core AMD EPYC 4345P where a row says bare "
           "metal. Most of these runs are from November 2026, before 1.6: they compare designs, they are not a "
-          "promise about the newest release. Method, dates, raw data and every other row are in "
+          "promise about the newest release. Method, raw data and every other row are in "
           "[the benchmark tables](https://giong.run/docs/benchmark-tables/)."),
 )
 
 # ---------------------------------------------------------------- home: build
-# bench/build.sh, bench/results/build/cloud-4vcpu/summary.md: the same three-route
-# service on giong-web 1.3.0 and on axum + tokio + tower-http.
+# bench/build.sh, bench/results/build/cloud-4vcpu-1.6.37/summary.md: the same three-route
+# service on giong-web 1.6.37 and on axum + tokio + tower-http.
 # The benchmarks page's dev kit section; every number from the folder in `src`.
 DEVKIT_BENCH = dict(
     h2="The dev\u00a0kit, measured",
@@ -451,30 +457,32 @@ DEVKIT_BENCH = dict(
 )
 
 BUILD = dict(
-    h2="Light enough to build in seconds",
+    h2="Fourteen crates to build",
     lede=("giong's stack is its own crates, with no macros in the runtime or the framework. The "
-          "same small JSON service, with request ids, logging, compression and a timeout, built "
-          "on giong-web and on axum with tower-http:"),
+          "same small JSON service, with request ids, logging, gzip and a timeout, on giong-web and "
+          "on axum with tower-http, each crate with its default features and only the extra ones it needs. The clean debug build is a "
+          "quarter shorter. An edit and a release build take about as long on both, and giong's "
+          "binary is 5% larger:"),
     rows=[  # (what, giong, axum, giong value, axum value) -- lower is better on every row
-        ("Crates in the build", "22", "83", 22, 83),
-        ("Clean debug build", "7.4 s", "18.8 s", 7.4, 18.8),
-        ("Rebuild after a one-line edit", "0.56 s", "0.87 s", 0.56, 0.87),
-        ("`target/` after a debug build", "181 MB", "403 MB", 181, 403),
-        ("Clean release build", "11.4 s", "33.9 s", 11.4, 33.9),
-        ("Release binary, stripped", "1.45 MB", "3.60 MB", 1.45, 3.60),
+        ("Crates in the build", "14", "72", 14, 72),
+        ("Clean debug build", "9.0 s", "12.3 s", 8.96, 12.26),
+        ("Rebuild after a one-line edit", "0.59 s", "0.65 s", 0.587, 0.648),
+        ("`target/` after a debug build", "210 MB", "302 MB", 210, 302),
+        ("Clean release build", "16.4 s", "18.1 s", 16.37, 18.15),
+        ("Release binary, stripped", "1.96 MB", "1.86 MB", 1.958, 1.861),
     ],
-    foot=("Measured with giong-web 1.3.0 in November 2026 on a 4-vCPU cloud VM with Rust 1.97, mean of two "
+    foot=("Measured with giong-web 1.6.37 in December 2026 on a 4-vCPU cloud VM with Rust 1.100, mean of three "
           "rounds; times ±10%, sizes exact. A larger service has not been measured."),
-    src="bench/results/build/cloud-4vcpu/summary.md",
+    src="bench/results/build/cloud-4vcpu-1.6.37/summary.md",
     # The terminal types this: the measured service, built from a checkout of the
-    # repository. The build time is the second round's.
+    # repository. The output is from a run of its own beside the three rounds.
     term=[
         ("note", "# the service the table measures"),
         ("cmd", "cd bench/build-giong && cargo build"),
-        ("out", "   Compiling giong v1.3.0"),
-        ("out", "   Compiling giong-web v1.3.0"),
+        ("out", "   Compiling giong v1.6.37"),
+        ("out", "   Compiling giong-web v1.6.37"),
         ("out", "   Compiling ghello v0.1.0"),
-        ("ok", "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.37s"),
+        ("ok", "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.02s"),
         ("cmd", "cargo run &"),
         ("cmd", "curl localhost:8080/hello/agent"),
         ("out", "Hello, agent!"),
@@ -616,9 +624,10 @@ CHARTS = [
         note=("The structural difference, and the most robust result here. On the small response it "
               "buys little, because a request costs about 4 µs of kernel time whichever way it is "
               "delivered. On 8 KB responses, where a whole batch leaves in one call, it is worth "
-              "almost half the CPU: 16.0 µs per request against 27.9 for raw Tokio. On Linux 6.13 and "
-              "newer giong has entered the kernel a little more often since 1.6.20, 0.05 times a "
-              "request over 64 connections, and serves 16% more requests for it."),
+              "almost half the CPU in this virtual machine: 16.0 µs per request against 27.9 for raw "
+              "Tokio. On bare metal giong served 6% more 8 KB responses than raw Tokio. On Linux 6.13 "
+              "and newer giong has entered the kernel a little more often since 1.6.20: 0.05 times a "
+              "request over 64 connections, where Monoio enters 0.03 times. That brought giong 16% more requests than before, level with Monoio."),
         src=["bench/syscalls.sh"],
     ),
     dict(
@@ -646,12 +655,15 @@ CHARTS = [
               ("httptls", 48.7, "48.7k", 47.4, 50.0), ("axumtls", 18.5, "18.5k", 17.4, 19.5),
               "a new connection per request, TLS session resumed",
               ("httptls", 8.4, "8.4k", 7.9, 9.1), ("axumtls", 7.1, "7.1k", 6.3, 7.6)],
-        note=("TLS costs giong 2% on `/json` and 12% on 8 KB responses. New connections: 18% more "
+        note=("TLS cost giong 4% on `/json` and 14% on 8 KB responses in the session that measured both. New connections: 18% more "
               "per second than Axum + rustls at 15% less CPU each, mostly because giong-tls prefers "
               "AES-128-GCM. Axum set to the same suite matches giong's rate (8.4k), with a higher "
               "p99 (6.2 ms against 4.2): a handshake is almost all cryptography, from the same "
-              "library. Most of the `/users` factor is there without TLS. A newer run on bare metal, "
-              "one core each: 393k requests/s on `/json` against Axum's 304k, 1.3 times."),
+              "library. Most of the `/users` factor is not TLS: giong-http writes that JSON by hand, while "
+              "Axum builds the list and serialises it with serde. With the same handler giong-web is 1.8 "
+              "times Axum, without TLS. A newer run on bare metal, one core each: 393k requests/s on "
+              "`/json` against Axum's 304k, 1.3 times, with a lower median for giong (0.10 ms against "
+              "0.16) and a lower p99 for Axum (0.17 ms against 0.21)."),
         src=["bench/tls.sh"],
     ),
     dict(
@@ -665,7 +677,7 @@ CHARTS = [
         note=("With one connection every request finds a sleeping server. `spin_before_park(200 µs)` "
               "keeps the worker watching its ring: 47.9k requests/s instead of 32.4k. It costs CPU, "
               "20.5 instead of 13.6 µs per request, and the worker keeps its core busy between "
-              "requests. Without it giong is the same as the others."),
+              "requests. Without it giong is the same as the others. Glommio has the same option; it was not measured with it on."),
         src=["bench/scale.sh"],
     ),
     dict(
@@ -673,10 +685,11 @@ CHARTS = [
         title="File reads on one core",
         sub="4 KiB at a random offset, one task, operations per second · higher is better",
         max=1500,
-        rows=[("giong", 1328, "1.33M", 1282, 1346), ("std", 1313, "1.31M", 1153, 1449),
-              ("tokio1", 163, "163k", 159, 173), ("tokio4", 38, "38k", 35, 39)],
-        note=("8 times Tokio, where every read is a hand-off to another thread and back, and level "
-              "with a blocking `std` call. giong first copies from the page cache with "
+        rows=[("std", 1261, "1.26M", 1117, 1359), ("giong", 1212, "1.21M", 907, 1314),
+              ("tokio1", 158, "158k", 126, 170), ("tokio4", 38, "38k", 35, 40)],
+        note=("7.7 times Tokio, where every read is a hand-off to another thread and back, and level "
+              "with a blocking `std` call. Tokio is measured at its best, std's `read_at` in "
+              "`spawn_blocking`; a `tokio::fs::File` has to seek first and reads 80k. giong first copies from the page cache with "
               "`preadv2(RWF_NOWAIT)`, one system call that never waits for the disk, and goes "
               "through the ring only when the data is not cached, so a worker never waits on the "
               "disk. This benchmark reads cached data only."),
@@ -692,7 +705,8 @@ CHARTS = [
               ("epoll", 170.9, "170.9k", 159.0, 174.6), ("axum", 161.0, "161.0k", 153.2, 167.9),
               ("bun", 147.7, "147.7k", 136.7, 153.1), ("glommio", 143.9, "143.9k", 133.4, 149.0),
               ("node", 39.5, "39.5k", 37.6, 40.8)],
-        note=("An early run. giong, tuned Monoio, raw Tokio and epoll are within noise: the kernel's TCP stack, "
+        note=("An early run. giong, Monoio, raw Tokio, Glommio and epoll are the same small hand-written server; "
+              "giong-http, Axum, Bun and Node.js 22 are complete HTTP servers. giong, tuned Monoio, raw Tokio and epoll are within noise: the kernel's TCP stack, "
               "not the runtime, is most of the cost, and `wrk` is the limit. `giong-http` reads "
               "higher and we do not know why. It costs 7% more CPU per request, as checking every "
               "header should, and keeps its core busier. Treat that row as a measurement of the setup."),
@@ -708,8 +722,8 @@ BENCH_METHOD = ("giong is not faster than everything at everything. This page sa
 BENCH_FIGS = [
     ("2.80", "M/s", "requests with 8 workers", "One small hand-written server on each runtime, on bare metal over 25 GbE, with giong 1.5. Tuned Monoio 2.74M, raw Tokio 2.42M, its cores not full. giong-http, the full server, 2.55M."),
     ("190", "bytes", "per idle HTTP/1.1 connection", "In the process, after a second at rest, over 10,000 connections; the kernel's socket comes on top, for every server."),
-    ("3.9", "MiB", "for a service at 2,000 requests/s", "Go 14.8, Bun 38.6, Fastify on Node 96.4, Spring Boot 283.4."),
-    ("Level", "", "with Monoio on one core", "Requests per second on small answers over 64 connections, Linux 6.18: neither is ahead by more than the noise. Monoio's p99 is lower, 406 µs against 466."),
+    ("3.9", "MiB", "for a service at 2,000 requests/s", "Go 14.8, Bun 38.6, Fastify on Node 96.4, Spring Boot 283.4 (87.2 as a GraalVM native image). One giong worker, the others with their defaults, all on the same two CPUs."),
+    ("Level", "", "with Monoio on one core", "Requests per second on small answers over 64 connections, Linux 6.18, against each of Monoio's three io_uring settings. Over 16 connections Monoio is ahead: giong serves up to 10% fewer requests."),
 ]
 
 CAVEATS = [
@@ -722,13 +736,14 @@ CAVEATS = [
     "under 5,000 connections are from an earlier rental, before 1.0. No 1.6 release has been measured there. "
     "**Not measured:** disks; the file benchmark reads cached data only.",
     "**8 KB responses:** giong and Monoio serve 63k to 64k requests/s, giong-http 58k, and raw Tokio, epoll "
-    "and Glommio 35k to 37k. Most of that gap comes from the virtual machine. On physical hardware expect a smaller one.",
-    "**`/compute` is the same for everyone**, as it should be: the time goes into the function, "
+    "and Glommio 35k to 37k. Most of that gap comes from the virtual machine: on bare metal it was 5% to 10%, and giong-http was level with raw Tokio and epoll.",
+    "**`/compute` is about the same for every Rust server**, as it should be: the time goes into the function, "
     "not the runtime.",
     "**Two cores are measured and are not a ranking.** Two `wrk` threads are as likely to be the "
     "limit as the server.",
-    "**Monoio is compared tuned**, with `DEFER_TASKRUN` passed in. Its default ring is about 20% "
-    "slower on the small response; comparing against that would flatter giong.",
+    "**Monoio's settings.** Where a row says tuned, Monoio ran with `DEFER_TASKRUN`. In the virtual machine its default "
+    "ring was over 20% slower on the small response, on bare metal 7%. The core primitives and the lab ran its default "
+    "ring; one core was measured again with all three of its settings.",
 ]
 
 # From "Compared with Monoio and Glommio" in docs/ARCHITECTURE.md. Versions as measured.
@@ -741,7 +756,7 @@ COMPARE = [
      "direct `recv`, io_uring to wait"),
     ("Accepting", "multishot", "one submission per accept", "one submission per accept"),
     ("Buffer API", "ownership passing", "ownership passing", "borrowed (`AsyncRead` / `AsyncWrite`)"),
-    ("Timeout around a read", "loses no data", "needs the separate `cancelable_*` API", "not checked"),
+    ("Timeout around a read", "`recv()` loses no data; `read(buf)` can", "needs the separate `cancelable_*` API", "not checked"),
     ("Ring defaults", "`DEFER_TASKRUN` on", "no flags; pass your own builder", "not checked"),
     ("Busy-poll option", "yes", "no", "yes"),
     ("Multi-core", "built-in builder with graceful draining and signals", "`#[monoio::main(threads = N)]`",
@@ -750,7 +765,7 @@ COMPARE = [
                    "least busy worker", "FIFO",
      "weighted queues with latency classes"),
     ("I/O", "TCP, UDP, Unix sockets, files", "TCP, UDP, Unix sockets, files",
-     "TCP, UDP, Unix sockets, Direct I/O files"),
+     "TCP, UDP, Unix sockets, files (Direct I/O and buffered)"),
     ("Ecosystem", "its own HTTP/1.1, HTTP/2 and HTTP/3 server and client, WebSocket, gRPC, web framework, "
                   "TLS for both sides (kernel TLS, post-quantum key exchange), DNS, JSON, gzip, "
                   "PostgreSQL, MySQL and Redis clients, locks and channels, metrics; Tokio's I/O traits "
@@ -849,9 +864,9 @@ FAQ = [
      "hyper's connection API) run through `giong-compat`."),
     ("Is it faster than Tokio?",
      "Often, not always, and the benchmarks page says where. With 8 workers on bare metal a small "
-     "hand-written server answered 2.80M requests/s on giong and 2.42M on raw Tokio (giong-http, the full "
-     "server, 2.55M). giong reads 4 KiB pieces of a cached file 8 times as fast, and on most workloads "
-     "measured its crates serve 1.1 to 5.1 times the requests or statements of the Tokio crates they "
+     "hand-written server answered 2.80M requests/s on giong and 2.42M on raw Tokio, whose cores were not "
+     "full (giong-http, the full server, 2.55M). giong reads 4 KiB pieces of a cached file 7.7 times as fast, and on most workloads "
+     "measured its crates serve 1.1 to 4.8 times the requests or statements of the Tokio crates they "
      "replace. Short requests that share two cores with long computations wait longer than on Tokio, and "
      "one PostgreSQL connection shared by every task is 6% behind."),
     ("How do I report a security problem?",

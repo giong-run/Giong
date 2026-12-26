@@ -363,3 +363,56 @@ fn child_processes_started_from_pinned_workers_run_on_every_cpu() {
         .unwrap();
     }
 }
+
+/// The pidfds this process holds for child `pid`.
+fn pidfds_of(pid: u32) -> usize {
+    let line = format!("Pid:\t{pid}");
+    let infos = std::fs::read_dir("/proc/self/fdinfo").unwrap();
+    infos
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+        .filter(|info| info.lines().any(|l| l == line))
+        .count()
+}
+
+/// A dropped child that still runs is reaped by a task of its worker. When
+/// the runtime ends first, that task goes with it, and so does the child's
+/// descriptor: a program that starts one runtime after another does not
+/// collect them.
+#[test]
+fn a_child_that_outlives_the_runtime_leaves_no_descriptor() {
+    let mut pids = Vec::new();
+    // Dropped by the program; its reaper waits, or was never polled.
+    for wait in [true, false] {
+        pids.push(giong::block_on(async {
+            let child = Command::new("sleep").arg("600").spawn().unwrap();
+            let pid = child.id();
+            assert_eq!(pidfds_of(pid), 1);
+            drop(child);
+            if wait {
+                sleep(Duration::from_millis(20)).await;
+            }
+            pid
+        }));
+    }
+    // Dropped by the runtime, with the task that holds it.
+    pids.push(giong::block_on(async {
+        let child = Command::new("sleep").arg("600").spawn().unwrap();
+        let pid = child.id();
+        giong::spawn(async move {
+            let _child = child;
+            std::future::pending::<()>().await;
+        });
+        giong::yield_now().await;
+        pid
+    }));
+    let left: Vec<usize> = pids.iter().map(|&pid| pidfds_of(pid)).collect();
+    for pid in pids {
+        // SAFETY: children of this process that nobody has reaped, so the
+        // numbers are still theirs.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+        }
+    }
+    assert_eq!(left, [0, 0, 0], "descriptors left by ended runtimes");
+}

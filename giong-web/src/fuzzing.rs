@@ -414,27 +414,15 @@ pub fn bench_multipart(boundary: &str, pieces: &[&[u8]]) -> usize {
 #[cfg(feature = "jwt")]
 const JWT_SECRET: &[u8] = b"the fuzz target's secret, 32 bytes or more";
 
-/// `data` as a token; then a token whose claims carry `data` (after its
-/// first byte), signed here, and the same token changed at the byte
-/// `data`'s first byte picks. Panics if the signed token is refused or
-/// the changed one passes.
+/// `data` as a token; then, for a shared secret and for a public key, a token
+/// whose claims carry `data` (after its first byte), signed here, and the same
+/// token changed at the byte `data`'s first byte picks. Panics if the signed
+/// token is refused, the changed one passes, or the table of tokens that
+/// passed changes an answer.
 #[cfg(feature = "jwt")]
 pub fn check_jwt(data: &[u8]) {
     use crate::jwt::{Hmac, JwtKeys, Rules};
-    let keys = JwtKeys::new().hmac(None, Hmac::Hs256, JWT_SECRET);
-    let rules = Rules {
-        issuer: None,
-        audience: None,
-        leeway: 0.0,
-    };
-    if let Ok(text) = std::str::from_utf8(data) {
-        let _ = keys.verify(text, 0.0, &rules);
-    }
-    // A token over the input's claims, valid until the end of time.
-    let (at, claims) = match data.split_first() {
-        Some((&at, rest)) => (usize::from(at), rest),
-        None => return,
-    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     let encode = |b: &[u8]| -> String {
         const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::new();
@@ -448,33 +436,75 @@ pub fn check_jwt(data: &[u8]) {
         }
         out
     };
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).expect("a seed is 32 bytes");
+    let jwks = format!(
+        r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{}"}}]}}"#,
+        encode(pair.public_key().as_ref())
+    );
+    let keys = JwtKeys::new()
+        .hmac(None, Hmac::Hs256, JWT_SECRET)
+        .jwks(&jwks)
+        .expect("a JWK Set");
+    let passed = crate::jwt::Passed::new();
+    let rules = Rules {
+        issuer: None,
+        audience: None,
+        leeway: 0.0,
+    };
+    // The first look at a token with the table, the second, and one without.
+    let verify = |token: &str| {
+        let plain = keys.verify(token, 0.0, &rules, None);
+        for _ in 0..2 {
+            let with = keys.verify(token, 0.0, &rules, passed.as_ref());
+            match (&plain, &with) {
+                (Ok(a), Ok(b)) => assert!(a.claims == b.claims && a.sub == b.sub, "{token}"),
+                (Err(a), Err(b)) => assert_eq!(a, b, "{token}"),
+                _ => panic!("the table changed an answer: {plain:?}, {with:?}: {token}"),
+            }
+        }
+        plain
+    };
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = verify(text);
+    }
+    // A token over the input's claims, valid until the end of time.
+    let (at, claims) = match data.split_first() {
+        Some((&at, rest)) => (usize::from(at), rest),
+        None => return,
+    };
     // Short enough that the token stays under the 8 KiB limit.
     let claims = &claims[..claims.len().min(2000)];
     let hex: String = claims.iter().map(|b| format!("{b:02x}")).collect();
     let claims = format!(r#"{{"exp":9999999999,"d":"{hex}"}}"#);
-    let message = format!(
-        "{}.{}",
-        encode(br#"{"alg":"HS256"}"#),
-        encode(claims.as_bytes())
-    );
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, JWT_SECRET);
-    let sig = ring::hmac::sign(&key, message.as_bytes());
-    let token = format!("{message}.{}", encode(sig.as_ref()));
-    if let Err(why) = keys.verify(&token, 0.0, &rules) {
-        panic!("a token signed here was refused: {why:?}: {token}");
-    }
-    let mut changed = token.clone().into_bytes();
-    let at = at % changed.len();
-    changed[at] = match changed[at] {
-        b'.' => b'A',
-        b'A' => b'B',
-        _ => b'A',
-    };
-    if let Ok(changed) = String::from_utf8(changed) {
-        assert!(
-            keys.verify(&changed, 0.0, &rules).is_err(),
-            "a changed token passed: {changed}"
+    for alg in ["HS256", "EdDSA"] {
+        let message = format!(
+            "{}.{}",
+            encode(format!(r#"{{"alg":"{alg}"}}"#).as_bytes()),
+            encode(claims.as_bytes())
         );
+        let sig = if alg == "HS256" {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, JWT_SECRET);
+            encode(ring::hmac::sign(&key, message.as_bytes()).as_ref())
+        } else {
+            encode(pair.sign(message.as_bytes()).as_ref())
+        };
+        let token = format!("{message}.{sig}");
+        if let Err(why) = verify(&token) {
+            panic!("a token signed here was refused: {why:?}: {token}");
+        }
+        let mut changed = token.into_bytes();
+        let at = at % changed.len();
+        changed[at] = match changed[at] {
+            b'.' => b'A',
+            b'A' => b'B',
+            _ => b'A',
+        };
+        if let Ok(changed) = String::from_utf8(changed) {
+            assert!(
+                verify(&changed).is_err(),
+                "a changed token passed: {changed}"
+            );
+        }
     }
 }
 
@@ -482,10 +512,28 @@ pub fn check_jwt(data: &[u8]) {
 /// audience: for benchmarks.
 #[cfg(feature = "jwt")]
 pub fn bench_jwt(keys: &crate::jwt::JwtKeys, token: &str, now: f64) -> bool {
+    bench_jwt_with(keys, token, now, None)
+}
+
+/// [`bench_jwt`] with a table of the tokens that passed, as the middleware
+/// has one: the second call with a token finds it there.
+#[cfg(feature = "jwt")]
+pub fn bench_jwt_again(keys: &crate::jwt::JwtKeys) -> impl Fn(&str, f64) -> bool + '_ {
+    let passed = crate::jwt::Passed::new();
+    move |token, now| bench_jwt_with(keys, token, now, passed.as_ref())
+}
+
+#[cfg(feature = "jwt")]
+fn bench_jwt_with(
+    keys: &crate::jwt::JwtKeys,
+    token: &str,
+    now: f64,
+    passed: Option<&crate::jwt::Passed>,
+) -> bool {
     let rules = crate::jwt::Rules {
         issuer: None,
         audience: None,
         leeway: 0.0,
     };
-    keys.verify(token, now, &rules).is_ok()
+    keys.verify(token, now, &rules, passed).is_ok()
 }

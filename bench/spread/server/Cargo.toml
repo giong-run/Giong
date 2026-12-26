@@ -1,0 +1,16 @@
+[package]
+name = "bench-spread-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# The service of bench/spread.sh.
+[dependencies]
+giong = { path = "../../.." }
+giong-http = { path = "../../../giong-http" }
+
+[profile.release]
+opt-level = 3
+debug = 1

@@ -1785,7 +1785,10 @@ fn datagrams_sent_in_one_turn_each_get_their_own_result() {
 #[test]
 fn a_send_dropped_before_the_end_of_the_turn_is_not_sent() {
     // The datagram waits in the worker's queue while another task is
-    // runnable; dropping the send takes it out of the queue.
+    // runnable; dropping the send takes it out of the queue. macOS has no
+    // call that sends several datagrams, so there the send does not wait,
+    // and its datagram has gone.
+    let waits = !cfg!(target_os = "macos");
     giong::block_on(async {
         let (a, _) = socket();
         let (b, b_addr) = socket();
@@ -1800,7 +1803,11 @@ fn a_send_dropped_before_the_end_of_the_turn_is_not_sent() {
                 std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_pending())
             })
             .await;
-            assert!(polled, "with another task runnable the send waits");
+            assert_eq!(polled, waits, "with another task runnable the send waits");
+        }
+        if !waits {
+            let got = timeout(Duration::from_secs(5), b.recv()).await;
+            assert_eq!(&got.unwrap().unwrap()[..], b"dropped");
         }
         busy.await.unwrap();
         a.send_to(b"kept".to_vec(), b_addr).await.0.unwrap();

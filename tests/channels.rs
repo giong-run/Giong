@@ -708,3 +708,37 @@ fn mpsc_armed_receivers_see_the_last_sender_go() {
         senders.await.unwrap();
     });
 }
+
+/// `Sender::closed` takes `&self`: several tasks may wait in it at once, and
+/// each one hears of the receiver's end. One that gives up leaves the rest
+/// waiting.
+#[test]
+fn oneshot_closed_wakes_every_task_that_waits() {
+    giong::block_on(async {
+        let (tx, rx) = oneshot::channel::<u32>();
+        let tx = std::rc::Rc::new(tx);
+        let waiting: Vec<_> = (0..40)
+            .map(|i| {
+                let tx = tx.clone();
+                giong::spawn(async move {
+                    if i % 4 == 0 {
+                        let gave_up = timeout(Duration::from_millis(1), tx.closed()).await;
+                        return gave_up.is_err();
+                    }
+                    tx.closed().await;
+                    true
+                })
+            })
+            .collect();
+        for (i, task) in waiting.iter().enumerate() {
+            while i % 4 == 0 && !task.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+        drop(rx);
+        for task in waiting {
+            let out = timeout(Duration::from_secs(20), task).await;
+            assert!(out.expect("a waiting task was never woken").unwrap());
+        }
+    });
+}

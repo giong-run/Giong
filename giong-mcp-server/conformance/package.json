@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "MCP's official conformance suite, for scripts/mcp-conformance.sh",
+  "devDependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0"
+  }
+}

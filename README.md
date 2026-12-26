@@ -150,27 +150,33 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 | | giong | the other | |
 |---|---|---|---|
 | **Memory per idle HTTP/2 connection**, lower is better | 2.7 KiB (giong-http) | 23.8 KiB (axum) | **8.8×** less, [bench/h2.sh](bench/h2.sh) |
-| **File reads**, 4 KiB reads/s, cached | 1.33M (giong::fs) | 163k (tokio::fs) | **8×**, [bench/fs.sh](bench/fs.sh) |
-| **MySQL**, statements/s, one row by key | 150.7k (giong-mysql) | 29.3k (SQLx) | **5.1×**, [bench/mysql.sh](bench/mysql.sh) |
-| **HTTP/2 over TLS**, requests/s, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
-| **PostgreSQL**, statements/s, one row by key | 311.4k (giong-postgres) | 93.8k (tokio-postgres, deadpool) | **3.3×**, [bench/postgres.sh](bench/postgres.sh) |
+| **File reads**, 4 KiB reads/s, cached | 1.21M (giong::fs) | 158k (Tokio, spawn_blocking) | **7.7×**, [bench/fs.sh](bench/fs.sh) |
+| **HTTP/2 over TLS**, requests/s, 27-byte answers, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
+| **PostgreSQL**, statements/s, one row by key | 390.6k (giong-postgres) | 125.1k (tokio-postgres, deadpool) | **3.1×**, [bench/postgres.sh](bench/postgres.sh) |
+| **MySQL**, statements/s, one row by key | 185.8k (giong-mysql) | 117.0k (mysql_async) | **1.6×**, [bench/mysql.sh](bench/mysql.sh) |
 | **gRPC**, 100-byte unary calls/s, tonic's client | 259.0k (giong-grpc) | 172.8k (tonic) | **1.5×**, [bench/grpc.sh](bench/grpc.sh) |
-| **HTTPS**, requests/s, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
-| **HTTP/3**, requests/s, bare metal | 395.7k (giong-http) | 307.6k (h3 on quinn) | **1.3×**, [raw results](bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md) |
+| **HTTPS**, requests/s, 27-byte answers, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
+| **HTTP/3**, requests/s, 27-byte answers, bare metal | 395.7k (giong-http) | 307.6k (h3 on quinn) | **1.3×**, [raw results](bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md) |
 | **Routing and JSON**, requests/s | 152.5k (giong-web) | 118.3k (axum) | **1.3×**, [bench/web.sh](bench/web.sh) |
-| **Redis**, GETs/s, at half the CPU | 640k (giong-redis) | 492k (redis-rs) | **1.3×**, [bench/redis.sh](bench/redis.sh) |
+| **Redis**, GETs/s, at half the CPU per command | 640k (giong-redis) | 492k (redis-rs) | **1.3×**, [bench/redis.sh](bench/redis.sh) |
 
 <!-- /results -->
 
 </details>
+
+In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a
+fixed string; the routing row compares like with like. On 8 KB answers HTTP/2 is 2.4 times axum and
+HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres
+sends the statements of 64 tasks over 3.
 
 **Where giong loses:**
 
 - Short requests that share two cores with long computations wait longer than on Tokio, which
   moves waiting work to another core: p99 2.37 ms against 1.29. giong-http does that only with
   `Server::rescue_after`, which costs throughput and is off by default.
-- On one core a tuned Monoio is level on small answers and 4 to 6% ahead on 16 KB answers and 1 KB
-  uploads, with a lower p99.
+- On one core Monoio is level over 64 connections and ahead over 16: giong serves 6 to 9% fewer
+  1 KB answers, 9 to 10% fewer 1 KB uploads and up to 7% fewer 16 KB answers, depending on
+  Monoio's io_uring settings ([all three measured](bench/results/monoio-rings/README.md)).
 - One PostgreSQL connection shared by every task is 6% behind tokio-postgres, unless
   `Config::gather_answers` is on.
 - An HTTP answer written by hand straight onto Tokio's sockets beats giong-http, 518k requests/s
@@ -179,7 +185,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
   twice as fast.
 - Quinn is faster over QUIC on one bare-metal core: 14.8 Gbit/s against 10.5 in bulk, and 680k small
   requests/s against 498k. That was a test server on giong's sockets, before giong-quic could send
-  without a copy; giong-quic itself has been measured in a VM only.
+  without a copy; giong-quic's own raw streams have been measured in a VM only.
 
 Most of these runs are from November 2026, before 1.6, on a 4-vCPU cloud VM, or on an 8-core AMD
 EPYC 4345P where a row says bare metal. They compare designs and are not a promise about the
@@ -209,8 +215,8 @@ Seventeen crates, released together under one version number:
 | [`giong-compat`](giong-compat/README.md) | Tokio's I/O traits on giong's streams, for crates such as h2 | |
 | [`giong-cli`](giong-cli/README.md) | The `giong` command: `new`, `dev`, `check`, `test`, `db`, `image` and the rest | |
 
-HTTPS, HTTP/3, the client and WebSocket in giong-http, JWT and traces in giong-web, and Cluster and
-Sentinel in giong-redis are cargo features, off by default.
+HTTPS, certificates from Let's Encrypt, HTTP/3, the client and WebSocket in giong-http, JWT and
+traces in giong-web, and Cluster and Sentinel in giong-redis are cargo features, off by default.
 
 Crates that need no runtime, such as serde, work as they are. Crates that need the Tokio runtime,
 such as sqlx and reqwest, do not run on giong. [Choose a crate for the
@@ -255,8 +261,11 @@ claude mcp add --transport http giong http://127.0.0.1:7777/mcp \
 | Tested on | six kernels from 5.15 to 6.18, x86-64 and arm64 | macOS 15 and 26, Apple Silicon | Windows Server 2022 and 2025 |
 | Use it for | production | developing on a Mac | services that have to run there |
 
-Every crate runs on all three. Linux is where giong is tuned and measured; macOS and Windows are
-correct, not tuned ([the differences](docs/design/portability.md)).
+Every crate runs on all three. Linux is where giong is tuned and measured most. On an M4 Mac it is
+level with Tokio or ahead with one worker, and about 5% behind with four on a full machine
+([numbers](docs/BENCHMARKS.md#macos)); the first numbers for Windows come from shared virtual
+machines ([numbers](docs/BENCHMARKS.md#windows)). Some features are Linux only
+([the differences](docs/design/portability.md)).
 
 **Docker** blocks io_uring with its default profile, so giong runs on epoll there by itself and
 says so once on stderr. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) shows how to allow io_uring in
@@ -291,7 +300,8 @@ lists what giong does not do. Measure your own workload before you switch.
 [SECURITY.md](SECURITY.md) describes. Everyone is held to the [code of
 conduct](CODE_OF_CONDUCT.md).
 
-giong is written by [@thekivashyn](https://github.com/thekivashyn), with contributions from:
+giong is designed and directed by [@thekivashyn](https://github.com/thekivashyn); AI coding agents
+write most of its code ([how](docs/DEVELOPMENT.md)). With contributions from:
 
 - [@alejandrodev-vn](https://github.com/alejandrodev-vn): found the file descriptors left
   open at runtime shutdown ([#4](https://github.com/giong-run/Giong/issues/4), fixed in 0.2.1).

@@ -16,3 +16,10 @@
 - **giong-cli**: the terminal of `giong dev` shows what cargo said when a build failed before the
   compiler ran, such as a build script that could not find `protoc`. It only said that the build
   had failed.
+- **giong-cli**: `giong dev status`, `giong dev wait` and `giong dev --background` said now and then
+  that the service had stopped (`GIONG-E5017`, without a reason) when it had just made room for the
+  next build: they read `.giong/dev.json` first and looked at the processes it names a moment
+  later. They read it again now, and give the reason when a service ended by itself in that moment.
+- **giong-cli**: on Windows `giong dev`, `giong dev status`, `wait` and `stop` ask the system itself
+  which process runs. They started `tasklist` for each such question, several times in one command,
+  and took no answer for a service that has stopped.

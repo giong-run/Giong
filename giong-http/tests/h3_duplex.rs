@@ -13,7 +13,7 @@ use std::time::Duration;
 use giong::time::{sleep, timeout};
 use giong_http::client::{Client, ErrorKind};
 use giong_http::{Body, Handler, Request, Response, Server, Trailers, Version};
-use giong_quic::{ClientConfig, Endpoint, ServerConfig};
+use giong_quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -333,6 +333,32 @@ fn a_server_that_answers_without_reading_gets_no_more_of_the_body() {
             sleep(Duration::from_millis(5)).await;
         }
         assert!(body.is_closed(), "the producer was not told");
+    });
+}
+
+/// The server stops the stream of a body it does not want. The client ends
+/// its half for that, or the server never gives it the place for another
+/// request.
+#[test]
+fn a_connection_outlives_more_refused_bodies_than_it_has_streams() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let few = TransportConfig::default().windows(4 << 10, 64 << 10);
+        let config = ServerConfig::new(server_tls).unwrap();
+        let config = config.transport(few.max_streams(3, 3));
+        let endpoint = Endpoint::server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        giong::spawn(async move { Server::new().serve_h3(endpoint, App::default()).await });
+        let client = Client::builder()
+            .http3_prior_knowledge(ClientConfig::new(client_tls).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build();
+        for n in 0..8 {
+            let request = client.post(&format!("https://{addr}/refuse"));
+            let response = request.body(vec![7; 300 << 10]).send().await;
+            let response = response.unwrap_or_else(|e| panic!("request {n}: {e}"));
+            assert_eq!(response.status(), 403, "request {n}");
+        }
     });
 }
 

@@ -259,8 +259,9 @@ impl Future for Notified<'_> {
                 return Poll::Ready(());
             }
             // SAFETY: still linked, and we hold the lock.
-            unsafe { this.node.set_waker(cx.waker()) };
+            let old = unsafe { this.node.set_waker(cx.waker()) };
             drop(list);
+            drop(old);
             return Poll::Pending;
         }
         // Fast paths: a `notify_waiters` since this was made, or a permit.

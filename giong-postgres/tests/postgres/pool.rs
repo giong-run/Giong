@@ -1,7 +1,9 @@
 //! The per-worker pool.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::future::{poll_fn, Future};
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use giong::time::{sleep, timeout, Instant};
@@ -725,6 +727,247 @@ fn a_connection_carries_at_most_1024_statements_at_a_time() {
         }
         assert_eq!(pool.stats().timeouts, 0);
     });
+}
+
+/// Tasks waiting for room on a full connection are served in the order they
+/// came, also when one between them gives up: it takes no other task's place.
+#[test]
+fn tasks_waiting_for_room_keep_their_place_when_another_gives_up() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1).wait_timeout(Duration::from_secs(20));
+        // Prepared before, so that they are sent in the order they come.
+        let sleep_for = "SELECT pg_sleep($1)";
+        pool.query_one(sleep_for, &[&0.0]).await.unwrap();
+        pool.query_one("SELECT 1", &[]).await.unwrap();
+        // The connection is full until the first of these is done.
+        let mut full = Vec::new();
+        for i in 0..1024 {
+            let pool = pool.clone();
+            full.push(giong::spawn(async move {
+                if i == 0 {
+                    pool.query_one(sleep_for, &[&1.0]).await.map(drop)
+                } else {
+                    pool.query_one("SELECT 1", &[]).await.map(drop)
+                }
+            }));
+        }
+        while pool.stats().in_flight < 1024 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let wait = |n: u32, limit: u64| {
+            let (pool, served) = (pool.clone(), served.clone());
+            giong::spawn(async move {
+                let query = pool.query_one("SELECT 1", &[]);
+                if timeout(Duration::from_millis(limit), query).await.is_ok() {
+                    served.borrow_mut().push(n);
+                }
+            })
+        };
+        let waiting: Vec<_> = (0..12)
+            .map(|n| wait(n, if n % 2 == 1 { 50 } else { 20_000 }))
+            .collect();
+        for t in waiting {
+            t.await.unwrap();
+        }
+        assert_eq!(*served.borrow(), [0, 2, 4, 6, 8, 10]);
+        assert_eq!(pool.stats().waiting, 0);
+        for t in full {
+            t.await.unwrap().unwrap();
+        }
+    });
+}
+
+/// With a small limit, statements wait in the pool instead of on a slow
+/// connection: one that runs into the wait timeout was never sent.
+#[test]
+fn a_statement_past_the_pipeline_limit_is_not_sent() {
+    run(|s| async move {
+        const TASKS: usize = 12;
+        let mut admin = Client::connect(&s.local()).await.unwrap();
+        admin
+            .batch_execute(
+                "DROP TABLE IF EXISTS pipeline_limit; CREATE TABLE pipeline_limit (id int)",
+            )
+            .await
+            .unwrap();
+        for limit in [1, 2, 1024] {
+            let pool = Pool::new(s.local(), 2)
+                .max_pipeline(limit)
+                .wait_timeout(Duration::from_millis(100));
+            // Both connections are open before the tasks come, so that a
+            // task there is room for has it at once: opening one can take
+            // longer than the others wait.
+            drop((pool.get().await.unwrap(), pool.get().await.unwrap()));
+            assert_eq!(pool.stats().opened, 2);
+            // No statement ends before the lock does.
+            let lock = admin.transaction().await.unwrap();
+            lock.batch_execute("LOCK TABLE pipeline_limit IN SHARE MODE")
+                .await
+                .unwrap();
+            let given_up = Rc::new(Cell::new(0));
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|_| {
+                    let (pool, given_up) = (pool.clone(), given_up.clone());
+                    giong::spawn(async move {
+                        let sql = "INSERT INTO pipeline_limit VALUES (1)";
+                        match pool.execute(sql, &[]).await {
+                            Ok(n) => n as usize,
+                            Err(e) => {
+                                assert_eq!(e.kind(), ErrorKind::PoolTimeout, "{e}");
+                                given_up.set(given_up.get() + 1);
+                                0
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let sent = TASKS.min(2 * limit);
+            let others = async {
+                while given_up.get() < TASKS - sent {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            timeout(Duration::from_secs(20), others)
+                .await
+                .unwrap_or_else(|_| panic!("limit {limit}: {} gave up", given_up.get()));
+            lock.commit().await.unwrap();
+            let mut done = 0;
+            for t in tasks {
+                done += t.await.unwrap();
+            }
+            assert_eq!(done, sent, "limit {limit}");
+            let rows: i64 = admin
+                .query_one("SELECT count(*) FROM pipeline_limit", &[])
+                .await
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(rows, done as i64, "limit {limit}");
+            admin
+                .batch_execute("TRUNCATE pipeline_limit")
+                .await
+                .unwrap();
+        }
+    });
+}
+
+/// A task that was called for room and gives up before it takes it passes
+/// the call on: nothing else would, with no statement left to end.
+#[test]
+fn a_task_that_gives_up_when_called_calls_the_next() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1)
+            .max_pipeline(1)
+            .wait_timeout(Duration::from_secs(60));
+        let mut first = Box::pin(pool.execute("SELECT pg_sleep(0.2)", &[]));
+        let mut second = Box::pin(pool.execute("SELECT 1", &[]));
+        poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let third = giong::spawn({
+            let pool = pool.clone();
+            async move { pool.execute("SELECT 1", &[]).await }
+        });
+        first.await.unwrap();
+        // Called just now.
+        drop(second);
+        let third = timeout(Duration::from_secs(20), third).await;
+        assert_eq!(third.expect("it was called").unwrap().unwrap(), 1);
+    });
+}
+
+/// A connection past its lifetime takes no more statements. When its last
+/// one ends it is closed there and then for a task that waits, which opens
+/// a new one: the next round of the pool's own clean-up may be far away.
+#[test]
+fn a_connection_too_old_makes_way_for_a_waiting_task() {
+    run(|s| async move {
+        loop {
+            let pool = Pool::new(s.local(), 1)
+                .max_pipeline(1)
+                .max_lifetime(Duration::from_millis(400));
+            pool.execute("SELECT 1", &[]).await.unwrap();
+            let mut last = Box::pin(pool.execute("SELECT pg_sleep(0.5)", &[]));
+            let mut next = Box::pin(pool.execute("SELECT 1", &[]));
+            poll_fn(|cx| {
+                assert!(last.as_mut().poll(cx).is_pending());
+                assert!(next.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if pool.stats().connecting > 0 {
+                // A slow machine: the connection was too old already.
+                continue;
+            }
+            last.await.unwrap();
+            let stats = pool.stats();
+            assert_eq!((stats.connections, stats.recycled), (0, 1), "{stats:?}");
+            assert_eq!(next.await.unwrap(), 1);
+            break;
+        }
+    });
+}
+
+/// Tasks that give up at any moment, beside others and `get`, never leave
+/// one waiting for room that is there.
+#[test]
+fn no_task_waits_for_room_that_is_there() {
+    run(|s| async move {
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..30 {
+            let pool = Pool::new(s.local(), 1 + round % 3)
+                .max_pipeline(1 + round % 2)
+                .wait_timeout(Duration::from_secs(20));
+            let started = Instant::now();
+            let tasks: Vec<_> = (0..40)
+                .map(|_| {
+                    let (pool, start) = (pool.clone(), Duration::from_millis(below(6)));
+                    let (kind, busy, limit) = (below(10), below(4), below(12));
+                    giong::spawn(async move {
+                        sleep(start).await;
+                        let work = async {
+                            if kind == 0 {
+                                let conn = pool.get().await?;
+                                sleep(Duration::from_millis(busy)).await;
+                                drop(conn);
+                            } else {
+                                let secs = busy as f64 / 1000.0;
+                                pool.query_one("SELECT pg_sleep($1)", &[&secs]).await?;
+                            }
+                            Ok::<_, giong_postgres::Error>(())
+                        };
+                        if kind < 6 {
+                            let _ = timeout(Duration::from_millis(limit), work).await;
+                        } else {
+                            work.await.unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "round {round}");
+            assert_eq!(pool.stats().waiting, 0);
+            assert_eq!(pool.stats().timeouts, 0);
+        }
+    });
+}
+
+#[test]
+#[should_panic(expected = "room for at least one statement")]
+fn a_pipeline_limit_of_none_is_refused() {
+    let _ = Pool::new(giong_postgres::Config::new(), 1).max_pipeline(0);
 }
 
 #[test]

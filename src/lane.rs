@@ -144,7 +144,7 @@ use std::time::Duration;
 
 use crate::budget::ComputeCharge;
 use crate::error::{raise, Code};
-use crate::executor::JoinError;
+use crate::executor::{drop_quietly, JoinError};
 pub use crate::pool::PoolStats;
 use crate::pool::{Job, Pool, PoolConfig};
 use crate::runtime::{self, lock};
@@ -201,8 +201,10 @@ impl Lanes {
     pub(crate) fn stop(&self) {
         // Dropped outside the pools' locks: each dropped job completes its
         // handle, which wakes whoever awaits it.
-        drop(self.blocking.stop());
-        drop(self.compute.stop());
+        // One by one, and quietly: a panic in what a closure captured would
+        // leave the lane after it running.
+        self.blocking.stop().into_iter().for_each(drop_quietly);
+        self.compute.stop().into_iter().for_each(drop_quietly);
     }
 
     pub(crate) fn stats(&self) -> LaneStats {
