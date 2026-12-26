@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
@@ -1570,6 +1570,83 @@ fn a_connection_that_comes_back_does_not_wake_all_who_wait() {
         // else was faster.
         let polls = polls.get();
         assert!(polls < 10 * N, "{polls} polls, {returned} returned");
+    });
+}
+
+/// A task that takes a connection again as soon as it gave one back has not
+/// waited: a statement that has goes first, and so does another such task.
+#[test]
+fn who_takes_connections_again_and_again_holds_up_nobody() {
+    run(|s| async move {
+        // How often one turn polls those that take, as a set of futures in a
+        // task polls one that woke itself again at once; or 0 for futures of
+        // the task that sends.
+        for (max, takers, polls) in [
+            (1, 1, 1),
+            (1, 3, 1),
+            (2, 2, 1),
+            (2, 5, 1),
+            (1, 3, 2),
+            (2, 2, 2),
+            (1, 1, 0),
+            (2, 3, 0),
+        ] {
+            let pool = Pool::new(s.local(), max).max_pipeline(1);
+            let taken: Rc<Vec<_>> = Rc::new((0..takers).map(|_| Cell::new(0)).collect());
+            let total = {
+                let taken = taken.clone();
+                move || taken.iter().map(Cell::get).sum::<u64>()
+            };
+            // Of those that take, too, each has its turn.
+            let all_took = || total() > 10 && taken.iter().all(|n| n.get() > 0);
+            let take = |i: usize| {
+                let (pool, taken) = (pool.clone(), taken.clone());
+                async move {
+                    loop {
+                        let conn = pool.get().await.unwrap();
+                        conn.batch_execute("SELECT 1").await.unwrap();
+                        taken[i].set(taken[i].get() + 1);
+                    }
+                }
+            };
+            let statements = async {
+                until(all_took).await;
+                for _ in 0..200 {
+                    let before = total();
+                    pool.batch_execute("SELECT 1").await.unwrap();
+                    let takes = total() - before;
+                    // The only connection goes to and fro. Of two, one is
+                    // always left to the statements, and how often the other
+                    // is taken in that time is up to the server.
+                    if max == 1 {
+                        assert!((1..=2).contains(&takes), "{takes} of {takers} went first");
+                    }
+                }
+            };
+            let mut all: Vec<_> = (0..takers).map(|i| Box::pin(take(i))).collect();
+            let mut statements = pin!(statements);
+            let mut tasks = Vec::new();
+            if polls > 0 {
+                for mut t in all.drain(..) {
+                    tasks.push(giong::spawn(poll_fn(move |cx| {
+                        for _ in 0..polls {
+                            assert!(t.as_mut().poll(cx).is_pending());
+                        }
+                        Poll::<()>::Pending
+                    })));
+                }
+            }
+            poll_fn(|cx| {
+                for t in &mut all {
+                    assert!(t.as_mut().poll(cx).is_pending());
+                }
+                statements.as_mut().poll(cx)
+            })
+            .await;
+            for t in tasks {
+                t.abort();
+            }
+        }
     });
 }
 

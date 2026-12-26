@@ -890,8 +890,9 @@ impl Pool {
     ///
     /// Waits up to the [wait timeout](Self::wait_timeout) when every
     /// connection is taken or busy and the pool is full. Tasks waiting here
-    /// are served in the order they came. The session is reset when the
-    /// connection comes back (see [`Pool`]).
+    /// are served in the order they came, and statements that wait for a
+    /// connection go before a task that asks for one anew. The session is
+    /// reset when the connection comes back (see [`Pool`]).
     ///
     /// Cancel safe: if the future is dropped, no connection is taken, and the
     /// place in line goes to the next task.
@@ -1085,6 +1086,20 @@ impl Pool {
         }
     }
 
+    /// Before a task of `get` looks: a statement that was called for room looks
+    /// first. That task may be the one which made the room, and asks again at
+    /// once, over and over. Two turns, as a set of futures in one task may poll
+    /// a future again at once when it wakes itself, before the statement's task
+    /// runs; no more, as the statement may be a future that nobody polls.
+    async fn let_called_look(&self) {
+        for _ in 0..2 {
+            if self.inner.state.borrow().called == 0 {
+                break;
+            }
+            giong::yield_now().await;
+        }
+    }
+
     /// A number for a waiting task: a larger one than those before it.
     fn next_id(&self) -> u64 {
         let mut st = self.inner.state.borrow_mut();
@@ -1120,6 +1135,9 @@ impl Pool {
         // the task fails with its error rather than try again at once.
         let failed_before = self.inner.state.borrow().connect_errors;
         loop {
+            if kind == Waiter::Get {
+                self.let_called_look().await;
+            }
             let decision = {
                 let mut st = self.inner.state.borrow_mut();
                 let none_open = st.shared.is_empty() && st.taken == 0;
@@ -1830,7 +1848,11 @@ impl Drop for PooledClient {
                 used: now,
                 expires: self.expires,
             });
-            st.rebalance(now, self.pool.inner.max_size);
+            // The only connection goes to the statements that wait, and is set
+            // aside for the next task of `get` when that one looks, after them.
+            if self.pool.inner.max_size > 1 || st.shared_waiters.is_empty() {
+                st.rebalance(now, self.pool.inner.max_size);
+            }
         }
         // Not all that wait: they may be thousands, with a small limit, and a
         // connection may come back as often.
