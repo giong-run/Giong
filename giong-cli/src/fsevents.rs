@@ -144,7 +144,7 @@ mod system {
     const CREATE_FILE_EVENTS: u32 = 0x0000_0010;
 
     /// The library that has the functions below, itself or in one it links.
-    /// The system has no file at this path: its loader knows the name.
+    /// Since macOS 11 there is no file at this path: the loader knows the name.
     const LIBRARY: &CStr = c"/System/Library/Frameworks/CoreServices.framework/CoreServices";
 
     /// The functions of [`LIBRARY`] by name, looked up when the first stream
@@ -164,8 +164,13 @@ mod system {
             impl Library {
                 fn load() -> Result<Library, String> {
                     // SAFETY: a NUL-terminated name, of a library of the
-                    // system that may be loaded at any time, on any thread. It
-                    // is never closed, so what is found in it stays.
+                    // system, which is never closed, so what is found in it
+                    // stays. What it runs as it is loaded may set a variable
+                    // of the environment (`__CF_USER_TEXT_ENCODING`, unless
+                    // whoever started this process did), under the lock of
+                    // the system's own functions and not of `std::env`:
+                    // `giong dev` starts its first stream on the main thread,
+                    // while it has no other.
                     let library = unsafe { libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY) };
                     if library.is_null() {
                         return Err(loader_error());
