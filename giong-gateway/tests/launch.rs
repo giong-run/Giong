@@ -263,6 +263,38 @@ fn starts_an_engine_on_the_first_request_and_stops_it_when_idle() {
     });
 }
 
+/// The kernel takes an io_uring down some milliseconds after the process that
+/// had it is gone, and until then the listener in it keeps the engine's port.
+/// A request that comes while the engine stops starts it again all the same: it
+/// was told that another program listens on that port.
+#[test]
+fn an_engine_starts_again_the_moment_it_has_stopped() {
+    run(async {
+        let (g, url, r) = with_free_ports(|| async {
+            let g = Gateway::builder()
+                .model(
+                    Model::new("m")
+                        .backend(launched(mock_launch().idle_ttl(Duration::from_secs(1)))),
+                )
+                .build()
+                .unwrap();
+            let url = front(g.clone());
+            let r = chat(&url, "m").await;
+            (!port_taken(&r)).then_some((g, url, r))
+        })
+        .await;
+        assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
+        for _ in 0..3 {
+            // Set aside: it stops, or has stopped.
+            while g.status().models()[0].backends()[0].healthy() {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            let r = chat(&url, "m").await;
+            assert_eq!(r.status(), 200, "{:?}", std::str::from_utf8(r.body()));
+        }
+    });
+}
+
 #[test]
 fn a_command_that_is_not_there_is_e4414() {
     run(async {
