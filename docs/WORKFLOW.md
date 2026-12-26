@@ -249,6 +249,15 @@ it asks for less. Of the 30 rounds one was red, by `follows_a_failover` of giong
 the moment in a failover at which Redis names no owner of a slot for the end. It now waits
 through it.
 
+In the merge queue v3.3 then failed once (run 51890101412), by a test of the HTTP/3 client
+that gave a connection 400 ms to open. That took 41 ms with one test binary on the machine, 79
+ms with four copies at once and 377 ms with 16: a limit too close even before, which company
+made closer. To find others like it, all 193 test binaries then ran with 16 at once. The tests
+that held only on a machine with time to spare, in giong-http, giong-tls and giong, now have
+limits far from what they measure, or count instead of timing. It also led to a fault in
+`Server::serve_h3`, which can close a connection before the client has heard of the shutdown.
+It is being mended on its own.
+
 **A machine too slow to compile gets one more try.** On 2026-12-26 a Windows machine needed 10
 min 40 s for a clippy that takes others 2 min 20 s, ran into the job's 45 minutes while it still
 linked the tests, and threw a pull request out of the queue, twice. When a job runs out of time
