@@ -9,7 +9,9 @@
 //! * the status is one the server means to send, and its body is JSON or an
 //!   event stream of JSON;
 //! * a result comes only for a request that names this machine;
-//! * the tool never sees a value its type does not allow.
+//! * nothing the client says it holds changes what `Call::once` kept;
+//! * no handler sees a value its type does not allow, nor a path that leads
+//!   out of a directory.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -19,7 +21,9 @@ use giong_http::Request;
 use giong_json::Value;
 use serde::Deserialize;
 
-use crate::{App, Error, Mcp, Output, Tool};
+use crate::{
+    App, Call, Contents, Error, Mcp, Messages, Output, Prompt, Resource, Template, Tool, Updates,
+};
 
 #[derive(Deserialize)]
 #[allow(dead_code)]
@@ -46,6 +50,27 @@ enum Kind {
     Named { of: String },
 }
 
+/// Fixed, so that the seeds stay good.
+const KEY: [u8; 32] = [7; 32];
+
+/// Read from texts, or typed by a user.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct Typed {
+    id: Option<u8>,
+    ratio: Option<f64>,
+    kind: Option<Plain>,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+enum Plain {
+    One,
+    Two,
+}
+
 fn app(calls: Rc<Cell<u32>>) -> App<()> {
     Mcp::new("fuzzed", "0")
         .instructions("none")
@@ -61,6 +86,34 @@ fn app(calls: Rc<Cell<u32>>) -> App<()> {
         .tool(Tool::new("nothing", "Takes nothing"), |_, _: ()| async {
             Err(Error::new("nothing", "there is nothing"))
         })
+        .tool(
+            Tool::new("confirm", "Asks first"),
+            |call: Call<()>, _: ()| async move {
+                let n = call.once("n", async { Ok(7u8) }).await?;
+                let kind: Typed = call.ask("kind", "Which?")?;
+                assert_eq!(n, 7);
+                Ok(Output::text(kind.path))
+            },
+        )
+        .state_key(KEY)
+        .prompt(Prompt::new("ask", "Asks"), |_, args: Typed| async move {
+            Ok(Messages::user(Output::text(args.path)))
+        })
+        .resource(Resource::new("f:x", "x"), |_| async {
+            Err(Error::not_found("it is gone"))
+        })
+        .template(
+            Template::new("f://{id}-{kind}/{+path}.md", "file"),
+            |_, args: Typed| async move {
+                // Nothing that leads a handler out of its directory.
+                let path = std::path::Path::new(&args.path);
+                let below = |c| matches!(c, std::path::Component::Normal(_));
+                assert!(path.components().all(below), "{:?}", args.path);
+                assert!(!args.path.is_empty());
+                Ok(Contents::text(args.path))
+            },
+        )
+        .updates(&Updates::new())
         .build(())
 }
 
@@ -194,7 +247,52 @@ mod tests {
                 META.replacen("{\"io", "{\"progressToken\":1,\"io", 1)
             )),
             request("Origin: http://a.example\r\n", "x"),
+            request(
+                JSON,
+                r#"{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"ask","arguments":{"id":"7","ratio":"0.5","kind":"One","path":"x"}}}"#,
+            ),
+            request(
+                &new("resources/read", "Mcp-Name: f://7-Two/a/b%20c.md\r\n"),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{{META},"uri":"f://7-Two/a/b%20c.md"}}}}"#
+                ),
+            ),
+            request(
+                &new("subscriptions/listen", ""),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{{{META},"notifications":{{"resourceSubscriptions":["f:x"]}}}}}}"#
+                ),
+            ),
+            request(
+                JSON,
+                r#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"ask"},"argument":{"name":"kind","value":"T"}}}"#,
+            ),
         ];
+        let ask = |more: &str| {
+            let meta = META.replacen(
+                "Capabilities\":{}",
+                "Capabilities\":{\"elicitation\":{}}",
+                1,
+            );
+            request(
+                &new("tools/call", "Mcp-Name: confirm\r\n"),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{meta},"name":"confirm"{more}}}}}"#
+                ),
+            )
+        };
+        let app = app(Rc::default());
+        let state = crate::ask::seed_state(app.0.state_key, "confirm", "kind", "Which?");
+        let answered = ask(&format!(
+            r#","requestState":"{state}","inputResponses":{{"kind":{{"action":"accept","content":{{"id":3,"kind":"One","path":"x"}}}}}}"#
+        ));
+        // A good signature takes the target past the check of it.
+        let request = Request::from_bytes(&answered).unwrap();
+        let mut response = giong::block_on(async move { app.handle(request).await });
+        let answer = giong_json::parse_bytes(response.take_body().as_bytes()).unwrap();
+        assert_eq!(answer["result"]["content"][0]["text"], "x", "{answer}");
+        let seeds = seeds.into_iter().chain([ask(""), answered]);
+        let seeds: Vec<Vec<u8>> = seeds.collect();
         for (i, seed) in seeds.iter().enumerate() {
             assert!(Request::from_bytes(seed).is_ok(), "seed {i}");
             check_request(seed);

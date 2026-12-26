@@ -11,10 +11,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use giong::time::sleep;
-use giong_postgres::{Client, Config, ErrorKind, Pool};
+use giong_postgres::{types::ToSql, Client, Config, ErrorKind, Pool};
 
-use crate::run;
 use crate::server::{chown_tree, free_port, run_as, Server};
+use crate::{all, run};
 
 struct Bouncer {
     port: u16,
@@ -179,7 +179,12 @@ async fn workload(pool: &Pool, table: &'static str) -> Vec<String> {
                             let mut conn = pool.get().await?;
                             let tx = conn.transaction().await?;
                             let insert = format!("INSERT INTO {table} VALUES ($1, $2)");
-                            tx.execute(&insert, &[&t, &i]).await?;
+                            // Two at once: one request carries both and
+                            // BEGIN, once they are prepared.
+                            let values: [&[&dyn ToSql]; 2] = [&[&t, &i], &[&i, &t]];
+                            for result in all(values.map(|v| tx.execute(&insert, v))).await {
+                                result?;
+                            }
                             tx.commit().await
                         }
                         .await;

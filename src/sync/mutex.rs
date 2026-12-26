@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::semaphore::Sem;
 use super::shim::{const_unless_loom, AtomicUsize, Ordering};
+use crate::observe::waits::{self, elsewhere, may_move, tag, WaitKind};
 
 /// How many times a `lock` looks at a mutex held on another thread before it
 /// queues and its task waits: about a microsecond. A lock held for a few
@@ -15,16 +16,6 @@ use super::shim::{const_unless_loom, AtomicUsize, Ordering};
 /// microseconds on a virtual machine), which a strictly ordered queue
 /// otherwise pays on every turn once two threads take turns.
 const SPINS: u32 = if cfg!(all(loom, test)) { 0 } else { 64 };
-
-/// A number that tells this thread from the others: the address of one of
-/// its thread-locals.
-#[inline]
-fn thread_id() -> usize {
-    thread_local! {
-        static ID: u8 = const { 0 };
-    }
-    ID.with(|id| id as *const u8 as usize)
-}
 
 /// A mutual-exclusion lock for data shared between tasks, whose
 /// [`lock`](Self::lock) waits without blocking the worker thread.
@@ -66,9 +57,9 @@ fn thread_id() -> usize {
 /// ```
 pub struct Mutex<T: ?Sized> {
     sem: Sem,
-    /// The thread that took the lock last (`thread_id`), a hint: `lock`
-    /// does not spin for a lock held on its own thread, which cannot come
-    /// free while it spins.
+    /// Who took the lock last ([`tag`]), a hint: `lock` does not spin for a
+    /// lock held on its own thread, which cannot come free while it spins,
+    /// and the wait guard names the task that holds it.
     owner: AtomicUsize,
     value: UnsafeCell<T>,
 }
@@ -104,27 +95,55 @@ impl<T: ?Sized> Mutex<T> {
     /// Cancel safe: a dropped call leaves the queue, and hands the lock on
     /// if it had already been given it; it loses its place in the queue.
     pub async fn lock(&self) -> MutexGuard<'_, T> {
-        if !self.try_take() {
+        if !self.try_take::<false>() {
             // A mutex is never closed, so the wait cannot fail.
-            let _ = self.sem.acquire(1).await;
-            self.owner.store(thread_id(), Ordering::Relaxed);
+            let watched = self.watch();
+            let _ = self.sem.wait(1, watched).await;
+            self.waited(tag());
         }
         MutexGuard { lock: self }
     }
 
     /// Takes the lock without queueing: at once if it is free, or, while it
     /// is held on another thread and nobody waits, if it comes free within
-    /// [`SPINS`] looks.
+    /// [`SPINS`] looks. `OWNED` for a guard that can go to another task.
     #[inline]
-    fn try_take(&self) -> bool {
-        let me = thread_id();
+    fn try_take<const OWNED: bool>(&self) -> bool {
+        let me = tag();
         if self.sem.try_acquire_only()
-            || (self.owner.load(Ordering::Relaxed) != me && self.sem.spin_acquire_only(SPINS))
+            || (elsewhere(self.owner.load(Ordering::Relaxed), me)
+                && self.sem.spin_acquire_only(SPINS))
         {
+            let me = if OWNED { may_move(me) } else { me };
             self.owner.store(me, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    /// Notes who took the lock after waiting for it. A call, which keeps
+    /// [`lock`](Self::lock)'s own registers few enough to need no stack: 2
+    /// instructions less for a lock that is free.
+    #[inline(never)]
+    fn waited(&self, me: usize) {
+        self.owner.store(me, Ordering::Relaxed);
+        if waits::on() {
+            waits::taken(self.sem.address(), me);
+        }
+    }
+
+    /// Whether a wait guard is to hear of the wait that begins now; tells it
+    /// what the wait is for.
+    #[inline]
+    fn watch(&self) -> bool {
+        waits::on() && {
+            waits::label(
+                WaitKind::Mutex,
+                std::any::type_name::<T>(),
+                super::shim::plain(&self.owner),
+            );
+            true
+        }
     }
 
     /// [`lock`](Self::lock) for a guard that holds the mutex through the
@@ -132,9 +151,10 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// Cancel safe, as [`lock`](Self::lock).
     pub async fn lock_owned(self: Arc<Self>) -> OwnedMutexGuard<T> {
-        if !self.try_take() {
-            let _ = self.sem.acquire(1).await;
-            self.owner.store(thread_id(), Ordering::Relaxed);
+        if !self.try_take::<true>() {
+            let watched = self.watch();
+            let _ = self.sem.wait(1, watched).await;
+            self.waited(may_move(tag()));
         }
         OwnedMutexGuard { lock: self }
     }
@@ -143,7 +163,7 @@ impl<T: ?Sized> Mutex<T> {
     /// waiting.
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryLockError> {
         if self.sem.try_acquire_only() {
-            self.owner.store(thread_id(), Ordering::Relaxed);
+            self.owner.store(tag(), Ordering::Relaxed);
             Ok(MutexGuard { lock: self })
         } else {
             Err(TryLockError(()))
@@ -282,3 +302,121 @@ impl fmt::Display for TryLockError {
 }
 
 impl std::error::Error for TryLockError {}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A task gives the mutex back and queues for it again. Another thread
+    /// took it in between, and was stopped before it wrote its tag: the task
+    /// reads its own. The wait guard reads it again before it says why the
+    /// wait does not end.
+    #[test]
+    fn a_tag_written_late_is_read_again() {
+        let after = Duration::from_millis(100);
+        let rt = crate::Builder::new()
+            .workers(1)
+            .wait_guard(after)
+            .build()
+            .unwrap();
+        let handle = rt.handle();
+        let seen = handle.clone();
+        rt.run(move |_| {
+            let handle = handle.clone();
+            async move {
+                let lock = Arc::new(Mutex::new(0));
+                let theirs = lock.clone();
+                let holder = crate::spawn(async move {
+                    let _guard = theirs.lock().await;
+                    std::future::pending::<()>().await;
+                });
+                crate::yield_now().await;
+                let late = lock.owner.load(Ordering::Relaxed);
+                let mine = lock.clone();
+                let waiter = crate::spawn(async move {
+                    mine.owner.store(tag(), Ordering::Relaxed);
+                    drop(mine.lock().await);
+                });
+                crate::yield_now().await;
+                lock.owner.store(late, Ordering::Relaxed);
+                // The first report may come before the second read, and then
+                // names nobody.
+                for _ in 0..1000 {
+                    if handle.stuck_waits().iter().any(|w| w.holder.is_some()) {
+                        break;
+                    }
+                    crate::time::sleep(after / 10).await;
+                }
+                holder.abort();
+                waiter.await.unwrap();
+                handle.shutdown();
+            }
+        })
+        .unwrap();
+        let waits = seen.stuck_waits();
+        assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
+        assert!(!waits[0].holder.as_ref().unwrap().same_task, "{waits:#?}");
+    }
+
+    /// The mutex went to the next in the queue, whose thread was stopped
+    /// before it wrote its tag. The task that had it before waits for it
+    /// again and reads its own: it does not wait for itself.
+    #[test]
+    fn a_mutex_on_its_way_to_the_next_is_not_the_last_ones() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let after = Duration::from_millis(100);
+        let rt = crate::Builder::new()
+            .workers(1)
+            .wait_guard(after)
+            .build()
+            .unwrap();
+        let handle = rt.handle();
+        let seen = handle.clone();
+        rt.run(move |_| {
+            let handle = handle.clone();
+            async move {
+                let lock = Mutex::new(0);
+                let guard = lock.lock().await;
+                let mut next = Box::pin(lock.sem.wait(1, lock.watch()));
+                let mut again = Box::pin(lock.lock());
+                poll_fn(|cx| {
+                    assert!(next.as_mut().poll(cx).is_pending());
+                    assert!(again.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(guard);
+                next.await.unwrap();
+                // Until the guard has said why, and then time to say more.
+                let mut more = 20;
+                for _ in 0..1000 {
+                    if !handle.stuck_waits().is_empty() {
+                        more -= 1;
+                    }
+                    if more == 0 {
+                        break;
+                    }
+                    crate::time::sleep(after / 10).await;
+                    poll_fn(|cx| {
+                        assert!(again.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                lock.waited(tag());
+                drop(MutexGuard { lock: &lock });
+                drop(again.await);
+                handle.shutdown();
+            }
+        })
+        .unwrap();
+        let waits = seen.stuck_waits();
+        assert_eq!(waits.len(), 1, "{waits:#?}");
+        assert_eq!(waits[0].cause, crate::observe::WaitCause::Held);
+        assert!(waits[0].holder.is_none(), "{waits:#?}");
+    }
+}

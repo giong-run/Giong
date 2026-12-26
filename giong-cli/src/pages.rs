@@ -431,6 +431,52 @@ Calls that return the kernel's `ENOBUFS` as it is, with no code, as on Linux:
 
 [All error codes](README.md)
 "#),
+    (29, r#"# GIONG-E0029: a task was stuck waiting for a lock
+
+Reported by the wait guard (`Builder::wait_guard`), on stderr as one JSON line and in `Handle::stuck_waits()`; giong-mcp's `overview` lists it under `stuck_waits`. In code: `giong::error::Code::WaitStuck`. It is never returned as an error: the program keeps running.
+
+```json
+{"giong":"stuck-wait","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":5003,"worker":0,"task":"src/main.rs:40:9","waiters":1,"value":"my_app::Cache","holder":{"worker":0,"task":"src/main.rs:40:9","same_task":true},"fix":"...","docs":"..."}
+{"giong":"stuck-wait-end","code":"GIONG-E0029","cause":"not-polled","on":"Mutex::lock","waited_ms":9120,"worker":0,"task":"src/main.rs:40:9"}
+```
+
+## What happened
+
+A task has waited for the guard's threshold or longer for something in `giong::sync`: a `Mutex`, an `RwLock`, a `Semaphore` permit, or room in a bounded `mpsc` channel. `task` is where the task that has waited longest was spawned (for `own-task` and `circle`, the one that waits for itself), `on` the call it waits in, `value` the type the lock guards, and `waiters` how many tasks waited there when the line was written. `holder` is the task that took what they wait for, where that is known: not for an `RwLock` held by a guard, nor for a mutex taken outside a worker of this runtime, or one whose waiting futures their tasks no longer poll. A guard of `lock_owned`, or of a lock in a `static`, may have been given to another task since. A `task` of `null` is a task that has ended, or one whose worker did not answer.
+
+`cause` says why the wait does not end. The first three seldom end by themselves, and are reported in place of the others as soon as they are seen:
+
+- **`not-polled`**: the lock, the permit or the free slot was handed to a future that its task keeps but no longer polls (a *futurelock*). `holder` is that task, often the one that waits (`same_task`). It ends only if the task returns to that future or drops it.
+- **`own-task`**: the task waits for a mutex it took itself.
+- **`circle`**: tasks took a mutex each, and each waits for one another of them took.
+- **`held`**: the lock has been held all this time: by another task, or by this one with an `RwLock` guard or the guard of `lock_owned`.
+- **`busy`**: the lock changes hands, but the queue for it is long.
+
+The guard knows tasks, not the branches of one. Under `join!`, in a `giong::task::Scope` or in a `FuturesUnordered`, one branch can hold the mutex another waits for (`own-task`, or a link of a `circle`) and still let it go.
+
+A long wait for a permit or for room in a channel is ordinary (idle workers waiting for jobs, a slow receiver), so for those only `not-polled` is reported.
+
+## How to fix it
+
+- **`not-polled`**: look for a future that is started and then left while the task awaits something else. The usual one is a `select!` that polls `&mut future` and whose other arm awaits the same lock:
+
+  ```rust,ignore
+  let mut first = pin!(update(&lock)); // waits for the lock
+  select! {
+      _ = &mut first => {}
+      _ = giong::time::sleep(d) => update(&lock).await, // `first` is next in line, and nobody polls it
+  }
+  ```
+
+  Drop the future before awaiting anything else (`tokio::select!` does that with a future it is given by value), or give it a task of its own: `let mut first = giong::spawn(update(lock.clone()))`. The same happens to a `send` on a full bounded channel, and to futures kept in a `FuturesUnordered` or a stream while the loop's body awaits.
+- **`own-task`**: drop the first guard before locking again, or pass the guard to the function that needs it. If the task gave the guard to another task, that task has the lock: treat it as `held`. Under `join!` or in a `Scope`, the branches are one task: a guard one branch keeps across a long await stops the others.
+- **`circle`**: take the locks in the same order everywhere, or drop the first before waiting for the second.
+- **`held`**: the holder awaits something slow with the guard alive. Copy out what it needs and drop the guard before that await. An `RwLock` has no upgrade: a task that keeps its read guard and awaits `write()` waits for itself.
+- **`busy`**: hold the lock for less time, or split what it guards (a lock per key, one copy per worker).
+- A program that means to hold a lock for longer than the threshold is reported as `held`: raise the threshold above that time.
+
+[All error codes](README.md)
+"#),
     (40, r#"# GIONG-E0040: the recording could not be written
 
 In code: `giong::error::Code::RecordFailed`.
@@ -526,8 +572,8 @@ Raised by the runtime when it starts (`Runtime::run`, `Builder::block_on`) with 
 
 `Sandbox::require()` asks for every layer of the sandbox, and this kernel or platform lacks at least one, so the runtime did not start: no task ran. The message names each missing layer and what the kernel said. The layers (see the `giong::sandbox` module documentation):
 
-- **`RingRestrictions`**: each worker's io_uring ring is limited to the operations giong submits (`IORING_REGISTER_RESTRICTIONS`, every kernel giong's io_uring driver runs on). Missing only if the kernel refused the registration, which no known kernel does. A worker on the epoll driver has no ring and does not need it.
-- **`TaskRestrictions`**: every ring a covered thread creates later is limited the same way. Needs Linux 7.0 (per-task io_uring restrictions). Without it, a compromised process could create a ring of its own that is not restricted, so `require` refuses to start.
+- **`RingRestrictions`**: each worker's io_uring ring is limited to the operations giong submits (`IORING_REGISTER_RESTRICTIONS`, every kernel giong's io_uring driver runs on). Missing only if the kernel refused the registration, which no known kernel does, or if the process was started by one that was restricted already and the kernel refused the filters that narrow its rings (see `TaskRestrictions`). A worker on the epoll driver has no ring and does not need it.
+- **`TaskRestrictions`**: every ring a covered thread creates later is limited the same way. Needs Linux 7.0 (per-task io_uring restrictions). Without it, a compromised process could create a ring of its own that is not restricted, so `require` refuses to start. A process started by one that was restricted already keeps those restrictions and cannot replace them: filters then narrow them to this sandbox, on its new rings and on its workers', which needs `CONFIG_IO_URING_BPF` as below.
 - **`OpenFilters`**: for `FileAccess::ReadOnly` only, classic BPF filters refuse opens for writing in the kernel. Needs Linux 7.0 built with `CONFIG_IO_URING_BPF` (Ubuntu's and Fedora's kernels are).
 - On macOS and Windows there is no io_uring, so no layer can be applied.
 
@@ -1291,7 +1337,7 @@ Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(S
 
 ## What happened
 
-`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
 
 None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
 
@@ -3281,12 +3327,13 @@ Raised by giong-postgres, any statement. In code: `giong::error::Code::PostgresC
 
 ## What happened
 
-The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error.
+The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error. And it closes a connection whose session could not be reset when it came back from `Pool::get`: the statements sent behind the reset fail with this error. If the message says that nothing sent after the reset ran, none of them did. If it says that the reset had not begun yet, they may have run in the session of the task before: with its temporary tables and session locks, and with what a function set there. Its role and its other settings (a tenant, say) are taken back by a request of their own ahead of the reset: only if that one was stopped as well were they still in force.
 
 ## How to fix it
 
 - Open a new connection; a `Pool` does this by itself on the next `get`.
 - If it happens often, look for server-side timeouts (`idle_session_timeout`, a proxy's idle timeout) and the server log.
+- If the message says that a session could not be reset, look at the server's error in it: somebody cancelled the reset, or a task left more temporary tables than the server could drop in 30 s or had locks for. A reset that had not begun yet was stopped by a cancel request that came just then, or by a statement timeout of a millisecond or so, from `Config::statement_timeout` or set by the task.
 - If the message says a transaction was left open, run transactions on a connection of the task's own: `Pool::get`, then `transaction()`.
 
 [All error codes](README.md)
@@ -5000,13 +5047,13 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 "#),
     (4500, r#"# GIONG-E4500: invalid MCP server declaration
 
-Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Mcp::prompt`, `Mcp::resource`, `Mcp::template`, `Tool::new` and the like, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
 
 ## What happened
 
-The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+The program declares something that no client could use: two tools or prompts of one name or two resources at one URI, a name with characters MCP does not allow, a URI without a scheme, a template whose variables are not the fields its handler reads, an argument type without named fields, a list or a struct as an argument of a prompt, which arrives as a text, a question to the user (`Call::ask`) whose answer no form can hold, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool, prompt or resource and the argument, and the panic names the line.
 
-It is a panic because it is a bug in the program, found the first time the program starts.
+It is a panic because it is a bug in the program, found the first time the program starts. The one about `Call::ask` comes when the handler asks: the call fails with [GIONG-E4502](E4502.md), and the log has this message.
 
 ## How to fix it
 
@@ -5019,25 +5066,26 @@ It is a panic because it is a bug in the program, found the first time the progr
 "#),
     (4501, r#"# GIONG-E4501: the arguments do not fit
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`; for a prompt as the error -32602; for a URI that fits a template and whose parts cannot be read, inside "resource not found". The handler did not run. In code: `giong::error::Code::McpServerArguments`.
 
 ## What happened
 
-A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+A model called a tool, or a person used a prompt, with an argument that is missing, that it does not have, or that is of another type. The text says which one, and the name it probably meant.
 
-Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+Arguments are read strictly: a name that is not there is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
 
 ## How to fix it
 
 - The model usually calls again, rightly, by itself.
 - If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- A prompt's arguments are texts: `"12"` is read as a number and `"true"` as a boolean where the handler's type has one.
 - If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
 
 [All error codes](README.md)
 "#),
     (4502, r#"# GIONG-E4502: the call failed
 
-Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+Answered by giong-mcp-server to the client, as a tool result with `isError`, and as the error -32603 for a prompt or a resource. In code: `giong::error::Code::McpServerFailed`.
 
 ## What happened
 
@@ -5049,10 +5097,12 @@ The server writes the cause on its standard error, as one JSON line:
 {"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
 ```
 
+`tool` is `prompt` or `resource` when it was one of those.
+
 ## How to fix it
 
 - Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
-- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both. For what does not exist there is `Error::not_found`.
 
 [All error codes](README.md)
 "#),
@@ -5062,13 +5112,13 @@ Answered by giong-mcp-server to the client, as a tool result with `isError`. In 
 
 ## What happened
 
-The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. With `Tool::output_schema` alone, any `Output::json` of an object will do. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
 
 ## How to fix it
 
 - Answer with `Output::json(&value)` where `value` is a `T`.
 - If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
-- If the answer has no fixed form, leave out `Tool::returns`.
+- If the answer has no fixed form, leave out `Tool::returns` and `Tool::output_schema`.
 
 [All error codes](README.md)
 "#),
@@ -5084,6 +5134,26 @@ The answer to a request was larger than 4 MiB, as JSON. It was not sent: a clien
 
 - Give the tool arguments that ask for less: a limit, a page, a filter.
 - For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
+    (4505, r#"# GIONG-E4505: the state of the call cannot be used
+
+Answered by giong-mcp-server to the client, as the JSON-RPC error -32602. The handler did not run. In code: `giong::error::Code::McpServerState`.
+
+## What happened
+
+A handler asked the user something (`Call::ask`). MCP keeps no session for that: the client holds what the call has so far in `requestState`, signed by the server, and sends it back with the answer. This one was refused, and the message says why:
+
+- **not signed by this server**: another process signed it, or a server of another name in this one, or somebody changed it. Without `Mcp::state_key` each process has a key of its own, so a call that began before a restart, or that a load balancer sent to another machine, comes back with a signature this process does not know.
+- **belongs to another call**: the tool, the arguments or the caller are not those of the call that asked.
+- **too old**: the answer came more than ten minutes after the question.
+
+## How to fix it
+
+- With several processes or machines, or when answers should outlive a deploy, give all of them the same key: `Mcp::state_key` with 32 random bytes from the service's secrets (`openssl rand -hex 32` makes them, as hex).
+- When it belongs to another call, let the client send the arguments again as they were. A service that hands over a `Caller` must give one person the same id each time.
+- The client can always start over: the call without `requestState` asks again.
 
 [All error codes](README.md)
 "#),

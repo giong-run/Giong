@@ -1,0 +1,9 @@
+POST / HTTP/1.1
+Host: localhost
+Content-Type: application/json
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: confirm
+Content-Length: 575
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}},"name":"confirm","requestState":"eyJjYWxsIjoiV3Yxb1BseThYSkhKWk4xQUxLS014UHYzdzJQLzdLcy9lNit1QW1mOW5Rbz0iLCJ1bnRpbCI6NDI5NDk2NzI5NSwiYXNrZWQiOnsia2luZCI6eyJ3b3JkcyI6ImkrdGo5Z1lkSjZwM3BvU2RMQmZlMGE2UHQ5eFZ6R2VFamEvNXJOSXBuSms9In19LCJvbmNlIjp7Im4iOjd9fQ==.lpWfnVZ6RftRZ27j7KvbBvunYsWKXN9Q1UhXvqDIqkg=","inputResponses":{"kind":{"action":"accept","content":{"id":3,"kind":"One","path":"x"}}}}}

@@ -32,9 +32,10 @@ fn distance(a: &str, b: &str) -> usize {
     last[b.len()]
 }
 
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 /// Base64 with padding (RFC 4648, section 4).
 pub(crate) fn base64(data: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let bits = (0..3).fold(0u32, |bits, i| {
@@ -49,6 +50,31 @@ pub(crate) fn base64(data: &[u8]) -> String {
         }
     }
     out
+}
+
+/// What [`base64`] made this text of. Any other text is refused.
+pub(crate) fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut held) = (0u32, 0);
+    for b in text.trim_end_matches('=').bytes() {
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(digit);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    let padded = text.len() % 4 == 0 && text.len() == out.len().div_ceil(3) * 4;
+    (bits == 0 && padded).then_some(out)
 }
 
 #[cfg(test)]
@@ -84,6 +110,12 @@ mod tests {
             ("Hello, 世界", "SGVsbG8sIOS4lueVjA=="),
         ] {
             assert_eq!(base64(plain.as_bytes()), encoded);
+            assert_eq!(from_base64(encoded).as_deref(), Some(plain.as_bytes()));
+        }
+        for other in [
+            "Zg", "Zg=", "Zh==", "Zg===", "Zm9v====", "Z", "=", "Zm 9", "Zm8=Zm8=", "Zm-_",
+        ] {
+            assert_eq!(from_base64(other), None, "{other}");
         }
     }
 }

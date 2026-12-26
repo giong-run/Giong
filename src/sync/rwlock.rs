@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 use super::mutex::TryLockError;
 use super::semaphore::Sem;
 use super::shim::const_unless_loom;
+use crate::observe::waits::{self, WaitKind};
 
 /// The most readers that hold an [`RwLock`] at once; a writer takes them all.
 const MAX_READS: usize = (u32::MAX >> 3) as usize;
@@ -72,8 +73,10 @@ impl<T: ?Sized> RwLock<T> {
     /// Cancel safe: a dropped call leaves the queue (giving back what it was
     /// handed); it loses its place in the queue.
     pub async fn read(&self) -> RwLockReadGuard<'_, T> {
-        // The lock is never closed, so the wait cannot fail.
-        let _ = self.sem.acquire(1).await;
+        if self.sem.try_acquire(1).is_err() {
+            // The lock is never closed, so the wait cannot fail.
+            let _ = self.sem.wait(1, self.watch(WaitKind::RwLockRead)).await;
+        }
         RwLockReadGuard { lock: self }
     }
 
@@ -81,8 +84,23 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// Cancel safe, as [`read`](Self::read).
     pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
-        let _ = self.sem.acquire(MAX_READS).await;
+        if self.sem.try_acquire(MAX_READS).is_err() {
+            let _ = self
+                .sem
+                .wait(MAX_READS, self.watch(WaitKind::RwLockWrite))
+                .await;
+        }
         RwLockWriteGuard { lock: self }
+    }
+
+    /// Whether a wait guard is to hear of the wait that begins now; tells it
+    /// what the wait is for.
+    #[inline]
+    fn watch(&self, kind: WaitKind) -> bool {
+        waits::on() && {
+            waits::label(kind, std::any::type_name::<T>(), None);
+            true
+        }
     }
 
     /// Takes shared access if no writer holds the lock and nobody waits,
