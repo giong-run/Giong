@@ -33,6 +33,8 @@ mod shim;
 mod wait;
 pub mod watch;
 
+pub(crate) use wait::{CLOSED, DONE as GRANTED};
+
 pub use mutex::{Mutex, MutexGuard, OwnedMutexGuard, TryLockError};
 pub use notify::{Notified, Notify};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};

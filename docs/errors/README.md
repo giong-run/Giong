@@ -52,6 +52,7 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E0025](E0025.md) | `ScopeCancelled` | the scope was cancelled |
 | [GIONG-E0026](E0026.md) | `ScopeAlreadyRunning` | the scope is already running |
 | [GIONG-E0027](E0027.md) | `WorkerBlocked` | a worker was blocked |
+| [GIONG-E0029](E0029.md) | `WaitStuck` | a task was stuck waiting for a lock |
 | [GIONG-E0040](E0040.md) | `RecordFailed` | the recording could not be written |
 | [GIONG-E0041](E0041.md) | `RecordingInvalid` | not a recording giong can read |
 | [GIONG-E0042](E0042.md) | `ReplayDiverged` | the replay diverged from the recording |
@@ -237,6 +238,7 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E4502](E4502.md) | `McpServerFailed` | the call failed |
 | [GIONG-E4503](E4503.md) | `McpServerOutput` | the tool's answer is not what it declares |
 | [GIONG-E4504](E4504.md) | `McpServerAnswerTooLarge` | the MCP answer is too large |
+| [GIONG-E4505](E4505.md) | `McpServerState` | the state of the call cannot be used |
 
 ## giong-compat
 

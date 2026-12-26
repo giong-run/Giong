@@ -14,6 +14,11 @@ use giong_http::client::{Client, ErrorKind, Proxy};
 use giong_http::{Request, Response, Server};
 use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 
+use refused::refused_addr;
+
+#[path = "support/refused.rs"]
+mod refused;
+
 // ------------------------------------------------------------------ harness
 
 /// Starts giong-http's server on this worker; returns its base URL.
@@ -816,21 +821,9 @@ fn a_server_that_does_not_answer_hits_the_timeout() {
         assert!(e.to_string().contains("within 100ms"), "{e}");
         assert_eq!(client.connections(&base), (0, 0));
 
-        // Nothing listening is a connect error, at once. The socket is bound
-        // but does not listen, so the connect is refused for certain (a port
-        // from a closed listener could be taken in the meantime).
-        let refusing =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        refusing
-            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
-            .unwrap();
-        let port = refusing.local_addr().unwrap().as_socket().unwrap().port();
-        // macOS drops a SYN to a socket that is bound but not listening
-        // (Linux answers with a reset), so there the port is given back: a
-        // closed port is refused.
-        #[cfg(target_os = "macos")]
-        drop(refusing);
-        let request = client.get(&format!("http://127.0.0.1:{port}/"));
+        // Nothing listening is a connect error, at once.
+        let (_refusing, closed) = refused_addr();
+        let request = client.get(&format!("http://{closed}/"));
         // Windows tries a refused connect twice more, half a second apart,
         // before it gives up: about 2 s, longer than this client waits.
         #[cfg(windows)]
@@ -1532,10 +1525,7 @@ fn https_goes_through_a_tunnel_and_stays_encrypted() {
 fn proxies_that_fail_or_refuse_say_so_and_no_proxy_goes_around_them() {
     giong::block_on(async {
         let direct = serve(|_req: Request| async move { Response::text("direct") });
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let (_refusing, closed) = refused_addr();
         let client = Client::builder()
             .proxy(Proxy::all(&format!("http://{closed}")).unwrap())
             .build();

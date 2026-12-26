@@ -88,7 +88,8 @@ pub(crate) fn list() -> Value {
              container puts on it (CPUs, CPU quota, memory, pids.max, open files), the runtime \
              (workers and where their number came from, shutdown), each worker's state, I/O \
              driver, live tasks and load over the last second, the hangs the runtime's hang \
-             guard reported, its memory limit and stage, and warnings, such as a worker \
+             guard reported, the tasks its wait guard found stuck waiting for a lock and why, \
+             its memory limit and stage, and warnings, such as a worker \
              blocked inside one task.",
             json!({}),
             schema::overview(),
@@ -508,6 +509,20 @@ fn overview(state: &State) -> Value {
             if last.ended { "" } else { ", still blocked" },
         ));
     }
+    let stuck = target.stuck_waits();
+    if let Some(last) = stuck.last() {
+        warnings.push(format!(
+            "the wait guard reported {} stuck wait(s) in giong::sync (GIONG-E0029); the last: \
+             {} on worker {} waited {} ms in {} ({}){}: see stuck_waits",
+            stuck.len(),
+            last.task.map_or("a task".to_string(), location),
+            last.worker,
+            last.waited.as_millis(),
+            wait_kind(last.on),
+            wait_cause(last.cause),
+            if last.ended { "" } else { ", still waiting" },
+        ));
+    }
     let memory = target.memory();
     if memory.stage > giong::observe::MemoryStage::Normal {
         if let Some(limit) = memory.limit {
@@ -544,6 +559,7 @@ fn overview(state: &State) -> Value {
         },
         "workers": workers,
         "hangs": hangs.iter().map(hang_json).collect::<Vec<_>>(),
+        "stuck_waits": stuck.iter().map(stuck_wait_json).collect::<Vec<_>>(),
         "memory": {
             "limit_bytes": memory.limit,
             "used_bytes": memory.limit.map(|_| memory.used),
@@ -568,6 +584,54 @@ fn hang_json(h: &giong::observe::Hang) -> Value {
         "cpu_ms": h.cpu.map(|c| c.as_millis() as u64),
         "syscall": h.syscall,
     })
+}
+
+/// A wait the runtime's wait guard reported (`Builder::wait_guard`), in the
+/// words of its line on stderr.
+fn stuck_wait_json(w: &giong::observe::StuckWait) -> Value {
+    json!({
+        "cause": wait_cause(w.cause),
+        "on": wait_kind(w.on),
+        "value": w.value,
+        "worker": w.worker,
+        "task": w.task.map(location),
+        "began_unix_ms": w
+            .began
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        "waited_ms": w.waited.as_millis() as u64,
+        "ended": w.ended,
+        "waiters": w.waiters,
+        "holder": w.holder.as_ref().map(|h| json!({
+            "worker": h.worker,
+            "task": h.task.map(location),
+            "same_task": h.same_task,
+        })),
+    })
+}
+
+fn wait_cause(cause: giong::observe::WaitCause) -> &'static str {
+    use giong::observe::WaitCause;
+    match cause {
+        WaitCause::NotPolled => "not-polled",
+        WaitCause::OwnTask => "own-task",
+        WaitCause::Circle => "circle",
+        WaitCause::Held => "held",
+        WaitCause::Busy => "busy",
+        _ => "other",
+    }
+}
+
+fn wait_kind(kind: giong::observe::WaitKind) -> &'static str {
+    use giong::observe::WaitKind;
+    match kind {
+        WaitKind::Mutex => "Mutex::lock",
+        WaitKind::RwLockRead => "RwLock::read",
+        WaitKind::RwLockWrite => "RwLock::write",
+        WaitKind::Semaphore => "Semaphore::acquire",
+        WaitKind::Send => "mpsc::Sender::send",
+        _ => "other",
+    }
 }
 
 /// How a worker got its driver: who chose it, why not io_uring, and the

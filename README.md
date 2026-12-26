@@ -277,9 +277,9 @@ project of `giong new` and giong-gateway's `jobs` 1.89, and the `allocator-api` 
 ## Is it ready?
 
 The API has been frozen since 1.0, and [every change is tested](docs/TESTING.md) with more than
-3,900 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, 84
-fuzz targets and nightly soaks. It is also young: one service runs on it in production so far,
-its author's, and nobody outside the project has audited it. [docs/LIMITS.md](docs/LIMITS.md)
+3,900 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, more
+than 80 fuzz targets and nightly soaks. It is also young: one service runs on it in production so
+far, its author's, and nobody outside the project has audited it. [docs/LIMITS.md](docs/LIMITS.md)
 lists what giong does not do. Measure your own workload before you switch.
 
 ## Documentation
@@ -307,7 +307,9 @@ write most of its code ([how](docs/DEVELOPMENT.md)). With contributions from:
   open at runtime shutdown ([#4](https://github.com/giong-run/Giong/issues/4), fixed in 0.2.1).
 - [@concacotdua](https://github.com/concacotdua): the `fast-gzip` feature of giong-web,
   31% less server CPU per gzipped response
-  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4).
+  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4), and
+  `BodySender::send_shared` of giong-http, asked for in
+  [#1181](https://github.com/giong-run/Giong/issues/1181) with an implementation of their own.
 
 Every release thanks its contributors in [CHANGELOG.md](CHANGELOG.md).
 

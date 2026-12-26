@@ -1,0 +1,19 @@
+# The tool of ../../mcp.sh on giong-mcp-server.
+[package]
+name = "mcp-giong"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+giong = { path = "../../.." }
+giong-http = { path = "../../../giong-http" }
+giong-mcp-server = { path = "../../../giong-mcp-server" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

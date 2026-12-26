@@ -2929,11 +2929,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Wakes the writers that a raised MAX_DATA lets go on. One held back by
+    /// its stream's own limit waits for that: woken, it could only wait
+    /// again, and would take the peer to read a stream that it does not.
     fn wake_writers(&mut self) {
+        let writes = |s: &Send| !s.fin && s.reset.is_none() && s.credit() > 0;
         let ids: Vec<_> = self
             .streams
             .iter()
-            .filter(|(_, s)| s.send.as_ref().is_some_and(|s| !s.fin && s.reset.is_none()))
+            .filter(|(_, s)| s.send.as_ref().is_some_and(writes))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -4728,8 +4732,31 @@ mod tests {
         // Initial and Handshake keys are gone on both sides.
         for c in [&p.client, &p.server] {
             assert!(c.keys[0].is_none() && c.keys[1].is_none() && c.keys[2].is_some());
+            // And so is the memory of those packet number spaces.
+            assert!(!c.spaces.has_early());
         }
         assert!(p.largest <= Config::default().max_mtu, "{}", p.largest);
+    }
+
+    /// How long an ACK was held back is told in the unit announced for it
+    /// (RFC 9000, section 19.3), so the peer does not take it for the path's.
+    #[test]
+    fn a_delayed_ack_does_not_lengthen_the_measured_round_trip() {
+        let mut p = pair(Config::default());
+        p.run(|_, _| {});
+        // The whole delay counts, also past what the server announced.
+        p.client.peer_params.as_mut().unwrap().max_ack_delay = 1000;
+        p.client.rtt.smoothed = Duration::ZERO;
+        let id = p.client.open(Dir::Uni).unwrap();
+        assert!(p.client.write(id, Bytes::from_static(b"one packet")));
+        p.run(|_, _| {});
+        // The path itself takes no time here, and the ACK timer 25 ms.
+        assert!(p.client.rtt.latest >= Duration::from_millis(25));
+        assert!(
+            p.client.rtt.smoothed < Duration::from_micros(10),
+            "{:?}",
+            p.client.rtt.smoothed
+        );
     }
 
     /// 3 MiB up and back on one stream: three times the stream window, so
@@ -6380,6 +6407,33 @@ mod tests {
         assert!(p.client.send_done(b));
         assert!(p.client.flushed());
         assert!(events(&mut p.client).contains(&Event::Writable(b)));
+    }
+
+    /// A connection's window grows for all its streams; a writer that its
+    /// stream's own limit holds back would be woken to wait again.
+    #[test]
+    fn a_raised_connection_window_wakes_no_writer_its_stream_holds_back() {
+        let mut p = pair(Config {
+            stream_window: 1000,
+            conn_window: 2000,
+            ..Config::default()
+        });
+        p.run(|_, _| {});
+        let full = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(full, Bytes::from(vec![1; 1000])));
+        let read = p.client.open(Dir::Bi).unwrap();
+        assert!(p.client.write(read, Bytes::from(vec![1; 600])));
+        p.run(|_, _| {});
+        assert_eq!(p.client.stream_credit(full), Some(0));
+        events(&mut p.client);
+        let before = p.client.flow.credit();
+        while p.server.accept_stream().is_some() {}
+        assert_eq!(p.server.read_chunk(read).unwrap().len(), 600);
+        p.run(|_, _| {});
+        assert!(p.client.flow.credit() > before);
+        let events = events(&mut p.client);
+        assert!(events.contains(&Event::Writable(read)), "{events:?}");
+        assert!(!events.contains(&Event::Writable(full)), "{events:?}");
     }
 
     #[test]
