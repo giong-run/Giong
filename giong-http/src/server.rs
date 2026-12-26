@@ -5068,6 +5068,9 @@ impl<T: Transport> Conn<T> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+
     use super::*;
 
     /// The few bytes an HTTP/2 connection starts with came in a buffer of
@@ -5306,29 +5309,34 @@ mod tests {
         });
     }
 
+    /// A connection that waits for its next request: its slot and both ends.
+    #[cfg(unix)]
+    async fn idle_connection(slots: &Rc<Slots>) -> (Slot, UnixStream, UnixStream) {
+        let (ours, client) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut slot = slots.take(false).await;
+        slot.set_fd(std::os::fd::AsRawFd::as_raw_fd(&ours));
+        slot.set_idle(false);
+        slot.set_idle(true);
+        (slot, ours, client)
+    }
+
+    /// Whether the server's end of a connection was asked to close.
+    #[cfg(unix)]
+    fn asked(mut ours: &UnixStream) -> bool {
+        matches!(io::Read::read(&mut ours, &mut [0]), Ok(0))
+    }
+
     /// A connection asked to close may have received a request just before.
     /// While it serves that one, which may take for ever (an event stream),
     /// another idle connection is asked to make room.
     #[cfg(unix)]
     #[test]
     fn a_connection_that_serves_on_does_not_keep_others_from_making_room() {
-        use std::os::fd::AsRawFd;
         giong::block_on(async {
             let slots = Rc::new(Slots::new(2, 0));
-            let mut held = Vec::new();
-            for _ in 0..2 {
-                let (ours, client) = std::os::unix::net::UnixStream::pair().unwrap();
-                ours.set_nonblocking(true).unwrap();
-                let mut slot = slots.take(false).await;
-                slot.set_fd(ours.as_raw_fd());
-                slot.set_idle(false);
-                slot.set_idle(true);
-                held.push((slot, ours, client));
-            }
-            let asked = |i: usize| {
-                let mut ours: &std::os::unix::net::UnixStream = &held[i].1;
-                matches!(std::io::Read::read(&mut ours, &mut [0]), Ok(0))
-            };
+            let mut held = vec![idle_connection(&slots).await, idle_connection(&slots).await];
+            let asked = |i: usize| asked(&held[i].1);
             let waiter = slots.clone();
             let waiter = giong::spawn(async move { waiter.take(true).await });
             giong::yield_now().await;
@@ -5352,6 +5360,37 @@ mod tests {
             );
             drop(held);
             assert_eq!((slots.open.get(), slots.evicting.get()), (0, 0));
+        });
+    }
+
+    /// An HTTP/2 connection does the same for as long as a stream is open.
+    #[cfg(unix)]
+    #[test]
+    fn an_http2_connection_that_serves_on_does_not_keep_others_from_making_room() {
+        giong::block_on(async {
+            let slots = Rc::new(Slots::new(2, 0));
+            let (slot, _socket, _client) = idle_connection(&slots).await;
+            let (_other, ours, _other_client) = idle_connection(&slots).await;
+            // As `evict_one` leaves it, and then a request comes.
+            slots.idle.borrow_mut()[0] &= !1;
+            slots.evicted.borrow_mut()[0] |= 1;
+            slots.evicting.set(1);
+            let waiter = slots.clone();
+            let _waiter = giong::spawn(async move { waiter.take(true).await });
+            giong::yield_now().await;
+            assert!(!asked(&ours));
+            let stream = Scripted::new(vec![Step::Sends(Scripted::start()), Step::Waits]);
+            let handler = Rc::new(|_: Request| std::future::pending::<Response>());
+            let cfg = Rc::new(Server::new().cfg);
+            let was = Was::Http1(Vec::new());
+            let _conn = giong::spawn(serve_h2(stream, cfg, None, handler, slot, was));
+            let asks = async {
+                while !asked(&ours) {
+                    giong::yield_now().await;
+                }
+            };
+            let asks = giong::time::timeout(Duration::from_secs(20), asks).await;
+            asks.expect("nobody makes room");
         });
     }
 
