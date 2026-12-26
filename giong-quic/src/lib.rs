@@ -43,6 +43,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use engine::{Dir, Engine, Sid};
 
+mod common;
 mod config;
 mod crypto;
 #[cfg(feature = "unstable-native-quic")]
@@ -303,6 +304,13 @@ impl Connection {
     }
 
     /// Closes the connection with an application error code and reason.
+    ///
+    /// The packet that tells the peer is sent by the endpoint's own task,
+    /// which ends with the runtime: a program that ends right after this,
+    /// or after dropping its connections, leaves the peer to its idle
+    /// timeout. With [`giong::Builder::shutdown_grace`] the task finishes
+    /// first; without it, drop every handle and wait until
+    /// [`Endpoint::connections`] is 0.
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.sh.close_conn(self.h, code, reason);
     }
