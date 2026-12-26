@@ -4998,6 +4998,95 @@ No job was worked on, and no attempt was used up: all are still waiting. A rate 
 
 [All error codes](README.md)
 "#),
+    (4500, r#"# GIONG-E4500: invalid MCP server declaration
+
+Panicked by giong-mcp-server, while a server is put together (`Mcp::tool`, `Tool::new`, `Mcp::allow_host`, `Mcp::allow_origin`). In code: `giong::error::Code::McpServerInvalid`.
+
+## What happened
+
+The program declares something that no client could use: two tools of one name, a tool name with characters MCP does not allow, an argument type without named fields, a description or a header for an argument that does not exist, a header for an argument that is no string, integer or boolean, or an allowed host or origin that is not one. The message names the tool and the argument, and the panic names the line.
+
+It is a panic because it is a bug in the program, found the first time the program starts.
+
+## How to fix it
+
+- The message ends with the fix for the case it met.
+- For an argument type that is an enum with `#[serde(tag = ...)]`, or a struct with `#[serde(flatten)]`, serde does not tell the names of the fields: write the schema with `Tool::input_schema`.
+- Argument names are the ones clients send, after `#[serde(rename)]`. `a.b` is the field `b` of the argument `a`.
+- A test that calls the function which builds the server finds all of these before a deploy.
+
+[All error codes](README.md)
+"#),
+    (4501, r#"# GIONG-E4501: the arguments do not fit
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. The handler did not run. In code: `giong::error::Code::McpServerArguments`.
+
+## What happened
+
+A model called a tool with an argument that is missing, that the tool does not have, or that is of another type. The text says which one, and the name it probably meant.
+
+Arguments are read strictly: a name the tool does not have is refused, not ignored, since a misspelt optional argument would otherwise change what the call does without anyone noticing.
+
+## How to fix it
+
+- The model usually calls again, rightly, by itself.
+- If models get the same argument wrong often, say more about it with `Tool::arg`, or accept the name they use with `#[serde(alias = "...")]`.
+- If a client sends arguments of an older version of the tool, keep them in the argument type as `Option`s.
+
+[All error codes](README.md)
+"#),
+    (4502, r#"# GIONG-E4502: the call failed
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerFailed`.
+
+## What happened
+
+The handler returned an error that was not made for the model (any error that reached it through `?`), or panicked. The client reads only this code, because such an error may name hosts, files or queries.
+
+The server writes the cause on its standard error, as one JSON line:
+
+```json
+{"level":"error","code":"GIONG-E4502","tool":"forecast","error":"connection refused"}
+```
+
+## How to fix it
+
+- Look for the line with this code in the server's log: `error` has the whole chain of causes, or what the panic said.
+- When the model could do something about it (another argument, a later try), return `Error::new(code, detail)` for that case: the model reads both.
+
+[All error codes](README.md)
+"#),
+    (4503, r#"# GIONG-E4503: the tool's answer is not what it declares
+
+Answered by giong-mcp-server to the client, as a tool result with `isError`. In code: `giong::error::Code::McpServerOutput`.
+
+## What happened
+
+The tool declares with `Tool::returns::<T>()` that it answers with a `T`, and the handler returned something else: an `Output` that was not made with `Output::json`, or JSON that cannot be read as a `T`. Clients rely on the declared schema, so the answer was not sent. The server's log says what does not fit.
+
+## How to fix it
+
+- Answer with `Output::json(&value)` where `value` is a `T`.
+- If `T` is written in one way and read in another (`#[serde(skip_serializing)]`, `rename(serialize = ...)`), make both the same, or declare a type that matches what is written.
+- If the answer has no fixed form, leave out `Tool::returns`.
+
+[All error codes](README.md)
+"#),
+    (4504, r#"# GIONG-E4504: the MCP answer is too large
+
+Answered by giong-mcp-server to the client, as a JSON-RPC error. In code: `giong::error::Code::McpServerAnswerTooLarge`.
+
+## What happened
+
+The answer to a request was larger than 4 MiB, as JSON. It was not sent: a client would have to hold all of it, and a model cannot read that much.
+
+## How to fix it
+
+- Give the tool arguments that ask for less: a limit, a page, a filter.
+- For a large picture or file, answer with a link to it instead of its bytes.
+
+[All error codes](README.md)
+"#),
     (5000, r#"# GIONG-E5000: the command line is not valid
 
 Raised by the `giong` command (giong-cli): a `giong` command, when it reads its command line. In JSON output: `"code": "GIONG-E5000"`.
