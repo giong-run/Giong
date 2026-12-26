@@ -107,6 +107,33 @@ impl fmt::Debug for Failure {
 mod tests {
     use super::*;
 
+    /// An error that says the first, and whose cause says the rest.
+    #[derive(Debug)]
+    struct Caused(&'static str, Option<Box<Caused>>);
+
+    impl fmt::Display for Caused {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl StdError for Caused {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn a_cause_is_said_unless_the_error_said_it() {
+        let reset = Caused("reset by peer", None);
+        let closed = Caused("the connection is closed", Some(Box::new(reset)));
+        let e = Caused("no rows: the connection is closed", Some(Box::new(closed)));
+        assert_eq!(
+            Failure::from(e).text(),
+            "no rows: the connection is closed: reset by peer"
+        );
+    }
+
     #[test]
     fn a_text_says_every_cause_and_is_not_endless() {
         let parse = "x".parse::<u32>().unwrap_err();

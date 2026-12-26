@@ -1,11 +1,13 @@
 //! Tests that need to see inside the file journal: its key, its limits made
 //! small, and the calls it makes. What the public API shows is tested in
-//! `tests/file.rs` and `tests/file_faults.rs`.
+//! `tests/file.rs`.
 
 mod power_loss;
 
-use super::disk::Call;
-use super::format::{Header, COMMIT, HEADER, MAGIC, MAX_RECORD};
+use super::disk::{Call, Event};
+use super::format::{
+    entry_name, Header, CHECK, COMMIT, COMMIT_SIZE, HEADER, LEN, MAGIC, MAX_RECORD,
+};
 use super::hash::Key as FileKey;
 use super::log::Limits;
 use super::*;
@@ -135,11 +137,15 @@ fn what_a_runtime_left_halfway_is_not_built_on() {
             batch(ops).await;
         });
         let found = |what: &str| {
-            let copy = dir.path().join("copy");
-            std::fs::copy(&path, &copy).unwrap();
-            let j = FileJournal::open_with(&copy, SMALL)
+            let to = dir.path().join("copy");
+            std::fs::copy(&path, &to).unwrap();
+            let copy = FileJournal::open_with(&to, SMALL)
                 .unwrap_or_else(|e| panic!("{call:?}, {what}: {e}"));
-            giong::block_on(unfinished(&j)).unwrap()
+            // As long, and as much of it dead, as the one in use has it.
+            assert_eq!(copy.size(), j.size(), "{call:?}, {what}");
+            let allocated = j.gc.backend().allocated.get();
+            assert_eq!(path.metadata().unwrap().len(), allocated, "{call:?}");
+            giong::block_on(unfinished(&copy)).unwrap()
         };
         giong::block_on(async {
             match j.start(start(1, b"abc")).await {
@@ -222,15 +228,29 @@ fn the_check_is_siphash_1_3() {
     }
 }
 
+/// What the index says lies somewhere is looked at once more: another entry
+/// there is not passed on.
 #[test]
-fn every_file_has_a_key_of_its_own() {
-    let keys: std::collections::HashSet<FileKey> = (0..100).map(|_| FileKey::random()).collect();
-    assert_eq!(keys.len(), 100);
+fn an_entry_is_read_as_the_one_it_is() {
+    let head = |run: u128, seq: u32| {
+        let (run, seq, name) = (run.to_le_bytes(), seq.to_le_bytes(), 3u32.to_le_bytes());
+        [&[0; LEN + 1][..], &run, &seq, &[0], &name].concat()
+    };
+    let read = |run, seq| entry_name(&head(run, seq), b"ask it", 7, 2).map(str::to_owned);
+    assert_eq!(read(7, 2).as_deref(), Some("ask"));
+    assert_eq!((read(8, 2), read(7, 3)), (None, None));
 }
 
-/// A crash while the file is made leaves it short, or as long as its header
-/// and full of zeros: nothing was ever recorded in it, so it opens as a new
-/// one. Anything else that is not a journal is refused and left alone.
+#[test]
+fn every_file_has_a_key_of_its_own() {
+    let mut halves = std::collections::HashSet::new();
+    for _ in 0..100 {
+        let key = FileKey::random().to_bytes();
+        halves.extend([key[..8].to_vec(), key[8..].to_vec()]);
+    }
+    assert_eq!(halves.len(), 200);
+}
+
 /// A value and a message's topic and key, whatever they are, fit a record.
 const _: () = assert!(crate::value::MAX_VALUE + 4096 < MAX_RECORD);
 
@@ -329,6 +349,13 @@ fn records_longer_than_a_chunk_read_back() {
                 r = taking(got.unwrap().0, r);
             }
             j.append(&s, r).await.unwrap();
+        }
+        // In pieces: others wait for no more than one, and nothing is held
+        // in memory twice.
+        for e in j.gc.backend().disk.trace.borrow().iter() {
+            if let Event::Write(_, _, bytes) = e {
+                assert!(bytes.len() < NO_REWRITE.chunk + 16, "{}", bytes.len());
+            }
         }
         check(j).await;
     });
@@ -539,7 +566,21 @@ fn a_new_batch_cannot_continue_a_torn_one() {
     write(&batch);
     assert_eq!(ids(), ("w/1 w/2 w/3".to_owned(), 0), "a valid batch");
 
-    write(&batch);
+    // One whose commit record tells of another batch, or more than of this, is
+    // none that the journal wrote, and nothing that a crash leaves either.
+    let valid = std::fs::read(&path).unwrap();
+    for body in [
+        (end + 1).to_le_bytes().to_vec(),
+        [end, 0].map(u64::to_le_bytes).concat(),
+    ] {
+        write(&[started(2), started(3), record(key, COMMIT, &body)].concat());
+        let before = std::fs::read(&path).unwrap();
+        let e = FileJournal::open_with(&path, SMALL).expect_err("no batch of this place");
+        assert!(e.message().contains("cannot be read"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::write(&path, &valid).unwrap();
+    }
+
     flip(&path, end + 10);
     // Cut up to the last byte that is not zero: a check may end with one.
     let torn = |bytes: &[u8]| bytes.iter().rposition(|&b| b != 0).unwrap() as u64 + 1;
@@ -556,15 +597,17 @@ fn damage_under_an_open_journal_is_not_passed_on() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("j");
     let ids = 1..=3u64;
-    let from = giong::block_on(async {
+    let (from, ends) = giong::block_on(async {
         let j = FileJournal::open_with(&path, NO_REWRITE).unwrap();
         let from = j.size().0;
+        let mut ends = Vec::new();
         for id in ids.clone() {
             j.start(start(id, &[5; 1000])).await.unwrap();
+            ends.push(j.size().0);
         }
         let m = message(1, "t", None, &[6; 1000]);
         assert!(j.send(m).await.unwrap());
-        from
+        (from, ends)
     });
     giong::block_on(async {
         let j = FileJournal::open_with(&path, NO_REWRITE).unwrap();
@@ -595,6 +638,18 @@ fn damage_under_an_open_journal_is_not_passed_on() {
         set(from + 500, 5);
         assert_eq!(j.claim(&names, 10).await.unwrap().len(), 1);
         assert_eq!(j.claim(&names, 10).await.unwrap().len(), 0);
+        // A record that is not copied, whose length goes past one that is.
+        let commit = ends[0] - COMMIT_SIZE;
+        let length = |n: u64| {
+            let bytes = (n as u32 - (LEN + CHECK) as u32).to_le_bytes();
+            (commit..).zip(bytes).for_each(|(at, b)| set(at, b));
+        };
+        for wrong in [ends[1] - commit, 2 * ends[2]] {
+            length(wrong);
+            let e = j.gc.backend().rewrite().await.unwrap_err();
+            assert!(e.message().contains("does not hold every record"), "{e}");
+        }
+        length(COMMIT_SIZE);
         let old = key(&j);
         j.gc.backend().rewrite().await.unwrap();
         assert_ne!(key(&j), old);
@@ -613,7 +668,6 @@ fn fail_next(j: &FileJournal, call: Call) {
 /// dropped what the first one could not write.
 #[test]
 fn a_failed_write_or_sync_is_recovered_from() {
-    use super::disk::Event;
     for call in [Call::Write, Call::Sync] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("j");
@@ -656,12 +710,21 @@ fn a_failed_write_or_sync_is_recovered_from() {
                 again.unwrap();
                 b"c"
             };
+            // Once: it is not opened again for each batch from now on.
+            let trace = &j.gc.backend().disk.trace;
+            trace.borrow_mut().clear();
             j.append(&s, step(2, b"d")).await.unwrap();
+            {
+                let trace = trace.borrow();
+                let once = matches!(trace[..], [Event::Write(..), Event::Sync(_)]);
+                assert!(once, "{trace:?}");
+            }
             let want = one(1, b"a", &[step(1, first), step(2, b"d")]);
             assert_eq!(unfinished(&j).await.unwrap(), std::slice::from_ref(&want));
+            let size = j.size();
             drop(j);
             let j = FileJournal::open_with(&path, SMALL).unwrap();
-            assert_eq!(j.cut_on_open(), 0);
+            assert_eq!((j.size(), j.cut_on_open()), (size, 0));
             assert_eq!(unfinished(&j).await.unwrap(), [want]);
         });
     }
@@ -680,6 +743,15 @@ fn a_log_cut_behind_an_open_journal_is_not_gone_on_with() {
         j.start(start(2, b"b")).await.unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         f.set_len(end).unwrap();
+        // Whoever reads what was there hears of it, and does not read on for
+        // ever.
+        let cut = start(2, b"").key;
+        let reads = async { (j.input(&cut).await, j.gc.backend().rewrite().await) };
+        let reads = giong::time::timeout(Duration::from_secs(20), reads).await;
+        let (read, copied) = reads.expect("it reads on");
+        for e in [read.unwrap_err(), copied.unwrap_err()] {
+            assert!(e.message().contains("fails its check"), "{e}");
+        }
         fail_next(&j, Call::Sync);
         // A batch with nothing to write.
         assert!(!j.send(message(7, "t", None, b"")).await.unwrap());
@@ -695,7 +767,8 @@ fn a_log_cut_behind_an_open_journal_is_not_gone_on_with() {
 /// goes on.
 #[test]
 fn a_rewrite_that_fails_anywhere_loses_nothing() {
-    for call in [Call::Write, Call::Sync, Call::Rename, Call::SyncDir] {
+    let calls = [Call::Write, Call::Sync, Call::Rename, Call::Renamed];
+    for call in calls.into_iter().chain([Call::SyncDir]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("j");
         let s = start(0, &[7; 500]);
@@ -709,13 +782,29 @@ fn a_rewrite_that_fails_anywhere_loses_nothing() {
                 j.start(s.clone()).await.unwrap();
                 j.append(&s, finish(1, b"")).await.unwrap();
             }
+            // What somebody left where the new log is written is not in the way.
+            std::fs::write(dir.path().join("j.new"), b"left").unwrap();
             fail_next(&j, call);
-            let e = j.gc.backend().rewrite().await.unwrap_err();
-            assert!(e.message().contains("a fault of the test"), "{call:?}: {e}");
+            match j.gc.backend().rewrite().await {
+                // The path names the new log, whatever the answer was.
+                Ok(()) => assert_eq!(call, Call::Renamed),
+                Err(e) => {
+                    let e = e.message();
+                    assert!(e.contains("a fault of the test"), "{call:?}: {e}");
+                    assert_ne!(call, Call::Renamed);
+                }
+            }
+            let trace = &j.gc.backend().disk.trace;
+            trace.borrow_mut().clear();
             for seq in 2..4 {
                 j.append(&s, step(seq, b"after")).await.unwrap();
                 want.2.push(step(seq, b"after"));
             }
+            // A rename that a crash may undo is not built on: which file the
+            // path names is made durable first.
+            let durable = |e: &Event| matches!(e, Event::SyncDir);
+            let made = trace.borrow().iter().any(durable);
+            assert_eq!(made, call == Call::SyncDir, "{call:?}");
             assert_eq!(unfinished(&j).await.unwrap(), std::slice::from_ref(&want));
             assert!(!dir.path().join("j.new").exists());
         });
@@ -750,8 +839,15 @@ fn a_log_mostly_dead_is_written_anew() {
         };
         let mut largest = 0;
         for id in 0..200 {
+            let (file, (size, live)) = (key(&j), j.size());
             through(id).await;
             largest = largest.max(j.size().0);
+            // Not before: each rewrite copies all that lives.
+            let dead = size - live + 1200;
+            let early = key(&j) != file && dead < live.max(SMALL.rewrite_after);
+            assert!(!early, "{size} bytes, {live} live");
+            let allocated = j.gc.backend().allocated.get();
+            assert_eq!(allocated, path.metadata().unwrap().len());
             assert_eq!(
                 j.outcome(&start(id, b"").key).await.unwrap().unwrap(),
                 b"out"
@@ -789,11 +885,85 @@ fn a_log_mostly_dead_is_written_anew() {
         assert_eq!(e.code(), Code::DurableJournal);
         assert_eq!(j.forget(Duration::ZERO, 1).await.unwrap(), 1);
         std::fs::remove_dir(&blocked).unwrap();
+        j.forget(Duration::ZERO, 1000).await.unwrap();
         while key(&j) == old {
             id += 1;
             through(id).await;
         }
         assert!(j.size().0 < failed_at);
+        // Opened again, it knows as much: also which number a message gets
+        // next, though none is left in it.
+        j.gc.backend().rewrite().await.unwrap();
+        let opened_again = |copy: &str| {
+            let copy = dir.path().join(copy);
+            std::fs::copy(&path, &copy).unwrap();
+            let copy = FileJournal::open_with(&copy, SMALL).unwrap();
+            assert_eq!(copy.size(), j.size());
+            let next = |j: &FileJournal| j.gc.backend().look(|index| index.next_message);
+            assert_eq!(next(&copy).1, next(&j).1);
+        };
+        opened_again("one");
+        // How long it was when that failed is forgotten.
+        for _ in 0..10 {
+            id += 1;
+            through(id).await;
+        }
+        let (size, live) = j.size();
+        assert!(size < 2 * live + 6000, "{size} bytes, {live} live");
+        opened_again("another");
+    });
+}
+
+/// A journal that has the name of another's temporary file stays: it is
+/// neither removed when that one is opened nor overwritten by its rewrite.
+#[test]
+fn a_journal_named_as_a_temporary_file_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name| dir.path().join(name);
+    let of_its_own = |e: Error| {
+        assert_eq!(e.code(), Code::DurableJournal);
+        assert!(e.message().contains("a journal of its own"), "{e}");
+    };
+    giong::block_on(async {
+        let first = FileJournal::open_with(&path("first"), SMALL).unwrap();
+        for name in ["first.new", "second.new"] {
+            let j = FileJournal::open_with(&path(name), SMALL).unwrap();
+            j.start(start(1, b"mine")).await.unwrap();
+        }
+        of_its_own(first.gc.backend().rewrite().await.unwrap_err());
+        first.start(start(2, b"goes on")).await.unwrap();
+        of_its_own(FileJournal::open(path("second")).err().unwrap());
+        for name in ["first.new", "second.new"] {
+            let j = FileJournal::open_with(&path(name), SMALL).unwrap();
+            assert_eq!(unfinished(&j).await.unwrap(), [one(1, b"mine", &[])]);
+        }
+    });
+}
+
+/// Work on many records that reads nothing lets the worker's other tasks run
+/// all the same.
+#[test]
+fn a_look_at_many_workflows_lets_others_run() {
+    use std::future::{poll_fn, Future};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    giong::block_on(async {
+        let j = FileJournal::open_with(&path, SMALL).unwrap();
+        for id in 0..20 {
+            j.start(start(id, b"")).await.unwrap();
+        }
+    });
+    giong::block_on(async {
+        let j = FileJournal::open_with(&path, SMALL).unwrap();
+        let names = ["another".to_owned()];
+        let mut claim = Box::pin(j.claim(&names, 1));
+        let mut turns = 0;
+        let claimed = poll_fn(|cx| {
+            turns += 1;
+            claim.as_mut().poll(cx)
+        });
+        assert_eq!(claimed.await.unwrap().len(), 0);
+        assert!(turns > 10, "{turns} turns");
     });
 }
 
@@ -886,7 +1056,57 @@ fn a_rewrite_keeps_the_mode() {
             assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
             assert!(!owner || after.uid() == id);
         }
+        // Nor for the moment before it is like the other: with that one
+        // gone, it stays as it was made.
+        std::fs::remove_file(&path).unwrap();
+        j.gc.backend().rewrite().await.unwrap_err();
+        let new = std::fs::metadata(dir.path().join("j.new")).unwrap();
+        assert_eq!(new.mode() & 0o077, 0);
     });
+}
+
+/// Where the new file cannot have the old one's group, what that group could
+/// do is not for the group that the file has instead.
+#[cfg(unix)]
+#[test]
+fn another_group_does_not_get_the_rights_of_the_old_one() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let test = || {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name| dir.path().join(name);
+        std::fs::write(at("old"), b"").unwrap();
+        // Root may set any group: for it, a group that nobody is in, and
+        // from here on this thread is not root any more. For anyone else a
+        // directory of root's.
+        let old = if chown(at("old"), None, Some(54_321)).is_err() {
+            Path::new("/").to_owned()
+        } else if cfg!(target_os = "linux") {
+            for (path, mode) in [(dir.path(), 0o777), (&at("old"), 0o664)] {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(path, mode).unwrap();
+            }
+            // SAFETY: a number is all it takes, and it is for this thread
+            // only, which ends with the test.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::setfsuid(65_534)
+            };
+            at("old")
+        } else {
+            return;
+        };
+        let old = std::fs::metadata(old).unwrap();
+        let new = std::fs::File::create(at("new")).unwrap();
+        if new.metadata().unwrap().gid() == old.gid() {
+            return;
+        }
+        super::log::like(&old, &new).unwrap();
+        let new = new.metadata().unwrap();
+        assert_ne!(new.gid(), old.gid());
+        assert_ne!(old.mode() & 0o070, 0);
+        assert_eq!(new.mode() & 0o7777, old.mode() & 0o7707);
+    };
+    std::thread::spawn(test).join().unwrap();
 }
 
 /// A batch the disk has no room for does not keep what room there was.
@@ -1102,6 +1322,82 @@ async fn batch(j: &Rc<FileJournal>, ops: Vec<Op>) -> Vec<Result<(), Error>> {
     answers
 }
 
+/// A batch that fits in one piece is one write and one sync, however many
+/// records it has.
+#[test]
+fn a_batch_is_written_and_synced_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    giong::block_on(async {
+        let j = Rc::new(FileJournal::open_with(&path, Limits::default()).unwrap());
+        // The file is grown with the first batch.
+        j.start(start(0, b"")).await.unwrap();
+        let trace = &j.gc.backend().disk.trace;
+        trace.borrow_mut().clear();
+        let done = batch(&j, (1..100).map(|id| Op::Start(start(id, b""))).collect()).await;
+        assert!(done.iter().all(|r| r.is_ok()));
+        let trace = trace.borrow();
+        assert!(
+            matches!(trace[..], [Event::Write(..), Event::Sync(_)]),
+            "{trace:?}"
+        );
+    });
+}
+
+/// So are the start and the end of a workflow that took no step.
+#[test]
+fn a_start_and_its_finish_are_written_and_synced_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    giong::block_on(async {
+        let j = FileJournal::open_with(&path, Limits::default()).unwrap();
+        // The file is grown with the first batch.
+        j.start(start(0, b"")).await.unwrap();
+        let trace = &j.gc.backend().disk.trace;
+        trace.borrow_mut().clear();
+        let whole = j.start_and_finish(start(1, b"a"), finish(1, b"b"));
+        whole.await.unwrap();
+        // Both are there; the question writes nothing.
+        assert_eq!(j.outcome(&start(1, b"").key).await.unwrap().unwrap(), b"b");
+        let trace = trace.borrow();
+        assert!(
+            matches!(trace[..], [Event::Write(..), Event::Sync(_)]),
+            "{trace:?}"
+        );
+    });
+}
+
+/// Every sync reaches the kernel. Which one is needed where, the power loss
+/// tests say by what the journal asked for; that the kernel was asked shows
+/// where it refuses, since what the file is on has no disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sync_is_the_kernels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    giong::block_on(async {
+        let j = FileJournal::open_with(&path, SMALL).unwrap();
+        let disk = &j.gc.backend().disk;
+        let options = std::fs::OpenOptions::new().write(true).clone();
+        let null = || options.open("/dev/null").unwrap();
+        let file = LogFile {
+            file: giong::fs::File::from_std(null()),
+            key: FileKey::random(),
+        };
+        disk.sync_data(&file).await.unwrap_err();
+        disk.sync_all(&file).await.unwrap_err();
+        disk.sync_now(&null(), file.key, &path).unwrap_err();
+        let nowhere = Path::new("/proc/j");
+        disk.sync_dir(nowhere).await.unwrap_err();
+        let real = options.open(&path).unwrap();
+        disk.sync_now(&real, file.key, nowhere).unwrap_err();
+        disk.sync_now(&real, file.key, &path).unwrap();
+        // A name alone is one in the current directory.
+        disk.sync_dir(Path::new("j")).await.unwrap();
+        disk.sync_now(&real, file.key, Path::new("j")).unwrap();
+    });
+}
+
 /// What is asked for in one batch is judged in its order, as if each had a
 /// batch of its own.
 #[test]
@@ -1242,6 +1538,9 @@ fn forgetting_stops_where_nothing_old_can_follow() {
         for id in 0..3000 {
             let s = start(id, b"");
             j.start(s.clone()).await.unwrap();
+            if id == 0 {
+                assert!(j.send(message(id, "t", Some("k"), b"")).await.unwrap());
+            }
             if id != 2 {
                 j.append(&s, finish(1, b"")).await.unwrap();
             }
@@ -1258,11 +1557,37 @@ fn forgetting_stops_where_nothing_old_can_follow() {
         assert_eq!(j.forget(Duration::MAX, 10).await.unwrap(), 0);
         assert_eq!(j.forget(Duration::from_secs(1 << 61), 10).await.unwrap(), 0);
         assert_eq!(j.forget(Duration::ZERO, 0).await.unwrap(), 0);
+        let key_kept = || {
+            let run = start(0, b"").run;
+            j.gc.backend().look(|index| index.has_key(run, "k")).1
+        };
+        assert!(key_kept());
         assert_eq!(j.forget(Duration::ZERO, 10).await.unwrap(), 10);
+        assert!(!key_kept());
         let there = async |id: u64| j.input(&start(id, b"").key).await.unwrap().is_some();
         assert!(!there(0).await && there(2).await && !there(10).await && there(11).await);
-        assert_eq!(j.forget(Duration::ZERO, 5000).await.unwrap(), 2989);
+        // By two in one batch, which count each once.
+        let counts = [Rc::default(), Rc::default()];
+        let both = counts.clone().map(|deleted| {
+            j.gc.append(Op::Delete(Delete {
+                finished_by: now_ms(),
+                max: 5000,
+                deleted,
+            }))
+        });
+        for one in both {
+            one.await.unwrap();
+        }
+        assert_eq!(counts.map(|n| n.get()), [2989, 0]);
         assert!(there(2).await && there(5000).await && !there(2999).await);
+        // Up to the time it is given, that millisecond included.
+        let delete = Delete {
+            finished_by: (late.run >> 80) as u64,
+            max: 10,
+            deleted: Rc::default(),
+        };
+        j.gc.append(Op::Delete(delete)).await.unwrap();
+        assert!(there(2).await && !there(5000).await);
     });
 }
 
@@ -1375,5 +1700,42 @@ fn a_finish_whose_sync_failed_is_told() {
         let joined = giong::time::timeout(Duration::from_secs(20), joined).await;
         assert_eq!(joined.expect("nobody told it").unwrap(), Some(7));
         assert!(d.journal().gc.backend().disk.fail.get().is_none());
+    });
+}
+
+/// The same of a workflow that a call writes whole, start and end at once.
+#[test]
+fn a_call_whose_sync_failed_is_told() {
+    type FileRun = Run<FileJournal>;
+    let dir = tempfile::tempdir().unwrap();
+    giong::block_on(async {
+        let me: Rc<RefCell<Option<Durable<FileJournal>>>> = Rc::default();
+        let of = me.clone();
+        let journal = FileJournal::open(dir.path().join("j")).unwrap();
+        let d = Durable::builder(journal)
+            .workflow("whole-sync-child", async move |_: &mut FileRun, _: ()| {
+                // Run again, it writes when the first write is there after all.
+                giong::time::sleep(Duration::from_millis(30)).await;
+                if let Some(d) = of.take() {
+                    fail_next(d.journal(), Call::Sync);
+                }
+                Ok(7u32)
+            })
+            .workflow("whole-sync-parent", async |run: &mut FileRun, _: ()| {
+                let wait = Duration::from_secs(3600);
+                Ok(run.join::<u32>("whole-sync-child", 1, wait).await?)
+            })
+            .open()
+            .await
+            .unwrap();
+        *me.borrow_mut() = Some(d.clone());
+        d.start("whole-sync-parent", 1, &()).await.unwrap();
+        giong::time::sleep(Duration::from_millis(100)).await;
+        let called = d.call::<_, u32>("whole-sync-child", 1, &()).await;
+        assert_eq!(called.unwrap(), 7);
+        assert!(d.journal().gc.backend().disk.fail.get().is_none());
+        let joined = d.call::<_, Option<u32>>("whole-sync-parent", 1, &());
+        let joined = giong::time::timeout(Duration::from_secs(20), joined).await;
+        assert_eq!(joined.expect("nobody told it").unwrap(), Some(7));
     });
 }

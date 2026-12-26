@@ -5,7 +5,8 @@
 //! - what a transactional step wrote is there exactly once;
 //! - a plain step's effect, stored under the step's key, is there once, however
 //!   often the step ran;
-//! - each message was received once.
+//! - each message was received once;
+//! - a workflow without steps has one output, whoever asks for it.
 //!
 //! A child is this test binary run again with `GIONG_DURABLE_CRASH_CHILD`
 //! set. `GIONG_DURABLE_CRASH_KILLS` is how many kills to aim for (default
@@ -170,19 +171,33 @@ async fn work<J: Journal>(
     Ok(sum)
 }
 
+/// How many workflows without steps there are.
+fn at_once() -> u64 {
+    workflows().div_ceil(2)
+}
+
 /// Starts the workflows and waits for them all.
-async fn finish_all<J: Journal>(builder: Builder<J>) {
+async fn finish_all<J: Journal>(
+    builder: Builder<J>,
+    effect: impl AsyncFn(String) -> Result<(), Failure> + 'static,
+) {
+    // Its output says which process ran it.
+    let process = std::process::id();
+    let builder = builder.workflow("at once", async move |_: &mut Run<J>, _: u64| Ok(process));
     let d = builder.open().await.unwrap();
+    let effect = std::rc::Rc::new(effect);
     println!("{OPEN}");
     // The odd ones are started by the even ones, which they send to. A few
     // at a time, so that there are many commits for a kill to fall between.
     let next = std::rc::Rc::new(std::cell::Cell::new(0));
     let calls: Vec<_> = (0..16)
         .map(|_| {
-            let (d, next) = (d.clone(), next.clone());
+            let (d, next, effect) = (d.clone(), next.clone(), effect.clone());
             giong::spawn(async move {
                 while next.get() < workflows() {
                     let id = next.replace(next.get() + 2);
+                    let ran: u32 = d.call("at once", id, &id).await.unwrap();
+                    effect(format!("at once {id} {ran}")).await.unwrap();
                     assert_eq!(d.call::<_, u64>("w", id, &id).await.unwrap(), expected(id));
                 }
             })
@@ -205,25 +220,25 @@ fn a_process_killed_at_random_loses_nothing_in_its_file() {
         giong::block_on(async {
             let journal = FileJournal::open(dir.join("journal")).unwrap();
             // One byte for each time a step ran, in a file for each key.
-            let ran = move |key: &str| {
+            let effect = async move |key: String| {
                 let path = dir.join(key);
                 let file = std::fs::OpenOptions::new()
                     .append(true)
                     .create(true)
                     .open(path);
-                file.and_then(|mut f| f.write_all(b"x"))
+                Ok(file.and_then(|mut f| f.write_all(b"x"))?)
             };
+            let own = effect.clone();
             let b = Durable::builder(journal).workflow(
                 "w",
                 async move |run: &mut Run<FileJournal>, id: u64| {
-                    let effect = async |key: String| Ok(ran(&key)?);
                     let inside = async |run: &mut Run<FileJournal>, name: &str, v: u64| {
                         run.step(name, async |_| Ok(v)).await.map_err(Failure::from)
                     };
-                    work(run, id, effect, inside).await
+                    work(run, id, &own, inside).await
                 },
             );
-            finish_all(b).await;
+            finish_all(b, effect).await;
         });
         return;
     }
@@ -234,16 +249,20 @@ fn a_process_killed_at_random_loses_nothing_in_its_file() {
         1,
         &env,
     );
-    let (mut keys, mut runs) = (0, 0);
+    let (mut keys, mut runs, mut outputs) = (0, 0, 0);
     for file in std::fs::read_dir(dir.path()).unwrap() {
         let file = file.unwrap();
-        if !file.file_name().to_string_lossy().starts_with("journal") {
+        let name = file.file_name().into_string().unwrap();
+        if name.starts_with("at once") {
+            outputs += 1;
+        } else if !name.starts_with("journal") {
             keys += 1;
             runs += file.metadata().unwrap().len();
         }
     }
     eprintln!("{kills} kills, {} plain steps run again", runs - keys);
     assert_eq!(keys, workflows(), "effects of plain steps, by their key");
+    assert_eq!(outputs, at_once(), "outputs of workflows without steps");
     assert!(kills > 0);
 }
 
@@ -261,19 +280,20 @@ fn processes_killed_at_random_lose_nothing_on_postgres() {
         giong::block_on(async {
             PgJournal::migrate(&p).await.unwrap();
             let outside = p.clone();
+            let effect = async move |key: String| {
+                // Sent once per run of the step, kept once per key.
+                outside
+                    .execute(
+                        "INSERT INTO plain VALUES ($1, 1) ON CONFLICT (key)
+                         DO UPDATE SET runs = plain.runs + 1",
+                        &[&key],
+                    )
+                    .await?;
+                Ok(())
+            };
+            let own = effect.clone();
             let b = Durable::builder(PgJournal::new(p))
                 .workflow("w", async move |run: &mut Run<PgJournal>, id: u64| {
-                    let effect = async |key: String| {
-                        // Sent once per run of the step, kept once per key.
-                        outside
-                            .execute(
-                                "INSERT INTO plain VALUES ($1, 1) ON CONFLICT (key)
-                                 DO UPDATE SET runs = plain.runs + 1",
-                                &[&key],
-                            )
-                            .await?;
-                        Ok(())
-                    };
                     let inside = async |run: &mut Run<PgJournal>, name: &str, v: u64| {
                         run.tx_step(name, async |tx| {
                             tx.execute(
@@ -286,11 +306,11 @@ fn processes_killed_at_random_lose_nothing_on_postgres() {
                         .await
                         .map_err(Failure::from)
                     };
-                    work(run, id, effect, inside).await
+                    work(run, id, &own, inside).await
                 })
                 .lease(Duration::from_millis(400))
                 .poll(Duration::from_millis(20));
-            finish_all(b).await;
+            finish_all(b, effect).await;
         });
         return;
     }
@@ -327,8 +347,10 @@ fn processes_killed_at_random_lose_nothing_on_postgres() {
                             (SELECT count(*) FROM {WORKFLOWS} WHERE finished IS NULL),
                             (SELECT count(*) FROM inside),
                             (SELECT count(DISTINCT (id, step)) FROM inside),
-                            (SELECT count(*) FROM plain),
-                            (SELECT sum(runs)::bigint FROM plain)"
+                            (SELECT count(*) FROM plain WHERE key NOT LIKE 'at once %'),
+                            (SELECT sum(runs)::bigint FROM plain
+                             WHERE key NOT LIKE 'at once %'),
+                            (SELECT count(*) FROM plain WHERE key LIKE 'at once %')"
                 ),
                 &[],
             )
@@ -336,11 +358,12 @@ fn processes_killed_at_random_lose_nothing_on_postgres() {
             .unwrap();
         let n = |i: usize| row.get::<i64>(i).unwrap() as u64;
         eprintln!("{kills} kills, {} plain steps run again", n(5) - n(4));
-        assert_eq!(n(0), workflows());
+        assert_eq!(n(0), workflows() + at_once());
         assert_eq!(n(1), 0, "unfinished");
         assert_eq!(n(2), 2 * workflows(), "writes of transactional steps");
         assert_eq!(n(3), 2 * workflows(), "distinct ones");
         assert_eq!(n(4), workflows(), "effects of plain steps, by their key");
+        assert_eq!(n(6), at_once(), "outputs of workflows without steps");
         assert!(kills > 0);
     });
 }

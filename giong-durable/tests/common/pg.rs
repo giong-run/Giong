@@ -13,7 +13,7 @@
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,21 +35,33 @@ pub fn url(db: &str) -> Option<String> {
                 let base = url.rsplit_once('/').expect("a URL with a database").0;
                 return Some(format!("{base}/{{db}}"));
             }
-            let Some(bin) = find_bin() else {
-                if std::env::var_os("GIONG_PG_REQUIRED").is_some_and(|v| v == "1") {
-                    panic!("GIONG_PG_REQUIRED=1 but no PostgreSQL binaries were found; set GIONG_PG_BIN");
-                }
-                eprintln!("skipping: no PostgreSQL server (set GIONG_DURABLE_PG or GIONG_PG_BIN)");
-                return None;
-            };
+            let bin = bin()?;
             let socket = start(&bin);
-            Some(format!(
-                "postgres:///{{db}}?host={}&port={PORT}&user=postgres",
-                socket.display()
-            ))
+            Some(url_at(&socket))
         })
         .as_ref()?;
     Some(base.replace("{db}", db))
+}
+
+/// The URL of the server at `socket`, for a database `{db}`.
+fn url_at(socket: &Path) -> String {
+    format!(
+        "postgres:///{{db}}?host={}&port={PORT}&user=postgres",
+        socket.display()
+    )
+}
+
+/// Where the server's binaries are, or `None` after saying that there are
+/// none.
+fn bin() -> Option<PathBuf> {
+    let bin = find_bin();
+    if bin.is_none() {
+        if std::env::var_os("GIONG_PG_REQUIRED").is_some_and(|v| v == "1") {
+            panic!("GIONG_PG_REQUIRED=1 but no PostgreSQL binaries were found; set GIONG_PG_BIN");
+        }
+        eprintln!("skipping: no PostgreSQL server (set GIONG_DURABLE_PG or GIONG_PG_BIN)");
+    }
+    bin
 }
 
 fn find_bin() -> Option<PathBuf> {
@@ -110,37 +122,56 @@ fn chown_tree(path: &Path, owner: Option<(u32, u32)>) {
 
 extern "C" fn stop_server() {
     let server = SERVER.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some((pid, ended)) = server {
+    if let Some(server) = server {
         // An immediate shutdown. Killed, a server leaves its shared memory
         // behind until the machine starts again, and macOS has room for that
         // of 32.
-        // SAFETY: no memory is involved; the process was not waited for yet.
-        unsafe { libc::kill(pid as i32, libc::SIGQUIT) };
-        let _ = ended.recv_timeout(Duration::from_secs(20));
+        stop(server, libc::SIGQUIT);
     }
     if let Some(dir) = DIR.get() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
 
+/// Sends the server `signal`, and waits for its end.
+fn stop((pid, ended): (u32, Receiver<()>), signal: i32) {
+    // SAFETY: no memory is involved; the process was not waited for yet.
+    unsafe { libc::kill(pid as i32, signal) };
+    let _ = ended.recv_timeout(Duration::from_secs(20));
+}
+
 /// Starts the server and returns the directory of its socket.
 fn start(bin: &Path) -> PathBuf {
-    let owner = run_as();
+    let (dir, socket) = new_dir();
+    DIR.set(dir.clone()).unwrap();
+    // SAFETY: registering a plain function to run at exit.
+    unsafe { libc::atexit(stop_server) };
+    initdb(bin, &dir);
+    let server = serve(bin, &dir.join("data"), &socket);
+    *SERVER.lock().unwrap() = Some(server);
+    ready(bin, &socket);
+    socket
+}
+
+/// A new directory for a server, and the one in it for its socket.
+fn new_dir() -> (PathBuf, PathBuf) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("giong-durable-pg-{}-{stamp}", std::process::id()));
-    let (data, socket) = (dir.join("data"), dir.join("socket"));
+    let socket = dir.join("socket");
     std::fs::create_dir_all(&socket).unwrap();
-    DIR.set(dir.clone()).unwrap();
-    // SAFETY: registering a plain function to run at exit.
-    unsafe { libc::atexit(stop_server) };
-    chown_tree(&dir, owner);
+    (dir, socket)
+}
 
+/// Makes a cluster in `data` in `dir`.
+fn initdb(bin: &Path, dir: &Path) {
+    let owner = run_as();
+    chown_tree(dir, owner);
     let out = command(bin.join("initdb"), owner)
         .arg("-D")
-        .arg(&data)
+        .arg(dir.join("data"))
         .args([
             "-U",
             "postgres",
@@ -158,14 +189,17 @@ fn start(bin: &Path) -> PathBuf {
         "initdb failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Runs a server on `data`: its process, and what hears that it ended.
+fn serve(bin: &Path, data: &Path, socket: &Path) -> (u32, Receiver<()>) {
     // The server's durability does not matter here: the tests kill the
     // client, never the server.
-    let log = dir.join("log");
-    let mut cmd = command(bin.join("postgres"), owner);
+    let mut cmd = command(bin.join("postgres"), run_as());
     cmd.arg("-D")
-        .arg(&data)
+        .arg(data)
         .arg("-k")
-        .arg(&socket)
+        .arg(socket)
         .args(["-p", &PORT.to_string()])
         .args(["-c", "listen_addresses=", "-c", "fsync=off"])
         .args(["-c", "synchronous_commit=off", "-c", "full_page_writes=off"])
@@ -177,7 +211,7 @@ fn start(bin: &Path) -> PathBuf {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap());
+        .stderr(std::fs::File::create(socket.with_file_name("log")).unwrap());
     // Linux tells the server when the thread that started it ends: when this
     // process is killed.
     #[cfg(target_os = "linux")]
@@ -196,14 +230,17 @@ fn start(bin: &Path) -> PathBuf {
         let _ = child.wait();
         let _ = ends.send(());
     });
-    let pid = starts.recv().expect("run postgres");
-    *SERVER.lock().unwrap() = Some((pid, ended));
+    (starts.recv().expect("run postgres"), ended)
+}
+
+/// Waits until the server at `socket` answers.
+fn ready(bin: &Path, socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let ready = Command::new(bin.join("pg_isready"))
             .arg("-q")
             .arg("-h")
-            .arg(&socket)
+            .arg(socket)
             .args(["-p", &PORT.to_string()])
             .status()
             .is_ok_and(|s| s.success());
@@ -213,9 +250,86 @@ fn start(bin: &Path) -> PathBuf {
         assert!(
             Instant::now() < deadline,
             "PostgreSQL did not start:\n{}",
-            std::fs::read_to_string(&log).unwrap_or_default()
+            std::fs::read_to_string(socket.with_file_name("log")).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    socket
+}
+
+/// A primary and a standby that knows only what the primary had when it was
+/// [made](Self::copy). One of them runs, and the same URL leads to it.
+pub struct Pair {
+    bin: PathBuf,
+    dir: PathBuf,
+    running: Option<(u32, Receiver<()>)>,
+}
+
+impl Pair {
+    /// The primary runs. `None`, after saying why, without a server to use.
+    pub fn new() -> Option<Pair> {
+        let bin = bin()?;
+        let (dir, socket) = new_dir();
+        let mut pair = Pair {
+            bin,
+            dir,
+            running: None,
+        };
+        initdb(&pair.bin, &pair.dir);
+        pair.running = Some(serve(&pair.bin, &pair.dir.join("data"), &socket));
+        ready(&pair.bin, &socket);
+        Some(pair)
+    }
+
+    pub fn url(&self, db: &str) -> String {
+        url_at(&self.dir.join("socket")).replace("{db}", db)
+    }
+
+    /// Makes the standby of the primary as it is, which starts again.
+    pub async fn copy(&mut self) {
+        self.stop().await;
+        let (primary, standby) = (self.dir.join("data"), self.dir.join("standby"));
+        let copied = Command::new("cp")
+            .arg("-a")
+            .args([&primary, &standby])
+            .status();
+        assert!(copied.expect("run cp").success());
+        // It waits for more of the primary's log, which nothing sends.
+        std::fs::write(standby.join("standby.signal"), "").unwrap();
+        self.lead_to("data").await;
+    }
+
+    /// Stops the one that runs, and starts the one in `data` (the primary) or
+    /// `standby`.
+    pub async fn lead_to(&mut self, which: &str) {
+        self.stop().await;
+        let socket = self.dir.join("socket");
+        self.running = Some(serve(&self.bin, &self.dir.join(which), &socket));
+        ready(&self.bin, &socket);
+    }
+
+    /// The other tasks go on meanwhile: a connection that one of them has just
+    /// made keeps the server from its end until it says what it wants, for up
+    /// to a minute.
+    async fn stop(&mut self) {
+        let Some((pid, ended)) = &self.running else {
+            return;
+        };
+        // SAFETY: no memory is involved; the process was not waited for yet.
+        unsafe { libc::kill(*pid as i32, libc::SIGINT) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ended.try_recv() == Err(TryRecvError::Empty) {
+            assert!(Instant::now() < deadline, "PostgreSQL did not stop");
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.running = None;
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if let Some(server) = self.running.take() {
+            stop(server, libc::SIGINT);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }

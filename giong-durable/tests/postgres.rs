@@ -3,8 +3,13 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use common::suite::{builder, life, never, until, Log, Place, LONG, MS};
@@ -24,6 +29,11 @@ impl Place for Pg {
     const SHARED: bool = true;
 
     fn new(test: &str) -> Option<Self> {
+        // The tests run beside each other: two with one name would drop the
+        // database under each other, now and then.
+        static NAMES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let new = NAMES.lock().unwrap().insert(test.to_owned());
+        assert!(new, "two tests have a database named {test:?}");
         let admin = common::pg::url("postgres")?;
         // PostgreSQL cuts a name at 63 bytes.
         let name: String = format!("d_{}_{test}", std::process::id())
@@ -268,7 +278,7 @@ fn a_database_that_drops_connections_costs_time_only() {
             while !stopped.get() {
                 kills += number(&admin, &kill).await;
                 giong::time::sleep(every).await;
-                every += MS;
+                every += every / 10;
             }
             kills
         });
@@ -313,6 +323,227 @@ fn a_database_that_drops_connections_costs_time_only() {
     });
 }
 
+/// So does a connection that is dead when the step begins, whatever the step
+/// makes of the error of its first statement.
+#[test]
+fn a_dead_connection_is_no_attempt_of_the_step() {
+    let Some(at) = Pg::new("dead") else { return };
+    let admin = common::pg::url("postgres").unwrap();
+    let kill = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+                WHERE datname LIKE $1";
+    let database = format!("d_{}_dead", std::process::id());
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let (seen, admin) = (runs.clone(), pool(&admin));
+        let d = Durable::builder(at.journal().await)
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                run.tx_step_with("s", Retry::never(), async |tx| {
+                    runs.set(runs.get() + 1);
+                    if runs.get() == 1 {
+                        admin.query(kill, &[&database]).await?;
+                    }
+                    match tx.query_one("SELECT 7::int8", &[]).await {
+                        Ok(row) => Ok(row.get::<i64>(0)?),
+                        Err(_) => Err(Failure::new("no seven")),
+                    }
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        // Until the journal answers.
+        let seven = loop {
+            match d.call::<_, i64>("w", 1, &()).await {
+                Ok(v) => break v,
+                Err(e) => assert_eq!(e.code(), Code::DurableJournal, "{e}"),
+            }
+            giong::time::sleep(5 * MS).await;
+        };
+        assert_eq!((seven, seen.get()), (7, 2));
+    });
+}
+
+/// The server ends the session with the error of a statement.
+const END_SESSION: &str = "SET LOCAL exit_on_error = on; SELECT 1 / 0";
+
+/// A session that the server ends for what the step did with it is not a
+/// database that is away: the next attempt would end like this one, so it
+/// counts, and what the step says of it is recorded.
+#[test]
+fn a_session_that_the_step_ended_is_an_attempt() {
+    let Some(at) = Pg::new("ended") else { return };
+    // What the step does last, and how many attempts that takes of two.
+    let cases = [
+        ("ends it", 2),
+        ("returns", 2),
+        ("fails", 2),
+        ("gives up", 1),
+    ];
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let seen = runs.clone();
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, what: String| {
+                let twice = Retry::new().attempts(2).first_wait(MS);
+                run.tx_step_with("s", twice, async |tx| {
+                    runs.set(runs.get() + 1);
+                    if what == "ends it" {
+                        let ended = tx.batch_execute(END_SESSION).await;
+                        return ended.map_err(|_| Failure::new("of its own"));
+                    }
+                    let limit = "SET LOCAL idle_in_transaction_session_timeout = '20ms'";
+                    tx.batch_execute(limit).await?;
+                    while !tx.is_closed() {
+                        giong::time::sleep(MS).await;
+                    }
+                    match &*what {
+                        "returns" => Ok(()),
+                        "fails" => Ok(tx.batch_execute("SELECT 1").await?),
+                        _ => Err(Failure::permanent("of its own")),
+                    }
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        for (what, attempts) in cases {
+            let what = what.to_owned();
+            let call = d.call::<_, ()>("w", &*what, &what);
+            let called = giong::time::timeout(Duration::from_secs(20), call).await;
+            let e = called.expect("it runs for ever").unwrap_err();
+            assert_eq!(seen.take(), attempts, "{what}: {e}");
+            let why = match &*what {
+                "returns" | "fails" => "25P03",
+                _ => "of its own",
+            };
+            assert!(e.to_string().contains(why), "{what}: {e}");
+        }
+    });
+}
+
+/// Some of what a step does itself looks like a database that is away: the
+/// time limit of a connection pooler, which says `08P01`, a transaction that
+/// takes no writes, or a session that it had ended. The journal answers all
+/// the while, so it is the step's failure in the end. An error of another
+/// database, which cannot be reached, is that at once.
+#[test]
+fn a_step_that_loses_its_database_by_itself_fails_in_the_end() {
+    let Some(at) = Pg::new("by_itself") else {
+        return;
+    };
+    // What the step does, how many attempts it has, and how often it runs.
+    let cases = [
+        ("another database", 1, 1, "GIONG-E3002"),
+        ("pooler", 1, 8, "idle transaction timeout"),
+        ("pooler", 3, 10, "after 3 attempts"),
+        ("no writes", 1, 8, "read-only"),
+        ("ends itself", 1, 8, "administrator command"),
+    ];
+    life(async {
+        let runs = Rc::new(RefCell::new(HashMap::new()));
+        let seen = runs.clone();
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, how: (String, u32)| {
+                let tries = Retry::new().attempts(how.1).first_wait(MS);
+                run.tx_step_with("s", tries, async |tx| {
+                    *runs.borrow_mut().entry(how.clone()).or_insert(0) += 1;
+                    match &*how.0 {
+                        "another database" => {
+                            let nobody = Config::new().host("127.0.0.1").port(1);
+                            Pool::new(nobody, 1).batch_execute("SELECT 1").await?;
+                        }
+                        "pooler" => {
+                            let raise = "RAISE EXCEPTION 'idle transaction timeout'
+                                         USING ERRCODE = '08P01'";
+                            let raise = format!("DO $$ BEGIN {raise}; END $$");
+                            tx.batch_execute(&raise).await?;
+                        }
+                        // The step's record is the write that is refused.
+                        "no writes" => tx.batch_execute("SET TRANSACTION READ ONLY").await?,
+                        _ => {
+                            let end = "SELECT pg_terminate_backend(pg_backend_pid())";
+                            tx.batch_execute(end).await?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        let calls: Vec<_> = (0..)
+            .zip(cases)
+            .map(|(id, (what, attempts, _, _))| {
+                let (d, how) = (d.clone(), (what.to_owned(), attempts));
+                giong::spawn(async move { d.call::<_, ()>("w", id, &how).await })
+            })
+            .collect();
+        for (call, (what, attempts, times, why)) in calls.into_iter().zip(cases) {
+            let called = giong::time::timeout(LONG, call).await;
+            let e = called.expect("it runs for ever").unwrap().unwrap_err();
+            assert_eq!(e.code(), Code::DurableWorkflowFailed, "{what}: {e}");
+            assert!(e.to_string().contains(why), "{what}: {e}");
+            let ran = seen.borrow()[&(what.to_owned(), attempts)];
+            assert_eq!(ran, times, "{what}, {attempts} attempts");
+        }
+    });
+}
+
+/// Unless the journal takes no writes either, as during a failover, however
+/// long that lasts: what was lost then does not count when it is over.
+#[test]
+fn a_database_that_takes_no_writes_for_long_is_away() {
+    let Some(at) = Pg::new("no_writes") else {
+        return;
+    };
+    let other = pool(&at.url);
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let over = other.clone();
+        let d = Durable::builder(at.journal().await)
+            // Its renewal is refused, and no step begins without it.
+            .lease(LONG * 3)
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                run.tx_step_with("s", Retry::never(), async |tx| {
+                    runs.set(runs.get() + 1);
+                    if runs.get() == 8 {
+                        // The step loses its database once more, and right
+                        // after that writes are taken again.
+                        let sql = format!("DROP TRIGGER refuse ON {WORKERS}");
+                        over.batch_execute(&sql).await?;
+                    }
+                    if runs.get() < 9 {
+                        tx.batch_execute("SET TRANSACTION READ ONLY").await?;
+                    }
+                    Ok(runs.get())
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        // Not the reads, which have a write in them: the workflow would only
+        // rest until they work again.
+        let refuse = format!(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = '25006'; END $$;
+             CREATE TRIGGER refuse BEFORE UPDATE ON {WORKERS} FOR EACH STATEMENT
+             WHEN (current_query() LIKE 'UPDATE %') EXECUTE FUNCTION refuse()"
+        );
+        other.batch_execute(&refuse).await.unwrap();
+        assert_eq!(d.call::<_, i32>("w", 1, &()).await.unwrap(), 9);
+    });
+}
+
 /// A worker whose workflows were taken over while it was in the middle of a
 /// step commits nothing any more.
 #[test]
@@ -323,12 +554,14 @@ fn a_worker_that_was_replaced_commits_nothing() {
     at.sql("CREATE TABLE effect (who TEXT)");
     life(async {
         let gate = Rc::new(giong::sync::Notify::new());
+        let runs = Rc::new(Cell::new(0));
         let open = async |who: &'static str, waits: bool| {
-            let gate = gate.clone();
+            let (gate, runs) = (gate.clone(), runs.clone());
             Durable::builder(at.journal().await)
                 .workflow("w", async move |run: &mut PgRun, _: ()| {
-                    let gate = gate.clone();
+                    let (gate, runs) = (gate.clone(), runs.clone());
                     run.tx_step("s", async |tx| {
+                        runs.set(runs.get() + 1);
                         if waits {
                             gate.notified().await;
                         }
@@ -363,12 +596,47 @@ fn a_worker_that_was_replaced_commits_nothing() {
         gate.notify_one();
         // The caller on the slow worker gets the other's output.
         assert_eq!(caller.await.unwrap().unwrap(), "quick");
+        // Once on each: that it was refused is no failure of the step.
+        assert_eq!(runs.get(), 2);
         assert_eq!(
             number(&p, "SELECT count(*) FROM effect WHERE who = 'quick'").await,
             1
         );
         assert_eq!(number(&p, "SELECT count(*) FROM effect").await, 1);
         assert_eq!(number(&p, &rows(STEPS)).await, 1);
+    });
+}
+
+/// A transactional step whose place another execution took meanwhile did not
+/// fail: it is not tried again, and what was recorded there is its value.
+#[test]
+fn a_transactional_step_whose_place_is_taken_did_not_fail() {
+    let Some(at) = Pg::new("taken") else { return };
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let (r, other) = (runs.clone(), pool(&at.url));
+        let d = builder(&at)
+            .await
+            .lease(LONG)
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                run.step("five", async |_| Ok(5u64)).await?;
+                let step = run.tx_step("s", async |_| {
+                    if r.replace(r.get() + 1) == 0 {
+                        let take = format!(
+                            "INSERT INTO {STEPS} (run, seq, name, data)
+                             SELECT run, 2, 's', data FROM {STEPS} WHERE name = 'five'"
+                        );
+                        other.execute(&take, &[]).await?;
+                    }
+                    Ok(7u64)
+                });
+                step.await.map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        assert_eq!(d.call::<_, u64>("w", 1, &()).await.unwrap(), 5);
+        assert_eq!(runs.get(), 1);
     });
 }
 
@@ -569,7 +837,9 @@ fn a_shutdown_ends_the_journals_tasks() {
 /// under another number, with what nobody has taken.
 #[test]
 fn a_lease_that_others_ended_is_not_renewed() {
-    let Some(at) = Pg::new("ended") else { return };
+    let Some(at) = Pg::new("lease_ended") else {
+        return;
+    };
     life(async {
         let d = builder(&at)
             .await
@@ -596,6 +866,58 @@ fn a_lease_that_others_ended_is_not_renewed() {
         d.send("w", 1, "v", &5u64).await.unwrap();
         assert_eq!(d.call::<_, u64>("w", 1, &()).await.unwrap(), 5);
     });
+}
+
+/// A pool that keeps one statement on a connection at a time, or two, is
+/// enough for many workflows: the engine waits for no statement while it
+/// holds what that one needs.
+#[test]
+fn a_small_limit_of_the_pools_statements_is_enough() {
+    let Some(at) = Pg::new("pipeline") else {
+        return;
+    };
+    at.sql("CREATE TABLE done (id BIGINT)");
+    for (n, (size, limit)) in [(1, 1), (2, 1), (2, 2)].into_iter().enumerate() {
+        life(async {
+            // The 5 s that a statement waits otherwise are few on a slow machine.
+            let p = Pool::new(Config::from_url(&at.url).unwrap(), size)
+                .max_pipeline(limit)
+                .wait_timeout(Duration::from_secs(30));
+            let d = Durable::builder(PgJournal::new(p.clone()))
+                .workflow("w", async |run: &mut PgRun, id: i64| {
+                    let one = run.step("one", async |_| Ok(1i64)).await?;
+                    run.tx_step("two", async |tx| {
+                        tx.execute("INSERT INTO done VALUES ($1)", &[&id]).await?;
+                        Ok(())
+                    })
+                    .await?;
+                    let v: Option<i64> = run.recv("v", LONG).await?;
+                    Ok(id + one + v.unwrap())
+                })
+                .open()
+                .await
+                .unwrap();
+            let first = n as i64 * 100;
+            let calls: Vec<_> = (first..first + 60)
+                .map(|id| {
+                    let d = d.clone();
+                    giong::spawn(async move {
+                        d.start("w", id, &id).await.unwrap();
+                        d.send("w", id, "v", &7i64).await.unwrap();
+                        (id, d.call::<_, i64>("w", id, &id).await.unwrap())
+                    })
+                })
+                .collect();
+            for call in calls {
+                let (id, output) = call.await.unwrap();
+                assert_eq!(output, id + 8, "size {size}, limit {limit}");
+            }
+            let done = format!("SELECT count(DISTINCT id) FROM done WHERE id >= {first}");
+            assert_eq!(number(&p, &done).await, 60);
+            assert_eq!(number(&p, &done.replace("DISTINCT id", "*")).await, 60);
+            assert_eq!(p.stats().timeouts, 0, "size {size}, limit {limit}");
+        });
+    }
 }
 
 /// Steps that hold every connection of the pool for longer than the lease do
@@ -695,30 +1017,36 @@ fn workers_share_the_work() {
     });
 }
 
-/// Workflows of an owner that has no row, which a crash at a bad moment
-/// leaves, are found by the next worker that comes.
+/// Workflows of an owner that has no row, or one that was looked through
+/// before they were there, are found by the next worker that comes: a crash
+/// while a lease is lost leaves them so.
 #[test]
 fn workflows_of_an_unknown_owner_are_found() {
     let Some(at) = Pg::new("orphans") else { return };
     life(async {
-        let wait = async |run: &mut PgRun, _: ()| {
-            let v: Option<u32> = run.recv("v", LONG).await?;
-            Ok(v.unwrap())
+        let open = async || {
+            let wait = async |run: &mut PgRun, _: ()| {
+                let v: Option<u32> = run.recv("v", LONG).await?;
+                Ok(v.unwrap())
+            };
+            let d = builder(&at).await.lease(LONG).workflow("w", wait);
+            d.open().await.unwrap()
         };
-        let first = Durable::builder(at.journal().await)
-            .workflow("w", wait)
-            .open()
-            .await
-            .unwrap();
-        first.start("w", 1, &()).await.unwrap();
-        let p = pool(&at.url);
-        p.batch_execute(&format!("DELETE FROM {WORKERS}"))
-            .await
-            .unwrap();
-        let second = builder(&at).await.workflow("w", wait).open().await.unwrap();
-        assert_eq!(second.running(), 1);
-        second.send("w", 1, "v", &5u32).await.unwrap();
-        assert_eq!(second.call::<_, u32>("w", 1, &()).await.unwrap(), 5);
+        let ways = [
+            format!("DELETE FROM {WORKERS}"),
+            format!("UPDATE {WORKERS} SET remaining = '{{other}}'"),
+        ];
+        for (id, left) in (1..).zip(ways) {
+            let first = open().await;
+            first.start("w", id, &()).await.unwrap();
+            first.shutdown(Duration::ZERO).await.unwrap();
+            pool(&at.url).batch_execute(&left).await.unwrap();
+            let second = open().await;
+            until(async || second.running() == 1).await;
+            second.send("w", id, "v", &5u32).await.unwrap();
+            assert_eq!(second.call::<_, u32>("w", id, &()).await.unwrap(), 5);
+            second.shutdown(LONG).await.unwrap();
+        }
     });
 }
 
@@ -798,6 +1126,68 @@ fn what_is_larger_than_a_result_is_read_in_parts() {
     });
 }
 
+/// What is more than one statement may have is written in one transaction,
+/// and is there when it is answered.
+#[test]
+fn a_batch_of_several_statements_is_committed() {
+    let Some(at) = Pg::new("several") else {
+        return;
+    };
+    const MANY: u64 = 1001;
+    life(async {
+        let wait = async |run: &mut PgRun, _: ()| {
+            let _: Option<u64> = run.recv("never", LONG * 9).await?;
+            Ok(())
+        };
+        let d = builder(&at).await.lease(LONG).poll(LONG);
+        let d = d.workflow("w", wait).open().await.unwrap();
+        for table in [WORKFLOWS, INBOX] {
+            let all: Vec<_> = (0..MANY)
+                .map(|id| {
+                    let d = d.clone();
+                    giong::spawn(async move {
+                        match table {
+                            WORKFLOWS => d.start("w", id, &()).await.map(|_| ()),
+                            _ => d.send("w", id, "t", &id).await,
+                        }
+                    })
+                })
+                .collect();
+            for one in all {
+                one.await.unwrap().unwrap();
+            }
+            let count = number(d.journal().pool(), &rows(table)).await;
+            assert_eq!(count, MANY as i64, "{table}");
+        }
+    });
+}
+
+/// An input, a message and an output that are larger than a result are read in
+/// parts, too.
+#[test]
+fn a_large_input_message_or_output_is_read_in_parts() {
+    let Some(at) = Pg::new("large") else { return };
+    let large = |n: u32| -> Vec<u8> { (0..100_000).map(|i| (i * 31 + n) as u8).collect() };
+    life(async {
+        let small = Config::from_url(&at.url).unwrap().max_result_size(32 << 10);
+        let d = Durable::builder(PgJournal::new(Pool::new(small, 8)))
+            .workflow("w", async |run: &mut PgRun, input: Vec<u8>| {
+                let m: Option<Vec<u8>> = run.recv("m", LONG).await?;
+                Ok([input, m.unwrap()].concat())
+            })
+            .open()
+            .await
+            .unwrap();
+        d.start("w", 1, &large(1)).await.unwrap();
+        d.send("w", 1, "m", &large(2)).await.unwrap();
+        // From the workflow, and then from the journal.
+        for _ in 0..2 {
+            let out: Vec<u8> = d.call("w", 1, &large(1)).await.unwrap();
+            assert!(out == [large(1), large(2)].concat());
+        }
+    });
+}
+
 /// Two workers store messages with the same keys at the same moment, each in
 /// another order: PostgreSQL ends one of the two transactions, which is made
 /// again.
@@ -843,6 +1233,40 @@ fn messages_stored_in_two_orders_are_all_stored() {
     });
 }
 
+/// A batch that lost against another transaction is made again, as often as
+/// that happens.
+#[test]
+fn a_batch_that_loses_again_and_again_is_stored() {
+    let Some(at) = Pg::new("loses") else { return };
+    // A sequence does not go back with the transaction.
+    at.sql(&format!(
+        "CREATE SEQUENCE tries;
+         CREATE FUNCTION lose() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF nextval('tries') % 4 <> 0 THEN
+                 RAISE EXCEPTION 'lost' USING ERRCODE = '40001';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER lose BEFORE INSERT ON {WORKFLOWS}
+             FOR EACH ROW EXECUTE FUNCTION lose();
+         CREATE TRIGGER lose BEFORE INSERT ON {INBOX}
+             FOR EACH ROW EXECUTE FUNCTION lose()"
+    ));
+    life(async {
+        let recv = async |run: &mut PgRun, _: ()| {
+            let v: Option<u64> = run.recv("v", LONG).await?;
+            Ok(v.unwrap())
+        };
+        let d = builder(&at).await.lease(LONG).workflow("w", recv);
+        let d = d.open().await.unwrap();
+        d.start("w", 1, &()).await.unwrap();
+        d.send("w", 1, "v", &5u64).await.unwrap();
+        assert_eq!(d.call::<_, u64>("w", 1, &()).await.unwrap(), 5);
+        let tries = number(d.journal().pool(), "SELECT last_value FROM tries").await;
+        assert_eq!(tries, 8);
+    });
+}
+
 /// A message is received by the execution whose record stands: one that
 /// finds another record in its place leaves the message to whoever goes on.
 #[test]
@@ -882,6 +1306,47 @@ fn a_message_that_was_not_recorded_is_still_there() {
         d.send("w", "long", "t", &5u64).await.unwrap();
         let got = d.call::<_, Got>("w", "long", &10_000u64).await.unwrap();
         assert_eq!(got, (None, Some(5)));
+    });
+}
+
+/// A call that needs no step writes its workflow's row once, with its output,
+/// alone and among others: nobody can take it over, and it is forgotten as
+/// any other.
+#[test]
+fn a_call_without_a_step_writes_one_row_once() {
+    let Some(at) = Pg::new("stepless") else {
+        return;
+    };
+    life(async {
+        let d = builder(&at)
+            .await
+            .workflow("w", async |_: &mut PgRun, n: u64| Ok(n + 1))
+            .open()
+            .await
+            .unwrap();
+        assert_eq!(d.call::<_, u64>("w", 0, &0u64).await.unwrap(), 1);
+        let all: Vec<_> = (1..20u64)
+            .map(|id| {
+                let d = d.clone();
+                giong::spawn(async move { d.call::<_, u64>("w", id, &id).await })
+            })
+            .collect();
+        for (one, id) in all.into_iter().zip(1..) {
+            assert_eq!(one.await.unwrap().unwrap(), id + 1);
+        }
+        let p = d.journal().pool().clone();
+        let ended = format!(
+            "SELECT count(*) FROM {WORKFLOWS} WHERE key LIKE 'w/%' AND owner IS NULL
+             AND outcome IS NOT NULL AND finished >= started"
+        );
+        assert_eq!(number(&p, &ended).await, 20);
+        report(&p).await;
+        let again = format!(
+            "SELECT n_tup_upd::bigint FROM pg_stat_user_tables WHERE relname = '{WORKFLOWS}'"
+        );
+        assert_eq!(number(&p, &again).await, 0);
+        assert_eq!(d.call::<_, u64>("w", 7, &7u64).await.unwrap(), 8);
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), 20);
     });
 }
 
@@ -963,14 +1428,16 @@ fn another_worker_of_the_process_wakes_a_waiting_workflow() {
         return;
     };
     const N: u64 = 300;
+    // Not in this test's time. The last workflow waits for all others, so
+    // the limit is on each message, below.
+    const NEVER: Duration = Duration::from_secs(3600);
     let open = async |url: &str| {
         Durable::builder(PgJournal::new(pool(url)))
             .workflow("w", async |run: &mut PgRun, _: ()| {
-                let v: Option<u64> = run.recv("v", LONG).await?;
+                let v: Option<u64> = run.recv("v", NEVER).await?;
                 Ok(v.unwrap())
             })
-            // Not in this test's time.
-            .poll(Duration::from_secs(3600))
+            .poll(NEVER)
             .open()
             .await
             .unwrap()
@@ -1001,7 +1468,8 @@ fn another_worker_of_the_process_wakes_a_waiting_workflow() {
             }
             d.send("w", id, "v", &(id + 1)).await.unwrap();
             // The outcome too: this one runs on the other worker.
-            assert_eq!(d.call::<_, u64>("w", id, &()).await.unwrap(), id + 1);
+            let told = giong::time::timeout(LONG, d.call::<_, u64>("w", id, &()));
+            assert_eq!(told.await.expect("told").unwrap(), id + 1);
         }
     });
     runs.join().unwrap();
@@ -1040,6 +1508,21 @@ fn many_migrate_at_once() {
         run(8);
     }
     life(async {
+        // A table that was emptied gets the journal's own rows back, whatever
+        // the others have, and whatever came into it since.
+        let p = pool(&at.url);
+        for table in [WORKFLOWS, STEPS, INBOX] {
+            let sql = format!(
+                "TRUNCATE {table};
+                 INSERT INTO {WORKFLOWS} (key, run, input)
+                 VALUES ('w/{table}', gen_random_uuid(), '')"
+            );
+            p.batch_execute(&sql).await.unwrap();
+            PgJournal::migrate(&p).await.unwrap();
+            let all = format!("SELECT count(*) FROM {table}");
+            let own = number(&p, &all).await - number(&p, &rows(table)).await;
+            assert_eq!(own, 400, "{table}");
+        }
         let mut c = giong_postgres::Client::connect(&Config::from_url(&at.url).unwrap())
             .await
             .unwrap();
@@ -1067,9 +1550,13 @@ fn notifications_wake_other_processes() {
                 let mut sum = 0u32;
                 for _ in 0..n {
                     let v: Option<u32> = run.recv("v", LONG).await?;
-                    sum += v.unwrap();
+                    sum += v.filter(|v| *v < 100).expect("a small one");
                 }
                 Ok(sum)
+            })
+            .workflow("waits", async |run: &mut PgRun, _: ()| {
+                let sum: Option<u32> = run.join("echo", 3, LONG).await?;
+                Ok(sum.unwrap())
             })
             // Not in this test's time.
             .poll(Duration::from_secs(3600))
@@ -1090,19 +1577,37 @@ fn notifications_wake_other_processes() {
         return life(async {
             let d = open(&url).await;
             listening(&url, 2).await;
+            d.start("waits", 1, &()).await.unwrap();
             // Known in the journal already, and not run here.
-            let call = {
+            let [stuck, calls @ ..] = [4, 1, 2].map(|id| {
                 let d = d.clone();
-                giong::spawn(async move { d.call::<_, u32>("echo", 1, &20u32).await })
-            };
+                giong::spawn(async move { d.call::<_, u32>("echo", id, &20u32).await })
+            });
             // One after the other: the first may be found when the other
             // process begins to listen, the next ones are not.
             let left = rows(INBOX);
-            for v in 0..20u32 {
-                d.send("echo", 1, "v", &v).await.unwrap();
+            for v in 0..19u32 {
+                // To both at once: one notification says so of the two.
+                let sends = [1, 2].map(|id| {
+                    let d = d.clone();
+                    giong::spawn(async move { d.send("echo", id, "v", &v).await })
+                });
+                for send in sends {
+                    send.await.unwrap().unwrap();
+                }
                 until(async || number(d.journal().pool(), &left).await == 0).await;
             }
-            assert_eq!(call.await.unwrap().unwrap(), 190);
+            // The ends are told one by one.
+            for (id, call) in (1..).zip(calls) {
+                d.send("echo", id, "v", &19u32).await.unwrap();
+                assert_eq!(call.await.unwrap().unwrap(), 190);
+            }
+            // And that one will not come to its end.
+            d.send("echo", 4, "v", &100u32).await.unwrap();
+            let e = stuck.await.unwrap().unwrap_err();
+            assert_eq!(e.code(), Code::DurablePanicked);
+            // One that wrote its start and its end at once, too.
+            assert_eq!(d.call::<_, u32>("waits", 1, &()).await.unwrap(), 0);
         });
     }
     // An engine of another test that stops has every wait in the process look
@@ -1115,13 +1620,21 @@ fn notifications_wake_other_processes() {
     };
     life(async {
         let d = open(&at.url).await;
-        d.start("echo", 1, &20u32).await.unwrap();
+        for id in [1, 2, 4] {
+            d.start("echo", id, &20u32).await.unwrap();
+        }
         listening(&at.url, 1).await;
         let mut sender = std::process::Command::new(std::env::current_exe().unwrap());
         sender.args(["--exact", "notifications_wake_other_processes"]);
         let sender = sender.env(URL, &at.url).spawn().unwrap();
         let ended = giong::spawn_blocking(move || { sender }.wait().unwrap());
-        assert_eq!(d.call::<_, u32>("echo", 1, &20u32).await.unwrap(), 190);
+        let joins = format!("SELECT count(*) FROM {STEPS} WHERE name LIKE 'join-until%'");
+        until(async || number(d.journal().pool(), &joins).await == 1).await;
+        giong::time::sleep(50 * MS).await;
+        assert_eq!(d.call::<_, u32>("echo", 3, &0u32).await.unwrap(), 0);
+        for id in [1, 2] {
+            assert_eq!(d.call::<_, u32>("echo", id, &20u32).await.unwrap(), 190);
+        }
         assert!(ended.await.unwrap().success());
     });
 }
@@ -1206,6 +1719,40 @@ fn a_call_is_not_answered_with_another_inputs_output() {
         assert_eq!(wrong.unwrap_err().code(), Code::DurableAlreadyStarted);
         assert_eq!(d.call::<_, u64>("w", 1, &20u64).await.unwrap(), 40);
         tx.commit().await.unwrap();
+    });
+}
+
+/// Where the records of a thousand workflows are too many to delete in the
+/// time a statement has, fewer are deleted at a time.
+#[test]
+fn what_is_too_much_to_forget_at_once_is_forgotten_in_parts() {
+    let Some(at) = Pg::new("too_much") else {
+        return;
+    };
+    // The time is over with the fourth.
+    at.sql(&format!(
+        "CREATE FUNCTION late() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF (SELECT count(*) FROM gone) > 3 THEN
+                 RAISE EXCEPTION 'too late' USING ERRCODE = '57014';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER late AFTER DELETE ON {WORKFLOWS} REFERENCING OLD TABLE AS gone
+             FOR EACH STATEMENT EXECUTE FUNCTION late()"
+    ));
+    life(async {
+        let d = builder(&at)
+            .await
+            .workflow("w", async |_: &mut PgRun, _: ()| Ok(()))
+            .open()
+            .await
+            .unwrap();
+        for id in 0..10u64 {
+            d.call::<_, ()>("w", id, &()).await.unwrap();
+        }
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), 10);
+        let left = rows(WORKFLOWS);
+        assert_eq!(number(d.journal().pool(), &left).await, 0);
     });
 }
 
@@ -1319,10 +1866,18 @@ fn a_call_made_again_does_not_try_the_step_again_and_again() {
     let Some(at) = Pg::new("again") else { return };
     at.sql("CREATE TABLE orders (id BIGINT PRIMARY KEY)");
     life(async {
-        let runs = Rc::new(Cell::new(0));
-        let r = runs.clone();
+        let (runs, read) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (r, reads) = (runs.clone(), read.clone());
         let d = builder(&at)
             .await
+            .workflow("reads", async move |run: &mut PgRun, _: ()| {
+                let step = run.tx_step("read", async |tx| {
+                    tx.query("SELECT 1", &[]).await?;
+                    reads.set(reads.get() + 1i64);
+                    Ok(reads.get())
+                });
+                step.await.map_err(Failure::from)
+            })
             .workflow("w", async move |run: &mut PgRun, id: i64| {
                 run.tx_step("insert", async |tx| {
                     tx.execute("INSERT INTO orders VALUES ($1)", &[&id]).await?;
@@ -1342,6 +1897,11 @@ fn a_call_made_again_does_not_try_the_step_again_and_again() {
         assert_eq!(runs.get(), 1);
         let orders = number(d.journal().pool(), "SELECT count(*) FROM orders");
         assert_eq!(orders.await, 1);
+        // One that nothing stops gets no further than its first statement.
+        for _ in 0..3 {
+            assert_eq!(d.call::<_, i64>("reads", 1, &()).await.unwrap(), 1);
+        }
+        assert_eq!(read.get(), 1);
     });
 }
 
@@ -1376,6 +1936,184 @@ fn a_workflow_whose_first_transaction_failed_is_kept() {
             .unwrap();
         assert_eq!(d.call::<_, i64>("w", 1, &()).await.unwrap(), 1);
         assert_eq!(tries.get(), 2);
+    });
+}
+
+/// A step may find that it has nothing to ask the database: also as the
+/// first one of its workflow, where the engine asks something in the same
+/// transaction, it is recorded, and does not run again.
+#[test]
+fn a_transaction_without_a_statement_is_a_step() {
+    let Some(at) = Pg::new("nothing") else { return };
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let r = runs.clone();
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                for _ in 0..2 {
+                    let nothing = run.tx_step("nothing", async |_| {
+                        r.set(r.get() + 1);
+                        Ok(())
+                    });
+                    nothing.await?;
+                }
+                Ok(())
+            })
+            .open()
+            .await
+            .unwrap();
+        for id in 0..10 {
+            d.call::<_, ()>("w", id, &()).await.unwrap();
+        }
+        assert_eq!(runs.get(), 20);
+    });
+}
+
+/// The server through a relay in `dir` that holds back what comes after the
+/// answer to a `BEGIN`, as a network may. What the engine asks in the
+/// transaction of a workflow's first step is prepared along with that, on a
+/// connection that has not asked it before; so the first statement of the
+/// step is sent ahead of it. `None`, after saying so, if the server is not
+/// the tests' own.
+fn slow_after_begin(at: Pg, dir: &std::path::Path) -> Option<Pg> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let own = at.url.split_once("?host=");
+    let Some((db, (host, rest))) = own.and_then(|(db, rest)| Some((db, rest.split_once('&')?)))
+    else {
+        eprintln!("skipping: the relay needs the server that the tests start themselves");
+        return None;
+    };
+    let url = format!("{db}?host={}&{rest}", dir.display());
+    let server = std::path::Path::new(host).join(".s.PGSQL.5432");
+    let listener = UnixListener::bind(dir.join(".s.PGSQL.5432")).unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut server = UnixStream::connect(&server).unwrap();
+            let mut asked = client.try_clone().unwrap();
+            let mut to = server.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut asked, &mut to);
+                let _ = to.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let mut buf = [0; 16 << 10];
+                while let Ok(n @ 1..) = server.read(&mut buf) {
+                    let begun = buf[..n].windows(6).position(|w| w == b"BEGIN\0");
+                    let (now, later) = buf[..n].split_at(begun.map_or(n, |at| at + 6));
+                    let _ = client.write_all(now);
+                    if !later.is_empty() {
+                        std::thread::sleep(50 * MS);
+                        let _ = client.write_all(later);
+                    }
+                }
+            });
+        }
+    });
+    Some(Pg { url })
+}
+
+/// The first statement of a step may come before what the engine asks in the
+/// same transaction, on a connection that has not asked it before. That it
+/// failed is the step's failure all the same, and uses up an attempt, also
+/// when the session ended with it and the engine has no answer.
+#[test]
+fn a_step_that_fails_on_a_new_connection_used_an_attempt() {
+    let Some(at) = Pg::new("newconn") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let Some(at) = slow_after_begin(at, dir.path()) else {
+        return;
+    };
+    life(async {
+        for sql in ["SELECT 1 / 0", END_SESSION] {
+            let runs = Rc::new(Cell::new(0));
+            let r = runs.clone();
+            // With new connections.
+            let d = builder(&at)
+                .await
+                .workflow("w", async move |run: &mut PgRun, _: ()| {
+                    let step = run.tx_step_with("s", Retry::never(), async |tx| {
+                        r.set(r.get() + 1);
+                        Ok(tx.batch_execute(sql).await?)
+                    });
+                    step.await.map_err(Failure::from)
+                })
+                .open()
+                .await
+                .unwrap();
+            let call = d.call::<_, ()>("w", sql, &());
+            let called = giong::time::timeout(Duration::from_secs(20), call).await;
+            let e = called.expect("it runs for ever").unwrap_err();
+            assert!(e.message().contains("division by zero"), "{e}");
+            assert_eq!(runs.get(), 1, "{sql}");
+        }
+    });
+}
+
+/// A step that does not wait for the end of a statement cannot commit: that
+/// is its own failure, not a database that is away, for which it would be
+/// tried without an end.
+#[test]
+fn a_step_that_gives_up_a_statement_failed() {
+    let Some(at) = Pg::new("givenup") else { return };
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let r = runs.clone();
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                let retry = Retry::new().attempts(2).first_wait(MS);
+                let step = run.tx_step_with("slow", retry, async |tx| {
+                    r.set(r.get() + 1);
+                    let slow = tx.batch_execute("SELECT pg_sleep(5)");
+                    let _ = giong::time::timeout(20 * MS, slow).await;
+                    Ok(())
+                });
+                step.await.map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        let e = d.call::<_, ()>("w", 1, &()).await.unwrap_err();
+        assert_eq!(e.code(), Code::DurableWorkflowFailed, "{e}");
+        assert!(e.message().contains("was given up"), "{e}");
+        assert_eq!(runs.get(), 2);
+    });
+}
+
+/// So it is when the step gives up its first statement at once, on a
+/// connection that still prepares what the engine asks in the same
+/// transaction.
+#[test]
+fn a_step_that_gives_up_at_once_on_a_new_connection_used_an_attempt() {
+    let Some(at) = Pg::new("atonce") else { return };
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let r = runs.clone();
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                let step = run.tx_step_with("s", Retry::never(), async |tx| {
+                    r.set(r.get() + 1);
+                    let mut given_up = pin!(tx.batch_execute("SELECT 1"));
+                    poll_fn(|cx| {
+                        assert!(given_up.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    Ok(())
+                });
+                step.await.map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        let e = d.call::<_, ()>("w", 1, &()).await.unwrap_err();
+        assert_eq!(e.code(), Code::DurableWorkflowFailed, "{e}");
+        assert!(e.message().contains("was given up"), "{e}");
+        assert_eq!(runs.get(), 1);
     });
 }
 
@@ -1608,6 +2346,76 @@ fn a_finish_reads_no_other_workflow() {
                 assert!(plans < 20, "{plans} plans for {statement}");
             }
         }
+    });
+}
+
+/// Nor does a worker read them that takes one over, or that looks for those
+/// that finished long ago.
+#[test]
+fn a_look_for_few_workflows_reads_no_other() {
+    let Some(at) = Pg::new("few") else { return };
+    life(async {
+        let open = async || {
+            let wait = async |run: &mut PgRun, _: ()| {
+                let _: Option<u64> = run.recv("never", LONG * 9).await?;
+                Ok(())
+            };
+            let d = builder(&at).await.lease(LONG * 3).workflow("w", wait);
+            d.open().await.unwrap()
+        };
+        let d = open().await;
+        let p = d.journal().pool().clone();
+        // Those of a worker that lives, and as many that finished just now.
+        let others = format!(
+            r"WITH o AS (INSERT INTO {WORKERS} (until) VALUES (9999999999999) RETURNING id)
+              INSERT INTO {WORKFLOWS} (key, run, owner, finished, input)
+              SELECT 'w/' || n, gen_random_uuid(), CASE WHEN n % 2 = 0 THEN id END,
+                     CASE WHEN n % 2 = 1 THEN 9999999999999 END, '\x00'
+              FROM o, generate_series(1, 10000) n"
+        );
+        at_once(&at, &others).await;
+        let first = open().await;
+        first.start("w", "one", &()).await.unwrap();
+        let before = rows_read(&p, WORKFLOWS).await;
+        first.shutdown(LONG).await.unwrap();
+        until(async || d.running() == 1).await;
+        assert_eq!(d.forget(Duration::from_secs(3600)).await.unwrap(), 0);
+        let read = rows_read(&p, WORKFLOWS).await - before;
+        assert!(read < 1000, "{read} rows read");
+    });
+}
+
+/// Nor does it read the records of others to forget one, where some with very
+/// many make the planner take them all to have as many.
+#[test]
+fn a_workflow_is_forgotten_without_reading_the_others_records() {
+    let Some(at) = Pg::new("forget_one") else {
+        return;
+    };
+    life(async {
+        let one = async |run: &mut PgRun, _: ()| Ok(run.step("a", async |_| Ok(())).await?);
+        let d = builder(&at).await.workflow("w", one).open().await.unwrap();
+        let p = d.journal().pool().clone();
+        // Recorded at the same time: those of one are all over the table.
+        let large = format!(
+            r"WITH w AS (INSERT INTO {WORKFLOWS} (key, run, finished, input)
+                         SELECT 'large/' || n, gen_random_uuid(), 9999999999999, ''
+                         FROM generate_series(1, 2) n RETURNING run)
+              INSERT INTO {STEPS} (run, seq, name, data)
+              SELECT run, n, 0, '' FROM w, generate_series(1, 10000) n ORDER BY n"
+        );
+        at_once(&at, &large).await;
+        // PostgreSQL looks at some rows only: among millions it sees no others.
+        let two = format!(
+            "ALTER TABLE {STEPS} ALTER run SET (n_distinct = 2);
+             ANALYZE {WORKFLOWS}, {STEPS}"
+        );
+        at_once(&at, &two).await;
+        d.call::<_, ()>("w", 1, &()).await.unwrap();
+        let before = rows_read(&p, STEPS).await;
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), 1);
+        let read = rows_read(&p, STEPS).await - before;
+        assert!(read < 1000, "{read} rows read");
     });
 }
 
@@ -1947,6 +2755,217 @@ fn a_standby_is_a_database_that_is_away() {
     });
 }
 
+/// Nor is what the standby answers: it refuses some of what a step does with
+/// codes that a mistake of the step's has too, and it may not know yet of a
+/// workflow, or of a step that was recorded.
+#[test]
+fn a_standby_is_not_asked() {
+    let Some(mut at) = common::pg::Pair::new() else {
+        return;
+    };
+    let db = pool(&at.url("postgres"));
+    life(async {
+        PgJournal::migrate(&db).await.unwrap();
+        let gates: Rc<[Cell<bool>; 2]> = Rc::default();
+        let open = async |gate: &Cell<bool>| until(async || gate.get()).await;
+        // Which workflow ran what.
+        let log = Rc::new(RefCell::new(BTreeMap::new()));
+        let (g, seen) = (gates.clone(), log.clone());
+        let d = Durable::builder(PgJournal::new(db.clone()))
+            // It cannot be renewed on the standby.
+            .lease(LONG * 6)
+            .workflow("w", async move |run: &mut PgRun, id: i64| {
+                let ran = |what| {
+                    let mut log = log.borrow_mut();
+                    let times = log.entry((id, what)).or_insert(0);
+                    *times += 1;
+                    *times
+                };
+                open(&g[0]).await;
+                run.step("plain", async |_| Ok(ran("plain"))).await?;
+                open(&g[1]).await;
+                run.tx_step_with("s", Retry::never(), async |tx| {
+                    ran("tx");
+                    let sql = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+                    Ok(tx.batch_execute(sql).await?)
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        // The standby knows the first, but not its first step, and not the
+        // second.
+        d.start("w", 1, &1i64).await.unwrap();
+        at.copy().await;
+        until(async || d.start("w", 2, &2i64).await.is_ok()).await;
+        gates[0].set(true);
+        let both = async |rows: String| {
+            let sql = format!("SELECT 1 FROM {rows} HAVING count(*) = 2");
+            until(async || matches!(db.query_opt(&sql, &[]).await, Ok(Some(_)))).await;
+        };
+        both(format!("{STEPS} WHERE name = 'plain'")).await;
+        at.lead_to("standby").await;
+        let connected = db.stats().opened;
+        gates[1].set(true);
+        // It closes the connection for each write that it refuses.
+        until(async || db.stats().opened > connected + 6).await;
+        at.lead_to("data").await;
+        // By themselves: a call would have the worker look for them.
+        both(format!("{WORKFLOWS} WHERE key LIKE 'w/%' AND finished > 0")).await;
+        for id in [1i64, 2] {
+            d.call::<_, ()>("w", id, &id).await.unwrap();
+            for what in ["plain", "tx"] {
+                let ran = seen.borrow()[&(id, what)];
+                assert_eq!(ran, 1, "{what} of {id}");
+            }
+        }
+    });
+}
+
+/// Nor is a server that has no connection left or stops, or that a proxy
+/// cannot reach, wherever the step's own errors keep that, and also when it
+/// says so to the commit; what else the server refuses is.
+#[test]
+fn a_server_that_cannot_answer_is_a_database_that_is_away() {
+    #[derive(Debug)]
+    struct Own(giong_postgres::Error);
+    impl std::fmt::Display for Own {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("no order")
+        }
+    }
+    impl std::error::Error for Own {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let Some(at) = Pg::new("away") else { return };
+    // Refuses what is in `late` with the error it names, when it is committed.
+    at.sql(
+        "CREATE TABLE late (code TEXT);
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = NEW.code; END $$;
+         CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON late
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()",
+    );
+    life(async {
+        let tries = RefCell::new(HashMap::new());
+        let d = builder(&at)
+            .await
+            .workflow("w", async move |run: &mut PgRun, how: (bool, String)| {
+                let (late, code) = &how;
+                run.tx_step_with("s", Retry::never(), async |tx| {
+                    let tries: u64 = {
+                        let mut all = tries.borrow_mut();
+                        *all.entry(how.clone()).and_modify(|n| *n += 1).or_insert(1)
+                    };
+                    if tries == 1 && *late {
+                        tx.execute("INSERT INTO late VALUES ($1)", &[code]).await?;
+                    } else if tries == 1 {
+                        let raise = format!("RAISE EXCEPTION 'no' USING ERRCODE = '{code}'");
+                        let raise = format!("DO $$ BEGIN {raise}; END $$");
+                        tx.batch_execute(&raise).await.map_err(Own)?;
+                    }
+                    Ok(tries)
+                })
+                .await
+                .map_err(Failure::from)
+            })
+            .open()
+            .await
+            .unwrap();
+        for late in [false, true] {
+            for away in ["53300", "57P01", "08006"] {
+                let id = format!("{away} {late}");
+                let tries: u64 = d.call("w", &id, &(late, away.to_owned())).await.unwrap();
+                assert_eq!(tries, 2, "{id}");
+            }
+            for wrong in ["23514", "57014"] {
+                let id = format!("{wrong} {late}");
+                let e = d.call::<_, u64>("w", &id, &(late, wrong.to_owned())).await;
+                let e = e.unwrap_err();
+                assert_eq!(e.code(), Code::DurableWorkflowFailed, "{id}: {e}");
+            }
+        }
+    });
+}
+
+/// Who waits does not ask a standby either: one that is behind still has the
+/// messages that were received, and does not know the workflow of another
+/// worker that a call waits for.
+#[test]
+fn a_standby_is_not_asked_by_who_waits() {
+    let Some(mut at) = common::pg::Pair::new() else {
+        return;
+    };
+    let url = at.url("postgres");
+    let dbs = [(); 2].map(|()| pool(&url));
+    life(async {
+        PgJournal::migrate(&dbs[0]).await.unwrap();
+        let gates: Rc<[Cell<bool>; 2]> = Rc::default();
+        let open = async |db: &Pool| {
+            let [receives, ends] = [0, 1].map(|n| {
+                let gates = gates.clone();
+                async move || until(async || gates[n].get()).await
+            });
+            Durable::builder(PgJournal::new(db.clone()))
+                // It cannot be renewed on the standby.
+                .lease(LONG * 6)
+                .poll(20 * MS)
+                .workflow("receives", async move |run: &mut PgRun, _: ()| {
+                    receives().await;
+                    let first: Option<String> = run.recv("t", LONG * 3).await?;
+                    let second: Option<String> = run.recv("t", LONG * 3).await?;
+                    Ok((first, second))
+                })
+                .workflow("ends", async move |run: &mut PgRun, _: ()| {
+                    // Here the other worker learns whose it is.
+                    run.step("begins", async |_| Ok(())).await?;
+                    ends().await;
+                    Ok(7i64)
+                })
+                .open()
+                .await
+                .unwrap()
+        };
+        let (one, two) = (open(&dbs[0]).await, open(&dbs[1]).await);
+        one.start("receives", 1, &()).await.unwrap();
+        let send = async |text: &str| one.send("receives", 1, "t", &text.to_owned()).await;
+        send("first").await.unwrap();
+        at.copy().await;
+        until(async || one.start("ends", 1, &()).await.is_ok()).await;
+        let called = giong::spawn(async move {
+            loop {
+                match two.call::<_, i64>("ends", 1, &()).await {
+                    Err(e) if e.code() == Code::DurableJournal => giong::time::sleep(MS).await,
+                    end => return end,
+                }
+            }
+        });
+        gates[0].set(true);
+        let waits =
+            format!("SELECT 1 FROM {STEPS} WHERE name = 'recv-until t' HAVING count(*) = 2");
+        until(async || matches!(dbs[0].query_opt(&waits, &[]).await, Ok(Some(_)))).await;
+        at.lead_to("standby").await;
+        // A connection for each question, unless they are answered.
+        let opened = dbs.each_ref().map(|db| db.stats().opened);
+        let asked = async || {
+            let asked = |(db, before): (&Pool, _)| db.stats().opened > before + 6;
+            dbs.iter().zip(opened).all(asked)
+        };
+        let _ = giong::time::timeout(LONG / 2, until(asked)).await;
+        at.lead_to("data").await;
+        until(async || send("second").await.is_ok()).await;
+        let got = one.call::<_, (Option<String>, Option<String>)>("receives", 1, &());
+        let got = got.await.unwrap();
+        assert_eq!(got, (Some("first".into()), Some("second".into())));
+        gates[1].set(true);
+        assert_eq!(called.await.unwrap().unwrap(), 7);
+    });
+}
+
 /// The journal stays the same whatever a connection's `search_path` says:
 /// one that a step sets, and one where a schema appears before the
 /// journal's.
@@ -1986,6 +3005,8 @@ fn the_journal_is_found_whatever_the_search_path_is() {
         // The default search_path is "$user", public.
         let mine = "DO $$ BEGIN EXECUTE format('CREATE SCHEMA %I', current_user); END $$";
         at_once(&at, mine).await;
+        // What is missing there is made there.
+        at_once(&at, &format!("DROP INDEX public.{INBOX}_waiting")).await;
         let d = open().await;
         until(async || d.running() == 1).await;
         d.send("w", 1, "v", &5u64).await.unwrap();
@@ -1996,6 +3017,8 @@ fn the_journal_is_found_whatever_the_search_path_is() {
         assert_eq!(number(p, &strays).await, 0);
         let journals = format!("SELECT count(*) FROM pg_class WHERE relname = '{WORKFLOWS}'");
         assert_eq!(number(p, &journals).await, 1);
+        let index = format!("SELECT count(*) FROM pg_class WHERE relname = '{INBOX}_waiting'");
+        assert_eq!(number(p, &index).await, 1);
     });
 }
 
@@ -2005,16 +3028,21 @@ fn the_journal_is_found_whatever_the_search_path_is() {
 fn a_database_that_cannot_be_used_is_refused() {
     let Some(at) = Pg::new("refused") else { return };
     at.sql(&format!("DROP TABLE {WORKFLOWS}"));
-    let name = format!("d_{}_latin1", std::process::id());
-    at.sql(&format!("DROP DATABASE IF EXISTS {name}"));
-    at.sql(&format!(
-        "CREATE DATABASE {name} ENCODING 'LATIN1' LOCALE 'C' TEMPLATE template0"
-    ));
+    let made = |encoding: &str| {
+        let name = format!("d_{}_{}", std::process::id(), encoding.to_lowercase());
+        at.sql(&format!("DROP DATABASE IF EXISTS {name}"));
+        at.sql(&format!(
+            "CREATE DATABASE {name} ENCODING '{encoding}' LOCALE 'C' TEMPLATE template0"
+        ));
+        common::pg::url(&name).unwrap()
+    };
+    let (latin1, ascii) = (made("LATIN1"), made("SQL_ASCII"));
     life(async {
         let e = builder(&at).await.open().await.unwrap_err();
         assert!(e.to_string().contains("PgJournal::migrate"), "{e}");
-        let url = common::pg::url(&name).unwrap();
-        let e = PgJournal::migrate(&pool(&url)).await.unwrap_err();
+        let e = PgJournal::migrate(&pool(&latin1)).await.unwrap_err();
         assert!(e.message().contains("LATIN1"), "{e}");
+        // This one keeps bytes as they come.
+        PgJournal::migrate(&pool(&ascii)).await.unwrap();
     });
 }

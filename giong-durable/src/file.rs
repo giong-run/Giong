@@ -336,6 +336,15 @@ impl Store for FileJournal {
         self.gc.append(op)
     }
 
+    async fn start_and_finish(&self, start: Start, finish: Record) -> Result<(), Error> {
+        // Appended together, they are in one batch, which is whole or cut.
+        let entry = Op::Entry(start.key.clone(), start.run, finish);
+        let started = self.gc.append(Op::Start(start));
+        let finished = self.gc.append(entry);
+        started.await?;
+        finished.await
+    }
+
     async fn input(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         let (file, start) = self
             .gc
@@ -448,8 +457,8 @@ impl Store for FileJournal {
         let mut tally = Tally::default();
         for run in runs {
             if let Some(w) = self.unfinished(run, &mut pace).await? {
-                let mut steps = w.records.iter().filter(|r| r.kind == Kind::Step);
-                let found = steps.find(|r| *r.name == *name);
+                // All of them steps: it has not finished.
+                let found = w.records.iter().find(|r| *r.name == *name);
                 tally.count(found.map(|r| r.data.as_slice()));
             }
             pace.spend(0).await;

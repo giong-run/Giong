@@ -115,6 +115,8 @@ pub(super) enum Call {
     Write,
     Sync,
     Rename,
+    /// A rename that took effect and answers with an error all the same.
+    Renamed,
     SyncDir,
 }
 
@@ -253,6 +255,7 @@ impl Disk {
         #[cfg(test)]
         {
             self.event(Event::Rename(f.key));
+            self.fault(Call::Renamed)?;
             self.hangs(Call::Rename).await;
         }
         Ok(())
