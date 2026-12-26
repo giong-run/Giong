@@ -65,6 +65,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ matrix.toolchain == 'pinned' && env.RUST_STABLE || matrix.toolchain }}
+          # `giong check` and `giong fix` run both, and the tests of what
+          # they do with a project skip where one is missing.
+          components: rustfmt, clippy
       - name: Unit and end-to-end tests
         run: cargo test -p giong-cli --all-targets --no-fail-fast
       - name: Known bugs (allowed to fail)

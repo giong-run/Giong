@@ -700,8 +700,7 @@ fn a_listen_changed_in_dotenv_moves_the_service() {
         let line = ready.last().unwrap()["message"].as_str().unwrap();
         assert!(line.contains(&format!("http://{address}")), "{line}");
 
-        let third = free_port();
-        let taken = TcpListener::bind(("127.0.0.1", third)).unwrap();
+        let (taken, third) = held_ports(1);
         dir.write(file, &listen(third));
         let v = dev.wait(1);
         assert_eq!(v["findings"][0]["code"], "GIONG-E5014", "{v:#}");
@@ -1118,7 +1117,8 @@ fn pause(ms: u64) {
 
 /// A project whose service does what `main` says first, with [`LOGS`], and
 /// shares its sockets with the one before it. Gives what writes its code
-/// with another answer.
+/// with another answer. Once it is asked to end it answers nobody: both wait
+/// for a request then, and the system gives it to either.
 #[cfg(unix)]
 fn logging<'a>(dir: &'a TempDir, port: u16, main: &'a str) -> impl Fn(&str) + 'a {
     dir.write(".env", &listen(port));
@@ -1129,10 +1129,12 @@ fn logging<'a>(dir: &'a TempDir, port: u16, main: &'a str) -> impl Fn(&str) + 'a
     move |answer| {
         let code = service(&format!("{answer:?}.into()"));
         let main = format!("fn main() {{\n    {main}\n");
-        dir.write(
-            "src/main.rs",
-            &(code.replacen("fn main() {\n", &main, 1) + LOGS),
-        );
+        let code = code.replacen("fn main() {\n", &main, 1);
+        let accepted = "let Ok(mut s) = s else { continue };\n";
+        let unless = "if ENDS.load(std::sync::atomic::Ordering::Relaxed) { continue }\n";
+        assert!(code.contains(accepted));
+        let code = code.replacen(accepted, &format!("{accepted}        {unless}"), 1);
+        dir.write("src/main.rs", &(code + LOGS));
     }
 }
 
@@ -1180,7 +1182,7 @@ fn a_service_that_writes_a_file_after_a_long_end_is_not_started_without_end() {
     }
     let dir = TempDir::new("layout-long-end");
     let port = free_port();
-    let main = r#"at_end(|| { pause(1500); log("app.log", "closes"); pause(200) });"#;
+    let main = r#"at_end(|| { pause(1700); log("app.log", "closes"); pause(200) });"#;
     let answer = logging(&dir, port, main);
     answer("one");
     let dev = Dev { dir: &dir, at: "." };
