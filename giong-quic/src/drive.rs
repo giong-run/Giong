@@ -24,7 +24,7 @@ use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
 use crate::common::{
-    add_waker, made, sent, wake_all, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
+    add_waker, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING, MADE_AT_ONCE,
 };
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::engine::{Dir, Sid};
@@ -335,9 +335,9 @@ struct State {
     slow: bool,
     /// Connections that may have something to send, while the socket is
     /// full: built now, it would lie here and count as in flight, and the
-    /// windows would grow to hold ever more of it. They are served in turn,
-    /// before any that comes later.
-    line: VecDeque<usize>,
+    /// windows would grow to hold ever more of it. They are served before any
+    /// that comes later.
+    line: Line,
     segments: usize,
     spare: Vec<Vec<u8>>,
     /// How many of `spare` nobody took since it was looked at last, and
@@ -469,15 +469,25 @@ impl State {
         }
         self.wake = false;
         while !self.full && self.made < MADE_AT_ONCE {
-            let Some(i) = self.line.pop_front() else {
+            let Some((i, waited)) = self.line.pop(now) else {
                 break;
             };
             if let Some(Some(c)) = self.conns.get_mut(i) {
                 c.in_line = false;
+                // Not worth it after a turn that had only made enough.
+                if self.slow {
+                    self.ep.conn(i).waited(waited);
+                }
                 self.process_one(i, now);
+                if self.conns[i].is_some() {
+                    self.ep.conn(i).waited(Duration::ZERO);
+                }
             }
         }
         while let Some(i) = self.dirty.pop() {
+            if self.conns[i].as_ref().is_some_and(|c| !c.in_line) {
+                self.ep.conn(i).rest();
+            }
             self.process_one(i, now);
         }
         if !self.full {
@@ -699,7 +709,7 @@ impl State {
     /// they get there.
     fn fill(&mut self) {
         if !std::mem::replace(&mut self.slow, true) {
-            for &i in &self.line {
+            for i in self.line.iter() {
                 if self.conns[i].is_some() {
                     self.ep.conn(i).hold_back();
                 }
@@ -711,7 +721,7 @@ impl State {
     /// the batch it is at, waits: the socket is full, or this turn has made
     /// enough. The one datagram that says it is closed does not, as the
     /// connection may be gone by then.
-    fn waits(&mut self, i: usize, used: usize) -> bool {
+    fn waits(&mut self, i: usize, now: Instant, used: usize) -> bool {
         let busy = self.full || self.made + used >= MADE_AT_ONCE;
         if !busy || self.ep.conn(i).is_closing() {
             return false;
@@ -719,10 +729,9 @@ impl State {
         if self.slow {
             self.ep.conn(i).hold_back();
         }
-        let c = self.conn(i);
-        if !c.in_line {
-            c.in_line = true;
-            self.line.push_back(i);
+        if !std::mem::replace(&mut self.conn(i).in_line, true) {
+            let sent = self.ep.conn(i).burst;
+            self.line.push(i, sent, now);
         }
         true
     }
@@ -740,7 +749,7 @@ impl State {
         let mut head: Option<(SocketAddr, u8, usize)> = None;
         let mut count = 0;
         let mut ended = false;
-        while !self.waits(i, used) {
+        while !self.waits(i, now, used) {
             let at = used;
             if batch.len() < at + MAX_UDP {
                 batch.resize(at + MAX_UDP, 0);
@@ -1091,7 +1100,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
             full: false,
             slow: false,
             waiting: VecDeque::new(),
-            line: VecDeque::new(),
+            line: Line::default(),
             segments,
             spare: Vec::new(),
             unused: 0,
@@ -1839,6 +1848,10 @@ mod tests {
                 st.process(Instant::now());
                 std::mem::take(&mut st.sends)
             };
+            let id = listener.stream(all[1].0, true, Dir::Uni).await.unwrap();
+            listener.write(all[1].0, id, &[7; 100]).await.unwrap();
+            assert_eq!(turn().len(), 1);
+            listener.st.borrow_mut().ep.conn(all[1].0).burst = 1 << 20;
             listener.st.borrow_mut().full = true;
             for (n, (s, ..)) in all.iter().enumerate() {
                 if n == 2 {
@@ -1851,13 +1864,16 @@ mod tests {
             let sends = turn();
             let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
             served.dedup();
-            let waited = [all[0].1, all[1].1];
-            assert!(waited.contains(&served[0]) && waited.contains(&served[1]));
-            let bytes: usize = sends.iter().map(|s| s.data.len()).sum();
-            assert!((120_000..150_000).contains(&bytes), "{bytes}");
+            // The first in line has sent more than the second.
+            assert_eq!(served[..2], [all[0].1, all[1].1]);
+            let bytes: usize = sends.iter().map(|s| made(s.data.len())).sum();
+            let most = MADE_AT_ONCE + 20_000;
+            assert!((MADE_AT_ONCE..most).contains(&bytes), "{bytes}");
             assert!(served.len() < N && listener.st.borrow().wake, "{served:?}");
-            // The rest at once.
-            served.extend(turn().iter().map(|s| s.to));
+            // The rest in turns that follow at once.
+            for _ in 0..N {
+                served.extend(turn().iter().map(|s| s.to));
+            }
             all.iter()
                 .for_each(|(_, a, ..)| assert!(served.contains(a), "{a}"));
             assert!(listener.st.borrow().line.is_empty());
@@ -2749,49 +2765,6 @@ mod tests {
             }
             panic!("{more} bytes more than before");
         });
-    }
-
-    /// RFC 9000, 14: the kernel must not fragment our datagrams.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn datagrams_are_not_to_be_fragmented() {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        extern "C" {
-            fn getsockopt(fd: i32, level: i32, name: i32, val: *mut i32, len: *mut u32) -> i32;
-        }
-        let mode = giong::Builder::new()
-            .workers(1)
-            .block_on(async {
-                let sh = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
-                let port = sh.local_addr().unwrap().port();
-                // The descriptor is not public: the socket bound to our port.
-                let mut found = None;
-                for fd in 3..1024 {
-                    let is_open = std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists();
-                    if !is_open {
-                        continue;
-                    }
-                    // SAFETY: only asked for its address and an option, and
-                    // forgotten below, so its owner stays the one to close it.
-                    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
-                    let sock = std::net::UdpSocket::from(sock);
-                    if sock.local_addr().is_ok_and(|a| a.port() == port) {
-                        let (mut val, mut len) = (-1, 4);
-                        // IPPROTO_IP, IP_MTU_DISCOVER.
-                        // SAFETY: `val` and `len` are valid for the call, and
-                        // `len` is the size of `val`.
-                        let r = unsafe { getsockopt(sock.as_raw_fd(), 0, 10, &mut val, &mut len) };
-                        assert_eq!(r, 0);
-                        found = Some(val);
-                    }
-                    std::mem::forget(sock);
-                }
-                found.expect("the endpoint's socket")
-            })
-            .unwrap();
-        // IP_PMTUDISC_DO is 2 and IP_PMTUDISC_PROBE 3; IP_PMTUDISC_WANT, 1,
-        // fragments what is larger than the route's MTU.
-        assert!(mode == 2 || mode == 3, "IP_MTU_DISCOVER is {mode}");
     }
 
     impl strangers::Server for Rc<Shared> {

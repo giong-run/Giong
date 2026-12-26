@@ -1,0 +1,3430 @@
+== version=this round=1
+bulk connect_ms=104.4
+bulk connect_ms=105.0
+bulk connect_ms=104.0
+mid connect_ms=136.7
+mid connect_ms=134.4
+mid ms=1139.5 ok=true
+server conn=4 bulk=false sent_bytes=1031420 sent_packets=721 lost_packets=0
+mid connect_ms=179.1
+mid ms=1095.7 ok=true
+server conn=5 bulk=false sent_bytes=1031410 sent_packets=721 lost_packets=0
+mid connect_ms=155.7
+mid ms=1087.9 ok=true
+server conn=6 bulk=false sent_bytes=1031414 sent_packets=720 lost_packets=0
+mid connect_ms=156.0
+mid ms=1095.4 ok=true
+server conn=7 bulk=false sent_bytes=1031475 sent_packets=721 lost_packets=0
+mid connect_ms=146.1
+mid ms=1158.0 ok=true
+server conn=8 bulk=false sent_bytes=1031424 sent_packets=721 lost_packets=0
+mid ms=1071.0 ok=true
+server conn=9 bulk=false sent_bytes=1031427 sent_packets=720 lost_packets=0
+bulk bytes=20724243 ms=12000.1
+bulk bytes=20615494 ms=12000.0
+bulk bytes=20647499 ms=12000.1
+server conn=1 bulk=true sent_bytes=21504280 sent_packets=14819 lost_packets=0
+server conn=2 bulk=true sent_bytes=21425872 sent_packets=14765 lost_packets=0
+server conn=3 bulk=true sent_bytes=21378618 sent_packets=14733 lost_packets=0
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=1096 max_ms=1158 max_connect_ms=179 lost_packets=0 downloads_mb=62.0
+== version=main round=1
+bulk connect_ms=103.8
+bulk connect_ms=103.6
+bulk connect_ms=104.1
+mid connect_ms=102.4
+mid ms=863.1 ok=true
+server conn=4 bulk=false sent_bytes=1116595 sent_packets=781 lost_packets=60
+mid connect_ms=102.8
+mid ms=818.6 ok=true
+server conn=5 bulk=false sent_bytes=1076484 sent_packets=753 lost_packets=33
+mid connect_ms=102.6
+mid ms=800.6 ok=true
+server conn=6 bulk=false sent_bytes=1034793 sent_packets=726 lost_packets=4
+mid connect_ms=102.7
+mid ms=773.5 ok=true
+server conn=7 bulk=false sent_bytes=1028993 sent_packets=721 lost_packets=0
+mid connect_ms=102.1
+mid ms=772.8 ok=true
+server conn=8 bulk=false sent_bytes=1028993 sent_packets=721 lost_packets=0
+mid connect_ms=102.5
+mid ms=774.1 ok=true
+server conn=9 bulk=false sent_bytes=1028995 sent_packets=721 lost_packets=0
+bulk bytes=13829349 ms=12000.1
+bulk bytes=10414848 ms=12000.1
+bulk bytes=13924998 ms=12000.1
+server conn=3 bulk=true sent_bytes=15011336 sent_packets=10421 lost_packets=439
+server conn=2 bulk=true sent_bytes=11315124 sent_packets=7856 lost_packets=386
+server conn=1 bulk=true sent_bytes=14910516 sent_packets=10353 lost_packets=438
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=787 max_ms=863 max_connect_ms=104 lost_packets=1360 downloads_mb=38.2
+== version=this round=1
+bulk connect_ms=103.7
+bulk connect_ms=104.1
+bulk connect_ms=103.9
+mid connect_ms=140.5
+mid connect_ms=161.5
+mid ms=1131.0 ok=true
+server conn=4 bulk=false sent_bytes=1028794 sent_packets=714 lost_packets=0
+mid connect_ms=138.3
+mid ms=1118.1 ok=true
+server conn=5 bulk=false sent_bytes=1028773 sent_packets=714 lost_packets=0
+mid connect_ms=137.0
+mid ms=1082.5 ok=true
+server conn=6 bulk=false sent_bytes=1028683 sent_packets=713 lost_packets=0
+mid connect_ms=136.2
+mid ms=1142.8 ok=true
+server conn=7 bulk=false sent_bytes=1028765 sent_packets=713 lost_packets=0
+mid connect_ms=157.1
+mid ms=1079.0 ok=true
+server conn=8 bulk=false sent_bytes=1028798 sent_packets=714 lost_packets=0
+mid ms=1069.1 ok=true
+server conn=9 bulk=false sent_bytes=1028709 sent_packets=713 lost_packets=0
+bulk bytes=20650608 ms=12000.1
+bulk bytes=20555700 ms=12000.1
+bulk bytes=20742527 ms=12000.1
+server conn=2 bulk=true sent_bytes=21488918 sent_packets=14803 lost_packets=0
+server conn=3 bulk=true sent_bytes=21523766 sent_packets=14827 lost_packets=0
+server conn=1 bulk=true sent_bytes=21332102 sent_packets=14695 lost_packets=0
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=1100 max_ms=1143 max_connect_ms=162 lost_packets=0 downloads_mb=61.9
+== version=main round=1
+bulk connect_ms=106.3
+bulk connect_ms=105.5
+bulk connect_ms=103.3
+bulk connect_ms=106.2
+bulk connect_ms=105.7
+bulk connect_ms=102.8
+bulk connect_ms=102.5
+bulk connect_ms=103.2
+bulk connect_ms=101.7
+bulk connect_ms=103.0
+bulk connect_ms=103.8
+bulk connect_ms=103.5
+bulk connect_ms=104.2
+bulk connect_ms=102.1
+bulk connect_ms=102.0
+bulk connect_ms=103.5
+bulk connect_ms=103.6
+bulk connect_ms=103.9
+bulk connect_ms=105.6
+bulk connect_ms=105.6
+mid connect_ms=133.9
+mid connect_ms=130.2
+mid connect_ms=1261.0
+mid connect_ms=131.3
+mid connect_ms=132.3
+mid ms=4922.1 ok=true
+mid connect_ms=125.6
+server conn=21 bulk=false sent_bytes=1057082 sent_packets=739 lost_packets=17
+mid ms=3102.6 ok=true
+server conn=22 bulk=false sent_bytes=1065357 sent_packets=744 lost_packets=23
+mid ms=1577.7 ok=true
+server conn=25 bulk=false sent_bytes=1085610 sent_packets=761 lost_packets=37
+bulk bytes=3187545 ms=12000.1
+bulk bytes=2472361 ms=12000.1
+bulk bytes=2638225 ms=12000.1
+bulk bytes=3579865 ms=12000.1
+bulk bytes=3465656 ms=12000.0
+bulk bytes=3837912 ms=12000.1
+bulk bytes=3238435 ms=12000.1
+bulk bytes=4256608 ms=12000.1
+bulk bytes=2404365 ms=12000.1
+bulk bytes=3125784 ms=12000.1
+bulk bytes=3863070 ms=12000.1
+bulk bytes=4349616 ms=12000.1
+bulk bytes=2122417 ms=12000.1
+bulk bytes=2516559 ms=12000.1
+bulk bytes=4818182 ms=12000.1
+bulk bytes=1964734 ms=12000.0
+bulk bytes=4045196 ms=12000.1
+bulk bytes=2223020 ms=12000.1
+bulk bytes=2427532 ms=12000.0
+bulk bytes=2158519 ms=12000.1
+server conn=4 bulk=true sent_bytes=3378847 sent_packets=2337 lost_packets=47
+server conn=5 bulk=true sent_bytes=2847691 sent_packets=1970 lost_packets=87
+server conn=2 bulk=true sent_bytes=2651048 sent_packets=1835 lost_packets=64
+server conn=1 bulk=true sent_bytes=3786631 sent_packets=2617 lost_packets=78
+server conn=3 bulk=true sent_bytes=3695257 sent_packets=2554 lost_packets=60
+server conn=9 bulk=true sent_bytes=3463604 sent_packets=2397 lost_packets=77
+server conn=7 bulk=true sent_bytes=4097192 sent_packets=2831 lost_packets=84
+server conn=8 bulk=true sent_bytes=4505814 sent_packets=3112 lost_packets=74
+server conn=6 bulk=true sent_bytes=2612468 sent_packets=1808 lost_packets=86
+server conn=14 bulk=true sent_bytes=2295997 sent_packets=1590 lost_packets=65
+server conn=12 bulk=true sent_bytes=4563651 sent_packets=3220 lost_packets=38
+server conn=11 bulk=true sent_bytes=4088389 sent_packets=2825 lost_packets=61
+server conn=13 bulk=true sent_bytes=3327979 sent_packets=2302 lost_packets=48
+server conn=15 bulk=true sent_bytes=5014054 sent_packets=3464 lost_packets=27
+server conn=10 bulk=true sent_bytes=2697219 sent_packets=1868 lost_packets=68
+server conn=20 bulk=true sent_bytes=4223225 sent_packets=2919 lost_packets=31
+server conn=19 bulk=true sent_bytes=2100567 sent_packets=1457 lost_packets=41
+server conn=18 bulk=true sent_bytes=2344400 sent_packets=1693 lost_packets=65
+server conn=17 bulk=true sent_bytes=2573963 sent_packets=1858 lost_packets=31
+server conn=16 bulk=true sent_bytes=2404687 sent_packets=1700 lost_packets=66
+mid ms=3586.3 ok=true
+server conn=26 bulk=false sent_bytes=1063996 sent_packets=744 lost_packets=22
+mid ms=6898.1 ok=true
+server conn=23 bulk=false sent_bytes=1045171 sent_packets=728 lost_packets=11
+mid ms=6372.4 ok=true
+server conn=24 bulk=false sent_bytes=1045087 sent_packets=728 lost_packets=11
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=4254 max_ms=6898 max_connect_ms=1261 lost_packets=1319 downloads_mb=62.7
+== version=this round=1
+bulk connect_ms=104.2
+bulk connect_ms=104.6
+bulk connect_ms=104.3
+bulk connect_ms=102.8
+bulk connect_ms=102.7
+bulk connect_ms=102.4
+bulk connect_ms=102.5
+bulk connect_ms=102.8
+bulk connect_ms=102.5
+bulk connect_ms=101.6
+bulk connect_ms=102.5
+bulk connect_ms=102.3
+bulk connect_ms=102.2
+bulk connect_ms=102.2
+bulk connect_ms=102.5
+bulk connect_ms=102.3
+bulk connect_ms=102.8
+bulk connect_ms=102.4
+bulk connect_ms=101.8
+bulk connect_ms=102.3
+mid connect_ms=138.6
+mid connect_ms=140.3
+mid ms=1079.1 ok=true
+server conn=21 bulk=false sent_bytes=1031468 sent_packets=721 lost_packets=0
+mid connect_ms=137.4
+mid ms=1093.9 ok=true
+server conn=22 bulk=false sent_bytes=1031480 sent_packets=721 lost_packets=0
+mid connect_ms=161.8
+mid ms=1142.2 ok=true
+server conn=23 bulk=false sent_bytes=1031425 sent_packets=720 lost_packets=0
+mid connect_ms=137.5
+mid ms=1111.1 ok=true
+server conn=24 bulk=false sent_bytes=1031444 sent_packets=721 lost_packets=0
+mid connect_ms=135.1
+mid ms=1111.3 ok=true
+server conn=25 bulk=false sent_bytes=1031406 sent_packets=720 lost_packets=0
+mid ms=1070.3 ok=true
+server conn=26 bulk=false sent_bytes=1031491 sent_packets=721 lost_packets=0
+bulk bytes=3209671 ms=12000.0
+bulk bytes=3188292 ms=12000.1
+bulk bytes=3114599 ms=12000.1
+bulk bytes=3344489 ms=12000.0
+bulk bytes=3076747 ms=12000.1
+bulk bytes=3273480 ms=12000.0
+bulk bytes=3085815 ms=12000.1
+bulk bytes=3157211 ms=12000.0
+bulk bytes=3212411 ms=12000.0
+bulk bytes=3218127 ms=12000.0
+bulk bytes=3123480 ms=12000.1
+bulk bytes=3101283 ms=12000.1
+bulk bytes=3099670 ms=12000.0
+bulk bytes=3129860 ms=12000.1
+bulk bytes=3094703 ms=12000.1
+bulk bytes=3229187 ms=12000.0
+bulk bytes=3257467 ms=12000.0
+bulk bytes=3186585 ms=12000.0
+bulk bytes=3038187 ms=12000.0
+bulk bytes=3243417 ms=12000.1
+server conn=5 bulk=true sent_bytes=3338627 sent_packets=2308 lost_packets=0
+server conn=3 bulk=true sent_bytes=3414067 sent_packets=2360 lost_packets=0
+server conn=4 bulk=true sent_bytes=3290742 sent_packets=2276 lost_packets=0
+server conn=1 bulk=true sent_bytes=3299967 sent_packets=2281 lost_packets=0
+server conn=2 bulk=true sent_bytes=3428589 sent_packets=2370 lost_packets=0
+server conn=6 bulk=true sent_bytes=3355987 sent_packets=2320 lost_packets=0
+server conn=8 bulk=true sent_bytes=3236987 sent_packets=2238 lost_packets=0
+server conn=7 bulk=true sent_bytes=3164067 sent_packets=2188 lost_packets=0
+server conn=10 bulk=true sent_bytes=3293697 sent_packets=2326 lost_packets=0
+server conn=12 bulk=true sent_bytes=3325081 sent_packets=2299 lost_packets=0
+server conn=11 bulk=true sent_bytes=3202599 sent_packets=2215 lost_packets=0
+server conn=9 bulk=true sent_bytes=3299297 sent_packets=2281 lost_packets=0
+server conn=15 bulk=true sent_bytes=3354247 sent_packets=2319 lost_packets=0
+server conn=13 bulk=true sent_bytes=3178281 sent_packets=2199 lost_packets=0
+server conn=16 bulk=true sent_bytes=3173227 sent_packets=2196 lost_packets=0
+server conn=14 bulk=true sent_bytes=3455889 sent_packets=2389 lost_packets=0
+server conn=17 bulk=true sent_bytes=3115427 sent_packets=2156 lost_packets=0
+server conn=20 bulk=true sent_bytes=3267127 sent_packets=2259 lost_packets=0
+server conn=19 bulk=true sent_bytes=3339649 sent_packets=2310 lost_packets=0
+server conn=18 bulk=true sent_bytes=3325207 sent_packets=2299 lost_packets=0
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=1102 max_ms=1142 max_connect_ms=162 lost_packets=0 downloads_mb=63.4
+== version=main round=1
+bulk connect_ms=103.0
+bulk connect_ms=102.1
+bulk connect_ms=102.6
+bulk connect_ms=103.3
+bulk connect_ms=102.8
+bulk connect_ms=101.9
+bulk connect_ms=101.9
+bulk connect_ms=102.1
+bulk connect_ms=102.7
+bulk connect_ms=101.7
+bulk connect_ms=102.2
+bulk connect_ms=102.1
+bulk connect_ms=101.2
+bulk connect_ms=101.9
+bulk connect_ms=102.5
+bulk connect_ms=102.2
+bulk connect_ms=101.8
+bulk connect_ms=101.5
+bulk connect_ms=102.5
+bulk connect_ms=102.6
+mid connect_ms=131.3
+mid connect_ms=118.4
+mid connect_ms=124.5
+mid ms=2872.8 ok=true
+server conn=21 bulk=false sent_bytes=1050097 sent_packets=734 lost_packets=15
+mid connect_ms=126.6
+mid ms=2781.6 ok=true
+server conn=22 bulk=false sent_bytes=1054433 sent_packets=737 lost_packets=18
+mid connect_ms=127.3
+mid connect_ms=128.4
+mid ms=1714.1 ok=true
+mid ms=2720.5 ok=true
+server conn=25 bulk=false sent_bytes=1073126 sent_packets=749 lost_packets=31
+server conn=24 bulk=false sent_bytes=1061598 sent_packets=741 lost_packets=23
+mid ms=1757.0 ok=true
+server conn=26 bulk=false sent_bytes=1050099 sent_packets=734 lost_packets=15
+mid ms=5795.3 ok=true
+bulk bytes=3078891 ms=12000.1
+bulk bytes=3419375 ms=12000.1
+bulk bytes=2638520 ms=12000.0
+bulk bytes=3349021 ms=12000.1
+bulk bytes=3052176 ms=12000.1
+bulk bytes=3879435 ms=12000.0
+bulk bytes=2504861 ms=12000.1
+bulk bytes=3146424 ms=12000.0
+bulk bytes=2841148 ms=12000.0
+bulk bytes=3273048 ms=12000.0
+bulk bytes=2628679 ms=12000.0
+bulk bytes=5021850 ms=12000.0
+bulk bytes=3308218 ms=12000.0
+bulk bytes=2261472 ms=12000.1
+bulk bytes=2555522 ms=12000.1
+bulk bytes=3047930 ms=12000.0
+bulk bytes=2779221 ms=12000.1
+bulk bytes=3230839 ms=12000.0
+bulk bytes=2559736 ms=12000.1
+bulk bytes=3097182 ms=12000.0
+server conn=23 bulk=false sent_bytes=1048687 sent_packets=734 lost_packets=14
+server conn=4 bulk=true sent_bytes=3275878 sent_packets=2278 lost_packets=59
+server conn=2 bulk=true sent_bytes=2804645 sent_packets=1950 lost_packets=49
+server conn=1 bulk=true sent_bytes=3638777 sent_packets=2530 lost_packets=67
+server conn=3 bulk=true sent_bytes=3552524 sent_packets=2469 lost_packets=61
+server conn=7 bulk=true sent_bytes=3254305 sent_packets=2264 lost_packets=56
+server conn=8 bulk=true sent_bytes=3334933 sent_packets=2318 lost_packets=65
+server conn=5 bulk=true sent_bytes=2695129 sent_packets=1874 lost_packets=65
+server conn=6 bulk=true sent_bytes=4090051 sent_packets=2843 lost_packets=54
+server conn=9 bulk=true sent_bytes=3046833 sent_packets=2121 lost_packets=62
+server conn=11 bulk=true sent_bytes=3476151 sent_packets=2416 lost_packets=60
+server conn=12 bulk=true sent_bytes=5251490 sent_packets=3649 lost_packets=43
+server conn=10 bulk=true sent_bytes=2829142 sent_packets=1967 lost_packets=70
+server conn=13 bulk=true sent_bytes=3543878 sent_packets=2463 lost_packets=62
+server conn=16 bulk=true sent_bytes=3239827 sent_packets=2252 lost_packets=57
+server conn=15 bulk=true sent_bytes=2764331 sent_packets=1923 lost_packets=78
+server conn=14 bulk=true sent_bytes=2437245 sent_packets=1697 lost_packets=62
+server conn=17 bulk=true sent_bytes=2970119 sent_packets=2065 lost_packets=62
+server conn=18 bulk=true sent_bytes=3412807 sent_packets=2374 lost_packets=45
+server conn=20 bulk=true sent_bytes=3291678 sent_packets=2288 lost_packets=45
+server conn=19 bulk=true sent_bytes=2700880 sent_packets=1878 lost_packets=23
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=2751 max_ms=5795 max_connect_ms=131 lost_packets=1261 downloads_mb=61.7
+== version=this round=1
+bulk connect_ms=103.9
+bulk connect_ms=103.2
+bulk connect_ms=103.0
+bulk connect_ms=102.5
+bulk connect_ms=102.8
+bulk connect_ms=102.0
+bulk connect_ms=102.0
+bulk connect_ms=101.8
+bulk connect_ms=102.2
+bulk connect_ms=102.4
+bulk connect_ms=101.8
+bulk connect_ms=101.8
+bulk connect_ms=101.7
+bulk connect_ms=102.2
+bulk connect_ms=103.0
+bulk connect_ms=102.1
+bulk connect_ms=102.8
+bulk connect_ms=102.0
+bulk connect_ms=102.4
+bulk connect_ms=102.0
+mid connect_ms=128.0
+mid connect_ms=127.9
+mid ms=1104.3 ok=true
+server conn=21 bulk=false sent_bytes=1028696 sent_packets=713 lost_packets=0
+mid connect_ms=125.8
+mid ms=1032.4 ok=true
+server conn=22 bulk=false sent_bytes=1028757 sent_packets=713 lost_packets=0
+mid connect_ms=146.9
+mid ms=1120.3 ok=true
+server conn=23 bulk=false sent_bytes=1028700 sent_packets=713 lost_packets=0
+mid connect_ms=146.2
+mid ms=1095.6 ok=true
+server conn=24 bulk=false sent_bytes=1028688 sent_packets=713 lost_packets=0
+mid connect_ms=144.8
+mid ms=1124.2 ok=true
+server conn=25 bulk=false sent_bytes=1028710 sent_packets=713 lost_packets=0
+mid ms=1155.3 ok=true
+server conn=26 bulk=false sent_bytes=1028697 sent_packets=713 lost_packets=0
+bulk bytes=3203746 ms=12000.1
+bulk bytes=3207982 ms=12000.1
+bulk bytes=3293077 ms=12000.1
+bulk bytes=3196651 ms=12000.1
+bulk bytes=3254763 ms=12000.1
+bulk bytes=2944241 ms=12000.1
+bulk bytes=3285966 ms=12000.1
+bulk bytes=3156980 ms=12000.1
+bulk bytes=3385219 ms=12000.0
+bulk bytes=3111526 ms=12000.1
+bulk bytes=3118664 ms=12000.1
+bulk bytes=3156970 ms=12000.1
+bulk bytes=3054860 ms=12000.1
+bulk bytes=3172566 ms=12000.1
+bulk bytes=3162641 ms=12000.1
+bulk bytes=3225027 ms=12000.1
+bulk bytes=3084656 ms=12000.1
+bulk bytes=3105898 ms=12000.1
+bulk bytes=3057698 ms=12000.0
+bulk bytes=3260462 ms=12000.1
+server conn=2 bulk=true sent_bytes=3285194 sent_packets=2266 lost_packets=0
+server conn=3 bulk=true sent_bytes=3376670 sent_packets=2329 lost_packets=0
+server conn=1 bulk=true sent_bytes=3289550 sent_packets=2269 lost_packets=0
+server conn=4 bulk=true sent_bytes=3277934 sent_packets=2261 lost_packets=0
+server conn=5 bulk=true sent_bytes=3469598 sent_packets=2393 lost_packets=0
+server conn=7 bulk=true sent_bytes=3151610 sent_packets=2174 lost_packets=0
+server conn=6 bulk=true sent_bytes=3369410 sent_packets=2324 lost_packets=0
+server conn=8 bulk=true sent_bytes=3516062 sent_packets=2425 lost_packets=0
+server conn=9 bulk=true sent_bytes=3237278 sent_packets=2233 lost_packets=0
+server conn=11 bulk=true sent_bytes=3198074 sent_packets=2206 lost_packets=0
+server conn=10 bulk=true sent_bytes=3190814 sent_packets=2201 lost_packets=0
+server conn=12 bulk=true sent_bytes=3264866 sent_packets=2252 lost_packets=0
+server conn=13 bulk=true sent_bytes=3237278 sent_packets=2233 lost_packets=0
+server conn=14 bulk=true sent_bytes=3385408 sent_packets=2336 lost_packets=0
+server conn=17 bulk=true sent_bytes=3163274 sent_packets=2183 lost_packets=0
+server conn=16 bulk=true sent_bytes=3306974 sent_packets=2281 lost_packets=0
+server conn=15 bulk=true sent_bytes=3375218 sent_packets=2328 lost_packets=0
+server conn=18 bulk=true sent_bytes=3317138 sent_packets=2288 lost_packets=0
+server conn=19 bulk=true sent_bytes=3253250 sent_packets=2244 lost_packets=0
+server conn=20 bulk=true sent_bytes=3343274 sent_packets=2306 lost_packets=0
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=1112 max_ms=1155 max_connect_ms=147 lost_packets=0 downloads_mb=63.4
+== version=main round=1
+bulk connect_ms=3.0
+bulk connect_ms=4.2
+bulk connect_ms=2.0
+bulk connect_ms=4.7
+bulk connect_ms=2.7
+bulk connect_ms=4.1
+bulk connect_ms=5.8
+bulk connect_ms=12.2
+bulk connect_ms=19.5
+bulk connect_ms=17.2
+bulk connect_ms=18.7
+bulk connect_ms=19.2
+bulk connect_ms=24.8
+bulk connect_ms=28.1
+bulk connect_ms=27.8
+bulk connect_ms=27.9
+bulk connect_ms=1221.7
+small connect_ms=1067.4
+small ms=31.3 ok=true
+small ms=32.9 ok=true
+small ms=30.5 ok=true
+small ms=31.6 ok=true
+small ms=344.5 ok=true
+bulk connect_ms=5060.4
+small ms=30.8 ok=true
+bulk connect_ms=5138.3
+small ms=673.2 ok=true
+small ms=32.4 ok=true
+small ms=31.2 ok=true
+bulk connect_ms=6214.9
+small ms=31.2 ok=true
+small ms=30.9 ok=true
+small ms=949.1 ok=true
+small ms=921.0 ok=true
+small ms=213.8 ok=true
+bulk bytes=4977788 ms=12000.1
+server conn=3 bulk=true sent_bytes=5281692 sent_packets=3643 lost_packets=116
+bulk bytes=5140598 ms=12000.0
+server conn=1 bulk=true sent_bytes=5489279 sent_packets=3786 lost_packets=145
+bulk bytes=5004980 ms=12000.0
+server conn=4 bulk=true sent_bytes=5319799 sent_packets=3753 lost_packets=123
+bulk bytes=5078370 ms=12000.0
+server conn=2 bulk=true sent_bytes=5379312 sent_packets=3717 lost_packets=102
+bulk bytes=4630692 ms=12000.1
+server conn=5 bulk=true sent_bytes=4924064 sent_packets=3550 lost_packets=116
+bulk bytes=2457489 ms=12000.1
+server conn=6 bulk=true sent_bytes=2723629 sent_packets=1974 lost_packets=134
+bulk bytes=4361909 ms=12000.1
+server conn=7 bulk=true sent_bytes=4648708 sent_packets=3433 lost_packets=111
+bulk bytes=4763935 ms=12000.2
+server conn=8 bulk=true sent_bytes=5016125 sent_packets=3470 lost_packets=83
+bulk bytes=4058800 ms=12000.0
+server conn=9 bulk=true sent_bytes=4316934 sent_packets=3428 lost_packets=101
+bulk bytes=3720160 ms=12000.1
+server conn=10 bulk=true sent_bytes=4031029 sent_packets=2921 lost_packets=136
+bulk bytes=4193139 ms=12000.0
+server conn=12 bulk=true sent_bytes=4473129 sent_packets=3378 lost_packets=114
+bulk bytes=4633966 ms=12000.1
+server conn=11 bulk=true sent_bytes=4885710 sent_packets=3523 lost_packets=86
+bulk bytes=4113559 ms=12000.1
+server conn=13 bulk=true sent_bytes=4396223 sent_packets=3327 lost_packets=120
+bulk bytes=3921518 ms=12000.1
+server conn=14 bulk=true sent_bytes=4185449 sent_packets=3328 lost_packets=107
+bulk bytes=1226252 ms=12000.1
+server conn=15 bulk=true sent_bytes=1377642 sent_packets=1102 lost_packets=79
+bulk bytes=4366952 ms=12000.2
+server conn=16 bulk=true sent_bytes=4628642 sent_packets=3506 lost_packets=93
+bulk bytes=100054 ms=12000.1
+server conn=20 bulk=true sent_bytes=237062 sent_packets=201 lost_packets=90
+bulk bytes=1973149 ms=12000.1
+server conn=21 bulk=true sent_bytes=2128743 sent_packets=1513 lost_packets=62
+bulk bytes=1366682 ms=12000.0
+server conn=19 bulk=true sent_bytes=1512716 sent_packets=1105 lost_packets=72
+bulk bytes=834089 ms=12000.1
+server conn=17 bulk=true sent_bytes=981116 sent_packets=820 lost_packets=85
+small ms=3288.4 ok=true
+server conn=18 bulk=false sent_bytes=20727 sent_packets=108 lost_packets=52
+run scenario=small engine=quinn small=15 failed=0 median_ms=32 max_ms=3288 max_connect_ms=6215 lost_packets=2127 downloads_mb=70.9
+== version=this round=1
+bulk connect_ms=2.0
+bulk connect_ms=2.3
+bulk connect_ms=3.5
+bulk connect_ms=4.5
+bulk connect_ms=2.8
+bulk connect_ms=4.6
+bulk connect_ms=9.2
+bulk connect_ms=9.9
+bulk connect_ms=13.7
+bulk connect_ms=16.4
+bulk connect_ms=16.8
+bulk connect_ms=23.2
+bulk connect_ms=23.5
+bulk connect_ms=24.3
+bulk connect_ms=25.1
+bulk connect_ms=28.4
+bulk connect_ms=34.5
+bulk connect_ms=32.4
+bulk connect_ms=36.0
+bulk connect_ms=34.4
+small connect_ms=49.2
+small ms=45.2 ok=true
+small ms=58.6 ok=true
+small ms=42.3 ok=true
+small ms=40.4 ok=true
+small ms=41.0 ok=true
+small ms=40.5 ok=true
+small ms=39.9 ok=true
+small ms=40.9 ok=true
+small ms=40.6 ok=true
+small ms=40.4 ok=true
+small ms=40.5 ok=true
+small ms=40.4 ok=true
+small ms=40.4 ok=true
+small ms=40.5 ok=true
+small ms=40.9 ok=true
+small ms=40.4 ok=true
+small ms=40.0 ok=true
+small ms=40.9 ok=true
+small ms=40.4 ok=true
+small ms=40.3 ok=true
+small ms=40.5 ok=true
+small ms=40.4 ok=true
+small ms=40.5 ok=true
+small ms=40.4 ok=true
+small ms=41.0 ok=true
+small ms=40.4 ok=true
+small ms=37.5 ok=true
+small ms=41.1 ok=true
+small ms=40.4 ok=true
+small ms=40.4 ok=true
+small ms=40.4 ok=true
+small ms=40.5 ok=true
+small ms=40.3 ok=true
+small ms=40.5 ok=true
+small ms=41.0 ok=true
+small ms=40.5 ok=true
+small ms=39.9 ok=true
+small ms=41.0 ok=true
+small ms=40.5 ok=true
+small ms=40.6 ok=true
+small ms=40.4 ok=true
+small ms=40.5 ok=true
+small ms=40.4 ok=true
+small ms=40.6 ok=true
+small ms=40.9 ok=true
+small ms=40.5 ok=true
+small ms=40.2 ok=true
+small ms=40.9 ok=true
+small ms=40.5 ok=true
+small ms=40.4 ok=true
+small ms=40.6 ok=true
+small ms=40.3 ok=true
+small ms=38.0 ok=true
+small ms=40.5 ok=true
+small ms=40.9 ok=true
+small ms=40.6 ok=true
+small ms=39.8 ok=true
+server conn=21 bulk=false sent_bytes=16483 sent_packets=72 lost_packets=0
+bulk bytes=3528215 ms=12000.1
+server conn=1 bulk=true sent_bytes=3616418 sent_packets=2497 lost_packets=0
+bulk bytes=3731269 ms=12000.1
+server conn=3 bulk=true sent_bytes=3824079 sent_packets=2641 lost_packets=0
+bulk bytes=3802181 ms=12000.1
+server conn=4 bulk=true sent_bytes=3896679 sent_packets=2691 lost_packets=0
+bulk bytes=3734591 ms=12000.1
+server conn=2 bulk=true sent_bytes=3828104 sent_packets=2704 lost_packets=0
+bulk bytes=3588610 ms=12000.1
+server conn=5 bulk=true sent_bytes=3678183 sent_packets=2540 lost_packets=0
+bulk bytes=3592330 ms=12000.1
+server conn=7 bulk=true sent_bytes=3682059 sent_packets=2545 lost_packets=0
+bulk bytes=3434237 ms=12000.0
+server conn=8 bulk=true sent_bytes=3520419 sent_packets=2435 lost_packets=0
+bulk bytes=3628735 ms=12000.1
+server conn=6 bulk=true sent_bytes=3719403 sent_packets=2572 lost_packets=0
+bulk bytes=3600057 ms=12000.1
+server conn=9 bulk=true sent_bytes=3690030 sent_packets=2550 lost_packets=0
+bulk bytes=3528097 ms=12000.1
+server conn=10 bulk=true sent_bytes=3616470 sent_packets=2500 lost_packets=0
+bulk bytes=3497484 ms=12000.0
+server conn=11 bulk=true sent_bytes=3585240 sent_packets=2480 lost_packets=0
+bulk bytes=3442059 ms=12000.1
+server conn=12 bulk=true sent_bytes=3528390 sent_packets=2440 lost_packets=0
+bulk bytes=3541351 ms=12000.1
+server conn=15 bulk=true sent_bytes=3630060 sent_packets=2510 lost_packets=0
+bulk bytes=3441912 ms=12000.1
+server conn=14 bulk=true sent_bytes=3528390 sent_packets=2440 lost_packets=0
+bulk bytes=3443977 ms=12000.1
+server conn=13 bulk=true sent_bytes=3530310 sent_packets=2440 lost_packets=0
+bulk bytes=3613251 ms=12000.1
+server conn=17 bulk=true sent_bytes=3703590 sent_packets=2560 lost_packets=0
+bulk bytes=3562076 ms=12000.1
+server conn=16 bulk=true sent_bytes=3651578 sent_packets=2579 lost_packets=0
+bulk bytes=3472347 ms=12000.0
+server conn=18 bulk=true sent_bytes=3617430 sent_packets=2500 lost_packets=0
+bulk bytes=3505957 ms=12000.1
+server conn=19 bulk=true sent_bytes=3594209 sent_packets=2540 lost_packets=0
+bulk bytes=3485489 ms=12000.1
+server conn=20 bulk=true sent_bytes=3718110 sent_packets=2570 lost_packets=0
+run scenario=small engine=quinn small=57 failed=0 median_ms=40 max_ms=59 max_connect_ms=49 lost_packets=0 downloads_mb=71.2
+== version=main round=1
+bulk connect_ms=2.5
+bulk connect_ms=2.1
+bulk connect_ms=2.8
+bulk connect_ms=6.7
+bulk connect_ms=10.6
+bulk connect_ms=6.3
+bulk connect_ms=12.1
+bulk connect_ms=12.5
+bulk connect_ms=13.8
+bulk connect_ms=19.9
+bulk connect_ms=16.2
+bulk connect_ms=16.1
+bulk connect_ms=16.7
+bulk connect_ms=21.9
+bulk connect_ms=25.9
+bulk connect_ms=28.1
+bulk connect_ms=28.1
+bulk connect_ms=1121.1
+bulk connect_ms=1121.5
+bulk connect_ms=3059.0
+small connect_ms=1120.4
+small ms=130.2 ok=true
+small ms=30.9 ok=true
+small ms=30.6 ok=true
+small ms=29.9 ok=true
+small ms=91.2 ok=true
+small ms=90.3 ok=true
+small ms=30.7 ok=true
+small ms=90.5 ok=true
+small ms=31.3 ok=true
+small ms=30.2 ok=true
+small ms=205.7 ok=true
+small ms=88.2 ok=true
+small ms=29.1 ok=true
+small ms=30.1 ok=true
+small ms=29.5 ok=true
+small ms=30.0 ok=true
+small ms=199.9 ok=true
+small ms=29.8 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.7 ok=true
+small ms=29.5 ok=true
+small ms=201.7 ok=true
+small ms=30.4 ok=true
+small ms=201.3 ok=true
+small ms=88.4 ok=true
+small ms=30.5 ok=true
+small ms=30.9 ok=true
+small ms=89.1 ok=true
+small ms=30.8 ok=true
+small ms=89.0 ok=true
+small ms=87.2 ok=true
+small ms=86.7 ok=true
+small ms=199.1 ok=true
+small ms=30.7 ok=true
+small ms=85.6 ok=true
+small ms=30.1 ok=true
+small ms=86.8 ok=true
+small ms=29.8 ok=true
+small ms=30.3 ok=true
+small ms=30.0 ok=true
+server conn=21 bulk=false sent_bytes=29381 sent_packets=127 lost_packets=33
+bulk bytes=5135675 ms=12000.1
+server conn=1 bulk=true sent_bytes=5531240 sent_packets=3848 lost_packets=176
+bulk bytes=2996641 ms=12000.1
+server conn=3 bulk=true sent_bytes=3347327 sent_packets=2326 lost_packets=183
+bulk bytes=4199554 ms=12000.0
+server conn=2 bulk=true sent_bytes=4520400 sent_packets=3143 lost_packets=145
+bulk bytes=4702334 ms=12000.1
+server conn=4 bulk=true sent_bytes=4969156 sent_packets=3456 lost_packets=96
+bulk bytes=3818844 ms=12000.0
+server conn=5 bulk=true sent_bytes=4129327 sent_packets=2880 lost_packets=144
+bulk bytes=3220574 ms=12000.1
+server conn=10 bulk=true sent_bytes=3489331 sent_packets=2431 lost_packets=125
+bulk bytes=4085789 ms=12000.0
+server conn=9 bulk=true sent_bytes=4348258 sent_packets=3058 lost_packets=103
+bulk bytes=3451927 ms=12000.1
+server conn=7 bulk=true sent_bytes=3723843 sent_packets=2620 lost_packets=114
+bulk bytes=3919689 ms=12000.1
+server conn=8 bulk=true sent_bytes=4200572 sent_packets=2953 lost_packets=111
+bulk bytes=3907431 ms=12000.1
+server conn=6 bulk=true sent_bytes=4196824 sent_packets=2921 lost_packets=119
+bulk bytes=3480890 ms=12000.1
+server conn=11 bulk=true sent_bytes=3756545 sent_packets=2647 lost_packets=119
+bulk bytes=2470101 ms=12000.1
+server conn=12 bulk=true sent_bytes=2726845 sent_packets=1928 lost_packets=130
+bulk bytes=2808312 ms=12000.1
+server conn=13 bulk=true sent_bytes=3096352 sent_packets=2180 lost_packets=138
+bulk bytes=2694303 ms=12000.1
+server conn=14 bulk=true sent_bytes=2969234 sent_packets=2090 lost_packets=134
+bulk bytes=3492403 ms=12000.1
+server conn=15 bulk=true sent_bytes=3762176 sent_packets=2647 lost_packets=115
+bulk bytes=2866037 ms=12000.0
+server conn=18 bulk=true sent_bytes=3125804 sent_packets=2201 lost_packets=119
+bulk bytes=4136398 ms=12000.1
+server conn=16 bulk=true sent_bytes=4412618 sent_packets=3110 lost_packets=108
+bulk bytes=4734844 ms=12000.0
+server conn=17 bulk=true sent_bytes=5005461 sent_packets=3516 lost_packets=88
+bulk bytes=2362202 ms=12000.0
+server conn=19 bulk=true sent_bytes=2615120 sent_packets=1844 lost_packets=129
+bulk bytes=2475528 ms=12000.1
+server conn=20 bulk=true sent_bytes=2683320 sent_packets=1876 lost_packets=97
+run scenario=small engine=native small=41 failed=0 median_ms=31 max_ms=206 max_connect_ms=3059 lost_packets=2526 downloads_mb=71.0
+== version=this round=1
+bulk connect_ms=5.0
+bulk connect_ms=3.6
+bulk connect_ms=4.8
+bulk connect_ms=2.5
+bulk connect_ms=2.7
+bulk connect_ms=4.2
+bulk connect_ms=9.2
+bulk connect_ms=12.7
+bulk connect_ms=13.8
+bulk connect_ms=14.1
+bulk connect_ms=16.0
+bulk connect_ms=16.2
+bulk connect_ms=24.4
+bulk connect_ms=24.3
+bulk connect_ms=24.5
+bulk connect_ms=27.5
+bulk connect_ms=27.9
+bulk connect_ms=30.4
+bulk connect_ms=30.3
+bulk connect_ms=30.2
+small connect_ms=31.6
+small ms=20.9 ok=true
+small ms=51.2 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=29.8 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=29.5 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.2 ok=true
+small ms=29.8 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=51.3 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.4 ok=true
+small ms=30.1 ok=true
+small ms=29.4 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=51.2 ok=true
+small ms=30.0 ok=true
+small ms=29.8 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.8 ok=true
+small ms=30.0 ok=true
+small ms=29.6 ok=true
+server conn=21 bulk=false sent_bytes=13030 sent_packets=72 lost_packets=0
+bulk bytes=3529744 ms=12000.1
+server conn=6 bulk=true sent_bytes=3619159 sent_packets=2496 lost_packets=0
+bulk bytes=3542482 ms=12000.1
+server conn=4 bulk=true sent_bytes=3632225 sent_packets=2505 lost_packets=0
+bulk bytes=3536822 ms=12000.0
+server conn=5 bulk=true sent_bytes=3626417 sent_packets=2501 lost_packets=0
+bulk bytes=3576552 ms=12000.1
+server conn=1 bulk=true sent_bytes=3667073 sent_packets=2529 lost_packets=0
+bulk bytes=3531167 ms=12000.0
+server conn=2 bulk=true sent_bytes=3620609 sent_packets=2497 lost_packets=0
+bulk bytes=3660197 ms=12000.1
+server conn=3 bulk=true sent_bytes=3752741 sent_packets=2588 lost_packets=0
+bulk bytes=3547813 ms=12000.1
+server conn=13 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+bulk bytes=3585030 ms=12000.1
+server conn=7 bulk=true sent_bytes=3675785 sent_packets=2535 lost_packets=0
+bulk bytes=3635712 ms=12000.1
+server conn=8 bulk=true sent_bytes=3727668 sent_packets=2570 lost_packets=0
+bulk bytes=3543553 ms=12000.1
+bulk bytes=3569074 ms=12000.1
+server conn=10 bulk=true sent_bytes=3659424 sent_packets=2523 lost_packets=0
+server conn=9 bulk=true sent_bytes=3633288 sent_packets=2505 lost_packets=0
+bulk bytes=3630046 ms=12000.1
+server conn=11 bulk=true sent_bytes=3721860 sent_packets=2566 lost_packets=0
+bulk bytes=3544969 ms=12000.1
+server conn=12 bulk=true sent_bytes=3634740 sent_packets=2506 lost_packets=0
+bulk bytes=3630038 ms=12000.1
+server conn=14 bulk=true sent_bytes=3721860 sent_packets=2566 lost_packets=0
+bulk bytes=3547811 ms=12000.2
+server conn=15 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+bulk bytes=3539322 ms=12000.1
+server conn=17 bulk=true sent_bytes=3628932 sent_packets=2502 lost_packets=0
+bulk bytes=3503882 ms=12000.0
+server conn=16 bulk=true sent_bytes=3724764 sent_packets=2568 lost_packets=0
+bulk bytes=3516470 ms=12000.1
+server conn=18 bulk=true sent_bytes=3605508 sent_packets=2485 lost_packets=0
+bulk bytes=3481178 ms=12000.1
+server conn=19 bulk=true sent_bytes=3628932 sent_packets=2502 lost_packets=0
+bulk bytes=3506726 ms=12000.1
+server conn=20 bulk=true sent_bytes=3727668 sent_packets=2570 lost_packets=0
+run scenario=small engine=native small=61 failed=0 median_ms=30 max_ms=51 max_connect_ms=32 lost_packets=0 downloads_mb=71.2
+== version=main round=1
+bulk connect_ms=103.8
+bulk connect_ms=104.7
+bulk connect_ms=104.2
+mid connect_ms=102.6
+mid ms=868.6 ok=true
+server conn=4 bulk=false sent_bytes=1086790 sent_packets=763 lost_packets=38
+mid connect_ms=102.4
+mid ms=815.4 ok=true
+server conn=5 bulk=false sent_bytes=1060580 sent_packets=743 lost_packets=20
+mid connect_ms=102.7
+mid ms=813.7 ok=true
+server conn=6 bulk=false sent_bytes=1040330 sent_packets=731 lost_packets=6
+mid connect_ms=102.4
+mid ms=793.8 ok=true
+server conn=7 bulk=false sent_bytes=1031583 sent_packets=724 lost_packets=0
+mid connect_ms=102.8
+mid ms=796.6 ok=true
+server conn=8 bulk=false sent_bytes=1031554 sent_packets=723 lost_packets=0
+mid connect_ms=102.5
+mid ms=813.9 ok=true
+server conn=9 bulk=false sent_bytes=1046077 sent_packets=733 lost_packets=10
+bulk bytes=9905516 ms=12000.1
+bulk bytes=11787997 ms=12000.0
+bulk bytes=16437927 ms=12000.0
+server conn=1 bulk=true sent_bytes=12723903 sent_packets=8772 lost_packets=380
+server conn=2 bulk=true sent_bytes=10925001 sent_packets=7533 lost_packets=482
+server conn=3 bulk=true sent_bytes=17517050 sent_packets=12073 lost_packets=370
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=814 max_ms=869 max_connect_ms=105 lost_packets=1306 downloads_mb=38.1
+== version=this round=2
+bulk connect_ms=103.5
+bulk connect_ms=104.0
+bulk connect_ms=103.0
+bulk connect_ms=103.9
+bulk connect_ms=102.3
+bulk connect_ms=102.5
+bulk connect_ms=102.2
+bulk connect_ms=101.8
+bulk connect_ms=102.0
+bulk connect_ms=101.8
+bulk connect_ms=101.7
+bulk connect_ms=101.7
+bulk connect_ms=101.8
+bulk connect_ms=102.2
+bulk connect_ms=102.3
+bulk connect_ms=102.4
+bulk connect_ms=102.1
+bulk connect_ms=102.6
+bulk connect_ms=102.6
+bulk connect_ms=104.7
+mid connect_ms=145.5
+mid connect_ms=123.0
+mid ms=1073.0 ok=true
+server conn=21 bulk=false sent_bytes=1031517 sent_packets=722 lost_packets=0
+mid connect_ms=166.1
+mid ms=1091.7 ok=true
+server conn=22 bulk=false sent_bytes=1031364 sent_packets=719 lost_packets=0
+mid connect_ms=145.5
+mid ms=1107.0 ok=true
+server conn=23 bulk=false sent_bytes=1031482 sent_packets=722 lost_packets=0
+mid connect_ms=138.9
+mid ms=1114.1 ok=true
+server conn=24 bulk=false sent_bytes=1031417 sent_packets=721 lost_packets=0
+mid connect_ms=156.4
+mid ms=1069.0 ok=true
+server conn=25 bulk=false sent_bytes=1031502 sent_packets=722 lost_packets=0
+mid ms=1040.0 ok=true
+server conn=26 bulk=false sent_bytes=1031507 sent_packets=722 lost_packets=0
+bulk bytes=3244000 ms=12000.1
+bulk bytes=3073682 ms=12000.1
+bulk bytes=3227799 ms=12000.1
+bulk bytes=3210810 ms=12000.1
+bulk bytes=3201175 ms=12000.1
+bulk bytes=3202484 ms=12000.1
+bulk bytes=2982531 ms=12000.1
+bulk bytes=3109395 ms=12000.1
+bulk bytes=3356600 ms=12000.1
+bulk bytes=3129407 ms=12000.1
+bulk bytes=3237097 ms=12000.1
+bulk bytes=3171528 ms=12000.1
+bulk bytes=3243061 ms=12000.1
+bulk bytes=3242048 ms=12000.2
+bulk bytes=2972064 ms=12000.1
+bulk bytes=3044598 ms=12000.1
+bulk bytes=3319831 ms=12000.1
+bulk bytes=3229175 ms=12000.1
+bulk bytes=3156256 ms=12000.1
+bulk bytes=3015441 ms=12000.1
+server conn=6 bulk=true sent_bytes=3309267 sent_packets=2288 lost_packets=0
+server conn=2 bulk=true sent_bytes=3151604 sent_packets=2180 lost_packets=0
+server conn=3 bulk=true sent_bytes=3325844 sent_packets=2300 lost_packets=0
+server conn=1 bulk=true sent_bytes=3291907 sent_packets=2276 lost_packets=0
+server conn=4 bulk=true sent_bytes=3283387 sent_packets=2270 lost_packets=0
+server conn=5 bulk=true sent_bytes=3427167 sent_packets=2369 lost_packets=0
+server conn=8 bulk=true sent_bytes=3145577 sent_packets=2175 lost_packets=0
+server conn=7 bulk=true sent_bytes=3333363 sent_packets=2304 lost_packets=0
+server conn=9 bulk=true sent_bytes=3440989 sent_packets=2379 lost_packets=0
+server conn=12 bulk=true sent_bytes=3251647 sent_packets=2249 lost_packets=0
+server conn=10 bulk=true sent_bytes=3463947 sent_packets=2394 lost_packets=0
+server conn=11 bulk=true sent_bytes=3208669 sent_packets=2219 lost_packets=0
+server conn=13 bulk=true sent_bytes=3324887 sent_packets=2299 lost_packets=0
+server conn=16 bulk=true sent_bytes=3548553 sent_packets=2452 lost_packets=0
+server conn=19 bulk=true sent_bytes=3267127 sent_packets=2259 lost_packets=0
+server conn=15 bulk=true sent_bytes=3047727 sent_packets=2109 lost_packets=0
+server conn=14 bulk=true sent_bytes=3469001 sent_packets=2399 lost_packets=0
+server conn=18 bulk=true sent_bytes=3310735 sent_packets=2290 lost_packets=0
+server conn=17 bulk=true sent_bytes=3236167 sent_packets=2239 lost_packets=0
+server conn=20 bulk=true sent_bytes=3092121 sent_packets=2139 lost_packets=0
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=1082 max_ms=1114 max_connect_ms=166 lost_packets=0 downloads_mb=63.4
+== version=main round=2
+bulk connect_ms=105.8
+bulk connect_ms=105.3
+bulk connect_ms=104.8
+bulk connect_ms=106.8
+bulk connect_ms=103.7
+bulk connect_ms=103.3
+bulk connect_ms=103.2
+bulk connect_ms=102.3
+bulk connect_ms=102.4
+bulk connect_ms=102.2
+bulk connect_ms=102.2
+bulk connect_ms=102.6
+bulk connect_ms=102.2
+bulk connect_ms=102.4
+bulk connect_ms=102.2
+bulk connect_ms=101.8
+bulk connect_ms=102.0
+bulk connect_ms=103.3
+bulk connect_ms=102.2
+bulk connect_ms=102.5
+mid connect_ms=129.6
+mid connect_ms=130.2
+mid connect_ms=123.3
+mid ms=1305.6 ok=true
+server conn=22 bulk=false sent_bytes=1035483 sent_packets=727 lost_packets=2
+mid connect_ms=130.5
+mid connect_ms=119.5
+mid ms=1053.7 ok=true
+server conn=24 bulk=false sent_bytes=1150729 sent_packets=807 lost_packets=82
+mid ms=4879.0 ok=true
+mid ms=946.6 ok=true
+server conn=21 bulk=false sent_bytes=1046851 sent_packets=729 lost_packets=11
+mid connect_ms=120.5
+server conn=25 bulk=false sent_bytes=1200146 sent_packets=843 lost_packets=116
+mid ms=908.2 ok=true
+server conn=26 bulk=false sent_bytes=1163715 sent_packets=815 lost_packets=91
+mid ms=5622.7 ok=true
+server conn=23 bulk=false sent_bytes=1046858 sent_packets=729 lost_packets=11
+bulk bytes=3659931 ms=12000.1
+bulk bytes=4370243 ms=12000.7
+bulk bytes=2480596 ms=12000.0
+bulk bytes=3847664 ms=12000.1
+bulk bytes=2992224 ms=12000.1
+bulk bytes=2249523 ms=12000.1
+bulk bytes=2142782 ms=12000.1
+bulk bytes=3472261 ms=12000.1
+bulk bytes=2990308 ms=12000.0
+bulk bytes=2939678 ms=12000.1
+bulk bytes=2175353 ms=12000.0
+bulk bytes=3053185 ms=12000.1
+bulk bytes=2740134 ms=12000.1
+bulk bytes=3723975 ms=12000.1
+bulk bytes=2864281 ms=12000.7
+bulk bytes=2517106 ms=12000.1
+bulk bytes=2805840 ms=12000.0
+bulk bytes=2326909 ms=12000.1
+bulk bytes=2872582 ms=12000.0
+bulk bytes=2716527 ms=12000.1
+server conn=4 bulk=true sent_bytes=2701135 sent_packets=1869 lost_packets=88
+server conn=2 bulk=true sent_bytes=4639996 sent_packets=3205 lost_packets=83
+server conn=1 bulk=true sent_bytes=3912914 sent_packets=2705 lost_packets=91
+server conn=3 bulk=true sent_bytes=4067681 sent_packets=2811 lost_packets=65
+server conn=6 bulk=true sent_bytes=3206465 sent_packets=2217 lost_packets=73
+server conn=7 bulk=true sent_bytes=2460774 sent_packets=1704 lost_packets=89
+server conn=5 bulk=true sent_bytes=2338019 sent_packets=1620 lost_packets=70
+server conn=9 bulk=true sent_bytes=3194599 sent_packets=2211 lost_packets=61
+server conn=10 bulk=true sent_bytes=3746395 sent_packets=2590 lost_packets=103
+server conn=11 bulk=true sent_bytes=2339183 sent_packets=1654 lost_packets=50
+server conn=8 bulk=true sent_bytes=3183442 sent_packets=2249 lost_packets=88
+server conn=15 bulk=true sent_bytes=2997968 sent_packets=2118 lost_packets=109
+server conn=12 bulk=true sent_bytes=3271175 sent_packets=2263 lost_packets=67
+server conn=14 bulk=true sent_bytes=3099631 sent_packets=2189 lost_packets=88
+server conn=13 bulk=true sent_bytes=3998019 sent_packets=2764 lost_packets=104
+server conn=16 bulk=true sent_bytes=2507117 sent_packets=1736 lost_packets=61
+server conn=17 bulk=true sent_bytes=2992661 sent_packets=2071 lost_packets=49
+server conn=18 bulk=true sent_bytes=2703591 sent_packets=1871 lost_packets=63
+server conn=19 bulk=true sent_bytes=3042056 sent_packets=2195 lost_packets=38
+server conn=20 bulk=true sent_bytes=2851763 sent_packets=2058 lost_packets=25
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=1180 max_ms=5623 max_connect_ms=130 lost_packets=1778 downloads_mb=58.9
+== version=this round=2
+bulk connect_ms=103.7
+bulk connect_ms=104.0
+bulk connect_ms=104.3
+mid connect_ms=142.6
+mid connect_ms=141.3
+mid ms=1057.0 ok=true
+server conn=4 bulk=false sent_bytes=1028776 sent_packets=714 lost_packets=0
+mid connect_ms=139.9
+mid ms=1088.2 ok=true
+server conn=5 bulk=false sent_bytes=1028745 sent_packets=713 lost_packets=0
+mid connect_ms=138.2
+mid ms=1114.8 ok=true
+server conn=6 bulk=false sent_bytes=1028703 sent_packets=713 lost_packets=0
+mid connect_ms=136.2
+mid ms=1111.3 ok=true
+server conn=7 bulk=false sent_bytes=1028774 sent_packets=714 lost_packets=0
+mid connect_ms=134.9
+mid ms=1045.7 ok=true
+server conn=8 bulk=false sent_bytes=1028823 sent_packets=715 lost_packets=0
+mid ms=1071.4 ok=true
+server conn=9 bulk=false sent_bytes=1028755 sent_packets=714 lost_packets=0
+bulk bytes=20695664 ms=12000.0
+bulk bytes=20772245 ms=12000.0
+bulk bytes=20478933 ms=12000.0
+server conn=2 bulk=true sent_bytes=21554258 sent_packets=14848 lost_packets=0
+server conn=1 bulk=true sent_bytes=21520862 sent_packets=14825 lost_packets=0
+server conn=3 bulk=true sent_bytes=21253694 sent_packets=14641 lost_packets=0
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=1080 max_ms=1115 max_connect_ms=143 lost_packets=0 downloads_mb=61.9
+== version=main round=2
+bulk connect_ms=105.0
+bulk connect_ms=104.1
+bulk connect_ms=104.4
+mid connect_ms=102.5
+mid ms=887.7 ok=true
+server conn=4 bulk=false sent_bytes=1126871 sent_packets=786 lost_packets=68
+mid connect_ms=102.4
+mid ms=837.2 ok=true
+server conn=5 bulk=false sent_bytes=1073610 sent_packets=751 lost_packets=31
+mid connect_ms=102.2
+mid ms=801.7 ok=true
+server conn=6 bulk=false sent_bytes=1050633 sent_packets=737 lost_packets=15
+mid connect_ms=102.8
+mid ms=776.6 ok=true
+server conn=7 bulk=false sent_bytes=1028995 sent_packets=721 lost_packets=0
+mid connect_ms=102.8
+mid ms=780.5 ok=true
+server conn=8 bulk=false sent_bytes=1028994 sent_packets=721 lost_packets=0
+mid connect_ms=101.9
+mid ms=781.4 ok=true
+server conn=9 bulk=false sent_bytes=1028994 sent_packets=721 lost_packets=0
+bulk bytes=13684510 ms=12000.0
+bulk bytes=13607228 ms=12000.1
+bulk bytes=13794120 ms=12000.1
+server conn=3 bulk=true sent_bytes=14815347 sent_packets=10285 lost_packets=475
+server conn=1 bulk=true sent_bytes=14809601 sent_packets=10282 lost_packets=393
+server conn=2 bulk=true sent_bytes=14747603 sent_packets=10238 lost_packets=483
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=792 max_ms=888 max_connect_ms=105 lost_packets=1465 downloads_mb=41.1
+== version=this round=2
+bulk connect_ms=104.5
+bulk connect_ms=104.1
+bulk connect_ms=105.2
+mid connect_ms=138.9
+mid connect_ms=162.4
+mid ms=1080.0 ok=true
+server conn=4 bulk=false sent_bytes=1031464 sent_packets=721 lost_packets=0
+mid connect_ms=132.9
+mid ms=1047.9 ok=true
+server conn=5 bulk=false sent_bytes=1031419 sent_packets=720 lost_packets=0
+mid connect_ms=155.5
+mid ms=1073.4 ok=true
+server conn=6 bulk=false sent_bytes=1031472 sent_packets=721 lost_packets=0
+mid connect_ms=146.2
+mid ms=1051.8 ok=true
+server conn=7 bulk=false sent_bytes=1031491 sent_packets=721 lost_packets=0
+mid connect_ms=145.6
+mid ms=1112.5 ok=true
+server conn=8 bulk=false sent_bytes=1031458 sent_packets=721 lost_packets=0
+mid ms=1122.6 ok=true
+server conn=9 bulk=false sent_bytes=1031480 sent_packets=721 lost_packets=0
+bulk bytes=20440231 ms=12000.1
+bulk bytes=20755262 ms=12000.1
+bulk bytes=20780530 ms=12000.1
+server conn=1 bulk=true sent_bytes=21213880 sent_packets=14619 lost_packets=0
+server conn=3 bulk=true sent_bytes=21449104 sent_packets=14781 lost_packets=0
+server conn=2 bulk=true sent_bytes=21562360 sent_packets=14859 lost_packets=0
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=1077 max_ms=1123 max_connect_ms=162 lost_packets=0 downloads_mb=62.0
+== version=main round=2
+bulk connect_ms=104.1
+bulk connect_ms=103.9
+bulk connect_ms=104.5
+mid connect_ms=102.5
+mid ms=817.2 ok=true
+server conn=4 bulk=false sent_bytes=1033031 sent_packets=725 lost_packets=1
+mid connect_ms=102.6
+mid ms=792.4 ok=true
+server conn=5 bulk=false sent_bytes=1031586 sent_packets=724 lost_packets=0
+mid connect_ms=103.4
+mid ms=794.8 ok=true
+server conn=6 bulk=false sent_bytes=1031576 sent_packets=724 lost_packets=0
+mid connect_ms=102.7
+mid ms=799.5 ok=true
+server conn=7 bulk=false sent_bytes=1031546 sent_packets=723 lost_packets=0
+mid connect_ms=103.2
+mid ms=814.5 ok=true
+server conn=8 bulk=false sent_bytes=1046101 sent_packets=734 lost_packets=10
+mid connect_ms=102.4
+mid ms=813.9 ok=true
+server conn=9 bulk=false sent_bytes=1046052 sent_packets=733 lost_packets=10
+bulk bytes=8913651 ms=12000.1
+bulk bytes=10636339 ms=12000.6
+bulk bytes=17324061 ms=12000.1
+server conn=2 bulk=true sent_bytes=18444030 sent_packets=12712 lost_packets=378
+server conn=1 bulk=true sent_bytes=11536193 sent_packets=7954 lost_packets=379
+server conn=3 bulk=true sent_bytes=9810566 sent_packets=6767 lost_packets=417
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=807 max_ms=817 max_connect_ms=104 lost_packets=1195 downloads_mb=36.9
+== version=this round=2
+bulk connect_ms=2.0
+bulk connect_ms=2.6
+bulk connect_ms=3.4
+bulk connect_ms=3.4
+bulk connect_ms=6.3
+bulk connect_ms=13.7
+bulk connect_ms=11.7
+bulk connect_ms=16.6
+bulk connect_ms=15.8
+bulk connect_ms=18.7
+bulk connect_ms=16.9
+bulk connect_ms=19.0
+bulk connect_ms=20.9
+bulk connect_ms=21.2
+bulk connect_ms=21.1
+bulk connect_ms=24.7
+bulk connect_ms=24.2
+bulk connect_ms=24.4
+bulk connect_ms=23.4
+bulk connect_ms=33.2
+small connect_ms=52.6
+small ms=42.6 ok=true
+small ms=29.5 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.4 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=29.5 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=29.8 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=51.3 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=29.8 ok=true
+small ms=29.8 ok=true
+small ms=29.7 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.6 ok=true
+server conn=21 bulk=false sent_bytes=12988 sent_packets=71 lost_packets=0
+bulk bytes=3806837 ms=12000.1
+server conn=1 bulk=true sent_bytes=3902862 sent_packets=2690 lost_packets=0
+bulk bytes=3519833 ms=12000.1
+server conn=3 bulk=true sent_bytes=3608993 sent_packets=2489 lost_packets=0
+bulk bytes=3436167 ms=12000.1
+server conn=2 bulk=true sent_bytes=3655457 sent_packets=2521 lost_packets=0
+bulk bytes=3532582 ms=12000.1
+server conn=4 bulk=true sent_bytes=3622061 sent_packets=2498 lost_packets=0
+bulk bytes=3667282 ms=12000.1
+server conn=5 bulk=true sent_bytes=3760001 sent_packets=2593 lost_packets=0
+bulk bytes=3470196 ms=12000.1
+server conn=7 bulk=true sent_bytes=3690305 sent_packets=2545 lost_packets=0
+bulk bytes=3544972 ms=12000.1
+server conn=8 bulk=true sent_bytes=3634740 sent_packets=2506 lost_packets=0
+bulk bytes=3560917 ms=12000.1
+bulk bytes=3544998 ms=12000.1
+server conn=9 bulk=true sent_bytes=3634740 sent_packets=2506 lost_packets=0
+server conn=6 bulk=true sent_bytes=3651101 sent_packets=2518 lost_packets=0
+bulk bytes=3547819 ms=12000.1
+server conn=10 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+bulk bytes=3542158 ms=12000.1
+server conn=12 bulk=true sent_bytes=3631836 sent_packets=2504 lost_packets=0
+bulk bytes=3544964 ms=12000.0
+server conn=11 bulk=true sent_bytes=3634740 sent_packets=2506 lost_packets=0
+bulk bytes=3501030 ms=12000.1
+bulk bytes=3543545 ms=12000.1
+server conn=13 bulk=true sent_bytes=3589728 sent_packets=2475 lost_packets=0
+server conn=14 bulk=true sent_bytes=3633288 sent_packets=2505 lost_packets=0
+bulk bytes=3567622 ms=12000.1
+server conn=15 bulk=true sent_bytes=3657972 sent_packets=2522 lost_packets=0
+bulk bytes=3630044 ms=12000.1
+server conn=16 bulk=true sent_bytes=3721860 sent_packets=2566 lost_packets=0
+bulk bytes=3550647 ms=12000.1
+server conn=17 bulk=true sent_bytes=3640548 sent_packets=2510 lost_packets=0
+bulk bytes=3496782 ms=12000.0
+server conn=18 bulk=true sent_bytes=3585372 sent_packets=2472 lost_packets=0
+bulk bytes=3586085 ms=12000.1
+server conn=19 bulk=true sent_bytes=3676848 sent_packets=2535 lost_packets=0
+bulk bytes=3503871 ms=12000.1
+server conn=20 bulk=true sent_bytes=3724764 sent_packets=2568 lost_packets=0
+run scenario=small engine=native small=61 failed=0 median_ms=30 max_ms=51 max_connect_ms=53 lost_packets=0 downloads_mb=71.1
+== version=main round=2
+bulk connect_ms=3.1
+bulk connect_ms=1.8
+bulk connect_ms=3.1
+bulk connect_ms=2.0
+bulk connect_ms=4.8
+bulk connect_ms=3.9
+bulk connect_ms=7.7
+bulk connect_ms=9.7
+bulk connect_ms=9.1
+bulk connect_ms=10.9
+bulk connect_ms=11.6
+bulk connect_ms=10.6
+bulk connect_ms=11.0
+bulk connect_ms=11.9
+bulk connect_ms=28.5
+bulk connect_ms=29.2
+bulk connect_ms=28.3
+bulk connect_ms=28.7
+bulk connect_ms=3245.0
+small connect_ms=1031.2
+small ms=329.3 ok=true
+small ms=143.4 ok=true
+small ms=28.8 ok=true
+small ms=295.0 ok=true
+small ms=116.3 ok=true
+small ms=28.9 ok=true
+small ms=29.7 ok=true
+small ms=261.2 ok=true
+small ms=29.5 ok=true
+small ms=100.7 ok=true
+small ms=28.7 ok=true
+small ms=30.5 ok=true
+small ms=220.3 ok=true
+small ms=31.6 ok=true
+small ms=30.6 ok=true
+small ms=90.4 ok=true
+small ms=30.6 ok=true
+small ms=29.9 ok=true
+small ms=30.6 ok=true
+small ms=436.3 ok=true
+small ms=29.5 ok=true
+small ms=30.9 ok=true
+small ms=87.8 ok=true
+small ms=30.9 ok=true
+small ms=88.6 ok=true
+small ms=86.6 ok=true
+small ms=201.6 ok=true
+small ms=29.3 ok=true
+small ms=30.6 ok=true
+small ms=29.6 ok=true
+small ms=30.4 ok=true
+small ms=199.9 ok=true
+small ms=30.5 ok=true
+small ms=28.9 ok=true
+small ms=201.8 ok=true
+small ms=30.8 ok=true
+server conn=20 bulk=false sent_bytes=23980 sent_packets=123 lost_packets=40
+bulk connect_ms=11234.0
+bulk bytes=4492685 ms=12000.1
+server conn=1 bulk=true sent_bytes=4812171 sent_packets=3349 lost_packets=135
+bulk bytes=3818860 ms=12000.1
+server conn=4 bulk=true sent_bytes=4121980 sent_packets=2871 lost_packets=128
+bulk bytes=4845275 ms=12000.1
+server conn=2 bulk=true sent_bytes=5144290 sent_packets=3574 lost_packets=116
+bulk bytes=4442936 ms=12000.1
+server conn=3 bulk=true sent_bytes=4732272 sent_packets=3291 lost_packets=112
+bulk bytes=3614835 ms=12000.0
+server conn=5 bulk=true sent_bytes=3907229 sent_packets=2721 lost_packets=134
+bulk bytes=3954976 ms=12000.2
+server conn=11 bulk=true sent_bytes=4217102 sent_packets=2967 lost_packets=103
+bulk bytes=3702079 ms=12000.1
+server conn=10 bulk=true sent_bytes=3966337 sent_packets=2763 lost_packets=108
+bulk bytes=2668011 ms=12000.1
+server conn=9 bulk=true sent_bytes=2976259 sent_packets=2073 lost_packets=160
+bulk bytes=3901254 ms=12000.1
+server conn=8 bulk=true sent_bytes=4156419 sent_packets=2892 lost_packets=106
+bulk bytes=2768704 ms=12000.1
+server conn=7 bulk=true sent_bytes=3033744 sent_packets=2110 lost_packets=131
+bulk bytes=3078801 ms=12000.1
+server conn=6 bulk=true sent_bytes=3365319 sent_packets=2343 lost_packets=139
+bulk bytes=4392262 ms=12000.1
+server conn=14 bulk=true sent_bytes=4639099 sent_packets=3226 lost_packets=88
+bulk bytes=3949938 ms=12000.0
+server conn=13 bulk=true sent_bytes=4227000 sent_packets=2940 lost_packets=112
+bulk bytes=4705190 ms=12000.1
+server conn=12 bulk=true sent_bytes=4949919 sent_packets=3443 lost_packets=80
+bulk bytes=3508984 ms=12000.1
+server conn=16 bulk=true sent_bytes=3786230 sent_packets=2639 lost_packets=127
+bulk bytes=3764799 ms=12000.1
+server conn=15 bulk=true sent_bytes=4020943 sent_packets=2797 lost_packets=110
+bulk bytes=3068079 ms=12000.1
+server conn=17 bulk=true sent_bytes=3345253 sent_packets=2332 lost_packets=135
+bulk bytes=4040735 ms=12000.1
+server conn=18 bulk=true sent_bytes=4301318 sent_packets=3028 lost_packets=98
+bulk bytes=239168 ms=12000.1
+server conn=21 bulk=true sent_bytes=290971 sent_packets=211 lost_packets=24
+bulk bytes=2083983 ms=12000.1
+server conn=19 bulk=true sent_bytes=2274244 sent_packets=1586 lost_packets=91
+run scenario=small engine=native small=36 failed=0 median_ms=31 max_ms=436 max_connect_ms=11234 lost_packets=2277 downloads_mb=71.0
+== version=this round=2
+bulk connect_ms=2.5
+bulk connect_ms=3.3
+bulk connect_ms=3.6
+bulk connect_ms=3.7
+bulk connect_ms=2.5
+bulk connect_ms=12.2
+bulk connect_ms=12.4
+bulk connect_ms=11.4
+bulk connect_ms=17.6
+bulk connect_ms=22.9
+bulk connect_ms=23.5
+bulk connect_ms=24.3
+bulk connect_ms=24.7
+bulk connect_ms=27.4
+bulk connect_ms=29.8
+bulk connect_ms=28.0
+bulk connect_ms=30.3
+bulk connect_ms=30.1
+bulk connect_ms=29.4
+bulk connect_ms=33.9
+small connect_ms=42.8
+small ms=45.1 ok=true
+small ms=34.6 ok=true
+small ms=42.7 ok=true
+small ms=41.0 ok=true
+small ms=17.1 ok=true
+small ms=41.0 ok=true
+small ms=40.5 ok=true
+small ms=41.0 ok=true
+small ms=41.1 ok=true
+small ms=40.4 ok=true
+small ms=17.1 ok=true
+small ms=41.1 ok=true
+small ms=40.8 ok=true
+small ms=40.4 ok=true
+small ms=41.1 ok=true
+small ms=41.0 ok=true
+small ms=40.4 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=40.5 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=42.7 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=38.1 ok=true
+small ms=41.0 ok=true
+small ms=41.1 ok=true
+small ms=40.3 ok=true
+small ms=41.1 ok=true
+small ms=40.8 ok=true
+small ms=40.9 ok=true
+small ms=42.9 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.3 ok=true
+small ms=41.0 ok=true
+small ms=41.1 ok=true
+small ms=37.9 ok=true
+small ms=41.1 ok=true
+small ms=40.8 ok=true
+small ms=41.1 ok=true
+small ms=42.7 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=40.4 ok=true
+small ms=41.1 ok=true
+small ms=40.8 ok=true
+small ms=40.5 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=38.7 ok=true
+small ms=42.8 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=40.4 ok=true
+server conn=21 bulk=false sent_bytes=16483 sent_packets=72 lost_packets=0
+bulk bytes=3677604 ms=12000.1
+server conn=2 bulk=true sent_bytes=3769257 sent_packets=2602 lost_packets=0
+bulk bytes=3578801 ms=12000.1
+server conn=1 bulk=true sent_bytes=3668209 sent_packets=2532 lost_packets=0
+bulk bytes=3662678 ms=12000.1
+server conn=3 bulk=true sent_bytes=3754034 sent_packets=2594 lost_packets=0
+bulk bytes=3555217 ms=12000.1
+server conn=4 bulk=true sent_bytes=3644263 sent_packets=2521 lost_packets=0
+bulk bytes=3586407 ms=12000.1
+server conn=5 bulk=true sent_bytes=3676057 sent_packets=2541 lost_packets=0
+bulk bytes=3591286 ms=12000.1
+server conn=7 bulk=true sent_bytes=3681099 sent_packets=2545 lost_packets=0
+bulk bytes=3634446 ms=12000.1
+server conn=6 bulk=true sent_bytes=3725679 sent_packets=2633 lost_packets=0
+bulk bytes=3472339 ms=12000.1
+bulk bytes=3555545 ms=12000.1
+server conn=10 bulk=true sent_bytes=3644550 sent_packets=2520 lost_packets=0
+server conn=11 bulk=true sent_bytes=3559350 sent_packets=2460 lost_packets=0
+bulk bytes=3527139 ms=12000.1
+server conn=9 bulk=true sent_bytes=3615510 sent_packets=2500 lost_packets=0
+bulk bytes=3727821 ms=12000.1
+server conn=8 bulk=true sent_bytes=3820710 sent_packets=2640 lost_packets=0
+bulk bytes=3556451 ms=12000.1
+server conn=15 bulk=true sent_bytes=3645510 sent_packets=2520 lost_packets=0
+bulk bytes=3441906 ms=12000.1
+server conn=12 bulk=true sent_bytes=3528390 sent_packets=2440 lost_packets=0
+bulk bytes=3514926 ms=12000.0
+server conn=13 bulk=true sent_bytes=3602910 sent_packets=2490 lost_packets=0
+bulk bytes=3612366 ms=12000.1
+server conn=14 bulk=true sent_bytes=3702660 sent_packets=2560 lost_packets=0
+bulk bytes=3500647 ms=12000.1
+server conn=16 bulk=true sent_bytes=3588390 sent_packets=2480 lost_packets=0
+bulk bytes=3497832 ms=12000.1
+server conn=17 bulk=true sent_bytes=3585540 sent_packets=2480 lost_packets=0
+bulk bytes=3527130 ms=12000.1
+server conn=18 bulk=true sent_bytes=3644580 sent_packets=2520 lost_packets=0
+bulk bytes=3472276 ms=12000.1
+server conn=20 bulk=true sent_bytes=3704550 sent_packets=2560 lost_packets=0
+bulk bytes=3497737 ms=12000.0
+server conn=19 bulk=true sent_bytes=3585510 sent_packets=2480 lost_packets=0
+run scenario=small engine=quinn small=57 failed=0 median_ms=41 max_ms=45 max_connect_ms=43 lost_packets=0 downloads_mb=71.2
+== version=main round=2
+bulk connect_ms=2.8
+bulk connect_ms=3.2
+bulk connect_ms=4.0
+bulk connect_ms=1.3
+bulk connect_ms=5.1
+bulk connect_ms=3.0
+bulk connect_ms=3.6
+bulk connect_ms=5.0
+bulk connect_ms=10.5
+bulk connect_ms=20.1
+bulk connect_ms=21.0
+bulk connect_ms=26.3
+bulk connect_ms=27.2
+bulk connect_ms=27.4
+bulk connect_ms=27.2
+bulk connect_ms=1139.4
+bulk connect_ms=1215.1
+small connect_ms=32.8
+small ms=166.0 ok=true
+small ms=31.0 ok=true
+small ms=489.3 ok=true
+small ms=485.4 ok=true
+small ms=31.5 ok=true
+small ms=245.5 ok=true
+small ms=121.1 ok=true
+small ms=944.8 ok=true
+small ms=212.1 ok=true
+small ms=31.7 ok=true
+small ms=122.4 ok=true
+small ms=32.4 ok=true
+small ms=211.1 ok=true
+small ms=122.0 ok=true
+small ms=238.5 ok=true
+small ms=31.5 ok=true
+small ms=31.4 ok=true
+small ms=121.1 ok=true
+small ms=241.4 ok=true
+small ms=122.8 ok=true
+small ms=238.1 ok=true
+small ms=31.3 ok=true
+small ms=141.1 ok=true
+small ms=31.3 ok=true
+small ms=1163.0 ok=true
+server conn=18 bulk=false sent_bytes=21568 sent_packets=139 lost_packets=59
+bulk bytes=4925790 ms=12000.1
+server conn=2 bulk=true sent_bytes=5247276 sent_packets=3702 lost_packets=127
+bulk bytes=5372900 ms=12000.1
+server conn=1 bulk=true sent_bytes=5763277 sent_packets=3976 lost_packets=169
+bulk bytes=5217939 ms=12000.1
+server conn=3 bulk=true sent_bytes=5537376 sent_packets=3906 lost_packets=122
+bulk bytes=5250093 ms=12000.1
+server conn=5 bulk=true sent_bytes=5586415 sent_packets=3858 lost_packets=130
+bulk bytes=4893948 ms=12000.1
+bulk bytes=4779889 ms=12000.1
+bulk bytes=4646082 ms=12000.0
+server conn=4 bulk=true sent_bytes=4915392 sent_packets=3544 lost_packets=100
+server conn=7 bulk=true sent_bytes=5051568 sent_packets=3642 lost_packets=95
+server conn=6 bulk=true sent_bytes=5197223 sent_packets=3747 lost_packets=115
+bulk bytes=4600464 ms=12000.1
+server conn=9 bulk=true sent_bytes=4858010 sent_packets=3431 lost_packets=87
+bulk bytes=4476667 ms=12000.0
+server conn=8 bulk=true sent_bytes=4742242 sent_packets=3580 lost_packets=97
+bulk bytes=4523546 ms=12000.1
+server conn=11 bulk=true sent_bytes=4786902 sent_packets=3381 lost_packets=84
+bulk bytes=0 ms=12000.1
+server conn=10 bulk=true sent_bytes=52241 sent_packets=47 lost_packets=21
+bulk bytes=4394613 ms=12000.1
+server conn=12 bulk=true sent_bytes=4648022 sent_packets=3215 lost_packets=88
+bulk bytes=5032807 ms=12000.1
+server conn=13 bulk=true sent_bytes=5304040 sent_packets=3667 lost_packets=89
+bulk bytes=4484405 ms=12000.1
+server conn=14 bulk=true sent_bytes=4742205 sent_packets=3431 lost_packets=91
+bulk bytes=4074365 ms=12000.1
+server conn=15 bulk=true sent_bytes=4315731 sent_packets=3262 lost_packets=86
+bulk bytes=4211717 ms=12000.1
+server conn=16 bulk=true sent_bytes=4436960 sent_packets=3064 lost_packets=74
+bulk bytes=119725 ms=12000.1
+server conn=17 bulk=true sent_bytes=248122 sent_packets=190 lost_packets=70
+bulk connect_ms=12033.1
+bulk bytes=0 ms=12033.1
+bulk connect_ms=12034.5
+bulk bytes=0 ms=12034.5
+bulk connect_ms=12033.7
+bulk bytes=0 ms=12033.7
+run scenario=small engine=quinn small=25 failed=0 median_ms=123 max_ms=1163 max_connect_ms=12034 lost_packets=1704 downloads_mb=71.0
+== version=this round=2
+bulk connect_ms=103.3
+bulk connect_ms=104.2
+bulk connect_ms=104.1
+bulk connect_ms=102.1
+bulk connect_ms=101.8
+bulk connect_ms=101.9
+bulk connect_ms=102.6
+bulk connect_ms=104.7
+bulk connect_ms=102.2
+bulk connect_ms=102.7
+bulk connect_ms=103.1
+bulk connect_ms=102.6
+bulk connect_ms=102.8
+bulk connect_ms=104.9
+bulk connect_ms=103.4
+bulk connect_ms=105.0
+bulk connect_ms=103.2
+bulk connect_ms=103.7
+bulk connect_ms=101.8
+bulk connect_ms=104.1
+mid connect_ms=128.9
+mid connect_ms=127.8
+mid ms=1102.0 ok=true
+server conn=21 bulk=false sent_bytes=1028766 sent_packets=715 lost_packets=0
+mid connect_ms=146.7
+mid ms=1054.7 ok=true
+server conn=22 bulk=false sent_bytes=1028705 sent_packets=713 lost_packets=0
+mid connect_ms=145.6
+mid ms=1097.9 ok=true
+server conn=23 bulk=false sent_bytes=1028660 sent_packets=713 lost_packets=0
+mid connect_ms=144.9
+mid ms=1099.2 ok=true
+server conn=24 bulk=false sent_bytes=1028728 sent_packets=713 lost_packets=0
+mid connect_ms=143.9
+mid ms=1155.2 ok=true
+server conn=25 bulk=false sent_bytes=1028717 sent_packets=714 lost_packets=0
+mid ms=1097.5 ok=true
+server conn=26 bulk=false sent_bytes=1028789 sent_packets=714 lost_packets=0
+bulk bytes=3000991 ms=12000.1
+bulk bytes=3274647 ms=12000.1
+bulk bytes=3298749 ms=12000.1
+bulk bytes=3213674 ms=12000.0
+bulk bytes=3210866 ms=12000.1
+bulk bytes=3067643 ms=12000.1
+bulk bytes=3176830 ms=12000.0
+bulk bytes=3210821 ms=12000.0
+bulk bytes=3305834 ms=12000.1
+bulk bytes=3295927 ms=12000.1
+bulk bytes=3118690 ms=12000.1
+bulk bytes=3159800 ms=12000.0
+bulk bytes=3040673 ms=12000.1
+bulk bytes=3179645 ms=12000.1
+bulk bytes=3108714 ms=12000.1
+bulk bytes=3171157 ms=12000.1
+bulk bytes=3166844 ms=12000.1
+bulk bytes=3178169 ms=12000.1
+bulk bytes=3033609 ms=12000.1
+bulk bytes=3195243 ms=12000.1
+server conn=3 bulk=true sent_bytes=3357794 sent_packets=2316 lost_packets=0
+server conn=5 bulk=true sent_bytes=3077558 sent_packets=2123 lost_packets=0
+server conn=6 bulk=true sent_bytes=3295358 sent_packets=2273 lost_packets=0
+server conn=4 bulk=true sent_bytes=3514610 sent_packets=2424 lost_packets=0
+server conn=1 bulk=true sent_bytes=3292454 sent_packets=2271 lost_packets=0
+server conn=8 bulk=true sent_bytes=3292454 sent_packets=2271 lost_packets=0
+server conn=7 bulk=true sent_bytes=3257606 sent_packets=2247 lost_packets=0
+server conn=2 bulk=true sent_bytes=3190814 sent_packets=2201 lost_packets=0
+server conn=9 bulk=true sent_bytes=3521870 sent_packets=2429 lost_packets=0
+server conn=12 bulk=true sent_bytes=3372314 sent_packets=2326 lost_packets=0
+server conn=11 bulk=true sent_bytes=3330206 sent_packets=2297 lost_packets=0
+server conn=10 bulk=true sent_bytes=3379574 sent_packets=2331 lost_packets=0
+server conn=13 bulk=true sent_bytes=3260510 sent_packets=2249 lost_packets=0
+server conn=14 bulk=true sent_bytes=3118214 sent_packets=2151 lost_packets=0
+server conn=16 bulk=true sent_bytes=3379574 sent_packets=2331 lost_packets=0
+server conn=17 bulk=true sent_bytes=3251846 sent_packets=2244 lost_packets=0
+server conn=15 bulk=true sent_bytes=3320042 sent_packets=2290 lost_packets=0
+server conn=20 bulk=true sent_bytes=3110954 sent_packets=2146 lost_packets=0
+server conn=18 bulk=true sent_bytes=3259058 sent_packets=2248 lost_packets=0
+server conn=19 bulk=true sent_bytes=3394094 sent_packets=2341 lost_packets=0
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=1099 max_ms=1155 max_connect_ms=147 lost_packets=0 downloads_mb=63.4
+== version=main round=2
+bulk connect_ms=104.6
+bulk connect_ms=105.2
+bulk connect_ms=104.2
+bulk connect_ms=105.6
+bulk connect_ms=103.7
+bulk connect_ms=103.1
+bulk connect_ms=104.0
+bulk connect_ms=102.8
+bulk connect_ms=102.9
+bulk connect_ms=101.9
+bulk connect_ms=102.2
+bulk connect_ms=102.3
+bulk connect_ms=102.1
+bulk connect_ms=101.9
+bulk connect_ms=101.9
+bulk connect_ms=101.6
+bulk connect_ms=101.8
+bulk connect_ms=101.6
+bulk connect_ms=102.2
+bulk connect_ms=102.3
+mid connect_ms=129.8
+mid connect_ms=130.1
+mid connect_ms=1129.3
+mid connect_ms=131.6
+mid ms=2076.4 ok=true
+server conn=22 bulk=false sent_bytes=1045749 sent_packets=730 lost_packets=12
+mid ms=3400.0 ok=true
+server conn=21 bulk=false sent_bytes=1067389 sent_packets=746 lost_packets=27
+mid connect_ms=122.3
+mid connect_ms=126.7
+mid ms=2822.9 ok=true
+server conn=24 bulk=false sent_bytes=1052960 sent_packets=735 lost_packets=17
+mid ms=1608.4 ok=true
+server conn=26 bulk=false sent_bytes=1065956 sent_packets=745 lost_packets=26
+bulk bytes=4422496 ms=12000.0
+bulk bytes=3118291 ms=12000.1
+bulk bytes=3228017 ms=12000.1
+bulk bytes=3879430 ms=12000.1
+bulk bytes=3755622 ms=12000.1
+bulk bytes=4152390 ms=12000.1
+bulk bytes=3171764 ms=12000.1
+bulk bytes=3721856 ms=12000.1
+bulk bytes=2912883 ms=12000.1
+bulk bytes=3285712 ms=12000.1
+bulk bytes=3354649 ms=12000.1
+bulk bytes=3284306 ms=12000.1
+bulk bytes=2803140 ms=12000.0
+bulk bytes=2836901 ms=12000.0
+bulk bytes=2276935 ms=12000.1
+bulk bytes=3028252 ms=12000.1
+bulk bytes=2395124 ms=12000.0
+bulk bytes=2250213 ms=12000.1
+bulk bytes=2058872 ms=12000.1
+bulk bytes=2413415 ms=12000.1
+server conn=1 bulk=true sent_bytes=4665041 sent_packets=3243 lost_packets=58
+server conn=4 bulk=true sent_bytes=3326321 sent_packets=2313 lost_packets=63
+server conn=2 bulk=true sent_bytes=4091458 sent_packets=2843 lost_packets=51
+server conn=3 bulk=true sent_bytes=3421393 sent_packets=2378 lost_packets=50
+server conn=8 bulk=true sent_bytes=4012237 sent_packets=2789 lost_packets=91
+server conn=5 bulk=true sent_bytes=4394133 sent_packets=3055 lost_packets=68
+server conn=9 bulk=true sent_bytes=3391200 sent_packets=2359 lost_packets=66
+server conn=6 bulk=true sent_bytes=3111612 sent_packets=2164 lost_packets=65
+server conn=7 bulk=true sent_bytes=3925743 sent_packets=2728 lost_packets=49
+server conn=11 bulk=true sent_bytes=3479093 sent_packets=2420 lost_packets=50
+server conn=12 bulk=true sent_bytes=3479067 sent_packets=2419 lost_packets=55
+server conn=10 bulk=true sent_bytes=3559797 sent_packets=2476 lost_packets=54
+server conn=13 bulk=true sent_bytes=3003503 sent_packets=2088 lost_packets=64
+server conn=14 bulk=true sent_bytes=2415575 sent_packets=1680 lost_packets=33
+server conn=15 bulk=true sent_bytes=3028000 sent_packets=2105 lost_packets=57
+server conn=17 bulk=true sent_bytes=2549580 sent_packets=1773 lost_packets=33
+server conn=16 bulk=true sent_bytes=3231215 sent_packets=2247 lost_packets=71
+server conn=18 bulk=true sent_bytes=2414192 sent_packets=1681 lost_packets=51
+server conn=20 bulk=true sent_bytes=2536608 sent_packets=1764 lost_packets=19
+server conn=19 bulk=true sent_bytes=2210959 sent_packets=1539 lost_packets=44
+mid ms=4873.4 ok=true
+mid ms=5934.6 ok=true
+server conn=25 bulk=false sent_bytes=1045808 sent_packets=732 lost_packets=12
+server conn=23 bulk=false sent_bytes=1036441 sent_packets=724 lost_packets=6
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=3111 max_ms=5935 max_connect_ms=1129 lost_packets=1192 downloads_mb=62.4
+== version=this round=3
+bulk connect_ms=2.3
+bulk connect_ms=1.8
+bulk connect_ms=2.7
+bulk connect_ms=6.4
+bulk connect_ms=7.0
+bulk connect_ms=10.4
+bulk connect_ms=11.6
+bulk connect_ms=16.2
+bulk connect_ms=18.9
+bulk connect_ms=19.8
+bulk connect_ms=19.7
+bulk connect_ms=21.2
+bulk connect_ms=28.5
+bulk connect_ms=26.8
+bulk connect_ms=27.0
+bulk connect_ms=27.5
+bulk connect_ms=32.7
+bulk connect_ms=32.8
+bulk connect_ms=35.1
+bulk connect_ms=31.2
+small connect_ms=49.6
+small ms=42.7 ok=true
+small ms=29.5 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=29.8 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.8 ok=true
+small ms=29.9 ok=true
+small ms=51.3 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.5 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=29.8 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=29.5 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=29.4 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=51.3 ok=true
+server conn=21 bulk=false sent_bytes=12985 sent_packets=71 lost_packets=0
+bulk bytes=3615405 ms=12000.1
+server conn=1 bulk=true sent_bytes=3706841 sent_packets=2555 lost_packets=0
+bulk bytes=3509077 ms=12000.1
+server conn=3 bulk=true sent_bytes=3597941 sent_packets=2480 lost_packets=0
+bulk bytes=3579957 ms=12000.1
+server conn=2 bulk=true sent_bytes=3802673 sent_packets=2621 lost_packets=0
+bulk bytes=3714059 ms=12000.1
+server conn=4 bulk=true sent_bytes=3807917 sent_packets=2626 lost_packets=0
+bulk bytes=3638913 ms=12000.1
+server conn=5 bulk=true sent_bytes=3730962 sent_packets=2573 lost_packets=0
+bulk bytes=3597800 ms=12000.1
+server conn=6 bulk=true sent_bytes=3688853 sent_packets=2544 lost_packets=0
+bulk bytes=3511319 ms=12000.0
+server conn=7 bulk=true sent_bytes=3600281 sent_packets=2483 lost_packets=0
+bulk bytes=3486855 ms=12000.1
+server conn=8 bulk=true sent_bytes=3575208 sent_packets=2465 lost_packets=0
+bulk bytes=3586096 ms=12000.1
+server conn=12 bulk=true sent_bytes=3676848 sent_packets=2535 lost_packets=0
+bulk bytes=3532210 ms=12000.1
+server conn=10 bulk=true sent_bytes=3621672 sent_packets=2497 lost_packets=0
+bulk bytes=3498213 ms=12000.1
+bulk bytes=3498213 ms=12000.1
+server conn=9 bulk=true sent_bytes=3718956 sent_packets=2564 lost_packets=0
+server conn=11 bulk=true sent_bytes=3586824 sent_packets=2473 lost_packets=0
+bulk bytes=3506705 ms=12000.1
+server conn=13 bulk=true sent_bytes=3595536 sent_packets=2479 lost_packets=0
+bulk bytes=3547832 ms=12000.1
+server conn=14 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+bulk bytes=3509560 ms=12000.1
+server conn=15 bulk=true sent_bytes=3598440 sent_packets=2481 lost_packets=0
+bulk bytes=3580406 ms=12000.0
+bulk bytes=3594581 ms=12000.1
+server conn=19 bulk=true sent_bytes=3671040 sent_packets=2531 lost_packets=0
+server conn=16 bulk=true sent_bytes=3685560 sent_packets=2541 lost_packets=0
+bulk bytes=3495378 ms=12000.1
+server conn=17 bulk=true sent_bytes=3583920 sent_packets=2471 lost_packets=0
+bulk bytes=3594602 ms=12000.1
+server conn=18 bulk=true sent_bytes=3685560 sent_packets=2541 lost_packets=0
+bulk bytes=3506714 ms=12000.1
+server conn=20 bulk=true sent_bytes=3595536 sent_packets=2479 lost_packets=0
+run scenario=small engine=native small=61 failed=0 median_ms=30 max_ms=51 max_connect_ms=50 lost_packets=0 downloads_mb=71.1
+== version=main round=3
+bulk connect_ms=103.6
+bulk connect_ms=104.1
+bulk connect_ms=104.7
+mid connect_ms=103.0
+mid ms=875.5 ok=true
+server conn=4 bulk=false sent_bytes=1083887 sent_packets=761 lost_packets=36
+mid connect_ms=102.6
+mid ms=815.4 ok=true
+server conn=5 bulk=false sent_bytes=1046097 sent_packets=734 lost_packets=10
+mid connect_ms=102.6
+mid ms=793.5 ok=true
+server conn=6 bulk=false sent_bytes=1031537 sent_packets=723 lost_packets=0
+mid connect_ms=103.0
+mid ms=799.1 ok=true
+server conn=7 bulk=false sent_bytes=1031540 sent_packets=723 lost_packets=0
+mid connect_ms=102.8
+mid ms=809.6 ok=true
+server conn=8 bulk=false sent_bytes=1031548 sent_packets=723 lost_packets=0
+mid connect_ms=103.0
+mid ms=795.2 ok=true
+server conn=9 bulk=false sent_bytes=1031564 sent_packets=724 lost_packets=0
+bulk bytes=13860941 ms=12000.1
+bulk bytes=12059272 ms=12000.1
+bulk bytes=13030388 ms=12000.1
+server conn=1 bulk=true sent_bytes=14890413 sent_packets=10264 lost_packets=402
+server conn=3 bulk=true sent_bytes=14084916 sent_packets=9710 lost_packets=453
+server conn=2 bulk=true sent_bytes=12976683 sent_packets=8946 lost_packets=351
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=804 max_ms=876 max_connect_ms=105 lost_packets=1252 downloads_mb=39.0
+== version=this round=3
+bulk connect_ms=103.9
+bulk connect_ms=104.7
+bulk connect_ms=103.8
+mid connect_ms=158.5
+mid connect_ms=138.0
+mid ms=1139.4 ok=true
+server conn=4 bulk=false sent_bytes=1031458 sent_packets=721 lost_packets=0
+mid connect_ms=138.7
+mid ms=1099.4 ok=true
+server conn=5 bulk=false sent_bytes=1031450 sent_packets=721 lost_packets=0
+mid connect_ms=156.9
+mid ms=1140.0 ok=true
+server conn=6 bulk=false sent_bytes=1031456 sent_packets=721 lost_packets=0
+mid connect_ms=152.0
+mid ms=1094.4 ok=true
+server conn=7 bulk=false sent_bytes=1031489 sent_packets=722 lost_packets=0
+mid connect_ms=142.1
+mid ms=1090.5 ok=true
+server conn=8 bulk=false sent_bytes=1031467 sent_packets=721 lost_packets=0
+mid ms=1091.7 ok=true
+server conn=9 bulk=false sent_bytes=1031473 sent_packets=722 lost_packets=0
+bulk bytes=20553998 ms=12000.1
+bulk bytes=20751715 ms=12000.1
+bulk bytes=20668491 ms=12000.1
+server conn=1 bulk=true sent_bytes=21315772 sent_packets=14690 lost_packets=0
+server conn=2 bulk=true sent_bytes=21447652 sent_packets=14780 lost_packets=0
+server conn=3 bulk=true sent_bytes=21532535 sent_packets=14839 lost_packets=0
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=1097 max_ms=1140 max_connect_ms=158 lost_packets=0 downloads_mb=62.0
+== version=main round=3
+bulk connect_ms=103.8
+bulk connect_ms=104.2
+bulk connect_ms=104.6
+mid connect_ms=102.8
+mid ms=845.6 ok=true
+server conn=4 bulk=false sent_bytes=1085140 sent_packets=759 lost_packets=39
+mid connect_ms=102.8
+mid ms=803.0 ok=true
+server conn=5 bulk=false sent_bytes=1041954 sent_packets=730 lost_packets=9
+mid connect_ms=103.3
+mid ms=779.6 ok=true
+server conn=6 bulk=false sent_bytes=1028993 sent_packets=721 lost_packets=0
+mid connect_ms=102.2
+mid ms=779.3 ok=true
+server conn=7 bulk=false sent_bytes=1028993 sent_packets=721 lost_packets=0
+mid connect_ms=102.4
+mid ms=779.6 ok=true
+server conn=8 bulk=false sent_bytes=1028994 sent_packets=721 lost_packets=0
+mid connect_ms=102.8
+mid ms=791.6 ok=true
+server conn=9 bulk=false sent_bytes=1039119 sent_packets=729 lost_packets=7
+bulk bytes=11132498 ms=12000.1
+bulk bytes=10860926 ms=12000.1
+bulk bytes=14848053 ms=12000.2
+server conn=2 bulk=true sent_bytes=11802219 sent_packets=8194 lost_packets=405
+server conn=1 bulk=true sent_bytes=12083285 sent_packets=8391 lost_packets=406
+server conn=3 bulk=true sent_bytes=15922047 sent_packets=11053 lost_packets=412
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=786 max_ms=846 max_connect_ms=105 lost_packets=1278 downloads_mb=36.8
+== version=this round=3
+bulk connect_ms=103.5
+bulk connect_ms=104.2
+bulk connect_ms=103.8
+mid connect_ms=143.9
+mid connect_ms=142.1
+mid ms=1076.3 ok=true
+server conn=4 bulk=false sent_bytes=1028795 sent_packets=714 lost_packets=0
+mid connect_ms=140.5
+mid ms=1057.0 ok=true
+server conn=5 bulk=false sent_bytes=1028816 sent_packets=715 lost_packets=0
+mid connect_ms=160.5
+mid ms=1077.9 ok=true
+server conn=6 bulk=false sent_bytes=1028711 sent_packets=713 lost_packets=0
+mid connect_ms=159.2
+mid ms=1173.9 ok=true
+server conn=7 bulk=false sent_bytes=1028682 sent_packets=713 lost_packets=0
+mid connect_ms=136.6
+mid ms=1123.1 ok=true
+server conn=8 bulk=false sent_bytes=1028694 sent_packets=714 lost_packets=0
+mid ms=1067.5 ok=true
+server conn=9 bulk=false sent_bytes=1028689 sent_packets=713 lost_packets=0
+bulk bytes=20528479 ms=12000.1
+bulk bytes=20746674 ms=12000.1
+bulk bytes=20657584 ms=12000.1
+server conn=1 bulk=true sent_bytes=21378566 sent_packets=14727 lost_packets=0
+server conn=2 bulk=true sent_bytes=21436646 sent_packets=14767 lost_packets=0
+server conn=3 bulk=true sent_bytes=21528122 sent_packets=14830 lost_packets=0
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=1077 max_ms=1174 max_connect_ms=160 lost_packets=0 downloads_mb=61.9
+== version=main round=3
+bulk connect_ms=104.8
+bulk connect_ms=103.9
+bulk connect_ms=104.7
+bulk connect_ms=102.4
+bulk connect_ms=105.2
+bulk connect_ms=102.1
+bulk connect_ms=102.5
+bulk connect_ms=102.3
+bulk connect_ms=102.8
+bulk connect_ms=103.4
+bulk connect_ms=103.8
+bulk connect_ms=106.6
+bulk connect_ms=106.2
+bulk connect_ms=106.6
+bulk connect_ms=103.2
+bulk connect_ms=104.3
+bulk connect_ms=102.7
+bulk connect_ms=102.2
+bulk connect_ms=105.2
+bulk connect_ms=103.3
+mid connect_ms=124.8
+mid connect_ms=132.5
+mid ms=1087.8 ok=true
+server conn=21 bulk=false sent_bytes=1069379 sent_packets=752 lost_packets=25
+mid connect_ms=103.6
+mid ms=1252.1 ok=true
+server conn=22 bulk=false sent_bytes=1042652 sent_packets=728 lost_packets=8
+mid ms=930.4 ok=true
+mid connect_ms=107.3
+server conn=23 bulk=false sent_bytes=1184002 sent_packets=828 lost_packets=105
+mid ms=918.5 ok=true
+mid connect_ms=116.2
+server conn=24 bulk=false sent_bytes=1150647 sent_packets=805 lost_packets=82
+mid ms=953.5 ok=true
+mid connect_ms=108.2
+server conn=25 bulk=false sent_bytes=1165234 sent_packets=818 lost_packets=93
+mid ms=899.6 ok=true
+server conn=26 bulk=false sent_bytes=1143362 sent_packets=801 lost_packets=77
+bulk bytes=3079262 ms=12000.1
+bulk bytes=2424790 ms=12000.0
+bulk bytes=3620902 ms=12000.1
+bulk bytes=2487070 ms=12000.0
+bulk bytes=3311396 ms=12000.1
+bulk bytes=3285493 ms=12000.1
+bulk bytes=2702089 ms=12000.1
+bulk bytes=2956482 ms=12000.1
+bulk bytes=3538417 ms=12000.0
+bulk bytes=2607578 ms=12000.1
+bulk bytes=2606274 ms=12000.0
+bulk bytes=2949322 ms=12000.1
+bulk bytes=2491247 ms=12000.1
+bulk bytes=2513678 ms=12000.0
+bulk bytes=3659445 ms=12000.1
+bulk bytes=3361693 ms=12000.1
+bulk bytes=2294963 ms=12000.1
+bulk bytes=3413075 ms=12000.1
+bulk bytes=1869487 ms=12000.0
+bulk bytes=2355615 ms=12000.1
+server conn=1 bulk=true sent_bytes=2595139 sent_packets=1796 lost_packets=51
+server conn=3 bulk=true sent_bytes=3284596 sent_packets=2272 lost_packets=66
+server conn=2 bulk=true sent_bytes=3867251 sent_packets=2672 lost_packets=79
+server conn=5 bulk=true sent_bytes=2683649 sent_packets=1857 lost_packets=64
+server conn=6 bulk=true sent_bytes=3528713 sent_packets=2439 lost_packets=73
+server conn=8 bulk=true sent_bytes=3193833 sent_packets=2209 lost_packets=90
+server conn=7 bulk=true sent_bytes=2890581 sent_packets=2042 lost_packets=60
+server conn=4 bulk=true sent_bytes=3545593 sent_packets=2451 lost_packets=89
+server conn=9 bulk=true sent_bytes=3788279 sent_packets=2619 lost_packets=83
+server conn=14 bulk=true sent_bytes=3174769 sent_packets=2197 lost_packets=78
+server conn=13 bulk=true sent_bytes=2811371 sent_packets=1986 lost_packets=73
+server conn=12 bulk=true sent_bytes=2832671 sent_packets=2001 lost_packets=89
+server conn=16 bulk=true sent_bytes=3884765 sent_packets=2742 lost_packets=70
+server conn=11 bulk=true sent_bytes=2722609 sent_packets=1885 lost_packets=78
+server conn=10 bulk=true sent_bytes=2738946 sent_packets=1935 lost_packets=102
+server conn=17 bulk=true sent_bytes=3604948 sent_packets=2493 lost_packets=84
+server conn=18 bulk=true sent_bytes=2039453 sent_packets=1474 lost_packets=57
+server conn=20 bulk=true sent_bytes=3622884 sent_packets=2507 lost_packets=57
+server conn=15 bulk=true sent_bytes=2484691 sent_packets=1720 lost_packets=64
+server conn=19 bulk=true sent_bytes=2558684 sent_packets=1847 lost_packets=77
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=942 max_ms=1252 max_connect_ms=132 lost_packets=1874 downloads_mb=57.5
+== version=this round=3
+bulk connect_ms=104.0
+bulk connect_ms=103.3
+bulk connect_ms=104.1
+bulk connect_ms=101.9
+bulk connect_ms=102.5
+bulk connect_ms=104.8
+bulk connect_ms=101.9
+bulk connect_ms=102.9
+bulk connect_ms=102.7
+bulk connect_ms=102.9
+bulk connect_ms=102.5
+bulk connect_ms=102.7
+bulk connect_ms=101.8
+bulk connect_ms=101.8
+bulk connect_ms=103.1
+bulk connect_ms=103.4
+bulk connect_ms=102.3
+bulk connect_ms=102.4
+bulk connect_ms=102.4
+bulk connect_ms=102.4
+mid connect_ms=149.3
+mid connect_ms=134.0
+mid ms=1144.3 ok=true
+server conn=21 bulk=false sent_bytes=1031415 sent_packets=721 lost_packets=0
+mid connect_ms=145.4
+mid ms=1070.4 ok=true
+server conn=22 bulk=false sent_bytes=1031488 sent_packets=721 lost_packets=0
+mid connect_ms=142.5
+mid ms=1081.4 ok=true
+server conn=23 bulk=false sent_bytes=1031464 sent_packets=722 lost_packets=0
+mid connect_ms=139.0
+mid ms=1083.3 ok=true
+server conn=24 bulk=false sent_bytes=1031461 sent_packets=722 lost_packets=0
+mid connect_ms=135.7
+mid ms=1100.2 ok=true
+server conn=25 bulk=false sent_bytes=1031475 sent_packets=721 lost_packets=0
+mid ms=1096.4 ok=true
+server conn=26 bulk=false sent_bytes=1031477 sent_packets=721 lost_packets=0
+bulk bytes=3172920 ms=12000.1
+bulk bytes=3351738 ms=12000.1
+bulk bytes=3222576 ms=12000.1
+bulk bytes=3141451 ms=12000.0
+bulk bytes=3103257 ms=12000.2
+bulk bytes=3056123 ms=12000.1
+bulk bytes=3242312 ms=12000.1
+bulk bytes=3164768 ms=12000.1
+bulk bytes=3217459 ms=12000.1
+bulk bytes=3214472 ms=12000.1
+bulk bytes=3259649 ms=12000.1
+bulk bytes=3058470 ms=12000.1
+bulk bytes=3285332 ms=12000.1
+bulk bytes=3129360 ms=12000.1
+bulk bytes=3158251 ms=12000.0
+bulk bytes=3099149 ms=12000.0
+bulk bytes=3199540 ms=12000.1
+bulk bytes=3100316 ms=12000.1
+bulk bytes=3058509 ms=12000.1
+bulk bytes=3143857 ms=12000.1
+server conn=4 bulk=true sent_bytes=3253182 sent_packets=2250 lost_packets=0
+server conn=3 bulk=true sent_bytes=3449107 sent_packets=2384 lost_packets=0
+server conn=2 bulk=true sent_bytes=3436007 sent_packets=2375 lost_packets=0
+server conn=6 bulk=true sent_bytes=3221003 sent_packets=2228 lost_packets=0
+server conn=7 bulk=true sent_bytes=3133703 sent_packets=2167 lost_packets=0
+server conn=1 bulk=true sent_bytes=3181871 sent_packets=2200 lost_packets=0
+server conn=5 bulk=true sent_bytes=3273767 sent_packets=2263 lost_packets=0
+server conn=8 bulk=true sent_bytes=3324107 sent_packets=2298 lost_packets=0
+server conn=11 bulk=true sent_bytes=3298675 sent_packets=2280 lost_packets=0
+server conn=12 bulk=true sent_bytes=3281283 sent_packets=2268 lost_packets=0
+server conn=10 bulk=true sent_bytes=3341827 sent_packets=2310 lost_packets=0
+server conn=9 bulk=true sent_bytes=3295711 sent_packets=2280 lost_packets=0
+server conn=13 bulk=true sent_bytes=3208543 sent_packets=2219 lost_packets=0
+server conn=14 bulk=true sent_bytes=3368127 sent_packets=2329 lost_packets=0
+server conn=16 bulk=true sent_bytes=3322967 sent_packets=2299 lost_packets=0
+server conn=15 bulk=true sent_bytes=3368767 sent_packets=2329 lost_packets=0
+server conn=17 bulk=true sent_bytes=3280357 sent_packets=2270 lost_packets=0
+server conn=19 bulk=true sent_bytes=3178921 sent_packets=2199 lost_packets=0
+server conn=20 bulk=true sent_bytes=3368641 sent_packets=2329 lost_packets=0
+server conn=18 bulk=true sent_bytes=3281300 sent_packets=2270 lost_packets=0
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=1090 max_ms=1144 max_connect_ms=149 lost_packets=0 downloads_mb=63.4
+== version=main round=3
+bulk connect_ms=102.7
+bulk connect_ms=103.2
+bulk connect_ms=102.9
+bulk connect_ms=104.3
+bulk connect_ms=101.6
+bulk connect_ms=102.7
+bulk connect_ms=103.8
+bulk connect_ms=103.2
+bulk connect_ms=104.5
+bulk connect_ms=104.9
+bulk connect_ms=105.3
+bulk connect_ms=102.6
+bulk connect_ms=101.5
+bulk connect_ms=101.8
+bulk connect_ms=101.6
+bulk connect_ms=101.9
+bulk connect_ms=101.7
+bulk connect_ms=102.2
+bulk connect_ms=101.6
+bulk connect_ms=101.9
+mid connect_ms=128.4
+mid connect_ms=115.3
+mid connect_ms=122.5
+mid ms=2226.6 ok=true
+server conn=21 bulk=false sent_bytes=1044346 sent_packets=730 lost_packets=11
+mid connect_ms=122.3
+mid connect_ms=129.1
+mid ms=2159.4 ok=true
+server conn=23 bulk=false sent_bytes=1041424 sent_packets=727 lost_packets=9
+mid ms=3436.1 ok=true
+server conn=22 bulk=false sent_bytes=1038549 sent_packets=725 lost_packets=7
+mid connect_ms=117.5
+mid ms=1658.9 ok=true
+server conn=25 bulk=false sent_bytes=1076035 sent_packets=752 lost_packets=33
+mid ms=1408.0 ok=true
+server conn=26 bulk=false sent_bytes=1038608 sent_packets=727 lost_packets=7
+mid ms=3891.3 ok=true
+server conn=24 bulk=false sent_bytes=1045754 sent_packets=730 lost_packets=12
+bulk bytes=2790473 ms=12000.1
+bulk bytes=3222391 ms=12000.1
+bulk bytes=4025752 ms=12000.0
+bulk bytes=3223798 ms=12000.1
+bulk bytes=4160830 ms=12000.1
+bulk bytes=3813300 ms=12000.1
+bulk bytes=3159083 ms=12000.0
+bulk bytes=3202699 ms=12000.0
+bulk bytes=4105945 ms=12000.1
+bulk bytes=2863634 ms=12000.0
+bulk bytes=3190043 ms=12000.1
+bulk bytes=2686366 ms=12000.0
+bulk bytes=2966338 ms=12000.0
+bulk bytes=3419371 ms=12000.1
+bulk bytes=2855190 ms=12000.1
+bulk bytes=2866447 ms=12000.1
+bulk bytes=1770474 ms=12000.1
+bulk bytes=2265688 ms=12000.1
+bulk bytes=2566770 ms=12000.0
+bulk bytes=2767969 ms=12000.0
+server conn=1 bulk=true sent_bytes=2989093 sent_packets=2078 lost_packets=69
+server conn=3 bulk=true sent_bytes=3425716 sent_packets=2381 lost_packets=56
+server conn=5 bulk=true sent_bytes=4247086 sent_packets=2951 lost_packets=45
+server conn=4 bulk=true sent_bytes=3421393 sent_packets=2378 lost_packets=52
+server conn=2 bulk=true sent_bytes=4391288 sent_packets=3054 lost_packets=56
+server conn=10 bulk=true sent_bytes=3418545 sent_packets=2377 lost_packets=72
+server conn=9 bulk=true sent_bytes=3378163 sent_packets=2348 lost_packets=69
+server conn=8 bulk=true sent_bytes=4035259 sent_packets=2804 lost_packets=57
+server conn=6 bulk=true sent_bytes=4324934 sent_packets=3006 lost_packets=49
+server conn=11 bulk=true sent_bytes=3043877 sent_packets=2117 lost_packets=51
+server conn=7 bulk=true sent_bytes=3401253 sent_packets=2365 lost_packets=65
+server conn=14 bulk=true sent_bytes=2866642 sent_packets=1994 lost_packets=56
+server conn=12 bulk=true sent_bytes=3124547 sent_packets=2172 lost_packets=25
+server conn=13 bulk=true sent_bytes=3605901 sent_packets=2508 lost_packets=40
+server conn=16 bulk=true sent_bytes=3036646 sent_packets=2111 lost_packets=38
+server conn=15 bulk=true sent_bytes=3020795 sent_packets=2100 lost_packets=43
+server conn=17 bulk=true sent_bytes=1906966 sent_packets=1329 lost_packets=39
+server conn=18 bulk=true sent_bytes=2404051 sent_packets=1673 lost_packets=26
+server conn=19 bulk=true sent_bytes=2713847 sent_packets=1887 lost_packets=29
+server conn=20 bulk=true sent_bytes=2941572 sent_packets=2046 lost_packets=44
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=2193 max_ms=3891 max_connect_ms=129 lost_packets=1060 downloads_mb=61.9
+== version=this round=3
+bulk connect_ms=103.5
+bulk connect_ms=102.9
+bulk connect_ms=103.2
+bulk connect_ms=103.2
+bulk connect_ms=102.3
+bulk connect_ms=101.7
+bulk connect_ms=102.0
+bulk connect_ms=102.0
+bulk connect_ms=101.6
+bulk connect_ms=102.5
+bulk connect_ms=103.0
+bulk connect_ms=102.3
+bulk connect_ms=101.6
+bulk connect_ms=102.0
+bulk connect_ms=101.8
+bulk connect_ms=102.0
+bulk connect_ms=102.1
+bulk connect_ms=102.0
+bulk connect_ms=102.1
+bulk connect_ms=101.5
+mid connect_ms=152.2
+mid connect_ms=173.6
+mid ms=1079.0 ok=true
+server conn=21 bulk=false sent_bytes=1028720 sent_packets=714 lost_packets=0
+mid connect_ms=149.2
+mid ms=1088.6 ok=true
+server conn=22 bulk=false sent_bytes=1028803 sent_packets=714 lost_packets=0
+mid connect_ms=148.6
+mid ms=1071.7 ok=true
+server conn=23 bulk=false sent_bytes=1028779 sent_packets=713 lost_packets=0
+mid connect_ms=125.8
+mid ms=1170.6 ok=true
+server conn=24 bulk=false sent_bytes=1028667 sent_packets=713 lost_packets=0
+mid connect_ms=146.6
+mid ms=1120.8 ok=true
+server conn=25 bulk=false sent_bytes=1028697 sent_packets=713 lost_packets=0
+mid ms=1141.0 ok=true
+server conn=26 bulk=false sent_bytes=1028663 sent_packets=713 lost_packets=0
+bulk bytes=3288839 ms=12000.1
+bulk bytes=3219302 ms=12000.1
+bulk bytes=3073302 ms=12000.0
+bulk bytes=3223606 ms=12000.1
+bulk bytes=3182498 ms=12000.1
+bulk bytes=3233471 ms=12000.1
+bulk bytes=3162613 ms=12000.1
+bulk bytes=3249137 ms=12000.1
+bulk bytes=3128551 ms=12000.1
+bulk bytes=3254726 ms=12000.0
+bulk bytes=3308636 ms=12000.1
+bulk bytes=2932947 ms=12000.0
+bulk bytes=3215104 ms=12000.1
+bulk bytes=3078994 ms=12000.1
+bulk bytes=2985399 ms=12000.0
+bulk bytes=3043543 ms=12000.1
+bulk bytes=3310108 ms=12000.1
+bulk bytes=3249115 ms=12000.0
+bulk bytes=3233462 ms=12000.1
+bulk bytes=3077549 ms=12000.0
+server conn=2 bulk=true sent_bytes=3283790 sent_packets=2266 lost_packets=0
+server conn=3 bulk=true sent_bytes=3301166 sent_packets=2277 lost_packets=0
+server conn=4 bulk=true sent_bytes=3372314 sent_packets=2326 lost_packets=0
+server conn=1 bulk=true sent_bytes=3305522 sent_packets=2280 lost_packets=0
+server conn=5 bulk=true sent_bytes=3315686 sent_packets=2287 lost_packets=0
+server conn=6 bulk=true sent_bytes=3263414 sent_packets=2251 lost_packets=0
+server conn=7 bulk=true sent_bytes=3375218 sent_packets=2328 lost_packets=0
+server conn=9 bulk=true sent_bytes=3331660 sent_packets=2298 lost_packets=0
+server conn=12 bulk=true sent_bytes=3337466 sent_packets=2302 lost_packets=0
+server conn=8 bulk=true sent_bytes=3208238 sent_packets=2213 lost_packets=0
+server conn=11 bulk=true sent_bytes=3139994 sent_packets=2166 lost_packets=0
+server conn=10 bulk=true sent_bytes=3524774 sent_packets=2431 lost_packets=0
+server conn=14 bulk=true sent_bytes=3061586 sent_packets=2112 lost_packets=0
+server conn=13 bulk=true sent_bytes=3157418 sent_packets=2178 lost_packets=0
+server conn=15 bulk=true sent_bytes=3428942 sent_packets=2365 lost_packets=0
+server conn=16 bulk=true sent_bytes=3331658 sent_packets=2298 lost_packets=0
+server conn=17 bulk=true sent_bytes=3394142 sent_packets=2342 lost_packets=0
+server conn=18 bulk=true sent_bytes=3121118 sent_packets=2153 lost_packets=0
+server conn=20 bulk=true sent_bytes=3288098 sent_packets=2268 lost_packets=0
+server conn=19 bulk=true sent_bytes=3315686 sent_packets=2287 lost_packets=0
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=1105 max_ms=1171 max_connect_ms=174 lost_packets=0 downloads_mb=63.5
+== version=main round=3
+bulk connect_ms=3.0
+bulk connect_ms=2.8
+bulk connect_ms=3.6
+bulk connect_ms=2.2
+bulk connect_ms=2.8
+bulk connect_ms=3.6
+bulk connect_ms=4.7
+bulk connect_ms=2.9
+bulk connect_ms=15.0
+bulk connect_ms=16.6
+bulk connect_ms=16.4
+bulk connect_ms=25.4
+bulk connect_ms=26.9
+bulk connect_ms=25.9
+bulk connect_ms=27.0
+bulk connect_ms=26.4
+bulk connect_ms=31.0
+bulk connect_ms=1066.3
+bulk connect_ms=1067.3
+bulk bytes=4912823 ms=12000.1
+server conn=2 bulk=true sent_bytes=5208418 sent_packets=3673 lost_packets=114
+bulk bytes=5007504 ms=12000.3
+server conn=1 bulk=true sent_bytes=5327314 sent_packets=3677 lost_packets=112
+bulk bytes=4830357 ms=12000.1
+server conn=3 bulk=true sent_bytes=5167693 sent_packets=3649 lost_packets=139
+bulk bytes=4618418 ms=12000.1
+bulk bytes=4361509 ms=12000.1
+server conn=4 bulk=true sent_bytes=4890444 sent_packets=3526 lost_packets=100
+bulk bytes=5143256 ms=12000.1
+server conn=7 bulk=true sent_bytes=4638184 sent_packets=3502 lost_packets=104
+server conn=5 bulk=true sent_bytes=5464103 sent_packets=3939 lost_packets=122
+bulk bytes=4846722 ms=12000.1
+server conn=6 bulk=true sent_bytes=5140346 sent_packets=3627 lost_packets=110
+bulk bytes=9356 ms=12000.1
+bulk bytes=652143 ms=12000.1
+server conn=10 bulk=true sent_bytes=772212 sent_packets=604 lost_packets=53
+server conn=8 bulk=true sent_bytes=88018 sent_packets=72 lost_packets=28
+bulk bytes=3555256 ms=12000.1
+server conn=11 bulk=true sent_bytes=3884826 sent_packets=3085 lost_packets=162
+bulk bytes=4137908 ms=12000.1
+server conn=9 bulk=true sent_bytes=4390708 sent_packets=3492 lost_packets=84
+bulk bytes=4068896 ms=12000.1
+server conn=12 bulk=true sent_bytes=4319864 sent_packets=3430 lost_packets=95
+bulk bytes=18907 ms=12000.1
+server conn=14 bulk=true sent_bytes=117523 sent_packets=96 lost_packets=45
+bulk bytes=3072636 ms=12000.1
+server conn=16 bulk=true sent_bytes=3316256 sent_packets=2513 lost_packets=102
+bulk bytes=4677912 ms=12000.0
+server conn=13 bulk=true sent_bytes=4947646 sent_packets=3573 lost_packets=97
+bulk bytes=4079320 ms=12000.1
+server conn=15 bulk=true sent_bytes=4322842 sent_packets=3520 lost_packets=86
+bulk bytes=4121039 ms=12000.0
+server conn=17 bulk=true sent_bytes=4353088 sent_packets=3462 lost_packets=80
+bulk bytes=4319098 ms=12000.1
+server conn=19 bulk=true sent_bytes=4554316 sent_packets=3145 lost_packets=78
+bulk bytes=4382231 ms=12000.1
+server conn=18 bulk=true sent_bytes=4633441 sent_packets=3199 lost_packets=82
+bulk connect_ms=12034.7
+bulk bytes=0 ms=12034.7
+small connect_ms=9375.9
+run scenario=small engine=quinn small=0 failed=0 median_ms=nan max_ms=nan max_connect_ms=12035 lost_packets=1793 downloads_mb=70.8
+== version=this round=3
+bulk connect_ms=2.8
+bulk connect_ms=3.9
+bulk connect_ms=4.8
+bulk connect_ms=3.0
+bulk connect_ms=2.4
+bulk connect_ms=6.1
+bulk connect_ms=5.7
+bulk connect_ms=7.4
+bulk connect_ms=16.0
+bulk connect_ms=22.9
+bulk connect_ms=22.8
+bulk connect_ms=22.7
+bulk connect_ms=27.3
+bulk connect_ms=28.9
+bulk connect_ms=29.1
+bulk connect_ms=26.4
+bulk connect_ms=27.2
+bulk connect_ms=27.8
+bulk connect_ms=33.0
+bulk connect_ms=35.0
+small connect_ms=30.3
+small ms=44.9 ok=true
+small ms=37.0 ok=true
+small ms=40.7 ok=true
+small ms=42.8 ok=true
+small ms=41.0 ok=true
+small ms=17.0 ok=true
+small ms=39.9 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=41.1 ok=true
+small ms=42.1 ok=true
+small ms=40.9 ok=true
+small ms=41.1 ok=true
+small ms=39.9 ok=true
+small ms=40.9 ok=true
+small ms=41.1 ok=true
+small ms=39.8 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=42.4 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=39.8 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=37.6 ok=true
+small ms=41.0 ok=true
+small ms=41.1 ok=true
+small ms=41.0 ok=true
+small ms=42.4 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=39.9 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=40.1 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=38.7 ok=true
+small ms=42.3 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=40.0 ok=true
+small ms=40.9 ok=true
+small ms=41.2 ok=true
+small ms=39.8 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=42.4 ok=true
+small ms=40.9 ok=true
+small ms=38.7 ok=true
+small ms=39.8 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=39.9 ok=true
+server conn=21 bulk=false sent_bytes=16449 sent_packets=71 lost_packets=0
+bulk bytes=3688655 ms=12000.1
+server conn=4 bulk=true sent_bytes=3780518 sent_packets=2611 lost_packets=0
+bulk bytes=3748304 ms=12000.1
+server conn=2 bulk=true sent_bytes=3842078 sent_packets=2712 lost_packets=0
+bulk bytes=3670930 ms=12000.1
+server conn=1 bulk=true sent_bytes=3762381 sent_packets=2597 lost_packets=0
+bulk bytes=3745375 ms=12000.1
+server conn=3 bulk=true sent_bytes=3838598 sent_packets=2651 lost_packets=0
+bulk bytes=3463604 ms=12000.1
+server conn=6 bulk=true sent_bytes=3550418 sent_packets=2455 lost_packets=0
+bulk bytes=3520292 ms=12000.1
+server conn=7 bulk=true sent_bytes=3608498 sent_packets=2495 lost_packets=0
+bulk bytes=3629578 ms=12000.1
+server conn=5 bulk=true sent_bytes=3720267 sent_packets=2573 lost_packets=0
+bulk bytes=3520067 ms=12000.1
+server conn=8 bulk=true sent_bytes=3608198 sent_packets=2495 lost_packets=0
+bulk bytes=3429756 ms=12000.1
+server conn=9 bulk=true sent_bytes=3515790 sent_packets=2430 lost_packets=0
+bulk bytes=3454250 ms=12000.1
+server conn=10 bulk=true sent_bytes=3541050 sent_packets=2450 lost_packets=0
+bulk bytes=3486543 ms=12000.1
+server conn=11 bulk=true sent_bytes=3573870 sent_packets=2470 lost_packets=0
+bulk bytes=3498443 ms=12000.1
+server conn=12 bulk=true sent_bytes=3586170 sent_packets=2480 lost_packets=0
+bulk bytes=3627449 ms=12000.1
+server conn=13 bulk=true sent_bytes=3718110 sent_packets=2570 lost_packets=0
+bulk bytes=3514928 ms=12000.1
+server conn=14 bulk=true sent_bytes=3602910 sent_packets=2490 lost_packets=0
+bulk bytes=3541563 ms=12000.1
+server conn=15 bulk=true sent_bytes=3630707 sent_packets=2568 lost_packets=0
+bulk bytes=3641052 ms=12000.0
+server conn=18 bulk=true sent_bytes=3732000 sent_packets=2580 lost_packets=0
+bulk bytes=3529032 ms=12000.1
+server conn=17 bulk=true sent_bytes=3617546 sent_packets=2505 lost_packets=0
+bulk bytes=3556453 ms=12000.1
+server conn=16 bulk=true sent_bytes=3645510 sent_packets=2520 lost_packets=0
+bulk bytes=3457440 ms=12000.1
+server conn=20 bulk=true sent_bytes=3689390 sent_packets=2550 lost_packets=0
+bulk bytes=3472345 ms=12000.0
+server conn=19 bulk=true sent_bytes=3631950 sent_packets=2510 lost_packets=0
+run scenario=small engine=quinn small=57 failed=0 median_ms=41 max_ms=45 max_connect_ms=35 lost_packets=0 downloads_mb=71.2
+== version=main round=3
+bulk connect_ms=2.4
+bulk connect_ms=3.3
+bulk connect_ms=2.3
+bulk connect_ms=2.3
+bulk connect_ms=11.2
+bulk connect_ms=14.9
+bulk connect_ms=12.9
+bulk connect_ms=17.9
+bulk connect_ms=21.8
+bulk connect_ms=20.4
+bulk connect_ms=21.1
+bulk connect_ms=19.2
+bulk connect_ms=19.4
+bulk connect_ms=21.8
+bulk connect_ms=27.9
+bulk connect_ms=28.1
+bulk connect_ms=143.0
+bulk connect_ms=468.8
+bulk connect_ms=1120.2
+small connect_ms=31.3
+bulk connect_ms=3059.0
+small ms=120.5 ok=true
+small ms=105.8 ok=true
+small ms=29.8 ok=true
+small ms=93.5 ok=true
+small ms=214.9 ok=true
+small ms=29.0 ok=true
+small ms=30.4 ok=true
+small ms=30.4 ok=true
+small ms=29.2 ok=true
+small ms=88.0 ok=true
+small ms=30.9 ok=true
+small ms=205.6 ok=true
+small ms=86.6 ok=true
+small ms=28.6 ok=true
+small ms=203.4 ok=true
+small ms=87.7 ok=true
+small ms=30.4 ok=true
+small ms=30.3 ok=true
+small ms=29.6 ok=true
+small ms=29.6 ok=true
+small ms=86.1 ok=true
+small ms=29.2 ok=true
+small ms=86.4 ok=true
+small ms=83.7 ok=true
+small ms=88.2 ok=true
+small ms=30.1 ok=true
+small ms=89.0 ok=true
+small ms=89.8 ok=true
+small ms=88.8 ok=true
+small ms=29.8 ok=true
+small ms=202.0 ok=true
+small ms=28.9 ok=true
+small ms=29.8 ok=true
+small ms=29.1 ok=true
+small ms=86.7 ok=true
+small ms=28.9 ok=true
+small ms=433.2 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=30.9 ok=true
+small ms=30.9 ok=true
+small ms=437.0 ok=true
+small ms=30.6 ok=true
+small ms=30.2 ok=true
+server conn=20 bulk=false sent_bytes=23090 sent_packets=136 lost_packets=38
+bulk bytes=4019990 ms=12000.0
+server conn=1 bulk=true sent_bytes=4356639 sent_packets=3028 lost_packets=155
+bulk bytes=4983173 ms=12000.1
+server conn=2 bulk=true sent_bytes=5379216 sent_packets=3738 lost_packets=182
+bulk bytes=3116236 ms=12000.1
+bulk bytes=3798572 ms=12000.1
+server conn=4 bulk=true sent_bytes=3446867 sent_packets=2398 lost_packets=168
+server conn=3 bulk=true sent_bytes=4134150 sent_packets=2873 lost_packets=150
+bulk bytes=3492435 ms=12000.1
+server conn=5 bulk=true sent_bytes=3751443 sent_packets=2609 lost_packets=116
+bulk bytes=4332393 ms=12000.1
+server conn=6 bulk=true sent_bytes=4593169 sent_packets=3230 lost_packets=97
+bulk bytes=3800224 ms=12000.1
+server conn=9 bulk=true sent_bytes=4081272 sent_packets=2870 lost_packets=117
+bulk bytes=2612649 ms=12000.1
+server conn=7 bulk=true sent_bytes=2892631 sent_packets=2041 lost_packets=142
+bulk bytes=3856471 ms=12000.1
+server conn=8 bulk=true sent_bytes=4148421 sent_packets=2915 lost_packets=121
+bulk bytes=3304152 ms=12000.1
+server conn=12 bulk=true sent_bytes=3559779 sent_packets=2476 lost_packets=112
+bulk bytes=3006524 ms=12000.1
+server conn=10 bulk=true sent_bytes=3271696 sent_packets=2279 lost_packets=127
+bulk bytes=3382122 ms=12000.1
+server conn=11 bulk=true sent_bytes=3677980 sent_packets=2560 lost_packets=138
+bulk bytes=4509030 ms=12000.0
+server conn=13 bulk=true sent_bytes=4767327 sent_packets=3314 lost_packets=97
+bulk bytes=3066421 ms=12000.1
+server conn=14 bulk=true sent_bytes=3366027 sent_packets=2372 lost_packets=142
+bulk bytes=3671876 ms=12000.1
+server conn=15 bulk=true sent_bytes=3931284 sent_packets=2769 lost_packets=106
+bulk bytes=3139817 ms=12000.1
+server conn=16 bulk=true sent_bytes=3411237 sent_packets=2400 lost_packets=126
+bulk bytes=3622474 ms=12000.0
+server conn=18 bulk=true sent_bytes=3890703 sent_packets=2739 lost_packets=118
+bulk bytes=2016068 ms=12000.0
+server conn=21 bulk=true sent_bytes=2240797 sent_packets=1564 lost_packets=114
+bulk bytes=3647585 ms=12000.1
+bulk bytes=3652816 ms=12000.1
+server conn=19 bulk=true sent_bytes=3897080 sent_packets=2742 lost_packets=96
+server conn=17 bulk=true sent_bytes=3901447 sent_packets=2714 lost_packets=108
+run scenario=small engine=native small=44 failed=0 median_ms=31 max_ms=437 max_connect_ms=3059 lost_packets=2570 downloads_mb=71.0
+== version=this round=4
+bulk connect_ms=103.6
+bulk connect_ms=104.4
+bulk connect_ms=103.6
+mid connect_ms=144.3
+mid connect_ms=165.2
+mid ms=1129.1 ok=true
+server conn=4 bulk=false sent_bytes=1028794 sent_packets=714 lost_packets=0
+mid connect_ms=141.3
+mid ms=1091.8 ok=true
+server conn=5 bulk=false sent_bytes=1028734 sent_packets=714 lost_packets=0
+mid connect_ms=140.1
+mid ms=1048.9 ok=true
+server conn=6 bulk=false sent_bytes=1028757 sent_packets=713 lost_packets=0
+mid connect_ms=138.6
+mid ms=1115.8 ok=true
+server conn=7 bulk=false sent_bytes=1028654 sent_packets=712 lost_packets=0
+mid connect_ms=138.3
+mid ms=1120.8 ok=true
+server conn=8 bulk=false sent_bytes=1028654 sent_packets=713 lost_packets=0
+mid ms=1060.9 ok=true
+server conn=9 bulk=false sent_bytes=1028789 sent_packets=714 lost_packets=0
+bulk bytes=20539794 ms=12000.1
+bulk bytes=20716889 ms=12000.0
+bulk bytes=20692713 ms=12000.1
+server conn=3 bulk=true sent_bytes=21316130 sent_packets=14684 lost_packets=0
+server conn=1 bulk=true sent_bytes=21497630 sent_packets=14809 lost_packets=0
+server conn=2 bulk=true sent_bytes=21546998 sent_packets=14843 lost_packets=0
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=1104 max_ms=1129 max_connect_ms=165 lost_packets=0 downloads_mb=61.9
+== version=main round=4
+bulk connect_ms=103.5
+bulk connect_ms=104.5
+bulk connect_ms=103.5
+mid connect_ms=102.1
+mid ms=870.1 ok=true
+server conn=4 bulk=false sent_bytes=1118244 sent_packets=781 lost_packets=62
+mid connect_ms=103.3
+mid ms=814.7 ok=true
+server conn=5 bulk=false sent_bytes=1073642 sent_packets=752 lost_packets=31
+mid connect_ms=102.7
+mid ms=797.3 ok=true
+server conn=6 bulk=false sent_bytes=1031921 sent_packets=724 lost_packets=2
+mid connect_ms=103.2
+mid ms=770.3 ok=true
+server conn=7 bulk=false sent_bytes=1028996 sent_packets=721 lost_packets=0
+mid connect_ms=102.1
+mid ms=775.3 ok=true
+server conn=8 bulk=false sent_bytes=1029025 sent_packets=722 lost_packets=0
+mid connect_ms=102.7
+mid ms=775.6 ok=true
+server conn=9 bulk=false sent_bytes=1028993 sent_packets=721 lost_packets=0
+bulk bytes=10620401 ms=12000.1
+bulk bytes=13264055 ms=12000.0
+bulk bytes=13790023 ms=12000.1
+server conn=1 bulk=true sent_bytes=11552929 sent_packets=8021 lost_packets=404
+server conn=3 bulk=true sent_bytes=14813911 sent_packets=10284 lost_packets=399
+server conn=2 bulk=true sent_bytes=14312475 sent_packets=9937 lost_packets=428
+run scenario=mid3 engine=native mid=6 failed=0 median_ms=786 max_ms=870 max_connect_ms=104 lost_packets=1326 downloads_mb=37.7
+== version=this round=4
+bulk connect_ms=102.8
+bulk connect_ms=103.4
+bulk connect_ms=103.4
+mid connect_ms=130.8
+mid connect_ms=135.5
+mid ms=1116.0 ok=true
+server conn=4 bulk=false sent_bytes=1031477 sent_packets=721 lost_packets=0
+mid connect_ms=133.5
+mid ms=1124.3 ok=true
+server conn=5 bulk=false sent_bytes=1031420 sent_packets=720 lost_packets=0
+mid connect_ms=157.2
+mid ms=1084.3 ok=true
+server conn=6 bulk=false sent_bytes=1031478 sent_packets=722 lost_packets=0
+mid connect_ms=153.3
+mid ms=1083.3 ok=true
+server conn=7 bulk=false sent_bytes=1031460 sent_packets=721 lost_packets=0
+mid connect_ms=129.8
+mid ms=1083.6 ok=true
+server conn=8 bulk=false sent_bytes=1031437 sent_packets=721 lost_packets=0
+mid ms=1069.4 ok=true
+server conn=9 bulk=false sent_bytes=1031519 sent_packets=722 lost_packets=0
+bulk bytes=20612297 ms=12000.1
+bulk bytes=20746828 ms=12000.1
+bulk bytes=20628158 ms=12000.1
+server conn=3 bulk=true sent_bytes=21420536 sent_packets=14762 lost_packets=0
+server conn=1 bulk=true sent_bytes=21527512 sent_packets=14835 lost_packets=0
+server conn=2 bulk=true sent_bytes=21389856 sent_packets=14741 lost_packets=0
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=1084 max_ms=1124 max_connect_ms=157 lost_packets=0 downloads_mb=62.0
+== version=main round=4
+bulk connect_ms=104.0
+bulk connect_ms=104.6
+bulk connect_ms=105.1
+mid connect_ms=102.3
+mid ms=800.2 ok=true
+server conn=4 bulk=false sent_bytes=1031550 sent_packets=723 lost_packets=0
+mid connect_ms=103.3
+mid ms=795.6 ok=true
+server conn=5 bulk=false sent_bytes=1031541 sent_packets=723 lost_packets=0
+mid connect_ms=102.4
+mid ms=815.5 ok=true
+server conn=6 bulk=false sent_bytes=1044687 sent_packets=734 lost_packets=9
+mid connect_ms=103.5
+mid ms=797.0 ok=true
+server conn=7 bulk=false sent_bytes=1031576 sent_packets=724 lost_packets=0
+mid connect_ms=102.6
+mid ms=816.6 ok=true
+server conn=8 bulk=false sent_bytes=1046101 sent_packets=734 lost_packets=10
+mid connect_ms=102.8
+mid ms=821.2 ok=true
+server conn=9 bulk=false sent_bytes=1047581 sent_packets=736 lost_packets=11
+bulk bytes=12524986 ms=12000.1
+bulk bytes=11863486 ms=12000.1
+bulk bytes=11742668 ms=12000.1
+server conn=1 bulk=true sent_bytes=13528435 sent_packets=9326 lost_packets=418
+server conn=2 bulk=true sent_bytes=12853257 sent_packets=8861 lost_packets=416
+server conn=3 bulk=true sent_bytes=12747204 sent_packets=8788 lost_packets=409
+run scenario=mid3 engine=quinn mid=6 failed=0 median_ms=808 max_ms=821 max_connect_ms=105 lost_packets=1273 downloads_mb=36.1
+== version=this round=4
+bulk connect_ms=2.3
+bulk connect_ms=2.1
+bulk connect_ms=2.7
+bulk connect_ms=4.1
+bulk connect_ms=10.0
+bulk connect_ms=13.3
+bulk connect_ms=15.9
+bulk connect_ms=13.4
+bulk connect_ms=15.3
+bulk connect_ms=15.0
+bulk connect_ms=18.8
+bulk connect_ms=17.6
+bulk connect_ms=17.4
+bulk connect_ms=23.3
+bulk connect_ms=21.9
+bulk connect_ms=26.7
+bulk connect_ms=25.3
+bulk connect_ms=25.5
+bulk connect_ms=31.0
+bulk connect_ms=29.8
+small connect_ms=30.5
+small ms=20.8 ok=true
+small ms=51.2 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=30.0 ok=true
+small ms=29.5 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.8 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.5 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.1 ok=true
+small ms=51.2 ok=true
+small ms=30.1 ok=true
+small ms=29.9 ok=true
+small ms=30.1 ok=true
+small ms=30.2 ok=true
+small ms=29.7 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=30.2 ok=true
+small ms=29.9 ok=true
+small ms=29.9 ok=true
+small ms=29.6 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.8 ok=true
+small ms=29.9 ok=true
+small ms=30.0 ok=true
+small ms=29.9 ok=true
+small ms=29.4 ok=true
+small ms=30.0 ok=true
+server conn=21 bulk=false sent_bytes=13128 sent_packets=72 lost_packets=0
+bulk bytes=3812501 ms=12000.1
+server conn=1 bulk=true sent_bytes=3908669 sent_packets=2694 lost_packets=0
+bulk bytes=3487206 ms=12000.1
+server conn=3 bulk=true sent_bytes=3575631 sent_packets=2467 lost_packets=0
+bulk bytes=3523257 ms=12000.0
+server conn=2 bulk=true sent_bytes=3612461 sent_packets=2490 lost_packets=0
+bulk bytes=3682864 ms=12000.1
+server conn=4 bulk=true sent_bytes=3775973 sent_packets=2604 lost_packets=0
+bulk bytes=3591756 ms=12000.1
+server conn=7 bulk=true sent_bytes=3682656 sent_packets=2539 lost_packets=0
+bulk bytes=3556662 ms=12000.1
+server conn=5 bulk=true sent_bytes=3646745 sent_packets=2515 lost_packets=0
+bulk bytes=3632892 ms=12000.1
+server conn=6 bulk=true sent_bytes=3724764 sent_packets=2568 lost_packets=0
+bulk bytes=3570468 ms=12000.2
+server conn=8 bulk=true sent_bytes=3660876 sent_packets=2524 lost_packets=0
+bulk bytes=3503880 ms=12000.1
+server conn=9 bulk=true sent_bytes=3592632 sent_packets=2477 lost_packets=0
+bulk bytes=3588932 ms=12000.1
+server conn=10 bulk=true sent_bytes=3679752 sent_packets=2537 lost_packets=0
+bulk bytes=3502420 ms=12000.1
+server conn=11 bulk=true sent_bytes=3679752 sent_packets=2537 lost_packets=0
+bulk bytes=3630038 ms=12000.1
+bulk bytes=3539299 ms=12000.1
+server conn=14 bulk=true sent_bytes=3628932 sent_packets=2502 lost_packets=0
+server conn=12 bulk=true sent_bytes=3721860 sent_packets=2566 lost_packets=0
+bulk bytes=3547833 ms=12000.1
+server conn=13 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+bulk bytes=3451377 ms=12000.1
+server conn=15 bulk=true sent_bytes=3671040 sent_packets=2531 lost_packets=0
+bulk bytes=3544952 ms=12000.1
+server conn=16 bulk=true sent_bytes=3634740 sent_packets=2506 lost_packets=0
+bulk bytes=3503867 ms=12000.1
+bulk bytes=3495351 ms=12000.1
+server conn=19 bulk=true sent_bytes=3583920 sent_packets=2471 lost_packets=0
+bulk bytes=3415920 ms=12000.1
+server conn=17 bulk=true sent_bytes=3592632 sent_packets=2477 lost_packets=0
+server conn=18 bulk=true sent_bytes=3502608 sent_packets=2415 lost_packets=0
+bulk bytes=3547790 ms=12000.1
+server conn=20 bulk=true sent_bytes=3637644 sent_packets=2508 lost_packets=0
+run scenario=small engine=native small=62 failed=0 median_ms=30 max_ms=51 max_connect_ms=31 lost_packets=0 downloads_mb=71.1
+== version=main round=4
+bulk connect_ms=3.1
+bulk connect_ms=2.5
+bulk connect_ms=2.6
+bulk connect_ms=3.6
+bulk connect_ms=3.7
+bulk connect_ms=5.8
+bulk connect_ms=8.7
+bulk connect_ms=6.8
+bulk connect_ms=7.4
+bulk connect_ms=16.7
+bulk connect_ms=12.8
+bulk connect_ms=21.6
+bulk connect_ms=23.3
+bulk connect_ms=22.9
+bulk connect_ms=27.6
+bulk connect_ms=31.7
+bulk connect_ms=3058.4
+bulk connect_ms=3058.8
+small connect_ms=3059.9
+small ms=132.9 ok=true
+small ms=106.6 ok=true
+small ms=30.6 ok=true
+small ms=123.4 ok=true
+small ms=29.0 ok=true
+small ms=29.2 ok=true
+small ms=29.7 ok=true
+small ms=138.6 ok=true
+small ms=30.6 ok=true
+small ms=326.9 ok=true
+small ms=29.0 ok=true
+small ms=31.2 ok=true
+small ms=29.8 ok=true
+small ms=31.1 ok=true
+small ms=29.5 ok=true
+small ms=132.4 ok=true
+small ms=326.8 ok=true
+small ms=126.1 ok=true
+small ms=118.6 ok=true
+small ms=31.4 ok=true
+small ms=114.2 ok=true
+small ms=29.6 ok=true
+small ms=108.2 ok=true
+small ms=31.3 ok=true
+small ms=28.8 ok=true
+bulk connect_ms=11053.2
+small ms=516.6 ok=true
+server conn=19 bulk=false sent_bytes=25708 sent_packets=95 lost_packets=29
+bulk bytes=5134257 ms=12000.1
+server conn=2 bulk=true sent_bytes=5480658 sent_packets=3809 lost_packets=139
+bulk bytes=3950538 ms=12000.1
+server conn=1 bulk=true sent_bytes=4324610 sent_packets=3012 lost_packets=185
+bulk bytes=3743696 ms=12000.1
+server conn=3 bulk=true sent_bytes=4034707 sent_packets=2804 lost_packets=124
+bulk bytes=2826964 ms=12000.1
+server conn=4 bulk=true sent_bytes=3111675 sent_packets=2166 lost_packets=142
+bulk bytes=2669908 ms=12000.1
+server conn=10 bulk=true sent_bytes=2949734 sent_packets=2054 lost_packets=145
+bulk bytes=3862415 ms=12000.1
+server conn=9 bulk=true sent_bytes=4137623 sent_packets=2877 lost_packets=113
+bulk bytes=3901816 ms=12000.1
+server conn=7 bulk=true sent_bytes=4143359 sent_packets=2880 lost_packets=95
+bulk bytes=4774097 ms=12000.1
+bulk bytes=3495224 ms=12000.1
+server conn=8 bulk=true sent_bytes=3794628 sent_packets=2638 lost_packets=128
+server conn=6 bulk=true sent_bytes=5013906 sent_packets=3489 lost_packets=78
+bulk bytes=4536341 ms=12000.2
+server conn=5 bulk=true sent_bytes=4800565 sent_packets=3339 lost_packets=92
+bulk bytes=3632018 ms=12000.1
+server conn=11 bulk=true sent_bytes=3901881 sent_packets=2744 lost_packets=107
+bulk bytes=4996521 ms=12000.1
+server conn=12 bulk=true sent_bytes=5269498 sent_packets=3709 lost_packets=94
+bulk bytes=4924080 ms=12000.1
+server conn=13 bulk=true sent_bytes=5173894 sent_packets=3601 lost_packets=82
+bulk bytes=4415853 ms=12000.1
+server conn=14 bulk=true sent_bytes=4659196 sent_packets=3237 lost_packets=85
+bulk bytes=2517077 ms=12000.1
+server conn=17 bulk=true sent_bytes=2714257 sent_packets=1911 lost_packets=85
+bulk bytes=3703173 ms=12000.0
+server conn=15 bulk=true sent_bytes=3977256 sent_packets=2795 lost_packets=117
+bulk bytes=3588688 ms=12000.1
+server conn=16 bulk=true sent_bytes=3852274 sent_packets=2678 lost_packets=110
+bulk bytes=303924 ms=12000.1
+server conn=20 bulk=true sent_bytes=357867 sent_packets=260 lost_packets=20
+bulk bytes=4026487 ms=12000.1
+server conn=18 bulk=true sent_bytes=4226226 sent_packets=2941 lost_packets=60
+bulk connect_ms=12042.0
+bulk bytes=0 ms=12042.1
+run scenario=small engine=native small=26 failed=0 median_ms=31 max_ms=517 max_connect_ms=12042 lost_packets=2030 downloads_mb=71.0
+== version=this round=4
+bulk connect_ms=2.6
+bulk connect_ms=3.8
+bulk connect_ms=3.7
+bulk connect_ms=6.4
+bulk connect_ms=12.6
+bulk connect_ms=15.7
+bulk connect_ms=14.1
+bulk connect_ms=13.6
+bulk connect_ms=16.1
+bulk connect_ms=16.4
+bulk connect_ms=18.9
+bulk connect_ms=18.9
+bulk connect_ms=21.4
+bulk connect_ms=22.6
+bulk connect_ms=25.2
+bulk connect_ms=27.0
+bulk connect_ms=26.8
+bulk connect_ms=30.1
+bulk connect_ms=34.0
+bulk connect_ms=37.6
+small connect_ms=41.6
+small ms=45.0 ok=true
+small ms=36.9 ok=true
+small ms=41.1 ok=true
+small ms=41.2 ok=true
+small ms=40.9 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=17.1 ok=true
+small ms=40.9 ok=true
+small ms=38.6 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=41.1 ok=true
+small ms=40.9 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=17.1 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=38.6 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=40.7 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=40.8 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=38.5 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=38.7 ok=true
+small ms=40.9 ok=true
+small ms=40.9 ok=true
+small ms=41.0 ok=true
+small ms=41.0 ok=true
+server conn=21 bulk=false sent_bytes=16444 sent_packets=71 lost_packets=0
+bulk bytes=3659194 ms=12000.1
+server conn=2 bulk=true sent_bytes=3750445 sent_packets=2589 lost_packets=0
+bulk bytes=3725988 ms=12000.1
+server conn=1 bulk=true sent_bytes=3818680 sent_packets=2636 lost_packets=0
+bulk bytes=3718334 ms=12000.1
+server conn=3 bulk=true sent_bytes=3810916 sent_packets=2631 lost_packets=0
+bulk bytes=3645876 ms=12000.1
+server conn=4 bulk=true sent_bytes=3736867 sent_packets=2582 lost_packets=0
+bulk bytes=3606464 ms=12000.1
+server conn=6 bulk=true sent_bytes=3696579 sent_packets=2555 lost_packets=0
+bulk bytes=3518732 ms=12000.1
+bulk bytes=3531844 ms=12000.1
+server conn=5 bulk=true sent_bytes=3620264 sent_packets=2501 lost_packets=0
+server conn=7 bulk=true sent_bytes=3606939 sent_packets=2495 lost_packets=0
+bulk bytes=3705839 ms=12000.1
+server conn=8 bulk=true sent_bytes=3798219 sent_packets=2625 lost_packets=0
+bulk bytes=3470308 ms=12000.1
+server conn=10 bulk=true sent_bytes=3557430 sent_packets=2460 lost_packets=0
+bulk bytes=3512931 ms=12000.1
+server conn=9 bulk=true sent_bytes=3600990 sent_packets=2490 lost_packets=0
+bulk bytes=3556575 ms=12000.1
+server conn=11 bulk=true sent_bytes=3645510 sent_packets=2520 lost_packets=0
+bulk bytes=3437851 ms=12000.1
+server conn=12 bulk=true sent_bytes=3669510 sent_packets=2540 lost_packets=0
+bulk bytes=3455214 ms=12000.1
+server conn=14 bulk=true sent_bytes=3541980 sent_packets=2450 lost_packets=0
+bulk bytes=3524941 ms=12000.1
+server conn=13 bulk=true sent_bytes=3613320 sent_packets=2500 lost_packets=0
+bulk bytes=3557449 ms=12000.1
+server conn=15 bulk=true sent_bytes=3646470 sent_packets=2520 lost_packets=0
+bulk bytes=3456119 ms=12000.1
+server conn=18 bulk=true sent_bytes=3542912 sent_packets=2450 lost_packets=0
+bulk bytes=3514841 ms=12000.1
+server conn=16 bulk=true sent_bytes=3602912 sent_packets=2490 lost_packets=0
+bulk bytes=3456236 ms=12000.1
+server conn=17 bulk=true sent_bytes=3688110 sent_packets=2550 lost_packets=0
+bulk bytes=3569807 ms=12000.1
+server conn=19 bulk=true sent_bytes=3659100 sent_packets=2530 lost_packets=0
+bulk bytes=3571622 ms=12000.1
+server conn=20 bulk=true sent_bytes=3660990 sent_packets=2530 lost_packets=0
+run scenario=small engine=quinn small=57 failed=0 median_ms=41 max_ms=45 max_connect_ms=42 lost_packets=0 downloads_mb=71.2
+== version=main round=4
+bulk connect_ms=2.5
+bulk connect_ms=2.5
+bulk connect_ms=4.0
+bulk connect_ms=3.3
+bulk connect_ms=4.4
+bulk connect_ms=3.0
+bulk connect_ms=3.4
+bulk connect_ms=6.3
+bulk connect_ms=7.9
+bulk connect_ms=8.9
+bulk connect_ms=9.6
+bulk connect_ms=15.6
+bulk connect_ms=17.1
+bulk connect_ms=20.5
+bulk connect_ms=22.4
+bulk connect_ms=28.5
+bulk connect_ms=26.8
+bulk connect_ms=2179.3
+small connect_ms=5133.0
+small ms=655.3 ok=true
+small ms=33.1 ok=true
+small ms=159.4 ok=true
+small ms=125.0 ok=true
+small ms=125.8 ok=true
+small ms=489.5 ok=true
+small ms=122.6 ok=true
+small ms=121.7 ok=true
+small ms=30.4 ok=true
+small ms=563.3 ok=true
+server conn=19 bulk=false sent_bytes=27166 sent_packets=77 lost_packets=33
+bulk bytes=4608402 ms=12000.1
+server conn=1 bulk=true sent_bytes=5012931 sent_packets=3541 lost_packets=193
+bulk bytes=4748608 ms=12000.0
+server conn=4 bulk=true sent_bytes=5054508 sent_packets=3645 lost_packets=123
+bulk bytes=4446331 ms=12000.1
+server conn=2 bulk=true sent_bytes=4737849 sent_packets=3273 lost_packets=110
+bulk bytes=4684966 ms=12000.1
+server conn=3 bulk=true sent_bytes=5000782 sent_packets=3527 lost_packets=127
+bulk bytes=4637096 ms=12000.0
+server conn=7 bulk=true sent_bytes=4914336 sent_packets=3551 lost_packets=99
+bulk bytes=3949387 ms=12000.1
+server conn=8 bulk=true sent_bytes=4238746 sent_packets=3202 lost_packets=125
+bulk bytes=4731544 ms=12000.1
+server conn=9 bulk=true sent_bytes=4994472 sent_packets=3609 lost_packets=91
+bulk bytes=4568821 ms=12000.1
+server conn=10 bulk=true sent_bytes=4864621 sent_packets=3514 lost_packets=117
+bulk bytes=1490251 ms=12000.1
+server conn=5 bulk=true sent_bytes=1696539 sent_packets=1260 lost_packets=111
+bulk bytes=4880533 ms=12000.1
+server conn=6 bulk=true sent_bytes=5138299 sent_packets=3552 lost_packets=83
+bulk bytes=3397152 ms=12000.0
+server conn=12 bulk=true sent_bytes=3663464 sent_packets=2916 lost_packets=121
+bulk bytes=4421191 ms=12000.1
+server conn=11 bulk=true sent_bytes=4670748 sent_packets=3537 lost_packets=89
+bulk bytes=4588528 ms=12000.1
+server conn=14 bulk=true sent_bytes=4849876 sent_packets=3350 lost_packets=95
+bulk bytes=4808456 ms=12000.1
+server conn=16 bulk=true sent_bytes=5069357 sent_packets=3498 lost_packets=88
+bulk bytes=3185635 ms=12000.1
+server conn=13 bulk=true sent_bytes=3422641 sent_packets=2597 lost_packets=102
+bulk bytes=4641863 ms=12000.1
+server conn=17 bulk=true sent_bytes=4897735 sent_packets=3536 lost_packets=87
+bulk bytes=1258499 ms=12000.1
+server conn=15 bulk=true sent_bytes=1419031 sent_packets=1077 lost_packets=73
+bulk bytes=1936894 ms=12000.1
+server conn=18 bulk=true sent_bytes=2179548 sent_packets=1587 lost_packets=133
+bulk connect_ms=12038.9
+bulk bytes=0 ms=12038.9
+bulk connect_ms=12039.1
+bulk bytes=0 ms=12039.1
+run scenario=small engine=quinn small=10 failed=0 median_ms=125 max_ms=655 max_connect_ms=12039 lost_packets=2000 downloads_mb=71.0
+== version=this round=4
+bulk connect_ms=103.9
+bulk connect_ms=104.9
+bulk connect_ms=105.3
+bulk connect_ms=104.6
+bulk connect_ms=102.9
+bulk connect_ms=103.3
+bulk connect_ms=105.1
+bulk connect_ms=104.2
+bulk connect_ms=107.7
+bulk connect_ms=102.9
+bulk connect_ms=107.0
+bulk connect_ms=107.8
+bulk connect_ms=108.6
+bulk connect_ms=102.7
+bulk connect_ms=104.4
+bulk connect_ms=105.5
+bulk connect_ms=102.4
+bulk connect_ms=102.0
+bulk connect_ms=102.8
+bulk connect_ms=102.5
+mid connect_ms=128.7
+mid connect_ms=128.8
+mid ms=1104.6 ok=true
+server conn=21 bulk=false sent_bytes=1028711 sent_packets=713 lost_packets=0
+mid connect_ms=149.2
+mid ms=1093.1 ok=true
+server conn=22 bulk=false sent_bytes=1028694 sent_packets=713 lost_packets=0
+mid connect_ms=148.1
+mid ms=1056.3 ok=true
+server conn=23 bulk=false sent_bytes=1028773 sent_packets=714 lost_packets=0
+mid connect_ms=124.9
+mid ms=1089.3 ok=true
+server conn=24 bulk=false sent_bytes=1028797 sent_packets=714 lost_packets=0
+mid connect_ms=123.8
+mid ms=1057.1 ok=true
+server conn=25 bulk=false sent_bytes=1028760 sent_packets=713 lost_packets=0
+mid ms=1143.0 ok=true
+server conn=26 bulk=false sent_bytes=1028705 sent_packets=714 lost_packets=0
+bulk bytes=3191001 ms=12000.1
+bulk bytes=3081793 ms=12000.1
+bulk bytes=3137088 ms=12000.0
+bulk bytes=3291633 ms=12000.1
+bulk bytes=3210834 ms=12000.1
+bulk bytes=2979659 ms=12000.1
+bulk bytes=3237726 ms=12000.1
+bulk bytes=3190971 ms=12000.1
+bulk bytes=3166886 ms=12000.1
+bulk bytes=3219299 ms=12000.1
+bulk bytes=3215092 ms=12000.1
+bulk bytes=3227867 ms=12000.1
+bulk bytes=3276027 ms=12000.1
+bulk bytes=3012357 ms=12000.1
+bulk bytes=3139955 ms=12000.0
+bulk bytes=3188144 ms=12000.1
+bulk bytes=3195245 ms=12000.1
+bulk bytes=3034958 ms=12000.0
+bulk bytes=3264726 ms=12000.0
+bulk bytes=3114435 ms=12000.1
+server conn=3 bulk=true sent_bytes=3292454 sent_packets=2271 lost_packets=0
+server conn=4 bulk=true sent_bytes=3272126 sent_packets=2257 lost_packets=0
+server conn=5 bulk=true sent_bytes=3449270 sent_packets=2379 lost_packets=0
+server conn=2 bulk=true sent_bytes=3349082 sent_packets=2310 lost_packets=0
+server conn=1 bulk=true sent_bytes=3292454 sent_packets=2271 lost_packets=0
+server conn=9 bulk=true sent_bytes=3320042 sent_packets=2290 lost_packets=0
+server conn=16 bulk=true sent_bytes=3187910 sent_packets=2199 lost_packets=0
+server conn=6 bulk=true sent_bytes=3404258 sent_packets=2348 lost_packets=0
+server conn=7 bulk=true sent_bytes=3379574 sent_packets=2331 lost_packets=0
+server conn=11 bulk=true sent_bytes=3433298 sent_packets=2368 lost_packets=0
+server conn=12 bulk=true sent_bytes=3359246 sent_packets=2317 lost_packets=0
+server conn=10 bulk=true sent_bytes=3309878 sent_packets=2283 lost_packets=0
+server conn=13 bulk=true sent_bytes=3296810 sent_packets=2274 lost_packets=0
+server conn=8 bulk=true sent_bytes=3219854 sent_packets=2221 lost_packets=0
+server conn=15 bulk=true sent_bytes=3089174 sent_packets=2131 lost_packets=0
+server conn=14 bulk=true sent_bytes=3269222 sent_packets=2255 lost_packets=0
+server conn=20 bulk=true sent_bytes=3347630 sent_packets=2309 lost_packets=0
+server conn=19 bulk=true sent_bytes=3112406 sent_packets=2147 lost_packets=0
+server conn=18 bulk=true sent_bytes=3276482 sent_packets=2260 lost_packets=0
+server conn=17 bulk=true sent_bytes=3193718 sent_packets=2203 lost_packets=0
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=1091 max_ms=1143 max_connect_ms=149 lost_packets=0 downloads_mb=63.4
+== version=main round=4
+bulk connect_ms=103.6
+bulk connect_ms=104.5
+bulk connect_ms=103.3
+bulk connect_ms=104.7
+bulk connect_ms=101.8
+bulk connect_ms=102.0
+bulk connect_ms=101.9
+bulk connect_ms=102.5
+bulk connect_ms=102.3
+bulk connect_ms=102.0
+bulk connect_ms=101.9
+bulk connect_ms=102.2
+bulk connect_ms=101.9
+bulk connect_ms=101.7
+bulk connect_ms=101.7
+bulk connect_ms=102.5
+bulk connect_ms=102.4
+bulk connect_ms=102.2
+bulk connect_ms=102.1
+bulk connect_ms=102.6
+mid connect_ms=131.3
+mid connect_ms=130.4
+mid connect_ms=120.8
+mid connect_ms=129.0
+mid ms=1853.6 ok=true
+server conn=23 bulk=false sent_bytes=1061600 sent_packets=741 lost_packets=23
+mid connect_ms=124.6
+mid connect_ms=129.9
+mid ms=4513.7 ok=true
+server conn=22 bulk=false sent_bytes=1038577 sent_packets=726 lost_packets=7
+mid ms=2283.4 ok=true
+server conn=25 bulk=false sent_bytes=1047216 sent_packets=732 lost_packets=13
+mid ms=6554.1 ok=true
+server conn=21 bulk=false sent_bytes=1057068 sent_packets=739 lost_packets=19
+bulk bytes=3109855 ms=12000.0
+bulk bytes=3984949 ms=12000.4
+bulk bytes=3250523 ms=12000.1
+bulk bytes=3547393 ms=12000.1
+bulk bytes=2963520 ms=12000.0
+bulk bytes=2480935 ms=12000.1
+bulk bytes=3278670 ms=12000.1
+bulk bytes=3827364 ms=12000.1
+bulk bytes=4447821 ms=12000.1
+bulk bytes=2821431 ms=12000.0
+bulk bytes=3122507 ms=12000.1
+bulk bytes=3350421 ms=12000.1
+bulk bytes=3347607 ms=12000.1
+bulk bytes=2670896 ms=12000.1
+bulk bytes=2732797 ms=12000.0
+bulk bytes=4982456 ms=12000.0
+bulk bytes=1704322 ms=12000.1
+bulk bytes=2137663 ms=12000.0
+bulk bytes=2075767 ms=12000.1
+bulk bytes=2570999 ms=12000.0
+mid ms=2913.7 ok=true
+server conn=2 bulk=true sent_bytes=3313352 sent_packets=2304 lost_packets=60
+server conn=1 bulk=true sent_bytes=3762944 sent_packets=2616 lost_packets=63
+server conn=3 bulk=true sent_bytes=3455970 sent_packets=2402 lost_packets=62
+server conn=5 bulk=true sent_bytes=4222623 sent_packets=2935 lost_packets=59
+server conn=4 bulk=true sent_bytes=3196622 sent_packets=2223 lost_packets=71
+server conn=7 bulk=true sent_bytes=3496325 sent_packets=2430 lost_packets=63
+server conn=6 bulk=true sent_bytes=2650458 sent_packets=1843 lost_packets=61
+server conn=8 bulk=true sent_bytes=4042464 sent_packets=2809 lost_packets=55
+server conn=9 bulk=true sent_bytes=4669333 sent_packets=3245 lost_packets=46
+server conn=11 bulk=true sent_bytes=3002122 sent_packets=2089 lost_packets=58
+server conn=12 bulk=true sent_bytes=3553965 sent_packets=2470 lost_packets=58
+server conn=10 bulk=true sent_bytes=3313318 sent_packets=2303 lost_packets=53
+server conn=13 bulk=true sent_bytes=3529468 sent_packets=2453 lost_packets=47
+server conn=15 bulk=true sent_bytes=2899785 sent_packets=2017 lost_packets=36
+server conn=14 bulk=true sent_bytes=2878136 sent_packets=2001 lost_packets=72
+server conn=19 bulk=true sent_bytes=1837448 sent_packets=1279 lost_packets=36
+server conn=16 bulk=true sent_bytes=5219761 sent_packets=3626 lost_packets=46
+server conn=17 bulk=true sent_bytes=2216562 sent_packets=1545 lost_packets=40
+server conn=18 bulk=true sent_bytes=2287313 sent_packets=1591 lost_packets=41
+server conn=20 bulk=true sent_bytes=2734070 sent_packets=1902 lost_packets=38
+server conn=26 bulk=false sent_bytes=1040021 sent_packets=727 lost_packets=8
+mid ms=6347.7 ok=true
+server conn=24 bulk=false sent_bytes=1052485 sent_packets=745 lost_packets=15
+run scenario=mid20 engine=native mid=6 failed=0 median_ms=3714 max_ms=6554 max_connect_ms=131 lost_packets=1150 downloads_mb=62.4
+== version=this round=4
+bulk connect_ms=103.4
+bulk connect_ms=103.2
+bulk connect_ms=104.0
+bulk connect_ms=103.2
+bulk connect_ms=102.0
+bulk connect_ms=101.7
+bulk connect_ms=101.9
+bulk connect_ms=101.4
+bulk connect_ms=101.5
+bulk connect_ms=101.7
+bulk connect_ms=101.7
+bulk connect_ms=101.7
+bulk connect_ms=101.5
+bulk connect_ms=102.1
+bulk connect_ms=101.9
+bulk connect_ms=102.0
+bulk connect_ms=101.5
+bulk connect_ms=101.3
+bulk connect_ms=101.4
+bulk connect_ms=102.3
+mid connect_ms=165.9
+mid connect_ms=126.6
+mid ms=1103.7 ok=true
+server conn=21 bulk=false sent_bytes=1031534 sent_packets=723 lost_packets=0
+mid connect_ms=148.3
+mid ms=1117.9 ok=true
+server conn=22 bulk=false sent_bytes=1031404 sent_packets=720 lost_packets=0
+mid connect_ms=136.6
+mid ms=1132.9 ok=true
+server conn=23 bulk=false sent_bytes=1031394 sent_packets=720 lost_packets=0
+mid connect_ms=127.4
+mid ms=1043.1 ok=true
+server conn=24 bulk=false sent_bytes=1031423 sent_packets=720 lost_packets=0
+mid connect_ms=129.8
+mid ms=1101.2 ok=true
+server conn=25 bulk=false sent_bytes=1031418 sent_packets=721 lost_packets=0
+mid ms=1123.4 ok=true
+server conn=26 bulk=false sent_bytes=1031419 sent_packets=720 lost_packets=0
+bulk bytes=3480977 ms=12000.1
+bulk bytes=3144373 ms=12000.0
+bulk bytes=3300162 ms=12000.1
+bulk bytes=3128519 ms=12000.1
+bulk bytes=3318175 ms=12000.0
+bulk bytes=3116287 ms=12000.1
+bulk bytes=3128914 ms=12000.1
+bulk bytes=3273552 ms=12000.0
+bulk bytes=2995501 ms=12000.2
+bulk bytes=3271764 ms=12000.1
+bulk bytes=3253846 ms=12000.0
+bulk bytes=3161805 ms=12000.1
+bulk bytes=2986848 ms=12000.0
+bulk bytes=3186581 ms=12000.1
+bulk bytes=3100348 ms=12000.1
+bulk bytes=3028173 ms=12000.1
+bulk bytes=3143975 ms=12000.0
+bulk bytes=3115590 ms=12000.1
+bulk bytes=3185608 ms=12000.1
+bulk bytes=3087205 ms=12000.0
+server conn=6 bulk=true sent_bytes=3223887 sent_packets=2229 lost_packets=0
+server conn=1 bulk=true sent_bytes=3568169 sent_packets=2466 lost_packets=0
+server conn=5 bulk=true sent_bytes=3207665 sent_packets=2218 lost_packets=0
+server conn=7 bulk=true sent_bytes=3383287 sent_packets=2339 lost_packets=0
+server conn=2 bulk=true sent_bytes=3208104 sent_packets=2219 lost_packets=0
+server conn=3 bulk=true sent_bytes=3195169 sent_packets=2209 lost_packets=0
+server conn=4 bulk=true sent_bytes=3401607 sent_packets=2351 lost_packets=0
+server conn=12 bulk=true sent_bytes=3501187 sent_packets=2420 lost_packets=0
+server conn=8 bulk=true sent_bytes=3241663 sent_packets=2241 lost_packets=0
+server conn=10 bulk=true sent_bytes=3481025 sent_packets=2406 lost_packets=0
+server conn=9 bulk=true sent_bytes=3354247 sent_packets=2319 lost_packets=0
+server conn=11 bulk=true sent_bytes=3216825 sent_packets=2224 lost_packets=0
+server conn=13 bulk=true sent_bytes=3062935 sent_packets=2120 lost_packets=0
+server conn=14 bulk=true sent_bytes=3267129 sent_packets=2259 lost_packets=0
+server conn=15 bulk=true sent_bytes=3250367 sent_packets=2249 lost_packets=0
+server conn=16 bulk=true sent_bytes=3178921 sent_packets=2199 lost_packets=0
+server conn=17 bulk=true sent_bytes=3339775 sent_packets=2310 lost_packets=0
+server conn=19 bulk=true sent_bytes=3266167 sent_packets=2259 lost_packets=0
+server conn=18 bulk=true sent_bytes=3339758 sent_packets=2310 lost_packets=0
+server conn=20 bulk=true sent_bytes=3165487 sent_packets=2189 lost_packets=0
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=1111 max_ms=1133 max_connect_ms=166 lost_packets=0 downloads_mb=63.4
+== version=main round=4
+bulk connect_ms=104.5
+bulk connect_ms=105.4
+bulk connect_ms=104.5
+bulk connect_ms=103.4
+bulk connect_ms=105.7
+bulk connect_ms=101.8
+bulk connect_ms=102.4
+bulk connect_ms=102.7
+bulk connect_ms=102.9
+bulk connect_ms=102.8
+bulk connect_ms=101.9
+bulk connect_ms=102.2
+bulk connect_ms=102.3
+bulk connect_ms=102.4
+bulk connect_ms=102.5
+bulk connect_ms=102.2
+bulk connect_ms=102.8
+bulk connect_ms=102.7
+bulk connect_ms=103.1
+bulk connect_ms=102.0
+mid connect_ms=132.4
+mid connect_ms=122.9
+mid connect_ms=124.3
+mid ms=1239.7 ok=true
+server conn=22 bulk=false sent_bytes=1070537 sent_packets=748 lost_packets=27
+mid connect_ms=126.2
+mid ms=1011.1 ok=true
+server conn=23 bulk=false sent_bytes=1147892 sent_packets=808 lost_packets=79
+mid ms=926.4 ok=true
+mid ms=3985.5 ok=true
+mid connect_ms=118.6
+server conn=24 bulk=false sent_bytes=1185437 sent_packets=828 lost_packets=106
+server conn=21 bulk=false sent_bytes=1100999 sent_packets=768 lost_packets=49
+mid ms=926.9 ok=true
+mid connect_ms=104.1
+server conn=25 bulk=false sent_bytes=1154989 sent_packets=808 lost_packets=86
+mid ms=915.0 ok=true
+server conn=26 bulk=false sent_bytes=1182621 sent_packets=829 lost_packets=104
+bulk bytes=3550200 ms=12000.1
+bulk bytes=4161506 ms=12000.1
+bulk bytes=3231321 ms=12000.1
+bulk bytes=3588622 ms=12000.1
+bulk bytes=3389109 ms=12000.0
+bulk bytes=2328165 ms=12000.1
+bulk bytes=2379725 ms=12000.1
+bulk bytes=2954734 ms=12000.1
+bulk bytes=2846054 ms=12000.0
+bulk bytes=2890051 ms=12000.1
+bulk bytes=2219465 ms=12000.1
+bulk bytes=2559065 ms=12000.1
+bulk bytes=2868991 ms=12000.1
+bulk bytes=2599689 ms=12000.1
+bulk bytes=3028497 ms=12000.1
+bulk bytes=2325668 ms=12000.1
+bulk bytes=2408457 ms=12000.1
+bulk bytes=2967793 ms=12000.0
+bulk bytes=3321831 ms=12000.1
+bulk bytes=2610322 ms=12000.1
+server conn=3 bulk=true sent_bytes=3827159 sent_packets=2645 lost_packets=108
+server conn=1 bulk=true sent_bytes=3872258 sent_packets=2677 lost_packets=112
+server conn=4 bulk=true sent_bytes=3428491 sent_packets=2370 lost_packets=54
+server conn=6 bulk=true sent_bytes=4426174 sent_packets=3058 lost_packets=85
+server conn=2 bulk=true sent_bytes=3602311 sent_packets=2543 lost_packets=49
+server conn=5 bulk=true sent_bytes=2506943 sent_packets=1737 lost_packets=51
+server conn=8 bulk=true sent_bytes=3155186 sent_packets=2183 lost_packets=53
+server conn=7 bulk=true sent_bytes=2575273 sent_packets=1820 lost_packets=68
+server conn=9 bulk=true sent_bytes=3104909 sent_packets=2148 lost_packets=77
+server conn=10 bulk=true sent_bytes=3109115 sent_packets=2196 lost_packets=103
+server conn=12 bulk=true sent_bytes=2417505 sent_packets=1675 lost_packets=73
+server conn=11 bulk=true sent_bytes=2756309 sent_packets=1909 lost_packets=60
+server conn=13 bulk=true sent_bytes=3143829 sent_packets=2176 lost_packets=116
+server conn=14 bulk=true sent_bytes=2832815 sent_packets=1962 lost_packets=94
+server conn=15 bulk=true sent_bytes=3260214 sent_packets=2257 lost_packets=81
+server conn=16 bulk=true sent_bytes=2535482 sent_packets=1793 lost_packets=82
+server conn=18 bulk=true sent_bytes=3551219 sent_packets=2456 lost_packets=79
+server conn=19 bulk=true sent_bytes=3139844 sent_packets=2172 lost_packets=41
+server conn=17 bulk=true sent_bytes=2612819 sent_packets=1886 lost_packets=78
+server conn=20 bulk=true sent_bytes=2806931 sent_packets=2026 lost_packets=60
+run scenario=mid20 engine=quinn mid=6 failed=0 median_ms=969 max_ms=3986 max_connect_ms=132 lost_packets=1975 downloads_mb=58.2
