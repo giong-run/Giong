@@ -500,8 +500,8 @@ case "${1:-all}" in
     loom) run_loom ;;
     soak)
         case "${2:-all}" in
-            all | runtime | tls) run_soak "${2:-all}" ;;
-            *) echo "usage: $0 soak [runtime|tls]" >&2; exit 2 ;;
+            all | runtime | tls | h3) run_soak "${2:-all}" ;;
+            *) echo "usage: $0 soak [runtime|tls|h3]" >&2; exit 2 ;;
         esac
         ;;
     miri) run_miri "${2:-all}" ;;
@@ -510,6 +510,6 @@ case "${1:-all}" in
     sim) run_sim ;;
     sim-long) run_sim_long ;;
     all) run_test; run_fallback all; run_tsan all; run_loom ;;
-    *) echo "usage: $0 [test|fallback|epoll|seccomp|tsan|asan|loom|soak [runtime|tls]|miri [lib|tests|crates|tls|flate]|kani|sim|sim-long|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [test|fallback|epoll|seccomp|tsan|asan|loom|soak [runtime|tls|h3]|miri [lib|tests|crates|tls|flate]|kani|sim|sim-long|all]" >&2; exit 2 ;;
 esac
 echo "ok"
