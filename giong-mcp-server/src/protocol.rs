@@ -7,7 +7,7 @@
 
 use giong_json::{json, Map, Value};
 
-use crate::server::{Entry, Inner, Origin};
+use crate::server::{Failed, Inner, Origin, PromptEntry, ResourceEntry, ToolEntry};
 use crate::text::nearest;
 use crate::Output;
 use giong::error::Code;
@@ -22,23 +22,26 @@ pub(crate) const BATCHES: &str = "2025-03-26";
 pub(crate) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub(crate) const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
-const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 
 pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 const INTERNAL: i64 = -32603;
+/// Before 2026-07-28, which has [`INVALID_PARAMS`] for it.
+const RESOURCE_NOT_FOUND: i64 = -32002;
 const HEADER_MISMATCH: i64 = -32020;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
-/// How long a client may keep the tool list and what `server/discover`
-/// said, in milliseconds. Both are fixed while the process lives; a client
+/// How long a client may keep the lists and what `server/discover`
+/// said, in milliseconds. All are fixed while the process lives; a client
 /// that outlives a deploy sees the new ones within this time.
 const TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Most bytes in one answer.
 pub(crate) const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// Most values in an answer to `completion/complete`: the protocol's limit.
+const MAX_SUGGESTIONS: usize = 100;
 /// Most messages in one batch.
 pub(crate) const MAX_BATCH: usize = 32;
 
@@ -216,12 +219,55 @@ pub(crate) fn answer_text(id: Value, era: Era, answer: Result<Value, Refusal>) -
         .to_string()
 }
 
-/// What `subscriptions/listen` gets. Nothing a client can listen for ever
-/// changes, so it is told that it will hear nothing, and that this is all:
-/// a stream held open for nothing would cost both sides a connection.
-pub(crate) struct Listened {
-    pub(crate) acknowledged: Value,
-    pub(crate) result: Value,
+/// What a request asks for.
+pub(crate) enum Ask {
+    /// To hear when these resources change (`subscriptions/listen`).
+    News(Vec<String>),
+    /// Any other method.
+    Method(String, Map),
+}
+
+/// Whether the method runs a handler, which may tell of its progress.
+pub(crate) fn has_progress(method: &str) -> bool {
+    matches!(method, "tools/call" | "prompts/get" | "resources/read")
+}
+
+/// The parameter the `Mcp-Name` header repeats.
+pub(crate) fn named_by(method: &str) -> Option<&'static str> {
+    match method {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
+    }
+}
+
+fn invalid(why: impl Into<String>) -> Refusal {
+    Refusal::new(200, INVALID_PARAMS, why)
+}
+
+/// Parameters every method has the same way: a text called `name`.
+fn text<'a>(params: &'a Map, name: &str) -> Result<&'a str, Refusal> {
+    let text = params.get(name).and_then(Value::as_str);
+    text.ok_or_else(|| invalid(format!("{name} is missing or not a string")))
+}
+
+fn arguments(params: &mut Map) -> Result<Map, Refusal> {
+    match params.remove("arguments") {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(args)) => Ok(args),
+        Some(_) => Err(invalid("arguments must be an object")),
+    }
+}
+
+fn progress_token(params: &Map) -> Option<Value> {
+    params.get("_meta")?.get("progressToken").cloned()
+}
+
+fn unknown<'a>(kind: &str, name: &str, known: impl Iterator<Item = &'a str>) -> Refusal {
+    invalid(match nearest(name, known) {
+        Some(near) => format!("unknown {kind}: {name}; did you mean {near}?"),
+        None => format!("unknown {kind}: {name}"),
+    })
 }
 
 impl<S: 'static> Inner<S> {
@@ -229,45 +275,60 @@ impl<S: 'static> Inner<S> {
         json!({ "name": self.name.as_str(), "version": self.version.as_str() })
     }
 
-    fn capabilities(&self) -> Value {
-        json!({ "tools": { "listChanged": false } })
+    /// What this server has. None of it changes while the process lives.
+    fn capabilities(&self, era: Era) -> Value {
+        let mut has = json!({});
+        if !self.tools.is_empty() {
+            has["tools"] = json!({ "listChanged": false });
+        }
+        if !self.prompts.is_empty() {
+            has["prompts"] = json!({ "listChanged": false });
+        }
+        if !self.resources.is_empty() {
+            let subscribe = era == Era::Stateless && self.updates.is_some();
+            has["resources"] = json!({ "listChanged": false, "subscribe": subscribe });
+        }
+        if self.suggests() {
+            has["completions"] = json!({});
+        }
+        has
     }
 
-    pub(crate) fn listen(&self, id: &Value, params: &Map) -> Result<Listened, Refusal> {
-        if !params.get("notifications").is_some_and(Value::is_object) {
-            let why = "subscriptions/listen needs a notifications object";
-            return Err(Refusal::new(200, INVALID_PARAMS, why));
+    /// Whether it has arguments that a person may type.
+    fn suggests(&self) -> bool {
+        !self.prompts.is_empty() || self.resources.iter().any(|r| r.varies.is_some())
+    }
+
+    /// Reads what a request asks for, before anything of the answer is sent.
+    pub(crate) fn ask(&self, era: Era, method: String, params: Map) -> Result<Ask, Refusal> {
+        if era == Era::Stateless && method == "subscriptions/listen" {
+            return Ok(Ask::News(self.listens_to(&params)?));
         }
-        let mut acknowledged = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/subscriptions/acknowledged",
-            "params": { "_meta": {}, "notifications": {} },
-        });
-        acknowledged["params"]["_meta"][META_SUBSCRIPTION] = id.clone();
-        let mut result = self.complete(json!({}));
-        result["_meta"][META_SUBSCRIPTION] = id.clone();
-        Ok(Listened {
-            acknowledged,
-            result,
-        })
+        Ok(Ask::Method(method, params))
     }
 
     /// `result` with the fields every result of [`STATELESS`] has.
     fn complete(&self, mut result: Value) -> Value {
         result["resultType"] = "complete".into();
-        result["_meta"] = json!({});
+        if result.get("_meta").is_none() {
+            result["_meta"] = json!({});
+        }
         result["_meta"][META_SERVER] = self.info();
         result
     }
 
-    /// Answers any request but `subscriptions/listen`.
+    /// Answers a request, which has this `id`.
     pub(crate) async fn answer(
         &self,
+        id: &Value,
         era: Era,
-        method: &str,
-        params: Map,
+        ask: Ask,
         origin: Origin,
     ) -> Result<Value, Refusal> {
+        let (method, params) = match ask {
+            Ask::News(uris) => return Ok(self.complete(self.listen(id, uris, origin.notify).await)),
+            Ask::Method(method, params) => (method, params),
+        };
         let stateless = era == Era::Stateless;
         // The same for every client.
         let shared = |mut result: Value| {
@@ -277,11 +338,11 @@ impl<S: 'static> Inner<S> {
             }
             result
         };
-        let result = match method {
+        let result = match method.as_str() {
             "server/discover" if stateless => {
                 let mut result = json!({
                     "supportedVersions": supported(),
-                    "capabilities": self.capabilities(),
+                    "capabilities": self.capabilities(era),
                 });
                 if let Some(text) = &self.instructions {
                     result["instructions"] = text.as_str().into();
@@ -293,7 +354,7 @@ impl<S: 'static> Inner<S> {
                 let version = HANDSHAKE.into_iter().find(|&v| asked == Some(v));
                 let mut result = json!({
                     "protocolVersion": version.unwrap_or(HANDSHAKE[0]),
-                    "capabilities": self.capabilities(),
+                    "capabilities": self.capabilities(era),
                     "serverInfo": self.info(),
                 });
                 if let Some(text) = &self.instructions {
@@ -306,7 +367,22 @@ impl<S: 'static> Inner<S> {
                 let tools: Vec<Value> = self.tools.iter().map(|t| t.tool.listed.clone()).collect();
                 shared(json!({ "tools": tools }))
             }
-            "tools/call" => self.call(era, params, origin).await?,
+            "tools/call" => self.tools_call(era, params, origin).await?,
+            "prompts/list" if !self.prompts.is_empty() => {
+                let prompts: Vec<Value> = self.prompts.iter().map(|p| p.listed.clone()).collect();
+                shared(json!({ "prompts": prompts }))
+            }
+            "prompts/get" if !self.prompts.is_empty() => self.prompts_get(params, origin).await?,
+            "resources/list" if !self.resources.is_empty() => {
+                shared(json!({ "resources": self.listed(false) }))
+            }
+            "resources/templates/list" if !self.resources.is_empty() => {
+                shared(json!({ "resourceTemplates": self.listed(true) }))
+            }
+            "resources/read" if !self.resources.is_empty() => {
+                self.resources_read(era, params, origin).await?
+            }
+            "completion/complete" if self.suggests() => self.suggest(&params)?,
             _ => {
                 let why = format!("method not found: {method}");
                 return Err(Refusal::new(404, METHOD_NOT_FOUND, why));
@@ -319,32 +395,124 @@ impl<S: 'static> Inner<S> {
         })
     }
 
-    pub(crate) fn tool(&self, name: &str) -> Option<&Entry<S>> {
+    pub(crate) fn tool(&self, name: &str) -> Option<&ToolEntry<S>> {
         self.tools.iter().find(|t| t.tool.name == name)
     }
 
-    async fn call(&self, era: Era, mut params: Map, origin: Origin) -> Result<Value, Refusal> {
-        let refuse = |why: String| Refusal::new(200, INVALID_PARAMS, why);
-        let Some(Value::String(name)) = params.get("name") else {
-            return Err(refuse("name is missing or not a string".into()));
+    fn prompt(&self, name: &str) -> Result<&PromptEntry<S>, Refusal> {
+        let known = || self.prompts.iter().map(|p| p.name.as_str());
+        let prompt = self.prompts.iter().find(|p| p.name == name);
+        prompt.ok_or_else(|| unknown("prompt", name, known()))
+    }
+
+    /// The entries of the resources, or of the templates.
+    fn listed(&self, templates: bool) -> Vec<Value> {
+        let these = |r: &&ResourceEntry<S>| r.varies.is_some() == templates;
+        let entries = self.resources.iter().filter(these);
+        entries.map(|r| r.declared.listed.clone()).collect()
+    }
+
+    async fn prompts_get(&self, mut params: Map, origin: Origin) -> Result<Value, Refusal> {
+        let entry = self.prompt(text(&params, "name")?)?;
+        let token = progress_token(&params);
+        let args = arguments(&mut params)?;
+        if let Some((name, _)) = args.iter().find(|(_, v)| !v.is_string()) {
+            return Err(invalid(format!("{name}: a prompt's arguments are strings")));
+        }
+        match self.get_prompt(entry, args, token, origin).await {
+            Ok(messages) => {
+                let mut result = messages.result();
+                result["description"] = entry.listed["description"].clone();
+                Ok(result)
+            }
+            Err(Failed::Hidden(why)) => Err(Refusal::new(200, INTERNAL, why)),
+            Err(failed) => Err(invalid(failed.into_text())),
+        }
+    }
+
+    async fn resources_read(
+        &self,
+        era: Era,
+        params: Map,
+        origin: Origin,
+    ) -> Result<Value, Refusal> {
+        let uri = text(&params, "uri")?;
+        let missing = |why: Option<String>| {
+            let mut message = format!("resource not found: {uri}");
+            if let Some(why) = why {
+                message = format!("{message} ({why})");
+            }
+            let code = match era {
+                Era::Stateless => INVALID_PARAMS,
+                Era::Handshake => RESOURCE_NOT_FOUND,
+            };
+            let mut refusal = Refusal::new(200, code, message);
+            refusal.data = Some(json!({ "uri": uri }));
+            refusal
         };
+        let Some((entry, variables)) = self.resource(uri) else {
+            return Err(missing(None));
+        };
+        let token = progress_token(&params);
+        let contents = match self.read_resource(entry, variables, token, origin).await {
+            Ok(contents) => contents,
+            // Variables the handler cannot read name nothing either.
+            Err(Failed::NotFound(why) | Failed::Arguments(why)) => return Err(missing(Some(why))),
+            Err(Failed::Shown(why)) => return Err(invalid(why)),
+            Err(Failed::Hidden(why)) => return Err(Refusal::new(200, INTERNAL, why)),
+        };
+        let contents = contents.at(uri, entry.declared.mime.as_deref());
+        let mut result = json!({ "contents": [contents] });
+        if era == Era::Stateless {
+            entry.declared.cache.mark(&mut result);
+        }
+        Ok(result)
+    }
+
+    /// What a person may mean who has typed a part of an argument: the names
+    /// of an enum that begin with it.
+    fn suggest(&self, params: &Map) -> Result<Value, Refusal> {
+        let part = |object: &str, name: &str| {
+            let text = params.get(object).and_then(|o| o.get(name)?.as_str());
+            text.ok_or_else(|| invalid(format!("{object}.{name} is missing or not a string")))
+        };
+        let schema = match part("ref", "type")? {
+            "ref/prompt" => &self.prompt(part("ref", "name")?)?.schema,
+            "ref/resource" => {
+                let uri = part("ref", "uri")?;
+                let entry = self.resources.iter().find(|r| r.uri == uri);
+                match entry.map(|r| &r.varies) {
+                    Some(Some(varies)) => &varies.schema,
+                    Some(None) => &Value::Null,
+                    None => return Err(invalid(format!("unknown resource template: {uri}"))),
+                }
+            }
+            other => return Err(invalid(format!("unknown kind of reference: {other}"))),
+        };
+        let (name, typed) = (part("argument", "name")?, part("argument", "value")?);
+        let field = schema.get("properties").and_then(|p| p.get(name));
+        let mut names = field.map_or(Vec::new(), |f| crate::tool::names(&f["enum"]));
+        names.retain(|name| name.starts_with(typed));
+        let total = names.len();
+        names.truncate(MAX_SUGGESTIONS);
+        let more = names.len() < total;
+        Ok(json!({ "completion": { "values": names, "total": total, "hasMore": more } }))
+    }
+
+    async fn tools_call(
+        &self,
+        era: Era,
+        mut params: Map,
+        origin: Origin,
+    ) -> Result<Value, Refusal> {
+        let name = text(&params, "name")?;
         let Some(entry) = self.tool(name) else {
             let known = self.tools.iter().map(|t| t.tool.name.as_str());
-            return Err(refuse(match nearest(name, known) {
-                Some(near) => format!("unknown tool: {name}; did you mean {near}?"),
-                None => format!("unknown tool: {name}"),
-            }));
+            return Err(unknown("tool", name, known));
         };
-        let token = params
-            .get("_meta")
-            .and_then(|m| m.get("progressToken"))
-            .cloned();
-        let args = match params.remove("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(args)) => args,
-            Some(_) => return Err(refuse("arguments must be an object".into())),
-        };
-        Ok(match self.run(entry, args, token, origin).await {
+        let token = progress_token(&params);
+        let args = arguments(&mut params)?;
+        Ok(match self.call_tool(entry, args, token, origin).await {
             Ok(output) => {
                 let mut result = json!({ "content": output.content });
                 // The versions with a handshake have objects only; the text
@@ -358,7 +526,9 @@ impl<S: 'static> Inner<S> {
             }
             // An error of the tool is an answer: the model reads it, and
             // tries again.
-            Err(why) => json!({ "content": Output::text(why).content, "isError": true }),
+            Err(why) => {
+                json!({ "content": Output::text(why.into_text()).content, "isError": true })
+            }
         })
     }
 }

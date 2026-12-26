@@ -1,4 +1,4 @@
-//! What a tool's failure says to whoever runs the server: JSON lines on
+//! What a handler's failure says to whoever runs the server: JSON lines on
 //! standard error, which MCP leaves free for logs on stdio too.
 //!
 //! One thread of the process writes them, so that a worker never waits for
@@ -40,9 +40,11 @@ fn writer() -> &'static SyncSender<Entry> {
     })
 }
 
-/// Logs why `tool` failed.
-pub(crate) fn failed(code: Code, tool: &str, why: &str) {
-    let line = json!({ "level": "error", "code": code.to_string(), "tool": tool, "error": why });
+/// Logs why the `kind` called `name` failed.
+pub(crate) fn failed(code: Code, kind: &str, name: &str, why: &str) {
+    let mut line = json!({ "level": "error", "code": code.to_string() });
+    line[kind] = name.into();
+    line["error"] = why.into();
     let _ = writer().try_send(Entry::Line(format!("{line}\n")));
 }
 

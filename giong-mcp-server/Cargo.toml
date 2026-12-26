@@ -11,8 +11,8 @@ documentation = "https://docs.rs/giong-mcp-server"
 keywords = ["mcp", "agent", "tools", "server", "json-schema"]
 categories = ["asynchronous", "network-programming", "web-programming::http-server"]
 exclude = ["fuzz/", "conformance/"]
-# Prompts, resources and questions to the user are still to come: the crate
-# is released once with its whole API.
+# Questions to the user are still to come: the crate is released once with
+# its whole API.
 publish = false
 
 [dependencies]

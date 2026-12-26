@@ -14,8 +14,8 @@ use giong_http::{Body, BodySender, Handler, Request, Response};
 use giong_json::{json, Map, Value};
 
 use crate::protocol::{
-    self, answer_text, Era, Message, Refusal, BATCHES, INVALID_REQUEST, MAX_BATCH, PARSE_ERROR,
-    STATELESS,
+    self, answer_text, Ask, Era, Message, Refusal, BATCHES, INVALID_REQUEST, MAX_BATCH,
+    PARSE_ERROR, STATELESS,
 };
 use crate::server::{is_token, until, Inner, Origin};
 use crate::text::base64;
@@ -61,13 +61,13 @@ impl<S: 'static> App<S> {
     /// # }
     /// ```
     ///
-    /// Cancel safe: dropped early, it drops the tool's future with it. An
+    /// Cancel safe: dropped early, it drops the handler's future with it. An
     /// event stream it has answered with goes on by itself.
     pub async fn handle(&self, req: Request) -> Response {
         self.answer_http(req, None).await
     }
 
-    /// The same, for a caller the service has already checked: tools see
+    /// The same, for a caller the service has already checked: handlers see
     /// who it is with [`Call::caller`](crate::Call::caller).
     ///
     /// Cancel safe, like [`handle`](Self::handle).
@@ -142,30 +142,24 @@ impl<S: 'static> App<S> {
             Err(refusal) => return refuse(Some(id), refusal),
         };
 
-        if era == Era::Stateless && method == "subscriptions/listen" {
-            return match self.0.listen(&id, &params) {
-                Ok(listened) => {
-                    let end = answer_text(id, era, Ok(listened.result));
-                    let first = event(&listened.acknowledged.to_string());
-                    events(first + &event(&end))
-                }
-                Err(refusal) => refuse(Some(id), refusal),
-            };
-        }
-        let wants_progress = method == "tools/call"
+        let wants_progress = protocol::has_progress(&method)
             && params
                 .get("_meta")
                 .and_then(|m| m.get("progressToken"))
                 .is_some_and(is_token)
             && takes_events(&req);
-        if wants_progress {
-            return self.stream(id, era, method, params, caller);
+        let ask = match self.0.ask(era, method, params) {
+            Ok(ask) => ask,
+            Err(refusal) => return refuse(Some(id), refusal),
+        };
+        if wants_progress || matches!(ask, Ask::News(_)) {
+            return self.stream(id, era, ask, caller);
         }
         let origin = Origin {
             caller,
             notify: None,
         };
-        let answer = self.0.answer(era, &method, params, origin).await;
+        let answer = self.0.answer(&id, era, ask, origin).await;
         let status = match &answer {
             // The versions with a handshake have the error in the body only.
             Err(refusal) if era == Era::Stateless => refusal.status,
@@ -174,16 +168,9 @@ impl<S: 'static> App<S> {
         json_response(status, answer_text(id, era, answer))
     }
 
-    /// Answers with a stream: what the tool says about its progress, then
-    /// its answer. The work ends when the client leaves.
-    fn stream(
-        &self,
-        id: Value,
-        era: Era,
-        method: String,
-        params: Map,
-        caller: Option<Caller>,
-    ) -> Response {
+    /// Answers with a stream: what the handler says about its progress, or
+    /// the news, then the answer. The work ends when the client leaves.
+    fn stream(&self, id: Value, era: Era, ask: Ask, caller: Option<Caller>) -> Response {
         let (sender, body) = Body::channel();
         let sender = Rc::new(sender);
         let app = self.clone();
@@ -209,7 +196,7 @@ impl<S: 'static> App<S> {
                     }))
                 })),
             };
-            let answer = app.0.answer(era, &method, params, origin);
+            let answer = app.0.answer(&id, era, ask, origin);
             let answer = until(answer, left(&sender)).await;
             drop(open);
             if let Ok(answer) = answer {
@@ -236,7 +223,8 @@ impl<S: 'static> App<S> {
                         caller: caller.clone(),
                         notify: None,
                     };
-                    let answer = self.0.answer(era, &method, params, origin).await;
+                    let ask = Ask::Method(method, params);
+                    let answer = self.0.answer(&id, era, ask, origin).await;
                     answer_text(id, era, answer)
                 }
                 Ok(Message::Notification { .. } | Message::Response) => continue,
@@ -304,14 +292,12 @@ impl<S: 'static> Inner<S> {
     /// says.
     fn check_headers(&self, req: &Request, method: &str, params: &Map) -> Result<(), Refusal> {
         must_say(req, "Mcp-Method", method, false)?;
-        if method != "tools/call" {
-            return Ok(());
-        }
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Ok(()); // refused with the parameters
+        let named = protocol::named_by(method).and_then(|key| params.get(key));
+        let Some(name) = named.and_then(Value::as_str) else {
+            return Ok(()); // refused with the parameters, if it needs one
         };
         must_say(req, "Mcp-Name", name, true)?;
-        let Some(entry) = self.tool(name) else {
+        let Some(entry) = self.tool(name).filter(|_| method == "tools/call") else {
             return Ok(());
         };
         for arg in &entry.tool.headers {

@@ -85,8 +85,11 @@ on:
 permissions:
   contents: read
 
+# A merge ends the short run of the merge before it. The nightly run, and one dispatched on
+# main, take up to half an hour and are in groups of their own: on 11 of the 30 nights to
+# 2026-12-26 a merge had ended the nightly run, and with it that night's fuzzing.
 concurrency:
-  group: fuzz-${{ github.ref }}
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
