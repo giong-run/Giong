@@ -18,6 +18,8 @@ use rustls::crypto::cipher::{AeadKey, Iv, Nonce};
 use rustls::quic::{self, DirectionalKeys, HeaderProtectionKey, Keys, PacketKey, PacketKeySet};
 use rustls::{CipherSuite, CipherSuiteCommon, Error, SupportedCipherSuite, Tls13CipherSuite};
 
+pub use super::packet::{pair, Pair};
+
 /// The longest key: AES-256's and ChaCha20's.
 const MAX_KEY: usize = 32;
 const IV: usize = 12;
@@ -510,14 +512,6 @@ pub enum SpaceKeys {
     Made(Keys),
     /// 1-RTT keys, made again.
     Again(Box<Again>),
-}
-
-/// One direction's header protection and packet key.
-pub type Pair<'a> = (&'a dyn HeaderProtectionKey, &'a dyn PacketKey);
-
-/// The two of `keys`.
-pub fn pair(keys: &DirectionalKeys) -> Pair<'_> {
-    (&*keys.header, &*keys.packet)
 }
 
 impl SpaceKeys {
