@@ -511,6 +511,7 @@ pub struct StreamBody {
 
 impl StreamBody {
     /// The next piece the producer sent.
+    #[cfg(any(test, feature = "http3", feature = "client"))]
     pub(crate) async fn next(&self) -> Next {
         poll_fn(|cx| self.poll_next(cx.waker())).await
     }
