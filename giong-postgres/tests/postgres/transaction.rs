@@ -2,12 +2,13 @@
 //! nothing sent in a transaction runs when its `BEGIN` failed.
 //!
 //! The connections go through a proxy in this process, which writes down
-//! what the client sends, can change `BEGIN` into an error the real server
-//! reports, and can hold the server's answers back.
+//! what the client sends, can change `BEGIN`, or the start of a pool's reset,
+//! into an error the real server reports, and can hold the server's answers
+//! back.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::pin::{pin, Pin};
+use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -16,11 +17,11 @@ use giong::net::{TcpListener, TcpStream, UnixStream};
 use giong::time::sleep;
 use giong_postgres::{types::ToSql, Client, Config, Error, ErrorKind, Pool, Tls};
 
-use crate::run;
 use crate::server::Server;
+use crate::{all, run, start};
 
 #[derive(Default)]
-struct Wire {
+pub(crate) struct Wire {
     /// The tags of the client's messages after its login, a new entry each
     /// time it sends after the server did: one entry is one round trip.
     turns: RefCell<Vec<String>>,
@@ -28,6 +29,12 @@ struct Wire {
     answered: Cell<bool>,
     /// Every `BEGIN` becomes `BEGIM`, a syntax error.
     break_begin: Cell<bool>,
+    /// The next request that begins with `SET exit_on_error = on`, as a
+    /// pool's reset of a session does, begins with an error instead.
+    pub(crate) break_reset: Cell<bool>,
+    /// The next request that goes ahead of such a reset has an error in its
+    /// second statement, when an error ends the session.
+    pub(crate) break_guard: Cell<bool>,
     /// The server's answers wait here in the proxy.
     hold: Cell<bool>,
 }
@@ -62,7 +69,7 @@ async fn until(what: &str, mut happened: impl FnMut() -> bool) {
 
 /// A proxy in front of the server, and the configuration to connect through
 /// it.
-fn proxy(s: &Server) -> (Config, Rc<Wire>) {
+pub(crate) fn proxy(s: &Server) -> (Config, Rc<Wire>) {
     let wire = Rc::new(Wire::default());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -110,6 +117,15 @@ async fn requests(client: Rc<TcpStream>, server: Rc<UnixStream>, wire: Rc<Wire>)
                     if let Some(at) = message.windows(6).position(|w| w == b"BEGIN\0") {
                         message[at + 4] = b'M';
                     }
+                }
+                let (reset, error) = (b"SET exit_on_error = on", b"SELECT 1 / 0          ");
+                if message[5..].starts_with(reset) && wire.break_reset.take() {
+                    message[5..][..error.len()].copy_from_slice(error);
+                }
+                let second = b"; SET SESSION AUTHORIZATION DEFAULT; RESET ALL\0";
+                if message.ends_with(second) && wire.break_guard.take() {
+                    let at = message.len() - second.len();
+                    message[at..][..35].copy_from_slice(b"; SELECT 1 / 0                     ");
                 }
                 let mut turns = wire.turns.borrow_mut();
                 if wire.answered.replace(false) || turns.is_empty() {
@@ -193,12 +209,6 @@ async fn both<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (
     (one.unwrap(), two.unwrap())
 }
 
-/// Polls `f` once, and expects it to wait.
-async fn start<T>(f: &mut Pin<Box<impl Future<Output = T>>>) {
-    let waits = poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_pending())).await;
-    assert!(waits, "it has to wait for the server");
-}
-
 /// The connection runs statements outside any transaction, and nothing is
 /// left in flight.
 async fn assert_usable(client: &mut Client, other: &Client, table: &str) {
@@ -242,12 +252,12 @@ fn begin_travels_with_the_first_request() {
         assert_eq!(wire.turns(), ["PBEBESQ"]);
         assert_eq!(count(&other, "tx_trips").await, 4);
 
-        // Two at once: the second waits for the answer to BEGIN.
+        // Two at once go together.
         let tx = client.transaction().await.unwrap();
         let (a, b) = both(tx.execute(insert, &[]), tx.execute(insert, &[])).await;
         assert_eq!((a.unwrap(), b.unwrap()), (1, 1));
         tx.commit().await.unwrap();
-        assert_eq!(wire.turns()[0], "PBEBES");
+        assert_eq!(wire.turns(), ["PBEBEHBES", "Q"]);
         assert_eq!(count(&other, "tx_trips").await, 6);
 
         // Two at once that are the same new statement: prepared once.
@@ -291,6 +301,153 @@ fn begin_travels_with_the_first_request() {
         }
         assert_usable(&mut client, &other, "tx_trips").await;
         assert_eq!(count(&other, "tx_trips").await, 9 + 10 + 1);
+    });
+}
+
+/// Statements sent at the same moment as the first one share its request,
+/// and end as requests of their own would.
+#[test]
+fn statements_at_once_travel_with_begin_together() {
+    run(|s| async move {
+        let (mut client, wire, other) = setup(s, "tx_at_once").await;
+        let index = "CREATE UNIQUE INDEX ON tx_at_once (id)";
+        other.batch_execute(index).await.unwrap();
+        let insert = "INSERT INTO tx_at_once VALUES ($1)";
+        let ends = ["COMMIT", "END", "ABORT", "ROLLBACK"];
+        let points = ["SAVEPOINT a", "ROLLBACK TO SAVEPOINT a"];
+        for sql in [insert, ""].iter().chain(&points).chain(&ends) {
+            client.batch_execute("BEGIN").await.unwrap();
+            // Prepared, whether it works or not.
+            let _ = client.execute(sql, &[]).await;
+            client.batch_execute("ROLLBACK").await.unwrap();
+        }
+        wire.turns();
+
+        // Each is answered when it is done, one without a statement too.
+        let tx = client.transaction().await.unwrap();
+        let n = all([
+            tx.execute(insert, &[&1i32]),
+            tx.execute("", &[]),
+            tx.execute(insert, &[&2i32]),
+        ])
+        .await;
+        assert_eq!(n.map(Result::unwrap), [1, 0, 1]);
+        assert_eq!(tx.in_flight(), 0);
+        assert_eq!(count(&other, "tx_at_once").await, 0);
+        tx.commit().await.unwrap();
+        assert_eq!(wire.turns(), ["PBEBEHBEHBES", "Q"]);
+        assert_eq!(count(&other, "tx_at_once").await, 2);
+
+        // One fails: those before it have run, those after it are refused.
+        let tx = client.transaction().await.unwrap();
+        let results = all([
+            tx.execute("", &[]),
+            tx.execute(insert, &[&1i32]),
+            tx.execute(insert, &[&3i32]),
+            tx.execute(insert, &[&4i32]),
+        ])
+        .await;
+        let codes = results
+            .each_ref()
+            .map(|r| r.as_ref().map_err(|e| e.server_code()));
+        let refused = Err(Some("25P02"));
+        assert_eq!(codes, [Ok(&0), Err(Some("23505")), refused, refused]);
+        // The server skipped them, and sent no error for them.
+        for r in &results[2..] {
+            assert!(matches!(r, Err(e) if e.db().is_none()), "{r:?}");
+        }
+        assert_eq!(wire.turns(), ["PBEBEHBEHBEHBES"]);
+        assert_eq!(tx.in_flight(), 0);
+        let e = tx.execute(insert, &[&5i32]).await.unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
+        let e = tx.commit().await.unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
+        assert_eq!(count(&other, "tx_at_once").await, 2);
+        wire.turns();
+
+        // What takes the transaction back to a savepoint is not skipped:
+        // it goes in a request of its own, and what comes after it too.
+        let tx = client.transaction().await.unwrap();
+        let [a, b, c, d] = all([
+            tx.execute("SAVEPOINT a", &[]),
+            tx.execute(insert, &[&1i32]),
+            tx.execute("ROLLBACK TO SAVEPOINT a", &[]),
+            tx.execute(insert, &[&3i32]),
+        ])
+        .await;
+        assert_eq!(b.unwrap_err().server_code(), Some("23505"));
+        assert!(a.is_ok() && c.is_ok() && d.is_ok(), "{a:?} {c:?} {d:?}");
+        tx.commit().await.unwrap();
+        assert_eq!(wire.turns(), ["PBEBEHBES", "BESBES", "Q"]);
+        assert_eq!(count(&other, "tx_at_once").await, 3);
+
+        // Nor does anything join a first statement that ends the transaction
+        // by hand. What comes after it is outside: each is kept once it has
+        // its answer, whatever the next one does.
+        for (sql, n) in ends.into_iter().zip(3..) {
+            let tx = client.transaction().await.unwrap();
+            let [end, kept, fails] = all([
+                tx.execute(sql, &[]),
+                tx.execute(insert, &[&(n * 10)]),
+                tx.execute(insert, &[&1i32]),
+            ])
+            .await;
+            assert_eq!((end.unwrap(), kept.unwrap()), (0, 1), "{sql}");
+            assert_eq!(fails.unwrap_err().server_code(), Some("23505"), "{sql}");
+            drop(tx);
+            assert_eq!(count(&other, "tx_at_once").await, n as i64 + 1, "{sql}");
+            assert_eq!(wire.turns()[0], "PBEBES", "{sql}");
+        }
+
+        // BEGIN fails: nothing of it runs.
+        wire.break_begin.set(true);
+        let tx = client.transaction().await.unwrap();
+        let results = all([4, 5, 6].map(|id: i32| {
+            let tx = &tx;
+            async move { tx.execute(insert, &[&id]).await }
+        }));
+        for e in results.await.map(Result::unwrap_err) {
+            assert_eq!(e.server_code(), Some("42601"), "{e}");
+        }
+        assert_eq!(wire.turns(), ["PBEBEHBEHBES"]);
+        drop(tx);
+        wire.break_begin.set(false);
+        assert_eq!(count(&other, "tx_at_once").await, 7);
+        other.batch_execute("TRUNCATE tx_at_once").await.unwrap();
+        assert_usable(&mut client, &other, "tx_at_once").await;
+    });
+}
+
+/// The answer to one is not held back until the one after it is done.
+#[test]
+fn a_slow_statement_beside_the_first_does_not_hold_back_its_answer() {
+    run(|s| async move {
+        const LOCK: i64 = 7_216_001;
+        let (mut client, wire, other) = setup(s, "tx_beside").await;
+        let (fast, slow) = ("SELECT 1", "SELECT pg_advisory_xact_lock($1)");
+        client.execute(fast, &[]).await.unwrap();
+        client.execute(slow, &[&0i64]).await.unwrap();
+        wire.turns();
+        let sql = "SELECT pg_advisory_lock($1)";
+        other.execute(sql, &[&LOCK]).await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        let mut first = Box::pin(tx.execute(fast, &[]));
+        let mut second = Box::pin(tx.execute(slow, &[&LOCK]));
+        start(&mut first).await;
+        start(&mut second).await;
+        // Sent in one request, they are two that have no answer.
+        assert_eq!(tx.in_flight(), 2);
+        // The lock is let go of only once the first has its answer.
+        assert_eq!(first.await.unwrap(), 1);
+        start(&mut second).await;
+        assert_eq!(tx.in_flight(), 1);
+        let sql = "SELECT pg_advisory_unlock($1)";
+        other.execute(sql, &[&LOCK]).await.unwrap();
+        second.await.unwrap();
+        assert_eq!(tx.in_flight(), 0);
+        assert_eq!(wire.turns()[0], "PBEBEHBES");
+        tx.commit().await.unwrap();
+        assert_usable(&mut client, &other, "tx_beside").await;
     });
 }
 

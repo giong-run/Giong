@@ -3281,12 +3281,13 @@ Raised by giong-postgres, any statement. In code: `giong::error::Code::PostgresC
 
 ## What happened
 
-The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error.
+The connection is closed: the server closed it (restart, `pg_terminate_backend`, idle timeout), the network failed, or an earlier error broke it. A pool also closes a connection it shares between tasks when a statement sent through `Pool::batch_execute` leaves a transaction open there, so that the statements of other tasks are not taken into it: everything since `BEGIN` is rolled back, and the statements in flight on that connection fail with this error. And it closes a connection whose session could not be reset when it came back from `Pool::get`: the statements sent behind the reset fail with this error. If the message says that nothing sent after the reset ran, none of them did. If it says that the reset had not begun yet, they may have run in the session of the task before: with its temporary tables and session locks, and with what a function set there. Its role and its other settings (a tenant, say) are taken back by a request of their own ahead of the reset: only if that one was stopped as well were they still in force.
 
 ## How to fix it
 
 - Open a new connection; a `Pool` does this by itself on the next `get`.
 - If it happens often, look for server-side timeouts (`idle_session_timeout`, a proxy's idle timeout) and the server log.
+- If the message says that a session could not be reset, look at the server's error in it: somebody cancelled the reset, or a task left more temporary tables than the server could drop in 30 s or had locks for. A reset that had not begun yet was stopped by a cancel request that came just then, or by a statement timeout of a millisecond or so, from `Config::statement_timeout` or set by the task.
 - If the message says a transaction was left open, run transactions on a connection of the task's own: `Pool::get`, then `transaction()`.
 
 [All error codes](README.md)
