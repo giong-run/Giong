@@ -44,6 +44,19 @@
 //! failure is printed on stderr with its code (`GIONG-E0055` to
 //! `GIONG-E0058`) and counted in [`handoff_stats`].
 //!
+//! # Which worker takes a connection
+//!
+//! The old process sends over one stream per accept loop, and the kernel
+//! gives a stream to any accept loop of the new process that waits for one,
+//! often the same for all. So the loop that reads a batch does not keep it:
+//! it deals the connections round, one at a time, to every accept loop of
+//! its process that serves the same path and kind ([`deal`]), each of which
+//! takes its share up on its own worker. The batch is acknowledged once all
+//! of them run. A loop leaves the round at its shutdown; what a loop did
+//! not take (it ended, its slots are full, or its worker did not come to it
+//! within [`TAKE_WITHIN`]) is dealt to the others, and what nobody takes
+//! waits for a slot of the loop that read the batch.
+//!
 //! # Who may receive
 //!
 //! TLS state carries the connection's traffic keys. Before sending anything
@@ -75,12 +88,16 @@
 //! process closes its side when it has no connection left.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use giong::error::{Code, Error};
 use giong::net::{UnixListener, UnixStream};
@@ -144,7 +161,8 @@ pub struct HandoffStats {
     /// Nanoseconds spent taking connections out of the driver and sending
     /// them, acknowledgements included.
     pub send_ns: u64,
-    /// Nanoseconds spent rebuilding connections in the new process.
+    /// Nanoseconds from having received connections to having them all run
+    /// in the new process, on whichever of its workers.
     pub adopt_ns: u64,
     /// Of `send_ns`: taking connections out of the driver (and the TLS
     /// state out of the stream).
@@ -431,16 +449,211 @@ pub(crate) async fn send_batch(
     Ok(())
 }
 
+/// A hand-over path of this process.
+struct Bound {
+    path: PathBuf,
+    listener: std::os::unix::net::UnixListener,
+    /// The accept loops that take connections over from it.
+    takers: Vec<Taker>,
+    /// How many connections were dealt to them: whose turn it is.
+    dealt: usize,
+}
+
+/// An accept loop that takes connections over, as the others know it.
+#[derive(Clone)]
+struct Taker {
+    id: usize,
+    kind: u8,
+    runtime: giong::Handle,
+    worker: usize,
+    /// Shares it did not come to in time, and has not come to since: while
+    /// there are any it is left out, so that each batch need not wait for it.
+    missed: Arc<AtomicUsize>,
+}
+
+static BOUND: Mutex<Vec<Bound>> = Mutex::new(Vec::new());
+
+fn bound() -> MutexGuard<'static, Vec<Bound>> {
+    BOUND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A connection received and not yet taken up.
+pub(crate) type Incoming = (OwnedFd, Secret);
+
+/// The connections dealt to one accept loop that it has not taken up yet.
+pub(crate) struct Share(Mutex<Dealt>);
+
+#[derive(Default)]
+struct Dealt {
+    conns: Vec<Incoming>,
+    /// The loop came to it.
+    came: bool,
+    /// It was taken back before that ([`Taker::missed`]).
+    missed: bool,
+}
+
+impl Share {
+    fn lock(&self) -> MutexGuard<'_, Dealt> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn next(&self) -> Option<Incoming> {
+        self.lock().conns.pop()
+    }
+}
+
+/// Takes up what it can of a share at once, on the accept loop's worker.
+type TakeUp = Rc<dyn Fn(&Share)>;
+
+thread_local! {
+    /// The accept loops of this worker that take connections over, by
+    /// [`Taker::id`].
+    static HERE: RefCell<Vec<(usize, TakeUp)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An accept loop's place in the round of [`deal`], until dropped.
+pub(crate) struct InRound(usize);
+
+impl Drop for InRound {
+    fn drop(&mut self) {
+        for b in bound().iter_mut() {
+            b.takers.retain(|t| t.id != self.0);
+        }
+        // Dropped outside the borrow, and not at all once the thread's
+        // locals are gone.
+        let left = HERE.try_with(|here| {
+            let mut here = here.borrow_mut();
+            let at = here.iter().position(|(id, _)| *id == self.0)?;
+            Some(here.swap_remove(at))
+        });
+        drop(left);
+    }
+}
+
+/// Puts the calling accept loop, which has the [`listener`] of `path`, into
+/// the round of [`deal`]: its share of each batch is given to `take_up`.
+pub(crate) fn join_round(path: &Path, kind: u8, take_up: TakeUp) -> InRound {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    HERE.with(|here| here.borrow_mut().push((id, take_up)));
+    if let Some(b) = bound().iter_mut().find(|b| b.path == path) {
+        b.takers.push(Taker {
+            id,
+            kind,
+            runtime: giong::handle(),
+            worker: giong::worker_id(),
+            missed: Arc::default(),
+        });
+    }
+    InRound(id)
+}
+
+/// How long an accept loop has to take its share up ([`deal`]). A worker
+/// held up in one task must not keep the others' connections, and the old
+/// process, waiting: after this its share is dealt to the other loops, and
+/// it gets no other until it has come.
+pub(crate) const TAKE_WITHIN: Duration = Duration::from_secs(1);
+
+/// Deals a batch round the accept loops of this process that serve `kind`
+/// at `path`, a connection each in turn, and returns once they took them up.
+/// What a loop leaves (it ended, is full, or did not come to it `within`
+/// that time) is dealt again to those that left nothing. Returns what
+/// nobody took: the caller's to take up.
+///
+/// Not cancel safe: connections still here when it is dropped close.
+pub(crate) async fn deal(
+    path: &Path,
+    kind: u8,
+    mut batch: Vec<Incoming>,
+    within: Duration,
+) -> Vec<Incoming> {
+    let (mut takers, mut turn) = {
+        let mut bound = bound();
+        let Some(b) = bound.iter_mut().find(|b| b.path == path) else {
+            return batch;
+        };
+        let takers: Vec<_> = (b.takers.iter())
+            .filter(|t| t.kind == kind && t.missed.load(Ordering::Relaxed) == 0)
+            .cloned()
+            .collect();
+        let turn = b.dealt;
+        b.dealt = turn.wrapping_add(batch.len());
+        (takers, turn)
+    };
+    while !batch.is_empty() && !takers.is_empty() {
+        let mut shares: Vec<Vec<Incoming>> = Vec::new();
+        shares.resize_with(takers.len(), Vec::new);
+        for conn in batch.drain(..) {
+            shares[turn % takers.len()].push(conn);
+            turn = turn.wrapping_add(1);
+        }
+        let asked: Vec<_> = (takers.into_iter().zip(shares))
+            .map(|(taker, conns)| {
+                let asked = (!conns.is_empty()).then(|| ask(&taker, conns));
+                (taker, asked)
+            })
+            .collect();
+        let deadline = Instant::now() + within;
+        takers = Vec::new();
+        for (taker, asked) in asked {
+            if let Some((share, came)) = asked {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let _ = giong::time::timeout(left, came).await;
+                // Whether it came, was cancelled with its worker or is late:
+                // what is still in the share was not taken up, and once out
+                // of it cannot be.
+                let mut share = share.lock();
+                if !share.came {
+                    share.missed = true;
+                    taker.missed.fetch_add(1, Ordering::Relaxed);
+                }
+                if !share.conns.is_empty() {
+                    batch.append(&mut share.conns);
+                    continue;
+                }
+            }
+            takers.push(taker);
+        }
+    }
+    batch
+}
+
+/// Has an accept loop take up `conns`, on its worker.
+fn ask(taker: &Taker, conns: Vec<Incoming>) -> (Arc<Share>, giong::RemoteJoinHandle<()>) {
+    let share = Arc::new(Share(Mutex::new(Dealt {
+        conns,
+        ..Dealt::default()
+    })));
+    let (id, missed, its) = (taker.id, taker.missed.clone(), share.clone());
+    let came = taker.runtime.spawn_on(taker.worker, move || {
+        {
+            let mut share = its.lock();
+            share.came = true;
+            if share.missed {
+                missed.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        // Not under the borrow: taking up starts tasks.
+        let take_up = HERE.with(|here| {
+            let here = here.borrow();
+            let found = here.iter().find(|(i, _)| *i == id);
+            found.map(|(_, take_up)| take_up.clone())
+        });
+        if let Some(take_up) = take_up {
+            take_up(&its);
+        }
+        std::future::ready(())
+    });
+    (share, came)
+}
+
 /// The listening socket at `path` that old processes hand their connections
 /// to, shared by every accept loop of this process (each gets a duplicate,
 /// as all accept from one queue). Bound once per path.
 pub(crate) fn listener(path: &Path) -> io::Result<UnixListener> {
-    static BOUND: OnceLock<Mutex<Vec<(PathBuf, std::os::unix::net::UnixListener)>>> =
-        OnceLock::new();
-    let bound = BOUND.get_or_init(|| Mutex::new(Vec::new()));
-    let mut bound = bound.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, l)) = bound.iter().find(|(p, _)| p == path) {
-        return Ok(UnixListener::from_std(l.try_clone()?));
+    let mut bound = bound();
+    if let Some(b) = bound.iter().find(|b| b.path == path) {
+        return Ok(UnixListener::from_std(b.listener.try_clone()?));
     }
     // Bound beside the path, then renamed over it: the path always leads to
     // a process that listens (the old one until the rename).
@@ -451,16 +664,22 @@ pub(crate) fn listener(path: &Path) -> io::Result<UnixListener> {
     let _ = std::fs::remove_file(&beside);
     let l = std::os::unix::net::UnixListener::bind(&beside)?;
     std::fs::rename(&beside, path)?;
-    bound.push((path.to_path_buf(), l.try_clone()?));
+    bound.push(Bound {
+        path: path.to_path_buf(),
+        listener: l.try_clone()?,
+        takers: Vec::new(),
+        dealt: 0,
+    });
     Ok(UnixListener::from_std(l))
 }
 
 /// Receives the connections an old process's accept loop sends on
-/// `stream`, and hands each to `adopt` (its descriptor and state); after
-/// each batch, acknowledges. Ends when the old process closes its side.
+/// `stream`, and hands each batch to `adopt` (their descriptors and states);
+/// once that has taken them up, acknowledges. Ends when the old process
+/// closes its side.
 pub(crate) async fn receive<F, Fut>(stream: UnixStream, kind: u8, adopt: F) -> io::Result<()>
 where
-    F: Fn(OwnedFd, Secret) -> Fut,
+    F: Fn(Vec<Incoming>) -> Fut,
     Fut: Future<Output = ()>,
 {
     let cred = stream.peer_cred().map_err(broken_by)?;
@@ -527,7 +746,7 @@ where
                 fds.len()
             )));
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let mut states = Vec::with_capacity(count);
         for _ in 0..count {
             let Some((len, after)) = rest.split_first_chunk::<4>() else {
@@ -540,9 +759,7 @@ where
             states.push(Secret(after[..len].to_vec()));
             rest = &after[len..];
         }
-        for (fd, state) in fds.drain(..count).zip(states) {
-            adopt(fd, state).await;
-        }
+        adopt(fds.drain(..count).zip(states).collect()).await;
         note(|s| {
             s.adopted += count as u64;
             s.adopt_ns += start.elapsed().as_nanos() as u64;
@@ -554,5 +771,128 @@ where
             .write_all((count as u16).to_be_bytes().to_vec())
             .await;
         res.map_err(broken_by)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Only a hang takes this long.
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn batch(n: usize) -> Vec<Incoming> {
+        let null = || std::fs::File::open("/dev/null").unwrap().into();
+        (0..n).map(|_| (null(), Secret(Vec::new()))).collect()
+    }
+
+    fn path(name: &str) -> PathBuf {
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("giong-deal-{name}-{pid}"))
+    }
+
+    /// Runs three workers that serve `path`; worker `w` takes up at most
+    /// `room[w]` connections. Once all are in the round, worker 0 runs
+    /// `then`. How many connections each took up.
+    fn round<Fut: Future<Output = ()>>(
+        path: &Path,
+        room: [usize; 3],
+        then: impl Fn(PathBuf) -> Fut + Send + Sync + 'static,
+    ) -> [usize; 3] {
+        let took: Arc<[AtomicUsize; 3]> = Arc::default();
+        let (path_, took_, then) = (path.to_path_buf(), took.clone(), Arc::new(then));
+        let joined = Arc::new(AtomicUsize::new(0));
+        let rt = giong::Builder::new().workers(3).build().unwrap();
+        rt.run(move |worker| {
+            let (path, took, then) = (path_.clone(), took_.clone(), then.clone());
+            let joined = joined.clone();
+            async move {
+                let _listener = listener(&path).unwrap();
+                let take_up = move |share: &Share| {
+                    while took[worker].load(Ordering::Relaxed) < room[worker] {
+                        if share.next().is_none() {
+                            return;
+                        }
+                        took[worker].fetch_add(1, Ordering::Relaxed);
+                    }
+                };
+                let _round = join_round(&path, KIND_TCP, Rc::new(take_up));
+                joined.fetch_add(1, Ordering::SeqCst);
+                if worker == 0 {
+                    while joined.load(Ordering::SeqCst) < 3 {
+                        giong::yield_now().await;
+                    }
+                    then(path).await;
+                    giong::handle().shutdown();
+                }
+                giong::shutdown_signal().await;
+            }
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(bound()
+            .iter()
+            .all(|b| b.path != path || b.takers.is_empty()));
+        [0, 1, 2].map(|w| took[w].load(Ordering::Relaxed))
+    }
+
+    /// Batches of any size, one connection at a time included, keep the
+    /// round even; a batch of another kind has nobody to take it.
+    #[test]
+    fn a_batch_is_dealt_round_the_accept_loops() {
+        let took = round(&path("even"), [usize::MAX; 3], |path| async move {
+            for n in [1, 1, 1, 7, 128, 1, 4, 1] {
+                assert!(deal(&path, KIND_TCP, batch(n), LONG).await.is_empty());
+            }
+            assert_eq!(deal(&path, KIND_TLS, batch(5), LONG).await.len(), 5);
+        });
+        assert_eq!(took, [48; 3]);
+    }
+
+    /// What an accept loop has no room for goes to the others, and what none
+    /// has room for comes back.
+    #[test]
+    fn connections_a_full_accept_loop_leaves_go_to_the_others() {
+        let took = round(&path("full"), [20, 9, 3], |path| async move {
+            assert!(deal(&path, KIND_TCP, batch(30), LONG).await.is_empty());
+            assert_eq!(deal(&path, KIND_TCP, batch(30), LONG).await.len(), 28);
+        });
+        assert_eq!(took, [20, 9, 3]);
+    }
+
+    /// A worker held up in one task does not keep its share, nor is it given
+    /// more until it runs again.
+    #[test]
+    fn a_held_up_worker_does_not_keep_its_share() {
+        let took = round(&path("held"), [usize::MAX; 3], |path| async move {
+            let (held_tx, held) = mpsc::channel();
+            let (free, freed) = mpsc::channel::<()>();
+            let blocked = giong::handle().spawn_on(1, move || async move {
+                held_tx.send(()).unwrap();
+                let _ = freed.recv();
+            });
+            held.recv().unwrap();
+            let missed = |worker: usize| {
+                let bound = bound();
+                let b = bound.iter().find(|b| b.path == path).unwrap();
+                let taker = b.takers.iter().find(|t| t.worker == worker).unwrap();
+                taker.missed.load(Ordering::Relaxed)
+            };
+            // The others may be late too, on a machine that stops: then
+            // some come back.
+            let _ = deal(&path, KIND_TCP, batch(30), Duration::from_millis(20)).await;
+            assert_eq!(missed(1), 1);
+            // Only a wait for worker 1 would take this long.
+            let _ = deal(&path, KIND_TCP, batch(30), LONG).await;
+            assert_eq!(missed(1), 1);
+            drop(free);
+            blocked.await.unwrap();
+            while (0..3).any(|w| missed(w) != 0) {
+                giong::yield_now().await;
+            }
+            assert!(deal(&path, KIND_TCP, batch(3), LONG).await.is_empty());
+        });
+        assert_eq!(took[1], 1);
     }
 }

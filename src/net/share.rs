@@ -58,11 +58,9 @@
 //! The Linux test build of the kqueue driver (`--cfg giong_libkqueue`) uses
 //! the same code, so that it runs without a Mac.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::io;
-#[cfg(unix)]
-use std::net::Ipv4Addr;
-use std::net::{Shutdown, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 #[cfg(any(target_os = "macos", giong_libkqueue))]
 use std::sync::Arc;
 #[cfg(unix)]
@@ -99,6 +97,28 @@ fn ports() -> MutexGuard<'static, BTreeMap<(Proto, u16), Port>> {
     PORTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The addresses of the live sockets in [`PORTS`], and how many sockets each
+/// has. Only touched with [`PORTS`] locked.
+static ADDRS: Mutex<BTreeMap<(Proto, u16, IpAddr), usize>> = Mutex::new(BTreeMap::new());
+
+fn addrs() -> MutexGuard<'static, BTreeMap<(Proto, u16, IpAddr), usize>> {
+    // Only counted in, as `PORTS`.
+    ADDRS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a live socket of this process may be in the way of a bind of
+/// `addr`: one bound to the same IP address, or either bound to every
+/// address. A port that this process holds on another address only says
+/// nothing about who holds it on this one.
+fn overlaps_own(proto: Proto, addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    let first = (proto, addr.port(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    addrs()
+        .range(first..)
+        .take_while(|((pr, port, _), _)| (*pr, *port) == (proto, addr.port()))
+        .any(|((_, _, own), _)| *own == ip || own.is_unspecified() || ip.is_unspecified())
+}
+
 /// The sockets the workers share on macOS, by transport and the address
 /// they were bound to: the map's own duplicate of the socket, which later binds of
 /// the address duplicate again. The `Arc` counts the sockets that use it
@@ -119,20 +139,56 @@ fn shared_sockets() -> MutexGuard<'static, BTreeMap<(Proto, SocketAddr), Arc<Soc
 pub(crate) struct Held {
     proto: Proto,
     port: u16,
+    /// The address, as [`ADDRS`] has it.
+    ip: IpAddr,
     /// The shared socket this one is a duplicate of, and its address.
     #[cfg(any(target_os = "macos", giong_libkqueue))]
     shared: Option<(SocketAddr, Arc<Socket>)>,
 }
 
 impl Held {
+    /// Counts a socket bound to `port` of `ip` in.
+    fn new(
+        ports: &mut BTreeMap<(Proto, u16), Port>,
+        proto: Proto,
+        port: u16,
+        ip: IpAddr,
+        #[cfg(any(target_os = "macos", giong_libkqueue))] shared: Option<(SocketAddr, Arc<Socket>)>,
+    ) -> Self {
+        let ip = ip.to_canonical();
+        ports.entry((proto, port)).or_default().live += 1;
+        *addrs().entry((proto, port, ip)).or_default() += 1;
+        Self {
+            proto,
+            port,
+            ip,
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            shared,
+        }
+    }
+
+    /// Counts the socket out.
+    fn count_out<'a>(&self, ports: &'a mut BTreeMap<(Proto, u16), Port>) -> &'a mut Port {
+        if let Entry::Occupied(mut live) = addrs().entry((self.proto, self.port, self.ip)) {
+            *live.get_mut() -= 1;
+            if *live.get() == 0 {
+                live.remove();
+            }
+        }
+        let port = ports.entry((self.proto, self.port)).or_default();
+        port.live = port.live.saturating_sub(1);
+        port
+    }
+
     /// Gives the port up for `sock`, which is about to be closed: marks the
     /// socket so that the first bind of the port that follows does not see
     /// it (the close itself goes through the ring and takes a moment), then
     /// counts it out.
-    pub(crate) fn release(self, sock: &Socket) {
+    #[cfg_attr(not(any(target_os = "macos", giong_libkqueue)), allow(unused_mut))]
+    pub(crate) fn release(mut self, sock: &Socket) {
         let mut ports = ports();
         #[cfg(any(target_os = "macos", giong_libkqueue))]
-        if let Some((addr, shared)) = self.shared {
+        if let Some((addr, shared)) = self.shared.take() {
             let mut map = shared_sockets();
             // The map's own count and this one: the last socket of the
             // address. The others keep using it, so it is left as it is for
@@ -145,8 +201,7 @@ impl Held {
                     drop(sock.shutdown(Shutdown::Both));
                 }
             }
-            let port = ports.entry((self.proto, self.port)).or_default();
-            port.live = port.live.saturating_sub(1);
+            self.count_out(&mut ports);
             return;
         }
         // Errors are ignored: a socket that cannot be marked only makes a
@@ -170,9 +225,7 @@ impl Held {
                 }
             }
         }
-        let port = ports.entry((self.proto, self.port)).or_default();
-        port.live = port.live.saturating_sub(1);
-        port.released = true;
+        self.count_out(&mut ports).released = true;
     }
 
     /// Gives the port up for a socket whose descriptor was lent out, and so
@@ -180,10 +233,11 @@ impl Held {
     /// it out, leaving the socket as it is. A bind of the same port right
     /// after may then fail with `AddrInUse` while the copy listens, which is
     /// what a copy that still listens means.
-    pub(crate) fn release_lent(self) {
+    #[cfg_attr(not(any(target_os = "macos", giong_libkqueue)), allow(unused_mut))]
+    pub(crate) fn release_lent(mut self) {
         let mut ports = ports();
         #[cfg(any(target_os = "macos", giong_libkqueue))]
-        if let Some((addr, shared)) = self.shared {
+        if let Some((addr, shared)) = self.shared.take() {
             // As in `release`: the last socket of the address removes the
             // map's entry, whose own duplicate would otherwise keep the
             // address bound and listening with no one accepting. Without
@@ -191,13 +245,10 @@ impl Held {
             if Arc::strong_count(&shared) == 2 {
                 shared_sockets().remove(&(self.proto, addr));
             }
-            let port = ports.entry((self.proto, self.port)).or_default();
-            port.live = port.live.saturating_sub(1);
+            self.count_out(&mut ports);
             return;
         }
-        let port = ports.entry((self.proto, self.port)).or_default();
-        port.live = port.live.saturating_sub(1);
-        port.released = true;
+        self.count_out(&mut ports).released = true;
     }
 }
 
@@ -302,7 +353,7 @@ fn bind_with(
         .get(&(proto, addr.port()))
         .copied()
         .unwrap_or_default();
-    let first = addr.port() == 0 || known.live == 0;
+    let first = addr.port() == 0 || known.live == 0 || !overlaps_own(proto, addr);
     let sock = if first && proto == Proto::Tcp && joins.late(proto) {
         listen_first(new, addr)?
     } else if first && addr.port() != 0 {
@@ -319,16 +370,15 @@ fn bind_with(
             .map_or(0, |local| local.port()),
         port => port,
     };
-    ports.entry((proto, port)).or_default().live += 1;
-    Ok((
-        sock,
-        Some(Held {
-            proto,
-            port,
-            #[cfg(any(target_os = "macos", giong_libkqueue))]
-            shared: None,
-        }),
-    ))
+    let held = Held::new(
+        &mut ports,
+        proto,
+        port,
+        addr.ip(),
+        #[cfg(any(target_os = "macos", giong_libkqueue))]
+        None,
+    );
+    Ok((sock, Some(held)))
 }
 
 /// The macOS way to share a port between workers: the first socket of
@@ -371,15 +421,9 @@ fn bind_shared(
             (sock, shared)
         }
     };
-    ports.entry((proto, addr.port())).or_default().live += 1;
-    Ok((
-        sock,
-        Some(Held {
-            proto,
-            port: addr.port(),
-            shared: Some((addr, shared)),
-        }),
-    ))
+    let shared = Some((addr, shared));
+    let held = Held::new(&mut ports, proto, addr.port(), addr.ip(), shared);
+    Ok((sock, Some(held)))
 }
 
 /// Lets the other workers' sockets bind the port `sock` binds.
@@ -467,7 +511,7 @@ fn join(
     once()
 }
 
-/// Binds the first socket of a port in this process: without
+/// Binds the first socket of an address in this process: without
 /// `SO_REUSEPORT`, so that the bind fails with `EADDRINUSE` when a socket
 /// that is not one of this process's released ones holds `addr`, then sets
 /// it for the workers that join. `released` says whether there may be such
@@ -790,6 +834,12 @@ mod tests {
         (0..n).map(held).collect()
     }
 
+    /// The same port on another address of this machine.
+    #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
+    fn next_address(addr: SocketAddr) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 2], addr.port()))
+    }
+
     /// The first listener takes `SO_REUSEPORT` when it listens already, on a
     /// port it was given and on one it named: the workers join it all the
     /// same, and the kernel spreads the connections over all of them.
@@ -864,6 +914,17 @@ mod tests {
         second_hold.unwrap().release(&second);
         hold.unwrap().release(&sock);
 
+        // That this process has the port on another address says nothing about
+        // this one.
+        let (_held, addr) = held_ports(1).remove(0);
+        let (second, second_hold) = tcp(next_address(addr)).unwrap();
+        theirs.borrow_mut().clear();
+        listen_in_between(1);
+        let err = tcp(addr).unwrap_err();
+        MEANWHILE.set(None);
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        second_hold.unwrap().release(&second);
+
         // The other process is the one that comes second.
         let (_held, addr) = held_ports(1).remove(0);
         let theirs = tcp_socket().unwrap();
@@ -876,7 +937,8 @@ mod tests {
         hold.unwrap().release(&sock);
     }
 
-    /// As above with nothing arranged: each port goes to exactly one of them.
+    /// As above with nothing arranged: each port goes to exactly one of them,
+    /// also when this process has it on another address already.
     #[test]
     #[cfg(all(target_os = "linux", not(giong_libkqueue)))]
     #[cfg_attr(miri, ignore = "Miri cannot set SO_REUSEPORT")]
@@ -885,31 +947,47 @@ mod tests {
         if !late_reuse_port_joins(Proto::Tcp) {
             return;
         }
-        let ports = held_ports(64);
-        let at = [AtomicUsize::new(0), AtomicUsize::new(0)];
-        // Without the map of this process's ports, as two processes.
-        let process = |me: usize| {
-            let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+        let tcp = |addr| bind(Proto::Tcp, addr, true, tcp_socket);
+        for on_another_address in [false, true] {
+            let ports = held_ports(64);
+            let others: Vec<_> = (ports.iter().filter(|_| on_another_address))
+                .map(|(_, addr)| tcp(next_address(*addr)).unwrap())
+                .collect();
+            let at = [AtomicUsize::new(0), AtomicUsize::new(0)];
+            let together = |me: usize, i: usize| {
                 at[me].store(i, Ordering::SeqCst);
                 while at[1 - me].load(Ordering::SeqCst) < i {
                     std::thread::yield_now();
                 }
-                listen_first(tcp_socket, *addr)
             };
-            ports.iter().enumerate().map(listen).collect::<Vec<_>>()
-        };
-        let (a, b) = std::thread::scope(|s| {
-            let b = s.spawn(|| process(1));
-            (process(0), b.join().unwrap())
-        });
-        for ((_, addr), pair) in ports.iter().zip(a.iter().zip(&b)) {
-            match pair {
-                (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
-                    assert_eq!(e.kind(), io::ErrorKind::AddrInUse)
+            let (ours, theirs) = std::thread::scope(|s| {
+                // Without the map of this process's ports, as another process.
+                let theirs = s.spawn(|| {
+                    let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                        together(1, i);
+                        listen_first(tcp_socket, *addr)
+                    };
+                    ports.iter().enumerate().map(listen).collect::<Vec<_>>()
+                });
+                let listen = |(i, (_, addr)): (usize, &(Socket, SocketAddr))| {
+                    together(0, i);
+                    tcp(*addr)
+                };
+                let ours: Vec<_> = ports.iter().enumerate().map(listen).collect();
+                (ours, theirs.join().unwrap())
+            });
+            let mut wrong = Vec::new();
+            for ((_, addr), pair) in ports.iter().zip(ours.iter().zip(&theirs)) {
+                match pair {
+                    (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == io::ErrorKind::AddrInUse => {}
+                    (ours, theirs) => wrong.push((addr, ours.is_ok(), theirs.is_ok())),
                 }
-                (Ok(_), Ok(_)) => panic!("both listen on {addr}"),
-                (Err(a), Err(b)) => panic!("neither listens on {addr}: {a}, {b}"),
             }
+            let wrong = format!("{wrong:?}");
+            for (sock, hold) in ours.into_iter().flatten().chain(others) {
+                hold.unwrap().release(&sock);
+            }
+            assert_eq!(wrong, "[]", "on another address too: {on_another_address}");
         }
     }
 
