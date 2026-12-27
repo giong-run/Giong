@@ -168,20 +168,43 @@ impl fmt::Display for Error {
 /// One entry: name and value in one allocation.
 struct Entry {
     bytes: Box<[u8]>,
-    name_len: usize,
+    name_len: u32,
+    /// The [`tag`] of the name, or [`NO_TAG`].
+    tag: u32,
 }
 
 impl Entry {
     fn name(&self) -> &[u8] {
-        &self.bytes[..self.name_len]
+        &self.bytes[..self.name_len as usize]
     }
 
     fn value(&self) -> &[u8] {
-        &self.bytes[self.name_len..]
+        &self.bytes[self.name_len as usize..]
+    }
+
+    /// If this is an entry of `name`, whose [`tag`] is `tag`.
+    fn is_of(&self, tag: u32, name: &[u8]) -> bool {
+        self.tag == tag && (tag < OTHER || self.name() == name)
     }
 
     fn size(&self) -> usize {
         self.bytes.len() + ENTRY_OVERHEAD
+    }
+}
+
+/// Tags of names outside the static table begin here.
+const OTHER: u32 = 1 << 31;
+
+/// The tag of an entry of a [`Decoder`], which looks for no name.
+const NO_TAG: u32 = u32::MAX;
+
+/// Tells names apart without reading them: names of the static table have one
+/// each, their first position there (`statics`, of [`static_names`]). Others
+/// that share one have the same length and the same last byte.
+fn tag(name: &[u8], statics: Option<(usize, usize)>) -> u32 {
+    match statics {
+        Some((first, _)) => first as u32,
+        None => OTHER | (name.len() as u32) << 8 | u32::from(*name.last().unwrap_or(&0)),
     }
 }
 
@@ -233,7 +256,7 @@ impl Table {
         put(self.max);
         put(self.entries.len());
         for entry in &self.entries {
-            put(entry.name_len);
+            put(entry.name_len as usize);
             put(entry.bytes.len());
         }
         for entry in &self.entries {
@@ -242,7 +265,7 @@ impl Table {
     }
 
     /// The table [`save`](Self::save) wrote at the start of `from`, which is
-    /// moved past it.
+    /// moved past it. Its entries have no tags.
     fn load(from: &mut &[u8]) -> Self {
         let mut table = Self::new(load_u16(from));
         let count = load_u16(from);
@@ -254,7 +277,8 @@ impl Table {
             bytes = rest;
             let entry = Entry {
                 bytes: entry.into(),
-                name_len,
+                name_len: name_len as u32,
+                tag: NO_TAG,
             };
             table.size += entry.size();
             table.entries.push_back(entry);
@@ -268,7 +292,7 @@ impl Table {
         self.evict_to(max);
     }
 
-    fn insert(&mut self, name: &[u8], value: &[u8]) {
+    fn insert(&mut self, tag: u32, name: &[u8], value: &[u8]) {
         let size = name.len() + value.len() + ENTRY_OVERHEAD;
         if size > self.max {
             // Too large for the table: it empties it (section 4.4).
@@ -281,7 +305,8 @@ impl Table {
         bytes.extend_from_slice(value);
         self.entries.push_front(Entry {
             bytes: bytes.into_boxed_slice(),
-            name_len: name.len(),
+            name_len: name.len() as u32,
+            tag,
         });
         self.size += size;
     }
@@ -574,7 +599,7 @@ impl Decoder {
                         Str::Block(start, end) => &block[start..end],
                         Str::Scratch => &scratch.value,
                     };
-                    self.table.insert(&owned, value_bytes);
+                    self.table.insert(NO_TAG, &owned, value_bytes);
                     scratch.name = owned;
                 }
             }
@@ -599,18 +624,110 @@ pub(crate) enum Index {
     Never,
 }
 
+/// Tables with at most this many entries are looked through: that costs less
+/// than a hash.
+const FEW: usize = 8;
+
+/// Places of a [`Places`], as many as [`TABLE_SIZE`] has room for entries.
+const PLACES: usize = TABLE_SIZE / ENTRY_OVERHEAD;
+
+/// Finds a field in a table of more than [`FEW`] entries. Each second has a
+/// new `date`, so the table of a connection that lives for a minute is full,
+/// and a look at each entry made every field dearer with the connection's age.
+///
+/// An entry has the place of the one before it plus one, in a ring. Fields
+/// with the same hash are a chain from the newest to the oldest. Nothing is
+/// done when an entry leaves the table: what still leads to its place is
+/// noticed by the age of the entry that has the place now.
+struct Places {
+    newest: u8,
+    /// By hash: the place of the newest entry with it.
+    heads: [u8; PLACES],
+    /// By place: the place of the next older entry with the same hash.
+    older: [u8; PLACES],
+}
+
+impl Places {
+    fn new(entries: &VecDeque<Entry>) -> Box<Self> {
+        let mut places = Box::new(Self {
+            newest: 0,
+            heads: [0; PLACES],
+            older: [0; PLACES],
+        });
+        for entry in entries.iter().rev() {
+            places.push(entry.tag, entry.value());
+        }
+        places
+    }
+
+    /// The name of `tag` with `value` is the newest entry of the table now.
+    fn push(&mut self, tag: u32, value: &[u8]) {
+        self.newest = (self.newest + 1) % PLACES as u8;
+        let head = &mut self.heads[Self::hash(tag, value)];
+        self.older[usize::from(self.newest)] = std::mem::replace(head, self.newest);
+    }
+
+    /// The index in `entries` of `name` with `value`.
+    fn find(
+        &self,
+        entries: &VecDeque<Entry>,
+        tag: u32,
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<usize> {
+        let mut place = self.heads[Self::hash(tag, value)];
+        let mut from = 0;
+        loop {
+            #[cfg(test)]
+            tests::LOOKED_AT.set(tests::LOOKED_AT.get() + 1);
+            let age = usize::from(self.newest.wrapping_sub(place)) % PLACES;
+            // An age that does not grow: the place has a newer entry now.
+            let entry = entries.get(age).filter(|_| age >= from)?;
+            if entry.is_of(tag, name) && entry.value() == value {
+                return Some(age);
+            }
+            place = self.older[usize::from(place)];
+            from = age + 1;
+        }
+    }
+
+    /// Below [`PLACES`]. Of a long value it reads the first 64 bytes and the
+    /// last eight: what has the same hash is compared, and whoever makes many
+    /// collide has each of them looked at, as without hashes.
+    fn hash(tag: u32, value: &[u8]) -> usize {
+        fn add(hash: u64, word: u64) -> u64 {
+            (hash.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+        let mut hash = add(0, u64::from(tag) << 32 | value.len() as u64);
+        if let Some(last) = value.last_chunk() {
+            for word in value[..value.len().min(64)].chunks_exact(8) {
+                hash = add(hash, u64::from_le_bytes(word.try_into().expect("eight")));
+            }
+            hash = add(hash, u64::from_le_bytes(*last));
+        } else {
+            let word = value.iter().fold(0, |word, &b| word << 8 | u64::from(b));
+            hash = add(hash, word);
+        }
+        // The bits that every bit of the last word has a part in.
+        (hash >> (u64::BITS - PLACES.ilog2())) as usize % PLACES
+    }
+}
+
 /// Encodes the header blocks we send.
 pub(crate) struct Encoder {
     table: Table,
+    /// Kept from the first field that makes the table hold more than [`FEW`].
+    places: Option<Box<Places>>,
     /// Size updates to announce at the start of the next block: the
     /// smallest size the table went through, then its current size.
-    pending: Option<(usize, usize)>,
+    pending: Option<(u16, u16)>,
 }
 
 impl Encoder {
     pub(crate) fn new() -> Self {
         Self {
             table: Table::new(TABLE_SIZE),
+            places: None,
             pending: None,
         }
     }
@@ -619,20 +736,24 @@ impl Encoder {
     pub(crate) fn save(&self, out: &mut Vec<u8>) {
         // Sizes of a table, at most `TABLE_SIZE`; no table has gone through
         // `u16::MAX`, for none pending.
-        let none = usize::from(u16::MAX);
-        let (smallest, current) = self.pending.unwrap_or((none, none));
+        let (smallest, current) = self.pending.unwrap_or((u16::MAX, u16::MAX));
         for n in [smallest, current] {
-            out.extend_from_slice(&(n as u16).to_le_bytes());
+            out.extend_from_slice(&n.to_le_bytes());
         }
         self.table.save(out);
     }
 
     /// As [`Decoder::load`].
     pub(crate) fn load(from: &mut &[u8]) -> Self {
-        let (smallest, current) = (load_u16(from), load_u16(from));
+        let (smallest, current) = (load_u16(from) as u16, load_u16(from) as u16);
+        let mut table = Table::load(from);
+        for entry in &mut table.entries {
+            entry.tag = tag(entry.name(), static_names(entry.name()));
+        }
         Self {
-            pending: (smallest != usize::from(u16::MAX)).then_some((smallest, current)),
-            table: Table::load(from),
+            pending: (smallest != u16::MAX).then_some((smallest, current)),
+            table,
+            places: None,
         }
     }
 
@@ -642,18 +763,21 @@ impl Encoder {
         if max == self.table.max {
             return;
         }
-        let smallest = self.pending.map_or(max, |(smallest, _)| smallest.min(max));
-        self.pending = Some((smallest, max));
+        // At most `TABLE_SIZE`.
+        let now = max as u16;
+        let smallest = self.pending.map_or(now, |(smallest, _)| smallest.min(now));
+        self.pending = Some((smallest, now));
         self.table.set_max(max);
+        self.places = None;
     }
 
     /// Starts a header block: announces table size changes first.
     pub(crate) fn begin(&mut self, out: &mut Vec<u8>) {
         if let Some((smallest, current)) = self.pending.take() {
             if smallest < current {
-                write_int(out, 0x20, 5, smallest);
+                write_int(out, 0x20, 5, smallest.into());
             }
-            write_int(out, 0x20, 5, current);
+            write_int(out, 0x20, 5, current.into());
         }
     }
 
@@ -700,6 +824,7 @@ impl Encoder {
         out: &mut Vec<u8>,
     ) {
         let mut name_index = 0;
+        let tag = tag(name, statics);
         if let Some((first, end)) = statics {
             if index != Index::Never {
                 for (i, &(_, v)) in STATIC[first..end].iter().enumerate() {
@@ -712,15 +837,14 @@ impl Encoder {
             name_index = first + 1;
         }
         if index != Index::Never {
-            for (i, entry) in self.table.entries.iter().enumerate() {
-                if entry.name() == name {
-                    if entry.value() == value {
-                        write_int(out, 0x80, 7, 62 + i);
-                        return;
-                    }
-                    if name_index == 0 {
-                        name_index = 62 + i;
-                    }
+            if let Some(i) = self.find(tag, name, value) {
+                write_int(out, 0x80, 7, 62 + i);
+                return;
+            }
+            if name_index == 0 {
+                let mut entries = self.table.entries.iter();
+                if let Some(i) = entries.position(|e| e.is_of(tag, name)) {
+                    name_index = 62 + i;
                 }
             }
         }
@@ -740,13 +864,48 @@ impl Encoder {
         }
         write_string(out, value);
         if index == Index::Yes {
-            self.table.insert(name, value);
+            self.table.insert(tag, name, value);
+            if let Some(places) = &mut self.places {
+                places.push(tag, value);
+            } else if self.table.entries.len() > FEW {
+                self.places = Some(Places::new(&self.table.entries));
+            }
         }
+    }
+
+    /// The index in the dynamic table of `name` with `value`.
+    fn find(&self, tag: u32, name: &[u8], value: &[u8]) -> Option<usize> {
+        let entries = &self.table.entries;
+        if let Some(places) = &self.places {
+            return places.find(entries, tag, name, value);
+        }
+        // Not `position`: that is a call of its own here, and costs more.
+        for (i, entry) in entries.iter().enumerate() {
+            #[cfg(test)]
+            tests::LOOKED_AT.set(tests::LOOKED_AT.get() + 1);
+            if entry.is_of(tag, name) && entry.value() == value {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// Bytes the dynamic table holds on the heap.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.table.heap_bytes()
+        self.table.heap_bytes() + self.places.as_ref().map_or(0, |p| size_of_val(&**p))
+    }
+
+    /// The table is as it must be, and each of its fields is found.
+    #[cfg(any(test, fuzzing))]
+    fn check(&self) {
+        self.table.check();
+        for entry in &self.table.entries {
+            let (name, value) = (entry.name(), entry.value());
+            assert_eq!(entry.tag, tag(name, static_names(name)));
+            let mut entries = self.table.entries.iter();
+            let first = entries.position(|e| e.name() == name && e.value() == value);
+            assert_eq!(self.find(entry.tag, name, value), first);
+        }
     }
 }
 
@@ -792,7 +951,7 @@ pub(crate) fn check(input: &[u8]) -> bool {
             let index = [Index::Yes, Index::No, Index::Never][(i + len as usize) % 3];
             encoder.field(n, v, index, &mut out);
         }
-        encoder.table.check();
+        encoder.check();
         let mut back = Vec::new();
         again
             .decode(&out, |n, v| back.push((n.to_vec(), v.to_vec())))

@@ -645,6 +645,14 @@
 #   h2-streams: io_uring 197001.5 -> 197598.9 (+0.3%), epoll 197566.8 -> 198324.3 (+0.4%)
 #   https: io_uring 23389.8 -> 23578.5 (+0.8%), epoll 24086.2 -> 24226.7 (+0.6%)
 #   http1-client: io_uring 16140.7 -> 16220.7 (+0.5%), epoll 16795.2 -> 16860.3 (+0.4%)
+# The instruction rows of h2 and h2-streams: the HPACK encoder tells names apart by
+# a number and finds a field of a table with more than eight entries by a hash.
+# The h2-streams rows do not go with the clock any more: four runs at once on one
+# processor read 0.2% more than one alone, before 0.9 to 1.5%. Every
+# reading is in bench/results/instr/hpack-age-1227.txt. scripts/instr.py measure
+# with the change, 3 rounds, a 4-vCPU cloud VM (Linux 6.18).
+#   h2: io_uring 24543.9 -> 24377.0 (-0.7%), epoll 25204.3 -> 24993.1 (-0.8%)
+#   h2-streams: io_uring 197598.9 -> 195519.6 (-1.1%), epoll 198324.3 -> 196104.8 (-1.1%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
@@ -670,9 +678,9 @@ io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
 io_uring,http1-client,instructions,16220.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24543.9,1
+io_uring,h2,instructions,24377.0,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,197598.9,0.5
+io_uring,h2-streams,instructions,195519.6,0.5
 io_uring,h2-streams,allocations,130.004,0.5
 io_uring,https,instructions,23578.5,1
 io_uring,https,allocations,8.035,1
@@ -720,9 +728,9 @@ epoll,http1-browser,instructions,14272.6,1
 epoll,http1-browser,allocations,0.000,1
 epoll,http1-client,instructions,16860.3,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,25204.3,1
+epoll,h2,instructions,24993.1,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,198324.3,0.5
+epoll,h2-streams,instructions,196104.8,0.5
 epoll,h2-streams,allocations,130.004,0.5
 epoll,https,instructions,24226.7,1
 epoll,https,allocations,8.000,1
