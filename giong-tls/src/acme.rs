@@ -151,7 +151,8 @@ fn checked_name(hello: &[u8]) -> Option<String> {
         }
     }
     if check {
-        name.map(str::to_ascii_lowercase)
+        // Without the dot a full name may end in, which rustls takes off too.
+        name.map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
     } else {
         None
     }
@@ -377,6 +378,13 @@ mod tests {
             more.extend([20, 3, 3, 0, 1, 1]);
             assert_eq!(read_hello(&more), whole, "{size}");
         }
+    }
+
+    #[test]
+    fn a_name_that_ends_in_a_dot_is_the_same_name() {
+        let sent = records(&hello("Example.com.", &[ALPN]), 16_384);
+        assert_eq!(read_hello(&sent), Hello::Check("example.com".into()));
+        check_hello(&sent);
     }
 
     #[test]
