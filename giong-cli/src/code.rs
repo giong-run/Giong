@@ -10,6 +10,7 @@
 //! | E5050-E5054 | D | `routes`, `openapi`, dashboard |
 //! | E5055-E5059 | C | `top`, the giong-mcp client (`service.rs`) |
 //! | E5060-E5064, E5077 | C | `bench` |
+//! | E5052, E5089 | | the build sandbox (`src/buildbox/`) |
 //! | E5065-E5069 | D | recording |
 //! | E5070-E5076, E5079 | C | `image` |
 //! | E5090-E5098 | | `upgrade`, the release checks of `doctor` |
@@ -96,6 +97,7 @@ codes! {
     DB_START_FAILED = 5049, "DbStartFailed", "the database container could not start";
     RECORD_SECRET = 5050, "RecordSecret", "a recorded value looks like a secret";
     DASHBOARD_TOKEN = 5051, "DashboardToken", "the dashboard refused a request without its token";
+    BUILD_SANDBOX = 5052, "BuildSandbox", "the build sandbox cannot be used here";
     DASHBOARD_PORT_IN_USE = 5053, "DashboardPortInUse", "the dashboard's port is in use";
     DASHBOARD_FAILED = 5054, "DashboardFailed", "the dashboard could not do what the page asked";
     WORKER_BLOCKED = 5055, "WorkerBlocked", "a worker of the service is stuck in one task";
@@ -131,6 +133,7 @@ codes! {
     TEST_TIMEOUT = 5086, "TestTimeout", "the tests took longer than the time limit";
     GIT_INIT_FAILED = 5087, "GitInitFailed", "git init failed in the new project";
     DOTENV_BUILD_SETTING = 5088, "DotenvBuildSetting", ".env sets a cargo or rustc setting";
+    BUILD_REFUSED = 5089, "BuildRefused", "the build sandbox refused what a crate did at build time";
     GIONG_OUTDATED = 5090, "GiongOutdated", "a newer giong release is out";
     GIONG_MIXED = 5091, "GiongMixed", "the project's giong crates are on different releases";
     CLI_OUTDATED = 5092, "CliOutdated", "this giong command is older than the newest release";

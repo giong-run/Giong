@@ -40,6 +40,7 @@ use giong_json::{json, Map, Value};
 
 use super::{Command, COMMANDS};
 use crate::args::{Args, Flag, Kind};
+use crate::buildbox::NO_SANDBOX;
 use crate::code::Code;
 use crate::report::{Failure, Report};
 
@@ -691,7 +692,7 @@ pub fn tools(writes: bool) -> Vec<Value> {
                     props.insert(w.name, schema);
                 }
             }
-            for f in c.flags {
+            for f in options(c) {
                 let ty = match f.kind {
                     Kind::Switch => "boolean",
                     Kind::Value if named.is_some_and(|n| n.integers.contains(&f.name)) => "integer",
@@ -877,7 +878,7 @@ pub fn call(name: &str, args: &Value, writes: bool) -> Result<Value, ToolError> 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let doc: Value = giong_json::parse(&text).unwrap_or_else(|_| {
         json!({"command": command.name, "ok": false,
-               "error": {"message": crate::build::strip_ansi(String::from_utf8_lossy(&out.stderr).trim())}})
+               "error": {"message": crate::build::plain(String::from_utf8_lossy(&out.stderr).trim())}})
     });
     // Exit status 2: the command could not do its job (a tool error);
     // 1: it ran and found errors (a result like any other).
@@ -905,6 +906,14 @@ fn command_line(
         message,
         usage: Some(command.usage),
     })?;
+    // It hands the machine's secrets to every build script: for a person.
+    if line.set.contains(&NO_SANDBOX.name) {
+        return Err(
+            "--no-sandbox is never given as a tool (build scripts and macros then get the \
+             network and your secrets); tell the person to run it themselves"
+                .into(),
+        );
+    }
     let words: Vec<&str> = line.words.iter().map(String::as_str).collect();
     let shown = std::iter::once(command.name)
         .chain(words.iter().copied())
@@ -1049,6 +1058,12 @@ fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// The flags that a tool has: `--no-sandbox` is for a person.
+fn options(command: &Command) -> impl Iterator<Item = &'static Flag> {
+    let flags: &'static [Flag] = command.flags;
+    flags.iter().filter(|f| f.name != NO_SANDBOX.name)
+}
+
 /// Why `flag` is refused, with the parameters the tool takes.
 fn no_option(command: &Command, flag: &str) -> String {
     let mut takes: Vec<&str> = Vec::new();
@@ -1060,7 +1075,7 @@ fn no_option(command: &Command, flag: &str) -> String {
     } else if command.max_words > 0 {
         takes.push("words");
     }
-    takes.extend(command.flags.iter().map(|f| f.name));
+    takes.extend(options(command).map(|f| f.name));
     if command.usage.contains("-- ") {
         takes.push("passthrough");
     }
@@ -1155,6 +1170,32 @@ mod tests {
         command_line(name, &m, writes)
             .map(|(_, argv)| argv)
             .map_err(|e| e.message)
+    }
+
+    /// An agent may ask for the build sandbox, not take a build out of it.
+    #[test]
+    fn no_tool_builds_without_the_sandbox() {
+        for name in ["check", "dev", "fix", "bench", "image"] {
+            let with = |flag: &str| {
+                let mut args = Map::new();
+                args.insert(flag, json!(true));
+                if name == "dev" {
+                    args.insert("background", json!(true));
+                }
+                line(name, Value::Object(args), true)
+            };
+            assert!(with("sandbox").unwrap().contains(&"--sandbox".to_string()));
+            let e = with("no-sandbox").unwrap_err();
+            assert!(e.contains("--no-sandbox is never given as a tool"), "{e}");
+            let props = &tool(true, name)["inputSchema"]["properties"];
+            assert!(props["no-sandbox"].is_null(), "{props}");
+            assert_eq!(props["sandbox"]["type"], "boolean");
+            let e = with("sandboxed").unwrap_err();
+            assert!(
+                e.contains("sandbox") && !e.contains("no-sandbox"),
+                "it is offered nowhere: {e}"
+            );
+        }
     }
 
     /// Agents pass explain's code by name: it is the one word explain takes.

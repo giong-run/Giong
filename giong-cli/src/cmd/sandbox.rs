@@ -27,7 +27,9 @@ pub const COMMAND: Command = Command {
             name, and the sealed process would refuse it. Make the learned file with a run \
             of the service or its tests under GIONG_EFFECTS_LEARN=<learned> (remove the \
             file first: each process adds its lines). Manifest rules that the run did not \
-            use are listed too, without failing.",
+            use are listed too, without failing.\n\n\
+            This is about the service while it runs. The sandbox around build scripts and \
+            macros is --sandbox of giong check and the other commands that build.",
     flags: &[],
     max_words: 3,
     run,
