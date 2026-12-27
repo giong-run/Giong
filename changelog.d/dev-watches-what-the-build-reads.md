@@ -20,6 +20,8 @@
   skips Vim's other swap files, Emacs' auto-save files, Kate's swap files and `.DS_Store`.
 - **giong-cli**: on Linux, a save in a directory put in the place of one that was moved away is seen
   at once, not up to 2 s later, and does not end the use of file events.
+- **giong-cli**: on macOS, a save in the last milliseconds of a build is noticed also when cargo has
+  written `Cargo.lock` just then. The build without it was started, and then the next one.
 - **giong-cli**: a save made while the first build of `giong dev` still ran was built together with
   the `Cargo.lock` that build wrote, and so was not given up when another save followed.
 - **giong-cli**: a variable of `.env` with a comment and no value (`KEY= # to fill in`) is empty. The
