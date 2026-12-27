@@ -1206,7 +1206,8 @@ fn a_service_that_writes_a_file_after_a_long_end_is_not_started_without_end() {
 }
 
 /// The two together: a log for each start, with a last line as that service
-/// ends. By then the log is a file like any other, that only changed.
+/// ends. By then the log is a file like any other, that only changed, and
+/// `giong dev wait` has said that the next build serves.
 #[cfg(unix)]
 #[test]
 fn a_service_that_ends_a_log_for_each_start_is_not_started_without_end() {
@@ -1219,7 +1220,7 @@ fn a_service_that_ends_a_log_for_each_start_is_not_started_without_end() {
     let main = r#"let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let to = format!("logs/{now}.log");
     log(&to, "starts");
-    at_end(move || log(&to, "ends"));"#;
+    at_end(move || { pause(300); log(&to, "ends") });"#;
     let answer = logging(&dir, port, main);
     answer("one");
     let dev = Dev { dir: &dir, at: "." };

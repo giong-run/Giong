@@ -1005,7 +1005,9 @@ impl Watcher {
                 let known = self.events.as_ref().and_then(|ev| ev.known.as_ref());
                 return self.untold && known.is_some_and(|files| self.differs(files));
             }
-            let files = self.scan(if told { Look::Told } else { Look::Read });
+            // (The event of cargo's own `Cargo.lock` may be there, and the one
+            // of a save not yet.)
+            let files = self.scan(if now && late { Look::Read } else { Look::Told });
             self.same_again(&files);
             self.note_times(&files);
             // The events are read: nothing else would ask for the next look.
@@ -3644,6 +3646,7 @@ mod tests {
                 ("src/main.rs", "fn main() {}"),
                 ("notes.md", ""),
                 ("app.log", ""),
+                ("Cargo.lock", ""),
             ],
         );
         let mut fed = Fed::new(&d);
@@ -3651,12 +3654,16 @@ mod tests {
         fed.w.know(&read, &[d.join("app.log")].into());
         fs::write(d.join("notes.md"), "saved").unwrap();
         assert!(!fed.w.saved_since(true));
+        // An event of another file says nothing about these.
+        fs::write(d.join("Cargo.lock"), "# built").unwrap();
         fs::write(d.join("src/main.rs"), "fn main() { }").unwrap();
+        fed.tell("Cargo.lock", SAVED);
         assert!(fed.w.saved_since(true));
         fed.tell("src/main.rs", SAVED);
         fed.tell("notes.md", SAVED);
         let c = fed.w.look_now(&mut || {}).expect("the saves");
-        assert_eq!(c.files, [d.join("notes.md"), d.join("src/main.rs")]);
+        let told = ["Cargo.lock", "notes.md", "src/main.rs"].map(|f| d.join(f));
+        assert_eq!(c.files, told);
 
         fs::write(d.join("app.log"), "started").unwrap();
         fed.tell("app.log", SAVED);
