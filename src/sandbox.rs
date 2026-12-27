@@ -556,7 +556,7 @@ pub async fn seal() -> io::Result<Report> {
         return Err(Error::new(
             Code::SandboxNotConfigured,
             "giong::sandbox::seal was called in a runtime that has no sandbox",
-            "give the runtime one with Builder::sandbox(Sandbox::require()...) (or set              GIONG_SANDBOX), then seal it once start-up is done",
+            "give the runtime one with Builder::sandbox(Sandbox::require()...) (or set GIONG_SANDBOX), then seal it once start-up is done",
         )
         .into());
     };
@@ -590,13 +590,13 @@ pub async fn seal() -> io::Result<Report> {
             if proof.state == LayerState::Unavailable {
                 all.push(&proof);
             }
-            eprintln!(
+            crate::error::say(format_args!(
                 "giong: the sealed sandbox runs without {} (Sandbox::best_effort)",
                 all.iter()
                     .map(|l| format!("{:?} ({})", l.layer, l.detail))
                     .collect::<Vec<_>>()
                     .join("; ")
-            );
+            ));
         }
         _ => {}
     }
@@ -947,22 +947,22 @@ fn audit_log(files: FileAccess, need: Need, what: &'static str, path: &CStr) {
     }
     if seen.len() == AUDIT_LIMIT {
         seen.insert(("", Vec::new()));
-        eprintln!(
+        crate::error::say(format_args!(
             "{{\"giong\":\"sandbox-audit\",\"rule\":\"files\",\"note\":\"{AUDIT_LIMIT} distinct \
              cases logged; further ones are not\"}}"
-        );
+        ));
         return;
     }
     if !seen.insert((what, path.to_bytes().to_vec())) {
         return;
     }
-    eprintln!(
+    crate::error::say(format_args!(
         "{{\"giong\":\"sandbox-audit\",\"rule\":\"files\",\"allowed\":\"{:?}\",\"needs\":\"{:?}\",\
          \"op\":\"{what}\",\"path\":{}}}",
         files,
         needed_access(need),
         json_string(&path.to_string_lossy()),
-    );
+    ));
 }
 
 /// `s` as a JSON string, quotes included.
@@ -1270,11 +1270,11 @@ fn say_missing_once(missing: &[&LayerReport]) {
         .iter()
         .map(|l| format!("{:?} ({})", l.layer, l.detail))
         .collect();
-    eprintln!(
+    crate::error::say(format_args!(
         "giong: the sandbox runs without {} (Sandbox::best_effort; giong::sandbox::report() \
          tells what each worker got)",
         list.join("; ")
-    );
+    ));
 }
 
 /// What the sandbox allows outside the effect manifest's directories: its

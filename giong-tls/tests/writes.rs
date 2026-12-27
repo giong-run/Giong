@@ -1,11 +1,15 @@
 //! What two writers and a used-up key do to `write_all`, in the process and
 //! under kernel TLS.
 
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Wake, Waker};
+use std::time::Duration;
 
 use giong::error::Code;
 use giong::net::{TcpListener, TcpStream};
+use giong::time::timeout;
 use giong_tls::rustls::crypto::CipherSuiteCommon;
 use giong_tls::rustls::{self, ClientConfig, ServerConfig, SupportedCipherSuite, Tls12CipherSuite};
 use giong_tls::{Ktls, TlsAcceptor, TlsConnector, TlsStream};
@@ -169,6 +173,51 @@ fn two_writers(ktls: Ktls) {
         assert_eq!(got.len(), 3 * LEN);
         let runs = 1 + got.windows(2).filter(|w| w[0] != w[1]).count();
         assert_eq!(runs, 3, "concurrent writes interleaved their data");
+    });
+}
+
+/// Writers of one stream wait for each other. A waker that an application
+/// wrote may panic: that ended the write whose end called it, and those
+/// waiting behind it were never woken.
+#[test]
+fn a_waker_that_panics_holds_up_no_other_writer() {
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    let (server, client) = configs(suite);
+    let acceptor = TlsAcceptor::from_rustls(server);
+    let connector = TlsConnector::from_rustls(client);
+    giong::block_on(async move {
+        let (server, client) = pair(acceptor, connector).await;
+        let server = Rc::new(server);
+        let write = |data: Vec<u8>| {
+            let server = server.clone();
+            async move { server.write_all(data).await.0 }
+        };
+        // More than the sockets hold: it waits for the reader.
+        let first = giong::spawn(write(vec![b'A'; 16 << 20]));
+        giong::yield_now().await;
+        let mut broken = Box::pin(write(vec![b'B']));
+        let waker = Waker::from(Arc::new(Panics));
+        let polled = broken.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        let next = giong::spawn(write(vec![b'C']));
+        giong::yield_now().await;
+
+        let reader = giong::spawn(drain(client));
+        let limit = Duration::from_secs(20);
+        first.await.expect("it got the panic").unwrap();
+        let next = timeout(limit, next).await.expect("nobody woke it");
+        next.unwrap().unwrap();
+        broken.await.unwrap();
+        server.shutdown().await.unwrap();
+        let (got, _, err) = reader.await.unwrap();
+        assert_eq!(err, None);
+        assert_eq!(got.len(), (16 << 20) + 2);
     });
 }
 

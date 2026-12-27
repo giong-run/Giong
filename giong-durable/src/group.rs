@@ -20,8 +20,8 @@
 //!
 //! Without it (the journal was opened outside a runtime, or the runtime it
 //! was opened in has ended) an append starts a flusher that ends with its
-//! work. The context the journal was opened in is out of reach then, and
-//! that flusher runs in the append's.
+//! work. The context the journal was opened in is out of reach then: that
+//! flusher runs outside any budget, and under the grant of the append.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
@@ -75,7 +75,7 @@ impl Slots {
                 s.waker.take()
             };
             if let Some(w) = waker {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -189,13 +189,19 @@ impl<B: Backend> GroupCommit<B> {
     /// ends with its work.
     fn start_flusher(self: &Rc<Self>, stays: bool) {
         self.flusher.running.set(true);
-        giong::spawn(flush(
+        let flush = flush(
             Running {
                 gc: Rc::downgrade(self),
                 flusher: self.flusher.clone(),
             },
             stays,
-        ));
+        );
+        if stays {
+            giong::spawn(flush);
+        } else {
+            // Started by an append, whose budget is not the journal's.
+            giong::budget::outside(|| giong::spawn(flush));
+        }
     }
 
     /// Waits until what was appended so far is committed, or failed, and
@@ -248,8 +254,13 @@ impl<B: Backend> GroupCommit<B> {
             poll_fn(|cx| {
                 // A panic fails this batch and not the ones after it. The
                 // future that panicked is not polled again.
-                catch_unwind(AssertUnwindSafe(|| commit.as_mut().poll(cx)))
-                    .unwrap_or_else(|payload| Poll::Ready(Err(panicked(&*payload))))
+                catch_unwind(AssertUnwindSafe(|| commit.as_mut().poll(cx))).unwrap_or_else(
+                    |payload| {
+                        let failed = panicked(&*payload);
+                        crate::drop_quietly(payload);
+                        Poll::Ready(Err(failed))
+                    },
+                )
             })
             .await
         };
@@ -262,7 +273,10 @@ impl<B: Backend> GroupCommit<B> {
         let mut tidy = pin!(self.backend.tidy());
         poll_fn(|cx| {
             // Nor does a panic here end the flusher.
-            catch_unwind(AssertUnwindSafe(|| tidy.as_mut().poll(cx))).unwrap_or(Poll::Ready(()))
+            catch_unwind(AssertUnwindSafe(|| tidy.as_mut().poll(cx))).unwrap_or_else(|payload| {
+                crate::drop_quietly(payload);
+                Poll::Ready(())
+            })
         })
         .await;
         self.committing.set(false);
@@ -444,6 +458,31 @@ mod tests {
             gc.backend().next.set(Next::Lose);
             let e = append(&gc, 1).await.unwrap_err();
             assert!(e.message().contains("1 was refused"), "{e}");
+        });
+    }
+
+    /// A waker that an application wrote may panic. The other appends of its
+    /// batch were given no result, and waited for good.
+    #[test]
+    fn a_waker_that_panics_holds_up_no_other_append() {
+        struct Panics;
+        impl std::task::Wake for Panics {
+            fn wake(self: std::sync::Arc<Self>) {
+                panic!("this waker panics");
+            }
+        }
+        giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            append(&gc, 1).await.unwrap();
+            let waker = Waker::from(std::sync::Arc::new(Panics));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut broken = Box::pin(gc.append(2));
+            assert!(broken.as_mut().poll(&mut cx).is_pending());
+            let next = giong::time::timeout(Duration::from_secs(20), gc.append(3)).await;
+            next.expect("nobody told it").unwrap();
+            // What it was to tell of is there.
+            broken.await.unwrap();
+            assert_eq!(*gc.backend().written.borrow(), [1, 2, 3]);
         });
     }
 

@@ -76,6 +76,8 @@
 )]
 // Every public item is documented, as in giong's other crates.
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 // Every `unsafe` block and impl says why it is sound (CI denies warnings).
 #![warn(clippy::undocumented_unsafe_blocks)]
 // Windows uses less of the shared code than Unix does: its files do not go

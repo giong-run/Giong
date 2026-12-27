@@ -105,7 +105,7 @@ impl Inbox {
 
     fn wake(&mut self) {
         if let Some(w) = self.waker.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

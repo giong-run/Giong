@@ -530,7 +530,10 @@ pub(crate) fn record(config: &Arc<Config>, span: &Finished<'_>) {
             waker: Cell::new(None),
         });
         qs.push((key, q.clone()));
-        giong::spawn(export_loop(Arc::downgrade(config), q.clone(), key));
+        // Outside the budget of the request whose span comes first: it
+        // exports those of all.
+        let export = export_loop(Arc::downgrade(config), q.clone(), key);
+        giong::budget::outside(|| giong::spawn(export));
         q
     });
     if queue.count.get() >= config.max_queue {

@@ -49,6 +49,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use crate::driver::Io;
+use crate::executor::KeptWaker;
 use crate::net::nobufs::ONE_CHAIN;
 
 /// How long an operation is tried again before its `ENOBUFS` is returned.
@@ -240,7 +241,7 @@ struct Wait {
     /// When it is tried again.
     due: Instant,
     /// Its task, until woken at `due`.
-    waker: Option<Waker>,
+    waker: Option<KeptWaker>,
 }
 
 /// The operations waiting for their next try, by key.
@@ -298,7 +299,7 @@ impl Retries {
         if !wait.endless {
             wait.due = wait.due.min(end);
         }
-        wait.waker = Some(waker.clone());
+        wait.waker = Some(KeptWaker::new(waker));
         true
     }
 
@@ -322,7 +323,7 @@ impl Retries {
         }
         match &mut wait.waker {
             Some(w) if w.will_wake(waker) => {}
-            w => *w = Some(waker.clone()),
+            w => *w = Some(KeptWaker::new(waker)),
         }
         true
     }

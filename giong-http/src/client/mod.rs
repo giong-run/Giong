@@ -669,7 +669,7 @@ impl Drop for H3Opening<'_> {
         drop(origins);
         self.gate.open.set(true);
         for waker in self.gate.waiting.borrow_mut().drain(..) {
-            waker.wake();
+            crate::wake(waker);
         }
     }
 }
@@ -1187,7 +1187,9 @@ impl Client {
         // Boxed: opening is rare next to reusing a connection, and its
         // future (DNS, TCP, a proxy tunnel, the TLS handshake) is large, so
         // it would otherwise make every request's future larger to move.
-        let conn = Box::pin(Conn::open(route, tls.as_ref(), config)).await?;
+        // Outside this request's budget: others may wait to share it.
+        let open = Conn::open(route, tls.as_ref(), config);
+        let conn = Box::pin(giong::budget::run_outside(open)).await?;
         opening.pool = None;
         drop(opening);
         if conn.is_h2() || prior_knowledge {
@@ -1657,7 +1659,10 @@ impl Client {
             let opening = H3Opening { pool, origin, gate };
             // Boxed for the reason `checkout` boxes `Conn::open`.
             let started = Instant::now();
-            let opened = Box::pin(self.h3_open(quic, origin, port, connect_timeout)).await;
+            // Outside the budget of this request: the endpoint and the
+            // connection serve every task of the worker.
+            let open = self.h3_open(quic, origin, port, connect_timeout);
+            let opened = Box::pin(giong::budget::run_outside(open)).await;
             // With a ticket, a connection opens without a packet from the
             // server (0-RTT). An origin's advertised alternative is used
             // only once the server has answered, within the same connect

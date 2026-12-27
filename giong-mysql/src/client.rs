@@ -110,7 +110,7 @@ impl Drop for Statement {
                 // No answer comes for a close.
                 protocol::command_stmt(&mut st.out, com::STMT_CLOSE, self.id);
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         };
@@ -291,7 +291,7 @@ impl Turn {
         }
         if let Some((_, waker)) = self.queue.borrow_mut().front_mut() {
             if let Some(w) = waker.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -422,10 +422,10 @@ impl Wakers {
 
     fn wake_all(&mut self) {
         if let Some(w) = self.first.take() {
-            w.wake();
+            crate::wake(w);
         }
         for w in self.more.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1198,7 +1198,7 @@ impl Drop for Client {
             protocol::command(&mut st.out, com::QUIT);
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1294,7 +1294,7 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         Ok(slot)
     }
@@ -1455,7 +1455,7 @@ impl Conn {
             }
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         unused.len()
     }
@@ -1518,7 +1518,7 @@ impl Conn {
             st.out.clear();
             self.head_since.set(None);
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             std::mem::take(&mut st.queue)
         };
@@ -1531,7 +1531,7 @@ impl Conn {
         self.wake_idle();
         #[cfg(feature = "stream")]
         if let Some(w) = self.paused_reader.take() {
-            w.wake();
+            crate::wake(w);
         }
         self.stream.shutdown(Shutdown::Both);
     }
@@ -1539,7 +1539,7 @@ impl Conn {
     fn wake_idle(&self) {
         let wakers = std::mem::take(&mut *self.idle_wakers.borrow_mut());
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -2009,7 +2009,7 @@ impl Conn {
             if code == Some(code::NEED_REPREPARE) && stmt.generation == self.generation.get() {
                 protocol::command_stmt(&mut st.out, com::STMT_CLOSE, stmt.id);
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         }
@@ -2063,7 +2063,7 @@ impl Conn {
             }
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

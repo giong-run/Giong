@@ -707,7 +707,7 @@ The old process gets no acknowledgement for the batch, and closes those connecti
 ## How to fix it
 
 - Deploy builds whose giong-http writes the same hand-over format: the version is in the message. A deploy across a format change drops connections once, as a deploy without hand-over does.
-- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Use one hand-over path per kind of listener when a service serves both HTTP and HTTPS.
+- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Give each listener of a service a hand-over path of its own, such as HTTP and HTTPS: servers of one kind that share a path take up each other's connections, without an error.
 - A malformed batch from a process of the same build is a bug in giong: report it with the message.
 
 [All error codes](README.md)

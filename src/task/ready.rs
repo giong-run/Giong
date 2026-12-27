@@ -43,7 +43,7 @@ impl Ready {
             inner.parent.clone()
         };
         if let Some(parent) = parent {
-            parent.wake();
+            crate::executor::wake(parent);
         }
     }
 
@@ -51,7 +51,7 @@ impl Ready {
     pub(crate) fn wake_parent(&self) {
         let parent = lock(&self.inner).parent.clone();
         if let Some(parent) = parent {
-            parent.wake();
+            crate::executor::wake(parent);
         }
     }
 

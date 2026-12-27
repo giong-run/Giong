@@ -449,7 +449,7 @@ extern "C" fn hook() {
     let peer = match crate::key_process::callers_own(0) {
         Ok(peer) => peer,
         Err(why) => {
-            eprintln!("giong-gateway's launch helper: {why}");
+            let _ = writeln!(std::io::stderr(), "giong-gateway's launch helper: {why}");
             // SAFETY: ends the process without running the program's
             // `main` or its exit handlers.
             unsafe { libc::_exit(1) }

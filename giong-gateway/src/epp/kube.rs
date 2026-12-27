@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -771,7 +772,8 @@ impl Kube {
                 // between any two watches.
                 Err(e) if e.kind() == ErrorKind::PoolUnreadable => {
                     if !unwatched {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "giong-gateway epp: the pool is not watched, so a change of it is \
                              seen up to {} seconds late: {e}",
                             WATCH.as_secs()
@@ -782,7 +784,10 @@ impl Kube {
                 }
                 ended => {
                     if unwatched {
-                        eprintln!("giong-gateway epp: the pool is watched again");
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "giong-gateway epp: the pool is watched again"
+                        );
                     }
                     unwatched = false;
                     ended.map(|too_old| {
@@ -840,7 +845,10 @@ impl Kube {
             match ended {
                 Ok(()) => {
                     if said.take().is_some() {
-                        eprintln!("giong-gateway epp: the pool's pods are read again");
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "giong-gateway epp: the pool's pods are read again"
+                        );
                     }
                     wait = RETRY_MIN;
                     let left = self.pace.saturating_sub(began.elapsed());
@@ -857,7 +865,7 @@ impl Kube {
                     }
                     let message = e.to_string();
                     if said.as_ref() != Some(&message) {
-                        eprintln!("{message}");
+                        let _ = writeln!(std::io::stderr(), "{message}");
                         said = Some(message);
                     }
                     changed(to.synced());

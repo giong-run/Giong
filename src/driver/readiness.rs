@@ -48,6 +48,7 @@ use super::blocking::{self, Cancel, Completions};
 use super::budget::spend_budget;
 use super::{Io, MultiIo, MultiKind, MultiPoll, Park, Start, BUFFER_SHIFT, F_BUFFER, F_MORE};
 use crate::buf::{BufPool, RecvBuf};
+use crate::executor::KeptWaker;
 use crate::slab::Slab;
 use crate::sys;
 
@@ -225,7 +226,7 @@ const NO_OP: u32 = u32::MAX;
 /// The operation knows where its entry is ([`EOp::Ready::at`]) and does
 /// not look for it: of thousands of receives that wait on one socket,
 /// each comes and goes without a look at the others.
-type Waiter = (u32, Waker);
+type Waiter = (u32, KeptWaker);
 
 /// In an operation's place ([`EOp::Ready::at`]): the entry is in the list
 /// of those waiting to write.
@@ -243,7 +244,7 @@ const AT_INDEX: u32 = LISTED - 1;
 /// The operation of `first` is [`Registration::first_reader`].
 #[derive(Default)]
 struct Readers {
-    first: Option<Waker>,
+    first: Option<KeptWaker>,
     /// The others; keeps its capacity when drained.
     rest: Vec<Waiter>,
 }
@@ -271,10 +272,10 @@ impl Readers {
 #[inline(never)]
 fn wake_all(list: &mut Vec<Waiter>) {
     // Nearly always one entry: not worth what draining a vector sets up.
-    for (_, waker) in list.iter() {
-        waker.wake_by_ref();
+    list.reverse();
+    while let Some((_, waker)) = list.pop() {
+        waker.wake();
     }
-    list.clear();
 }
 
 /// Adds `fd`, a datagram socket that left the poller's set while busy, back
@@ -434,6 +435,16 @@ impl Registration {
         }
     }
 
+    /// `waker` is the first to wait to read, for operation `op`: nobody
+    /// does so far. The compiler does not see that there is none to drop,
+    /// and asked for one on every wait.
+    #[inline(always)]
+    fn start_readers(&mut self, op: u32, waker: &Waker) {
+        debug_assert!(self.readers.first.is_none());
+        mem::forget(self.readers.first.replace(KeptWaker::new(waker)));
+        self.first_reader = op;
+    }
+
     /// `waker` waits to read, for operation `op`, which is in the list
     /// once, with the waker of its latest poll. `at`: the operation's
     /// place so far ([`EOp::Ready::at`]). The index of its entry from now
@@ -441,13 +452,12 @@ impl Registration {
     #[inline(always)]
     fn add_reader(&mut self, op: u32, waker: &Waker, at: u32) -> u32 {
         let Some(first) = &self.readers.first else {
-            self.readers.first = Some(waker.clone());
-            self.first_reader = op;
+            self.start_readers(op, waker);
             return 0;
         };
         if self.first_reader == op {
             if !first.will_wake(waker) {
-                self.readers.first = Some(waker.clone());
+                self.readers.first = Some(KeptWaker::new(waker));
             }
             return 0;
         }
@@ -462,13 +472,12 @@ impl Registration {
     #[inline(always)]
     fn add_multi_reader(&mut self, waker: &Waker, moved: impl FnOnce(u32, u32)) {
         let Some(first) = &mut self.readers.first else {
-            self.readers.first = Some(waker.clone());
-            self.first_reader = NO_OP;
+            self.start_readers(NO_OP, waker);
             return;
         };
         if self.first_reader == NO_OP {
             if !first.will_wake(waker) {
-                *first = waker.clone();
+                *first = KeptWaker::new(waker);
             }
             return;
         }
@@ -486,7 +495,7 @@ impl Registration {
         let Some(first) = &mut self.readers.first else {
             return;
         };
-        let waker = mem::replace(first, waker.clone());
+        let waker = mem::replace(first, KeptWaker::new(waker));
         let op = mem::replace(&mut self.first_reader, NO_OP);
         moved(op, self.readers.rest.len() as u32 | LISTED);
         self.readers.rest.push((op, waker));
@@ -496,10 +505,13 @@ impl Registration {
     #[inline(always)]
     fn only_reader(&mut self, waker: &Waker) {
         match &mut self.readers.first {
-            Some(first) if first.will_wake(waker) => {}
-            first => *first = Some(waker.clone()),
+            Some(first) if first.will_wake(waker) => self.first_reader = NO_OP,
+            Some(first) => {
+                *first = KeptWaker::new(waker);
+                self.first_reader = NO_OP;
+            }
+            None => self.start_readers(NO_OP, waker),
         }
-        self.first_reader = NO_OP;
         if !self.readers.rest.is_empty() {
             self.readers.rest.clear();
         }
@@ -507,7 +519,7 @@ impl Registration {
 
     /// Takes the multishot wait's reader off the list. Its waker, if it
     /// was there.
-    fn remove_multi_reader(&mut self) -> Option<Waker> {
+    fn remove_multi_reader(&mut self) -> Option<KeptWaker> {
         self.readers.first.as_ref()?;
         if self.first_reader != NO_OP {
             return None;
@@ -517,7 +529,7 @@ impl Registration {
 
     /// Takes the first reader off the list; the last of the others takes
     /// its place (the first is found without a place, so none is told).
-    fn take_first_reader(&mut self) -> Option<Waker> {
+    fn take_first_reader(&mut self) -> Option<KeptWaker> {
         let next = self.readers.rest.pop().map(|(op, waker)| {
             self.first_reader = op;
             waker
@@ -560,7 +572,7 @@ fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker, at: u32) -> u32 {
         if let Some((o, old)) = list.get_mut((at & AT_INDEX) as usize) {
             if *o == op {
                 if !old.will_wake(waker) {
-                    *old = waker.clone();
+                    *old = KeptWaker::new(waker);
                 }
                 return at & AT_INDEX;
             }
@@ -568,7 +580,7 @@ fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker, at: u32) -> u32 {
     }
     let index = list.len() as u32;
     debug_assert!(index < AT_INDEX);
-    push_inline(list, (op, waker.clone()));
+    push_inline(list, (op, KeptWaker::new(waker)));
     index
 }
 
@@ -582,7 +594,7 @@ fn remove_waiter(
     op: u32,
     at: u32,
     moved: impl FnOnce(u32, u32),
-) -> Option<Waker> {
+) -> Option<KeptWaker> {
     let index = (at & AT_INDEX) as usize;
     match list.get(index) {
         Some((o, _)) if *o == op => {}
@@ -627,7 +639,7 @@ fn moved_to(ops: &mut Slab<EOp>) -> impl FnOnce(u32, u32) + '_ {
 }
 
 enum Lifecycle {
-    Waiting(Waker),
+    Waiting(KeptWaker),
     Done(i32),
     /// The future was dropped; holds the resources until the thread is done.
     /// With `closes_result`, a result that is not negative is a descriptor
@@ -1476,13 +1488,13 @@ impl<P: Poller> Readiness<P> {
         }
         if !spend_budget() {
             // The task has done enough at once: let the others run first.
-            let key = self.ops.insert(EOp::Ready {
+            // Woken first: a waker that panics leaves no entry behind.
+            waker.wake_by_ref();
+            return Start::Submitted(self.ops.insert(EOp::Ready {
                 io: *io,
                 connecting: false,
                 at: 0,
-            });
-            waker.wake_by_ref();
-            return Start::Submitted(key);
+            }));
         }
         let mut connecting = false;
         match self.attempt(io, &mut connecting) {
@@ -1551,6 +1563,8 @@ impl<P: Poller> Readiness<P> {
     }
 
     fn start_blocking(&mut self, io: &Io, waker: &Waker) -> usize {
+        // First, before anything counts the operation: the clone may panic.
+        let state = Lifecycle::Waiting(KeptWaker::new(waker));
         let cancel = Cancel::new();
         let fd = match *io {
             Io::Read { fd, .. }
@@ -1565,7 +1579,7 @@ impl<P: Poller> Readiness<P> {
             self.busy.entry(fd).or_insert((0, false)).0 += 1;
         }
         let key = self.ops.insert(EOp::Blocking {
-            state: Lifecycle::Waiting(waker.clone()),
+            state,
             cancel: cancel.clone(),
             fd,
         });
@@ -1599,7 +1613,7 @@ impl<P: Poller> Readiness<P> {
                 ..
             }) => {
                 if !w.will_wake(waker) {
-                    *w = waker.clone();
+                    *w = KeptWaker::new(waker);
                 }
                 return Poll::Pending;
             }
@@ -2362,7 +2376,7 @@ impl<P: Poller> Readiness<P> {
     }
 
     /// See [`Driver::leave_multi`](super::Driver::leave_multi).
-    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<KeptWaker> {
         let Some(EOp::Multi {
             io: Some(MultiIo::Accept { fd } | MultiIo::RecvMsg { fd, .. }),
             ..

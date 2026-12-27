@@ -69,6 +69,7 @@ mod schedule;
 mod store;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -1079,7 +1080,10 @@ impl Task {
                 .to_string();
             }
         }
-        eprintln!("giong-http: no new certificate for {names}: {error}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "giong-http: no new certificate for {names}: {error}"
+        );
         entry.failures = failures;
         entry.renewal.failures = failures;
         entry.renewal.last_attempt = Some(now);

@@ -428,7 +428,7 @@ impl<T> JoinState<T> {
         // cell is alive (`take` and `is_finished` keep none).
         unsafe { std::ptr::write(self.outcome.get(), outcome) };
         if let Some(waker) = self.waker.take() {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -459,7 +459,7 @@ impl<T> JoinState<T> {
         // SAFETY: as in `complete`.
         unsafe { std::ptr::write(self.outcome.get(), Outcome::Cancelled) };
         if let Some(waker) = self.waker.take() {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -638,17 +638,18 @@ struct RemoteInner<T> {
 impl<T> RemoteState<T> {
     fn complete(&self, result: Result<T, JoinError>) {
         let waker = {
+            let _own;
             let mut inner = lock(&self.inner);
             if inner.finished {
                 return;
             }
             inner.finished = true;
             inner.result = Some(result);
-            inner.task_waker = None;
+            _own = inner.task_waker.take();
             inner.join_waker.take()
         };
         if let Some(waker) = waker {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -656,8 +657,9 @@ impl<T> RemoteState<T> {
     /// check runs under the same lock as [`RemoteJoinHandle::abort`], so an
     /// abort either sees this waker or is seen here.
     fn register(&self, waker: &Waker) -> bool {
+        let _old;
         let mut inner = lock(&self.inner);
-        inner.task_waker = Some(waker.clone());
+        _old = store_waker(&mut inner.task_waker, waker);
         self.aborted.load(Ordering::Acquire)
     }
 }
@@ -742,7 +744,7 @@ impl<T> RemoteJoinHandle<T> {
             inner.task_waker.take()
         };
         if let Some(waker) = waker {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -756,15 +758,13 @@ impl<T> Future for RemoteJoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _old;
         let mut inner = lock(&self.state.inner);
         if let Some(result) = inner.result.take() {
             return Poll::Ready(result);
         }
         assert!(!inner.finished, "RemoteJoinHandle polled after completion");
-        match &inner.join_waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => inner.join_waker = Some(cx.waker().clone()),
-        }
+        _old = store_waker(&mut inner.join_waker, cx.waker());
         Poll::Pending
     }
 }
@@ -973,10 +973,126 @@ fn panicked_in_drop<T>(
     }
 }
 
-/// Drops a value, swallowing a panic from its destructor so that one broken
-/// task cannot take the whole worker thread down.
+/// Runs `f`, a short call into the application's code (a waker's, a
+/// destructor's), and swallows a panic in it, so that one broken task cannot
+/// take the whole worker thread down.
+#[inline(always)]
+pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
+    // Kani does not unwind: it has no model of `catch_unwind`, and a panic
+    // fails the proof wherever it is.
+    #[cfg(kani)]
+    return Some(f());
+    #[cfg(not(kani))]
+    match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            drop_payload(payload);
+            None
+        }
+    }
+}
+
+/// Drops what a panic carried. It is the application's as well, so it may
+/// panic when it is dropped. What that second panic carries is leaked, for
+/// this has to end somewhere.
+#[cfg(not(kani))]
+#[cold]
+#[inline(never)]
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    if let Err(last) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(last);
+    }
+}
+
+/// Drops a value, whatever its destructor does.
 pub(crate) fn drop_quietly<T>(value: T) {
-    let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(value)));
+    quietly(move || drop(value));
+}
+
+/// Wakes whoever `waker` stands for. All of giong's code that wakes a task
+/// other than its own goes through here: the event loop when an operation, a
+/// timer or an awaited task is done, a runtime when it stops, and whoever
+/// sends, gives up a place or drops the end of a channel, maybe because it
+/// panicked itself. (Only a send or a receive on `sync::local` does not: the
+/// catch shows there.) giong's own wakers do not panic. One that an
+/// application wrote may, and its panic ends here, once the panic hook has
+/// reported it: what it was to wake misses that, and everything else goes on,
+/// as after a panic in a task.
+///
+/// Elsewhere the catch costs nothing that shows while nothing panics (counted
+/// with `scripts/instr.py`).
+#[inline(always)]
+pub(crate) fn wake(waker: Waker) {
+    quietly(move || waker.wake());
+}
+
+/// [`wake`] without taking the waker.
+#[inline(always)]
+pub(crate) fn wake_by_ref(waker: &Waker) {
+    quietly(|| waker.wake_by_ref());
+}
+
+/// Puts `waker` in `slot`, cloned only when it changed, and returns the one it
+/// replaces. Whoever calls this with a lock held or a borrow under way drops
+/// that one after: it may be the last to own what it wakes, and with it the
+/// other end of the very channel whose lock is held.
+#[inline]
+#[must_use]
+pub(crate) fn store_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
+    match slot {
+        Some(old) if old.will_wake(waker) => None,
+        _ => slot.replace(waker.clone()),
+    }
+}
+
+/// The waker of a task that waits, as the drivers and the worker's own lists
+/// keep it. It is the application's, and so is what its destructor does: a
+/// panic there would come out of the event loop, or leave half done whatever
+/// the driver was at (an operation that is never cancelled, whose buffer the
+/// kernel then writes to when it is long freed). So a kept waker has no
+/// destructor that panics, wherever it is dropped.
+pub(crate) struct KeptWaker(ManuallyDrop<Waker>);
+
+impl KeptWaker {
+    /// Keeps a clone of `waker`.
+    #[inline(always)]
+    pub(crate) fn new(waker: &Waker) -> Self {
+        Self(ManuallyDrop::new(waker.clone()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn will_wake(&self, waker: &Waker) -> bool {
+        self.0.will_wake(waker)
+    }
+
+    /// The waker itself, for whoever keeps it from now on.
+    #[inline(always)]
+    pub(crate) fn into_inner(self) -> Waker {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped, so the waker is taken once.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+
+    /// As [`wake`].
+    #[inline(always)]
+    pub(crate) fn wake(self) {
+        wake(self.into_inner());
+    }
+
+    /// As [`wake_by_ref`], for a zero-copy send that is not over yet.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    pub(crate) fn wake_by_ref(&self) {
+        wake_by_ref(&self.0);
+    }
+}
+
+impl Drop for KeptWaker {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: dropped once, and not used after.
+        drop_quietly(unsafe { ManuallyDrop::take(&mut self.0) });
+    }
 }
 
 /// A task of a budget: polled in it, and holding its charge until the

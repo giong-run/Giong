@@ -112,7 +112,7 @@ impl Drop for Inner {
             (st.reaper_waker.take(), watcher)
         };
         for w in reaper.into_iter().chain(watcher) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -736,7 +736,7 @@ impl Pool {
         let idle_timeout = self.inner.idle_timeout;
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
-        giong::spawn(reap(state, idle_timeout, period));
+        giong::budget::outside(|| giong::spawn(reap(state, idle_timeout, period)));
     }
 
     /// Starts the task that watches the sentinels for failovers, once.
@@ -763,7 +763,7 @@ impl Pool {
             }
         };
         let watch = crate::sentinel::watch(self.inner.config.clone(), alive, primary_is);
-        giong::spawn(watch);
+        giong::budget::outside(|| giong::spawn(watch));
     }
 
     /// The least busy shared connection, or a new one if every open one is
@@ -859,7 +859,7 @@ impl Pool {
             (st.commands.call(), std::mem::take(&mut st.waiters))
         };
         for w in commands.into_iter().chain(tasks) {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -928,7 +928,10 @@ impl Pool {
                 Decision::Connect => {
                     let _connecting = Connecting(self);
                     let generation = self.inner.state.borrow().generation;
-                    let result = Client::connect(&self.inner.config).await;
+                    // Outside the budget of the task that needs it first: every
+                    // task of the worker shares the connection.
+                    let connect = Client::connect(&self.inner.config);
+                    let result = giong::budget::run_outside(connect).await;
                     let mut st = self.inner.state.borrow_mut();
                     return match result {
                         Ok(client) => {
@@ -1041,7 +1044,7 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             }
         };
         for w in waiters {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

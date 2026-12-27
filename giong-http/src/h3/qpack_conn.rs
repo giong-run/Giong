@@ -71,7 +71,7 @@ impl Decoder {
 
     fn said(&self) {
         if let Some(waker) = self.writer.take() {
-            waker.wake();
+            crate::wake(waker);
         }
     }
 
@@ -90,7 +90,7 @@ impl Decoder {
             drop(table);
             self.said();
             for waker in self.waiting.borrow_mut().drain(..) {
-                waker.wake();
+                crate::wake(waker);
             }
             self.unread()?;
         }
@@ -172,7 +172,7 @@ impl Decoder {
         self.over.set(true);
         self.said();
         for waker in self.waiting.borrow_mut().drain(..) {
-            waker.wake();
+            crate::wake(waker);
         }
     }
 

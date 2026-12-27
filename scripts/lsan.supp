@@ -1,11 +1,22 @@
 # LeakSanitizer suppressions for `scripts/check.sh asan`: the tests that leak
 # on purpose. Each one hands an API `'static` data made at run time
-# (`Box::leak`), or forgets a value a thread it starts still names
-# (`mem::forget`). A leak whose stack holds none of these functions fails the
-# run. Add a line only for a leak a test makes itself, never for one in the
-# crates.
+# (`Box::leak`), forgets a value that a thread it starts still names or that
+# its runtime is to drop (`mem::forget`), drops an operation under way once
+# its runtime is gone, whose buffer giong leaks (`Op::drop` in src/op.rs), or
+# panics with a value whose destructor panics too, of which giong leaks what
+# the second panic carries (`drop_payload` in src/executor.rs). A leak whose
+# stack holds none of these functions fails the run. Add a line only for a
+# leak a test makes itself, never for one in the crates.
 leak:a_refused_zero_copy_send_is_sent_again_with_a_copy
 leak:large_writes_arrive_intact_with_or_without_zero_copy
 leak:a_peer_that_breaks_the_ring_is_reported_not_followed
 leak:a_peer_that_closes_its_socket_mid_channel_is_gone_after_its_messages
 leak:an_argument_written_in_pieces_or_not_at_all_is_one_argument
+leak:what_panics_when_dropped_does_not_disturb_the_end_of_the_runtime
+leak:a_waker_that_panics_ends_nothing_else
+leak:a_waker_that_panics_holds_up_no_other_statement
+leak:a_panic_that_carries_another_ends_no_worker
+leak:what_a_waker_gives_up_while_the_runtime_stops_is_closed
+leak:what_is_spawned_while_the_runtime_stops_is_dropped_as_quietly
+# On a thread of a lane, whose stack names no test.
+leak:lane::PanicsWhenDropped

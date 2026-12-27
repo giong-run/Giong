@@ -301,7 +301,7 @@ impl Conn {
     pub(super) fn resume_reader(&self) {
         if self.paused.get() {
             if let Some(w) = self.paused_reader.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }

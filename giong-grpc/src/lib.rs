@@ -154,6 +154,8 @@
 //! [giong]: https://docs.rs/giong
 //! [giong-proto]: https://docs.rs/giong-proto
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 // The code giong-grpc-build generates names this crate by its name.
 extern crate self as giong_grpc;
