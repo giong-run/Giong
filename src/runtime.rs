@@ -21,7 +21,9 @@ use crate::buf::BufPool;
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
 use crate::error::Code;
-use crate::executor::{drop_quietly, Entry, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN};
+use crate::executor::{
+    drop_quietly, quietly, wake, Entry, KeptWaker, RemoteJoinHandle, TaskSlot, TaskWaker, MAIN,
+};
 use crate::lane::{BlockingHandle, LaneConfig, LaneStats, Lanes};
 use crate::notify::{Doorbell, JobCount};
 use crate::observe::{self, Counters, Location, Pulse, WorkerState};
@@ -213,6 +215,8 @@ pub(crate) struct RuntimeShared {
     trace_window: AtomicUsize,
     /// The blocking and compute lanes ([`crate::lane`]).
     pub(crate) lanes: Lanes,
+    /// What decided how many workers there are (see [`Handle::workers_from`]).
+    workers_from: &'static str,
     /// Balanced listeners judge workers by their recent CPU time (see
     /// [`Builder::balance_by_cpu_time`]).
     pub(crate) by_cpu_time: bool,
@@ -279,7 +283,7 @@ pub(crate) const WATCHING: u8 = 16;
 
 impl RuntimeShared {
     fn new(
-        workers: usize,
+        (workers, workers_from): (usize, &'static str),
         lanes: LaneConfig,
         by_cpu_time: bool,
         hang_guard: bool,
@@ -300,6 +304,7 @@ impl RuntimeShared {
             measuring: AtomicU8::new(0),
             trace_window: AtomicUsize::new(0),
             lanes: Lanes::new(lanes),
+            workers_from,
             by_cpu_time,
             hang_guard,
             hangs: observe::HangReports::default(),
@@ -880,7 +885,7 @@ pub(crate) struct Worker {
 /// probe, is removed and the task that registered it woken.
 /// A registered [`SpinProbe`]: its id, the probe, and the waker of the task
 /// waiting for it.
-type Probe = (u64, Box<dyn SpinProbe>, Waker);
+type Probe = (u64, Box<dyn SpinProbe>, KeptWaker);
 
 pub(crate) trait SpinProbe {
     /// Whether the work is there. Called many times per microsecond.
@@ -959,7 +964,7 @@ fn bury(graveyard: Vec<Box<dyn Any>>) {
 
 #[inline(never)]
 fn bury_now(graveyard: Vec<Box<dyn Any>>) {
-    drop(graveyard);
+    graveyard.into_iter().for_each(drop_quietly);
 }
 
 impl Worker {
@@ -1412,12 +1417,12 @@ impl Worker {
     fn wake_shutdown_waiters(&self) {
         let waiters = self.shutdown_waiters.borrow_mut().take_all();
         for waker in waiters {
-            waker.wake();
+            wake(waker);
         }
         // An armed `time::Alarm` goes off at shutdown too.
         let alarms = self.timers.borrow().alarm_wakers();
         for waker in alarms {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -1816,7 +1821,7 @@ impl Worker {
     /// Registers `probe`; `waker` is woken when it fires. Returns the id
     /// that [`remove_probe`](Self::remove_probe) takes.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // used by `ipc` only
-    pub(crate) fn add_probe(&self, probe: Box<dyn SpinProbe>, waker: Waker) -> u64 {
+    pub(crate) fn add_probe(&self, probe: Box<dyn SpinProbe>, waker: KeptWaker) -> u64 {
         let id = self.next_probe.get();
         self.next_probe.set(id.wrapping_add(1));
         self.probes.borrow_mut().push((id, probe, waker));
@@ -2011,7 +2016,7 @@ impl Worker {
         // worker sleeps.
         let graveyard = driver.take_graveyard();
         drop(driver);
-        drop(graveyard);
+        graveyard.into_iter().for_each(drop_quietly);
     }
 
     /// Publishes how busy this worker is (see [`Load`]): two relaxed stores
@@ -2110,7 +2115,7 @@ impl Worker {
             crate::record::foreign(crate::record::FOREIGN_JOB);
             // Like an injected job: a panic building the future must not
             // take the worker down.
-            drop(panic::catch_unwind(panic::AssertUnwindSafe(job)));
+            quietly(job);
         }
     }
 
@@ -2134,7 +2139,7 @@ impl Worker {
                     #[cfg(feature = "unstable-record")]
                     crate::record::foreign(crate::record::FOREIGN_RUN);
                     self.rt.received(self.index);
-                    drop(panic::catch_unwind(panic::AssertUnwindSafe(f)));
+                    quietly(f);
                 }
                 Inject::Shutdown => self.wake_shutdown_waiters(),
                 Inject::Poke => {}
@@ -2272,7 +2277,7 @@ impl Worker {
             timers.expired_ns(now)
         };
         for waker in expired {
-            waker.wake();
+            wake(waker);
         }
     }
 
@@ -2283,27 +2288,40 @@ impl Worker {
         crate::record::finish();
         // 1. Stop accepting cross-thread work.
         self.shared.close();
-        // 2. Drop every task while the worker is still reachable, so that their
-        //    I/O futures can hand in-flight buffers over to the driver.
-        self.drop_all_tasks();
-        let timers = self.timers.borrow_mut().clear();
-        drop(timers);
-        let waiters = self.shutdown_waiters.borrow_mut().take_all();
-        drop(waiters);
-        self.close_deferred();
-        // 3. Cancel all I/O and wait until the kernel has let go of our memory.
-        let (quiesced, graveyard) = {
-            let mut driver = self.driver.borrow_mut();
-            let quiesced = driver.shutdown();
-            (quiesced, driver.take_graveyard())
-        };
-        if quiesced {
-            drop(graveyard);
-        } else {
-            // The kernel may still write into our buffers: leak them (and the
-            // ring) rather than risk a use-after-free.
-            mem::forget(graveyard);
-            mem::forget(self.clone());
+        // A waker that is called or dropped here, or a buffer that is dropped,
+        // may be the last to own more I/O, and may spawn: again, then, until
+        // none does.
+        loop {
+            // 2. Drop every task while the worker is still reachable, so that
+            //    their I/O futures can hand in-flight buffers over to the
+            //    driver.
+            self.drop_all_tasks();
+            let timers = self.timers.borrow_mut().clear();
+            timers.into_iter().for_each(drop_quietly);
+            let waiters = self.shutdown_waiters.borrow_mut().take_all();
+            waiters.into_iter().for_each(drop_quietly);
+            // 3. Cancel all I/O and wait until the kernel has let go of our
+            //    memory.
+            self.close_deferred();
+            let (quiesced, graveyard) = {
+                let mut driver = self.driver.borrow_mut();
+                let quiesced = driver.shutdown();
+                (quiesced, driver.take_graveyard())
+            };
+            if !quiesced {
+                // The kernel may still write into our buffers: leak them (and
+                // the ring) rather than risk a use-after-free.
+                mem::forget(graveyard);
+                mem::forget(self.clone());
+                break;
+            }
+            let last = graveyard.is_empty()
+                && !self.deferred_waiting.get()
+                && self.tasks.borrow().len() == 0;
+            graveyard.into_iter().for_each(drop_quietly);
+            if last {
+                break;
+            }
         }
         // 4. Detach from the thread.
         #[cfg(feature = "unstable-record")]
@@ -3123,7 +3141,9 @@ impl Builder {
     /// listen on and connect to), and [`sandbox::seal`](crate::sandbox::seal)
     /// turns it into kernel rules for every thread. Landlock refuses
     /// operations beneath any other path, and binding or connecting TCP
-    /// sockets to any other port. Before the seal, giong checks its own
+    /// sockets to any other port. It has no rule for a file's mode, owner,
+    /// times and extended attributes: with a directory to write in, they can
+    /// be set anywhere. Before the seal, giong checks its own
     /// operations by path against it. `unstable-grants`: not part of the 1.x
     /// API until it is stabilised.
     ///
@@ -3354,12 +3374,17 @@ impl Builder {
         if self.open_files {
             raise_open_files_limit();
         }
-        let workers = self
-            .workers
-            .unwrap_or_else(|| default_workers(allowed_cpus().len(), parallelism()));
+        let workers = match self.workers {
+            Some(n) => (n, "set"),
+            None => {
+                let allowed = allowed_cpus().len();
+                let n = default_workers(allowed, parallelism());
+                (n, default_from(n, allowed))
+            }
+        };
         #[cfg(feature = "unstable-record")]
         let workers = match &cfg.record {
-            Some(crate::record::Plan::Replay(rec)) => rec.workers(),
+            Some(crate::record::Plan::Replay(rec)) => (rec.workers(), "set"),
             _ => workers,
         };
         let shared = RuntimeShared::new(
@@ -3403,7 +3428,7 @@ impl Builder {
             }
         }
         let rt = RuntimeShared::new(
-            1,
+            (1, "set"),
             self.lane_config(),
             self.by_cpu_time,
             !self.hang_guard.is_zero(),
@@ -3922,6 +3947,14 @@ impl Handle {
     /// Number of workers in the runtime.
     pub fn workers(&self) -> usize {
         self.rt.workers.len()
+    }
+
+    /// What decided that number: `set` by the program, or one per CPU the
+    /// process may use, by its affinity mask (`cpus`) or a smaller CPU quota
+    /// (`cpu_quota`). For giong-mcp, not part of the API.
+    #[doc(hidden)]
+    pub fn workers_from(&self) -> &'static str {
+        self.rt.workers_from
     }
 
     /// Asks the runtime to shut down: every [`shutdown_signal`] future resolves.
@@ -4615,6 +4648,16 @@ fn default_workers(allowed: usize, parallelism: Option<usize>) -> usize {
     .max(1)
 }
 
+/// What decided on `workers`, the [`default_workers`] with `allowed` CPUs in
+/// the affinity mask (see [`Handle::workers_from`]).
+fn default_from(workers: usize, allowed: usize) -> &'static str {
+    if workers < allowed {
+        "cpu_quota"
+    } else {
+        "cpus"
+    }
+}
+
 /// Workers are pinned by default only where the process may use every CPU of
 /// its affinity mask. Under a CPU quota smaller than the mask, the CPUs are
 /// shared with other processes, and pinning would stack the workers of every
@@ -4754,7 +4797,9 @@ pub(crate) fn unpinned<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_workers, pin_by_default, thread_limit_error, Deferred};
+    use super::{
+        default_from, default_workers, pin_by_default, thread_limit_error, Builder, Deferred,
+    };
     use crate::error::{code, Code};
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5018,6 +5063,18 @@ mod tests {
         // No memory for the thread's stack: no thread limit to raise.
         assert!(!out_of_threads(&io::Error::from_raw_os_error(libc::ENOMEM)));
         assert!(!out_of_threads(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn a_handle_says_what_decided_the_number_of_workers() {
+        let from = |b: Builder| b.build().unwrap().handle().workers_from();
+        assert_eq!(from(Builder::new().workers(1)), "set");
+        assert_ne!(from(Builder::new()), "set");
+        let one = Builder::new().block_on(async { crate::runtime::handle().workers_from() });
+        assert_eq!(one.unwrap(), "set");
+        assert_eq!(default_from(2, 64), "cpu_quota");
+        assert_eq!(default_from(64, 64), "cpus");
+        assert_eq!(default_from(1, 0), "cpus");
     }
 
     #[test]

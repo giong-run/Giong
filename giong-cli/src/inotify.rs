@@ -5,8 +5,9 @@
 //! skipped, stays in `watch`, which looks at the files again after each
 //! event (an event says where to look, never what changed).
 //!
-//! With `devsock`, `noinherit`, `winproc` and `unixproc`, one of the five modules of
-//! giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"` keeps it to them.
+//! With `devsock`, `fsevents`, `noinherit`, `winproc` and `unixproc`, one of the six
+//! modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
+//! keeps it to them.
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;

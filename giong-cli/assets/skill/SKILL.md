@@ -1,6 +1,6 @@
 ---
 name: giong
-description: Write, review and debug Rust services on the giong async runtime and its crates (giong-http, giong-web, giong-grpc, giong-tls, giong-quic, giong-postgres, giong-mysql, giong-redis, giong-json, giong-mcp, giong-gateway), and port Tokio code to giong. Use whenever a Cargo.toml depends on a giong crate or the user asks for giong.
+description: Write, review and debug Rust services on the giong async runtime and its crates (giong-http, giong-web, giong-grpc, giong-tls, giong-quic, giong-postgres, giong-mysql, giong-redis, giong-json, giong-mcp, giong-mcp-server, giong-gateway), and port Tokio code to giong. Use whenever a Cargo.toml depends on a giong crate or the user asks for giong.
 ---
 
 # giong
@@ -90,6 +90,7 @@ Take the first that fits:
 | MySQL, MariaDB | `giong-mysql` | sqlx, mysql_async |
 | Redis | `giong-redis` | redis-rs, fred |
 | Files, timers, names | `giong::fs`, `giong::time`, `giong::net::lookup_host` | `tokio::fs`, `tokio::time` |
+| An MCP server: tools, prompts and data for AI agents | `giong-mcp-server` (`Mcp`, `Tool`, `Call::ask`) | rmcp |
 | One address in front of local models and paid APIs | `giong-gateway`, `giong serve <model>` | LiteLLM |
 | Looking inside a running service | `giong-mcp` | |
 
@@ -178,7 +179,8 @@ One project folder, one runner, on this machine, like `npm run dev`:
 
 1. At the start, run `giong dev --background`. It builds, starts the service, waits until
    it serves, prints its address (`http://127.0.0.1:PORT`) and returns; if one already runs
-   for this project, it reports that one. A failed build says why (`GIONG-E5009`) and keeps
+   for this project, it reports that one, or fails with `GIONG-E5022` when you asked for
+   another binary or address than it serves. A failed build says why (`GIONG-E5009`) and keeps
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
    connection.

@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,15 +23,24 @@ pub const GIONG: &str = env!("CARGO_BIN_EXE_giong");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Cargo sets these for the test binary (and a sanitizer job sets
-/// RUSTFLAGS for it); a person's shell does not, so giong runs without them.
-/// Tests that want them set them again.
-pub const NOT_IN_A_SHELL: [&str; 5] = [
+/// RUSTFLAGS for it, CI and the burn-in RUST_BACKTRACE); a person's shell does
+/// not, so giong runs without them. Tests that want them set them again.
+pub const NOT_IN_A_SHELL: [&str; 6] = [
     "CARGO",
     "RUSTC",
     "RUSTC_WRAPPER",
     "CARGO_TARGET_DIR",
     "RUSTFLAGS",
+    "RUST_BACKTRACE",
 ];
+
+/// Has `cmd` start without them: for a giong that a test starts by itself.
+pub fn as_from_a_shell(cmd: &mut Command) -> &mut Command {
+    for k in NOT_IN_A_SHELL {
+        cmd.env_remove(k);
+    }
+    cmd
+}
 
 /// How long a command may run before the test calls it hung. Commands that
 /// are expected to be quick (everything but a build) must finish well inside.
@@ -155,9 +165,7 @@ impl Run {
     pub fn run(self) -> Out {
         let mut cmd = Command::new(GIONG);
         cmd.args(&self.args);
-        for k in NOT_IN_A_SHELL {
-            cmd.env_remove(k);
-        }
+        as_from_a_shell(&mut cmd);
         cmd.env("NO_COLOR", "1");
         for (k, v) in &self.env {
             match v {
@@ -439,7 +447,15 @@ pub fn free_port() -> u16 {
 /// The first of `count` ports in a row, each as [`free_port`] gives one: for
 /// a test in which a program looks for the next free one by itself.
 pub fn free_ports(count: u16) -> u16 {
-    use std::net::TcpListener;
+    held_ports(count).1
+}
+
+/// As [`free_ports`], for a test that takes the first one itself: with the
+/// listener that found it free. Closed and bound again it is refused now and
+/// then: a program that another test starts at that moment has a copy of the
+/// listener until its exec, and with it the port (issue #1260; on Linux 35
+/// in 10,000 times beside three threads that start programs).
+pub fn held_ports(count: u16) -> (TcpListener, u16) {
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let (low, high) = fixed_ports();
@@ -456,9 +472,14 @@ pub fn free_ports(count: u16) -> u16 {
         let n = NEXT.fetch_add(count.into(), Ordering::Relaxed);
         assert!(n < span, "every port in {low}..{high} was tried");
         let first = low + ((start + n) % span) as u16;
-        let mut all = first..first.saturating_add(count);
-        if all.end <= high && all.all(|port| TcpListener::bind(("127.0.0.1", port)).is_ok()) {
-            return first;
+        let end = first.saturating_add(count);
+        let bind = |port| TcpListener::bind(("127.0.0.1", port));
+        if end > high {
+            continue;
+        }
+        let Ok(held) = bind(first) else { continue };
+        if (first + 1..end).all(|port| bind(port).is_ok()) {
+            return (held, first);
         }
     }
 }

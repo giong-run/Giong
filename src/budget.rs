@@ -84,6 +84,15 @@
 //!   the driver finishes at once without waiting.
 //! * Work spawned on another worker ([`Handle::spawn_on`](crate::Handle::spawn_on)),
 //!   and the blocking lane.
+//! * The wait for the end of a child process that was dropped while it ran.
+//! * What tasks of several budgets share: a DNS lookup that others wait for,
+//!   the handshakes of an `ipc::IpcListener`, which any of its `accept` calls
+//!   may return, and the connections in the pools of giong-postgres,
+//!   giong-mysql, giong-redis and giong-http's client. They are opened
+//!   outside the budget of the task that needed them first, which could
+//!   otherwise hold up everyone else, and one that carries several requests
+//!   at a time is driven outside it too. An HTTP/1.1 connection carries one:
+//!   that request's task reads and writes it, in its own budget.
 //! * Time on the workers. A budget bounds how much a tenant can have at
 //!   once, which bounds its share of a worker's run queue; a task that
 //!   computes for long on a worker holds it up for every tenant, so heavy
@@ -110,7 +119,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::error::{raise, Code};
-use crate::executor::JoinHandle;
+use crate::executor::{store_waker, JoinHandle};
 use crate::lane::BlockingHandle;
 use crate::runtime::{self, lock, Worker};
 
@@ -303,7 +312,7 @@ impl Gate {
             self.grant_locked(&mut queue, &mut woken);
         }
         for waker in woken {
-            waker.wake();
+            crate::executor::wake(waker);
         }
     }
 
@@ -352,7 +361,7 @@ impl Gate {
             self.grant_locked(&mut queue, &mut woken);
         }
         for w in woken {
-            w.wake();
+            crate::executor::wake(w);
         }
         Some(waiter)
     }
@@ -372,15 +381,13 @@ impl Gate {
         if let Some(done) = done() {
             return Some(done);
         }
+        let _old;
         let mut slot = lock(&waiter.waker);
         // Decided between the two looks: the granter took the old waker.
         if let Some(done) = done() {
             return Some(done);
         }
-        match &*slot {
-            Some(w) if w.will_wake(waker) => {}
-            _ => *slot = Some(waker.clone()),
-        }
+        _old = store_waker(&mut slot, waker);
         None
     }
 
@@ -403,7 +410,7 @@ impl Gate {
             }
         };
         for w in woken {
-            w.wake();
+            crate::executor::wake(w);
         }
         if granted {
             self.give(waiter.need);
@@ -797,9 +804,10 @@ pub fn current() -> Option<Budget> {
 /// # Safety
 ///
 /// `ptr` is null or was read from the worker's `budget` field on this
-/// thread, during the poll that set it: `InBudget::poll` and
-/// `TaskCharge::run` set it, for the duration of the inner poll, to the
-/// `Inner` of an `Arc` they hold, and put the previous value back after.
+/// thread, during the poll that set it: `InBudget::poll`, `TaskCharge::run`
+/// and `within` set it, for the duration of the inner poll or call, to the
+/// `Inner` of an `Arc` they hold or borrow, and put the previous value back
+/// after.
 #[inline]
 unsafe fn arc_of(ptr: *const Inner) -> Option<std::mem::ManuallyDrop<Arc<Inner>>> {
     if ptr.is_null() {
@@ -982,7 +990,7 @@ pub(crate) fn give_io(ptr: *const Inner) {
             std::mem::take(&mut *parked)
         };
         for w in woken {
-            w.wake();
+            crate::executor::wake(w);
         }
     }
 }
@@ -1040,6 +1048,55 @@ impl<F> fmt::Debug for InBudget<F> {
         f.debug_struct("InBudget")
             .field("budget", &self.budget.name)
             .finish_non_exhaustive()
+    }
+}
+
+/// Runs `f` outside any budget: the tasks it spawns, and the operations and
+/// compute closures it starts, are charged to nobody.
+///
+/// For what one task happens to start and every task then relies on, such
+/// as the tasks of a pooled connection: in the budget of the tenant that
+/// needed it first, they would hold that tenant's task slots for as long as
+/// they live, and wait for its I/O slots while the other tenants wait for
+/// them.
+///
+/// Hidden from the documentation and outside the semver promise: it exists
+/// for the companion crates.
+#[doc(hidden)]
+pub fn outside<R>(f: impl FnOnce() -> R) -> R {
+    within(None, f)
+}
+
+/// Runs `f` in `budget`, or outside any without one: what work that was in it
+/// has done for it on another worker, where a budget does not follow (see
+/// [`Handle::spawn_on`](crate::Handle::spawn_on)). [`current`] says which one
+/// that is.
+///
+/// Hidden as [`outside`] is.
+#[doc(hidden)]
+pub fn within<R>(budget: Option<&Budget>, f: impl FnOnce() -> R) -> R {
+    let ptr = budget.map_or(ptr::null(), |b| Arc::as_ptr(&b.inner));
+    let previous = runtime::try_with_worker(|w| w.budget.replace(ptr));
+    let _restore = previous.map(Restore);
+    f()
+}
+
+/// [`outside`] for each poll of `fut`.
+#[doc(hidden)]
+pub fn run_outside<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    Outside(fut)
+}
+
+struct Outside<F>(F);
+
+impl<F: Future> Future for Outside<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: the field is structurally pinned: it is never moved out of
+        // `self` or handed out unpinned, and `Outside` has no `Drop`.
+        let fut = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+        outside(|| fut.poll(cx))
     }
 }
 

@@ -455,8 +455,112 @@ pub fn scan(text: &str) -> Vec<Dep> {
     deps
 }
 
+/// The value of every `path = "..."` in a Cargo.toml, whatever table it is
+/// in: of the path dependencies, `[patch]` and `[workspace.dependencies]`,
+/// and of targets, which name a file.
+pub fn path_values(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = &line[..content_end(line)];
+        for (at, _) in line.match_indices("path") {
+            let part_of_a_word =
+                line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let value = line[at + "path".len()..]
+                .trim_start()
+                .strip_prefix('=')
+                .map(str::trim_start);
+            let (false, Some(value)) = (part_of_a_word, value) else {
+                continue;
+            };
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+            let Some((quote, end)) = quote.and_then(|q| Some((q, value[1..].find(q)?))) else {
+                continue;
+            };
+            let value = &value[1..1 + end];
+            out.push(if quote == '"' {
+                value.replace("\\\\", "\\")
+            } else {
+                value.to_string()
+            });
+        }
+    }
+    out
+}
+
+/// The strings of the setting `wanted`, with the name of its table before it
+/// (`package.workspace`, `workspace.exclude`): the one it is, or those of an
+/// array, over several lines too.
+pub fn strings_of(text: &str, wanted: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut table = "";
+    let mut in_array = false;
+    for line in text.lines() {
+        let line = line[..content_end(line)].trim();
+        let value = if in_array {
+            line
+        } else if line.starts_with('[') {
+            table = line.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace());
+            continue;
+        } else {
+            let Some((key, value)) = key_value(line) else {
+                continue;
+            };
+            if format!("{table}.{key}").trim_start_matches('.') != wanted {
+                continue;
+            }
+            in_array = line[value.clone()].starts_with('[');
+            &line[value]
+        };
+        let mut open = None;
+        for (at, c) in value.char_indices() {
+            match (open, c) {
+                (None, '"' | '\'') => open = Some((c, at + 1)),
+                (Some((quote, from)), c) if c == quote => {
+                    out.push(value[from..at].to_string());
+                    open = None;
+                }
+                (None, ']') => in_array = false,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether a Cargo.toml or a `.cargo/config.toml` rules incremental
+/// compilation out for one of `profiles`: `incremental = false` in
+/// `[profile.dev]` or, in the configuration, in `[build]`, or a wrapper
+/// around rustc there (sccache refuses an incremental build).
+pub fn turns_incremental_off(text: &str, profiles: &[&str]) -> bool {
+    let of = |key: &str, setting: &str| {
+        let of_one = |p: &&str| key == format!("profile.{p}{setting}");
+        profiles.iter().any(of_one)
+    };
+    any_setting(text, |key, value| match key {
+        "build.incremental" => value == "false",
+        "build.rustc-wrapper" | "build.rustc-workspace-wrapper" => value.len() > 2,
+        "build" if value.contains("-wrapper=") => true,
+        "profile" | "build" => value.contains("incremental=false"),
+        _ if of(key, "") => value.contains("incremental=false"),
+        _ => of(key, ".incremental") && value == "false",
+    })
+}
+
 /// Whether the text of a Cargo.toml has a panic abort in one of its profiles.
 pub fn panics_abort(text: &str) -> bool {
+    any_setting(text, |key, value| {
+        key.starts_with("profile")
+            && if key.ends_with(".panic") {
+                value.trim_matches(['"', '\'']) == "abort"
+            } else {
+                value.contains("panic=\"abort\"") || value.contains("panic='abort'")
+            }
+    })
+}
+
+/// Whether one of the settings of a TOML text is as `wanted` says of its key,
+/// with the name of its table before it, and its value, both without spaces.
+fn any_setting(text: &str, wanted: impl Fn(&str, &str) -> bool) -> bool {
     let mut table = String::new();
     text.lines().any(|line| {
         let line = line[..content_end(line)].trim();
@@ -470,12 +574,7 @@ pub fn panics_abort(text: &str) -> bool {
         let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let key = bare(&format!("{table}.{key}"));
         let value = bare(&line[value]);
-        key.trim_start_matches('.').starts_with("profile")
-            && if key.ends_with(".panic") {
-                value.trim_matches(['"', '\'']) == "abort"
-            } else {
-                value.contains("panic=\"abort\"") || value.contains("panic='abort'")
-            }
+        wanted(key.trim_start_matches('.'), &value)
     })
 }
 
@@ -525,6 +624,60 @@ mod tests {
             "[package.metadata.x]\npanic = \"abort\"\n",
         ] {
             assert!(!panics_abort(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_path_a_manifest_names_is_found() {
+        let text = r#"
+[lib]
+path = "src/lib.rs" # path = "comment"
+[dependencies]
+shared = { version = "1", path = "../shared" }
+a.path='../a'
+workpath = "no"
+b = "path"
+[dependencies.c]
+path   =   "..\\c"
+[patch.crates-io]
+d = {path="/abs/d"}
+"#;
+        assert_eq!(
+            path_values(text),
+            ["src/lib.rs", "../shared", "../a", r"..\c", "/abs/d"]
+        );
+    }
+
+    #[test]
+    fn incremental_turned_off_is_found_in_every_form() {
+        for text in [
+            "[profile.dev]\ndebug = 1\nincremental = false\n",
+            "[build]\nincremental=false # slow disk\n",
+            "profile.dev.incremental = false\n",
+            "[profile]\ndev = { incremental = false }\n",
+            "build = { jobs = 2, incremental = false }\n",
+            "[build]\nrustc-wrapper = \"sccache\"\n",
+            "build.rustc-workspace-wrapper = '/usr/bin/sccache'\n",
+            "build = { rustc-wrapper = \"sccache\" }\n",
+        ] {
+            assert!(turns_incremental_off(text, &["dev"]), "{text}");
+        }
+        for text in [
+            "",
+            "[profile.dev]\nincremental = true\n",
+            "[profile.dev]\n# incremental = false\n",
+            "[profile.release]\nincremental = false\n",
+            "[package.metadata.x]\nincremental = false\n",
+            "[build]\nrustc-wrapper = \"\"\n",
+        ] {
+            assert!(!turns_incremental_off(text, &["dev"]), "{text}");
+        }
+        for text in [
+            "[profile.test]\nincremental = false\n",
+            "profile.test = { opt-level = 1, incremental = false }\n",
+        ] {
+            assert!(!turns_incremental_off(text, &["dev"]), "{text}");
+            assert!(turns_incremental_off(text, &["dev", "test"]), "{text}");
         }
     }
 

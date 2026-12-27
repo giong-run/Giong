@@ -105,7 +105,7 @@ impl Inbox {
 
     fn wake(&mut self) {
         if let Some(w) = self.waker.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -167,6 +167,12 @@ impl Inbox {
 /// the next call tries again after a pause of 100 ms that doubles with each
 /// failure in a row up to 5 s, less a random part of up to half, so that
 /// many listeners do not try together.
+///
+/// An application that times its attempts itself, across listeners or
+/// replicas, switches this off with
+/// [`set_auto_reconnect(false)`](Self::set_auto_reconnect): once the
+/// notifications already received are read, `recv` returns the error the
+/// connection closed with, until it is switched on again.
 ///
 /// # Memory
 ///

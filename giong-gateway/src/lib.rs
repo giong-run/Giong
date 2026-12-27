@@ -113,6 +113,8 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod auth;
 mod cloud;
@@ -312,6 +314,11 @@ impl Gateway {
     }
 
     pub(crate) fn from_builder(mut b: Builder) -> Result<Gateway, Error> {
+        if (b.models.iter().flat_map(|m| &m.backends)).any(|back| back.url.starts_with("https:")) {
+            // In a service that seals its process: each worker's client is
+            // made with its first request, after that.
+            giong_tls::keep_system_roots();
+        }
         let receipts = match &b.receipts {
             Some(r) => Some(Arc::new(receipts::Book::open(r)?)),
             None => None,

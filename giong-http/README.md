@@ -117,8 +117,8 @@ Other status codes: `408` the request was too slow, `413` the body is too large,
 Turn on the `tls` feature to get `Server::serve_tls`, which uses the [`giong-tls`](../giong-tls/README.md) crate (rustls, TLS 1.2 and 1.3):
 
 ```toml
-giong-http = { version = "1.6.38", features = ["tls"] }
-giong-tls = "1.6.38"
+giong-http = { version = "1.6.40", features = ["tls"] }
+giong-tls = "1.6.40"
 ```
 
 ```rust,no_run
@@ -152,8 +152,8 @@ Handlers, limits, timeouts and graceful shutdown are the same as for plain HTTP.
 With the `acme` feature (off by default) the server gets its certificates from Let's Encrypt, or any authority that speaks ACME (RFC 8555), and renews them without a restart. There is no certbot, no cron job and no port 80.
 
 ```toml
-giong-http = { version = "1.6.38", features = ["acme"] }
-giong-tls = "1.6.38"
+giong-http = { version = "1.6.40", features = ["acme"] }
+giong-tls = "1.6.40"
 ```
 
 ```rust,no_run
@@ -298,7 +298,7 @@ with its own copy of the handler, and gives each connection back. Nothing of a c
 between threads, and responses keep the order of their requests.
 
 ```toml
-giong-http = { version = "1.6.38", features = ["rescue"] }
+giong-http = { version = "1.6.40", features = ["rescue"] }
 ```
 
 ```rust,ignore
@@ -345,8 +345,8 @@ have it. Its API is stable from 1.6.0 on, as the rest of giong-http is
 ([docs/STABILITY.md](../docs/STABILITY.md)); `unstable-http3`, its name before, still works.
 
 ```toml
-giong-http = { version = "1.6.38", features = ["http3", "client"] }
-giong-quic = "1.6.38"
+giong-http = { version = "1.6.40", features = ["http3", "client"] }
+giong-quic = "1.6.40"
 ```
 
 ```rust,ignore
@@ -398,7 +398,7 @@ async fn serve() -> std::io::Result<()> {
 The `websocket` feature adds WebSocket (RFC 6455) to the server and, with `client`, to the client, with permessage-deflate (RFC 7692) on [`giong-flate`](../giong-flate/README.md): no third-party crate.
 
 ```toml
-giong-http = { version = "1.6.38", features = ["websocket"] }
+giong-http = { version = "1.6.40", features = ["websocket"] }
 ```
 
 ```rust,ignore
@@ -458,7 +458,7 @@ Losses, as measured:
 The `client` feature adds an HTTP/1.1 and HTTP/2 client, `giong_http::client` (HTTPS included, through giong-tls):
 
 ```toml
-giong-http = { version = "1.6.38", features = ["client"] }
+giong-http = { version = "1.6.40", features = ["client"] }
 ```
 
 ```rust,no_run
@@ -493,7 +493,7 @@ async fn demo() -> Result<(), Error> {
 - **Redirects** (301, 302, 303, 307, 308) are followed, up to 10. 303, and 301 or 302 after a `POST`, become a `GET` without the body; 307 and 308 repeat the request as it was. `Authorization`, `Cookie` and a `Host` set by hand are not sent to another origin.
 - **Finite limits.** A request has 30 s in all (`ClientBuilder::timeout`, or `RequestBuilder::timeout` for one): waiting for a connection, connecting (10 s of it at most), sending, reading the response, redirects. A response body may have 16 MiB, its head 64 KiB. An unused connection is closed after 60 s.
 - **Strict reading.** Bodies by `Content-Length`, chunked, or up to the end of the connection; 1xx responses are skipped. A response that could be read in two ways (two lengths, bare line feeds, folded headers, bytes after the body) is an error or keeps its connection out of the pool, so one response is never read as part of another. The code that reads a response on a connection, and decides whether the connection can carry the next request, is fuzzed every night (`response_body`): the body must end exactly where its framing says, whatever pieces the bytes arrive in, and a connection that received a byte past the body is never reused.
-- **Proxies.** `ClientBuilder::proxy(Proxy::all("http://user:pass@proxy:3128")?.no_proxy(".svc.cluster.local, 10.0.0.0/8")?)`, or `Proxy::from_env()` for `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` the way curl reads them (never read unless asked). It returns `Result<Option<Proxy>, Error>`, `None` when the environment names no proxy: `if let Some(proxy) = Proxy::from_env()? { builder = builder.proxy(proxy); }`. `https` goes through a `CONNECT` tunnel, so the proxy sees only the host name; the credentials go to the proxy, never to the server. Plain `http://` proxies only, for now (no SOCKS, no TLS to the proxy itself).
+- **Proxies.** `ClientBuilder::proxy(Proxy::all("http://user:pass@proxy:3128")?.no_proxy(".svc.cluster.local, 10.0.0.0/8")?)`, or `Proxy::from_env()` for `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` the way curl reads them (never read unless asked). It returns `Result<Option<Proxy>, Error>`, `None` when the environment names no proxy: `if let Some(proxy) = Proxy::from_env()? { builder = builder.proxy(proxy); }`. `https` goes through a `CONNECT` tunnel, so the proxy sees only the host name; so does a WebSocket, also to a `ws://` URL. The credentials go to the proxy, never to the server. Plain `http://` proxies only, for now (no SOCKS, no TLS to the proxy itself).
 - **Compression.** Responses are asked for with `Accept-Encoding: gzip, deflate` and decompressed as they arrive (`ClientBuilder::decompress(false)` turns it off; a request with its own `Accept-Encoding` gets the bytes as sent). The size limit applies to the decompressed body, so 32 KiB that would expand to gigabytes fails at the limit instead of filling memory; the gzip checksum is checked, and a body cut short is an error, not a shorter body.
 - **Streaming.** `RequestBuilder::send_streaming()` returns once the head has arrived; `StreamingResponse::chunk()` gives the body piece by piece (64 KiB at most, decompressed), with no limit on its size and the timeout applying to each piece. Read to its end, the connection goes back to the pool; dropped before, it is closed (over HTTP/2, only its stream is reset).
 - **Errors that say what to do.** `Error::kind` is one of `Request`, `Connect`, `Timeout`, `TooLarge`, `Redirect`, `Closed`, `Protocol`, `Status`, `Decode` and `Proxy`, each with a giong code (GIONG-E1101 to E1110) and a page in [docs/errors](../docs/errors/README.md); `Error::is_transient` says whether retrying can help. Any status is a `Response`; `error_for_status` turns 4xx and 5xx into an error with the start of the body.

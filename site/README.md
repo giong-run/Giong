@@ -93,7 +93,7 @@ and which is loaded only then. The page is painted before the horse is built.
 commit what it writes. It needs Chromium (`CHROMIUM=/path/to/it`) and Pillow; nothing in the
 build does.
 
-`art.py` draws the rest as inline SVG: the seventeen crates as a stack of blocks, one dot per
+`art.py` draws the rest as inline SVG: the eighteen crates as a stack of blocks, one dot per
 byte or one mark per restart where a number is drawn to scale, and one function per idea for
 the diagrams (thread per core, one system call per turn, provided buffers, cancel safety, a
 request's path, the benchmark setup). A number on the home page is drawn in its true

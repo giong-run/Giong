@@ -502,6 +502,15 @@ impl Client {
         self.conn.readonly.get()
     }
 
+    /// Whether the connection goes to this host and port, as the sentinels
+    /// name the primary.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn goes_to(&self, (host, port): &(String, u16)) -> bool {
+        let config = &self.conn.config;
+        matches!(&config.host, crate::config::Host::Tcp(h) if h.eq_ignore_ascii_case(host))
+            && config.port == *port
+    }
+
     /// When the oldest command in flight became the oldest, if there is one.
     pub(crate) fn head_since(&self) -> Option<Instant> {
         self.conn.head_since.get()
@@ -515,7 +524,7 @@ impl Drop for Client {
         let mut st = self.conn.state.borrow_mut();
         st.closing = true;
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -663,11 +672,11 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         if deadline.is_some() {
             if let Some(w) = st.reader.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
         Ok(slot)
@@ -682,10 +691,10 @@ impl Conn {
             }
             st.broken = Some(err.clone());
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             for w in st.room.drain(..) {
-                w.wake();
+                crate::wake(w);
             }
             std::mem::take(&mut st.queue)
         };
@@ -695,7 +704,7 @@ impl Conn {
             let mut inner = slot.inner.borrow_mut();
             inner.outcome = Some(Err(err.clone()));
             if let Some(w) = inner.waker.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
         self.stream.shutdown(Shutdown::Both);
@@ -722,7 +731,7 @@ impl Conn {
                         inner.one = None;
                         inner.replies = Vec::new();
                         if let Some(w) = inner.waker.take() {
-                            w.wake();
+                            crate::wake(w);
                         }
                     }
                 }
@@ -846,7 +855,7 @@ impl Conn {
                 // The client is gone and the last reply came: the write
                 // loop closes the connection.
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         }
@@ -862,7 +871,7 @@ impl Conn {
         };
         inner.outcome = Some(outcome);
         if let Some(w) = inner.waker.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -989,7 +998,7 @@ async fn write_loop(conn: Rc<Conn>) {
             }
             if !st.out.is_empty() {
                 for w in st.room.drain(..) {
-                    w.wake();
+                    crate::wake(w);
                 }
                 return Poll::Ready(Some(std::mem::replace(
                     &mut st.out,
@@ -1064,13 +1073,15 @@ impl Watch<'_> {
     /// without the caller learning it.
     pub async fn exec<T: FromValue>(mut self, pipe: &Pipeline) -> Result<Option<T>, Error> {
         pipe.check(true)?;
-        // EXEC ends the watch whatever happens next.
-        self.done = true;
+        let done = &mut self.done;
         let value = self
             .client
             .conn
             .send("the transaction", Shape::Atomic(pipe.len()), true, |out| {
-                pipe.encode(out, true)
+                pipe.encode(out, true);
+                // Queued now: EXEC ends the watch whatever happens next. Until
+                // then, given up as it waits for room, it is ended by `drop`.
+                *done = true;
             })
             .await?;
         match value {

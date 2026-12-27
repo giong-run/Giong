@@ -160,6 +160,18 @@ CRATES = {
                "guard's reports and the memory limit's stage in `overview`",
                "Loopback or a Unix socket only; `Host` and `Origin` checked; a token required on TCP"],
         fact="about 9 instructions per task poll"),
+    "giong-mcp-server": dict(
+        layer="tooling", what="write MCP servers for AI agents",
+        short="Write MCP servers: a tool is an `async fn`, its JSON Schema comes from serde, over HTTP and stdio.",
+        lede="A library for MCP servers of your own: a tool that an AI agent calls is one `async fn`, and "
+             "so is a prompt or a resource. No macros, and no session to keep.",
+        items=["The JSON Schema of the arguments is asked of the type's own `Deserialize`",
+               "Arguments read strictly, with a hint for the model when a name is misspelt",
+               "`call.ask(...)?` puts a question to the user in the middle of a call; what the client holds "
+               "meanwhile is signed",
+               "MCP 2026-07-28 and the three versions before it, on one address",
+               "Coded errors `GIONG-E4500` to `GIONG-E4505`"],
+        fact="6.1 times the calls a second of rmcp 3.17.0 for a tool that only adds two numbers, on 2 CPUs"),
     "giong-cli": dict(
         layer="tooling", what="the giong command", binary=True,
         short="The `giong` command: start, run, check, test and ship a service; text for people, JSON for agents.",
@@ -317,7 +329,7 @@ AGENTS = dict(
         ("cmd", "giong check"),
         ("err", "src/users.rs:145:5: warning GIONG-E5006: std::thread::sleep blocks the worker inside an async function"),
         ("out", "every other task on this worker waits until it returns"),
-        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it on a thread of its own; "
+        ("ok", "Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it with giong::spawn_blocking(|| ...).await; "
                "this check reads the source, so ignore it if this code never runs on a worker"),
     ],
     # The warning giong-mcp's `overview` gives, from its README.
@@ -434,8 +446,8 @@ DEVKIT_BENCH = dict(
     tables=[
         dict(title="From a save to the new code",
              note=("A project straight from `giong new`, 21 saves on a loaded 4-vCPU VM with Linux 6.18. "
-                   "`giong dev` itself adds 47 ms to cargo's build. macOS and Windows look for changes "
-                   "every 250 ms instead of being told."),
+                   "`giong dev` itself adds 47 ms to cargo's build. macOS tells it of a save too (not measured "
+                   "here); on Windows it looks for changes every 50 to 250 ms."),
              head=["Median", "Fastest", "Slowest"],
              rows=[["608 ms", "385 ms", "1,261 ms"]],
              src="bench/results/dev-loop/README.md"),

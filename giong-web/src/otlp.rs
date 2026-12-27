@@ -313,7 +313,8 @@ impl Counters {
             ),
             dropped: registry.counter(
                 "giong_otlp_spans_dropped",
-                "Spans not exported: the worker's queue was full, or the collector failed.",
+                "Spans not exported: the worker's queue was full, the collector failed, \
+                 or the request ended outside a runtime.",
                 &[],
             ),
             failed: registry.counter(
@@ -503,6 +504,9 @@ fn encode_request(config: &Config, spans: &[u8]) -> Vec<u8> {
 
 /// One worker's spans waiting for the exporter.
 struct Queue {
+    /// Whose spans these are: weak, but enough to keep the address, which is
+    /// what the queue is found by, from the next one made.
+    config: Weak<Config>,
     spans: RefCell<Vec<u8>>,
     count: Cell<usize>,
     /// The exporter task, waiting for a full batch or its timer.
@@ -510,35 +514,62 @@ struct Queue {
 }
 
 thread_local! {
-    /// This worker's queues, by the address of their `Config`.
-    static QUEUES: RefCell<Vec<(usize, Rc<Queue>)>> = const { RefCell::new(Vec::new()) };
+    /// The queues of this worker's exporters.
+    static QUEUES: RefCell<Vec<Rc<Queue>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The queue as its exporter's task holds it. It is in `QUEUES` until the
+/// task ends, also when that is because the runtime drops it.
+struct Exporter(Rc<Queue>);
+
+impl Drop for Exporter {
+    fn drop(&mut self) {
+        // Fails only while the thread is being torn down, its queues with it.
+        let _ = QUEUES.try_with(|qs| qs.borrow_mut().retain(|q| !Rc::ptr_eq(q, &self.0)));
+    }
+}
+
+/// This worker's queue for `config`, with its exporter started on the first
+/// span. `None` outside a runtime, where no exporter can run: a request can be
+/// dropped after the runtime it ran on.
+fn queue_of(config: &Arc<Config>) -> Option<Rc<Queue>> {
+    let found = QUEUES.try_with(|qs| {
+        let own = |q: &&Rc<Queue>| q.config.as_ptr() == Arc::as_ptr(config);
+        qs.borrow().iter().find(own).cloned()
+    });
+    if let Ok(Some(queue)) = found {
+        return Some(queue);
+    }
+    if giong::try_worker_id().is_none() {
+        let why = "cannot send the span of a request that ended outside a giong runtime";
+        warn(Code::WebOtlpExport, why.into(), "call App::handle inside the runtime (giong::block_on, Runtime::run), and drop a request that is not finished there too, not after it; the worker sends the spans.");
+        return None;
+    }
+    let queue = Rc::new(Queue {
+        config: Arc::downgrade(config),
+        spans: RefCell::new(Vec::new()),
+        count: Cell::new(0),
+        waker: Cell::new(None),
+    });
+    QUEUES.with_borrow_mut(|qs| qs.push(queue.clone()));
+    let export = export_loop(Exporter(queue.clone()));
+    // Outside the budget of the request whose span comes first: it exports
+    // those of all.
+    giong::budget::outside(|| giong::spawn(export));
+    Some(queue)
 }
 
 /// Encodes `span` into this worker's queue for `config`, starting the
 /// worker's exporter on its first span. Drops the span (and counts it) when
-/// the queue is full.
+/// the queue is full, or there is no worker.
 pub(crate) fn record(config: &Arc<Config>, span: &Finished<'_>) {
-    let key = Arc::as_ptr(config) as usize;
-    let queue = QUEUES.with(|qs| {
-        let mut qs = qs.borrow_mut();
-        if let Some((_, q)) = qs.iter().find(|(k, _)| *k == key) {
-            return q.clone();
-        }
-        let q = Rc::new(Queue {
-            spans: RefCell::new(Vec::new()),
-            count: Cell::new(0),
-            waker: Cell::new(None),
-        });
-        qs.push((key, q.clone()));
-        giong::spawn(export_loop(Arc::downgrade(config), q.clone(), key));
-        q
-    });
-    if queue.count.get() >= config.max_queue {
+    let queue = queue_of(config).filter(|q| q.count.get() < config.max_queue);
+    let Some(queue) = queue else {
         if let Some(c) = &config.counters {
             c.dropped.inc();
         }
         return;
-    }
+    };
     encode_span(&mut queue.spans.borrow_mut(), span);
     queue.count.set(queue.count.get() + 1);
     if queue.count.get() >= config.batch {
@@ -550,15 +581,16 @@ pub(crate) fn record(config: &Arc<Config>, span: &Finished<'_>) {
 
 /// One worker's exporter: sends its queue every `delay`, or as soon as a
 /// batch is full, until every copy of the middleware is gone.
-async fn export_loop(config: Weak<Config>, queue: Rc<Queue>, key: usize) {
+async fn export_loop(exporter: Exporter) {
+    let queue = &exporter.0;
     let client = giong_http::client::Client::new();
     loop {
-        let delay = match config.upgrade() {
+        let delay = match queue.config.upgrade() {
             Some(c) => c.delay,
             None => break,
         };
         let mut timer = pin!(giong::time::sleep(delay));
-        let batch = config.upgrade().map_or(1, |c| c.batch);
+        let batch = queue.config.upgrade().map_or(1, |c| c.batch);
         poll_fn(|cx| {
             if queue.count.get() >= batch {
                 return Poll::Ready(());
@@ -572,7 +604,7 @@ async fn export_loop(config: Weak<Config>, queue: Rc<Queue>, key: usize) {
             continue;
         }
         let spans = std::mem::take(&mut *queue.spans.borrow_mut());
-        let Some(config) = config.upgrade() else {
+        let Some(config) = queue.config.upgrade() else {
             break;
         };
         let body = encode_request(&config, &spans);
@@ -609,7 +641,6 @@ async fn export_loop(config: Weak<Config>, queue: Rc<Queue>, key: usize) {
             }
         }
     }
-    QUEUES.with(|qs| qs.borrow_mut().retain(|(k, _)| *k != key));
 }
 
 /// When the last warning line was written, in seconds since the epoch.
@@ -622,7 +653,8 @@ pub(crate) fn warn(code: Code, message: String, fix: &'static str) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let last = WARNED_AT.load(Ordering::Relaxed);
-    if last != 0 && now < last + 60 {
+    // Less than a minute either way: a clock set back must not end the warnings.
+    if last != 0 && now.abs_diff(last) < 60 {
         return;
     }
     if WARNED_AT
@@ -802,6 +834,14 @@ pub(crate) fn check(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_set_back_does_not_end_the_warnings() {
+        let ahead = now_ns() / 1_000_000_000 + 1_000_000;
+        WARNED_AT.store(ahead, Ordering::Relaxed);
+        warn(Code::WebOtlpExport, "a test's".into(), "nothing to fix.");
+        assert!(WARNED_AT.load(Ordering::Relaxed) < ahead);
+    }
 
     #[test]
     fn traceparent_is_read_strictly() {

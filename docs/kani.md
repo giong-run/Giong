@@ -81,6 +81,9 @@ that it can follow the real functions rather than copies of them:
 - No task waits for a buffer in the pool's proofs. Under `cfg(kani)` the loop that wakes those
   that wait is an `unreachable!`, which the proofs show is never reached: compiled in, it took
   a quarter to half of their memory, and two proofs side by side no longer fitted 16 GB.
+- A waker is called and dropped through `executor::quietly`, which catches its panic. Kani does
+  not unwind and has no model of `catch_unwind`, so under `cfg(kani)` that function calls what it
+  is given and nothing else: a panic there fails the proof.
 - `BufPool::new` builds the pool with `with_memory` after its size checks; the proofs call
   `with_memory`, since the coded errors of the checks drop `dyn Error`s.
 - The proofs keep the pool in a local variable, not an `Rc`: Kani tracks a local's fields

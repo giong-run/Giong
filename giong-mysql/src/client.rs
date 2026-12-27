@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use giong::task::TaskGroup;
+
 use crate::config::Config;
 use crate::connect::{self, Identity, Message, ReadBuf, Startup, Stream};
 use crate::error::{DbError, Error, ErrorKind};
@@ -110,7 +112,7 @@ impl Drop for Statement {
                 // No answer comes for a close.
                 protocol::command_stmt(&mut st.out, com::STMT_CLOSE, self.id);
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         };
@@ -132,8 +134,9 @@ enum Tx {
     /// (such as DDL) committed it, or an error rolled it back.
     Ended,
     /// A statement in it was given up before its answer came (its future
-    /// was dropped): it may have run, so committing would commit work the
-    /// application believes undone.
+    /// was dropped): it may have run, or was not sent yet, so committing
+    /// would commit work the application believes undone, or without work it
+    /// believes done.
     Abandoned,
 }
 
@@ -290,7 +293,7 @@ impl Turn {
         }
         if let Some((_, waker)) = self.queue.borrow_mut().front_mut() {
             if let Some(w) = waker.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -421,10 +424,10 @@ impl Wakers {
 
     fn wake_all(&mut self) {
         if let Some(w) = self.first.take() {
-            w.wake();
+            crate::wake(w);
         }
         for w in self.more.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -552,10 +555,28 @@ impl Drop for Wait {
             return;
         }
         if let Some(conn) = self.slot.in_tx.as_ref().and_then(Weak::upgrade) {
-            if matches!(conn.tx.get(), Tx::Open | Tx::Uncertain) {
-                conn.tx.set(Tx::Abandoned);
-            }
+            conn.abandon_tx();
         }
+    }
+}
+
+/// A statement on its way to be sent, which may wait first: for its prepare,
+/// for the answer that tells whether the transaction is still open. Dropped
+/// there, it is given up, and counts in a transaction as one that was sent
+/// does: the application cannot tell the two apart, since it depends on what
+/// the connection has prepared.
+struct Unsent<'a>(&'a Conn);
+
+impl Unsent<'_> {
+    /// It is sent now, or failed.
+    fn over(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_tx();
     }
 }
 
@@ -846,7 +867,10 @@ impl Client {
     /// on the server, and what they change stays.
     pub async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "mysql");
-        self.conn.check_tx().await?;
+        let unsent = Unsent(&self.conn);
+        let checked = self.conn.check_tx().await;
+        unsent.over();
+        checked?;
         let may_change = sql.split(';').any(session::may_change);
         if may_change && !self.conn.shared.get() {
             self.conn.dirty.set(true);
@@ -1099,8 +1123,20 @@ impl Client {
     }
 
     /// The prepared statement to run `sql` with `params`, once the
-    /// transaction allows it and the parameters fit.
+    /// transaction allows it and the parameters fit. The caller sends it at
+    /// once: until then it is [`Unsent`].
     async fn ready(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Rc<Statement>, Error> {
+        let unsent = Unsent(&self.conn);
+        let ready = self.ready_unguarded(sql, params).await;
+        unsent.over();
+        ready
+    }
+
+    async fn ready_unguarded(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Rc<Statement>, Error> {
         self.conn.check_tx().await?;
         if params.len() > MAX_PARAMS {
             return Err(Error::conversion(format!(
@@ -1164,7 +1200,7 @@ impl Drop for Client {
             protocol::command(&mut st.out, com::QUIT);
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1260,7 +1296,7 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         Ok(slot)
     }
@@ -1277,6 +1313,15 @@ impl Conn {
             Wait::new(slot).await?;
         }
         self.tx_error().map_or(Ok(()), Err)
+    }
+
+    /// Marks the open transaction, if there is one, as abandoned.
+    #[cold]
+    #[inline(never)]
+    fn abandon_tx(&self) {
+        if matches!(self.tx.get(), Tx::Open | Tx::Uncertain) {
+            self.tx.set(Tx::Abandoned);
+        }
     }
 
     /// Why no statement may be sent in the current transaction, if so.
@@ -1341,8 +1386,33 @@ impl Conn {
 
     /// Prepares `sql` in its turn, while the server is at its
     /// `max_prepared_stmt_count`; `first` is the error that showed it.
+    ///
+    /// In a task of its own, which ends when this future is dropped: the
+    /// other prepares wait for the turn, and this future may be kept without
+    /// being polled again.
     #[cold]
     async fn statement_at_limit(
+        &self,
+        sql: &str,
+        first: Option<Error>,
+    ) -> Result<Rc<Statement>, Error> {
+        let conn = self.weak.upgrade().expect("borrowed from its Rc");
+        let sql = sql.to_owned();
+        let mut task = TaskGroup::new();
+        task.spawn(async move { conn.prepare_in_turn(&sql, first).await });
+        match task.join_next().await.expect("one task") {
+            Ok(result) => result,
+            Err(e) => match e.try_into_panic() {
+                Ok(payload) => std::panic::resume_unwind(payload),
+                Err(e) => Err(Error::closed(format!(
+                    "the statement was not prepared: {e}"
+                ))),
+            },
+        }
+    }
+
+    /// The task of [`statement_at_limit`](Self::statement_at_limit).
+    async fn prepare_in_turn(
         &self,
         sql: &str,
         mut first: Option<Error>,
@@ -1412,7 +1482,7 @@ impl Conn {
             }
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         unused.len()
     }
@@ -1475,7 +1545,7 @@ impl Conn {
             st.out.clear();
             self.head_since.set(None);
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             std::mem::take(&mut st.queue)
         };
@@ -1488,7 +1558,7 @@ impl Conn {
         self.wake_idle();
         #[cfg(feature = "stream")]
         if let Some(w) = self.paused_reader.take() {
-            w.wake();
+            crate::wake(w);
         }
         self.stream.shutdown(Shutdown::Both);
     }
@@ -1496,7 +1566,7 @@ impl Conn {
     fn wake_idle(&self) {
         let wakers = std::mem::take(&mut *self.idle_wakers.borrow_mut());
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -1966,7 +2036,7 @@ impl Conn {
             if code == Some(code::NEED_REPREPARE) && stmt.generation == self.generation.get() {
                 protocol::command_stmt(&mut st.out, com::STMT_CLOSE, stmt.id);
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         }
@@ -2020,7 +2090,7 @@ impl Conn {
             }
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -2129,6 +2199,13 @@ async fn write_loop(conn: Rc<Conn>) {
 /// Commit it with [`commit`](Self::commit). Dropping it otherwise rolls it
 /// back: the `ROLLBACK` is queued at once, ahead of anything the connection
 /// runs afterwards.
+///
+/// A statement given up before its answer came (its future dropped, by a
+/// timeout say) may have run, or not, so the transaction cannot be committed
+/// any more: everything sent through it, `commit` included, fails with an
+/// [`ErrorKind::Db`] error that says so. That holds for one that still waited
+/// to be sent too (to be prepared, say). A statement whose answer had arrived
+/// before its future was dropped does not count: its outcome is known.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,

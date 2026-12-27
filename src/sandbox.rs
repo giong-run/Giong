@@ -69,7 +69,9 @@
 //!   past its rings are refused ("the ring is the only door"): running a
 //!   program, reading another process, new rings, mounts, namespaces,
 //!   modules and the rest of the kernel's administrative surface, operations
-//!   by path beyond [`FileAccess`], and new sockets beyond [`Network`];
+//!   by path beyond [`FileAccess`], changes of the mode, owner, times and
+//!   extended attributes of a file that is open (without
+//!   [`FileAccess::ReadWrite`]), and new sockets beyond [`Network`];
 //! - [`Layer::SelfProof`]: [`seal`] then tries forbidden operations, by
 //!   system call and on every worker's ring, inline and on io_uring's
 //!   kernel workers, and fails with [`Code::SandboxProofFailed`] if any of
@@ -115,7 +117,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{Code, Error};
@@ -162,7 +164,9 @@ pub enum Mode {
 /// Which operations by path a [`Sandbox`] allows through giong.
 ///
 /// Operations on descriptors the process already has (reading and writing an
-/// open file) are not limited by it.
+/// open file) are not limited by it, with one exception: once [`seal`]ed, a
+/// process sets the mode, owner, times and extended attributes of an open
+/// file only with [`FileAccess::ReadWrite`] (see [`seal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[non_exhaustive]
 pub enum FileAccess {
@@ -236,6 +240,9 @@ impl Sandbox {
     /// (`{"giong":"sandbox-audit",...}`), with the rule and the path. Use it to
     /// find the [`FileAccess`] a service needs, then switch to
     /// [`require`](Self::require) or [`best_effort`](Self::best_effort).
+    /// Those are the operations by path made through giong. System calls that
+    /// a [`seal`] would refuse, such as a change of an open file's mode, go to
+    /// the kernel's audit log instead.
     pub fn audit() -> Self {
         Self {
             mode: Mode::Audit,
@@ -402,9 +409,60 @@ fn sealed_lines() -> Vec<LayerReport> {
 }
 
 /// `true` once [`seal`] has run in this process.
-#[cfg(feature = "unstable-grants")]
-pub(crate) fn is_sealed() -> bool {
+fn is_sealed() -> bool {
     !SEALED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Set by the seal that takes away the right to open files, before it does:
+/// who is refused a file then always finds it set.
+static FILES_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// `true` once a [`seal`] with [`FileAccess::None`] has taken (or is about to
+/// take) away the right to open files, other than those of an effect
+/// manifest. For this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn cannot_open_files() -> bool {
+    FILES_CLOSED.load(Ordering::Acquire)
+}
+
+/// Whether a seal of `sandbox` takes away the right to open files.
+fn closes_files(sandbox: &Sandbox) -> bool {
+    cfg!(target_os = "linux")
+        && sandbox.mode != Mode::Audit
+        && baseline(sandbox) == FileAccess::None
+}
+
+/// What [`before_seal`] was given.
+type Asked = Vec<fn()>;
+
+/// `None` once a seal has called it.
+static BEFORE_SEAL: Mutex<Option<Asked>> = Mutex::new(Some(Asked::new()));
+
+/// Has [`seal`] call `f`, once, before it takes away the right to open files:
+/// for what is read from files only when it is needed, which can be after the
+/// seal. When it has called what it was given already, `f` is called here,
+/// where it may open files no more ([`cannot_open_files`]). `f` runs on a
+/// worker, so it must be quick; it must not panic nor call this function. For
+/// this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn before_seal(f: fn()) {
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(asked) = &mut *asked {
+        return asked.push(f);
+    }
+    drop(asked);
+    f();
+}
+
+/// Opens and reads what is asked for later, before a seal of `sandbox` takes
+/// away the right to. Two seals at once: neither goes on before it is done.
+fn keep_files(sandbox: &Sandbox) {
+    if !closes_files(sandbox) || is_sealed() {
+        return;
+    }
+    crate::observe::keep_files();
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    asked.take().into_iter().flatten().for_each(|f| f());
 }
 
 /// Seals the current runtime's process: applies the sandbox's last layers
@@ -425,21 +483,50 @@ pub(crate) fn is_sealed() -> bool {
 /// because LeakSanitizer attaches to the process with `ptrace`; run sealed
 /// processes with `ASAN_OPTIONS=detect_leaks=0`.
 ///
-/// What says how much memory is left (`/proc/meminfo` and the memory limits
-/// and use of the process's cgroups) is opened before the layers are applied
-/// and stays open for reading, so that a server started after the seal still
-/// refuses new connections when memory runs out (giong-http's
-/// `Server::min_free_memory`).
+/// With [`FileAccess::None`] the process can open no file from then on, so
+/// the seal first sees to what giong's crates read later:
+///
+/// * What says how much memory is left (`/proc/meminfo` and the memory limits
+///   and use of the process's cgroups) stays open for reading, so that a
+///   server started after the seal still refuses new connections when memory
+///   runs out (giong-http's `Server::min_free_memory`). So do the process's
+///   figures in [`metrics`](crate::metrics).
+/// * giong-mcp's figures and limits stay readable for a server started before
+///   the seal.
+/// * The machine's certificate authorities are read, if a client that may
+///   need them was made before the seal: giong-http's client, a Postgres or
+///   MySQL pool for a server on another machine, a `rediss://` URL, giong-web's
+///   `Otlp` with an `https` collector, or
+///   `giong_tls::TlsConnector::with_system_roots`. Each worker can then make
+///   its own later. A service that makes its first one after the seal is told
+///   so by the error.
+///
+/// With less than [`FileAccess::ReadWrite`], nothing sets the mode, owner,
+/// times and extended attributes of a file any more, also of one that is
+/// open: `File::set_permissions`, `File::set_times` and `fchown` fail with
+/// `EPERM`, so call them before. An open file can still be read and written
+/// as it was opened. An effect manifest with a directory to write in changes
+/// this where Landlock is applied: Landlock has no rule for these changes, so
+/// they are then allowed for every file, inside that directory or not.
+///
+/// Files of the service's own are its to read before: a database URL that
+/// names a CA file (`sslrootcert`, `ssl-ca`, `cacert`) reads it when it is
+/// parsed, so parse it once and clone the `Config` for each worker.
+/// `giong_http::acme` writes each renewed certificate to its state directory
+/// and needs [`FileAccess::ReadWrite`].
 ///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.
 /// Then the self-proof ([`Layer::SelfProof`]) tries what they forbid: by
 /// system call (running a program, a new ring, reading the process's
-/// memory, new namespaces, an open and a removal beyond [`FileAccess`], a
-/// socket and a pair of sockets beyond [`Network`]) and on every worker's ring, inline and with
-/// `IOSQE_ASYNC` on io_uring's kernel workers (an open, a new socket). Each
-/// must fail with `EPERM` or `EACCES`. None of them can do harm when it is
-/// not refused: they name paths that do not exist and `/dev/null`.
+/// memory, new namespaces, an open, a removal and a change of an open file's
+/// mode beyond [`FileAccess`], a socket and a pair of sockets beyond
+/// [`Network`]) and on every worker's ring, inline and with `IOSQE_ASYNC` on
+/// io_uring's kernel workers (an open, a new socket). Each must fail with
+/// `EPERM` or `EACCES`. None of them can do harm when it is not refused: they
+/// name a path that does not exist, a descriptor that is not open,
+/// `/dev/null`, and a directory such as `/dev`, which cannot be removed as a
+/// file.
 ///
 /// With [`Sandbox::require`] it fails with [`Code::SandboxUnavailable`] when
 /// the kernel lacks a layer, and with [`Code::SandboxProofFailed`] when a
@@ -452,9 +539,9 @@ pub(crate) fn is_sealed() -> bool {
 /// Returns the current worker's [`report`], with the new layers.
 ///
 /// Cancel safe in that dropping the future leaves nothing half done that
-/// matters: the layers are applied at its first poll, whole or not at all,
-/// and stay; a dropped proof is simply not reported (the next call proves
-/// again).
+/// matters: the layers are applied in one step, whole or not at all, and
+/// stay. Dropped before that step, it leaves the process unsealed; dropped
+/// after, its proof is simply not reported (the next call proves again).
 ///
 /// ```no_run
 /// use giong::sandbox::{FileAccess, Network, Sandbox};
@@ -487,14 +574,14 @@ pub async fn seal() -> io::Result<Report> {
         return Err(Error::new(
             Code::SandboxNotConfigured,
             "giong::sandbox::seal was called in a runtime that has no sandbox",
-            "give the runtime one with Builder::sandbox(Sandbox::require()...) (or set              GIONG_SANDBOX), then seal it once start-up is done",
+            "give the runtime one with Builder::sandbox(Sandbox::require()...) (or set GIONG_SANDBOX), then seal it once start-up is done",
         )
         .into());
     };
     if sandbox.network == Network::Connect {
         warm_resolvers().await;
     }
-    crate::observe::keep_files();
+    keep_files(&sandbox);
     seal_layers(&sandbox);
     let proof = prove(&sandbox).await;
     {
@@ -521,13 +608,13 @@ pub async fn seal() -> io::Result<Report> {
             if proof.state == LayerState::Unavailable {
                 all.push(&proof);
             }
-            eprintln!(
+            crate::error::say(format_args!(
                 "giong: the sealed sandbox runs without {} (Sandbox::best_effort)",
                 all.iter()
                     .map(|l| format!("{:?} ({})", l.layer, l.detail))
                     .collect::<Vec<_>>()
                     .join("; ")
-            );
+            ));
         }
         _ => {}
     }
@@ -558,7 +645,14 @@ fn seal_layers(sandbox: &Sandbox) {
         return;
     }
     #[cfg(target_os = "linux")]
-    lines.extend(seal::apply(sandbox));
+    {
+        FILES_CLOSED.store(closes_files(sandbox), Ordering::Release);
+        lines.extend(seal::apply(sandbox));
+        // Neither layer, with Sandbox::best_effort: files stay open to it.
+        if lines.iter().all(|l| l.state != LayerState::Applied) {
+            FILES_CLOSED.store(false, Ordering::Release);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = sandbox;
@@ -654,6 +748,7 @@ fn outcome(result: i32) -> String {
         libc::EPERM => "EPERM".into(),
         libc::EACCES => "EACCES".into(),
         libc::ENOENT => "ENOENT: no layer refused it".into(),
+        libc::EBADF => "EBADF: no layer refused it".into(),
         e => format!("error {e}"),
     }
 }
@@ -871,22 +966,22 @@ fn audit_log(files: FileAccess, need: Need, what: &'static str, path: &CStr) {
     }
     if seen.len() == AUDIT_LIMIT {
         seen.insert(("", Vec::new()));
-        eprintln!(
+        crate::error::say(format_args!(
             "{{\"giong\":\"sandbox-audit\",\"rule\":\"files\",\"note\":\"{AUDIT_LIMIT} distinct \
              cases logged; further ones are not\"}}"
-        );
+        ));
         return;
     }
     if !seen.insert((what, path.to_bytes().to_vec())) {
         return;
     }
-    eprintln!(
+    crate::error::say(format_args!(
         "{{\"giong\":\"sandbox-audit\",\"rule\":\"files\",\"allowed\":\"{:?}\",\"needs\":\"{:?}\",\
          \"op\":\"{what}\",\"path\":{}}}",
         files,
         needed_access(need),
         json_string(&path.to_string_lossy()),
-    );
+    ));
 }
 
 /// `s` as a JSON string, quotes included.
@@ -1194,11 +1289,11 @@ fn say_missing_once(missing: &[&LayerReport]) {
         .iter()
         .map(|l| format!("{:?} ({})", l.layer, l.detail))
         .collect();
-    eprintln!(
+    crate::error::say(format_args!(
         "giong: the sandbox runs without {} (Sandbox::best_effort; giong::sandbox::report() \
          tells what each worker got)",
         list.join("; ")
-    );
+    ));
 }
 
 /// What the sandbox allows outside the effect manifest's directories: its

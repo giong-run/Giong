@@ -318,16 +318,28 @@ fn exists(p: &Path) -> bool {
     p.exists()
 }
 
+/// A port that is there again after `giong db down`, when nobody holds it.
+/// The other tests take an engine's own port when it is free, 5432 for one,
+/// or one that the system gives (#1251).
+fn port_of_its_own() -> String {
+    let first = 9_000 + (std::process::id() % 900) as u16;
+    let free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    let port = (first..10_000).find(free).expect("a free port below 10000");
+    port.to_string()
+}
+
 #[test]
 fn postgres_from_up_to_down() {
     if skip() {
         return;
     }
     let p = Project::new("pg", "giong-postgres = \"1.5\"\n");
-    let (s, r) = p.giong(&["db", "up"]);
+    let port = port_of_its_own();
+    let (s, r) = p.giong(&["db", "up", "--port", &port]);
     assert_eq!(s, 0, "{r}");
     let url = p.env("DATABASE_URL").expect("DATABASE_URL in .env");
     assert!(url.starts_with("postgres://giong:"), "{url}");
+    assert!(url.contains(&format!("@127.0.0.1:{port}/")), "{url}");
     // .env kept the other key and is ignored by git, as is .giong/.
     assert_eq!(p.env("PORT").as_deref(), Some("8080"));
     let ignore = std::fs::read_to_string(p.dir.join(".gitignore")).unwrap();
@@ -903,8 +915,8 @@ while not os.path.exists("stop"):
             old.execute("select count(*) from t").fetchall()
     except sqlite3.Error:
         pass
+    c = old if n % 2 else None
     try:
-        c = old if n % 2 else None
         if not c:
             c = sqlite3.connect("data/app.db", timeout=5, isolation_level=None)
             c.execute("pragma journal_mode=" + mode)
@@ -916,7 +928,11 @@ while not os.path.exists("stop"):
         elif c is not old:
             c.close()
     except sqlite3.Error:
-        pass
+        # A write that a reset came between. Python closes a connection that
+        # is only dropped much later, if at all, and on Windows no reset goes
+        # through as long as it is open.
+        if c and c is not old:
+            c.close()
     # So that there are moments when nobody has it open.
     time.sleep(random.random() * pause)
 "#;

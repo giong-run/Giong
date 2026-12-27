@@ -997,9 +997,9 @@ fn a_statement_given_up_inside_a_transaction_stops_the_commit() {
             .await
             .unwrap();
         // Prepared now, so that the timed run below is sent at its first
-        // poll: a statement given up while it is still being prepared never
-        // ran, and rightly leaves the transaction free to commit. On a busy
-        // machine the prepare alone can take the 20 ms.
+        // poll, and runs: on a busy machine the prepare alone can take the
+        // 20 ms. (One given up while it is prepared stops the commit too:
+        // `a_statement_given_up_before_it_is_sent_stops_the_commit`.)
         let sleepy = "INSERT INTO given_up SELECT SLEEP(?) + 2";
         tx.execute(sleepy, &[&0.0f64]).await.unwrap();
         // It still runs on the server, after the caller stopped waiting.

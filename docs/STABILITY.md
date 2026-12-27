@@ -16,8 +16,8 @@ giong's `unstable-udp-offload` (all of it, not only what giong-quic uses) and gi
 
 Every published library crate: `giong`, `giong-http` (its `http3` feature too), `giong-web`,
 `giong-tls`, `giong-quic`, `giong-grpc`, `giong-grpc-build`, `giong-proto`, `giong-postgres`,
-`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp` and
-`giong-compat`. `scripts/semver.sh` checks each of them.
+`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp`,
+`giong-mcp-server` and `giong-compat`. `scripts/semver.sh` checks each of them.
 
 - **The Rust API**: every public item that shows in the documentation, with its
   signature, its trait implementations and its auto traits. Whether a type is `Send` or
@@ -141,7 +141,7 @@ run on the epoll driver with the same API.
 
 ## Versions of the crates
 
-The seventeen published crates are released together and carry the same version. A crate that depends on
+The eighteen published crates are released together and carry the same version. A crate that depends on
 another depends on the same minor or newer. New crates (`giong-quic`, `giong-grpc` and the
 others on the roadmap) join at the current version when they are first published.
 
@@ -192,7 +192,8 @@ part of the promise, because callers rely on it as much as on a return value.
   have run, so the transaction refuses `commit` with a coded error and has to be rolled
   back (dropping it does that). A statement whose answer had arrived before
   its future was dropped does not count: its outcome is known. giong-postgres and
-  giong-mysql both do this.
+  giong-mysql both do this. One given up before it was sent (while it was being
+  prepared) counts too, so that no transaction commits without it.
 
 ## Defaults you can rely on
 

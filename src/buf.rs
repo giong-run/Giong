@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use crate::error::{raise, Code};
+use crate::executor::KeptWaker;
 
 /// A buffer that can be handed to the kernel for the duration of a write.
 ///
@@ -404,7 +405,7 @@ struct Slot {
 struct Waiters {
     /// The receive operation each task polls, and its waker: `None` for one
     /// that is gone.
-    list: Vec<(usize, Option<Waker>)>,
+    list: Vec<(usize, Option<KeptWaker>)>,
     /// The places in `list` of those that are gone. The next to come takes
     /// one, so the list is never longer than the most that waited at once.
     gaps: Vec<u32>,
@@ -412,13 +413,13 @@ struct Waiters {
 
 impl Waiters {
     /// The waker at place `at`, if it is operation `key` that waits there.
-    fn place(&mut self, key: usize, at: u32) -> Option<&mut Option<Waker>> {
+    fn place(&mut self, key: usize, at: u32) -> Option<&mut Option<KeptWaker>> {
         let (waiting, waker) = self.list.get_mut(at as usize)?;
         (*waiting == key && waker.is_some()).then_some(waker)
     }
 
     /// Adds operation `key` and returns its place.
-    fn add(&mut self, key: usize, waker: Option<Waker>) -> u32 {
+    fn add(&mut self, key: usize, waker: Option<KeptWaker>) -> u32 {
         let new = (key, waker);
         match self.gaps.pop() {
             Some(at) => {
@@ -1015,6 +1016,7 @@ impl BufPool {
         self.wake_waiters();
     }
 
+    #[inline]
     fn wake_waiters(&self) {
         if !self.waiters.borrow().list.is_empty() {
             // No task waits in the proofs. The loop, which is never reached
@@ -1022,12 +1024,19 @@ impl BufPool {
             #[cfg(kani)]
             unreachable!("a proof has a waiting task");
             #[cfg(not(kani))]
-            {
-                let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-                for waker in waiters.list.into_iter().filter_map(|(_, waker)| waker) {
-                    waker.wake();
-                }
-            }
+            self.wake_all();
+        }
+    }
+
+    /// Out of line: every buffer that comes back looks for tasks that wait
+    /// for one, and hardly ever finds any.
+    #[cfg(not(kani))]
+    #[cold]
+    #[inline(never)]
+    fn wake_all(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        for waker in waiters.list.into_iter().filter_map(|(_, waker)| waker) {
+            waker.wake();
         }
     }
 
@@ -1041,7 +1050,7 @@ impl BufPool {
     /// cost the square of their number for each buffer. The place is good
     /// while the list has this operation there; after a wake-up it does not.
     pub(crate) fn wait(&self, key: usize, at: &Cell<u32>, waker: &Waker) {
-        let waker = Some(waker.clone());
+        let waker = Some(KeptWaker::new(waker));
         let mut waiters = self.waiters.borrow_mut();
         let old = match waiters.place(key, at.get()) {
             Some(place) => std::mem::replace(place, waker),

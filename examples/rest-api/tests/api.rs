@@ -19,17 +19,40 @@ use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 use giong_web::Server;
 use rest_api::{app, AccessLog, State};
 
-/// A child process killed with the test, even if the test binary dies.
-struct Daemon(Child);
+/// A child process that ends with the test, even if the test binary dies.
+struct Daemon {
+    child: Child,
+    #[cfg(unix)]
+    stop: i32,
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(unix)]
+        // SAFETY: no memory is involved; the child was not waited for yet.
+        unsafe {
+            libc::kill(self.child.id() as i32, self.stop);
+        }
+        #[cfg(windows)]
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-fn spawn(cmd: &mut Command, uid: Option<(u32, u32)>) -> Daemon {
+/// How PostgreSQL is stopped: an immediate shutdown. Killed, a server leaves
+/// its shared memory behind until the machine starts again, and macOS has
+/// room for that of 32.
+#[cfg(unix)]
+const PG_STOP: i32 = libc::SIGQUIT;
+#[cfg(unix)]
+const REDIS_STOP: i32 = libc::SIGKILL;
+/// Windows has no signals: `Daemon` kills both.
+#[cfg(windows)]
+const PG_STOP: i32 = 0;
+#[cfg(windows)]
+const REDIS_STOP: i32 = 0;
+
+fn spawn(cmd: &mut Command, uid: Option<(u32, u32)>, stop: i32) -> Daemon {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -38,12 +61,18 @@ fn spawn(cmd: &mut Command, uid: Option<(u32, u32)>) -> Daemon {
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe and touches only the child.
     unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, stop);
             Ok(())
         });
     }
-    Daemon(cmd.spawn().expect("start the server"))
+    #[cfg(windows)]
+    let _ = stop;
+    Daemon {
+        child: cmd.spawn().expect("start the server"),
+        #[cfg(unix)]
+        stop,
+    }
 }
 
 /// Runs `cmd` as `owner` (see [`pg_user`]).
@@ -157,6 +186,7 @@ fn postgres(dir: &Path, bin: &Path) -> (Daemon, String) {
             .args(["-c", "listen_addresses=", "-c", "fsync=off", "-c"])
             .arg(format!("unix_socket_directories={}", socket.display())),
         owner,
+        PG_STOP,
     );
     wait_for(&socket.join(".s.PGSQL.5432"), "PostgreSQL");
     // The socket appears a moment before connections are accepted.
@@ -166,6 +196,24 @@ fn postgres(dir: &Path, bin: &Path) -> (Daemon, String) {
         socket.display()
     );
     (daemon, url)
+}
+
+/// The segment of System V shared memory that the cluster in `dir` runs with,
+/// by its line in postmaster.pid; `None` where the system has none.
+#[cfg(target_os = "linux")]
+fn shared_memory(dir: &Path) -> Option<String> {
+    let pid = std::fs::read_to_string(dir.join("pg/postmaster.pid")).unwrap();
+    let id = pid.lines().nth(6)?.split_whitespace().nth(1)?;
+    Some(id.to_owned())
+}
+
+/// Whether the system still has the segment `id` of shared memory.
+#[cfg(target_os = "linux")]
+fn has_shared_memory(id: &str) -> bool {
+    std::fs::read_to_string("/proc/sysvipc/shm")
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(id))
 }
 
 /// A Redis server on a Unix socket; its URL.
@@ -178,6 +226,7 @@ fn redis(dir: &Path, bin: &Path) -> (Daemon, String) {
             .arg("--unixsocket")
             .arg(&socket),
         None,
+        REDIS_STOP,
     );
     wait_for(&socket, "Redis");
     (daemon, format!("redis+unix://{}", socket.display()))
@@ -199,6 +248,7 @@ fn redis(dir: &Path, bin: &Path) -> (Daemon, String) {
             .args(["--save", "", "--appendonly", "no", "--dir"])
             .arg(dir),
         None,
+        REDIS_STOP,
     );
     let start = Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -268,8 +318,8 @@ fn crud_through_the_cache_over_https() {
     let dir = std::env::temp_dir().join(format!("rest-api-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (_pg, db_url) = postgres(&dir, &pg);
-    let (_redis, cache_url) = redis(&dir, &redis_bin);
+    let (pg, db_url) = postgres(&dir, &pg);
+    let (redis, cache_url) = redis(&dir, &redis_bin);
 
     giong::block_on(async {
         let (acceptor, client) = tls();
@@ -434,5 +484,12 @@ fn crud_through_the_cache_over_https() {
         let resp = client.get(&format!("{base}/ready")).send().await.unwrap();
         assert_eq!(resp.status(), 503);
     });
+    #[cfg(target_os = "linux")]
+    let shared = shared_memory(&dir).filter(|id| has_shared_memory(id));
+    drop((pg, redis));
+    #[cfg(target_os = "linux")]
+    if let Some(id) = shared {
+        assert!(!has_shared_memory(&id), "PostgreSQL left its shared memory");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

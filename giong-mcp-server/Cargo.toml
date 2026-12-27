@@ -1,6 +1,6 @@
 [package]
 name = "giong-mcp-server"
-version = "1.6.38"
+version = "1.6.40"
 edition = "2021"
 rust-version = "1.80"
 description = "Write MCP servers on the giong runtime: a tool is an async fn, its JSON Schema comes from serde"
@@ -11,21 +11,18 @@ documentation = "https://docs.rs/giong-mcp-server"
 keywords = ["mcp", "agent", "tools", "server", "json-schema"]
 categories = ["asynchronous", "network-programming", "web-programming::http-server"]
 exclude = ["fuzz/", "conformance/"]
-# Until its first publish, by hand (docs/RELEASING.md): the release workflow
-# cannot publish a crate that crates.io does not know.
-publish = false
 
 [dependencies]
-giong = { path = "..", version = "1.6.38" }
-giong-http = { path = "../giong-http", version = "1.6.38" }
-giong-json = { path = "../giong-json", version = "1.6.38", features = ["serde"] }
+giong = { path = "..", version = "1.6.40" }
+giong-http = { path = "../giong-http", version = "1.6.40" }
+giong-json = { path = "../giong-json", version = "1.6.40", features = ["serde"] }
 # The types of tool arguments and answers; the JSON Schema of an argument
 # type is asked of its `Deserialize`.
 serde = "1.0.200"
 
 [dev-dependencies]
-giong-http = { path = "../giong-http", version = "1.6.38", features = ["client"] }
-giong-web = { path = "../giong-web", version = "1.6.38" }
+giong-http = { path = "../giong-http", version = "1.6.40", features = ["client"] }
+giong-web = { path = "../giong-web", version = "1.6.40" }
 # What the crate's own SHA-256 and HMAC are checked against.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.200", features = ["derive"] }

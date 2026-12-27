@@ -149,7 +149,7 @@ impl Drop for Inner {
             st.reaper_waker.take()
         };
         if let Some(w) = reaper {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -629,6 +629,8 @@ impl Pool {
             max_size > 0,
             "a pool needs room for at least one connection"
         );
+        #[cfg(feature = "tls")]
+        config.keep_system_roots();
         let state = Rc::new(RefCell::new(State {
             max_pipeline: MAX_PIPELINE,
             ..State::default()
@@ -890,8 +892,9 @@ impl Pool {
     ///
     /// Waits up to the [wait timeout](Self::wait_timeout) when every
     /// connection is taken or busy and the pool is full. Tasks waiting here
-    /// are served in the order they came. The session is reset when the
-    /// connection comes back (see [`Pool`]).
+    /// are served in the order they came, and statements that wait for a
+    /// connection go before a task that asks for one anew. The session is
+    /// reset when the connection comes back (see [`Pool`]).
     ///
     /// Cancel safe: if the future is dropped, no connection is taken, and the
     /// place in line goes to the next task.
@@ -1081,7 +1084,21 @@ impl Pool {
     fn flush_wakes(&self) {
         let wakers = std::mem::take(&mut self.inner.state.borrow_mut().to_wake);
         for w in wakers {
-            w.wake();
+            crate::wake(w);
+        }
+    }
+
+    /// Before a task of `get` looks: a statement that was called for room looks
+    /// first. That task may be the one which made the room, and asks again at
+    /// once, over and over. Two turns, as a set of futures in one task may poll
+    /// a future again at once when it wakes itself, before the statement's task
+    /// runs; no more, as the statement may be a future that nobody polls.
+    async fn let_called_look(&self) {
+        for _ in 0..2 {
+            if self.inner.state.borrow().called == 0 {
+                break;
+            }
+            giong::yield_now().await;
         }
     }
 
@@ -1102,7 +1119,7 @@ impl Pool {
         let idle_timeout = self.inner.idle_timeout;
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
-        giong::spawn(reap(state, idle_timeout, period));
+        giong::budget::outside(|| giong::spawn(reap(state, idle_timeout, period)));
     }
 
     /// Runs `decide` until it hands out a connection (`Ok`), or a new one is
@@ -1120,6 +1137,9 @@ impl Pool {
         // the task fails with its error rather than try again at once.
         let failed_before = self.inner.state.borrow().connect_errors;
         loop {
+            if kind == Waiter::Get {
+                self.let_called_look().await;
+            }
             let decision = {
                 let mut st = self.inner.state.borrow_mut();
                 let none_open = st.shared.is_empty() && st.taken == 0;
@@ -1163,7 +1183,10 @@ impl Pool {
                 Decision::Connect => {
                     drop(waiting);
                     let _connecting = Connecting(self);
-                    let result = Client::connect(&self.inner.config).await;
+                    // Outside the budget of the task that needs it first: every
+                    // task of the worker shares the connection.
+                    let connect = Client::connect(&self.inner.config);
+                    let result = giong::budget::run_outside(connect).await;
                     let mut st = self.inner.state.borrow_mut();
                     return match result {
                         Ok(client) => {
@@ -1278,7 +1301,7 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             std::mem::take(&mut st.to_wake)
         };
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1830,7 +1853,11 @@ impl Drop for PooledClient {
                 used: now,
                 expires: self.expires,
             });
-            st.rebalance(now, self.pool.inner.max_size);
+            // The only connection goes to the statements that wait, and is set
+            // aside for the next task of `get` when that one looks, after them.
+            if self.pool.inner.max_size > 1 || st.shared_waiters.is_empty() {
+                st.rebalance(now, self.pool.inner.max_size);
+            }
         }
         // Not all that wait: they may be thousands, with a small limit, and a
         // connection may come back as often.

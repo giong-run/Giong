@@ -168,7 +168,10 @@ impl Connection {
             #[cfg(feature = "unstable-grants")]
             peer: giong::grant::Destination::peer(&socket).cloned(),
         });
-        drop(giong::spawn(drive(socket, inner.clone(), settings)));
+        // Outside the budget of the request that opened the connection:
+        // the requests of every task go over it.
+        let driver = drive(socket, inner.clone(), settings);
+        drop(giong::budget::outside(|| giong::spawn(driver)));
         Self { inner }
     }
 
@@ -543,9 +546,10 @@ struct StreamState {
 }
 
 impl StreamState {
+    #[inline]
     fn wake(&mut self) {
         if let Some(w) = self.waker.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -733,7 +737,7 @@ impl State {
     fn poke(&mut self) {
         self.poked = true;
         if let Some(w) = self.driver.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -1158,7 +1162,7 @@ impl State {
         self.sending.clear();
         for p in self.pings.values_mut() {
             if let Some(w) = p.waker.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -1658,7 +1662,7 @@ impl State {
             if !p.acked {
                 p.acked = true;
                 if let Some(w) = p.waker.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
                 // The server answered: the connection counts as used.
                 if self.streams.is_empty() {
@@ -1881,7 +1885,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
                     st.end("the server closed the connection (GOAWAY)".into(), false);
                 }
             }
-            let out = (write.is_none() && !st.out.is_empty()).then(|| {
+            let out = (write.as_mut().as_pin_mut().is_none() && !st.out.is_empty()).then(|| {
                 let spare = mem::take(&mut st.spare);
                 mem::replace(&mut st.out, spare)
             });
@@ -1904,7 +1908,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             write.set(Some(socket.write_all_back(out)));
             write_stall = Some(Stall::new(turn_clock(), settings.write_timeout));
         }
-        if over && write.is_none() {
+        if over && write.as_mut().as_pin_mut().is_none() {
             break;
         }
 

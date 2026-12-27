@@ -100,8 +100,9 @@ own](docs/errors/README.md). This is `giong check` on a handler that blocks its 
 ```text
 src/users.rs:145:5: warning GIONG-E5006: std::thread::sleep blocks the worker inside an async function
   every other task on this worker waits until it returns
-  Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it on a thread of its own;
-  this check reads the source, so ignore it if this code never runs on a worker
+  Fix: use giong's version (giong::fs, giong::net, giong::time::sleep), or run it with
+  giong::spawn_blocking(|| ...).await; this check reads the source, so ignore it if this code
+  never runs on a worker
 ```
 
 **The service answers questions.** [giong-mcp](giong-mcp/README.md) lets a coding agent look
@@ -193,7 +194,7 @@ newest release. Every table, with its method, machine and raw output:
 
 ## Choosing crates
 
-Seventeen crates, released together under one version number:
+Eighteen crates, released together under one version number:
 
 | Crate | What it gives you | Instead of |
 |---|---|---|
@@ -210,6 +211,7 @@ Seventeen crates, released together under one version number:
 | [`giong-json`](giong-json/README.md) | Strict JSON with limits, with or without serde | serde_json |
 | [`giong-flate`](giong-flate/README.md) | deflate, zlib and gzip | flate2 |
 | [`giong-mcp`](giong-mcp/README.md) | A running service's workers, tasks and pools, for an AI agent | tokio-console |
+| [`giong-mcp-server`](giong-mcp-server/README.md) | MCP servers of your own: a tool for an AI agent is an `async fn` | rmcp |
 | [`giong-gateway`](giong-gateway/README.md) | One address in front of llama.cpp, Ollama, vLLM, OpenAI and Anthropic | LiteLLM |
 | [`giong-compat`](giong-compat/README.md) | Tokio's I/O traits on giong's streams, for crates such as h2 | |
 | [`giong-cli`](giong-cli/README.md) | The `giong` command: `new`, `dev`, `check`, `test`, `db`, `image` and the rest | |
@@ -306,9 +308,11 @@ write most of its code ([how](docs/DEVELOPMENT.md)). With contributions from:
   open at runtime shutdown ([#4](https://github.com/giong-run/Giong/issues/4), fixed in 0.2.1).
 - [@concacotdua](https://github.com/concacotdua): the `fast-gzip` feature of giong-web,
   31% less server CPU per gzipped response
-  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4), and
-  `BodySender::send_shared` of giong-http, asked for in
-  [#1181](https://github.com/giong-run/Giong/issues/1181) with an implementation of their own.
+  ([#429](https://github.com/giong-run/Giong/pull/429), shipped in 1.5.4),
+  `Listener::set_auto_reconnect` of giong-postgres
+  ([#1183](https://github.com/giong-run/Giong/pull/1183)), and `BodySender::send_shared` of
+  giong-http, asked for in [#1181](https://github.com/giong-run/Giong/issues/1181) with an
+  implementation of their own.
 
 Every release thanks its contributors in [CHANGELOG.md](CHANGELOG.md).
 

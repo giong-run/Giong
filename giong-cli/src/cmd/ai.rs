@@ -856,6 +856,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
         args.has("dry-run"),
         &Offer::here(),
     );
+    // Each of them is about a file that was left as it is.
+    let all_well = out.findings.is_empty();
     for f in out.findings {
         r.push(f);
     }
@@ -868,8 +870,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
     } else {
         "Wrote"
     };
-    if out.written.is_empty() {
+    if out.written.is_empty() && all_well {
         r.line("The agent files are current.");
+    } else if out.written.is_empty() {
+        r.line("Nothing written.");
     } else {
         r.line(format!("{verb}: {}", out.written.join(", ")));
     }

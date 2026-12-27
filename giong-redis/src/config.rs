@@ -3,10 +3,8 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
-#[cfg(any(feature = "tls", feature = "sentinel"))]
+#[cfg(feature = "sentinel")]
 use std::sync::Arc;
-#[cfg(feature = "tls")]
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::secret::Wiped;
@@ -123,8 +121,6 @@ pub struct Config {
     pub(crate) database: u32,
     pub(crate) client_name: Option<String>,
     tls: Option<Tls>,
-    #[cfg(feature = "tls")]
-    system_roots: Arc<OnceLock<Result<TlsConnector, String>>>,
     pub(crate) connect_timeout: Duration,
     pub(crate) response_timeout: Duration,
     pub(crate) max_reply_size: usize,
@@ -178,8 +174,6 @@ impl Config {
             database: 0,
             client_name: None,
             tls: None,
-            #[cfg(feature = "tls")]
-            system_roots: Arc::new(OnceLock::new()),
             connect_timeout: Duration::from_secs(10),
             response_timeout: Duration::from_secs(30),
             max_reply_size: 64 << 20,
@@ -523,22 +517,24 @@ impl Config {
         #[cfg(not(feature = "tls"))]
         return self.check_plain().map(|()| true);
     }
+}
 
-    /// TLS checked against the machine's certificate authorities, loaded
-    /// once for all clones of this configuration.
-    #[cfg(feature = "tls")]
-    fn system_tls(&self) -> Result<TlsConnector, Error> {
-        let roots = self
-            .system_roots
-            .get_or_init(|| TlsConnector::with_system_roots().map_err(|e| e.to_string()));
-        roots.clone().map_err(|e| {
-            Error::config(format!(
-                "rediss:// uses TLS checked against the machine's certificate authorities, but \
-                 they could not be loaded ({e}); give the server's authority with \
-                 ?cacert=/path/ca.pem or Config::tls"
-            ))
-        })
-    }
+/// TLS checked against the machine's certificate authorities, loaded for each
+/// URL that needs them. If they cannot be, the URL is refused.
+#[cfg(feature = "tls")]
+fn system_tls() -> Result<TlsConnector, Error> {
+    TlsConnector::with_system_roots().map_err(|e| {
+        Error::config(format!(
+            "rediss:// uses TLS checked against the machine's certificate authorities, but \
+             they could not be loaded ({e}){}",
+            // A sealed process cannot open a file of its own either.
+            if giong::sandbox::cannot_open_files() {
+                ""
+            } else {
+                "; give the server's authority with ?cacert=/path/ca.pem or Config::tls"
+            }
+        ))
+    })
 }
 
 impl fmt::Debug for Config {
@@ -874,7 +870,7 @@ fn parse(url: &str) -> Result<Config, Error> {
     } else if tls {
         #[cfg(feature = "tls")]
         {
-            config.tls = Some(Tls::Verify(config.system_tls()?));
+            config.tls = Some(Tls::Verify(system_tls()?));
         }
     }
     Ok(config)

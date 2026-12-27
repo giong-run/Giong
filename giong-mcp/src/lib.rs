@@ -65,8 +65,14 @@
 //! of at most 16 messages (and none from clients of MCP 2025-06-18 and
 //! later, which removed batches), an answer of at most 4 MiB, and 16
 //! connections, each answered one request at a time.
+//!
+//! In a service that seals its process (`giong::sandbox::seal`), start the
+//! server before the seal: what the seal closes to it, the figures and limits
+//! of the process in `/proc` and the cgroups, it then keeps open.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod http;
 mod limits;
@@ -86,6 +92,7 @@ pub mod fuzzing;
 
 use std::fmt;
 use std::io;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -265,6 +272,11 @@ impl Config {
             )
             .into());
         }
+        #[cfg(target_os = "linux")]
+        {
+            static ASKED: std::sync::Once = std::sync::Once::new();
+            ASKED.call_once(|| giong::sandbox::before_seal(tools::keep_files));
+        }
         let (tx, rx) = mpsc::channel::<io::Result<(Handle, Bound)>>();
         let settings = http::Settings {
             token: self.token.clone(),
@@ -351,11 +363,18 @@ pub fn start_from_env(runtime: &Handle) -> FromEnv {
     };
     match started {
         Ok(server) => {
-            eprintln!("giong-mcp: listening on {}", server.place());
+            let _ = writeln!(
+                std::io::stderr(),
+                "giong-mcp: listening on {}",
+                server.place()
+            );
             FromEnv::Running(server)
         }
         Err(e) => {
-            eprintln!("giong-mcp: not started, the service runs without it: {e}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "giong-mcp: not started, the service runs without it: {e}"
+            );
             FromEnv::Failed(e)
         }
     }
@@ -774,7 +793,7 @@ fn is_stale(path: &Path) -> bool {
 /// (Windows' standard library has no Unix sockets, so Winsock's own).
 #[cfg(windows)]
 fn is_stale(path: &Path) -> bool {
-    use std::sync::Once;
+    use std::sync::{Mutex, PoisonError};
     use windows_sys::Win32::Networking::WinSock::{
         closesocket, connect, WSAGetLastError, WSASocketW, WSAStartup, AF_UNIX, INVALID_SOCKET,
         SOCKADDR, SOCKADDR_UN, SOCKET_ERROR, SOCK_STREAM, WSADATA, WSAECONNREFUSED,
@@ -794,14 +813,16 @@ fn is_stale(path: &Path) -> bool {
         *to = from as _;
     }
     // Winsock counts its users; this one stays for the life of the process,
-    // as the standard library's does.
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
+    // as the standard library's does. A start that failed is tried again.
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*started {
         // SAFETY: `data` is written by the call.
         let mut data: WSADATA = unsafe { std::mem::zeroed() };
         // SAFETY: as above.
-        unsafe { WSAStartup(0x202, &mut data) };
-    });
+        *started = unsafe { WSAStartup(0x202, &mut data) } == 0;
+    }
+    drop(started);
     // SAFETY: no protocol info pointer.
     let sock = unsafe {
         WSASocketW(

@@ -11,7 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 giong-json = { path = "../../giong-json" }
 
-# src/watch.rs watches with inotify on Linux (src/inotify.rs).
+# src/watch.rs watches with inotify on Linux (src/inotify.rs) and with
+# FSEvents on macOS (src/fsevents.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

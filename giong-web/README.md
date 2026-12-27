@@ -4,8 +4,8 @@ Routing, middleware and JSON for HTTP services on the [giong](../README.md) runt
 
 ```toml
 [dependencies]
-giong = "1.6.38"
-giong-web = { version = "1.6.38", features = ["serde"] }
+giong = "1.6.40"
+giong-web = { version = "1.6.40", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -224,7 +224,7 @@ A log line:
 
 A request dropped before its response is ready (the client reset its HTTP/2 stream, or a `Timeout` layered outside the logger gave up) gets a line too, at the drop, with `"event":"request cancelled"`, `"status":null` and the time until then; `Trace` ends its span with a `request cancelled` event.
 
-The log thread batches lines every 10 ms. When it falls behind by more than 1 MiB per worker, lines are dropped and counted in a `log_dropped` line, instead of the workers waiting or memory growing. Once written, a worker's buffer shrinks back to 64 KiB, and a thread's buffer goes when the thread ends. A path or query string longer than 4 KiB is cut, ending `...(+N bytes)`. `giong_web::flush_logs()` waits for what is queued (up to 2 s); dropping an `App` calls it.
+The log thread batches lines every 10 ms. When it falls behind by more than 1 MiB per worker, lines are dropped and counted in a `log_dropped` line, instead of the workers waiting or memory growing. Once written, a worker's buffer shrinks back to 64 KiB, and a thread's buffer goes when the thread ends. While the process can start no thread (a container at its PID limit), the worker writes each line itself, and then does wait for whoever reads the log; the log thread starts with the first line that can start it. A path or query string longer than 4 KiB is cut, ending `...(+N bytes)`. `giong_web::flush_logs()` waits for what is queued (up to 2 s); dropping an `App` calls it.
 
 ## Traces to OpenTelemetry
 

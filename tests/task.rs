@@ -609,6 +609,97 @@ fn a_panicking_child_unwinds_out_of_the_run() {
     assert_eq!(panic_message(payload), "child broke");
 }
 
+/// A child that is done wakes whoever awaits its handle. A waker of the
+/// application that panicked there failed the child, and the run with it.
+#[test]
+fn a_waker_that_panics_fails_neither_the_child_nor_the_run() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+    let done = Cell::new(false);
+    giong::block_on(async {
+        let scope = Scope::new();
+        let run = scope.run(async {
+            let mut child = scope.spawn(async {
+                giong::yield_now().await;
+                done.set(true);
+                Ok(1)
+            });
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(std::pin::Pin::new(&mut child).poll(&mut cx).is_pending());
+            let wait = scope.spawn(async {
+                while !done.get() {
+                    giong::yield_now().await;
+                }
+                Ok(())
+            });
+            wait.await;
+            assert!(child.is_finished());
+            Ok::<_, io::Error>(child.await)
+        });
+        assert_eq!(run.await.unwrap(), 1);
+    });
+}
+
+/// A future that holds a borrow of itself where it waits, as most do. Nobody
+/// else may borrow it then, not even to ask whether it is still there: Miri
+/// reports whoever does, at the next use of `there`.
+async fn borrows_from_itself() -> Vec<u8> {
+    let mut bytes = vec![0];
+    let there = &mut bytes;
+    for n in 1..4 {
+        giong::yield_now().await;
+        there.push(n);
+    }
+    bytes
+}
+
+/// Passes without Miri whatever the runtime does (`scripts/check.sh miri tests`).
+#[test]
+fn nobody_borrows_a_future_that_borrows_from_itself() {
+    giong::block_on(async {
+        let all = vec![0, 1, 2, 3];
+        // A run without children, with some that end before the body and one
+        // that ends after it, and one with a deadline.
+        let alone = Scope::new();
+        let run = alone.run(async { Ok::<_, io::Error>(borrows_from_itself().await) });
+        assert_eq!(run.await.unwrap(), all);
+        let scope = Scope::new();
+        let run = scope.run(async {
+            let child = scope.spawn(async { Ok(borrows_from_itself().await) });
+            drop(scope.spawn(async {
+                for _ in 0..10 {
+                    giong::yield_now().await;
+                }
+                Ok(())
+            }));
+            let body = borrows_from_itself().await;
+            Ok::<_, io::Error>((body, child.await))
+        });
+        assert_eq!(run.await.unwrap(), (all.clone(), all.clone()));
+        let day = Duration::from_secs(24 * 3600);
+        assert_eq!(within(day, borrows_from_itself()).await.unwrap(), all);
+
+        // Whatever else holds a future that is given to it.
+        let timeout = giong::time::timeout(day, borrows_from_itself());
+        assert_eq!(timeout.await.unwrap(), all);
+        let local = REQUEST_ID.scope(1, borrows_from_itself());
+        assert_eq!(local.await, all);
+        let shutdown = giong::until_shutdown(borrows_from_itself());
+        assert_eq!(shutdown.await.unwrap(), all);
+        let budget = giong::budget::Budget::new("t", giong::budget::Limits::new());
+        assert_eq!(budget.enter(borrows_from_itself()).await, all);
+        assert_eq!(giong::spawn(borrows_from_itself()).await.unwrap(), all);
+        let mut group = TaskGroup::new();
+        group.spawn(borrows_from_itself());
+        assert_eq!(group.join_next().await.unwrap().unwrap(), all);
+    });
+}
+
 #[test]
 fn a_scope_runs_one_run_at_a_time() {
     let payload = giong::block_on(async {

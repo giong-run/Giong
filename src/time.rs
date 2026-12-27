@@ -27,6 +27,7 @@ pub use std::time::Instant;
 mod interval;
 pub use interval::{interval, interval_at, Interval, MissedTickBehavior};
 
+use crate::executor::quietly;
 use crate::observe::clock_ns;
 use crate::runtime;
 use crate::slab::Slab;
@@ -273,7 +274,7 @@ impl Timers {
         self.entries
             .iter()
             .filter(|entry| entry.alarm)
-            .map(|entry| entry.waker.clone())
+            .filter_map(|entry| quietly(|| entry.waker.clone()))
             .collect()
     }
 

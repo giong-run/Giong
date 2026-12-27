@@ -24,8 +24,10 @@ impl Client {
     /// is awaited.
     ///
     /// The connection is a new one, not from the pool, over HTTP/1.1 (TLS
-    /// offers only `http/1.1` through ALPN), through the client's proxy
-    /// and with its TLS settings, connect timeout and head size limit.
+    /// offers only `http/1.1` through ALPN), with the client's TLS settings,
+    /// connect timeout and head size limit. If the client has a proxy (the
+    /// one for `http` URLs counts for `ws://`, the one for `https` URLs for
+    /// `wss://`), the connection is a `CONNECT` tunnel through it.
     ///
     /// ```no_run
     /// # async fn f() -> Result<(), Box<dyn std::error::Error>> {
@@ -109,7 +111,9 @@ impl WebSocketBuilder {
             None
         };
         let cfg = &client.shared.config;
-        let conn = Conn::open(&route, tls.as_ref(), cfg).await?;
+        // Through a proxy always in a tunnel (RFC 6455, section 4.1): sent to
+        // the proxy, an upgrade would be one of the connection to the proxy.
+        let conn = Conn::open(&route, tls.as_ref(), cfg, true).await?;
         let stream = conn.into_stream();
         let (key, accept) = websocket::client_key();
 

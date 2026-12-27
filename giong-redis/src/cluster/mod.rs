@@ -127,6 +127,8 @@ struct Refresh {
     running: bool,
     /// Counts the reads of the slot map that ended.
     done: u64,
+    /// Why the last one failed.
+    error: Option<Error>,
     last: Option<Instant>,
     waiters: Vec<Waker>,
 }
@@ -141,7 +143,7 @@ struct Node {
 #[derive(Default)]
 struct NodeConn {
     client: Option<Rc<Client>>,
-    /// A task is opening the connection; the others wait for it.
+    /// The connection is being opened; the tasks that need it wait.
     opening: bool,
     /// Counts the attempts to open it that ended.
     attempts: u64,
@@ -159,11 +161,11 @@ impl Node {
         })
     }
 
-    /// The node's connection, opened if it is not open: by one task, the
-    /// others waiting for it.
-    async fn client(&self) -> Result<Rc<Client>, Error> {
+    /// The node's connection, opened if it is not open: once for all the
+    /// tasks that wait for it.
+    async fn client(self: &Rc<Self>) -> Result<Rc<Client>, Error> {
         loop {
-            let waiting_for = {
+            let (attempt, open) = {
                 let mut c = self.conn.borrow_mut();
                 if let Some(client) = &c.client {
                     if !client.is_closed() && !client.is_stale() {
@@ -171,19 +173,22 @@ impl Node {
                     }
                     c.client = None;
                 }
-                if c.opening {
-                    Some(c.attempts)
-                } else {
+                let open = !c.opening;
+                if open {
                     c.opening = true;
                     c.error = None;
-                    None
                 }
+                (c.attempts, open)
             };
-            let Some(attempt) = waiting_for else {
-                let mut opening = Opening { node: self };
-                let result = Client::connect(&self.config).await;
-                return opening.finish(result.map(Rc::new));
-            };
+            if open {
+                // Every task of the worker shares the connection. So it is
+                // opened in a task of its own, not in the one that needs it
+                // first, whose future may not be polled again, and outside
+                // the budget of that one.
+                let opening = Opening { node: self.clone() };
+                drop(giong::budget::outside(|| giong::spawn(opening.run())));
+            }
+            // No longer than the connect timeout, which ends the attempt.
             poll_fn(|cx| {
                 let mut c = self.conn.borrow_mut();
                 if c.attempts != attempt {
@@ -197,7 +202,7 @@ impl Node {
             match (&c.client, &c.error) {
                 (Some(client), _) => return Ok(client.clone()),
                 (None, Some(e)) => return Err(e.clone()),
-                // The opening task was dropped: open it here.
+                // It closed or failed, and is being opened again since.
                 (None, None) => {}
             }
         }
@@ -212,35 +217,38 @@ impl Node {
     }
 }
 
-/// A connection being opened. Dropped before [`finish`](Self::finish), as
-/// when the task opening it is cancelled, it lets a waiting task open it.
-struct Opening<'a> {
-    node: &'a Node,
+/// A connection being opened. However that ends, the tasks waiting for it go
+/// on.
+struct Opening {
+    node: Rc<Node>,
 }
 
-impl Opening<'_> {
-    fn finish(&mut self, result: Result<Rc<Client>, Error>) -> Result<Rc<Client>, Error> {
+impl Opening {
+    async fn run(self) {
+        let result = Client::connect(&self.node.config).await;
         let mut c = self.node.conn.borrow_mut();
-        match &result {
-            Ok(client) => {
-                c.client = Some(client.clone());
-                c.error = None;
-            }
-            Err(e) => c.error = Some(e.clone()),
+        match result {
+            Ok(client) => c.client = Some(Rc::new(client)),
+            Err(e) => c.error = Some(e),
         }
-        result
     }
 }
 
-impl Drop for Opening<'_> {
-    /// Ends the attempt: the waiting tasks take its connection or its
-    /// error, or, when it was cancelled (neither), one of them tries.
+impl Drop for Opening {
+    /// Ends the attempt: the waiting tasks take its connection or its error.
     fn drop(&mut self) {
         let mut c = self.node.conn.borrow_mut();
+        if c.client.is_none() && c.error.is_none() {
+            // Its task panicked, or went with the runtime.
+            c.error = Some(Error::new(
+                ErrorKind::Connect,
+                format!("opening a connection to {} was cut off", self.node.addr),
+            ));
+        }
         c.opening = false;
         c.attempts += 1;
         for w in c.waiters.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -340,7 +348,9 @@ impl Cluster {
         }
         let mut last = None;
         for seed in seeds {
-            match first_contact(seed).await {
+            // Outside the budget of the task that connects: the connection
+            // serves its node for every task that uses the cluster.
+            match giong::budget::run_outside(first_contact(seed)).await {
                 Ok((client, ranges, keys)) => {
                     let inner = Rc::new(Inner {
                         template: template.clone(),
@@ -1077,37 +1087,55 @@ impl Inner {
                 return;
             }
         }
-        let inner = self.clone();
-        drop(giong::spawn(async move {
-            let _ = inner.refresh_now().await;
-        }));
+        self.start_refresh();
     }
 
     /// Reads the slot map again, or waits for the read under way.
     async fn refresh_now(self: &Rc<Self>) -> Result<(), Error> {
-        let running = {
+        let done = self.start_refresh();
+        // No longer than the timeouts of the connections it is asked on.
+        poll_fn(|cx| {
+            let mut r = self.refresh.borrow_mut();
+            if r.done != done {
+                return Poll::Ready(());
+            }
+            r.waiters.push(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+        match &self.refresh.borrow().error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Has the slot map read again, unless that is being done. Returns how
+    /// many reads ended before.
+    fn start_refresh(self: &Rc<Self>) -> u64 {
+        let done = {
             let mut r = self.refresh.borrow_mut();
             if r.running {
-                Some(r.done)
-            } else {
-                r.running = true;
-                None
+                return r.done;
             }
+            r.running = true;
+            r.done
         };
-        if let Some(done) = running {
-            poll_fn(|cx| {
-                let mut r = self.refresh.borrow_mut();
-                if r.done != done {
-                    return Poll::Ready(());
-                }
-                r.waiters.push(cx.waker().clone());
-                Poll::Pending
-            })
-            .await;
-            return Ok(());
-        }
-        let _ending = Ending { inner: self };
-        self.read_map().await
+        // The map is every task's: read in a task of its own, not in the one
+        // that met the redirection, whose future may not be polled again, and
+        // outside the budget of that one.
+        let mut ending = Ending {
+            inner: self.clone(),
+            error: Some(Error::new(
+                ErrorKind::Cluster,
+                "reading the slot map of the cluster was cut off",
+            )),
+        };
+        let read = async move {
+            ending.error = ending.inner.read_map().await.err();
+            drop(ending);
+        };
+        drop(giong::budget::outside(|| giong::spawn(read)));
+        done
     }
 
     /// Asks the known primaries, then the seeds, for the slot map.
@@ -1162,18 +1190,21 @@ impl Inner {
 }
 
 /// Ends a read of the slot map, also when the task doing it is dropped.
-struct Ending<'a> {
-    inner: &'a Inner,
+struct Ending {
+    inner: Rc<Inner>,
+    /// Why it failed: it was cut off, unless it gets to its end.
+    error: Option<Error>,
 }
 
-impl Drop for Ending<'_> {
+impl Drop for Ending {
     fn drop(&mut self) {
         let mut r = self.inner.refresh.borrow_mut();
         r.running = false;
+        r.error = self.error.take();
         r.done += 1;
         r.last = Some(Instant::now());
         for w in r.waiters.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1255,6 +1286,24 @@ mod tests {
         let mut buf = Vec::new();
         crate::value::write_bulk(&mut buf, &12345u64);
         assert_eq!(bulk_body(&buf), b"12345");
+    }
+
+    #[test]
+    fn an_opening_that_is_cut_off_ends_the_wait_for_it() {
+        giong::block_on(async {
+            let addr = Addr {
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+            };
+            let node = Node::new(addr, &Config::from_url("redis://127.0.0.1").unwrap());
+            // As when its task panics.
+            node.conn.borrow_mut().opening = true;
+            let opening = Opening { node: node.clone() };
+            giong::spawn(async move { drop(opening) });
+            let waits = giong::time::timeout(Duration::from_secs(30), node.client());
+            let ended = waits.await.expect("held up by an opening that ended");
+            assert_eq!(ended.err().unwrap().kind(), ErrorKind::Connect);
+        });
     }
 
     #[test]

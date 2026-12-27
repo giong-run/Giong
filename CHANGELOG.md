@@ -8,6 +8,256 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.40] - 2026-12-27
+
+This release is about one task that harms the others, in a program that handles many requests in
+one process. Three things to look at first. A server whose log collector had ended, so that
+nobody read its stderr any more, stopped accepting connections on a worker as soon as `giong`
+itself had a line to write there, for example about a client over `max_connections_per_ip`. With
+a `giong::budget::Budget` per tenant, a pooled connection of `giong-postgres`, `giong-mysql`,
+`giong-redis` or the HTTP client belonged to the tenant that opened it, and the queries of all
+the others waited when that one had used up its share. And a sealed service without
+`FileAccess::ReadWrite` could still change the mode and the owner of a file it had open, so one
+that ran as root could open a file it only reads to everybody.
+
+What changes for you: after `giong::sandbox::seal` with less than `FileAccess::ReadWrite`,
+`File::set_permissions`, `fchown` and changes of extended attributes fail with `EPERM` on open
+files as well. Call them before the seal, or ask for `ReadWrite`.
+
+Large answers leave faster. On Linux with one server CPU and 16 connections, answers of 16 MiB
+over HTTP/2 and TLS go from 1,928 to 3,022 MB/s, and a body streamed in pieces of 4 KiB from 717
+to 2,752 MB/s over HTTP/1.1 and from 628 to 1,747 over HTTP/2 with TLS. A piece with nothing
+ready behind it is still written at once, so event streams do not wait. All of it was measured
+over loopback. Streamed bodies over HTTP/1.1 are still 3% to 22% slower there than with axum.
+Small requests cost no more instructions than in 1.6.39, and up to 0.4% fewer.
+
+HTTPS clients, database connections over TLS and OTLP exports now work in a service that has
+sealed itself without file access: the machine's certificate authorities are read before the
+seal. A waker or a destructor of your own that panics costs the task it belongs to and no other;
+before, it could end the runtime, or leave everybody on a shared database connection waiting.
+What a runtime gives up last when it stops is closed too.
+
+`giong dev` starts a new build 3 ms after cargo's last message instead of 26, on a busy Linux
+machine. It shows a panic with the frames of your own code, on Windows too, says what a service
+that stops as it starts said last, and names the variable to set in `.env`. `giong db` and `giong
+bench` use the database that `giong dev` uses in a member of a workspace. The MCP server library
+`giong-mcp-server` is on crates.io.
+
+### Added
+
+- **giong-mcp-server** is on crates.io.
+
+### Changed
+
+- **giong-cli**: `giong dev` starts the new build, and tells a compiler error, as soon as cargo
+  says that the build is done, not once cargo has exited, and it no longer reads the whole new
+  binary first to see whether that one serves already. From cargo's last message to the start of
+  the service a save took 26 ms and takes 3 (web template, medians on a busy Linux machine).
+- **giong-cli**: `giong check` no longer asks whether clippy is installed before it runs it, only
+  when it could not run. With nothing to compile it takes 144 ms instead of 189 (medians, the
+  same machine).
+- **giong-tls**: what is left of a write after 64 KiB, if it is no more than 16 KiB, is encrypted and
+  sent with them and not in a send of its own. HTTP/2 writes 64 KiB and a few bytes at a time, so
+  each of its writes was two sends, and on io_uring the small one kept the large ones of other
+  connections waiting. Answers of 16 MiB over HTTP/2 and TLS, one server CPU: 16 connections 57%
+  more MB/s from memory and 55% more from a file, one connection 17% and 14% more
+  (`bench/results/downloads`).
+- **giong-http**: small pieces of a streamed body (`Body::channel`) that are ready one after the
+  other leave in one write of about 64 KiB, over HTTP/1.1 and HTTP/2, and not in a write each. A
+  piece with nothing ready behind it is written at once, as before. A body sent in pieces of 4 KiB
+  over 16 connections: 717 -> 2,752 MB/s over HTTP/1.1, 726 -> 1,866 with TLS, 628 -> 1,747 over
+  HTTP/2; in pieces of 16 KiB 17 to 49% more.
+
+### Fixed
+
+- **giong**: on io_uring, a socket that the runtime gave up last of all when it stopped stayed open
+  for as long as the process ran, and its peer waited for the end: one that a buffer owns whose
+  write was still under way, or a task whose last owner is the waker of a future that outlives the
+  runtime. A buffer that such a task was writing and that panics when it is dropped did so out of
+  `block_on`. So did a task that such a buffer spawned.
+- **giong-cli**: `giong db` and `giong bench` count a relative SQLite path from the directory
+  `giong dev` starts the service in, the root of the workspace. In a member, `giong db status` said
+  that the file the running service had open is not made yet, `giong db reset` left it alone, and
+  `giong bench` started the service on another, new file.
+- **giong-cli**: a database that `giong db up` started in a member of a workspace is recorded at the
+  root of the workspace, so `giong dev status` lists it, `giong dev stop` stops it and the next
+  `giong dev` starts it again.
+- **giong-cli**: the tools of `giong mcp` go on working after `giong upgrade --self` replaced the
+  command, where on Linux every call failed until the agent's session was started again. A line that
+  is not UTF-8 gets a JSON-RPC error instead of ending the server, and a `dir` that is not there is
+  named.
+- **giong-cli**: `giong routes`, `giong top` and `giong openapi` say that `giong dev` runs and why
+  nothing serves after a build that failed, or that the service has a `GIONG_MCP` of its own, not
+  that `giong dev` has to be started.
+- **giong-cli**: a command from another tool gets the right hint. `giong list` was told
+  `giong test`, `giong ci` `giong ai` and `giong docker` `giong doctor`; words such as `runserver`,
+  `studio`, `makemigrations` and `audit` name the command, or the tool, that does it.
+- **giong-cli**: `giong ai init` no longer calls files current that it could not write or read,
+  `giong upgrade --dry-run` no longer says `Would nothing`, and `giong explain E0425` says when it
+  is `rustc` that is missing.
+- **giong-cli**: an empty `GIONG_LATEST` counts as not set, where `giong upgrade` refused to run.
+- **giong-cli**: `giong dev stop` stops only containers that `giong db up` named, whatever a cloned
+  project's `.giong/processes.json` lists.
+- **giong-cli**: in a project that several users share, the `giong dev` of another user counts as
+  running. `giong dev status` called it stopped, `giong dev stop` deleted its state, and a second
+  `giong dev` started beside it.
+- **giong-cli**: `giong env` and `giong db` in a member of a workspace go on with the settings of the
+  workspace while cargo cannot read it, for example because another member's Cargo.toml is half
+  written.
+- **giong-cli**: `giong dev` no longer calls a service started because another `giong dev` looked
+  whether the port is free. That look listens on the port for a moment; a start that found it there
+  counted it as the answer of its own service, and said `serving` before the service listened, or
+  when the port was then the other one's. It could also wait for all of `--ready-timeout` when the
+  look came just before the start. Windows, and services that bind their port by themselves.
+- **giong**: on Windows, a DNS lookup no longer fails or asks its server twice when Windows refuses
+  the query's new UDP socket a port for a moment (`WSAENOBUFS`, a few lookups in a million on
+  a busy machine): the port is asked for again.
+- **giong**: `File::close` closes the file also when it is given up while it waits for an I/O slot
+  of a `Budget`, as its documentation promises. The descriptor stayed open for as long as the
+  process ran.
+- **giong-cli**: the terminal of `giong dev`, and `giong dev logs --follow`, cut a backtrace to the
+  frames of the project's own code, as `giong dev logs` does. A panic in a handler printed 83
+  frames after its message, which was then no longer on the screen. `giong dev logs` showed most of
+  them too when a request was logged between two frames. `.giong/dev.log` has them all.
+- **giong-cli**: on Windows a panic of a service that `giong dev` runs has its backtrace. It said
+  `stack backtrace:` and not one frame: `giong dev` runs a copy of the program there, so that cargo
+  can write the next one, and the symbols, which Windows looks for beside the program, had stayed
+  behind.
+- **giong-cli**: `giong dev --background` says that it builds, and a build that compiles
+  dependencies says after 4 s and then every 10 s how many crates are done. The first start of a
+  new project said nothing for a minute.
+- **giong-cli**: a service that stops as it starts is reported with what it said last, such as
+  `API_KEY is not set`, and with the variable to set or correct in `.env`. It was "the service
+  stopped with status 1" and the advice to fix the code.
+- **giong-cli**: a migration that fails when the service starts has the file, by its path from the
+  root of the workspace, and with SQLite the line (in projects made from now on), and one fix. The
+  message had the rest of the file in it.
+- **giong-cli**: a `Cargo.toml` that cargo cannot read is reported with its line, and a failure of
+  cargo starts at its error, not at what cargo did before it.
+- **giong-cli**: `giong dev status` names a worker that a handler holds (`GIONG-E5055`, as a
+  warning), and `giong routes` and `giong openapi` fail with the same code when every worker is
+  held. `giong dev status` said that all was well, and `giong routes` that the service had no
+  routes.
+- **giong-cli**: the fix for a `LISTEN` that is no address is one to copy, with the port that was
+  written. It spoke of `localhost` whatever was wrong.
+- **giong-cli**: a new gRPC project reports a mistake in its `.proto` as one line with the place,
+  not as a panic of `build.rs`. The README of a new project no longer says that its tests read
+  `.env` when they do not.
+- **giong-cli**: the advice for blocking code names `giong::spawn_blocking` and
+  `giong::spawn_compute`, in `giong check`, `giong top`, the error pages and the `AGENTS.md` of a
+  new project. It said a thread of its own.
+- **giong-cli**: the comment that `giong db new` writes says how the file is applied in this
+  project. It spoke of PostgreSQL in a project with SQLite.
+- **giong-cli**: the tests of a new worker project on MySQL no longer fail now and then. They
+  counted on the order of two jobs, and on the first claim finding the only one. A claim that finds
+  its queue empty locks the first job of the next queue for an instant, and a claim there passes
+  over a locked job. The test with four claimers now fails when a job runs twice, on PostgreSQL too.
+- **giong**, **giong-http**, **giong-gateway**, **giong-mcp**, **giong-tls**, **giong-quic**,
+  **giong-durable**: a service goes on when nobody reads its stderr any more, the log collector at
+  the other end of the pipe having ended. A line of giong's own (a sandbox in audit mode, a hang,
+  requests refused under load) panicked then, and the task that wrote it was lost. For a server
+  that was the task that accepts connections: the first one that it refused, for
+  `max_connections_per_ip` or for want of memory or open files, was the last that it took on that
+  worker. A runtime that had something to say as it started did not start.
+- **giong-postgres**, **giong-mysql**, **giong-redis**, **giong-http** (client): a pooled
+  connection no longer belongs to the `giong::budget::Budget` of the task that needed it first. Its
+  tasks took places of that tenant for as long as it was open, and its reads and writes waited for
+  that tenant's I/O slots: once those were taken, the requests of every other tenant on the
+  connection waited too, and with a limit of one the connection stood still at once. The first
+  connection of `Cluster::connect` and the task that reads the slot map of a Redis Cluster again
+  after a redirection are outside that budget too.
+- **giong-http**: so is the task that measures the delay of a worker for `max_queue_delay`, which
+  the first request started.
+- **giong**: a DNS lookup that several tasks wait for is charged to the budget of none of them. One
+  asked again over TCP waited for the I/O slots of the task that asked first, and timed out for
+  all.
+- **giong-web**: neither is the task that exports the spans of `Otlp`.
+- **giong-http** (`unstable-handoff`): a connection that a server takes over at a deploy is charged
+  to the budget in which that server runs, as those are that it accepts itself. In 1.6.39 it was
+  charged to none.
+- **giong**: a handshake of an `IpcListener` no longer belongs to the `giong::budget::Budget` of the
+  task whose `accept` took the connection. Any `accept` of the listener may return it, but it waited
+  for that tenant's I/O slots: while those were taken, a client that had done its part was refused
+  after 5 seconds, also when a task outside the budget waited in `accept`.
+- **giong**: `Scope::run` no longer borrows the body that it polls as a whole to see whether it has
+  finished. A body that holds a borrow of its own variables across an `.await` was borrowed
+  twice, which Miri reported as undefined behaviour in the tests of a program that uses a scope.
+- **giong-tls**, **giong-http**, **giong-postgres**, **giong-mysql**, **giong-redis**,
+  **giong-web**, **giong-gateway**: HTTPS requests, TLS connections to a database, OTLP
+  exports over HTTPS and `https` engines of a gateway in a service that seals itself work
+  after `giong::sandbox::seal` with `FileAccess::None`. The machine's certificate
+  authorities were read when the first connection needed them, which a sealed sandbox no
+  longer allows, and the error blamed the machine ("install the ca-certificates package") or
+  advised to turn TLS off. Now `seal` reads them when a client, a pool or a connector that
+  may need them was made before it, and the error for one that is made too late says so.
+- **giong-tls**: `TlsConnector::with_system_roots` and `system_roots` name the machine's
+  bundle of certificates when they cannot read it, with `GIONG-E2002`. The error was the
+  system's alone ("Permission denied").
+- **giong**: a panic in a waker that the application wrote itself (`std::task::Wake`) no longer
+  ends the runtime when a timer, an operation or an awaited task calls it. Only that wake-up is
+  lost, and the panic hook reports it, as with a panic in a task. One called for a signal no longer
+  keeps every later signal from waking whoever waits for it. Whoever sends on a channel, or drops
+  its end, no longer gets the panic of the waker it calls, which aborted the process when it was a
+  task that panicked itself (a send on the unstable `sync::local` still gets it). Where one call
+  wakes several (a place given up in a `Budget`, `Notify::notify_waiters`, a channel closed on its
+  senders) the others are woken. Nor does such a panic end the guard of `Builder::wait_guard`, which
+  wakes whoever waits for a mutex to read again who has it.
+- **giong**: a panic in the destructor of what the runtime drops by itself, the buffer of a
+  cancelled operation or the last reference to a waker, no longer ends the runtime. Nor does it keep
+  a dropped socket open or an operation from being cancelled, whose buffer the kernel then wrote to
+  when it was freed. When the runtime stopped, such a panic came out of `block_on` with the rest
+  left as it was, and no other runtime could start on that thread (`GIONG-E0012`). What the panic
+  carries may panic too when it is dropped: that ended the worker, or, with the value of a
+  `spawn_blocking` or `spawn_compute` whose handle was gone, cost the lane a thread for good.
+- **giong**: where several tasks wait on one listener or UDP socket, a waker of one that panics
+  when it is dropped or cloned no longer costs the next task its wake-up, or the task that was just
+  served its connection or datagram. When the event loop called it, it ended the runtime.
+- **giong**: a waker made by hand that panics when it is cloned no longer leaves a bounded channel
+  or a `Semaphore` counting a task that does not wait, after which nobody else got room or a
+  permit. A receive on a bounded channel that has its value returns it whatever the clone does: the
+  value was lost, and the sender given its room never heard of it.
+- **giong**: on epoll, an operation that could not start because the waker it called panicked keeps
+  no I/O slot of its `Budget`, and is not counted as one under way. On epoll as well, a file whose
+  operation could not start because the waker panicked when it was cloned is closed when it is
+  dropped: it stayed open for good.
+- **giong**: a value whose destructor panics no longer keeps others waiting for good: the senders
+  of a bounded channel whose receiver is dropped with it, and the receivers of a `watch` channel in
+  which it is replaced.
+- **giong**: `Budget::reserve`, the handles of `spawn_on`, `spawn_blocking`, `spawn_compute` and
+  `Scope::spawn`, and the accept of a listener that workers share let go of a waker without their
+  own lock too: one that owns what they wait for made the thread wait for itself for good. And a
+  bounded channel that tells a task to yield calls its waker without the lock, as does a second
+  `TcpListener` or `UdpSocket` on an address on Windows, which wakes the task that waits on the
+  first.
+- **giong-postgres**, **giong-mysql**, **giong-redis**, **giong-http**: a panic in a waker that the
+  application wrote no longer ends the task that reads a connection which others share, after which
+  their queries or HTTP/2 requests on it waited for good or until they timed out. Whoever gives a
+  connection back to a pool, or sends a piece of a body, no longer gets the panic of the task that
+  waits for it.
+- **giong-tls**: nor does a task that sends on a `TlsStream` get that of another that waits to send
+  on it, and the others that wait are woken.
+- **giong-http**: whoever sends a response body piece by piece, or reads a request's, may do so on
+  an executor of its own that runs or drops the task as soon as its waker is called. The body was
+  still borrowed then: the client never got the end of the response, or the process aborted.
+- **giong-http** (`unstable-handoff`): a waker of the program's own that polls `Server::serve` and
+  panics no longer ends the hand-over at a shutdown. The connections whose requests were still
+  being answered were lost, and the shutdown took 30 seconds longer (`Server::write_timeout`).
+
+### Security
+
+- **giong**: after `giong::sandbox::seal` with less than `FileAccess::ReadWrite`, a process
+  can no longer set the mode, owner and extended attributes of a file it has open
+  (`fchmod`, `fchown`, `fsetxattr`, `fremovexattr`), as it could not by path. A sealed
+  service that ran as root, or as the owner of a file it only reads, could still open that
+  file to others. The self-proof tries a change of mode. A service that calls
+  `File::set_permissions` or `fchown` after the seal now gets `EPERM`: call them before it,
+  or give the sandbox `FileAccess::ReadWrite`. With `Sandbox::audit` the kernel's audit log
+  shows such calls. An effect manifest with a directory to write in still allows them.
+- **giong**: `file_setattr` (Linux 6.17), which sets a file's `chattr` flags by path, is
+  refused with the other changes by path.
+
+## [1.6.39] - 2026-12-27
+
 This release closes holes in three places: take it soon if you serve HTTP/3, use the sandbox, or
 share a `giong-postgres` pool between tasks that change role or settings. An HTTP/3 or
 `giong-quic` server on the default engine, in every release since 1.3.0, could be made to send to
@@ -55,6 +305,683 @@ such as an editor's `giong mcp`: they do not see a `giong dev` of this version. 
 fixes, more than a hundred of them, most in `giong::sync`, the default QUIC engine, the HTTP/3
 client and Redis failover: a wait that could last for ever, a statement that never got its turn
 in a busy database pool, memory kept for tasks that had given up, a write lost.
+
+### Added
+
+- **giong-http**: `BodySender::send_shared(piece: Arc<[u8]>)` sends a piece of a streamed body from
+  an allocation that other bodies may be sending too, so that an event rendered once goes to
+  thousands of subscribers without a copy for each. It is `send` in every other respect. Over plain
+  HTTP/1.1 (and kernel TLS) a piece of 4 KiB or more is written from where it is; HTTP/2, HTTP/3 and
+  TLS in the process copy or encrypt what they are sending at the moment, and leave the rest where it
+  is. Measured against `send(frame.to_vec())` with 2,000 subscribers over loopback, an event of
+  64 KiB takes 65% less server CPU per delivery over HTTP/1.1 (38% with 10,000 subscribers), 42%
+  less over HTTP/2 and 25% less over TLS; one of 4 KiB takes 26% less over HTTP/1.1 and about the
+  same over the others; one of 200 bytes the same everywhere. With 4,000 subscribers that have
+  stopped reading events of 64 KiB, the process holds 119 MiB instead of 798
+  ([#1181](https://github.com/giong-run/Giong/issues/1181), thanks to
+  [@concacotdua](https://github.com/concacotdua)).
+- **giong-mcp-server** (in the repository, not on crates.io yet): a library for writing MCP
+  servers on giong. A tool, a prompt or a resource is an `async fn`; the JSON Schema of its arguments comes from the
+  argument type's own `Deserialize`, without macros, and arguments are read strictly, with a
+  hint for the model when a name is misspelt. Over Streamable HTTP and stdio, for MCP 2026-07-28
+  and the three versions before it. URI templates give handlers their parts as typed fields and
+  refuse a path that leads out of a directory; `Updates` tells clients that listen of a resource
+  that has changed. `call.ask(...)?` puts a question to the user in the middle of a call, without
+  a session: the client holds the answers so far, signed, and `call.once(...)` keeps work from
+  being done again. A small tool answers 6.1x the calls of rmcp 3.17.0 on 2 CPUs with 5.7x less
+  CPU time for each (`bench/mcp.sh`, raw data in `bench/results/mcp`).
+- **giong**: `error::Code` has the codes of giong-mcp-server, `GIONG-E4500` to `GIONG-E4505`.
+- **giong-postgres**: `Listener::set_auto_reconnect(false)` returns the disconnect to applications that coordinate retries across listeners, thanks to [@concacotdua](https://github.com/concacotdua).
+- **giong-postgres**: `Pool::max_pipeline` limits how many statements the pool's statement
+  methods keep on one connection (1,024 by default, as before). A statement that was sent runs
+  on the server although its caller has given up, so a server that slows down can collect
+  seconds of such work, and a service whose clients try again may not come back when it
+  recovers. What prevents that is limit × time of one statement + `wait_timeout` below the time
+  clients wait: with clients that wait a second, a limit of 16 and 300 ms, a service whose
+  statements had taken 30 ms instead of 10 for a while answered all 530 requests/s again in the
+  first second, and none for the minute measured with the defaults.
+- **giong-http**: `Server::spread_connections(true)`, off by default: a worker that has had more
+  than twice the work of the least loaded one for a fifth of a second closes the connection after
+  up to one in ten of its answers (`Connection: close`, or a `GOAWAY` over HTTP/2), so that the
+  client opens another, which another worker may accept. A connection never changes its worker,
+  and most HTTP clients reuse the one they used last, so after a slow spell of a database one
+  worker could keep three quarters of the load for as long as the clients kept their connections:
+  15 to 30 s after one of 10 s the median answer still took 110 ms (io_uring) and 91 ms (epoll)
+  instead of 10, and 8 of 12 runs did not recover before they ended. With this on all 12 were
+  back after 2 to 3 s (`bench/results/spread`). Not for browsers that connect directly over HTTP/2:
+  they now and then fail a request when a connection closes.
+- **giong**: `Builder::wait_guard(Duration)`, off by default: reports tasks that wait in
+  `giong::sync` for that long, with the reason. Such a hang blocks no thread and uses no CPU,
+  so nothing showed it before. The one hardest to find is a *futurelock*: a lock, a permit or
+  a bounded channel's free slot handed to a future that its task keeps but no longer polls,
+  such as the `&mut` arm of a `select!` while another arm awaits. It also names a task waiting
+  for its own lock, locks taken in opposite orders, and a lock held too long, with the task
+  that took it: one JSON line on stderr (`GIONG-E0029`) and `Handle::stuck_waits()`, which
+  returns the last 32 as `observe::StuckWait`. Off, no measured operation takes 1% more
+  instructions; on, a TCP echo takes 6 to 8% more, and a wait that queues about 700 instructions
+  ([#1138](https://github.com/giong-run/Giong/pull/1138)).
+- **giong-mcp**: `overview` lists the wait guard's reports as `stuck_waits`, with a warning
+  ([#1138](https://github.com/giong-run/Giong/pull/1138)).
+
+### Changed
+
+- **giong-http**: an HTTP/2 stream lets go of a piece of a streamed body as soon as it is in the
+  connection's output, not when the next piece comes: a quiet event stream no longer keeps its last
+  event in memory.
+- **giong-cli**: words of npm, cargo, docker compose and Rails get the command that does the job
+  here: `giong stop` names `giong dev stop` (it suggested `giong top`), `giong build`, `lint`,
+  `logs`, `up` and `db:migrate` theirs, and `giong dev log` names `giong dev logs`. None of them
+  runs anything. `giong doctor` names `giong env init` when the project has no `.env`.
+- **giong-cli**: `giong bench <url>` warns when the service is a debug build that `giong dev` runs
+  (`GIONG-E5077`), which answers fewer requests than the release build.
+- **giong-cli**: a change that does not compile is told at once. `giong dev` said so, to the
+  terminal, `giong dev status` and `giong dev wait`, only after the build that served had
+  stopped: in the web template 346 ms after the save, 124 ms now, and with one request still open
+  10.3 s, 0.13 s now. On Linux the port also refuses clients from that moment, where they
+  waited in a queue nobody took from, and the next save builds without waiting either.
+- **giong-cli**: a save while `giong dev` builds ends that build, with everything cargo started,
+  and the newest files are built at once; the errors of a build older than the files are not
+  shown. A build starts 10 ms after a save instead of 30 (macOS and Windows: 10 ms after the
+  change is seen instead of 120), since it can be given up for the next one.
+- **giong-cli**: on macOS `giong dev` and `giong dev wait` ask the system about processes
+  themselves instead of starting `ps`, two for each of many looks a second, and `kill`. A giong of
+  1.6.38 or older, such as the `giong mcp` that an editor still runs, does not see a `giong dev`
+  of this version there: restart that one after the update.
+- **giong-web**: `middleware::Jwt` remembers which tokens' signatures it verified, so a
+  client's next request with the same token skips the signature check, and only that: dates,
+  issuer and audience are checked on every request. On one core with 1,000 tokens in use,
+  requests per second go from 12,300 to 121,300 with `ES256`, 16,700 to 122,800 with
+  `EdDSA` and 27,700 to 94,000 with `RS256`, measured in
+  `bench/results/web-jwt-remembered`. HMAC tokens are not remembered: checking one costs
+  about what looking it up does. A `Jwt` and its clones keep hashes of at most 7,168 tokens
+  on each worker, about 270 KiB when full. A token seen for the first time costs up to
+  0.7 µs more, which is 2% to 3% with RSA and under 1% with the others.
+- **giong-cli**: on macOS `giong dev` is told of a save by the system (FSEvents), as it is on
+  Linux, and starts the build then. It looked at every file each 250 ms and waited for them to
+  settle after that. What a build writes under `target`, and all else
+  `giong dev` skips, costs no look at the files. The `watching` event says `"watch": "events"`
+  there now, and `GIONG_DEV_WATCH=poll` still asks for polling.
+- **giong-cli**: where `giong dev` polls (Windows, network file systems, `GIONG_DEV_WATCH=poll`)
+  it looks as often as a look is cheap: every 50 ms in a small project, up to every 250 ms, as
+  before, in a large one.
+- **giong-cli**: when two changes in a row raise no file event, `giong dev` says so and polls from
+  then on. Each save waited for the look at every file it makes every 2 s. (On macOS a file held
+  open, such as a long download, does not count: the system tells of it when it is closed.)
+- **giong-cli**: where the system tells of saves, `giong dev` still looks at every file from time to
+  time in case it missed one: every 2 s, as before, and only every 5 s in a project so large that a
+  look takes 50 ms.
+- **giong**: macOS makes fewer system calls. A TCP message is received with one call instead
+  of two, a new connection is accepted and registered with two instead of six, and an answer
+  no longer raises an event when the peer acknowledges it. A busy worker that looks for
+  events no longer sleeps up to 12 µs when there are none. Tasks that share a UDP socket ask
+  an empty one once, not once each. `fs::read`, `fs::Root::read` and `fs::write` go to a
+  blocking thread once for the whole file, not once a step. While short reads of an open file
+  follow each other closely, the blocking thread waits a few microseconds for the next one
+  before it sleeps.
+- **giong-postgres**: statements that a transaction sends at the same moment as its first one
+  (with a `join!`, say) travel with it and `BEGIN` in one request, if they were prepared before.
+  When one of them fails, those after it fail with `Error::server_code()` `25P02`, as before, but
+  `Error::db()` is `None` for them: the server skips them and sends no error of their own.
+- **giong-postgres**: `Client::transaction()` no longer waits for the answer to `BEGIN`. It sends
+  `BEGIN` at once (`now()` is still the time of the call) and the first statement travels right
+  behind it: a transaction that starts with `query`, `execute` or `query_stream` takes one round
+  trip less, and one that is a single `Transaction::commit_after` takes one in all. What moves for
+  you: an error from `BEGIN`, such as a connection that was lost, now comes from the transaction's
+  first statement (or from `commit`) instead of from `transaction()`. That statement has not run
+  then, and everything sent in the transaction after it fails with the same error;
+  `Error::server_code()` is the server's, as before. A transaction that starts with
+  `batch_execute`, `copy_in` or `copy_out` still waits for `BEGIN`, there.
+- **giong-http**: a connection whose streamed response waits for its producer, as an event
+  stream does between events, keeps no read or write buffer, and its body is written from the
+  connection's own future instead of a heap block. With 10,000 open `text/event-stream` responses
+  over HTTP/1.1 one costs the server 1,359 bytes of resident memory instead of 9,991, and 1,265
+  instead of 9,920 on epoll. With 1,500 connections on io_uring it is 4,110 instead of 12,810 over
+  TLS, 3,711 instead of 7,657 over HTTP/2, and 6,261 instead of 10,199 over HTTP/2 with TLS
+  (`bench/results/quiet-streams`). A response of four small pieces takes 2.2% fewer instructions
+  (epoll: 0.3%), an event on an open stream as many as before.
+- **giong-postgres**: of its free connections the pool uses the one that was used last, for
+  `get` and for shared statements. A connection whose session was still being reset used to
+  count as busy, so a task that ran one transaction after the other changed the connection,
+  and with it the server process, for nearly every one. Connections that a quiet time has no
+  use for are left alone now and reach the idle timeout.
+  The other side of it: what is sent right after a task that made hundreds of temporary tables
+  waits until the reset has dropped them, even if another connection is idle.
+- **giong**: a scrape of `/metrics` asks Linux 6.2 and later for the number of open
+  descriptors instead of listing them one by one, which held up a worker for longer the more
+  connections the process had.
+- **giong-cli**: `-h` is `--help` of `giong` and of every command, and `giong -V` is `giong
+  --version`. They were refused, with the long form as the fix.
+- **giong-cli**: `giong bench` refuses a project that takes no HTTP request before it builds it: a
+  gRPC service, or one that listens nowhere, such as a queue of jobs. It built a release of either
+  first, for a minute or more, and then said so. One that depends by path on a crate outside the
+  workspace, which may listen, is still built and asked. `--path` measures one it takes for such a
+  project.
+- **giong**: taking a free `RwLock` for reading takes 68 instructions instead of 126, and a
+  free `Semaphore` permit 132 instead of 158
+  ([#1138](https://github.com/giong-run/Giong/pull/1138)).
+- **giong**: Windows is faster. A TCP receive goes straight into a pool buffer instead
+  of asking the socket, waiting and asking again; at most a quarter of a worker's
+  buffers are lent this way, and an idle connection gives its buffer and its memory back
+  within two seconds, or at once when the pool runs dry, so idle connections take no
+  more memory than before. A busy worker looks for I/O every 61 polls instead of after
+  every turn, as on epoll and kqueue. `fs::read` and `fs::write` move a file of up to 1
+  MiB in one trip to a blocking thread instead of three.
+- **giong-http**: On Windows, a worker keeps the read buffers of large requests while
+  uploads follow one another, and gives them back a second after the last, or as soon as
+  memory runs short. The system's heap handed each back at once, and every upload paid
+  for its pages again.
+- **giong-cli**: `giong dev` in a linked git worktree takes the next free port when the one in
+  `.env` or `.env.example` is in use, and says which and by whom. The files name the same port in
+  every worktree, so the second one was refused with `GIONG-E5014`: several branches, or several
+  coding agents, can be started and served at once now without `--listen`, and `giong doctor` does
+  not warn about that port there. An address from `--listen` or the environment, and a project
+  that is not a worktree, are as before.
+
+### Fixed
+
+- **giong-cli**: what `giong ai init` writes for coding agents names documentation that is there.
+  The skill sent them to a `references/` folder that only the zip of giong.run has, and then to
+  the web, for whatever version is newest. It names the READMEs in cargo's registry, which are of
+  the version the project uses, and `giong explain` for the error codes. `AGENTS.md` sends work
+  that blocks or computes to `giong::spawn_blocking` and `giong::spawn_compute`, no longer to a
+  thread and a channel of its own. The skill also says that the writes of one request go in one
+  transaction, that a list of rows takes one statement (`WHERE id = ANY($1)`), not one per row, and
+  that a request can arrive twice.
+- **giong-cli**: `giong check` finds what the CI of a new project refuses first: code that
+  `cargo fmt --check` would change is one warning for the whole project (`GIONG-E5078`), and `giong
+  fix` formats it, in the packages that its cargo arguments choose. It said "No problems found" and
+  the CI failed at its first step. A project in which most files differ, more than ten, is left as
+  it is, whatever its CI runs: `giong fix` says so, and `cargo fmt` formats it on purpose.
+- **giong-cli**: `giong check` reports the dependencies that need the Tokio runtime
+  (`GIONG-E5004`) at their line in Cargo.toml. Its documentation said so, and only `giong doctor`
+  did.
+- **giong-cli**: `giong bench` without a URL measures `/health`, or `/` where that does not answer
+  with success. It measured `/`, which a new project answers with 404. Where neither does, it stops
+  and sends no load to a route that nobody named; it names the GET routes to choose from with
+  `--path` where the service's giong-mcp lists them (not on Windows). A path the service refuses
+  now ends the run before any load. A name in the URL that stands for several addresses, as
+  `localhost` does, is tried until one takes a connection: on macOS `http://localhost:8080/` failed
+  for a service on 127.0.0.1.
+- **giong-cli**: `giong bench` starts the service on a port that the system does not give to other
+  programs by itself. One of them could take it first, and the run ended with `Address already in
+  use`.
+- **giong-cli**: `giong db reset --yes` works for SQLite without the `sqlite3` program. It moves what
+  is in the project's database file aside, under a name with the time in it, and deletes nothing; it
+  no longer drops the tables. A running `giong dev` stops the service for it and starts it again on
+  the empty database. The reset is refused while another program reads or writes the file, or has it
+  open in WAL mode or on Windows.
+- **giong-cli**: after `giong db up`, `migrate` or `reset`, `giong dev` starts a service again that
+  had failed to start. It waited for a save of a source file that had nothing wrong.
+- **giong-cli**: a word too many after an action of `giong db`, such as `giong db reset --yes api`,
+  is refused before anything is done. The database was emptied first, and the error came after.
+- **giong-cli**: `giong dev` started again right after Ctrl-C, or after the runner was killed, was
+  refused with `GIONG-E5014` because the service it had just stopped still held the port. It waits
+  for that service now, and after a second tells it to end (nobody had on macOS, nor a service
+  built without giong): it serves 0.46 s after the Ctrl-C.
+- **giong-cli**: a `SIGTERM` that ends `giong dev`, as an editor or a script sends it, ends its
+  service too. On macOS, and for a service built without giong, the service stayed and kept the
+  port.
+- **giong-cli**: `giong dev status`, `wait`, `stop` and `logs` run inside a git submodule find the
+  `giong dev` of the project around it, whose service is built from the submodule's files too.
+- **giong-cli**: `giong dev` watches the packages outside the project that the service is built
+  from by path (path dependencies and `[patch]` entries with a path). A save there was not seen,
+  and `giong dev wait` said that the files as they are now serve while the old code answered.
+- **giong-cli**: in a workspace, `giong dev`, `giong test`, `giong env`, `giong db`,
+  `giong doctor` and `giong bench` read the member's own `.env` and `.env.example` besides the
+  root's, and the member's values win. `giong dev` read only the root's, so a `LISTEN` or a
+  database of the member did not count.
+- **giong-cli**: `giong routes`, `giong top`, `giong record` and `giong openapi` find the running
+  service from the directory of a workspace member, where they said that none runs (`GIONG-E5057`,
+  `GIONG-E5065`).
+- **giong-cli**: `giong dev --background` that asks for another binary, `--release`, address or
+  number of workers than the one that runs is an error (`GIONG-E5022`) with the commands to run. It
+  said that giong dev already runs and exited with 0, while the other service answered.
+- **giong-cli**: a `LISTEN` changed in `.env` moves the service that `giong dev` runs. It
+  restarted on the old address and called that the new files.
+- **giong-cli**: `giong dev` builds incrementally when `CI` is set, as the shell of a coding agent
+  may have it. Cargo 1.99 and later turn that off, so every save compiled the whole crate.
+  `giong test` does the same where `giong dev` runs or ran, so that each takes what the other
+  compiled.
+- **giong-cli**: on Linux and macOS no `.giong` directory of another user, in `/tmp` for example, is
+  taken for the project's when a command looks for the running `giong dev` above the directory it is
+  said in. When that user left a `Cargo.toml` beside it, so that cargo takes the directory for a part
+  of that project, `giong dev` and its words fail with `GIONG-E5001`. In a project that several users
+  share they work in its root, unless everyone may write there.
+- **giong-cli**: `giong dev status`, `wait`, `logs` and `stop` said in a git worktree inside the
+  project, such as the `.claude/worktrees/<name>` a coding agent makes, are about that worktree.
+  With nothing running there they answered for the main checkout, so `stop` stopped the wrong
+  service. A save in such a worktree no longer rebuilds the main checkout's service either; a
+  submodule is still watched.
+- **giong-cli**: `giong dev` stops the service and leaves three seconds after its project's
+  directory was deleted or moved. It kept running, and the service kept its port, with no
+  `giong dev stop` that could name it.
+- **giong-cli**: when `giong dev` of another project holds the port, `GIONG-E5014` suggests
+  another port for this one first, no longer `giong dev stop --all`, which stops services someone
+  else started. `giong ai init` and the skill tell agents the same: one `giong dev` per checkout.
+  New projects keep `.claude/worktrees/` out of git.
+- **giong-cli**: `giong dev status`, `giong dev wait` and the MCP server hold the cause of what went
+  wrong, so that nobody needs a second command for it. A failed build comes with the compiler's
+  text of its first errors in `failure.detail`, and with the place of each in the new
+  `failure.errors`; it was only the place and the title. A failed start with a code of Gióng's own,
+  such as a migration that was changed after it ran (`GIONG-E5043`), is reported with that code and
+  its fix, not as `GIONG-E5017`. A service that is killed, or that ends on an error, is no longer
+  said to have ended on a panic that it caught long before.
+- **giong-cli**: `recent_errors` of `giong dev status` has the requests that were answered with a
+  `5xx`, with the cause from the service's log, the method, the path, the route and the status. It
+  had the panics only, so a query with a misspelt column left nothing there.
+- **giong-cli**: `recent_errors` keeps to the newest build. After a start that failed it listed the
+  panics of the build before, which had nothing to do with it. A panic of `assert_eq!` in a handler
+  is no longer listed twice, and `giong dev --once` prints the compiler's text once.
+- **giong-cli**: the terminal of `giong dev` shows what cargo said when a build failed before the
+  compiler ran, such as a build script that could not find `protoc`. It only said that the build
+  had failed.
+- **giong-cli**: `giong dev status`, `giong dev wait` and `giong dev --background` said now and then
+  that the service had stopped (`GIONG-E5017`, without a reason) when it had just made room for the
+  next build: they read `.giong/dev.json` first and looked at the processes it names a moment
+  later. They read it again now, and give the reason when a service ended by itself in that moment.
+- **giong-cli**: on Windows `giong dev`, `giong dev status`, `wait` and `stop` ask the system itself
+  which process runs. They started `tasklist` for each such question, several times in one command,
+  and took no answer for a service that has stopped.
+- **giong-http**: at `Server::max_connections`, a connection that is asked to make room and just
+  then receives a request no longer keeps the server from asking another idle one while it serves
+  that request. With a long answer, an event stream say, new clients waited for its end.
+- **giong**: a worker gives the memory of a burst of tasks back after a quiet second also
+  when the tasks were aborted, by `JoinHandle::abort` or a dropped `TaskGroup`.
+- **giong**: with `Builder::balance_by_cpu_time`, a saturated worker no longer looks idle for a
+  few milliseconds, and gets new connections, when the thread that measures how busy the
+  workers are loses its core in the middle of it, as happens on a crowded machine.
+- **giong**: `bind` on Linux: when the process already holds the port on another IP address, an
+  address of it that another process (of the same user) shares is refused with `AddrInUse`, as
+  the first one is. The two processes were left to split the connections or datagrams.
+- **giong**: `mpsc::bounded` with thousands of senders waiting for room no longer searches
+  the line for each one that gives up or gets its turn, with the channel locked: the work
+  for a crowd of them grew with the square of their number.
+- **giong**: `sync::broadcast::Sender::send` with more than 32 waiting receivers no longer
+  wakes a receiver again that took the value and waits for the next one: with receivers on
+  other threads that came back quickly enough, one send could go on for as long as they did.
+- **giong**: `process`: a child that still runs when its runtime ends no longer leaves its pidfd
+  open in the process.
+- **giong**: `UnixDatagram::recv_from` no longer fails with `GIONG-E0017`, and loses the message,
+  when a sender adds descriptors to it: they are closed, as with `recv`, and the message
+  arrives.
+- **giong**: a lookup of a name with a trailing dot, which is absolute, no longer gets the answer
+  the search list gave the same name without the dot (from the cache or from a lookup under
+  way), nor the other way round.
+- **giong**: lookups given up while they wait for another lookup of the same name no longer
+  leave memory behind until that one ends.
+- **giong**: when the query for one address family fails (`SERVFAIL`, a timeout) and the
+  other one has addresses, they are cached for 30 seconds at most, as when a query goes
+  unanswered. They were kept for their full TTL, up to 5 minutes, hiding the other family.
+- **giong**: a runtime on epoll or kqueue that ends while file operations are still running
+  waits for them for up to a second again, as documented, and frees its memory. With a wake-up
+  from another thread pending, or many operations reporting one by one, it gave up at once and
+  leaked the worker's memory.
+- **giong**: a `task::Scope` whose deadline is more than 584 years away
+  (`with_timeout(Duration::from_secs(1 << 60))`, for "never") no longer cuts and restarts
+  every operation under it in a loop on io_uring.
+- **giong-gateway**: a request that came while an engine stopped, for being idle, was answered with
+  503 (`GIONG-E4412`, "another program listens on its port") where the engine is built on
+  io_uring: the kernel keeps its listener for some milliseconds after the process has exited. A start
+  waits up to a second for the port now.
+- **giong-http**: the flag that queues a woken HTTP/2 stream is cleared with a swap, so that
+  the memory model guarantees that a wake-up from another thread is seen. No lost wake-up
+  was observed there; the same plain store did lose some in `giong::task::Scope`.
+- **giong**: several `IpcListener::accept` at once: a handshake that ends wakes one that still
+  waits. When the one that had looked last was dropped, or two handshakes ended together,
+  the others could wait for good beside a channel ready to be taken. So could the last of
+  several, for the next connection, when 64 handshakes had been under way at once and the
+  others had ended or been dropped since.
+- **giong**: `ipc::connect` that fails because the process is out of descriptors no longer leaves
+  the channel's memory mapped (up to 2 GiB of address space each time).
+- **giong**: two processes that bind the same port at the same moment no longer both get it.
+  On Linux `TcpListener::bind` let both listen when each bound the port before the other
+  listened, and the kernel then gave each a share of the other's connections: a service
+  started twice at once came up twice, and in tests a connection to a listener on port 0 could
+  go to another process that bound that port by its number, so that `accept` waited for ever.
+  One of the two has the port now; the other gets `AddrInUse`, or another port if it asked for
+  port 0.
+- **giong**: the stage that `Handle::memory` tells never comes with figures older than those
+  that led to it. A call at the moment the memory thread published a reading could return
+  `Refuse` with the use and limit of the reading before, at the very first one with
+  `used: 0` ([#1215](https://github.com/giong-run/giong/issues/1215)).
+- **giong-mysql**: a statement of a transaction that is given up (its future dropped, by a
+  timeout say) before it was sent stops the commit too: while it is being prepared, while it
+  waits for its turn at the server's `max_prepared_stmt_count`, or while the client asks the
+  server whether an error ended the transaction. Until now the transaction could be committed
+  without it, but only where the connection had not run that statement before.
+- **giong**: every task that waits in one `oneshot::Sender::closed` is woken when the
+  receiver goes, not only the one that began to wait last.
+- **giong-postgres**, **giong-mysql**, **giong-redis**: a statement that waits for one of the
+  pool's connections no longer fails with `GIONG-E3009`, `GIONG-E3109` or `GIONG-E3209`
+  although connections come back all the time. A task that called `Pool::get`
+  (`Pool::take` in giong-redis) again as soon as it gave its connection back took the same
+  one before the statement had its turn, over and over; now what waited goes first. With a
+  `max_size` of 1, or as many such tasks as connections, the statement waited until its
+  timeout
+  ([#1253](https://github.com/giong-run/Giong/issues/1253)).
+- **giong**: on io_uring, streams that waited long before their data came no longer make the
+  first uploads and datagrams of a worker get their receive buffers one at a time: buffers
+  read and given back long ago were counted as held.
+- **giong**: on io_uring, `recv` and `recv_from` no longer wait for ever when the receive
+  buffers they need were filled, in the same turn of the event loop, with data that no task
+  reads: they move that data out of the pool one turn later and go on.
+- **giong**: sockets closed while they wait for a receive buffer (a timeout, a task aborted)
+  no longer leave an entry and their task's memory behind until a buffer comes back.
+- **giong-postgres**: a statement of a transaction that is given up (its future dropped, by a
+  timeout say) while it is still being prepared stops the commit too, as the documentation of
+  `Transaction` says. Until now the transaction could be committed without it, but only where the
+  connection had not run that statement before. The same goes for one that waits for the answer to
+  `BEGIN`, and for a `query_stream`, `copy_in` or `copy_out` given up before it began.
+- **giong-postgres**: tasks that wait for room on a pool's shared connections are served in
+  the order they came. When one gave up (a timeout), others lost their place, and a wake-up
+  could go to a task that was gone while another went on waiting for room that was there. This
+  queue forms only once 1,024 statements are on every connection.
+- **giong-web**: the page of `GIONG-E1209` and the documentation of `Timeout` no longer say
+  that a query is cancelled when its handler is dropped. The statement still runs on the
+  server, and its connection stays in use.
+- **giong-postgres**: when the reset of a session that came back to a pool failed (it ran into
+  the statement timeout with hundreds of temporary tables to drop, or somebody cancelled it),
+  the statements sent right behind it failed with `ErrorKind::Closed`, but had run all the same,
+  and in the session of the task before: with its `SET ROLE`, its settings and its temporary
+  tables. The server now ends the session at such an error and runs nothing after it, and the
+  reset has 30 s, whatever `Config::statement_timeout` is. Only what stops the reset in its
+  first microseconds does not end the session: the error then says that those statements may
+  have run. After a task that used `SET`, `set_config`, `DO` or `CALL`, its role and settings are
+  reset by a request of their own first, so that it takes two such errors in a row for them to
+  run under those.
+- **giong-postgres**: when the server ends a session with an error while statements are in
+  flight, those sent after the one that got the error fail with the server's reason too
+  (`Error::server_code()` and `Error::db()`), as they did when nothing was in flight, and not
+  only with "the server closed the connection". So do those that could not be sent any more,
+  which failed with "writing to the server failed" when the client had not yet read the reason.
+- **giong-postgres**: a `Transaction` on a connection of a pool that is dropped without a
+  `commit` is rolled back once. The pool sent a second `ROLLBACK` when the connection came
+  back at once, and the server logged "there is no transaction in progress" for it.
+- **giong-postgres**: a statement no longer fails with the error of a preparation of the same
+  statement that the task before gave up, in a session or a transaction that is over (a relation
+  not found with that task's `search_path`, say). In a new transaction, `commit` could succeed
+  after such an error, because the server knew of none.
+- **giong-redis**: `Watch::exec` given up, or timed out, while it still waited for room to be sent
+  (16 MiB of commands were waiting to be written) ends the watch with `UNWATCH`. The keys stayed
+  watched, and a later transaction on that connection did not run if one of them had changed.
+- `giong::sandbox::report()` no longer says that connect filters (`unstable-grants`) are applied on a
+  worker of the epoll driver, which connects with `connect(2)`, nor on new rings when the effect
+  manifest came with a later runtime of the process: the filter is then added.
+- `giong::sandbox::report()` says so when new rings do not have the open filters of a second
+  runtime's `FileAccess::ReadOnly`, because the first one allowed more.
+- **giong**: a `task::Scope` cancelled before its first `run` was polled stays cancelled:
+  that run starts nothing and returns `GIONG-E0025`. The cancel used to be forgotten.
+- **giong**: a `task::Scope` no longer sleeps through a wake-up from another thread. The
+  flag that says "this member is queued already" was cleared with a plain store before the
+  member was polled, so a wake-up at that very moment could find it still set and leave,
+  while the poll read the state from before it. It took a future that waits on lock-free
+  state: for the body of a scope, 34 of 300,000 such wake-ups were lost on x86, now none.
+  `TaskGroup` shares the flag and the fix.
+- **giong**: a `giong::signal` listener is woken even when a storm of another signal had
+  filled the pipe between the signal handler and giong: the delivery was counted, but the
+  listener slept until the same signal came once more.
+- **giong-http**: under gVisor (GKE Sandbox and others), `write_timeout` cut off clients that read
+  slowly but all the time, over HTTPS nearly always and over plain HTTP now and then: gVisor does
+  not say how much a client has taken, and reports room in the socket only once some 2 MB have
+  gone. The server now counts what a waiting write sends each time it looks
+  ([#1242](https://github.com/giong-run/Giong/issues/1242)). The same goes for macOS.
+- **giong**: a panic in the destructor of something captured by work that never started
+  (`Handle::spawn_on`, `spawn_balanced`, `spawn_blocking`, `spawn_compute`) no longer cuts
+  the end of the runtime short, which left the thread unable to start another runtime and
+  other handles waiting, or ended the process.
+- **giong-tls** (`unstable-handoff`): a stream that `TlsStream::detach` gives back because its peer
+  has ended its side can be used again. Receiving from it failed an assertion in debug builds,
+  and with `unstable-grants` it had forgotten where it goes.
+- **giong**: channels, `Semaphore`, `Mutex`, `RwLock`, `Notify`, `Scope`, signal listeners
+  and timers let go of a waker only after their own lock. Under an executor whose waker owns
+  its task, dropping one inside it could deadlock, panic, or leave a timer behind.
+- **giong-http**: a streamed request over HTTP/3 whose server answered before the first piece of
+  its body lost that body: the client reset the stream, `RequestBody::send` failed and the
+  response was cut. An exchange in which the server speaks first failed each time.
+- **giong-http**: the HTTP/3 client reads the response while it writes a body held in memory
+  (`RequestBuilder::body`), as over HTTP/2. With a server that answers while it reads, an echo for
+  one, each waited for the other once the windows were full, until a timeout, and other requests
+  of the connection could wait with them. `send` still returns once the body is out.
+  `send_streaming` returns with the head of the response now, and the last `chunk` waits for the
+  body: a response dropped before its end, also one without a body, cancels what is left of it.
+- **giong-http**: a server that answers an HTTP/3 request whole, and neither reads the rest of its
+  body nor says so, no longer holds that body for good. Each is let go once the server has taken
+  nothing of it for five seconds, or up to a minute while the connection is busy. `send` returns
+  the answer then, not a timeout, and also if the connection is lost before the rest of the body
+  is out. For a streamed body whose response was dropped,
+  `RequestBody::send` fails: it waited for as long as the connection lasted, and a few such bodies
+  took the window from all other requests.
+- **giong-http**: a streamed HTTP/3 request body ends as soon as its response fails or times out,
+  not only when the program drops the `StreamingResponse`.
+- **giong-http**: an HTTP/3 server that stops a streamed request body (`STOP_SENDING`) and says
+  nothing more no longer costs the whole timeout: a request it rejected unprocessed is sent again
+  at once if nothing of the body was taken, and after another error code the client waits five
+  seconds for an answer. A request with its body in memory failed at once after such a code, and
+  the answer, a 413 for one, was thrown away: it waits those five seconds too.
+- **giong-http**: an HTTP/3 client with `ClientBuilder::qpack_table_size` and early data
+  acknowledges the server's QPACK insertions also after the server refused that data. A request
+  given up in it had ended the stream the client says this on, for as long as the connection
+  lasted, or was reported as a later request, which has its stream's number now.
+- **giong-http**: an HTTP/3 server with `Server::qpack_table_size` tells the client's encoder of
+  every request it does not read to its end (reset, answered early, refused), not only of those
+  whose headers are too large or wait too long. The encoder kept what such a request may refer to
+  in the table for as long as the connection lasted.
+- **giong-http**: an HTTP/3 server with `Server::qpack_table_size` lets go of requests that ran
+  into their time limit while their headers waited for the peer's QPACK table. The memory of each
+  one's task was kept until the peer added to the table or the connection ended: 16 more every
+  30 seconds from a client that never does. Off by default, as the setting is.
+- **giong-http**: at `Server::max_connections`, a hand-over that waits for a free place
+  (`Server::handoff_path`, feature `unstable-handoff`) and the accept loop no longer take each
+  other's wake-up: one of the two could wait on although places had come free.
+- **giong-http**: connections handed over on a deploy (`Server::handoff_path`, feature
+  `unstable-handoff`) are spread evenly over the workers of the new process. All of them used to
+  end on one worker after a deploy or two and stay there, whatever the number of workers. Past
+  `Server::max_connections` on that worker, connections went unanswered and the old process
+  waited for its time limit, although the other workers had room.
+- **giong-http**: several tasks that read clones of one `BodyStream`, or share one `BodySender`
+  (events, and a heartbeat between them), are all woken. Only the last one to wait was: another
+  could wait for ever, even after the body ended or the client went away.
+- **giong-http**: a client that speaks HTTP/2 with prior knowledge may connect and send its first
+  bytes later than `Server::park_idle_after` (1 s by default), as a pool that opens connections
+  ahead does. It was answered `505` and closed.
+- **giong-http**: over HTTP/2, a handler that is ready to go on each time it is polled (one that
+  computes in slices with `giong::yield_now` between them) no longer holds up the rest of its
+  connection until it answers: finished answers, frames received, timeouts and the shutdown.
+- **giong-http**: requests of the client that wait for room on an HTTP/2 connection go out as soon
+  as the server's SETTINGS allow more streams than the 100 assumed at first. They waited until one
+  of the first 100 ended, for ever if those were long-lived streams.
+- **giong-http**: over HTTP/2, the end of a streamed response body and its trailers no longer wait
+  for the connection's flow-control window behind the data of other streams. A client that left
+  that window used up got neither, and the finished response was reset after `write_timeout`.
+- **giong-http**: over HTTP/2, a client that goes away while a streamed response has nothing to
+  send (a quiet event stream) is noticed after about twice `Server::write_timeout`, and
+  `BodySender::closed` returns. The connection, its place under `max_connections` and the producer
+  were held until the next piece, for ever if none came.
+- **giong-cli**: a file saved in nested directories made a moment before is built at once. A
+  directory made in one that `giong dev` did not watch yet was found only by the look every 2 s.
+- **giong**: on macOS a read of a named pipe (`fs::read`, `File::read_at`) could wait forever:
+  the system does not report that the last writer has gone, nor what a writer adds in the
+  middle of a long write. The read now also looks on a timer.
+- **giong**: `File::read_at` and `File::write_at` with more than 2 GiB failed with `EINVAL`
+  on macOS; they now transfer part of it, as on Linux.
+- **giong-http**: several tasks may send pieces of one streamed body at once
+  (`BodySender::send`). Before, only the last of those waiting for room was woken, and the
+  others waited for good ([#1153](https://github.com/giong-run/Giong/pull/1153)).
+- **giong-cli**: a project from `giong new` passes the format step of its own CI whatever its
+  name. The templates' import order and line breaks fitted some names only: `giong new api`,
+  the README's example, failed `cargo fmt --check` from its first commit. `giong new` now
+  formats what it writes with the project's own rustfmt.
+- **giong-cli**: a project from `giong new` can be copied or moved with its `target/`. The copy
+  went on embedding the migrations of the project it was copied from and left out its own new
+  ones without a word, and a moved project did not build. A project made before this keeps its
+  old `build.rs`: take the new one from
+  [examples/rest-api](https://github.com/giong-run/Giong/blob/main/examples/rest-api/build.rs).
+- **giong**: receives that wait for a buffer while readers hold the whole pool no longer
+  search the list of those that wait each time they are woken: 800 sockets that wait and are
+  served one buffer at a time take 166 million instructions instead of 608 million.
+- **giong-quic**: a `RecvStream` the peer reset says so each time it is read. The second read
+  returned `None`, the end of a whole stream.
+- **giong-quic**: a client endpoint bound to `[::]` connects to an IPv4 server (Linux and macOS).
+  The answers come from the address mapped into IPv6 (`::ffff:192.0.2.1`), which the client took
+  for a stranger's, so the handshake timed out. An endpoint whose socket cannot send to the
+  server's address (bound to IPv4 with an IPv6 server, or to one IPv6 address with an IPv4
+  server) refuses it at once with `GIONG-E3602`, instead of after the same timeout.
+- **giong-quic**: several tasks may wait in `Endpoint::accept` on the default engine. Only the last of them was woken.
+- **giong-quic**: `TransportConfig::idle_timeout(Duration::ZERO)` is no idle timeout on the
+  default engine, as in RFC 9000. A server with it answered nobody. Nor did one with less than a
+  millisecond, which is a millisecond now.
+- **giong-quic**: `TransportConfig::keep_alive` with an interval too long for the clock
+  (`Duration::MAX`) is no keep-alive. The first packet panicked. An interval of zero is none
+  either: it sent packets without a pause.
+- **giong-quic**: `SendStream::acknowledged` after `reset` waits for the acknowledgement of the
+  reset where the peer had stopped the stream before, on the default engine. It returned the
+  peer's stop as an error.
+- **giong-quic**: `ServerConfig::new` and `ClientConfig::new` (`unstable-rustls`) refuse a rustls
+  configuration that allows only TLS 1.2, with `GIONG-E3601` as documented. It was taken, and
+  the first connection panicked.
+- **giong-quic**: writing to or finishing a `SendStream` that is over says that the stream is
+  closed, not that the connection was lost, on the default engine. The code is still
+  `GIONG-E3603`.
+- **giong-quic**: a connect ends with an error at once where the address token of a Retry packet,
+  which anybody who sees the client's first packet can make, leaves no room for the handshake.
+  On the default engine it hung for good, unless the application had put a time limit on it. A
+  server's token for later connections is not kept if it is that long (more than 512 bytes).
+- **giong-quic**: tasks that wait again and again under a time limit, in turns with one another,
+  leave nothing behind on the default engine. In `Connection::accept_bi`, `accept_uni`,
+  `open_bi`, `flushed` and the like each new try added an entry until the event came or the
+  connection ended.
+- **giong-quic**: tasks that gave up waiting (a time limit around `Connection::open_bi`,
+  `accept_bi`, `Endpoint::accept` and the like) and ended are let go. Each was kept, its memory
+  with it, until what it had waited for came: with a peer that lets no stream be opened, 2,000
+  small tasks held 760 KB more each time.
+- **giong-quic**: what a closed connection still had to send is freed after five seconds at most
+  once nothing holds the connection, on the default engine. It was kept for a time the client
+  chooses: 4.2 MB for 49 seconds, measured with an answer of 4 MiB to a client that closed and
+  had said that its acknowledgements may take 16 seconds.
+- **giong-http**: an HTTP/3 client's connection survives requests whose body the server does not
+  take. An answer that came while the body was still being sent, such as 413, cost a stream of
+  the connection for good: after 100 of them every request to that server ran into its timeout,
+  until the connection was idle for 30 seconds. On the default engine.
+- **giong-quic**: `SendStream::finish` on a stream the peer has stopped, which fails with the
+  peer's code, abandons the stream (RFC 9000, section 3.5), on the default engine. Nothing was
+  sent for it, not even when it was dropped: the peer never got the stream's place back, and
+  `Connection::flushed` never ended.
+- **giong-quic**: `SendStream::acknowledged` returns `Ok` for a stream that was acknowledged
+  before the connection ended, on the default engine. It returned the end of the connection.
+- **giong-quic**: a peer at its limit of open streams hears of each place that comes free, on the
+  default engine. With a limit of eight or more (the default is 100) it was told only once more
+  than an eighth of the places were free, so that one with 88 long-lived streams open could wait
+  for good while 12 places were free.
+- **giong-quic**: `Connection::accept_bi` and `accept_uni` hand over the streams that came before
+  the peer closed the connection or went silent, and only then report its end. A peer that
+  waited until its stream was acknowledged and then closed could have the whole stream lost.
+- **giong-quic**: an endpoint keeps at most 64 send buffers for reuse, on the default engine. It
+  kept as many as its busiest moment had needed (4.6 MB after 1 MiB each to 200 connections).
+- **giong-quic**: a stream the peer has finished and this side drops unread gives its place back
+  at once, on the default engine. The peer heard of it with its next packet, and one that waited
+  for the place with nothing else to send waited for good.
+- **giong-quic**: `SendStream::stopped` and `finish` give the peer's code for a stream that this
+  side reset after the peer had stopped it, on the default engine. Once the reset was
+  acknowledged they said that the stream was closed.
+- **giong-quic**: a `write` that waits for room in the connection's window hears that the peer
+  has stopped its stream, on the default engine. With the window full of other streams' data it
+  waited until some of that was read.
+- **giong-quic**: `SendStream::stopped` on a stream this side has reset ends once the reset is
+  acknowledged, and a write to such a stream fails at once though the connection's window is
+  full, on the default engine. Both waited until the connection ended.
+- **giong-quic**: a server with early data refuses that of a client whose ticket is from before
+  one of its limits (`TransportConfig::windows`, `max_streams`) went down. It took the early
+  data, and the client ended the connection (RFC 9000, section 7.4.1). This happened where two
+  endpoints with different limits come from clones of one `ServerConfig`, or with a session
+  store that outlives the process; with such a store every client goes through one full
+  handshake after this update, too, and gets a new ticket.
+- **giong-redis** (`sentinel`): a pool also sees a failover from before its subscription to
+  `+switch-master` stood, which no event tells of: after its first connection was opened, or while
+  it went from a sentinel that was lost to the next. It asks the sentinel where the primary is once
+  the subscription is confirmed, and follows the answer. If the `config-epoch` says that this
+  sentinel has not heard of the last failover, its answer is not followed, and the pool listens to it
+  only until it finds one that has (sentinels with an ACL have to allow `SENTINEL MASTER` for that).
+  Until now the pool stayed with the old primary, whose writes were lost, until the sentinels had
+  made that one a replica.
+- **giong-redis** (`sentinel`): a connection that a pool opens after a failover asks first the
+  sentinel that told the pool of it. It asked the one that had answered the last connection, which
+  could be another one that had not heard of the failover yet: the pool then went back to the old
+  primary, and stayed there.
+- **giong-redis** (`sentinel`): an event about a primary that the pool already goes to no longer
+  costs it its connections.
+- **giong-redis** (`sentinel`): a sentinel that ends each subscription as soon as it stands is asked
+  again after a pause that grows from 25 ms to 5 s. It was asked in a loop, hundreds of times a
+  second.
+- **giong-redis** (`sentinel`): a pool also follows the failover of a master whose name has a space
+  in it. Until now it took the event for one of another master.
+- **giong**, **giong-http**: a server started after `giong::sandbox::seal`, as a sealed
+  giong-gateway does, now refuses new connections when memory runs out
+  (`Server::min_free_memory`), and its default `max_buffered_request_bytes` goes by the
+  container's memory limit. The sealed sandbox kept it from opening the files that say how
+  much memory is left, so it took connections until the kernel killed it. `seal` now opens
+  them, for reading only, before it seals.
+- **giong**: `/metrics` (`metrics::Registry::with_runtime`) keeps the process families, such
+  as `process_resident_memory_bytes` and `process_open_fds`, after `giong::sandbox::seal`
+  with `FileAccess::None`. The sealed sandbox kept giong from opening the files they are read
+  from: before Linux 7.0 all but `process_max_fds` went missing, on later kernels
+  `process_start_time_seconds`.
+- **giong-mcp**: the `overview` tool keeps the process's figures and limits after such a
+  seal, when the server was started before it, and says so when it was started too late.
+  They were `null`, all of them before Linux 7.0. `workers_from` now comes from the runtime
+  and is right in a sealed process and for a server started from a pinned worker, where it
+  said `set`. `open_fds` no longer counts the descriptor opened to count them.
+- **giong-cli**: where the service binds its port by itself (on Windows, or with a giong older
+  than 1.5), `giong dev` says `ready` for its own service only. Another `giong dev`'s service
+  that was first at the port was taken for it. The port is in use then (`GIONG-E5014`), and so
+  is one that Windows refuses with `os error 10013`.
+
+### Security
+
+- A service whose sandbox allows less than that of the process that started it kept what that
+  process was allowed, on Linux 7.0 or newer, while `giong::sandbox::report()` said `Applied` for
+  its own: with `FileAccess::ReadOnly` under a `FileAccess::ReadWrite` parent, a new io_uring could
+  open files for writing, and it and the workers' own could delete and rename files and create
+  directories. Code that took over such a service could use that, if the service had not called
+  `seal()`. The kernel lets no process replace what it inherited, so giong now adds a filter for
+  every operation its own sandbox does not allow. The workers' rings of a second runtime of one
+  process (`Sandbox::best_effort()`) that allows less than the first had the same fault. What giong's
+  own functions refuse was refused before too, and nothing else was affected. Since 1.6.0.
+- **giong-quic**, **giong-http** (HTTP/3 servers), on the default QUIC engine: a client cannot
+  have the server flood other addresses any more. It needed a connection of its own, or in the
+  third case only a first packet, and a network that lets it forge source addresses (RFC 9000,
+  section 8.1, allows a server to send three times what came from an address that has not
+  answered):
+  - The server sent 2,526 bytes to each address a packet of the client's named as its source, for
+    as little as 33 bytes: 5,000 packets with 5,000 forged sources drew 12.6 MB. It also kept 391
+    bytes of memory for each packet, without a limit, as long as the client acknowledged nothing.
+    A client is now followed to eight addresses in a row from which it does not answer, and to
+    one more each second, and each gets one datagram (1,200 to 1,452 bytes) at first, or three
+    times what came from it.
+  - A packet that only asks for an answer (PATH_CHALLENGE) drew 1,200 bytes for 35, to any number
+    of addresses. The answer now goes only where at least 400 came from.
+  - What a client sent from its own address raised the limit for the one it had forged: 7,400 bytes
+    went to it for 1,200 at the start of a connection, 13,200 for 1,516 later, and more for more.
+    Only what came from an address counts for it now.
+
+  A client that answers, as each one does after a change of its network or port, is followed as
+  before, but never from another machine to a loopback address, where a program of this one
+  listens. One whose packets go out by several addresses in turns is answered at one of them while
+  it changes more often than answers take, and all that it sends is read. Affected: servers since
+  1.3.0.
+- **giong**: `IpcListener`: a client that handed over blocking eventfds, already full, stopped the
+  worker thread that woke it, and every task on it. The listener makes them non-blocking when
+  the channel opens. The flag belongs to the open file, which the client shares, so a client can
+  still clear it later: let only processes you trust connect to the socket.
+- **giong**: a process sealed with `sandbox::Network::None` can no longer send to other Unix
+  datagram sockets of the machine (the system log's, systemd's notifications) by way of
+  `socketpair(2)`: `giong::sandbox::seal` refused new sockets and forgot pairs of them, and
+  `sendto` on a pair of datagram sockets takes any address. Where Landlock knows Unix
+  sockets by path (its ABI 9), it refused that already. With `Network::Connect` a pair is now
+  held to the same families and types as a socket. A pair of streams (`UnixStream::pair`) can
+  still be made. The self-proof tries a pair too.
+- **giong-tls** (`unstable-handoff`): `TlsStream::detach` no longer frees copies of the
+  connection's keys and traffic secrets without zeroing them first: its check wrote them to a
+  buffer it threw away, and the state's own buffer grew after they were in it.
 
 ## [1.6.38] - 2026-12-25
 
@@ -8076,7 +9003,9 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.38...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.40...HEAD
+[1.6.40]: https://github.com/giong-run/Giong/compare/v1.6.39...v1.6.40
+[1.6.39]: https://github.com/giong-run/Giong/compare/v1.6.38...v1.6.39
 [1.6.38]: https://github.com/giong-run/Giong/compare/v1.6.37...v1.6.38
 [1.6.37]: https://github.com/giong-run/Giong/compare/v1.6.36...v1.6.37
 [1.6.36]: https://github.com/giong-run/Giong/compare/v1.6.35...v1.6.36

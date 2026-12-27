@@ -132,7 +132,7 @@ pub(crate) fn tell(workflow: Option<WorkflowId>) {
                 .range((id, 0)..=(id, u64::MAX))
                 .filter_map(|(_, seat)| mark(seat))
                 .collect();
-            wakers.into_iter().for_each(Waker::wake);
+            wakers.into_iter().for_each(crate::wake);
         }
         None => {
             for shard in &WAITING {
@@ -141,7 +141,7 @@ pub(crate) fn tell(workflow: Option<WorkflowId>) {
                     .filter(|seat| hears_all(seat))
                     .filter_map(mark)
                     .collect();
-                wakers.into_iter().for_each(Waker::wake);
+                wakers.into_iter().for_each(crate::wake);
             }
         }
     }

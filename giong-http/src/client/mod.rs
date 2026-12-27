@@ -76,7 +76,8 @@
 //! * HTTP proxies, when given one ([`ClientBuilder::proxy`], or
 //!   [`Proxy::from_env`] for `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`):
 //!   `https` requests go through a `CONNECT` tunnel, so they stay encrypted
-//!   end to end. The environment is not read unless asked.
+//!   end to end. A WebSocket goes through one too, also to a `ws://` URL.
+//!   The environment is not read unless asked.
 //!
 //! Not there yet: streaming request bodies, cookies.
 
@@ -415,7 +416,8 @@ impl ClientBuilder {
     /// The TLS settings for `https` URLs: other certificate authorities, a
     /// client certificate. By default, the machine's certificate
     /// authorities ([`TlsConnector::with_system_roots`]), loaded when the
-    /// first `https` request is made.
+    /// first `https` request is made, or by `giong::sandbox::seal` if a
+    /// client was made before it.
     pub fn tls(mut self, connector: TlsConnector) -> Self {
         self.tls = Some(connector);
         self
@@ -563,6 +565,10 @@ impl ClientBuilder {
 
     /// The client.
     pub fn build(self) -> Client {
+        if self.tls.is_none() {
+            // Loaded when they are needed, which can be after the seal.
+            giong_tls::keep_system_roots();
+        }
         Client {
             shared: Rc::new(Shared {
                 tls: OnceCell::new(),
@@ -587,7 +593,8 @@ pub struct Client {
 
 struct Shared {
     config: ClientBuilder,
-    tls: OnceCell<Result<TlsConnector, Error>>,
+    /// What `https` connections are made with, once it could be loaded.
+    tls: OnceCell<TlsConnector>,
     hosts: RefCell<HashMap<Rc<Route>, pool::Shared>>,
     /// The route of the last request and its pool: a client's requests
     /// mostly go where the last one went, and comparing the route costs a
@@ -664,7 +671,7 @@ impl Drop for H3Opening<'_> {
         drop(origins);
         self.gate.open.set(true);
         for waker in self.gate.waiting.borrow_mut().drain(..) {
-            waker.wake();
+            crate::wake(waker);
         }
     }
 }
@@ -1055,28 +1062,28 @@ impl Client {
     }
 
     fn tls(&self) -> Result<TlsConnector, Error> {
+        if let Some(connector) = self.shared.tls.get() {
+            return Ok(connector.clone());
+        }
         let alpn: &[&[u8]] = if self.shared.config.http2 {
             &[b"h2", b"http/1.1"]
         } else {
             &[b"http/1.1"]
         };
-        self.shared
-            .tls
-            .get_or_init(|| match &self.shared.config.tls {
-                Some(c) => Ok(c.clone().alpn(alpn)),
-                None => TlsConnector::with_system_roots()
-                    .map(|c| c.alpn(alpn))
-                    .map_err(|e| {
-                        Error::io(
-                            ErrorKind::Connect,
-                            "no certificate authorities to check HTTPS servers against; install \
-                             the ca-certificates package, or pass ClientBuilder::tls a connector \
-                             (TlsConnector::with_webpki_roots, from giong-tls's webpki-roots feature)",
-                            e,
-                        )
-                    }),
-            })
-            .clone()
+        let connector = match &self.shared.config.tls {
+            Some(connector) => connector.clone(),
+            // An error is this request's alone: the next one looks again.
+            None => TlsConnector::with_system_roots().map_err(|e| {
+                Error::io(
+                    ErrorKind::Connect,
+                    "no certificate authorities to check HTTPS servers against \
+                     (ClientBuilder::tls can give the client its own)",
+                    e,
+                )
+            })?,
+        };
+        let connector = connector.alpn(alpn);
+        Ok(self.shared.tls.get_or_init(|| connector).clone())
     }
 
     /// Where connections for `url` go: through the proxy, or not.
@@ -1183,7 +1190,9 @@ impl Client {
         // Boxed: opening is rare next to reusing a connection, and its
         // future (DNS, TCP, a proxy tunnel, the TLS handshake) is large, so
         // it would otherwise make every request's future larger to move.
-        let conn = Box::pin(Conn::open(route, tls.as_ref(), config)).await?;
+        // Outside this request's budget: others may wait to share it.
+        let open = Conn::open(route, tls.as_ref(), config, false);
+        let conn = Box::pin(giong::budget::run_outside(open)).await?;
         opening.pool = None;
         drop(opening);
         if conn.is_h2() || prior_knowledge {
@@ -1653,7 +1662,10 @@ impl Client {
             let opening = H3Opening { pool, origin, gate };
             // Boxed for the reason `checkout` boxes `Conn::open`.
             let started = Instant::now();
-            let opened = Box::pin(self.h3_open(quic, origin, port, connect_timeout)).await;
+            // Outside the budget of this request: the endpoint and the
+            // connection serve every task of the worker.
+            let open = self.h3_open(quic, origin, port, connect_timeout);
+            let opened = Box::pin(giong::budget::run_outside(open)).await;
             // With a ticket, a connection opens without a packet from the
             // server (0-RTT). An origin's advertised alternative is used
             // only once the server has answered, within the same connect
