@@ -1,0 +1,17 @@
+[package]
+name = "request-bodies-giong"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong = { path = "../../../.." }
+giong-http = { path = "../../../../giong-http", features = ["client", "tls"] }
+giong-tls = { path = "../../../../giong-tls" }
+giong-web = { path = "../../../../giong-web", features = ["tls"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]
