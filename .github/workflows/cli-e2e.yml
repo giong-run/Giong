@@ -28,7 +28,8 @@ jobs:
       - name: The test again and again, twelve at a time
         shell: bash
         run: |
-          e2e=$(ls -t target/debug/deps/e2e-*.exe target/debug/build/giong-cli/*/out/e2e-*.exe 2>/dev/null | head -1)
+          set +e
+          e2e=$(find target/debug -name 'e2e-*.exe' | head -1)
           echo "$e2e"
           e2e=$(cygpath -w "$(realpath "$e2e")")
           cd giong-cli
@@ -44,8 +45,13 @@ jobs:
           for w in 1 2 3 4 5 6 7 8 9 10 11 12; do one $w & done
           wait
           cd ..
+          tar -czf logs.tgz out
           echo "runs: $(grep -l PIDS out/*.log | wc -l), of $(ls out | wc -l)"
           echo "same: $(grep -h 'same=true' out/*.log | wc -l)"
           grep -h 'same=true' out/*.log | head -50
           grep -h PIDS out/*.log | head -5
           grep -L PIDS out/*.log | head -5 | while read -r f; do echo "== $f"; tail -30 "$f"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.os }}-${{ matrix.n }}
+          path: logs.tgz
