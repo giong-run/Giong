@@ -1200,6 +1200,59 @@ fn a_question_in_the_background_waits_and_the_service_serves() {
     t.wait("left with 0\n");
 }
 
+/// While that build waits, somebody may add a dependency, and with it the line
+/// that has the project built in the sandbox: that dependency's build script is
+/// not run outside it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_waited_for_the_terminal_goes_by_the_line_of_the_sandbox() {
+    let test = "a_build_that_waited_for_the_terminal_goes_by_the_line_of_the_sandbox";
+    if !toolchain(test) || !crate::build_sandbox::sandbox_here(test) {
+        return;
+    }
+    let p = Project::new("term-bg-sandbox");
+    p.git_is("read -r answer </dev/tty; exit 1;;");
+    let mut cmd = p.command("sh", &["-ic"]);
+    cmd.arg(
+        "\"$E2E_GIONG\" dev\n\
+         bg\n\
+         echo 'in the background'\n\
+         until [ -e \"$E2E_GATE/fg\" ]; do sleep 0.05; done\n\
+         fg\n",
+    )
+    .env("E2E_GIONG", GIONG)
+    .env_remove("GIONG_BUILD_SANDBOX")
+    .env_remove("ENV");
+    p.with_its_git(&mut cmd);
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    t.types("\u{1a}");
+    t.wait("in the background\n");
+    let manifest = p.dir.read("Cargo.toml");
+    let depends = |on: &str| {
+        let text = format!("{manifest}\n[dependencies]\n{on}\n");
+        p.dir.write("Cargo.toml", &text);
+    };
+    depends(&format!("secret = {{ git = \"{SECRET}\" }}"));
+    t.wait("again when giong dev is brought back to it (fg)\n");
+    let outside = p.gate.join("outside");
+    p.dir.write(
+        "new/Cargo.toml",
+        "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    p.dir.write("new/src/lib.rs", "");
+    p.dir.write(
+        "new/build.rs",
+        &format!("fn main() {{ let _ = std::fs::write({outside:?}, \"\"); }}\n"),
+    );
+    depends("new = { path = \"new\" }\n[package.metadata.giong]\nbuild-sandbox = true");
+    p.gate.write("fg", "");
+    t.wait("building in the sandbox");
+    t.wait("ready");
+    assert!(!outside.exists());
+    p.runner_answers();
+}
+
 /// Nobody is asked anything for what `--warm` builds ahead: when a build has to
 /// ask, that is the end of it, and giong dev says so. It waited for good, with
 /// the locks that the person's own cargo needs.
