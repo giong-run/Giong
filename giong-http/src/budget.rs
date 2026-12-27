@@ -192,7 +192,9 @@ pub(crate) fn note_refused(limit: u64) {
             return;
         }
         refused.set((0, Some(now)));
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1120 refused {} request(s) on this worker: the requests it \
              receives already hold {limit} bytes, its max_buffered_request_bytes; see \
              docs/errors/E1120.md",

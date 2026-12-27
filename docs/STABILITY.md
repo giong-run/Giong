@@ -16,8 +16,8 @@ giong's `unstable-udp-offload` (all of it, not only what giong-quic uses) and gi
 
 Every published library crate: `giong`, `giong-http` (its `http3` feature too), `giong-web`,
 `giong-tls`, `giong-quic`, `giong-grpc`, `giong-grpc-build`, `giong-proto`, `giong-postgres`,
-`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp` and
-`giong-compat`. `scripts/semver.sh` checks each of them.
+`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp`,
+`giong-mcp-server` and `giong-compat`. `scripts/semver.sh` checks each of them.
 
 - **The Rust API**: every public item that shows in the documentation, with its
   signature, its trait implementations and its auto traits. Whether a type is `Send` or
@@ -141,7 +141,7 @@ run on the epoll driver with the same API.
 
 ## Versions of the crates
 
-The seventeen published crates are released together and carry the same version. A crate that depends on
+The eighteen published crates are released together and carry the same version. A crate that depends on
 another depends on the same minor or newer. New crates (`giong-quic`, `giong-grpc` and the
 others on the roadmap) join at the current version when they are first published.
 

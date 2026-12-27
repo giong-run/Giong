@@ -97,6 +97,20 @@ pub fn parse(answer: &Value) -> Result<Vec<App>, Failure> {
         }
         out.push((workers, routes));
     }
+    // A worker that a handler holds cannot say what it serves: not the same
+    // as a service without routes.
+    let silent = answer["unanswered"].as_array().map_or(0, Vec::len);
+    if out.is_empty() && silent > 0 {
+        return Err(Failure::new(
+            Code::WORKER_BLOCKED,
+            format!(
+                "no worker of the service answered ({silent} asked): a task holds each of them, \
+                 such as a handler that blocks its thread"
+            ),
+            "giong top --once says for how long and where the task was spawned: look for a \
+             blocking call, a lock or a long loop in the handlers",
+        ));
+    }
     Ok(out)
 }
 
@@ -251,6 +265,25 @@ mod tests {
         assert_eq!(sample_path("/files/{*path}"), "/files/path/example");
         assert_eq!(sample_path("/"), "/");
         assert_eq!(sample_path("/health"), "/health");
+    }
+
+    /// `giong routes` said that no app was alive, with exit status 0, while a
+    /// blocking handler held every worker.
+    #[test]
+    fn workers_that_do_not_answer_are_not_a_service_without_routes() {
+        let held = giong_json::json!({"apps": [], "unanswered": [
+            {"worker": 0, "error": "no answer within 2 s"},
+            {"worker": 1, "error": "no answer within 2 s"},
+        ]});
+        let f = parse(&held).unwrap_err();
+        assert_eq!(f.code, Code::WORKER_BLOCKED);
+        assert!(f.what.contains("2 asked"), "{}", f.what);
+        let none = giong_json::json!({"apps": [], "unanswered": []});
+        assert_eq!(parse(&none).unwrap().len(), 0);
+        let one_left = giong_json::json!({
+            "apps": [{"workers": [0], "routes": []}], "unanswered": [{"worker": 1, "error": "no answer within 2 s"}]
+        });
+        assert_eq!(parse(&one_left).unwrap().len(), 1);
     }
 
     #[test]

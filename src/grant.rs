@@ -2106,12 +2106,12 @@ fn log(grant: &Grant, effect: &'static str, target: &str, verdict: Verdict) {
         && j.said
             .insert((grant.rules.label.clone(), format!("{effect} {target}")))
     {
-        eprintln!(
+        crate::error::say(format_args!(
             "{{\"giong\":\"grant-audit\",\"grant\":{},\"effect\":{},\"target\":{}}}",
             json(&grant.rules.label),
             json(effect),
             json(target)
-        );
+        ));
     }
     if j.decisions.len() == JOURNAL_LIMIT {
         j.decisions.pop_front();

@@ -112,9 +112,10 @@ impl<T> Sender<T> {
             self.shared.version.fetch_add(STEP, Ordering::Release);
             std::mem::replace(&mut *slot, value)
         };
-        // Dropped outside the lock: its destructor may use this channel.
-        drop(old);
         self.shared.changed.notify_waiters();
+        // Outside the lock: its destructor may use this channel. After the
+        // wake-ups: it may panic.
+        drop(old);
     }
 
     /// Changes the value in place and wakes the receivers. The value is

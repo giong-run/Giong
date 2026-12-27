@@ -1,6 +1,6 @@
 ---
 name: giong
-description: Write, review and debug Rust services on the giong async runtime and its crates (giong-http, giong-web, giong-grpc, giong-tls, giong-quic, giong-postgres, giong-mysql, giong-redis, giong-json, giong-mcp, giong-gateway), and port Tokio code to giong. Use whenever a Cargo.toml depends on a giong crate or the user asks for giong.
+description: Write, review and debug Rust services on the giong async runtime and its crates (giong-http, giong-web, giong-grpc, giong-tls, giong-quic, giong-postgres, giong-mysql, giong-redis, giong-json, giong-mcp, giong-mcp-server, giong-gateway), and port Tokio code to giong. Use whenever a Cargo.toml depends on a giong crate or the user asks for giong.
 ---
 
 # giong
@@ -90,6 +90,7 @@ Take the first that fits:
 | MySQL, MariaDB | `giong-mysql` | sqlx, mysql_async |
 | Redis | `giong-redis` | redis-rs, fred |
 | Files, timers, names | `giong::fs`, `giong::time`, `giong::net::lookup_host` | `tokio::fs`, `tokio::time` |
+| An MCP server: tools, prompts and data for AI agents | `giong-mcp-server` (`Mcp`, `Tool`, `Call::ask`) | rmcp |
 | One address in front of local models and paid APIs | `giong-gateway`, `giong serve <model>` | LiteLLM |
 | Looking inside a running service | `giong-mcp` | |
 

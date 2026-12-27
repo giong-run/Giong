@@ -3,10 +3,14 @@
 //! from the same `redis-server` as the other tests and killed at its end.
 
 use std::cell::Cell;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use giong::budget::{Budget, Limits};
 use giong_redis::{cmd, Client, Cluster, Config, ErrorKind, Pipeline, Value};
 
 use crate::key;
@@ -818,36 +822,31 @@ fn a_redirection_that_a_script_made_up_leads_nowhere() {
     });
 }
 
-/// A `MOVED` to a node the client does not know, from a node that is gone
-/// before it can say whether it lists it: the command did not run there, so
-/// it goes where the map read next says. Both nodes are made up here, since a
-/// real one does not go away between its two answers when asked to.
-#[test]
-fn a_node_that_goes_away_after_it_redirected_costs_one_more_look_at_the_map() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::sync::Arc;
-
+/// The words of the next command that a made-up node reads, `None` at the end.
+fn command(from: &mut impl BufRead) -> Option<Vec<String>> {
     /// A line such as `*2` or `$5`, without its mark.
     fn number(from: &mut impl BufRead, mark: char) -> Option<usize> {
         let mut line = String::new();
         from.read_line(&mut line).ok()?;
         line.strip_prefix(mark)?.trim_end().parse().ok()
     }
-
-    /// The words of the next command, `None` at the end.
-    fn command(from: &mut impl BufRead) -> Option<Vec<String>> {
-        let mut words = Vec::new();
-        for _ in 0..number(from, '*')? {
-            let len = number(from, '$')?;
-            let mut word = vec![0; len + 2];
-            from.read_exact(&mut word).ok()?;
-            word.truncate(len);
-            words.push(String::from_utf8(word).ok()?);
-        }
-        Some(words)
+    let mut words = Vec::new();
+    for _ in 0..number(from, '*')? {
+        let len = number(from, '$')?;
+        let mut word = vec![0; len + 2];
+        from.read_exact(&mut word).ok()?;
+        word.truncate(len);
+        words.push(String::from_utf8(word).ok()?);
     }
+    Some(words)
+}
 
+/// A `MOVED` to a node the client does not know, from a node that is gone
+/// before it can say whether it lists it: the command did not run there, so
+/// it goes where the map read next says. Both nodes are made up here, since a
+/// real one does not go away between its two answers when asked to.
+#[test]
+fn a_node_that_goes_away_after_it_redirected_costs_one_more_look_at_the_map() {
     let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     let ports = [0, 1].map(|i| listeners[i].local_addr().unwrap().port());
     // How often the first node redirected, and was asked for the map after.
@@ -904,6 +903,79 @@ fn a_node_that_goes_away_after_it_redirected_costs_one_more_look_at_the_map() {
         // From here on it goes there directly.
         let got: String = cluster.get("k").await.unwrap();
         assert_eq!((got.as_str(), redirected.load(SeqCst)), ("moved", 1));
+    });
+}
+
+/// The first connection and the slot map are every task's: neither the reader
+/// of the one nor reading the other again takes a place in the budget of the
+/// tenant that connected and was redirected. Its next task need not wait for
+/// the answer, and what it is up to holds up nobody else's commands.
+#[test]
+fn what_every_task_uses_is_outside_the_budget_of_the_one_that_needs_it_first() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Asked for the map after it redirected, the node says so and answers
+    // once it may.
+    let (asks, asked) = mpsc::channel::<()>();
+    let (may, answer) = mpsc::channel::<()>();
+    let answer = Arc::new(std::sync::Mutex::new(answer));
+    let redirected = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (asks, answer) = (asks.clone(), answer.clone());
+            let redirected = redirected.clone();
+            std::thread::spawn(move || {
+                let mut from = BufReader::new(stream.try_clone().unwrap());
+                while let Some(words) = command(&mut from) {
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let answer = match &words[..] {
+                        ["HELLO", ..] => "%1\r\n$7\r\nversion\r\n$5\r\n8.0.0\r\n".to_owned(),
+                        ["CLUSTER", "SLOTS"] => {
+                            if redirected.load(SeqCst) > 0 {
+                                let _ = asks.send(());
+                                let _ = answer.lock().unwrap().recv();
+                            }
+                            format!(
+                                "*1\r\n*3\r\n:0\r\n:16383\r\n\
+                                 *2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n"
+                            )
+                        }
+                        // To the node itself, which the client knows: the
+                        // command goes there at once, and the map is read in
+                        // the background.
+                        ["GET", _] if redirected.fetch_add(1, SeqCst) == 0 => {
+                            format!("-MOVED 7 127.0.0.1:{port}\r\n")
+                        }
+                        ["GET", _] => "+moved\r\n".to_owned(),
+                        _ => "-ERR not known here\r\n".to_owned(),
+                    };
+                    if stream.write_all(answer.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    giong::block_on(async move {
+        let tenant = Budget::new("tenant", Limits::new().tasks(1));
+        let connect = tenant.spawn(async move { Cluster::connect(&[config(port)]).await });
+        let cluster = Rc::new(connect.await.await.unwrap().unwrap());
+        // The map read by `connect` is not one that was read a moment ago.
+        giong::time::sleep(Duration::from_millis(200)).await;
+        let stats = tenant.stats();
+        assert_eq!((stats.tasks.used, stats.io.used), (0, 0), "{stats:?}");
+        let same = cluster.clone();
+        let got = tenant.spawn(async move { same.get::<String>("k").await });
+        let limit = Duration::from_secs(20);
+        // Sent again to the node before the map is asked for, so that it is
+        // answered although the map is not.
+        let got = giong::time::timeout(limit, got.await).await;
+        assert_eq!(got.expect("no answer").unwrap().unwrap(), "moved");
+        let asked = giong::spawn_blocking(move || asked.recv_timeout(limit)).await;
+        asked.unwrap().expect("the map was not read again");
+        assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
+        may.send(()).unwrap();
     });
 }
 

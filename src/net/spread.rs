@@ -29,6 +29,7 @@ use std::thread::JoinHandle;
 use crate::sys::socket::Socket;
 
 use super::{Accepted, ListenSocket};
+use crate::executor::{store_waker, wake};
 use crate::runtime::lock;
 use crate::sys::{accept_nowait, AcceptEvents, AcceptWake, RawSock};
 
@@ -104,6 +105,7 @@ pub(crate) fn bind<T>(
     let sock = spread.master.try_clone()?;
     let inbox = Arc::new(Inbox::default());
     lock(&inbox.slot).open = true;
+    let mut waiting = Vec::new();
     {
         let mut state = lock(&spread.state);
         if state.dispatcher.is_none() {
@@ -118,14 +120,15 @@ pub(crate) fn bind<T>(
             // The first listener may be waiting in its own accept: it has
             // to look again to see that the thread took over.
             for inbox in &state.inboxes {
-                if let Some(waker) = lock(&inbox.slot).waiter.take() {
-                    waker.wake();
-                }
+                waiting.extend(lock(&inbox.slot).waiter.take());
             }
         }
         state.inboxes.push(inbox.clone());
     }
     drop(spreads);
+    // Without a lock: a waker may be the last to own the listener, which
+    // takes all three when it goes.
+    waiting.into_iter().for_each(wake);
     let member = Member {
         spread,
         inbox,
@@ -168,14 +171,12 @@ impl Member {
         listener: &ListenSocket,
     ) -> Poll<io::Result<Accepted>> {
         {
+            let _old;
             let mut slot = lock(&self.inbox.slot);
             if let Some(sock) = slot.sockets.pop_front() {
                 return Poll::Ready(Ok(Accepted::unknown(sock)));
             }
-            match &slot.waiter {
-                Some(w) if w.will_wake(cx.waker()) => {}
-                _ => slot.waiter = Some(cx.waker().clone()),
-            }
+            _old = store_waker(&mut slot.waiter, cx.waker());
         }
         if !self.first {
             return Poll::Pending;
@@ -274,7 +275,7 @@ impl Spread {
                 let waiter = slot.waiter.take();
                 drop(slot);
                 if let Some(waker) = waiter {
-                    waker.wake();
+                    wake(waker);
                 }
                 return;
             }
@@ -288,11 +289,10 @@ impl Spread {
 impl Drop for Member {
     fn drop(&mut self) {
         let spread = &self.spread;
-        let waiting = {
+        let (_own, waiting) = {
             let mut slot = lock(&self.inbox.slot);
             slot.open = false;
-            slot.waiter = None;
-            std::mem::take(&mut slot.sockets)
+            (slot.waiter.take(), std::mem::take(&mut slot.sockets))
         };
         // The registry first, then the state: the order `join` takes them.
         let mut spreads = lock(&SPREADS);

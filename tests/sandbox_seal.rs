@@ -64,6 +64,7 @@ fn child() {
         "no_layers" => case_no_layers(),
         "read_only_no_network" => case_read_only_no_network(),
         "read_write" => case_read_write(),
+        "outer_filter" => case_outer_filter(),
         "audit" => case_audit(),
         "unsandboxed" => case_unsandboxed(),
         "require" => case_require(),
@@ -123,6 +124,12 @@ fn check_sealed(report: &Report) -> bool {
     } else {
         assert_eq!(proof.state, LayerState::Applied, "{report:?}");
     }
+    let tried = proof.detail.contains("fchmod (an open file's mode)");
+    assert_eq!(
+        tried || ring_door,
+        report.files != FileAccess::ReadWrite,
+        "{report:?}"
+    );
     if expect_complete() {
         assert_ne!(landlock, LayerState::Unavailable, "{report:?}");
     } else if landlock == LayerState::Unavailable {
@@ -164,6 +171,71 @@ fn check_advisories(report: &Report) {
 /// `err` is a refusal by a layer of the sandbox.
 fn refused(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
+
+/// Whether these changes of `file`, which is open, are refused: its mode, its
+/// owner, its times, its extended attributes (access control lists and the
+/// capabilities of a program are such) and its flags by `file_setattr`
+/// (`ioctl` still changes those).
+fn changes_refused(file: &std::fs::File) -> Vec<(&'static str, bool)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let meta = file.metadata().unwrap();
+    let mode = std::fs::Permissions::from_mode(meta.mode() & 0o7777);
+    let fd = file.as_raw_fd();
+    let name = c"user.giong".as_ptr();
+    let value = b"x";
+    // SAFETY: the name is NUL-terminated and `value` has the length passed.
+    let set = unsafe { libc::fsetxattr(fd, name, value.as_ptr().cast(), value.len(), 0) };
+    let set = (set == 0).then_some(()).ok_or_else(last_error);
+    // SAFETY: as above.
+    let removed = unsafe { libc::fremovexattr(fd, name) };
+    let removed = (removed == 0).then_some(()).ok_or_else(last_error);
+    // `file_setattr` (Linux 6.17), whose number is the same on every machine
+    // and which the C library does not have. Without its argument it changes
+    // nothing.
+    let null = std::ptr::null::<libc::c_void>();
+    // SAFETY: the path is NUL-terminated; the kernel refuses the null pointer.
+    let flags = unsafe { libc::syscall(469, fd, c"".as_ptr(), null, 0, libc::AT_EMPTY_PATH) };
+    let flags = (flags == 0).then_some(()).ok_or_else(last_error);
+    [
+        ("fchmod", file.set_permissions(mode)),
+        ("fchown", fchown(file, Some(meta.uid()), Some(meta.gid()))),
+        ("futimens", file.set_modified(meta.modified().unwrap())),
+        ("fsetxattr", set),
+        ("fremovexattr", removed),
+        ("file_setattr", flags),
+    ]
+    .map(|(what, done)| (what, done.is_err_and(|e| refused(&e))))
+    .to_vec()
+}
+
+fn last_error() -> std::io::Error {
+    std::io::Error::last_os_error()
+}
+
+/// A new file in a directory of its own, open for reading and writing.
+fn open_file(name: &str) -> std::fs::File {
+    let dir = std::env::temp_dir().join(format!("giong-seal-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    options.open(dir.join("open.txt")).unwrap()
+}
+
+/// `file`, opened before the seal, can be used after it but not changed for
+/// others.
+fn only_its_contents_change(file: &std::fs::File) {
+    for (what, refused) in changes_refused(file) {
+        assert!(refused, "{what} of an open file");
+    }
+    file.write_all_at(b"written", 0).unwrap();
+    file.set_len(4).unwrap();
+    file.sync_all().unwrap();
+    let mut got = [0; 8];
+    assert_eq!(file.read_at(&mut got, 0).unwrap(), 4);
+    assert_eq!(&got[..4], b"writ");
+    assert_eq!(file.metadata().unwrap().len(), 4);
 }
 
 /// Starting a program fails, from a worker and from a new thread.
@@ -251,6 +323,7 @@ fn case_no_layers() {
 fn case_none() {
     // Empty where no cgroup file system is mounted.
     let cgroup = std::fs::read("/proc/self/cgroup").unwrap();
+    let file = open_file("none");
     giong::Builder::new()
         .sandbox(Sandbox::best_effort())
         .block_on(async {
@@ -280,6 +353,7 @@ fn case_none() {
             assert!(refused(&e), "{e}");
             let e = std::fs::remove_file("/giong-seal-test-missing").unwrap_err();
             assert!(refused(&e), "{e}");
+            only_its_contents_change(&file);
             // What giong-http's memory guard reads opens its way, for each
             // who asks whole from its start (its own tests ask for the
             // cgroups' files), and nothing else does.
@@ -462,6 +536,7 @@ fn case_read_only_no_network() {
         )
         .block_on(async {
             giong::sandbox::before_seal(|| panic!("nothing needs to be read before"));
+            let file = open_file("ro");
             let open = giong::observe::open_fds().map(|n| n + 3);
             let (a, b) = connected_pair().await;
             // Another process's, such as the system's log.
@@ -480,6 +555,7 @@ fn case_read_only_no_network() {
             assert!(refused(&e), "{e}");
             let e = std::fs::remove_file(dir.join("a.txt")).unwrap_err();
             assert!(refused(&e), "{e}");
+            only_its_contents_change(&file);
             // Connections made before the seal work; new ones cannot be made.
             round_trip(&a, &b).await;
             round_trip(&b, &a).await;
@@ -504,6 +580,78 @@ fn case_read_only_no_network() {
         .unwrap();
 }
 
+/// A service whose unit has `SystemCallFilter=~@privileged`: systemd's filter
+/// kills the process at the first such call, also when giong's refuses it.
+fn case_outer_filter() {
+    let privileged = [
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_settimeofday,
+        libc::SYS_clock_settime,
+        libc::SYS_adjtimex,
+        libc::SYS_clock_adjtime,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_reboot,
+        libc::SYS_kexec_load,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_acct,
+        libc::SYS_bpf,
+        libc::SYS_capset,
+        libc::SYS_chroot,
+        libc::SYS_fanotify_init,
+        libc::SYS_fanotify_mark,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_pivot_root,
+        libc::SYS_quotactl,
+        libc::SYS_setdomainname,
+        libc::SYS_sethostname,
+        libc::SYS_setfsuid,
+        libc::SYS_setgroups,
+        libc::SYS_setresuid,
+        libc::SYS_setreuid,
+        libc::SYS_setuid,
+        libc::SYS_vhangup,
+    ];
+    let op = |code: u32, jt, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf: u8::from(jt == 0 && code & 7 == libc::BPF_JMP),
+        k,
+    };
+    // The call's number is the first word of what a filter is given.
+    let mut filter = vec![op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0)];
+    for nr in privileged {
+        filter.push(op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            nr as u32,
+        ));
+        filter.push(op(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_KILL_PROCESS,
+        ));
+    }
+    filter.push(op(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW));
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: prctl with integers, then with a program that outlives the call.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let mode = libc::SECCOMP_MODE_FILTER;
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &prog), 0);
+    }
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort())
+        .block_on(async { check_sealed(&giong::sandbox::seal().await.unwrap()) })
+        .unwrap();
+}
+
 fn case_read_write() {
     let dir = std::env::temp_dir().join(format!("giong-seal-rw-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -513,6 +661,9 @@ fn case_read_write() {
             let report = giong::sandbox::seal().await.unwrap();
             check_sealed(&report);
             exec_is_refused();
+            for (what, refused) in changes_refused(&open_file("rw-open")) {
+                assert!(!refused, "{what} with every file operation allowed");
+            }
             std::fs::write(dir.join("b.txt"), b"yes").unwrap();
             giong::fs::write(dir.join("c.txt"), &b"yes"[..])
                 .await
@@ -539,6 +690,9 @@ fn case_audit() {
             // Nothing is refused.
             assert!(std::fs::read_to_string("/proc/self/status").is_ok());
             assert!(!giong::sandbox::cannot_open_files());
+            for (what, refused) in changes_refused(&open_file("audit")) {
+                assert!(!refused, "{what} in audit mode");
+            }
         })
         .unwrap();
 }
@@ -599,6 +753,11 @@ fn a_best_effort_that_seals_nothing_leaves_files_open() {
 #[test]
 fn sealing_with_no_network_keeps_connections_and_refuses_new_ones() {
     run_case("read_only_no_network", &[]);
+}
+
+#[test]
+fn sealing_under_a_filter_that_kills_privileged_calls() {
+    run_case("outer_filter", &[]);
 }
 
 #[test]
@@ -691,6 +850,7 @@ fn case_manifest() {
             let (ro, rw) = (ro2, rw2);
             // Before the seal, giong's own check follows the manifest.
             let before = giong::fs::read(ro.join("data.txt")).await;
+            let file = open_file("manifest");
             let report = giong::sandbox::seal().await.unwrap();
             assert_eq!(report.files, FileAccess::None, "{report:?}");
             assert!(giong::sandbox::cannot_open_files());
@@ -705,6 +865,7 @@ fn case_manifest() {
                 eprintln!("note: no Landlock domain on this kernel: {report:?}");
                 let e = std::fs::write(rw.join("std.txt"), b"x").unwrap_err();
                 assert!(refused(&e), "{e}");
+                only_its_contents_change(&file);
                 assert_eq!(proof.state, LayerState::Unavailable, "{report:?}");
                 assert!(
                     proof
@@ -741,6 +902,16 @@ fn case_manifest() {
             std::fs::rename(rw.join("std.txt"), rw.join("moved.txt")).unwrap();
             std::fs::remove_file(rw.join("moved.txt")).unwrap();
             std::fs::remove_file(rw.join("giong.txt")).unwrap();
+
+            // Landlock has no rule for modes, owners, times and attributes:
+            // a directory to write in frees them everywhere, as documented.
+            for (what, refused) in changes_refused(&file) {
+                assert!(!refused, "{what} with a directory to write in");
+            }
+            let mode = std::fs::metadata(ro.join("data.txt"))
+                .unwrap()
+                .permissions();
+            std::fs::set_permissions(ro.join("data.txt"), mode).unwrap();
 
             // Outside them: nothing (but /proc/self).
             let e = std::fs::read("/proc/version").unwrap_err();

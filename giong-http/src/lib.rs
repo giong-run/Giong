@@ -91,6 +91,8 @@
 //! with prior knowledge).
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 #[cfg(feature = "acme")]
 pub mod acme;
@@ -141,6 +143,13 @@ pub use request::{Request, Version};
 pub use response::{reason_phrase, Body, FileBody, Response};
 pub use server::{Handler, Server, Transport};
 pub use trailers::Trailers;
+
+/// Wakes a task that waits for a body, or on a connection that others use too.
+/// Its waker may be one that the application wrote, and panic: that costs this
+/// wake-up, not the connection's own task with everyone else on it.
+pub(crate) fn wake(waker: std::task::Waker) {
+    let _ = server::catching(|| waker.wake());
+}
 
 /// The longest timeout kept: a century. A longer one (`Duration::MAX`
 /// and the like) means no timeout, and counts as this so that adding it to

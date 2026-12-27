@@ -69,12 +69,12 @@ use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::driver::Io;
 use crate::error::{raise, Code};
-use crate::executor::{JoinError, JoinHandle};
+use crate::executor::{JoinError, JoinHandle, KeptWaker};
 use crate::kbox::KernelBox;
 use crate::net::{Seat, Seats, UnixListener, UnixStream};
 use crate::op::Op;
@@ -739,7 +739,8 @@ impl Receiver {
         // Registers the probe with this task's waker, then waits for it.
         poll_fn(|cx| match probe.take() {
             Some(p) => {
-                let id = runtime::with_worker(|w| w.add_probe(Box::new(p), cx.waker().clone()));
+                let id =
+                    runtime::with_worker(|w| w.add_probe(Box::new(p), KeptWaker::new(cx.waker())));
                 guard.id = Some(id);
                 Poll::Pending
             }
@@ -1037,7 +1038,7 @@ pub struct IpcListener {
     /// [`MAX_HANDSHAKES`] were under way, and so not for a connection. The
     /// socket may have woken them for one, and counts on none of them until
     /// they do: all of them look again once there is room.
-    no_room: RefCell<Vec<Waker>>,
+    no_room: RefCell<Vec<KeptWaker>>,
 }
 
 /// One `accept` future's place among those that wait.
@@ -1128,7 +1129,7 @@ impl IpcListener {
                 if handshakes.len() >= MAX_HANDSHAKES {
                     let mut no_room = self.no_room.borrow_mut();
                     if !no_room.iter().any(|w| w.will_wake(cx.waker())) {
-                        no_room.push(cx.waker().clone());
+                        no_room.push(KeptWaker::new(cx.waker()));
                     }
                     return Poll::Pending;
                 }
@@ -1136,11 +1137,14 @@ impl IpcListener {
             match incoming.as_mut().poll(cx) {
                 Poll::Ready(Ok(control)) => {
                     let max_capacity = self.max_capacity;
-                    let task = crate::spawn(async move {
+                    let task = async move {
                         crate::time::timeout(HANDSHAKE_TIMEOUT, handshake(control, max_capacity))
                             .await
                             .unwrap_or_else(|_| Err(silent_client()))
-                    });
+                    };
+                    // Any `accept` may return it: not in the budget of the
+                    // task that polls this one.
+                    let task = crate::budget::outside(|| crate::spawn(task));
                     self.handshakes.borrow_mut().push(task);
                     incoming.set(self.inner.accept());
                 }

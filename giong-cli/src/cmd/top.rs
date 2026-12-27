@@ -281,8 +281,9 @@ pub fn findings(overview: &Value) -> Vec<Finding> {
                 .fix(
                     "find the blocking call or long loop in the task named (std::fs, \
                          std::thread::sleep, std::net, a lock, a computation without .await): \
-                         use giong::fs, giong::time::sleep or giong::net instead, move the work \
-                         to a thread of its own, or yield with giong::yield_now().await",
+                         use giong::fs, giong::time::sleep or giong::net instead, run it with \
+                         giong::spawn_blocking (a computation with giong::spawn_compute), or \
+                         yield with giong::yield_now().await",
                 )
             } else {
                 Finding::new(

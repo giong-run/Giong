@@ -103,6 +103,8 @@
 //!   the `101` like any other response.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 #[cfg(feature = "serde")]
 mod de;

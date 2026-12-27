@@ -902,7 +902,9 @@ impl<S: Parkable> Parking<S> {
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     fn wake_shutdown_waiter(&self) {
         if let Some(waker) = self.shutdown_waiter.take() {
-            waker.wake();
+            // The program's own, maybe: a panic of it must not end the
+            // hand-over, which calls this.
+            crate::wake(waker);
         }
     }
 
@@ -1190,7 +1192,9 @@ async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> Result<(), ()> {
         Err(e) => {
             parking.handoff_failed.set(true);
             handoff::note_failure(&e);
-            eprintln!(
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
                 "giong-http: connections not handed over to {}: {e}; the rest close as at any \
                  shutdown",
                 cfg.path.display()

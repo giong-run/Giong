@@ -763,13 +763,14 @@ impl Builder {
     }
 }
 
-/// Why a sealed gateway cannot reach `url`, if it cannot: a host name
+/// Why a sealed gateway does not take `url`, if it does not: a host name
 /// needs `/etc/hosts` or `/etc/resolv.conf`, and `https://` the system's
-/// root certificates, files a sealed process does not open.
+/// root certificates, files the seal closes. (A process that seals itself
+/// can have both: `giong::sandbox::seal` reads them first.)
 fn unsealable(url: &str) -> Option<&'static str> {
     let Some(rest) = url.strip_prefix("http://") else {
         return url.starts_with("https://").then_some(
-            "uses https://, and a sealed gateway reads no root certificates: \
+            "uses https://, and a sealed gateway takes engines over http:// only: \
              reach the engine over http:// on a private address, or leave seal off",
         );
     };

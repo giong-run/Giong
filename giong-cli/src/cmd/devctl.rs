@@ -23,13 +23,17 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use super::dev::{is_process, is_runner, is_service, listen_by_flag, pick_binary, unix_ms};
+use super::dev::{
+    anothers_runner, is_process, is_runner, is_service, listen_by_flag, pick_binary, runs_here,
+    unix_ms,
+};
+use super::echo::Echo;
 use crate::args::Args;
 use crate::code::Code;
 use crate::procs;
 use crate::project::Project;
 use crate::report::{Failure, Finding, Report, Severity};
-use crate::service::served_above;
+use crate::service::{served_above, DevState, Endpoint, Service};
 use crate::state;
 
 /// Set in the environment of a runner that `--background` started.
@@ -183,7 +187,7 @@ pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
     let state = read_state(&root).unwrap_or(Value::Null);
     // A runner of an older giong does not know the request, nor the field, and
     // one with `--once` leaves it out.
-    is_runner(state["pid"].as_u64(), &state["pid_started"])
+    runs_here(&root, &state)
         && state.get("restart_taken_at").is_some()
         && (!only_failed || may_miss_a_database(&state))
         && state::create(&state::dir(&root).join(super::dev::RESTART_FILE)).is_ok()
@@ -196,8 +200,7 @@ pub fn ask_let_go(root: &Path) -> Option<LetGo> {
     let root = served_above(root)?;
     let state = read_state(&root)?;
     // As for [`ask_restart`]: a runner that knows the one request knows both.
-    let takes = is_runner(state["pid"].as_u64(), &state["pid_started"])
-        && state.get("restart_taken_at").is_some();
+    let takes = runs_here(&root, &state) && state.get("restart_taken_at").is_some();
     let request = state::dir(&root).join(super::dev::LET_GO_FILE);
     let asked =
         takes && state::replace(&request, std::process::id().to_string().as_bytes()).is_ok();
@@ -310,6 +313,51 @@ pub(crate) fn let_the_log_arrive(root: &Path) {
     }
 }
 
+/// How long `giong dev status` waits for the service's giong-mcp: it answers
+/// within a millisecond or two, from a thread that no handler can hold.
+const ASK_SERVICE: Duration = Duration::from_millis(500);
+
+/// The workers of the service of `root` that a task holds right now, as one
+/// finding. Such a service looks well in everything giong dev knows of it: it
+/// runs, its build is good, and a request gets no answer and no log line.
+fn stuck_workers(root: &Path) -> Option<Finding> {
+    held_in(&overview_of(root, ASK_SERVICE)?)
+}
+
+/// What the giong-mcp of the service of `root` says of it, when it says it
+/// within `limit`.
+fn overview_of(root: &Path, limit: Duration) -> Option<Value> {
+    let state = DevState::read(root)?;
+    let service = Service {
+        endpoint: Endpoint::Unix(state.mcp_socket?),
+        token: state.mcp_token,
+        found_in: ".giong/dev.json".into(),
+    };
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = answer.send(service.call("overview", json!({})));
+    });
+    answered.recv_timeout(limit).ok()?.ok()
+}
+
+fn held_in(overview: &Value) -> Option<Finding> {
+    let mut stuck = super::top::findings(overview)
+        .into_iter()
+        .filter(|f| f.code == Code::WORKER_BLOCKED);
+    let mut first = stuck.next()?;
+    let more = stuck.count();
+    if more > 0 {
+        first.title = format!("{} workers are stuck, each in one task", more + 1);
+    }
+    first.fix = format!(
+        "giong check names the blocking calls it knows, by file and line. Else {}",
+        first.fix
+    );
+    // It may end by itself: the service runs, and status says so.
+    first.severity = Severity::Warning;
+    Some(first)
+}
+
 /// How long the runner gets to write what became of a service that ended.
 /// It looks every 250 ms ([`crate::watch::POLL`]), and reads the last output
 /// first.
@@ -327,6 +375,11 @@ fn state_and_processes(root: &Path) -> (Value, bool, Option<u64>) {
     let until = Instant::now() + END_WRITTEN;
     loop {
         let state = read_state(root).unwrap_or(Value::Null);
+        if anothers_runner(root, &state).is_some() {
+            // Of another user's service the system may say nothing.
+            let service = state["service_pid"].as_u64();
+            return (state, true, service);
+        }
         let runner = state["pid"].as_u64();
         let running = is_runner(runner, &state["pid_started"]);
         let named = state["service_pid"].as_u64().filter(|_| running);
@@ -478,7 +531,7 @@ fn unsafe_entry(e: &procs::Entry) -> Finding {
             e.name, e.engine
         ),
     )
-    .detail("giong only runs docker or podman, on a plain container name")
+    .detail("giong only runs docker or podman, on a container that giong db up named")
     .fix("remove the entry from .giong/processes.json (giong db up writes valid ones)")
 }
 
@@ -552,15 +605,16 @@ fn status_lines(p: &Value) -> Vec<String> {
                 None => "runs, but nothing serves".to_string(),
             },
         };
+        let restarts = p["restarts"].as_u64().unwrap_or(0);
         out.push(format!(
-            "giong dev {how} (pid {}{}, {} restarts) in {root}",
+            "giong dev {how} (pid {}{}, {restarts} restart{}) in {root}",
             p["pid"],
             if p["background"] == true {
                 ", in the background"
             } else {
                 ""
             },
-            p["restarts"].as_u64().unwrap_or(0),
+            if restarts == 1 { "" } else { "s" },
         ));
         for e in p["recent_errors"].as_array().into_iter().flatten() {
             // The panic that stopped the service is the finding below, with
@@ -684,6 +738,11 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
     for f in findings {
         report.push(f);
     }
+    if p["service_pid"].is_u64() {
+        if let Some(f) = stuck_workers(&root) {
+            report.push(f);
+        }
+    }
     if let Value::Object(fields) = p {
         for (k, v) in fields {
             report.data(&k, v);
@@ -721,7 +780,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
     };
     let started = Instant::now();
     let state = read_state(&root).unwrap_or(Value::Null);
-    if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+    if !runs_here(&root, &state) {
         return Err(not_running(format!(
             "giong dev does not run in {}, so there is no build to wait for",
             root.display()
@@ -745,7 +804,7 @@ pub fn wait(args: &Args) -> Result<Report, Failure> {
     })?;
     let (p, findings) = loop {
         let state = read_state(&root).unwrap_or(Value::Null);
-        if !is_runner(state["pid"].as_u64(), &state["pid_started"]) {
+        if !runs_here(&root, &state) {
             return Err(not_running(format!(
                 "giong dev stopped in {} before the build of the files served",
                 root.display()
@@ -901,15 +960,27 @@ fn follow(root: &Path, path: &Path, n: usize, json: bool) -> Result<Report, Fail
     // system call cannot keep up with a service that prints a lot.
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut shown = 0usize;
+    // For people, a backtrace is cut as `giong dev logs` cuts it.
+    let mut echo = Echo::new(root, Path::new(""));
+    let first = if json {
+        Vec::new()
+    } else {
+        last_shown(&all, n, &mut echo)
+    };
+    if out.write_all(&first).is_err() {
+        return Ok(Report::new("dev").quiet());
+    }
     let mut emit = |out: &mut std::io::BufWriter<std::io::StdoutLock>, line: &str| -> bool {
         shown += 1;
         if json {
             writeln!(out, "{}", json!({"event": "line", "line": line})).is_ok()
         } else {
-            writeln!(out, "{line}").is_ok()
+            out.write_all(&echo.line(format!("{line}\n").as_bytes()))
+                .is_ok()
         }
     };
-    for line in &all[all.len().saturating_sub(n)..] {
+    let raw = if json { n } else { 0 };
+    for line in &all[all.len().saturating_sub(raw)..] {
         if !emit(&mut out, line) {
             return Ok(Report::new("dev").quiet());
         }
@@ -964,6 +1035,7 @@ fn follow(root: &Path, path: &Path, n: usize, json: bool) -> Result<Report, Fail
                         return Ok(Report::new("dev").quiet());
                     }
                 }
+                let _ = out.write_all(&echo.rest());
                 let _ = out.flush();
                 break;
             }
@@ -976,6 +1048,19 @@ fn follow(root: &Path, path: &Path, n: usize, json: bool) -> Result<Report, Fail
     report.data("log", json!(path.display().to_string()));
     report.data("followed", json!(shown));
     Ok(report)
+}
+
+/// The last `n` lines of `log` as a person sees them, counted after its
+/// backtraces are cut: the last 50 as they were written can all be frames of
+/// one, without the panic's message.
+fn last_shown(log: &[&str], n: usize, echo: &mut Echo) -> Vec<u8> {
+    let mut text = Vec::new();
+    for line in log {
+        text.extend(echo.line(format!("{line}\n").as_bytes()));
+    }
+    let lines = text.split_inclusive(|b| *b == b'\n');
+    let skip = lines.clone().count().saturating_sub(n);
+    lines.skip(skip).flatten().copied().collect()
 }
 
 /// Whether the log at `path` is no longer the file `file` reads: it moved
@@ -1033,7 +1118,7 @@ pub fn stop(args: &Args) -> Result<Report, Failure> {
     for root in &roots {
         stop_project(root, &mut report, &mut stopped);
     }
-    if stopped.is_empty() {
+    if stopped.is_empty() && report.ok() {
         report.line(if args.has("all") {
             "Nothing to stop: no giong dev runs on this machine.".to_string()
         } else {
@@ -1050,6 +1135,22 @@ pub fn stop(args: &Args) -> Result<Report, Failure> {
 fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let state_dir = root.join(".giong");
     let state = read_state(root).unwrap_or(Value::Null);
+    if let Some(pid) = anothers_runner(root, &state) {
+        // Its database containers are in use too.
+        report.push(
+            Finding::new(
+                Code::DEV_RUNNING,
+                Severity::Error,
+                format!(
+                    "the giong dev that runs in {} is another user's (pid {pid}): it was not \
+                     stopped",
+                    root.display()
+                ),
+            )
+            .fix("whoever started it stops it, with giong dev stop in that project"),
+        );
+        return;
+    }
     let pid = state["pid"].as_u64();
     let started = &state["pid_started"];
     let runs = |pid: u64| is_runner(Some(pid), started);
@@ -1303,7 +1404,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     state::ensure(&root).map_err(cannot)?;
     let log = state::create(&log_path).map_err(cannot)?;
     let err = log.try_clone().map_err(cannot)?;
-    let exe = std::env::current_exe().map_err(|e| {
+    let exe = crate::project::this_giong().map_err(|e| {
         Failure::new(
             Code::USAGE,
             format!("giong cannot find itself: {e}"),
@@ -1391,6 +1492,14 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                         .detail(v["detail"].as_str().unwrap_or(""))
                         .fix(v["fix"].as_str().unwrap_or("")),
                     );
+                }
+                // The first build of a project takes a minute or more, and
+                // nothing else says that anything happens.
+                Some("build" | "building") if !args.json() => {
+                    // Not eprintln, which panics when the reader has left
+                    // (`2>&1 | head -1`).
+                    let message = v["message"].as_str().unwrap_or("building");
+                    let _ = writeln!(std::io::stderr(), "giong dev: {message}");
                 }
                 // Another port than the project's files name.
                 Some("note") if v["wanted"].is_string() => {
@@ -1709,15 +1818,7 @@ fn netstat_listeners(text: &str, port: u16) -> Vec<u32> {
 fn linux_port_owner(port: u16) -> Option<(u32, String)> {
     let pid = *linux_listeners(port).first()?;
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let mut text = String::from_utf8_lossy(&cmdline)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.chars().count() > 100 {
-        text = text.chars().take(100).collect::<String>() + "...";
-    }
-    Some((pid, text))
+    Some((pid, command_line(&cmdline)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1760,6 +1861,22 @@ fn linux_listeners(port: u16) -> Vec<u32> {
         .collect();
     crate::order::sort(&mut pids);
     pids
+}
+
+/// `/proc/PID/cmdline` as a part of a sentence: the words of the command, cut
+/// after 100 characters. A script given on the command line has lines of its
+/// own, and no control character of another program reaches the terminal.
+#[cfg(target_os = "linux")]
+fn command_line(cmdline: &[u8]) -> String {
+    let text = String::from_utf8_lossy(cmdline)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.chars().count() > 100 {
+        return text.chars().take(100).collect::<String>() + "...";
+    }
+    text
 }
 
 /// The project whose `giong dev`, or its service, is process `pid`.
@@ -2222,6 +2339,79 @@ mod tests {
         assert!(netstat_listeners(text, 1).is_empty());
     }
 
+    /// Everything giong dev knows of a service whose handler blocks looks
+    /// well: only the service's giong-mcp can tell.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_held_by_a_task_is_found() {
+        let root = std::env::temp_dir().join(format!("giong-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".giong")).unwrap();
+        let socket = root.join(".giong/mcp.sock");
+        // Nothing listens there, as after a service that was killed.
+        fs::write(
+            root.join(".giong/dev.json"),
+            json!({"mcp_socket": socket.to_str().unwrap()}).to_string(),
+        )
+        .unwrap();
+        assert!(stuck_workers(&root).is_none());
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let held = "worker 0 has been inside one poll of the task spawned at src/main.rs:9:5 for \
+                    2.1 s: that task blocks the thread";
+        let overviews = [json!([]), json!(["memory is low"]), json!([held, held])];
+        let service = crate::service::fake(
+            listener,
+            overviews.map(|warnings| json!({ "warnings": warnings })),
+        );
+        // With a limit that only a hang reaches.
+        let ask = || {
+            let said = overview_of(&root, Duration::from_secs(60));
+            held_in(&said.expect("the service answers"))
+        };
+        assert!(ask().is_none(), "nothing is held");
+        assert!(ask().is_none(), "another warning");
+        let f = ask().expect("both workers are held");
+        assert_eq!(service.join().unwrap(), ["overview"; 3]);
+        assert_eq!(f.code, Code::WORKER_BLOCKED);
+        // The service runs: the exit status of `giong dev status` stays 0.
+        assert_eq!(f.severity, Severity::Warning);
+        assert_eq!(f.title, "2 workers are stuck, each in one task");
+        assert!(f.detail.contains("src/main.rs:9:5"), "{}", f.detail);
+        assert!(f.fix.starts_with("giong check names"), "{}", f.fix);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `giong dev logs --follow` after a panic began with 50 lines of frames,
+    /// and the message was not among them.
+    #[test]
+    fn following_the_log_begins_with_lines_that_say_something() {
+        let mut log = vec![
+            "old",
+            "thread 'giong-0' panicked at src/lib.rs:4:5:",
+            "boom",
+        ];
+        log.push("stack backtrace:");
+        log.extend(["  7: giong_web::next::run"; 60]);
+        let mut echo = Echo::new(Path::new("/p"), Path::new(""));
+        // The service is still writing the backtrace.
+        let first = last_shown(&log, 2, &mut echo);
+        assert_eq!(
+            String::from_utf8(first).unwrap(),
+            "thread 'giong-0' panicked at src/lib.rs:4:5:\nboom\n"
+        );
+        let note = "note: Some details are omitted, run with ...";
+        log.extend([note, "after"]);
+        let mut echo = Echo::new(Path::new("/p"), Path::new(""));
+        let first = String::from_utf8(last_shown(&log, 3, &mut echo)).unwrap();
+        assert!(
+            first.starts_with("boom\nstack backtrace (60 frames"),
+            "{first}"
+        );
+        assert!(first.ends_with(":\nafter\n"), "{first}");
+        assert!(last_shown(&log, 0, &mut echo).is_empty());
+    }
+
     #[test]
     fn the_owner_of_a_port_is_found() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2232,5 +2422,19 @@ mod tests {
         }
         let (pid, _) = port_owner(port).expect("this process listens");
         assert_eq!(pid, std::process::id());
+    }
+
+    /// `python3 -c` with a script of several lines, and a command that would
+    /// clear the terminal it is shown on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_that_holds_a_port_is_told_on_one_line() {
+        assert_eq!(
+            command_line(b"python3\0-c\0\nimport socket\ns = 1\0"),
+            "python3 -c import socket s = 1"
+        );
+        assert_eq!(command_line(b"x\0\x1b[2Jy\0"), "x [2Jy");
+        assert_eq!(command_line(&[b'a'; 300]).len(), 103);
+        assert_eq!(command_line(b""), "");
     }
 }

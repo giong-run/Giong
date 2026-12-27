@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use giong::time::{sleep, timeout};
-use giong_postgres::{Client, Config, ErrorKind, Pool};
+use giong_postgres::{Client, ErrorKind, Pool};
 
 use crate::run;
 use crate::server::Server;
@@ -615,11 +615,11 @@ fn a_cancelled_copy_fails_with_the_cancel() {
 #[test]
 fn a_long_copy_is_bounded_by_the_statement_timeout() {
     run(|s| async move {
-        let config: Config = s
-            .local()
-            .statement_timeout(Some(Duration::from_millis(300)));
+        // Made without the short timeout: on a slow disk the table alone can
+        // take longer than that (issue #1262).
+        table(&connect(s).await, "copy_timeout", "id int").await;
+        let config = s.local().statement_timeout(Some(Duration::from_secs(1)));
         let mut client = Client::connect(&config).await.unwrap();
-        table(&client, "copy_timeout", "id int").await;
         let mut copy = client
             .copy_in("COPY copy_timeout FROM STDIN")
             .await

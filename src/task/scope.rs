@@ -13,6 +13,7 @@ use super::deadline::{after, poll_timer};
 use super::ready::{MemberWaker, Ready};
 use super::Cancelled;
 use crate::error::{Code, Error};
+use crate::executor::store_waker;
 use crate::slab::Slab;
 use crate::time::{sleep_until, Sleep};
 
@@ -361,7 +362,7 @@ impl<T> Slot<T> {
         self.done.set(true);
         let waker = self.waker.borrow_mut().take();
         if let Some(waker) = waker {
-            waker.wake();
+            crate::executor::wake(waker);
         }
     }
 }
@@ -392,11 +393,9 @@ impl<T> Future for ScopeHandle<T> {
             !self.slot.done.get(),
             "ScopeHandle polled after it returned its value"
         );
-        let mut waker = self.slot.waker.borrow_mut();
-        match &*waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => *waker = Some(cx.waker().clone()),
-        }
+        let old = store_waker(&mut self.slot.waker.borrow_mut(), cx.waker());
+        // After the borrow.
+        drop(old);
         Poll::Pending
     }
 }
@@ -459,13 +458,15 @@ where
     type Output = Result<T, E>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T, E>> {
-        let scope = self.scope;
-        if !self.started {
+        // No field is read through `self` here: that would borrow the whole
+        // `Run`, and with it a body that may hold a borrow of itself.
+        // SAFETY: `body` is not touched, and the other fields are not pinned.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        let scope = this.scope;
+        if !this.started {
             if scope.running.replace(true) {
                 already_running();
             }
-            // SAFETY: only unpinned fields are written.
-            let this = unsafe { self.as_mut().get_unchecked_mut() };
             this.started = true;
             // The body has not been polled yet.
             this.body_solo = true;
@@ -570,9 +571,14 @@ where
                 return Poll::Ready(output.ok_or_else(|| E::from(Cancelled::requested())));
             }
         }
-        if self.body.is_none() && scope.children.borrow().len() == 0 {
-            // SAFETY: `output` is not pinned.
-            let output = unsafe { self.as_mut().get_unchecked_mut() }.output.take();
+        // SAFETY: `body` is not moved; `output` and `timer` are not pinned.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        // This looks only at whether there is a body: `is_none`, which clippy
+        // would have here, borrows it (see above).
+        #[allow(clippy::redundant_pattern_matching)]
+        let ended = matches!(this.body, None);
+        if ended && scope.children.borrow().len() == 0 {
+            let output = this.output.take();
             self.as_mut().finish();
             if let Some(output) = output {
                 return Poll::Ready(Ok(output));
@@ -581,8 +587,6 @@ where
             panic!("Scope::run polled after it returned");
         }
         if let Some(at) = scope.deadline {
-            // SAFETY: `timer` is not pinned.
-            let this = unsafe { self.as_mut().get_unchecked_mut() };
             let timer = this.timer.get_or_insert_with(|| sleep_until(at));
             if poll_timer(timer, &mut this.armed, cx).is_ready() {
                 self.as_mut().finish();

@@ -298,7 +298,9 @@ fn report_cut(bytes: u64) {
             (limit > 0).then(|| limit.saturating_sub(m.used) as f64 * 100.0 / limit as f64)
         })
         .unwrap_or(0.0);
-    eprintln!(
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
         "giong-http: {} closed a connection holding {bytes} bytes of request data, to stay \
          under the memory limit ({left:.1}% left); see docs/errors/E0083.md",
         giong::error::Code::MemoryLimitCut,

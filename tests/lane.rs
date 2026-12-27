@@ -367,7 +367,16 @@ impl Drop for PanicsWhenDropped {
     }
 }
 
-/// Leaves the panics of [`PanicsWhenDropped`] unprinted, and passes every
+/// A value whose destructor panics with one whose destructor panics too.
+struct PanicsTwice;
+
+impl Drop for PanicsTwice {
+    fn drop(&mut self) {
+        std::panic::panic_any(PanicsWhenDropped);
+    }
+}
+
+/// Leaves the panics of these two unprinted, and passes every
 /// other panic to the hook that was there before. Printed, each one wrote
 /// a symbolized backtrace (CI sets `RUST_BACKTRACE`), one thread at a time:
 /// about 0.6 s each under ThreadSanitizer on macOS, and the eight of
@@ -383,7 +392,7 @@ fn quiet_expected_panics() {
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied());
-            if message != Some(EXPECTED_PANIC) {
+            if message != Some(EXPECTED_PANIC) && !payload.is::<PanicsWhenDropped>() {
                 before(info);
             }
         }));
@@ -396,6 +405,19 @@ fn a_panic_after_the_closure_does_not_cost_the_lane_a_thread() {
     // thread, outside the closure's own catch. A thread that unwound there
     // stayed counted as busy: with a limit of two threads, two such values
     // left a lane that never ran a closure again.
+    drop_on_the_lanes(|| PanicsWhenDropped);
+}
+
+#[test]
+fn a_panic_that_carries_another_does_not_cost_the_lane_a_thread() {
+    // As above: what the panic of such a value carries was dropped outside
+    // any catch.
+    drop_on_the_lanes(|| PanicsTwice);
+}
+
+/// Has four values of each lane dropped on its two threads, and then a
+/// closure run.
+fn drop_on_the_lanes<T: Send + 'static>(value: fn() -> T) {
     quiet_expected_panics();
     giong::Builder::new()
         .workers(1)
@@ -411,7 +433,7 @@ fn a_panic_after_the_closure_does_not_cost_the_lane_a_thread() {
                     while !go.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    PanicsWhenDropped
+                    value()
                 }
             };
             for _ in 0..4 {

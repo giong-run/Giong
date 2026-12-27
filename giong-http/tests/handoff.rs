@@ -13,9 +13,12 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use giong::budget::{Budget, Limits};
 use giong_http::{Request, Response, Server};
 use giong_tls::{Certificates, TlsAcceptor};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -24,6 +27,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 const PARK: Duration = Duration::from_millis(50);
 /// How long `/slow` takes: longer than the default `shutdown_linger`.
 const SLOW: Duration = Duration::from_millis(300);
+/// Whether `/held` is answered now, in the one test that asks for it.
+static LET_GO: AtomicBool = AtomicBool::new(false);
 
 fn server(path: &Path) -> Server {
     Server::new()
@@ -46,9 +51,19 @@ async fn answer(req: Request) -> Response {
     if req.path() == "/slow" {
         giong::time::sleep(SLOW).await;
     }
+    if req.path() == "/held" {
+        while !LET_GO.load(Ordering::Relaxed) {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
     if req.path() == "/worker" {
         let (pid, worker) = (std::process::id(), giong::worker_id());
         return Response::new(200).body(format!("pid {pid} worker {worker}"));
+    }
+    if req.path() == "/budget" {
+        let budget = giong::budget::current();
+        let name = budget.as_ref().map_or("none", |b| b.name());
+        return Response::new(200).body(format!("{} {name}", giong::worker_id()));
     }
     Response::new(200).body(format!("pid {}", std::process::id()))
 }
@@ -88,6 +103,14 @@ fn child_generation() {
                     server = server.max_connections(max);
                 }
                 let serving = dir.join(format!("serving-{}-{worker}", std::process::id()));
+                if std::env::var_os("GIONG_HANDOFF_TEST_BUDGETS").is_some() {
+                    let budget = Budget::new(budget_of(worker), Limits::new());
+                    // Its connections stay in the task they are taken up in:
+                    // one that parked is served by its accept loop.
+                    let server = server.park_idle_after(Duration::from_secs(30));
+                    let serve = budget.enter(server.serve(listener, answer));
+                    return tell_once_polled(serve, &serving).await;
+                }
                 if tls {
                     let serve = server.serve_tls(listener, acceptor(&dir), answer);
                     tell_once_polled(serve, &serving).await;
@@ -97,6 +120,11 @@ fn child_generation() {
             }
         })
         .unwrap();
+}
+
+/// The budget a worker of the new generation serves in.
+fn budget_of(worker: usize) -> String {
+    format!("the budget of worker {worker}")
 }
 
 /// Runs `serve`, and makes the file `serving` once it has been polled: this
@@ -155,8 +183,8 @@ fn start_child_with(s: &Setup, tls: bool, workers: usize) -> Child {
     start_child_for(s, tls, workers, None)
 }
 
-/// As [`start_child_with`], each worker with this limit of connections.
-fn start_child_for(s: &Setup, tls: bool, workers: usize, max: Option<usize>) -> Child {
+/// As [`start_child_with`], with this variable set too.
+fn start_child_for(s: &Setup, tls: bool, workers: usize, set: Option<(&str, &str)>) -> Child {
     let sock = s.dir.join("handoff.sock");
     let before = inode(&sock);
     // SAFETY: plain system call on a descriptor this process owns.
@@ -172,9 +200,7 @@ fn start_child_for(s: &Setup, tls: bool, workers: usize, max: Option<usize>) -> 
     if tls {
         cmd.env("GIONG_HANDOFF_TEST_TLS", "1");
     }
-    if let Some(max) = max {
-        cmd.env("GIONG_HANDOFF_TEST_MAX", max.to_string());
-    }
+    cmd.envs(set);
     // SAFETY: dup2 is async-signal-safe.
     unsafe {
         cmd.pre_exec(move || {
@@ -445,6 +471,71 @@ fn a_request_answered_for_longer_than_the_linger_finishes_and_its_connection_mov
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
+/// The program polls `Server::serve`, with a waker that may be its own and
+/// panic. The hand-over wakes it once it has sent what was parked. It ended
+/// with that panic: a connection whose request was still being answered then
+/// parked for nobody, and the shutdown waited for the `write_timeout`.
+#[test]
+fn a_waker_that_panics_does_not_end_the_hand_over() {
+    struct Panics(Waker);
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            self.0.wake_by_ref();
+            panic!("this waker panics");
+        }
+    }
+    let s = setup("waker");
+    let addr = s.listener.local_addr().unwrap();
+    let rt = giong::Builder::new().workers(1).build().unwrap();
+    let handle = rt.handle();
+    let listener = Arc::new(s.listener.try_clone().unwrap());
+    let path = s.dir.join("handoff.sock");
+    let old = std::thread::spawn(move || {
+        rt.run(move |_| {
+            let listener = giong::net::TcpListener::from_std(listener.try_clone().unwrap());
+            let server = server(&path);
+            async move {
+                let mut serve = std::pin::pin!(server.serve(listener, answer));
+                let mut panics = None;
+                std::future::poll_fn(|cx| {
+                    let panics =
+                        panics.get_or_insert_with(|| Arc::new(Panics(cx.waker().clone())).into());
+                    serve.as_mut().poll(&mut Context::from_waker(panics))
+                })
+                .await
+            }
+        })
+        .unwrap();
+    });
+    let connect = || {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(&mut c).unwrap()), std::process::id());
+        c
+    };
+    let (mut slow, mut held) = (connect(), connect());
+    let new = Generation(start_child(&s, false));
+    slow.write_all(b"GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    held.write_all(b"GET /held HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    // The requests have reached their handlers.
+    std::thread::sleep(PARK);
+    handle.shutdown();
+    // The first is answered after the linger, when the accept loop waits for
+    // the hand-over alone. The other one only when that connection has moved.
+    for c in [&mut slow, &mut held] {
+        assert_eq!(pid_of(&read_response(c).unwrap()), std::process::id());
+        c.write_all(GET).unwrap();
+        assert_eq!(pid_of(&read_response(c).unwrap()), new.0.id());
+        LET_GO.store(true, Ordering::Relaxed);
+    }
+    old.join().unwrap();
+    new.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 #[test]
 fn without_a_new_process_connections_close_as_at_any_shutdown() {
     let s = setup("alone");
@@ -681,12 +772,50 @@ fn a_hand_over_leaves_room_up_to_the_limit() {
     let old = Generation(start_child(&s, false));
     let mut kept = connect();
     assert_eq!(ask(&mut kept), old.0.id());
-    let new = Generation(start_child_for(&s, false, 1, Some(3)));
+    let new = Generation(start_child_for(
+        &s,
+        false,
+        1,
+        Some(("GIONG_HANDOFF_TEST_MAX", "3")),
+    ));
     old.stop();
     // Were a place gone, the idle one would be closed to make room.
     let mut others = [connect(), connect()];
     for c in others.iter_mut().chain([&mut kept]) {
         assert_eq!(ask(c), new.0.id());
+    }
+    new.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// Each worker of the new process serves in a budget of its own: a connection
+/// that was handed over is in the budget of the worker that has it, whichever
+/// received it. They were in none until they parked for the first time.
+#[test]
+fn a_connection_dealt_to_a_worker_is_served_in_its_budget() {
+    const WORKERS: usize = 3;
+    let s = setup("budgets");
+    let addr = s.listener.local_addr().unwrap();
+    let old = Generation(start_child(&s, false));
+    let mut clients: Vec<_> = (0..4 * WORKERS)
+        .map(|_| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            c.write_all(GET).unwrap();
+            assert_eq!(pid_of(&read_response(&mut c).unwrap()), old.0.id());
+            c
+        })
+        .collect();
+    let set = Some(("GIONG_HANDOFF_TEST_BUDGETS", "1"));
+    let new = Generation(start_child_for(&s, false, WORKERS, set));
+    old.stop();
+    for c in &mut clients {
+        c.write_all(b"GET /budget HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
+        let body = read_response(c).unwrap();
+        let (worker, budget) = body.split_once(' ').unwrap();
+        let worker = worker.parse().unwrap();
+        assert_eq!(budget, budget_of(worker), "on worker {worker}");
     }
     new.stop();
     let _ = std::fs::remove_dir_all(&s.dir);

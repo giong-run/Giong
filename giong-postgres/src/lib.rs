@@ -64,6 +64,8 @@
 //! normalization of non-ASCII passwords.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod auth;
 mod client;
@@ -109,3 +111,23 @@ pub use types::{FromSql, ToSql, Type};
 /// default).
 #[cfg(feature = "tls")]
 pub use giong_tls::TlsConnector;
+
+/// Wakes a task that waits for an answer, or for a connection of a pool. Its
+/// waker may be one that the application wrote, and panic: that costs this
+/// wake-up, not the connection's own tasks with everyone else on it.
+#[inline]
+pub(crate) fn wake(waker: std::task::Waker) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+        drop_payload(payload);
+    }
+}
+
+/// Drops what a waker panicked with. It is the application's as well, and may
+/// panic when it is dropped. What that one carries is leaked.
+#[cold]
+#[inline(never)]
+fn drop_payload(payload: Box<dyn std::any::Any + Send>) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    std::mem::forget(catch_unwind(AssertUnwindSafe(|| drop(payload))));
+}

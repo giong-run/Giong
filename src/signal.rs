@@ -244,7 +244,7 @@ fn dispatch(read_fd: i32) {
             .filter_map(|l| lock(&l.waker).take())
             .collect();
         for waker in wakers {
-            waker.wake();
+            crate::executor::wake(waker);
         }
     }
 }

@@ -71,6 +71,8 @@
 //! of the process in `/proc` and the cgroups, it then keeps open.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod http;
 mod limits;
@@ -90,6 +92,7 @@ pub mod fuzzing;
 
 use std::fmt;
 use std::io;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -360,11 +363,18 @@ pub fn start_from_env(runtime: &Handle) -> FromEnv {
     };
     match started {
         Ok(server) => {
-            eprintln!("giong-mcp: listening on {}", server.place());
+            let _ = writeln!(
+                std::io::stderr(),
+                "giong-mcp: listening on {}",
+                server.place()
+            );
             FromEnv::Running(server)
         }
         Err(e) => {
-            eprintln!("giong-mcp: not started, the service runs without it: {e}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "giong-mcp: not started, the service runs without it: {e}"
+            );
             FromEnv::Failed(e)
         }
     }

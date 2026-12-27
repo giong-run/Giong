@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use super::Accepted;
+use crate::executor::store_waker;
 use crate::observe::clock_ns;
 use crate::runtime::{self, lock, RuntimeShared};
 
@@ -352,15 +353,13 @@ impl Member {
     ) -> Poll<io::Result<Accepted>> {
         let group = &*self.group;
         {
+            let _old;
             let mut inbox = lock(&group.mailboxes[self.worker].inbox);
             if let Some(sock) = inbox.sockets.pop_front() {
                 group.rt.received(self.worker);
                 return Poll::Ready(Ok(sock));
             }
-            match &inbox.waiter {
-                Some(w) if w.will_wake(cx.waker()) => {}
-                _ => inbox.waiter = Some(cx.waker().clone()),
-            }
+            _old = store_waker(&mut inbox.waiter, cx.waker());
         }
         loop {
             let sock = match next(cx) {
@@ -476,7 +475,7 @@ impl Group {
             inbox.waiter.take()
         };
         if let Some(waker) = waiter {
-            waker.wake();
+            crate::executor::wake(waker);
         }
         Ok(())
     }
@@ -512,11 +511,10 @@ impl Drop for Member {
         // The worker's last balanced listener on this address: close the
         // mailbox, so that no other worker puts a connection in it from now
         // on, and send what waits in it to another member, or close it.
-        let waiting = {
+        let (_own, waiting) = {
             let mut inbox = lock(&mailbox.inbox);
             inbox.open = false;
-            inbox.waiter = None;
-            std::mem::take(&mut inbox.sockets)
+            (inbox.waiter.take(), std::mem::take(&mut inbox.sockets))
         };
         for sock in waiting {
             group.rt.received(self.worker);
