@@ -1,0 +1,33 @@
+# Instructions per operation of the four HTTP rows whose cost #1281 (large request bodies
+# without waits, copies and page faults) raised, scripts/instr.py measure, rustc 1.97.0,
+# valgrind 3.22.0, Linux 6.18, 2000 operations after 500 of warm-up.
+
+# main before it (5e66171c) and after it (55ac578c), means of two runs each. v1.6.40 reads
+# as 5e66171c does.
+case          driver    before    after     change
+h2-streams    io_uring  197100    197646    +0.28%
+h2-streams    epoll     197596    198340    +0.38%
+h2            io_uring  24426     24534     +0.44%
+h2            epoll     25060     25175     +0.46%
+https         io_uring  23508.5   23597     +0.38%
+https         epoll     24155     24239     +0.35%
+http1-client  io_uring  16153     16234     +0.50%
+http1-client  epoll     16799     16881     +0.49%
+
+# The change that takes the rows anew, on 55ac578c: three rounds.
+case          driver    round 1     round 2     round 3
+h2-streams    io_uring  197550.946  197598.878  197793.269
+h2-streams    epoll     198190.885  198324.321  198403.758
+h2            io_uring  24538.109   24543.863   24572.377
+h2            epoll     25180.738   25204.310   25205.458
+https         io_uring  23572.680   23578.542   23580.742
+https         epoll     24215.689   24228.895   24226.701
+http1-client  io_uring  16225.193   16220.727   16213.910
+http1-client  epoll     16867.004   16859.426   16860.319
+
+# h2-streams goes with the clock: the same program (epoll) alone on a processor, and four of
+# it at once on one. Each second there is a new `date`, one more entry in the HPACK table that
+# the encoder looks through for a field.
+runs at once  seconds  instructions                      of them in Encoder::encode
+1             4.6      198569                            11879.9
+4             19.5     200296 200265 200258 200269       13559.7 13535.9 13534.2 13540.7

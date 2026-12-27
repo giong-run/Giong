@@ -623,6 +623,28 @@
 # in the queue. No step since 12-20 was more than 0.3% (the largest: the counts
 # behind Server::spread_connections); each is in bench/results/instr/http1-drift-1226.txt.
 #   http1: io_uring 6195.8 -> 6247.6 (+0.8%), epoll 6801.1 -> 6835.9 (+0.5%)
+# The conn-churn instruction rows: a client of giong-http, a name lookup and a
+# pool connect in tasks of their own (changelog.d/fix-kept-futures.md), and with
+# that the compiler inlines TcpStream::connect_addr where it was a call: 185
+# instructions there against 118 more in its caller. scripts/instr.py measure on
+# the change, 5 rounds, a 4-vCPU cloud VM (Linux 6.18); main (0cbe328e) read
+# 8758.8 and 7919.2 beside it.
+#   conn-churn: io_uring 8820.6 -> 8699.7 (-1.4%), epoll 7897.7 -> 7856.5 (-0.5%)
+# The instruction rows of h2, h2-streams, https and http1-client: large request
+# bodies without waits, copies and page faults (#1281) cost each small request
+# some, and its rows were not taken anew. Read before it (5e66171c) and after it
+# (55ac578c), two runs each: h2 24426 -> 24534 and 25060 -> 25175, h2-streams
+# 197100 -> 197646 and 197596 -> 198340, https 23509 -> 23597 and 24155 -> 24239,
+# http1-client 16153 -> 16234 and 16799 -> 16881. The rest of the way was there in
+# 1.6.40. This change adds nothing to them. scripts/instr.py measure on it, 3
+# rounds, a 4-vCPU cloud VM (Linux 6.18). The h2-streams rows go with the clock,
+# too: each second puts one more `date` into the table that the encoder looks
+# through, and a run that took 19.5 s instead of 4.6 s read 0.9% more. Every
+# reading is in bench/results/instr/http-rows-1227.txt.
+#   h2: io_uring 24376.3 -> 24543.9 (+0.7%), epoll 25037.7 -> 25204.3 (+0.7%)
+#   h2-streams: io_uring 197001.5 -> 197598.9 (+0.3%), epoll 197566.8 -> 198324.3 (+0.4%)
+#   https: io_uring 23389.8 -> 23578.5 (+0.8%), epoll 24086.2 -> 24226.7 (+0.6%)
+#   http1-client: io_uring 16140.7 -> 16220.7 (+0.5%), epoll 16795.2 -> 16860.3 (+0.4%)
 driver,case,metric,value,tolerance_pct
 io_uring,spawn,instructions,891.4,1
 io_uring,spawn,allocations,0.000,1
@@ -638,7 +660,7 @@ io_uring,tcp-echo,instructions,3048.1,1
 io_uring,tcp-echo,allocations,1.000,1
 io_uring,udp-echo,instructions,3321.4,1
 io_uring,udp-echo,allocations,1.000,1
-io_uring,conn-churn,instructions,8820.6,1
+io_uring,conn-churn,instructions,8699.7,1
 io_uring,conn-churn,allocations,8.000,1
 io_uring,file-read,instructions,189.8,1
 io_uring,file-read,allocations,0.000,1
@@ -646,13 +668,13 @@ io_uring,http1,instructions,6247.6,1
 io_uring,http1,allocations,0.000,1
 io_uring,http1-browser,instructions,13764.9,1
 io_uring,http1-browser,allocations,0.000,1
-io_uring,http1-client,instructions,16140.7,1
+io_uring,http1-client,instructions,16220.7,1
 io_uring,http1-client,allocations,6.008,1
-io_uring,h2,instructions,24376.3,1
+io_uring,h2,instructions,24543.9,1
 io_uring,h2,allocations,13.001,1
-io_uring,h2-streams,instructions,197001.5,0.5
+io_uring,h2-streams,instructions,197598.9,0.5
 io_uring,h2-streams,allocations,130.004,0.5
-io_uring,https,instructions,23389.8,1
+io_uring,https,instructions,23578.5,1
 io_uring,https,allocations,8.035,1
 io_uring,web,instructions,8684.5,1
 io_uring,web,allocations,2.000,1
@@ -688,7 +710,7 @@ epoll,tcp-echo,instructions,3637.4,1
 epoll,tcp-echo,allocations,1.000,1
 epoll,udp-echo,instructions,4009.6,1
 epoll,udp-echo,allocations,1.000,1
-epoll,conn-churn,instructions,7897.7,1
+epoll,conn-churn,instructions,7856.5,1
 epoll,conn-churn,allocations,7.000,1
 epoll,file-read,instructions,242.1,3
 epoll,file-read,allocations,0.016,1
@@ -696,13 +718,13 @@ epoll,http1,instructions,6835.9,1
 epoll,http1,allocations,0.000,1
 epoll,http1-browser,instructions,14272.6,1
 epoll,http1-browser,allocations,0.000,1
-epoll,http1-client,instructions,16795.2,1
+epoll,http1-client,instructions,16860.3,1
 epoll,http1-client,allocations,6.000,1
-epoll,h2,instructions,25037.7,1
+epoll,h2,instructions,25204.3,1
 epoll,h2,allocations,13.000,1
-epoll,h2-streams,instructions,197566.8,0.5
+epoll,h2-streams,instructions,198324.3,0.5
 epoll,h2-streams,allocations,130.004,0.5
-epoll,https,instructions,24086.2,1
+epoll,https,instructions,24226.7,1
 epoll,https,allocations,8.000,1
 epoll,web,instructions,9273.0,1
 epoll,web,allocations,2.000,1

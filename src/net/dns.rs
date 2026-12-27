@@ -2,7 +2,7 @@
 //! UDP (and TCP when an answer does not fit) to the servers in
 //! `/etc/resolv.conf`, the way musl's resolver does it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -17,6 +17,7 @@ use crate::error::{raise, Code};
 use crate::net::{TcpStream, UdpSocket};
 use crate::sync::oneshot;
 use crate::time::{sleep, timeout, Instant};
+use crate::JoinHandle;
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
@@ -374,9 +375,59 @@ pub struct Resolver {
     inner: Rc<Inner>,
 }
 
-/// What a lookup that is under way owes the lookups of the same name that
-/// started after it.
-type Waiting = Vec<oneshot::Sender<io::Result<Vec<IpAddr>>>>;
+/// A name that is being looked up, for every lookup of it, by a task of its
+/// own: the future of the first one may be kept without being polled again, and
+/// would hold up the others.
+#[derive(Default)]
+struct Flight {
+    /// What it owes the lookups that wait for it, and those given up.
+    waiting: RefCell<Vec<oneshot::Sender<io::Result<Vec<IpAddr>>>>>,
+    /// How many wait.
+    lookups: Cell<usize>,
+    task: RefCell<Option<JoinHandle<()>>>,
+}
+
+impl Flight {
+    /// Waits for the result; `None` if there is none, because the task
+    /// panicked or went with its runtime. The last lookup that is dropped here
+    /// ends the task.
+    async fn landed(&self) -> Option<io::Result<Vec<IpAddr>>> {
+        struct Waits<'a>(&'a Flight);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                let left = self.0.lookups.get() - 1;
+                self.0.lookups.set(left);
+                if left == 0 {
+                    let task = self.0.task.take();
+                    if let Some(task) = task {
+                        task.abort();
+                    }
+                }
+            }
+        }
+        self.lookups.set(self.lookups.get() + 1);
+        let _waits = Waits(self);
+        let (tx, rx) = oneshot::channel();
+        let mut given_up = Vec::new();
+        {
+            let mut waiting = self.waiting.borrow_mut();
+            // Lookups given up leave their channel here. Dropped before the
+            // list would grow, it stays within twice the lookups that still
+            // wait.
+            if waiting.len() == waiting.capacity() {
+                let all = std::mem::take(&mut *waiting).into_iter();
+                (given_up, *waiting) = all.partition(|tx| tx.is_closed());
+                let more = waiting.len().max(4);
+                waiting.reserve(more);
+            }
+            waiting.push(tx);
+        }
+        // Outside the borrow: with the channel goes the waker of who gave up,
+        // and with that maybe a task that waits here too.
+        drop(given_up);
+        rx.await.ok()
+    }
+}
 
 struct Inner {
     cfg: ResolverConfig,
@@ -384,10 +435,10 @@ struct Inner {
     /// Query names the servers said do not exist (or have no addresses),
     /// and until when that holds.
     missing: RefCell<HashMap<String, Instant>>,
-    /// Lookups under way, by cache key, with the lookups waiting on them.
-    flights: RefCell<HashMap<String, Waiting>>,
+    /// Lookups under way, by cache key.
+    flights: RefCell<HashMap<String, Rc<Flight>>>,
     /// Round-robin start for `rotate`.
-    next_server: std::cell::Cell<usize>,
+    next_server: Cell<usize>,
 }
 
 impl fmt::Debug for Resolver {
@@ -408,7 +459,7 @@ impl Resolver {
                 cache: RefCell::new(HashMap::new()),
                 missing: RefCell::new(HashMap::new()),
                 flights: RefCell::new(HashMap::new()),
-                next_server: std::cell::Cell::new(0),
+                next_server: Cell::new(0),
             }),
         }
     }
@@ -426,7 +477,8 @@ impl Resolver {
     /// server answered, and [`InvalidInput`](io::ErrorKind::InvalidInput) for
     /// a name that is not a valid host name.
     ///
-    /// Cancel safe: it changes nothing; a dropped lookup closes its sockets.
+    /// Cancel safe: it changes nothing; a dropped lookup closes its sockets,
+    /// unless another one of the same name waits for the same answer.
     pub async fn lookup_ip(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         // Under a capability grant: boxed, so that this future stays the
         // size it is without the feature.
@@ -458,54 +510,50 @@ impl Resolver {
             return Ok(addrs);
         }
         // One lookup per name at a time: a lookup that finds another one
-        // under way waits for its result. If that one is dropped first, its
-        // waiters see their channel close, and one of them takes over.
+        // under way waits for its result.
         loop {
-            let mut given_up = Vec::new();
-            let waiting = match self.inner.flights.borrow_mut().entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut flight) => {
-                    let (tx, rx) = oneshot::channel();
-                    let waiting = flight.get_mut();
-                    // Lookups given up leave their channel here. Dropped
-                    // before the list would grow, it stays within twice
-                    // the lookups that still wait.
-                    if waiting.len() == waiting.capacity() {
-                        let all = std::mem::take(waiting).into_iter();
-                        (given_up, *waiting) = all.partition(|tx| tx.is_closed());
-                        waiting.reserve(waiting.len().max(4));
-                    }
-                    waiting.push(tx);
-                    rx
+            let under_way = self.inner.flights.borrow().get(&key).cloned();
+            let starts = under_way.is_none();
+            let flight = under_way.unwrap_or_else(|| self.take_off(host, &key));
+            match flight.landed().await {
+                Some(result) => return result,
+                // Once, so that a lookup that panics is not made for ever.
+                None if starts => {
+                    return Err(io::Error::other(format!(
+                        "the lookup of {host} was cut off"
+                    )))
                 }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(Vec::new());
-                    break;
-                }
-            };
-            // Outside the borrow: with the channel goes the waker of who gave
-            // up, and with that maybe a task that looks up another name and
-            // now leaves the map.
-            drop(given_up);
-            if let Ok(result) = waiting.await {
-                return result;
+                None => {}
             }
         }
-        let flight = Flight {
-            inner: &self.inner,
-            key: &key,
+    }
+
+    /// Starts looking `host` up, for every lookup that waits for it.
+    fn take_off(&self, host: &str, key: &str) -> Rc<Flight> {
+        let flight = Rc::new(Flight::default());
+        let mut landing = Landing {
+            resolver: self.clone(),
+            key: key.to_owned(),
+            result: None,
         };
-        // Boxed: the queries' state is kilobytes, and kept inline it would
-        // make every lookup's future (and every connect's by name) that
-        // large, in every task that connects. Only a lookup that goes to the
-        // network allocates it; one allocation is nothing next to a query.
+        let flights = &self.inner.flights;
+        flights.borrow_mut().insert(key.to_owned(), flight.clone());
+        let host = host.to_owned();
+        let lookup = async move {
+            let result = landing.resolver.resolve(&host, &landing.key).await;
+            landing.result.replace(result);
+        };
+        // The queries' state is kilobytes, and lives in the task: in the
+        // future of the lookup it would make every lookup's (and every
+        // connect's by name) that large, in every task that connects. Only a
+        // lookup that goes to the network allocates it; one allocation is
+        // nothing next to a query.
         // Outside the budget of the task that asked first: with its I/O
         // slots taken it could not ask over TCP, and the lookups that wait
         // for this one would time out with it.
-        let result = Box::pin(crate::budget::run_outside(self.resolve(host, &key))).await;
-        for waiter in flight.land() {
-            let _ = waiter.send(copy_result(&result));
-        }
-        result
+        let task = crate::budget::outside(|| crate::spawn(lookup));
+        flight.task.replace(Some(task));
+        flight
     }
 
     /// [`lookup_ip`](Self::lookup_ip) under a capability grant: the name is
@@ -657,29 +705,26 @@ impl Resolver {
     }
 }
 
-/// A lookup under way, registered in [`Inner::flights`]. Dropped before it
-/// [lands](Self::land) (the lookup was cancelled), it leaves the map, and
-/// the lookups waiting on it see their channels close.
-struct Flight<'a> {
-    inner: &'a Inner,
-    key: &'a str,
+/// Held by the task of a lookup, which is registered in [`Inner::flights`].
+/// Dropped, it leaves the map, and the lookups that wait get the result, or see
+/// their channels close if there is none.
+struct Landing {
+    resolver: Resolver,
+    key: String,
+    result: Option<io::Result<Vec<IpAddr>>>,
 }
 
-impl Flight<'_> {
-    /// Ends the lookup, returning the lookups that wait for its result.
-    fn land(self) -> Waiting {
-        let waiting = self.inner.flights.borrow_mut().remove(self.key);
-        std::mem::forget(self);
-        waiting.unwrap_or_default()
-    }
-}
-
-impl Drop for Flight<'_> {
+impl Drop for Landing {
     fn drop(&mut self) {
-        let waiting = self.inner.flights.borrow_mut().remove(self.key);
-        // The senders close outside the borrow: a waiter woken by that runs
-        // later, but nothing here may assume so.
-        drop(waiting);
+        let flight = self.resolver.inner.flights.borrow_mut().remove(&self.key);
+        let waiting = flight.map(|flight| flight.waiting.take());
+        // Outside the borrows: a waiter woken by this runs later, but nothing
+        // here may assume so.
+        for waiter in waiting.unwrap_or_default() {
+            if let Some(result) = &self.result {
+                let _ = waiter.send(copy_result(result));
+            }
+        }
     }
 }
 
@@ -1620,9 +1665,59 @@ mod tests {
                 once(pin!(r.lookup_ip("slow.test")));
             }
             let flights = r.inner.flights.borrow();
-            let kept = &flights["slow.test"];
+            let kept = flights["slow.test"].waiting.borrow();
             assert!(kept.len() < 100, "{} waiters kept", kept.len());
-            assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 1);
+            assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 2);
+        });
+    }
+
+    /// The first of two to be given up leaves the lookup to the other, and
+    /// with that one it ends: no task and no socket stay for nobody.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn the_last_lookup_given_up_ends_the_one_under_way() {
+        let server = half_a_server(false);
+        crate::block_on(async {
+            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
+            let lookups = [(); 2].map(|()| {
+                let r = r.clone();
+                let mut lookup = Box::pin(async move { r.lookup_ip("slow.test").await });
+                let noop = std::task::Waker::noop();
+                let polled = lookup
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(noop));
+                assert!(polled.is_pending());
+                lookup
+            });
+            let under_way = || r.inner.flights.borrow().get("slow.test").cloned();
+            let flight = under_way().expect("nothing under way");
+            for (n, lookup) in lookups.into_iter().enumerate() {
+                assert!(
+                    under_way().is_some_and(|now| Rc::ptr_eq(&now, &flight)),
+                    "{n}"
+                );
+                drop(lookup);
+            }
+            assert!(under_way().is_none(), "looks up for nobody");
+        });
+    }
+
+    /// A lookup whose task ends without a result, as when it panics, ends the
+    /// wait for it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn a_lookup_that_is_cut_off_ends_the_wait_for_it() {
+        let server = half_a_server(false);
+        crate::block_on(async {
+            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
+            let mut lookup = pin!(r.lookup_ip("slow.test"));
+            let first = poll_fn(|cx| Poll::Ready(lookup.as_mut().poll(cx).is_pending()));
+            assert!(first.await);
+            let task = r.inner.flights.borrow()["slow.test"].task.take();
+            task.expect("no task").abort();
+            let e = timeout(Duration::from_secs(30), lookup).await;
+            let e = e.expect("still waits").expect_err("found");
+            assert_eq!(e.to_string(), "the lookup of slow.test was cut off");
         });
     }
 

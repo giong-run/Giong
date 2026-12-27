@@ -3353,10 +3353,13 @@ Raised by giong-postgres, `Pool::get` and the pool's statement methods (`Pool::q
 
 No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time. The message says which.
 
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3002` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3002` when the wait timeout is shorter than the connect timeout (10 seconds by default).
+
 Tasks waiting in `get` are served in the order they asked, and shared statements stop using a connection while a `get` waits for it, so a `get` waits for the `get`s before it and for the statements already running, not for new ones. The statement methods wait only when every connection is taken with `get` or already carries 1024 statements.
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3002](E3002.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work, a `PooledClient` kept after its work is done.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3583,14 +3586,17 @@ The pool also closes a connection given back from `Pool::get` whose session it c
 "#),
     (3109, r#"# GIONG-E3109: MySQL pool wait timed out
 
-Raised by giong-mysql, `Pool::get`. In code: `giong::error::Code::MysqlPoolTimeout`.
+Raised by giong-mysql, `Pool::get` and the pool's statement methods (`Pool::query` and the others). In code: `giong::error::Code::MysqlPoolTimeout`.
 
 ## What happened
 
-No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time.
+No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3102` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3102` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3102](E3102.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3781,10 +3787,13 @@ Raised by giong-redis, `Pool::take` and the pool's command methods. In code: `gi
 
 ## What happened
 
-No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take`, or being opened, the whole time.
+No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take` the whole time, or, for `take`, carrying shared commands that were not answered in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3202` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3202` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3202](E3202.md)): a larger pool does not help.
 - Look for tasks that hold a `PooledClient` for long, such as one waiting in a blocking command.
 - Commands sent with the pool's methods share connections and seldom wait; take a connection only for `WATCH` and blocking commands.
 - Raise the pool's size or its wait timeout if the load really needs it.

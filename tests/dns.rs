@@ -2,9 +2,11 @@
 //! and connecting by name.
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use giong::budget::{Budget, Limits};
@@ -682,7 +684,7 @@ fn lookups_of_one_name_at_the_same_time_share_one_query() {
 }
 
 #[test]
-fn a_cancelled_lookup_hands_its_waiters_over() {
+fn a_cancelled_lookup_goes_on_for_those_who_wait() {
     // Late enough that the first lookup is cancelled before its answer
     // comes, however late a loaded machine runs the test's steps: with
     // 200 ms, a worker that stalled 270 ms cancelled it after the answer.
@@ -711,13 +713,46 @@ fn a_cancelled_lookup_hands_its_waiters_over() {
         first.abort();
         let got = second.await.unwrap().unwrap();
         assert_eq!(got, ips(&["192.0.2.8"]));
-        // The second lookup asked again.
+        // Nobody asked again.
         assert_eq!(
             dns.count("slow.test"),
-            4,
+            2,
             "the server:{}",
             dns.timeline(started)
         );
+    });
+}
+
+/// A lookup waits for one of the same name that is under way, whose future may
+/// be kept by code that does not poll it any more.
+#[test]
+fn a_lookup_that_nobody_polls_holds_up_no_other() {
+    // Late: a server that is awake answers before the poll that asks is over,
+    // which on epoll has the answer then, and nothing is held.
+    let found = vec![a("held.test", [192, 0, 2, 9], 0)];
+    let dns = FakeDns::start(vec![(
+        ("held.test", A),
+        Reply::Late(Duration::from_millis(200), found),
+    )]);
+    giong::block_on(async {
+        let r = dns.resolver("");
+        for round in 1..=2 {
+            let mut held = Box::pin(r.lookup_ip("held.test"));
+            let first = poll_fn(|cx| Poll::Ready(held.as_mut().poll(cx).is_pending()));
+            assert!(first.await);
+            let lookups = [(); 3].map(|()| {
+                let r = r.clone();
+                giong::spawn(async move { r.lookup_ip("held.test").await })
+            });
+            for lookup in lookups {
+                let found = giong::time::timeout(Duration::from_secs(30), lookup).await;
+                let found = found.expect("waits for a lookup nobody polls");
+                assert_eq!(found.unwrap().unwrap(), ips(&["192.0.2.9"]));
+            }
+            // The one that was kept has the answer too, and nobody asked twice.
+            assert_eq!(held.await.unwrap(), ips(&["192.0.2.9"]));
+            assert_eq!(dns.count("held.test"), 2 * round);
+        }
     });
 }
 

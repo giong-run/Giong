@@ -5,12 +5,13 @@ use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::ops::{Deref, DerefMut};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use giong::time::Instant;
+use giong::JoinHandle;
 
 use crate::client::{Client, Transaction};
 use crate::config::Config;
@@ -23,6 +24,11 @@ use crate::types::ToSql;
 /// How long a connection's oldest statement may have been running before
 /// shared statements avoid that connection.
 const STALLED: Duration = Duration::from_millis(5);
+
+/// How long a statement waits before it looks by itself. It is woken when there
+/// is room for it, but not for what a task before it leaves, which was woken
+/// for that and is no longer polled.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// The default of [`Pool::max_pipeline`].
 const MAX_PIPELINE: usize = 1024;
@@ -217,14 +223,18 @@ struct State {
     /// faster, it goes back to its place.
     shared_waiters: VecDeque<Queued>,
     /// Tasks taken out of `shared_waiters` that have not looked yet: that
-    /// much of the free room is theirs.
-    called: usize,
+    /// much of the free room is theirs. One that does not look is not polled:
+    /// it is left out, see [`leave_out`](Self::leave_out).
+    called: VecDeque<u64>,
     /// Tasks waiting in `get`, all woken when a connection may have become
     /// free (there are few of them).
     get_waiters: Vec<Waker>,
     /// The tickets of the `get` calls waiting, oldest first: only the oldest
-    /// may take a connection.
+    /// may take a connection. One that is called and does not look is not
+    /// polled: it is left out until it is, see [`leave_out`](Self::leave_out).
     queue: VecDeque<u64>,
+    /// How often the first of them looked, or was about to.
+    looks: u64,
     /// Also numbers `shared_waiters`.
     next_ticket: u64,
     /// Wakers to wake once the state is no longer borrowed.
@@ -353,7 +363,7 @@ impl State {
 
     /// Wakes every waiting task (later, see `to_wake`), to look again.
     fn wake_all(&mut self) {
-        self.called += self.shared_waiters.len();
+        self.called.extend(self.shared_waiters.iter().map(|w| w.id));
         self.to_wake
             .extend(self.shared_waiters.drain(..).map(|w| w.waker));
         self.to_wake.append(&mut self.get_waiters);
@@ -384,16 +394,16 @@ impl State {
             return;
         }
         let mut free = self.free_room(now, max);
-        if free == 0 && self.called == 0 && self.shared.iter().any(Member::is_owed_nobody) {
+        if free == 0 && self.called.is_empty() && self.shared.iter().any(Member::is_owed_nobody) {
             // The oldest is told when such a connection has its answers
             // (see `acquire`): it may be another task than before.
             free = 1;
         }
-        while self.called < free {
+        while self.called.len() < free {
             let Some(w) = self.shared_waiters.pop_front() else {
                 break;
             };
-            self.called += 1;
+            self.called.push_back(w.id);
             self.to_wake.push(w.waker);
         }
     }
@@ -402,7 +412,7 @@ impl State {
     /// take room: no other waits for it.
     fn may_go_first(&self, now: Instant, max: usize) -> bool {
         self.shared_waiters.is_empty()
-            && (self.called == 0 || self.called < self.free_room(now, max))
+            && (self.called.is_empty() || self.called.len() < self.free_room(now, max))
     }
 
     /// Puts a waiting task in its place.
@@ -414,16 +424,108 @@ impl State {
     /// Takes a task out of the queue, when it looks for room or gives up.
     /// Returns whether it was called, or is next: whether it may take room.
     fn unqueue_shared(&mut self, id: u64, now: Instant, max: usize) -> bool {
-        match self.shared_waiters.binary_search_by_key(&id, |w| w.id) {
-            Ok(i) => {
-                self.shared_waiters.remove(i);
-                i == 0 && self.called < self.free_room(now, max)
-            }
-            Err(_) => {
-                self.called -= 1;
-                true
-            }
+        if let Some(i) = self.called.iter().position(|&called| called == id) {
+            self.called.remove(i);
+            return true;
         }
+        let place = self.shared_waiters.binary_search_by_key(&id, |w| w.id);
+        if let Ok(i) = place {
+            self.shared_waiters.remove(i);
+        }
+        // Or it was called, and left out as it did not look.
+        let (Ok(i) | Err(i)) = place;
+        i == 0 && self.called.len() < self.free_room(now, max)
+    }
+
+    /// The connection for a task of `get`: one that nobody else holds, busy
+    /// at most with requests whose tasks stopped waiting (and only briefly),
+    /// draining ones first; of several, the one that was used last (see
+    /// [`Member::used`]).
+    fn free(&self, now: Instant) -> Option<usize> {
+        self.shared
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.is_free()
+                    && !m.is_retiring(now)
+                    && (m.client.in_flight() == 0 || m.client.waiting_for(now) <= STALLED)
+            })
+            .min_by_key(|(_, m)| (m.is_answering(), !m.draining, Reverse(m.used)))
+            .map(|(i, _)| i)
+    }
+
+    /// The task that goes before one that waits, if there is room or a
+    /// connection for it that it has not taken. `ticket` is that of the one that
+    /// waits, in `get`.
+    fn first(
+        &mut self,
+        waits: Waiter,
+        ticket: Option<u64>,
+        now: Instant,
+        max: usize,
+    ) -> Option<First> {
+        if waits == Waiter::Shared && self.free_room(now, max) > 0 {
+            // Nobody was, if only the oldest was told that a connection has its
+            // answers (see `acquire`).
+            self.call_shared(now, max);
+            return self.called.front().map(|&id| First::Statement(id));
+        }
+        let get = *self.queue.front().filter(|&&get| Some(get) != ticket)?;
+        let free = self.free(now);
+        let for_it = match waits {
+            Waiter::Get => free.is_some() || self.room(max),
+            // Set aside for it.
+            Waiter::Shared => free.is_some_and(|i| self.shared[i].draining),
+        };
+        for_it.then_some(First::Get(get, self.looks))
+    }
+
+    /// Goes on without the task that [`first`](Self::first) named, unless it has
+    /// looked since. It is back in its place when it looks.
+    fn leave_out(&mut self, first: First, now: Instant, max: usize) {
+        match first {
+            First::Statement(id) if self.called.front() == Some(&id) => {
+                self.called.pop_front();
+                self.call_shared(now, max);
+            }
+            First::Get(id, looks) if self.queue.front() == Some(&id) && self.looks == looks => {
+                self.queue.pop_front();
+                self.rebalance(now, max);
+                self.wake_gets();
+            }
+            _ => {}
+        }
+    }
+
+    /// Why a task waited in vain, and what to do about it.
+    fn why_none_is_free(&self, max: usize) -> String {
+        let open = self.shared.len() + self.taken;
+        let all = match open {
+            n if n == max => format!("all {max} are"),
+            n => format!("all that are open ({n} of {max}) are"),
+        };
+        let mut why = match self.taken {
+            _ if open == 0 => "none is open".to_owned(),
+            n if n == open => format!("{all} taken with Pool::get"),
+            n => format!("{all} taken or busy ({n} taken with Pool::get)"),
+        };
+        match self.connecting {
+            0 => {}
+            1 => why += ", one is being opened",
+            n => why += &format!(", {n} are being opened"),
+        }
+        if let Some(e) = &self.failing {
+            let (code, what) = (e.giong_code(), e.what());
+            let what = what.trim_end_matches('.');
+            why += &format!(", and the last attempt to open one failed ({code}: {what})");
+        }
+        why += if open == 0 || self.failing.is_some() {
+            ". Check that the server is up and lets the pool in: a larger max_size does not help"
+        } else {
+            ". Raise the pool's max_size (the server's max_connections allowing), look for \
+             transactions or connections from Pool::get held too long, or raise Pool::wait_timeout"
+        };
+        why
     }
 
     /// Lets the free connections unused for `after` give back what they can
@@ -543,16 +645,72 @@ enum Waiter {
     Get,
 }
 
-/// Undoes the `connecting` count however the attempt ends.
-struct Connecting<'a>(&'a Pool);
+/// Who goes before a task that waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    /// A statement that was called, and has not looked yet.
+    Statement(u64),
+    /// The first in line of `get`, with [`State::looks`].
+    Get(u64, u64),
+}
 
-impl Drop for Connecting<'_> {
+/// An attempt to open a connection, in a task of the pool's own. The pool counts
+/// it, and all wait for it while none can be opened: so it cannot be left to
+/// the future that asked for it, which may be kept without being polled again.
+struct Attempt {
+    pool: Pool,
+    /// Where the task that asked for it takes the connection.
+    to: Rc<Handover>,
+}
+
+/// What an [`Attempt`] ended with, until it is taken.
+#[derive(Default)]
+struct Handover {
+    result: RefCell<Option<Result<Client, Error>>>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl Attempt {
+    async fn run(self) {
+        let result = Client::connect(&self.pool.inner.config).await;
+        self.pool.record(result.as_ref().err());
+        let opened = result.is_ok();
+        *self.to.result.borrow_mut() = Some(result);
+        if let Some(w) = self.to.waker.take() {
+            crate::wake(w);
+        }
+        if opened {
+            // Two turns to take it, as in `let_called_look`.
+            giong::yield_now().await;
+            giong::yield_now().await;
+        }
+    }
+}
+
+impl Drop for Attempt {
+    /// However it ended, the pool counts it no longer. A connection that was
+    /// not taken, as the future that asked for it was dropped or is not
+    /// polled, is for the others.
     fn drop(&mut self) {
-        let mut st = self.0.inner.state.borrow_mut();
+        let left = self.to.result.borrow_mut().take_if(|r| r.is_ok());
+        if let Some(Ok(client)) = left {
+            self.pool.share(client);
+        }
+        let mut st = self.pool.inner.state.borrow_mut();
         st.connecting -= 1;
         st.wake_all();
         drop(st);
-        self.0.flush_wakes();
+        self.pool.flush_wakes();
+    }
+}
+
+/// Ends the task of an [`Attempt`] when the future that asked for it has the
+/// connection, or is dropped.
+struct Opening(JoinHandle<()>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -893,8 +1051,9 @@ impl Pool {
     /// Waits up to the [wait timeout](Self::wait_timeout) when every
     /// connection is taken or busy and the pool is full. Tasks waiting here
     /// are served in the order they came, and statements that wait for a
-    /// connection go before a task that asks for one anew. The session is
-    /// reset when the connection comes back (see [`Pool`]).
+    /// connection go before a task that asks for one anew. A future that is
+    /// not polled when its turn comes is passed over until it is. The session
+    /// is reset when the connection comes back (see [`Pool`]).
     ///
     /// Cancel safe: if the future is dropped, no connection is taken, and the
     /// place in line goes to the next task.
@@ -905,26 +1064,12 @@ impl Pool {
         };
         let max = self.inner.max_size;
         let taken = self
-            .acquire(Waiter::Get, |st, now| {
+            .acquire(Some(&ticket), |st, now| {
                 let mine = ticket.id.get();
-                let turn = st.queue.front().map_or(true, |&t| Some(t) == mine);
-                if turn {
-                    // A connection nobody else holds, busy at most with
-                    // requests whose tasks stopped waiting (and only
-                    // briefly), draining ones first; of several, the one
-                    // that was used last (see `Member::used`).
-                    let free = st
-                        .shared
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| {
-                            m.is_free()
-                                && !m.is_retiring(now)
-                                && (m.client.in_flight() == 0
-                                    || m.client.waiting_for(now) <= STALLED)
-                        })
-                        .min_by_key(|(_, m)| (m.is_answering(), !m.draining, Reverse(m.used)))
-                        .map(|(i, _)| i);
+                let first = st.queue.front().copied();
+                let first = first.filter(|&t| mine.map_or(true, |mine| t < mine));
+                let free = st.free(now);
+                if first.is_none() {
                     let decision = if let Some(i) = free {
                         let m = st.shared.swap_remove(i);
                         st.taken += 1;
@@ -948,11 +1093,14 @@ impl Pool {
                         return decision;
                     }
                 }
-                if mine.is_none() {
-                    let id = st.next_ticket;
+                let id = mine.unwrap_or_else(|| {
                     st.next_ticket += 1;
-                    st.queue.push_back(id);
-                    ticket.id.set(Some(id));
+                    st.next_ticket
+                });
+                ticket.id.set(Some(id));
+                let place = st.queue.partition_point(|&t| t < id);
+                if st.queue.get(place) != Some(&id) {
+                    st.queue.insert(place, id);
                 }
                 st.rebalance(now, max);
                 Decision::Wait
@@ -1009,7 +1157,7 @@ impl Pool {
     async fn shared(&self) -> Result<Lent<'_>, Error> {
         let max = self.inner.max_size;
         let client = self
-            .acquire(Waiter::Shared, |st, now| {
+            .acquire(None, |st, now| {
                 let room = st.room(max);
                 let limit = st.max_pipeline;
                 // Busy means used by other tasks right now.
@@ -1054,29 +1202,87 @@ impl Pool {
             .await?;
         let client = match client {
             Ok(c) => c,
-            Err(new) => {
-                new.set_shared(true);
-                let c = Rc::new(new);
-                let member = Member {
-                    client: c.clone(),
-                    draining: false,
-                    reset: (0, 0),
-                    used: Instant::now(),
-                    expires: self.expiry(),
-                };
-                let mut st = self.inner.state.borrow_mut();
-                st.shared.push(member);
-                // Room for other waiting statements too.
-                st.wake_all();
-                drop(st);
-                self.flush_wakes();
-                c
-            }
+            Err(new) => self.share(new),
         };
         Ok(Lent {
             pool: self,
             client: Some(client),
         })
+    }
+
+    /// Puts a new connection among the shared ones.
+    fn share(&self, new: Client) -> Rc<Client> {
+        new.set_shared(true);
+        let c = Rc::new(new);
+        let member = Member {
+            client: c.clone(),
+            draining: false,
+            reset: (0, 0),
+            used: Instant::now(),
+            expires: self.expiry(),
+        };
+        let mut st = self.inner.state.borrow_mut();
+        st.shared.push(member);
+        // Room for other waiting statements too.
+        st.wake_all();
+        drop(st);
+        self.flush_wakes();
+        c
+    }
+
+    /// Opens a connection for this task (see [`Attempt`]). `None` when this
+    /// future was not polled while the connection was there, and the others
+    /// have it.
+    ///
+    /// Takes no longer than the connect timeout. If the future is dropped, the
+    /// connection being opened is closed.
+    async fn open(&self) -> Result<Option<Client>, Error> {
+        let to = Rc::new(Handover::default());
+        let attempt = Attempt {
+            pool: self.clone(),
+            to: to.clone(),
+        };
+        // Outside the budget of the task that needs it first: every task of
+        // the worker shares the connection.
+        let task = giong::budget::outside(|| giong::spawn(attempt.run()));
+        let mut opening = Opening(task);
+        poll_fn(|cx| {
+            if let Some(result) = to.result.take() {
+                return Poll::Ready(result.map(Some));
+            }
+            to.waker.set(Some(cx.waker().clone()));
+            Pin::new(&mut opening.0).poll(cx).map(|ended| match ended {
+                Ok(()) => Ok(None),
+                Err(e) => match e.try_into_panic() {
+                    Ok(payload) => std::panic::resume_unwind(payload),
+                    Err(e) => Err(Error::new(
+                        ErrorKind::Connect,
+                        format!(
+                            "opening a connection to {} was cut off: {e}",
+                            self.inner.config.target()
+                        ),
+                    )),
+                },
+            })
+        })
+        .await
+    }
+
+    /// Takes note of how an attempt to open a connection ended.
+    fn record(&self, error: Option<&Error>) {
+        let mut st = self.inner.state.borrow_mut();
+        let Some(e) = error else {
+            st.opened += 1;
+            st.failing = None;
+            st.failures_in_row = 0;
+            st.retry_at = None;
+            self.start_reaper(&mut st);
+            return;
+        };
+        st.connect_errors += 1;
+        st.failing = Some(e.clone());
+        st.failures_in_row = st.failures_in_row.saturating_add(1);
+        st.retry_at = Some(Instant::now() + connect_backoff(st.failures_in_row));
     }
 
     /// Wakes the tasks the state says to wake. Called with the state not
@@ -1093,10 +1299,16 @@ impl Pool {
     /// once, over and over. Two turns, as a set of futures in one task may poll
     /// a future again at once when it wakes itself, before the statement's task
     /// runs; no more, as the statement may be a future that nobody polls.
-    async fn let_called_look(&self) {
-        for _ in 0..2 {
-            if self.inner.state.borrow().called == 0 {
-                break;
+    async fn let_called_look(&self, ticket: &Ticket<'_>) {
+        for turn in 0.. {
+            {
+                let mut st = self.inner.state.borrow_mut();
+                if ticket.id.get() == st.queue.front().copied() {
+                    st.looks += 1;
+                }
+                if turn == 2 || st.called.is_empty() {
+                    break;
+                }
             }
             giong::yield_now().await;
         }
@@ -1126,19 +1338,23 @@ impl Pool {
     /// opened for the caller (`Err(client)`), or the wait times out.
     async fn acquire<T>(
         &self,
-        kind: Waiter,
+        ticket: Option<&Ticket<'_>>,
         mut decide: impl FnMut(&mut State, Instant) -> Decision<T>,
     ) -> Result<Result<T, Client>, Error> {
+        let kind = ticket.map_or(Waiter::Shared, |_| Waiter::Get);
         let _wait = giong::observe::wait(giong::observe::Wait::Pool, "postgres");
-        let deadline = Instant::now() + self.inner.wait_timeout;
+        let mut deadline = Instant::now() + self.inner.wait_timeout;
         let mut waiting: Option<Waiting<'_>> = None;
+        // The one that goes before this one, and for how many turns it has not
+        // looked.
+        let mut behind = None;
         // Failed attempts to open a connection so far: when one fails while
         // this task waits, and the pool has no connection open to wait for,
         // the task fails with its error rather than try again at once.
-        let failed_before = self.inner.state.borrow().connect_errors;
+        let mut failed_before = self.inner.state.borrow().connect_errors;
         loop {
-            if kind == Waiter::Get {
-                self.let_called_look().await;
+            if let Some(ticket) = ticket {
+                self.let_called_look(ticket).await;
             }
             let decision = {
                 let mut st = self.inner.state.borrow_mut();
@@ -1161,6 +1377,10 @@ impl Pool {
                 let now = Instant::now();
                 st.sweep(now, self.inner.idle_timeout);
                 let max = self.inner.max_size;
+                // Two turns, as in `let_called_look`.
+                if let Some((first, 1)) = behind {
+                    st.leave_out(first, now, max);
+                }
                 let mut turn =
                     kind == Waiter::Get || waiting.is_some() || st.may_go_first(now, max);
                 if let Some(w) = waiting.as_mut().filter(|w| w.queued) {
@@ -1172,40 +1392,34 @@ impl Pool {
                 } else {
                     Decision::Wait
                 };
-                if matches!(d, Decision::Wait) && waiting.is_none() {
-                    st.waiting += 1;
+                let mut first = None;
+                if matches!(d, Decision::Wait) {
+                    let newcomer = waiting.is_none();
+                    st.waiting += usize::from(newcomer);
+                    first = st.first(kind, ticket.and_then(|t| t.id.get()), now, max);
+                    // A statement that was called looks in a moment, but for
+                    // one that nobody polls: `LOOK` is soon enough for that.
+                    if newcomer && matches!(first, Some(First::Statement(_))) {
+                        first = None;
+                    }
                 }
+                behind = first.map(|first| match behind {
+                    Some((before, turns)) if before == first => (first, turns + 1),
+                    _ => (first, 0),
+                });
                 d
             };
             self.flush_wakes();
             match decision {
                 Decision::Ready(c) => return Ok(Ok(c)),
                 Decision::Connect => {
-                    drop(waiting);
-                    let _connecting = Connecting(self);
-                    // Outside the budget of the task that needs it first: every
-                    // task of the worker shares the connection.
-                    let connect = Client::connect(&self.inner.config);
-                    let result = giong::budget::run_outside(connect).await;
-                    let mut st = self.inner.state.borrow_mut();
-                    return match result {
-                        Ok(client) => {
-                            st.opened += 1;
-                            st.failing = None;
-                            st.failures_in_row = 0;
-                            st.retry_at = None;
-                            self.start_reaper(&mut st);
-                            Ok(Err(client))
-                        }
-                        Err(e) => {
-                            st.connect_errors += 1;
-                            st.failing = Some(e.clone());
-                            st.failures_in_row = st.failures_in_row.saturating_add(1);
-                            st.retry_at =
-                                Some(Instant::now() + connect_backoff(st.failures_in_row));
-                            Err(e)
-                        }
-                    };
+                    waiting = None;
+                    if let Some(new) = self.open().await? {
+                        return Ok(Err(new));
+                    }
+                    // It looks as one that comes now.
+                    deadline = Instant::now() + self.inner.wait_timeout;
+                    failed_before = self.inner.state.borrow().connect_errors;
                 }
                 Decision::Wait => {
                     let w = waiting.get_or_insert_with(|| Waiting {
@@ -1219,6 +1433,12 @@ impl Pool {
                             return Poll::Ready(());
                         }
                         registered = true;
+                        // Behind one that may not be polled it looks again by
+                        // itself. A task of `get` is not among those to wake
+                        // then: the one that goes first is to look first.
+                        if behind.is_some() {
+                            cx.waker().wake_by_ref();
+                        }
                         let mut st = self.inner.state.borrow_mut();
                         match w.id {
                             Some(id) => {
@@ -1228,6 +1448,7 @@ impl Pool {
                                     return Poll::Pending;
                                 }
                             }
+                            None if behind.is_some() => {}
                             None => st.get_waiters.push(cx.waker().clone()),
                         }
                         // A connection kept busy only by requests whose tasks
@@ -1242,25 +1463,25 @@ impl Pool {
                         Poll::Pending
                     });
                     let left = deadline.saturating_duration_since(Instant::now());
-                    if giong::time::timeout(left, woken).await.is_err() {
+                    let look = match kind {
+                        Waiter::Shared => left.min(LOOK),
+                        Waiter::Get => left,
+                    };
+                    let timed_out = giong::time::timeout(look, woken).await.is_err();
+                    if timed_out && look == left {
+                        if let Some((_, turns)) = &mut behind {
+                            *turns = 1;
+                            continue;
+                        }
                         let mut st = self.inner.state.borrow_mut();
                         st.timeouts += 1;
-                        let (taken, max) = (st.taken, self.inner.max_size);
-                        drop(st);
-                        let why = if taken == max {
-                            format!("all {max} are taken with Pool::get")
-                        } else {
-                            format!("all {max} are taken or busy ({taken} taken with Pool::get)")
-                        };
                         return Err(Error::new(
                             ErrorKind::PoolTimeout,
                             format!(
-                                "no connection to {} became free within {:?}: {why}. Raise the \
-                                 pool's max_size (the server's max_connections allowing), look \
-                                 for transactions or connections from Pool::get held too long, \
-                                 or raise Pool::wait_timeout",
+                                "no connection to {} became free within {:?}: {}",
                                 self.inner.config.target(),
                                 self.inner.wait_timeout,
+                                st.why_none_is_free(self.inner.max_size)
                             ),
                         ));
                     }

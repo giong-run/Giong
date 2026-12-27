@@ -156,10 +156,14 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    /// Starts HTTP/2 on `socket` (after TLS chose `h2`, or with prior
-    /// knowledge) and spawns the connection's task. `notify` is told when
-    /// a stream ends and when the connection does.
-    pub(crate) fn start(socket: Socket, settings: Settings, notify: Box<dyn Fn(Event)>) -> Self {
+    /// HTTP/2 on `socket` (after TLS chose `h2`, or with prior knowledge),
+    /// and the connection's task, for the caller to spawn. `notify` is told
+    /// when a stream ends and when the connection does.
+    pub(crate) fn new(
+        socket: Socket,
+        settings: Settings,
+        notify: Box<dyn Fn(Event)>,
+    ) -> (Self, impl Future<Output = ()>) {
         let mut state = State::new(settings.max_head_size);
         state.start();
         let inner = Rc::new(Inner {
@@ -168,11 +172,8 @@ impl Connection {
             #[cfg(feature = "unstable-grants")]
             peer: giong::grant::Destination::peer(&socket).cloned(),
         });
-        // Outside the budget of the request that opened the connection:
-        // the requests of every task go over it.
         let driver = drive(socket, inner.clone(), settings);
-        drop(giong::budget::outside(|| giong::spawn(driver)));
-        Self { inner }
+        (Self { inner }, driver)
     }
 
     /// Whether another request can be sent on it now.
@@ -224,6 +225,15 @@ impl Connection {
     /// `message`.
     pub(crate) fn retire(&self, message: &str) {
         self.inner.state.borrow_mut().retire(message);
+    }
+
+    /// A request in line was told that there is room, and may not be polled
+    /// again. If the room is still there once it had its turn, the
+    /// connection's task tells the next one.
+    pub(crate) fn offered(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        st.offered = true;
+        st.poke();
     }
 
     /// Sends `request` on a new stream, or returns `None` when the
@@ -708,6 +718,8 @@ struct State {
     /// The connection's task: woken when there is something for it to do.
     driver: Option<Waker>,
     poked: bool,
+    /// See [`Connection::offered`].
+    offered: bool,
 }
 
 impl State {
@@ -739,6 +751,7 @@ impl State {
             next_ping: 0,
             driver: None,
             poked: false,
+            offered: false,
         }
     }
 
@@ -1939,6 +1952,12 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
         write.set(Some(socket.write_all_back(Vec::new())));
     }
     loop {
+        if mem::take(&mut inner.state.borrow_mut().offered) {
+            giong::yield_now().await;
+            if inner.state.borrow().has_room() {
+                inner.notify(Event::StreamClosed);
+            }
+        }
         let (out, over, reading, idle_since, more_streams) = {
             let mut st = inner.state.borrow_mut();
             if got.is_some() || (!input.is_empty() && st.reading()) {
@@ -2003,7 +2022,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             }
             {
                 let mut st = inner.state.borrow_mut();
-                if st.pull(cx.waker()) || st.poked {
+                if st.pull(cx.waker()) || st.poked || st.offered {
                     st.poked = false;
                     return Poll::Ready(Wake::Poked);
                 }
