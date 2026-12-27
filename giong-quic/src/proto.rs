@@ -1436,7 +1436,9 @@ fn send_now(sh: &Rc<Shared>, s: Send) {
         st.full = true;
         st.depth.refused(&sh.sock, Instant::now());
         drop(st);
-        giong::spawn(send_waiting(sh.clone(), send));
+        // It sends for all connections: while a tenant's other operations hold
+        // each of its I/O slots, that does not wait for one.
+        giong::budget::outside(|| giong::spawn(send_waiting(sh.clone(), send)));
     }
 }
 
@@ -3263,7 +3265,7 @@ mod tests {
     /// What stays in the socket, whatever the interface takes, does not hold
     /// the other connections up for as long as its buffer is small.
     #[test]
-    fn a_batch_that_waits_for_long_gets_the_socket_its_own_buffer() {
+    fn a_batch_that_waits_for_long_gets_the_socket_more_room() {
         giong::block_on(async {
             let (sh, cc) = server_with(1);
             let (peer, _) = settled(&sh, &cc);
@@ -3276,6 +3278,7 @@ mod tests {
             }
             slow::socket(Some(sh.local_addr().unwrap().port()));
             slow::keeps(20_000, Duration::from_secs(60));
+            slow::says(15_000);
             let first = {
                 let mut st = sh.st.borrow_mut();
                 st.depth = Depth::less(20_000, Instant::now());
@@ -3302,7 +3305,7 @@ mod tests {
                 assert!(Instant::now() < long);
                 giong::time::sleep(Duration::from_millis(5)).await;
             }
-            assert_eq!(slow::holds(), 1 << 20);
+            assert_eq!((slow::held_most(), slow::holds()), (2 << 20, 1 << 20));
             slow::socket(None);
         });
     }

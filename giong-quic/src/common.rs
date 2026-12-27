@@ -166,9 +166,7 @@ impl Line {
 /// says; with `false` before that is sure. It may also be that the task had made all
 /// the system calls giong allows it in one poll, or that io_uring still had
 /// an operation to hand over before: that is over when the task comes up
-/// again, after the runtime has been to the kernel. (A wait for an I/O slot
-/// of the endpoint's `giong::budget::Budget` is not, and counts as a full
-/// socket.)
+/// again, after the runtime has been to the kernel.
 pub(crate) async fn sent<T>(
     send: impl Future<Output = T>,
     mut full: impl FnMut(bool) -> Option<Duration>,
@@ -325,11 +323,14 @@ pub(crate) mod slow {
         static BUSY: Cell<Option<(u16, Instant)>> = const { Cell::new(None) };
         /// Sends that wait for room, and the most there were at once.
         static WAITING: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        /// What it holds, and the least that was.
+        /// What it holds, and the least and the most that was.
         static HOLDS_NOW: Cell<usize> = const { Cell::new(HOLDS) };
         static HELD_LEAST: Cell<usize> = const { Cell::new(HOLDS) };
+        static HELD_MOST: Cell<usize> = const { Cell::new(HOLDS) };
         /// What it says that it holds, if not that.
         static SAYS: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Whether a tenant's budget paid for a wait.
+        static CHARGED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Says whether it was woken.
@@ -346,8 +347,11 @@ pub(crate) mod slow {
         BUSY.set(port.map(|p| (p, Instant::now())));
         HOLDS_NOW.set(HOLDS);
         HELD_LEAST.set(HOLDS);
+        HELD_MOST.set(HOLDS);
         SAYS.set(None);
         WAITING.set((0, 0));
+        // That is asked for once the test has set the socket free.
+        CHARGED.set(CHARGED.get() && port.is_none());
     }
 
     /// It holds only `bytes`, and what is in it stays there for `long`.
@@ -364,12 +368,20 @@ pub(crate) mod slow {
         WAITING.get().1
     }
 
+    pub(crate) fn is_charged() -> bool {
+        CHARGED.get()
+    }
+
     pub(crate) fn holds() -> usize {
         HOLDS_NOW.get()
     }
 
     pub(crate) fn held_least() -> usize {
         HELD_LEAST.get()
+    }
+
+    pub(crate) fn held_most() -> usize {
+        HELD_MOST.get()
     }
 
     fn time(bytes: usize) -> Duration {
@@ -398,6 +410,7 @@ pub(crate) mod slow {
         if busy(sock).is_some() {
             HOLDS_NOW.set(bytes);
             HELD_LEAST.set(bytes.min(held_least()));
+            HELD_MOST.set(bytes.max(held_most()));
         }
     }
 
@@ -420,6 +433,7 @@ pub(crate) mod slow {
             }
             // Linux says so when half of it is free.
             giong::time::sleep(left - full / 2).await;
+            CHARGED.set(CHARGED.get() || giong::budget::current().is_some());
         }
         if waits {
             // None, if the test has ended since.
@@ -438,7 +452,9 @@ mod tests {
     /// Runs `f` on each engine with a server whose socket is slow, and the
     /// two ends of a connection to it: the client's, and the server's. Again
     /// if it fails: on a machine with much else to do the kernel drops
-    /// datagrams, as nobody reads the client's socket for a while.
+    /// datagrams, as nobody reads the client's socket for a while. The
+    /// endpoints are a tenant's, and what waits for the socket is not: it is to
+    /// need none of the tenant's I/O slots.
     #[cfg(feature = "unstable-native-quic")]
     fn on_both<F, Fut>(f: F)
     where
@@ -449,7 +465,8 @@ mod tests {
         use crate::{drive, proto, ClientConfig, Endpoint, ServerConfig, TransportConfig};
 
         let run = |native| {
-            giong::block_on(async move {
+            let tenant = giong::budget::Budget::new("tenant", giong::budget::Limits::new());
+            let work = async move {
                 let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
                 let pem = cert.cert.pem();
                 let key = cert.key_pair.serialize_pem();
@@ -477,9 +494,11 @@ mod tests {
                 let theirs = listener.accept().await.unwrap();
                 slow::socket(Some(to.port()));
                 let r = f(listener, ours, theirs).await;
+                assert!(!slow::is_charged());
                 slow::socket(None);
                 r
-            })
+            };
+            giong::block_on(async move { tenant.spawn(work).await.await.unwrap() })
         };
         for native in [true, false] {
             let mut r = run(native);
@@ -502,6 +521,56 @@ mod tests {
     async fn take(c: &crate::Connection, len: usize) {
         let mut rx = c.accept_uni().await.unwrap();
         assert_eq!(rx.read_to_end(len).await.unwrap().len(), len);
+    }
+
+    /// The kernel says that there is room only once half of the buffer is free.
+    /// If more than half stays full, but not all, it is made to say so.
+    #[test]
+    fn a_socket_that_stays_half_full_is_not_waited_for() {
+        use crate::depth::Depth;
+
+        giong::block_on(async {
+            let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (sock, now) = (UdpSocket::bind(at).unwrap(), Instant::now());
+            let port = sock.local_addr().unwrap().port();
+            let looks = |depth: &mut Depth, queued| {
+                slow::socket(Some(port));
+                slow::says(queued);
+                // At once there may be room as usual.
+                assert_eq!(depth.waits(&sock, now).is_some(), queued > 0);
+                assert_eq!(slow::held_most(), 80_000);
+                let again = depth.waits(&sock, now + Duration::from_millis(25));
+                let again = again.is_some();
+                let held = (slow::held_least(), slow::held_most(), slow::holds());
+                slow::socket(None);
+                (again, held)
+            };
+            let own = 1 << 20;
+            // It is small, and a batch may wait.
+            let mut depth = Depth::less(20_000, now);
+            assert_eq!(looks(&mut depth, 15_000), (true, (80_000, 80_000, 80_000)));
+            // It has its own buffer.
+            let mut depth = Depth::of(own, Arc::default());
+            for queued in [700_000, own - 1] {
+                assert_eq!(looks(&mut depth, queued), (true, (80_000, 2 * own, own)));
+            }
+            let same = (80_000, 80_000, 80_000);
+            assert_eq!(looks(&mut depth, own), (true, same));
+            // Or a larger one.
+            let mut depth = Depth::less(own + 2, now);
+            let larger = (80_000, 2 * own + 4, own + 2);
+            assert_eq!(looks(&mut depth, own + 1), (true, larger));
+            // Another was stuck: it has its own at once.
+            let mut depth = Depth::less(20_000, now);
+            depth.are_stuck();
+            slow::socket(Some(port));
+            slow::says(15_000);
+            assert!(depth.waits(&sock, now).is_some());
+            assert_eq!((slow::held_most(), slow::holds()), (own, own));
+            // The kernel does not say what is in it.
+            let mut depth = Depth::of(0, Arc::default());
+            assert_eq!(looks(&mut depth, 0), (false, (80_000, 80_000, 80_000)));
+        });
     }
 
     /// RFC 9000, 14: the kernel must not fragment our datagrams.
