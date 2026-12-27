@@ -1920,7 +1920,7 @@ A header block within that size whose fields decode to more than `max_head_size`
 "#),
     (1119, r#"# GIONG-E1119: invalid HTTP response
 
-Raised by giong-http's `Response::try_header` and `Response::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
+Raised by giong-http's `Response::try_header`, `Response::try_new` and `SetCookie::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
 
 ## What happened
 
@@ -1928,6 +1928,7 @@ One of these:
 
 - A header name is not a token: it is empty, or has a space, a colon or another character a header name cannot have.
 - A header value has a line break or another control character (a tab is allowed). A line break in a value would end the header and start another one of the client's choosing, which is how response splitting works.
+- A cookie's name is not a token, or its value has a space, a `"`, `,`, `;` or `\`, a control character or one that is not ASCII: a `;` would start an attribute of the client's choosing. Or the two are longer than 4,096 bytes, and browsers would drop the cookie without a word.
 - A status is outside `200..=599`. Interim responses (1xx) are sent by the server itself.
 
 The message names the header and where the bad byte is, without repeating the value.
@@ -1935,8 +1936,9 @@ The message names the header and where the bad byte is, without repeating the va
 ## How to fix it
 
 - Check values that come from the request or from outside the program (a redirect target from a query parameter, a file name for `Content-Disposition`, a status from a backend) before putting them in a response, and answer `400 Bad Request` when they are not valid. `try_header` and `try_new` do the check: answer with your own error when they fail.
+- For a cookie, encode the value (base64url, hexadecimal), or better keep the data on the server and send a random id.
 - For a status passed on from another service, map what is outside `200..=599` to `502 Bad Gateway`.
-- `Response::header` and `Response::new` panic on the same input: keep them for names, values and statuses written in the code.
+- `Response::header`, `Response::new` and `SetCookie::new` panic on the same input: keep them for names, values and statuses written in the code.
 
 [All error codes](README.md)
 "#),
@@ -2344,30 +2346,33 @@ The handler asked for a path parameter that the route which matched does not hav
 "#),
     (1207, r#"# GIONG-E1207: unreadable request body
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, and `422 Unprocessable Content` for valid JSON of the wrong shape. In code: `giong::error::Code::WebBadBody`.
+Raised by giong-web's `Req::json` and `Req::form` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, or a form that is not valid percent-encoding, and `422 Unprocessable Content` for one of the wrong shape. In code: `giong::error::Code::WebBadBody`.
 
 ## What happened
 
-The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`).
+The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`). For a form it names the field.
 
 ## How to fix it
 
-- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields.
-- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
+- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields. In a form, write a `%` as `%25`, a `&` as `%26` and a `+` as `%2B`; each field appears once.
+- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]` (a checkbox that is not checked is not sent at all). A form whose fields may repeat is read as `Vec<(String, String)>`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
 
 [All error codes](README.md)
 "#),
     (1208, r#"# GIONG-E1208: unsupported Content-Type
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
+Raised by giong-web's `Req::json`, `Req::form` (feature `serde`) and `Req::multipart`: answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
 
 ## What happened
 
 The handler reads the body as JSON, but the request's `Content-Type` is not a JSON type, or it has none. `application/json`, with or without parameters such as `charset=utf-8`, and `application/*+json` types (such as `application/merge-patch+json`) are accepted.
 
+Likewise `Req::form` takes only `application/x-www-form-urlencoded`, what an HTML form sends, and `Req::multipart` only `multipart/form-data`, what a form with files sends. The detail says which one was expected.
+
 ## How to fix it
 
 - For the client: send `Content-Type: application/json` with a JSON body. Some tools default to `application/x-www-form-urlencoded` (`curl -d`): add `-H 'Content-Type: application/json'`, or use `curl --json`.
+- For an HTML form with a file input: write `<form method="post" enctype="multipart/form-data">` and read it with `Req::multipart`; without the `enctype` the browser sends only the file's name, for `Req::form`.
 
 [All error codes](README.md)
 "#),

@@ -54,6 +54,7 @@ fn main() -> std::io::Result<()> {
 - Graceful shutdown: a request in progress is answered with `Connection: close`, an idle connection is closed at once.
 - HTTPS through the `tls` feature (see below).
 - Serving over a Unix socket with `Server::serve_unix`, the usual setup behind a reverse proxy on the same machine.
+- Redirects and cookies: `Response::redirect(303, "/orders/7")` percent-encodes what no URL can hold; `Response::cookie(SetCookie::new(name, value))` sets a cookie that is `HttpOnly`, `Secure` and `SameSite=Lax` unless told otherwise, and `Request::cookie(name)` reads one.
 - `Date` and `Content-Length` are added for you. A header value with control characters is refused (against response splitting): `Response::header` panics, and `Response::try_header` (with `Response::try_new` for the status) returns an error instead, for values that come from the request.
 
 ## Streaming

@@ -180,6 +180,104 @@ fn bodies_that_do_not_fit_say_why() {
 }
 
 #[test]
+fn a_form_becomes_a_struct() {
+    #[derive(Deserialize)]
+    struct SignUp<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        age: Option<u8>,
+        #[serde(default)]
+        news: bool,
+    }
+    async fn sign_up(req: Req) -> Result<Response, Error> {
+        let f: SignUp = req.form()?;
+        Ok(Response::text(format!("{} {:?} {}", f.name, f.age, f.news)))
+    }
+    async fn pairs(req: Req) -> Result<Response, Error> {
+        let pairs: Vec<(String, String)> = req.form()?;
+        Ok(Response::text(format!("{pairs:?}")))
+    }
+    async fn borrowed(req: Req) -> Result<Response, Error> {
+        #[derive(Deserialize)]
+        struct Name<'a> {
+            name: &'a str,
+        }
+        Ok(Response::text(req.form::<Name>()?.name.to_string()))
+    }
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    let app = |route: &str| match route {
+        "pairs" => Router::new().post("/users", pairs).build(()),
+        "borrowed" => Router::new().post("/users", borrowed).build(()),
+        _ => Router::new().post("/users", sign_up).build(()),
+    };
+
+    let sign_up = app("");
+    let resp = post(&sign_up, FORM, "name=Ad%C3%A9+L&age=36&news=on&other=1");
+    assert_eq!((resp.status(), &*text(&resp)), (200, "Adé L Some(36) true"));
+    let resp = post(&sign_up, FORM, "name=&age=");
+    assert_eq!((resp.status(), &*text(&resp)), (200, " None false"));
+    let resp = post(&app("pairs"), FORM, "tag=a&tag=b");
+    assert_eq!(text(&resp), r#"[("tag", "a"), ("tag", "b")]"#);
+
+    for (app, content_type, body, status, code, why) in [
+        (
+            &sign_up,
+            FORM,
+            "age=3",
+            422,
+            "E1207",
+            "form: missing field `name`",
+        ),
+        (
+            &sign_up,
+            FORM,
+            "name=a&age=x",
+            422,
+            "E1207",
+            "field `age`: cannot read",
+        ),
+        (
+            &sign_up,
+            FORM,
+            "name=a&name=b",
+            422,
+            "E1207",
+            "duplicate field `name`",
+        ),
+        (
+            &sign_up,
+            FORM,
+            "name=%zz",
+            400,
+            "E1207",
+            "two hexadecimal digits",
+        ),
+        (&sign_up, FORM, "name=%ff", 400, "E1207", "not UTF-8"),
+        (&sign_up, None, "name=a", 415, "E1208", "no Content-Type"),
+        (
+            &sign_up,
+            Some("multipart/form-data; boundary=x"),
+            "",
+            415,
+            "E1208",
+            "got `multipart/form-data",
+        ),
+    ] {
+        let resp = post(app, content_type, body);
+        let answer = text(&resp);
+        assert_eq!(resp.status(), status, "{body}: {answer}");
+        assert!(answer.contains(code) && answer.contains(why), "{answer}");
+    }
+
+    // The program's mistake is not the client's.
+    let resp = post(&app("borrowed"), FORM, "name=a+b");
+    assert_eq!(resp.status(), 500);
+    let cause = Error::of(&resp).unwrap().source().unwrap().to_string();
+    let why = "Req::form: a `&str` field cannot hold";
+    assert!(cause.contains(why), "{cause}");
+}
+
+#[test]
 fn query_strings_become_structs() {
     let app = app();
     let get = |target: &str| send(&app, &format!("GET {target} HTTP/1.1\r\nHost: t\r\n\r\n"));

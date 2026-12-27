@@ -75,7 +75,7 @@ fn main() -> std::io::Result<()> {
 
 - **One way to write a handler.** `async fn(Req<S>) -> Result<Response, Error>`, where `S` is the state given to `build`. `?` works on any error type: what the client should know is an `Error` with a status, a code and a detail; anything else becomes a `500` whose cause goes to the log and never to the client.
 - **A panic fails one request, not the connection.** A handler or middleware that panics is answered with a `500` (`GIONG-E1210`) whose logged cause is the panic's message, with the request id and the log line of any other error; the connection, and over HTTP/2 every other request on it, carries on. (With `panic = "abort"` the process still stops.)
-- **Typed parameters.** `req.param::<u64>("id")?` and `req.query_param::<u32>("page")?` parse into any `FromStr` type. A value that does not parse is a `400` naming the parameter, the value and the type expected. With `serde`, `req.query::<T>()` reads the whole query string into a struct and `req.json::<T>()` the body; their string fields are `String`, or `Cow<'a, str>` with `#[serde(borrow)]`, never `&str`, which cannot hold an escaped value (giong-web answers that `500` with a cause that says so, rather than blame the client). Both query APIs follow one strict rule: a key that is read appears once, and the whole query string is valid percent-encoding, or the answer is a `400`.
+- **Typed parameters.** `req.param::<u64>("id")?` and `req.query_param::<u32>("page")?` parse into any `FromStr` type. A value that does not parse is a `400` naming the parameter, the value and the type expected. With `serde`, `req.query::<T>()` reads the whole query string into a struct, `req.json::<T>()` a JSON body and `req.form::<T>()` an HTML form; their string fields are `String`, or `Cow<'a, str>` with `#[serde(borrow)]`, never `&str`, which cannot hold an escaped value (giong-web answers that `500` with a cause that says so, rather than blame the client). Both query APIs follow one strict rule: a key that is read appears once, and the whole query string is valid percent-encoding, or the answer is a `400`.
 - **Routing that answers what it can for you.** Patterns with parameters (`/users/{id}`) and a catch-all (`/files/{*path}`). A literal segment wins over a parameter and a parameter over a catch-all, with backtracking, so `/users/me` and `/users/{id}` live side by side. `HEAD` is answered by the `GET` route, `OPTIONS` and `405` with `Allow` for every path, and a `404` for `/users/` asks "did you mean /users?" when that route exists.
 - **Errors that explain themselves.** Every error answer is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem+json body with a code an agent or a client can match on, and the request id when there is one. The codes giong-web uses itself (`GIONG-E1201` to `GIONG-E1218`) each have a page with the cause and the fix in [docs/errors](../docs/errors/README.md).
 - **Mistakes in the program fail at startup, not on the first request.** Two routes that would answer the same requests, a pattern that is not valid, or middleware settings that cannot work (any origin with credentials) panic with a code and the line that added them.
@@ -147,8 +147,8 @@ async fn file(req: Req<State>) -> Result<Response, Error> {
 | 405 | `GIONG-E1204` | the path has routes, not for this method; `Allow` lists them |
 | 400 | `GIONG-E1205` | a path or query parameter that does not parse |
 | 500 | `GIONG-E1206` | the handler asked for a parameter its route does not have (a bug: the cause names the route) |
-| 400, 422 | `GIONG-E1207` | a JSON body that is not JSON (`400`) or does not fit the type (`422`) |
-| 415 | `GIONG-E1208` | a body that should be JSON and has another `Content-Type` |
+| 400, 422 | `GIONG-E1207` | a JSON body that is not JSON, or a form that is not valid percent-encoding (`400`); one that does not fit the type (`422`) |
+| 415 | `GIONG-E1208` | a body that should be JSON or a form and has another `Content-Type` |
 | 503 | `GIONG-E1209` | `Timeout` ran out |
 | 500 | `GIONG-E1210` | the handler failed, or a handler or middleware panicked; the cause is logged, never sent |
 | 503 | `GIONG-E1211` | a database or service the handler needs cannot be reached (giong's connect, timeout and pool errors); `Retry-After: 1`. A statement the database cancelled at its own statement timeout (`GIONG-E3004`) is not among them: it is a `500` |
@@ -320,6 +320,35 @@ let app = Router::new().get("/events", events).nest("/api", uploads).build(());
 
 ## Forms and uploads
 
+`req.form::<T>()` (feature `serde`) reads what an HTML `<form method="post">` sends (`application/x-www-form-urlencoded`) into a struct:
+
+```rust
+use std::time::Duration;
+use giong_web::{Error, Req, Response, SetCookie};
+
+#[derive(serde::Deserialize)]
+struct Login {
+    user: String,
+    password: String,
+    #[serde(default)]
+    remember: bool, // a checkbox: `on` when checked, absent when not
+}
+
+async fn login(req: Req) -> Result<Response, Error> {
+    let form: Login = req.form()?;
+    let session = open_session(&form.user, &form.password)
+        .ok_or_else(|| Error::unauthorized("bad_login", "unknown user or wrong password"))?;
+    let mut cookie = SetCookie::new("session", session);
+    if form.remember {
+        cookie = cookie.max_age(Duration::from_secs(30 * 24 * 3600));
+    }
+    Ok(Response::redirect(303, "/").cookie(cookie))
+}
+# fn open_session(_: &str, _: &str) -> Option<String> { None }
+```
+
+A form of another type is `415` (`GIONG-E1208`), one with broken percent-encoding `400` and one that does not fit the type `422` (both `GIONG-E1207`), each naming the field. As in a query string, a field that is read appears once; for fields that may repeat (checkboxes that share a name), read the form as `Vec<(String, String)>`.
+
 `req.multipart()` reads a `multipart/form-data` body one part at a time, and each part's data as it arrives. On a route of a router with `stream_bodies(max)`, the upload comes off the connection as the handler reads it; elsewhere, from the body already received (within the server's `max_body_size`).
 
 ```rust,no_run
@@ -342,6 +371,12 @@ async fn upload(req: Req) -> Result<Response, Error> {
 ```
 
 `field.file_name()` is only the last component of what the client sent (after its last `/` or `\`; empty for `.` and `..`). Limits (`MultipartLimits`, through `req.multipart_with(..)`): 1,000 parts, 1 MiB for a field that is not a file, 8 KiB of header fields per part, files bounded by the route's limit. A malformed form is answered `400` with `GIONG-E1214`, one past a limit `413` with `GIONG-E1215`, one that is not a form `415` with `GIONG-E1208`. A part left unread is skipped by the next `next_field()`.
+
+## Redirects and cookies
+
+`Response::redirect(303, "/orders/7")` answers a form so that reloading the page does not send it again; `302` and `307` redirect for now, `301` and `308` for good. What no URL can hold is percent-encoded, so a location from the request cannot start a header of its own. It can still name another site: take a `?next=` only when it starts with one `/`.
+
+`req.cookie("session")` reads a cookie. `Response::cookie(SetCookie::new("session", id))` sets one, and unless told otherwise it is `HttpOnly`, `Secure`, `SameSite=Lax`, for the whole site and gone when the browser closes; `SetCookie::removal("session")` takes it away. A value a cookie cannot hold is an error (`SetCookie::try_new`, `GIONG-E1119`), and a combination browsers would drop without a word (`SameSite=None` without `Secure`, a `__Host-` name with a `Domain`) panics where it is sent. Cookies are neither signed nor encrypted: put a random session id in one, not data.
 
 ## Logins with JSON Web Tokens
 
@@ -446,7 +481,7 @@ Apps are served over HTTP/2 as well as HTTP/1.1, with nothing to change: giong-h
 
 ## Not there yet
 
-Cookies and sessions, serving static files, and compressions other than gzip. The crate has had no independent security audit.
+Sessions and signed cookies, serving static files, and compressions other than gzip. The crate has had no independent security audit.
 
 ## Tests
 
