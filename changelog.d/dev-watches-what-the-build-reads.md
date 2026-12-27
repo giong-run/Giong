@@ -14,7 +14,8 @@
   build reads, a `Cargo.toml`, a `Cargo.lock` and a `.env` are left out only when a build script
   writes them.
 - **giong-cli**: `giong dev` sees the saves in a project whose own `.gitignore` ignores all of it
-  (`*`), as one has it that is to stay out of every repository. It saw none.
+  (`*`), as one has it that is to stay out of every repository. It saw none. What else that file
+  names is left out as before.
 - **giong-cli**: a `.env` that is replaced by a link while `giong dev` runs is read at once, and a
   save of the file behind it is seen.
 - **giong-cli**: `giong dev` skips what every `.gitignore` of the repository names, not only the one

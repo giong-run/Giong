@@ -38,7 +38,10 @@ fn main() {
 "#;
 
 fn project(tag: &str) -> TempDir {
-    let dir = TempDir::new(tag);
+    project_at(TempDir::new(tag))
+}
+
+fn project_at(dir: TempDir) -> TempDir {
     new_package(&dir, "devctl", "");
     dir.write("src/main.rs", SERVICE);
     std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -3689,6 +3692,101 @@ sleep 300"#,
         "a signal had to end the runner"
     );
     assert!(!alive(pid.parse().unwrap()), "rustup still runs");
+}
+
+/// The toolchain may be named above the project, for all of a repository. An
+/// install that is ended leaves a part of it, which rustup does not go on with:
+/// a save does not end one. One that fails is told as it said, once, and tried
+/// again for the next build.
+#[cfg(unix)]
+#[test]
+fn a_save_ends_no_install_of_a_toolchain() {
+    if !has_command("dev") || !toolchain("a_save_ends_no_install_of_a_toolchain") {
+        return;
+    }
+    let repository = TempDir::new("devctl-installs");
+    let dir = project_at(repository.inside("app"));
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-installs-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"[ -e "$HELD/installs" ] || exec "$REAL_CARGO" "$@"
+echo "$1" >> "$HELD/calls"
+echo $$ > "$HELD/now" && mv "$HELD/now" "$HELD/pid"
+while [ ! -e "$HELD/go" ]; do sleep 0.05; done
+[ -e "$HELD/fails" ] || exec "$REAL_CARGO" "$@"
+echo "error: could not download file for channel 1.99.0" >&2
+exit 1"#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    let calls = || std::fs::read_to_string(held.join("calls")).unwrap_or_default();
+    let log = || std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    let save = |what: &str| {
+        dir.write(
+            "src/main.rs",
+            &SERVICE.replace("ok\"", &format!("{what}\"")),
+        )
+    };
+    let installs = "rustup installs the toolchain";
+    // It names a toolchain that a cargo of the test's shall not look for.
+    let named = |yes: bool| match yes {
+        true => {
+            drop(repository.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n"))
+        }
+        false => std::fs::remove_file(repository.join("rust-toolchain.toml")).unwrap(),
+    };
+
+    held.write("installs", "");
+    named(true);
+    save("v2");
+    wait_for("the toolchain", Duration::from_secs(60), || {
+        held.join("pid").exists()
+    });
+    let pid: u32 = std::fs::read_to_string(held.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    save("v3");
+    wait_for("the word about it", Duration::from_secs(60), || {
+        log().contains(installs)
+    });
+    assert!(alive(pid), "a save ended the install");
+    assert_eq!(calls(), "metadata\n");
+    named(false);
+    held.write("go", "");
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v3"));
+
+    // (No name for its cargo from here on: it fails before it looks.)
+    held.write("fails", "");
+    held.write("calls", "");
+    named(true);
+    save("v4");
+    wait_failed(&dir, port, "build");
+    let why = status(&dir, port)["data"]["failure"].to_string();
+    assert!(
+        why.contains("could not download file for channel 1.99.0"),
+        "{why}"
+    );
+    assert_eq!(calls(), "metadata\n", "cargo was asked again for its words");
+    named(false);
+    std::fs::remove_file(held.join("fails")).unwrap();
+    save("v5");
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v5"));
 }
 
 /// Whether a build is in the sandbox is said as it starts, by the status too.

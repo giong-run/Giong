@@ -207,10 +207,26 @@ pub fn run_showing(
     run.complete(show, start)
 }
 
-/// What a cargo writes to its standard error, up to [`LEFT_OPEN`] after `ended`
-/// says that it has exited: what it started and left behind (a helper of git's
-/// or of ssh's) may have it open for as long as that runs.
-fn up_to_its_end(child: &mut Child, ended: &Arc<OnceLock<Instant>>) -> impl std::io::Read + Send {
+/// When a cargo exited, or when nobody waited for it any more.
+#[derive(Default)]
+struct End(Arc<OnceLock<Instant>>);
+
+impl End {
+    fn is_now(&self) {
+        self.0.get_or_init(Instant::now);
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.is_now();
+    }
+}
+
+/// What a cargo writes to its standard error, up to [`LEFT_OPEN`] after its
+/// `end`: what it started and left behind (a helper of git's or of ssh's) may
+/// have it open for as long as that runs.
+fn up_to_its_end(child: &mut Child, end: &End) -> impl std::io::Read + Send {
     let mut stderr = child.stderr.take().expect("piped");
     let (some, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -227,7 +243,7 @@ fn up_to_its_end(child: &mut Child, ended: &Arc<OnceLock<Instant>>) -> impl std:
     });
     UpToItsEnd {
         read,
-        ended: Arc::clone(ended),
+        ended: Arc::clone(&end.0),
         left: std::io::Cursor::default(),
     }
 }
@@ -342,7 +358,7 @@ fn attend<T>(
     cmd: Command,
     boxed: bool,
     terminal: Terminal,
-    errors: impl FnOnce(&mut Child, &Arc<OnceLock<Instant>>) -> std::thread::JoinHandle<T>,
+    errors: impl FnOnce(&mut Child, &End) -> std::thread::JoinHandle<T>,
     step: &mut dyn FnMut(Option<&str>) -> bool,
 ) -> Result<Ended<T>, Failure> {
     if step(None) {
@@ -351,9 +367,9 @@ fn attend<T>(
     let Started {
         mut child,
         end,
-        with_us: _with_us,
+        mut with_us,
     } = begin(cmd, boxed, terminal).map_err(cargo_missing)?;
-    let ended = Arc::default();
+    let ended = End::default();
     let err_thread = errors(&mut child, &ended);
     let read = stdout_lines(&mut child);
     let mut heard = false;
@@ -375,18 +391,19 @@ fn attend<T>(
             if exited.is_none() {
                 exited = child.try_wait().map_err(cargo_missing)?;
                 if exited.is_some() {
-                    ended.get_or_init(Instant::now);
+                    ended.is_now();
+                    // Its number may be another's from now on.
+                    with_us = None;
                 }
             }
             // What it wrote is here by then: something it left behind has its
             // standard output open.
-            if ended.get().is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
+            if (ended.0.get()).is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
                 break;
             }
             let runs = exited.is_none();
             let asks = runs && !boxed && terminal == Terminal::Written && stopped_to_ask(&child);
             if asks || step(None) {
-                // (Its number may be another's once it has exited.)
                 if runs {
                     end(&mut child);
                 }
@@ -400,7 +417,7 @@ fn attend<T>(
         Some(status) => status,
         None => child.wait().map_err(cargo_missing)?,
     };
-    ended.get_or_init(Instant::now);
+    drop((ended, with_us));
     // What `sh` says when there is no such program.
     if status.code() == Some(127) && !heard && !boxed {
         return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
@@ -427,8 +444,8 @@ fn output(
         }
         all
     };
-    let errors = |child: &mut Child, ended: &Arc<OnceLock<Instant>>| {
-        let stderr = up_to_its_end(child, ended);
+    let errors = |child: &mut Child, end: &End| {
+        let stderr = up_to_its_end(child, end);
         std::thread::spawn(move || match said {
             Some(said) => whole(&mut lines_without_bars(stderr, said)),
             None => whole(&mut lossy_lines(stderr)),
@@ -733,7 +750,7 @@ impl<'a> Running<'a> {
     /// Up to cargo's exit, or up to the message that says all ([`Running::told`]).
     fn complete(mut self, show: fn(&str), start: Instant) -> Result<Outcome, Failure> {
         let mut child = self.command().spawn().map_err(cargo_missing)?;
-        let ended = Arc::default();
+        let ended = End::default();
         let boxed = self.sandbox.is_boxed();
         let err_thread = read_stderr(&mut child, &ended, show, None, boxed);
         let lines = stdout_lines(&mut child);
@@ -753,7 +770,7 @@ impl<'a> Running<'a> {
             }
         }
         let status = child.wait().map_err(cargo_missing)?;
-        ended.get_or_init(Instant::now);
+        drop(ended);
         self.finish(status, err_thread, start)
     }
 
@@ -768,9 +785,7 @@ impl<'a> Running<'a> {
     ) -> Result<Outcome, Failure> {
         let boxed = self.sandbox.is_boxed();
         let said = self.said.take();
-        let errors = |child: &mut Child, ended: &Arc<OnceLock<Instant>>| {
-            read_stderr(child, ended, |_| {}, said, boxed)
-        };
+        let errors = |child: &mut Child, end: &End| read_stderr(child, end, |_| {}, said, boxed);
         let ended = attend(cmd, boxed, terminal, errors, &mut |line| match line {
             Some(line) => {
                 self.message(line);
@@ -896,21 +911,12 @@ impl<'a> Running<'a> {
     }
 }
 
-/// The outcome of a build that did not begin, for `why`. Where that is what
-/// cargo says about the project's manifests, it is told as by the build's own
-/// cargo, with the place and all the reason.
-pub fn not_begun(dir: &Path, why: Failure) -> Result<Outcome, Failure> {
-    let mut cmd = cargo();
-    cmd.args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(dir);
-    match why.code {
-        Code::CARGO_FAILED => match cmd.output() {
-            // As without a sandbox: whether there is one is not known.
-            Ok(out) if !out.status.success() => Ok(ended_early(&out.stderr, None)),
-            _ => Err(why),
-        },
-        _ => Err(why),
-    }
+/// The outcome of a build that did not begin, since the cargo that was asked
+/// about the project before it ([`ask`]) failed and wrote `said` to its standard
+/// error. It is told as by the build's own cargo, with the place and all the
+/// reason, and as without a sandbox: whether there is one is not known.
+pub fn not_begun(said: &[u8]) -> Outcome {
+    ended_early(said, None)
 }
 
 /// What to do about a cargo that failed in the sandbox.
@@ -964,12 +970,12 @@ type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 /// one in the sandbox (`boxed`) shall not steer the terminal.
 fn read_stderr(
     child: &mut Child,
-    ended: &Arc<OnceLock<Instant>>,
+    end: &End,
     show: fn(&str),
     said: Option<Said>,
     boxed: bool,
 ) -> Stderr {
-    let stderr = up_to_its_end(child, ended);
+    let stderr = up_to_its_end(child, end);
     std::thread::spawn(move || read_lines(stderr, show, said, boxed))
 }
 
@@ -1042,14 +1048,19 @@ fn cargo_failed(stderr: &[String]) -> Finding {
         }
     }
     let fix = if why.iter().any(|l| wants_a_person(l)) {
-        ASK_GIT_YOURSELF
+        ASK_GIT_YOURSELF.to_string()
     } else if said
         .iter()
         .any(|l| l.contains("failed to authenticate when "))
     {
-        HAVE_GIT_ASK
+        HAVE_GIT_ASK.to_string()
+    } else if let Some(toolchain) = said.iter().find_map(|l| half_installed(l)) {
+        format!(
+            "run rustup toolchain install {toolchain}: its last install was ended before it was done, \
+             and rustup does not go on with it by itself"
+        )
     } else {
-        "fix what cargo reports (run the same cargo command by hand to see all of it)"
+        "fix what cargo reports (run the same cargo command by hand to see all of it)".into()
     };
     let title = said
         .iter()
@@ -1068,6 +1079,13 @@ fn cargo_failed(stderr: &[String]) -> Finding {
         Some((file, line, column)) => finding.at(file, line, column),
         None => finding,
     }
+}
+
+/// The toolchain of which rustup has only a part, by what it then says in place
+/// of rustc: `error: missing manifest in toolchain '1.99.0-x86_64-...'`.
+fn half_installed(line: &str) -> Option<&str> {
+    let (_, name) = line.split_once("missing manifest in toolchain '")?;
+    Some(name.split_once('\'')?.0)
 }
 
 /// Where the error begins that cargo ended with. What it was doing before
@@ -1904,6 +1922,22 @@ mod tests {
         assert_eq!(told.len(), 7);
     }
 
+    /// rustup leaves a part of a toolchain when its install is ended, and does
+    /// not get the rest by itself.
+    #[test]
+    fn a_toolchain_that_is_there_in_part_says_how_to_get_the_rest() {
+        let error = "error: process didn't exit successfully: `rustc -vV` (exit status: 1)";
+        let said = "--- stderr\n\
+             error: missing manifest in toolchain '1.99.0-x86_64-unknown-linux-gnu'\n\
+             help: this may happen if the toolchain installation was interrupted\n\
+             help: try reinstalling or updating the toolchain";
+        let said = format!("{error}\n{said}");
+        let f = cargo_failed(&said.lines().map(String::from).collect::<Vec<_>>());
+        assert_eq!(f.title, error);
+        let run = "run rustup toolchain install 1.99.0-x86_64-unknown-linux-gnu: ";
+        assert!(f.fix.starts_with(run), "{}", f.fix);
+    }
+
     #[test]
     fn a_failure_of_cargo_starts_at_its_error_and_has_its_place() {
         let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
@@ -2079,6 +2113,25 @@ mod tests {
             absorb(&artifact, Path::new("/p"), &Build::default(), &mut out);
         }
         assert_eq!(out.compiled, 2);
+    }
+
+    /// Whoever reads what a cargo says comes to an end also when the build has
+    /// one before that cargo exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_that_nobody_waits_for_is_not_read_for_good() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo warned >&2; exec sleep 60"]);
+        let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+        let end = End::default();
+        let mut stderr = up_to_its_end(&mut child, &end);
+        let (start, mut said) = (Instant::now(), String::new());
+        drop(end);
+        std::io::Read::read_to_string(&mut stderr, &mut said).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(said, "warned\n");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// The next build begins when this one is gone, not when it was told to go.

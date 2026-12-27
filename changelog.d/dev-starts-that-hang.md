@@ -7,9 +7,10 @@
 - **giong-cli**: `giong dev stop` during the first build of a project, or one of its dependencies,
   ends cargo and what it started too. They went on, and a build script that did not come to an end
   kept cargo's lock, so that the next `giong dev` waited without end.
-- **giong-cli**: when the project names a toolchain that is not installed (`rust-toolchain.toml`,
-  after a `git switch` for example), `giong dev` says that rustup installs it, and `giong dev stop`
-  and the key `q` end that too.
+- **giong-cli**: when the project comes to name a toolchain that is not installed while `giong dev`
+  runs (`rust-toolchain.toml`, after a `git switch` for example), `giong dev` says that rustup
+  installs it, and `giong dev stop` and the key `q` end that too. A save does not: it left a part of
+  the toolchain, with which nothing builds. An error about such a part now says what to run.
 - **giong-cli**: what `giong dev --background` builds no longer waits for good for a password that
   git asks for where nobody can answer: git says that it cannot ask, and the build fails with that
   and what to do. What `--warm` builds ahead waited too, with cargo's locks, and ends there now.
