@@ -33,3 +33,6 @@
   new project. It said a thread of its own.
 - **giong-cli**: the comment that `giong db new` writes says how the file is applied in this
   project. It spoke of PostgreSQL in a project with SQLite.
+- **giong-cli**: the tests of a new worker project on MySQL no longer fail now and then. They
+  counted on the order of two jobs, and on a claim that finds the only one: a claim that looks in
+  another queue locks the row after it for an instant, and the queue passes over a locked job.
