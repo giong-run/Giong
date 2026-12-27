@@ -37,6 +37,42 @@ struct Id {
     id: String,
 }
 
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Confirm {
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+struct Colour {
+    color: String,
+}
+
+#[derive(Deserialize)]
+struct About {
+    context: String,
+}
+
+async fn greet(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Name { name } = call.ask("user_name", "What is your name?")?;
+    Ok(Output::text(format!("Hello, {name}!")))
+}
+
+async fn confirm(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Confirm { ok } = call.ask("confirm", "Please confirm")?;
+    Ok(Output::text(format!("state-ok {ok}")))
+}
+
+async fn two_rounds(call: Call<()>, _: ()) -> Result<Output, Error> {
+    let Name { name } = call.ask("step1", "Step 1: What is your name?")?;
+    let Colour { color } = call.ask("step2", "Step 2: What is your favorite color?")?;
+    Ok(Output::text(format!("{name} likes {color}")))
+}
+
 async fn progress(call: Call<()>, _: ()) -> Result<Output, Error> {
     for done in [0.0, 50.0, 100.0] {
         call.progress(done, Some(100.0), "working").await;
@@ -115,6 +151,45 @@ fn app() -> App<()> {
                         "test://mixed-content-resource",
                         data.mime("application/json"),
                     )))
+            },
+        )
+        .tool(
+            Tool::new("test_input_required_result_elicitation", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_input_required_result_capabilities", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_missing_capability", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_streaming_elicitation", "Asks for a name"),
+            greet,
+        )
+        .tool(
+            Tool::new("test_input_required_result_request_state", "Asks for a yes"),
+            confirm,
+        )
+        .tool(
+            Tool::new(
+                "test_input_required_result_tampered_state",
+                "Asks for a yes",
+            ),
+            confirm,
+        )
+        .tool(
+            Tool::new("test_input_required_result_multi_round", "Asks twice"),
+            two_rounds,
+        )
+        .prompt(
+            Prompt::new("test_input_required_result_prompt", "Asks first"),
+            |call: Call<()>, _: ()| async move {
+                let question = "What context should the prompt use?";
+                let About { context } = call.ask("user_context", question)?;
+                Ok(Messages::user(Output::text(context)))
             },
         )
         .prompt(

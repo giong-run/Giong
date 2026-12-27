@@ -8,7 +8,7 @@
 //! against the newest one ([`giong_versions`]).
 
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use giong_json::json;
 
@@ -394,10 +394,20 @@ fn rust_too_old(v: Version, need: Version, who: &str) -> Finding {
     .fix("rustup update stable")
 }
 
-fn project_checks(p: &Project, r: &mut Report) {
-    r.data("project", json!(p.root.display().to_string()));
-    // (name, features, manifest relative to the root)
-    let mut deps: Vec<(String, String, Vec<String>, String)> = Vec::new();
+/// A dependency a package of the project runs with (not a dev- or
+/// build-dependency).
+struct Dependency {
+    name: String,
+    /// What its line in Cargo.toml begins with: `rt` for
+    /// `rt = { package = "tokio" }`.
+    key: String,
+    features: Vec<String>,
+    /// The Cargo.toml it is in, relative to the project.
+    manifest: String,
+}
+
+fn normal_dependencies(p: &Project) -> Vec<Dependency> {
+    let mut deps = Vec::new();
     for pkg in p.packages() {
         let manifest = pkg["manifest_path"]
             .as_str()
@@ -411,27 +421,40 @@ fn project_checks(p: &Project, r: &mut Report) {
         for d in pkg["dependencies"].as_array().into_iter().flatten() {
             if d["kind"].is_null() || d["kind"] == "normal" {
                 let name = d["name"].as_str().unwrap_or("").to_string();
-                // `rt = { package = "tokio" }` is written under its new name.
-                let key = d["rename"].as_str().unwrap_or(&name).to_string();
-                let features = d["features"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|f| f.as_str().map(String::from))
-                    .collect();
-                deps.push((name, key, features, manifest.clone()));
+                deps.push(Dependency {
+                    key: d["rename"].as_str().unwrap_or(&name).to_string(),
+                    name,
+                    features: d["features"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f.as_str().map(String::from))
+                        .collect(),
+                    manifest: manifest.clone(),
+                });
             }
         }
     }
+    deps
+}
+
+/// The dependencies that need the Tokio runtime ([`TOKIO_CRATES`]), each
+/// with its place in Cargo.toml: for `giong doctor` and `giong check`.
+pub fn tokio_findings(p: &Project) -> Vec<Finding> {
+    let deps = normal_dependencies(p);
+    let mut found = Vec::new();
     for (name, replacement) in TOKIO_CRATES {
         let mut seen = std::collections::HashSet::new();
-        for (d, key, features, manifest) in &deps {
-            if d != name || !needs_tokio_runtime(d, features) || !seen.insert(manifest) {
+        for d in &deps {
+            if d.name != *name
+                || !needs_tokio_runtime(&d.name, &d.features)
+                || !seen.insert(&d.manifest)
+            {
                 continue;
             }
-            let text = std::fs::read_to_string(p.root.join(manifest)).unwrap_or_default();
-            let (line, col) = find_line(&text, key);
-            r.push(
+            let text = std::fs::read_to_string(p.root.join(&d.manifest)).unwrap_or_default();
+            let (line, col) = find_line(&text, &d.key);
+            found.push(
                 Finding::new(
                     Code::TOKIO_CRATE,
                     Severity::Warning,
@@ -442,13 +465,25 @@ fn project_checks(p: &Project, r: &mut Report) {
                      crate for the job is {replacement}"
                 ))
                 .fix(format!("replace {name} with {replacement}"))
-                .at(manifest.clone(), line, col),
+                .at(d.manifest.clone(), line, col),
             );
         }
     }
-    let quic = deps.iter().any(|(d, _, f, _)| {
-        d == "giong-quic"
-            || (d == "giong-http" && f.iter().any(|f| f == "http3" || f == "unstable-http3"))
+    found
+}
+
+fn project_checks(p: &Project, r: &mut Report) {
+    r.data("project", json!(p.root.display().to_string()));
+    for f in tokio_findings(p) {
+        r.push(f);
+    }
+    let deps = normal_dependencies(p);
+    let quic = deps.iter().any(|d| {
+        d.name == "giong-quic"
+            || (d.name == "giong-http"
+                && d.features
+                    .iter()
+                    .any(|f| f == "http3" || f == "unstable-http3"))
     });
     if quic {
         if let Some(v) = host::rustc_version().filter(|v| *v < MSRV_QUIC) {
@@ -460,7 +495,7 @@ fn project_checks(p: &Project, r: &mut Report) {
             r.push(f);
         }
     }
-    env_checks(&p.root, r);
+    env_checks(&p.settings_here(), r);
     let bytes = dir_size(&p.target_dir);
     r.data("target_dir", json!(p.target_dir.display().to_string()));
     r.data("target_bytes", json!(bytes));
@@ -781,76 +816,114 @@ fn debug_set_elsewhere(root: &Path) -> bool {
     })
 }
 
-/// A `.env`-style file of the project, never read through a link: a cloned
-/// repository can commit `.env.example -> ~/.aws/credentials`, and the keys
-/// of what it names would reach the report. `None` when it does not exist,
-/// or is a link (said once in the report).
-fn env_file(
-    root: &Path,
+/// The files called `name` in `settings` ([`dotenv::folders`], the first is
+/// the project's root), each with its path from the root. Never read through
+/// a link: a cloned repository can commit `.env.example ->
+/// ~/.aws/credentials`, and the keys of what it names would reach the
+/// report. One that is a link is left out, which the report says.
+fn env_files(
+    settings: &[PathBuf],
     name: &str,
     r: &mut Report,
-) -> Option<(Vec<dotenv::Var>, Vec<dotenv::BadLine>)> {
-    match crate::state::read_to_string(&root.join(name)) {
-        Ok(text) => Some(dotenv::parse(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
+) -> Vec<(String, Vec<dotenv::Var>, Vec<dotenv::BadLine>)> {
+    let mut files = Vec::new();
+    for folder in settings {
+        let path = folder.join(name);
+        let shown = crate::report::portable(crate::watch::relative(&settings[0], &path));
+        match crate::state::read_to_string(&path) {
+            Ok(text) => {
+                let (vars, bad) = dotenv::parse(&text);
+                files.push((shown, vars, bad));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => r.push(
+                Finding::new(
+                    Code::ENV_MISSING,
+                    Severity::Warning,
+                    format!("{shown} is not read"),
+                )
+                .detail(e.to_string())
+                .fix(format!("make {shown} a plain file in the project")),
+            ),
+        }
+    }
+    files
+}
+
+fn env_checks(settings: &[PathBuf], r: &mut Report) {
+    let root = &settings[0];
+    let examples = env_files(settings, ".env.example", r);
+    if examples.is_empty() {
+        return;
+    }
+    let locals = env_files(settings, ".env", r);
+    for (shown, _, bad) in &locals {
+        for b in bad {
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Warning,
-                    format!("{name} is not read"),
+                    format!("{shown} line {} is not read: {}", b.line, b.why),
                 )
-                .detail(e.to_string())
-                .fix(format!("make {name} a plain file in the project")),
+                .fix("write it as KEY=value (values with spaces or # in double quotes)")
+                .at(shown, b.line, 1),
             );
-            None
         }
     }
-}
-
-fn env_checks(root: &Path, r: &mut Report) {
-    let Some((example, _)) = env_file(root, ".env.example", r) else {
-        return;
-    };
-    let (local, bad) = env_file(root, ".env", r).unwrap_or_default();
-    for b in bad {
-        r.push(
-            Finding::new(
-                Code::ENV_MISSING,
-                Severity::Warning,
-                format!(".env line {} is not read: {}", b.line, b.why),
-            )
-            .fix("write it as KEY=value (values with spaces or # in double quotes)")
-            .at(".env", b.line, 1),
-        );
-    }
+    let local = dotenv::merge(locals.into_iter().map(|(_, vars, _)| vars));
     let mut values = std::collections::HashMap::new();
     for v in &local {
         values.insert(v.key.clone(), v.value.clone());
     }
+    let example = dotenv::merge(examples.iter().map(|(_, vars, _)| vars.clone()));
+    // A project fresh from giong new has no .env at all: one command writes it.
+    let no_env = !settings
+        .iter()
+        .any(|folder| crate::state::exists(&folder.join(".env")));
     for v in &example {
         let set = values.contains_key(&v.key) || std::env::var_os(&v.key).is_some();
         if !set {
+            let file = examples.iter().rev().find(|(_, vars, _)| vars.contains(v));
+            let shown = file.map_or(".env.example", |(shown, ..)| shown);
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Warning,
-                    format!("{} is in .env.example but not set", v.key),
+                    format!("{} is in {shown} but not set", v.key),
                 )
                 .detail("neither .env nor the environment sets it")
-                .fix(format!(
-                    "copy the line for {} from .env.example into .env and fill it in",
-                    v.key
-                ))
-                .at(".env.example", v.line, 1),
+                .fix(if no_env {
+                    format!(
+                        "giong env init writes .env from {shown}; then check the value of {} in it",
+                        v.key
+                    )
+                } else {
+                    format!(
+                        "copy the line for {} from {shown} into .env and fill it in",
+                        v.key
+                    )
+                })
+                .at(shown, v.line, 1),
             );
         }
     }
-    let listen = ["LISTEN", "ADDR", "BIND"]
-        .iter()
-        .find_map(|k| values.get(*k).cloned())
+    // The environment goes before `.env`, as for giong dev.
+    let given = std::env::var("LISTEN").ok().filter(|v| !v.is_empty());
+    let named_in = if given.is_some() {
+        "LISTEN in the environment"
+    } else {
+        ".env"
+    };
+    let listen = given
+        .or_else(|| {
+            let mut keys = ["LISTEN", "ADDR", "BIND"].iter();
+            keys.find_map(|k| values.get(*k).cloned())
+        })
         .or_else(|| values.get("PORT").map(|p| format!("0.0.0.0:{p}")));
-    if let Some(addr) = listen {
+    // Where giong dev takes the next free port for that of LISTEN, one in use
+    // is nothing to put right.
+    let goes_on = values.contains_key("LISTEN") && super::dev::may_take_another_port(root);
+    if let Some(addr) = listen.filter(|_| !goes_on) {
         if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
             if let Err(e) = TcpListener::bind(sock) {
                 if e.kind() == std::io::ErrorKind::AddrInUse && !own_dev_serves(root, sock.port()) {
@@ -870,7 +943,10 @@ fn env_checks(root: &Path, r: &mut Report) {
                             Severity::Warning,
                             format!("{addr} is already in use"),
                         )
-                        .detail("the service is configured to listen there (.env), and another process does")
+                        .detail(format!(
+                            "the service is configured to listen there ({named_in}), and another \
+                             process does"
+                        ))
                         .fix(fix),
                     );
                 }
@@ -882,7 +958,7 @@ fn env_checks(root: &Path, r: &mut Report) {
 /// Whether this project's own `giong dev` runs and listens on `port`: the
 /// service's port is then taken by the service, as it should be.
 fn own_dev_serves(root: &Path, port: u16) -> bool {
-    let Some(state) = super::devctl::read_state(root) else {
+    let Some(state) = super::devctl::state_here(root) else {
         return false;
     };
     super::dev::is_runner(state["pid"].as_u64(), &state["pid_started"])
@@ -981,6 +1057,26 @@ mod tests {
         s
     }
 
+    /// A project without any `.env` gets the one command that writes it, and
+    /// one with a `.env` the line to add.
+    #[test]
+    fn a_missing_env_file_is_one_command_to_write() {
+        let dir = std::env::temp_dir().join(format!("giong-doctor-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env.example"), "GIONG_TEST_UNSET_A=1\n").unwrap();
+        let fix = || {
+            let mut r = Report::new("doctor");
+            env_checks(std::slice::from_ref(&dir), &mut r);
+            assert_eq!(r.findings().len(), 1, "{:?}", r.findings());
+            r.findings()[0].fix.clone()
+        };
+        assert!(fix().starts_with("giong env init "), "{}", fix());
+        std::fs::write(dir.join(".env"), "OTHER=1\n").unwrap();
+        assert!(fix().starts_with("copy the line "), "{}", fix());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The text says what was checked, so "nothing wrong" reads differently
     /// from "nothing looked at"; the usage line names every flag.
     #[test]
@@ -1040,7 +1136,7 @@ mod tests {
         };
         // Another process (this test) holds it.
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         let f = in_use(&r).expect("the port is taken");
         if cfg!(target_os = "linux") {
             let me = std::process::id();
@@ -1053,7 +1149,7 @@ mod tests {
                            "listen": [format!("127.0.0.1:{port}")]});
         std::fs::write(dir.join(".giong/dev.json"), state.to_string()).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&dir, &mut r);
+        env_checks(std::slice::from_ref(&dir), &mut r);
         assert!(in_use(&r).is_some(), "{:?}", r.findings());
         // What a running one names: its own port is not taken by another.
         assert!(dev_listens_on(&state, port));
@@ -1063,6 +1159,17 @@ mod tests {
         ));
         assert!(!dev_listens_on(&json!({"listen": ["127.0.0.1:1"]}), port));
         assert!(!dev_listens_on(&json!({}), port));
+        // In a git worktree the main checkout has it as a rule, and giong dev
+        // takes the next one.
+        std::fs::write(dir.join(".git"), "gitdir: /w/.git/worktrees/a\n").unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(std::slice::from_ref(&dir), &mut r);
+        assert_eq!(in_use(&r), None);
+        // Not for a port that only the service reads.
+        std::fs::write(dir.join(".env"), format!("BIND=127.0.0.1:{port}\n")).unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(std::slice::from_ref(&dir), &mut r);
+        assert!(in_use(&r).is_some(), "{:?}", r.findings());
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1174,6 +1281,36 @@ mod tests {
         assert_eq!(find_line(m, "sqlx"), (7, 1));
     }
 
+    /// In a workspace member the root's `.env` and the member's own count
+    /// together, and a finding names the file it is about.
+    #[test]
+    fn a_members_settings_are_the_workspaces_and_its_own() {
+        let d = std::env::temp_dir().join(format!("giong-doctor-member-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let member = d.join("crates/api");
+        std::fs::create_dir_all(&member).unwrap();
+        let example = "KEY_FROM_ROOT=\nKEY_FROM_MEMBER=\nKEY_FROM_NOWHERE=\n";
+        std::fs::write(member.join(".env.example"), example).unwrap();
+        std::fs::write(d.join(".env"), "KEY_FROM_ROOT=1\nno sign\n").unwrap();
+        std::fs::write(member.join(".env"), "KEY_FROM_MEMBER=1\n").unwrap();
+        let mut r = Report::new("doctor");
+        env_checks(&dotenv::folders(&d, &member), &mut r);
+        let found: Vec<(&str, &str)> = r
+            .findings()
+            .iter()
+            .map(|f| (f.title.as_str(), f.place.as_ref().unwrap().file.as_str()))
+            .collect();
+        let missing = "KEY_FROM_NOWHERE is in crates/api/.env.example but not set";
+        assert_eq!(
+            found,
+            [
+                (".env line 2 is not read: no = in the line", ".env"),
+                (missing, "crates/api/.env.example"),
+            ]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A linked `.env.example` or `.env` is not read (it could name a file
     /// outside the project), and the report says so.
     #[cfg(unix)]
@@ -1185,7 +1322,7 @@ mod tests {
         std::fs::write(d.join("secret"), "aws_secret_access_key=abc\n").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("p/.env.example")).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&d.join("p"), &mut r);
+        env_checks(&[d.join("p")], &mut r);
         let titles: Vec<&str> = r.findings().iter().map(|f| f.title.as_str()).collect();
         assert_eq!(titles, [".env.example is not read"]);
 
@@ -1195,7 +1332,7 @@ mod tests {
         std::fs::write(d.join("secret"), "KEY_ONLY_IN_EXAMPLE=1\n").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("p/.env")).unwrap();
         let mut r = Report::new("doctor");
-        env_checks(&d.join("p"), &mut r);
+        env_checks(&[d.join("p")], &mut r);
         let titles: Vec<&str> = r.findings().iter().map(|f| f.title.as_str()).collect();
         assert_eq!(
             titles,

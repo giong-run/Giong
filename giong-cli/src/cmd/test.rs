@@ -5,7 +5,7 @@
 //! a finding with its panic message.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
+use crate::build;
 use crate::code::Code;
 use crate::dotenv;
 use crate::project::{cargo, cargo_missing, Project};
@@ -219,15 +220,13 @@ fn is_build_setting(key: &str) -> bool {
         || matches!(key, "RUSTFLAGS" | "RUSTDOCFLAGS")
 }
 
-/// The `.env` variables the environment does not set already, and the names
-/// of those left out because they are build settings.
-pub(crate) fn env_from_dotenv(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
-    let Some((vars, _bad)) = dotenv::read(&root.join(".env")) else {
-        return (Vec::new(), Vec::new());
-    };
+/// The variables of the `.env` files in `settings` ([`dotenv::folders`])
+/// that the environment does not set already, and the names of those left
+/// out because they are build settings.
+pub(crate) fn env_from_dotenv(settings: &[PathBuf]) -> (Vec<(String, String)>, Vec<String>) {
     let mut env = Vec::new();
     let mut build = Vec::new();
-    for v in vars {
+    for v in dotenv::of_service(settings, ".env") {
         if is_build_setting(&v.key) {
             build.push(v.key);
         } else if std::env::var_os(&v.key).is_none() {
@@ -235,6 +234,50 @@ pub(crate) fn env_from_dotenv(root: &Path) -> (Vec<(String, String)>, Vec<String
         }
     }
     (env, build)
+}
+
+/// What cargo's environment gets so that the tests and the service of `giong
+/// dev` share what they compile ([`build::incremental_in_ci`]). `extra` is what
+/// cargo gets after its own words ([`cargo_words`]).
+pub(crate) fn as_giong_dev_builds(
+    root: &Path,
+    nextest: bool,
+    extra: &[String],
+) -> Option<(String, String)> {
+    if !giong_dev_was_here(root) || changes_the_build(nextest, extra) {
+        return None;
+    }
+    let (key, value) = build::incremental_in_ci(root, build::FOR_TESTS)?;
+    Some((key.into(), value.into()))
+}
+
+/// Whether `giong dev` runs or ran in `root`. A CI job that builds once has
+/// nothing to share with it, and no use for the cache it would write.
+fn giong_dev_was_here(root: &Path) -> bool {
+    let dir = crate::state::dir(root);
+    let left = |file: &&str| dir.join(file).is_file();
+    ["dev.json", "dev.log"].iter().any(left)
+}
+
+/// Whether the arguments for cargo ask for another profile than that of `giong
+/// dev`, or set something of cargo's configuration, which may be the cache.
+fn changes_the_build(nextest: bool, extra: &[String]) -> bool {
+    // To nextest `--profile` names a profile of its own.
+    let profile = ["--profile", "--cargo-profile"][usize::from(nextest)];
+    let asks = |arg: &String| match arg.strip_prefix('-') {
+        Some(long) if long.starts_with('-') => {
+            let name = arg.split('=').next().unwrap_or_default();
+            [profile, "--release", "--config"].contains(&name)
+        }
+        // `-r`, also joined with others: `-qr`. The rest of one that takes a
+        // value is that value: `-prest`.
+        Some(short) => short
+            .chars()
+            .take_while(|c| !"pjFCZPE".contains(*c))
+            .any(|c| c == 'r'),
+        None => false,
+    };
+    extra.iter().take_while(|arg| *arg != "--").any(asks)
 }
 
 /// The unit tests build small projects with cargo while they run inside
@@ -554,7 +597,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
     };
-    let (env, build_settings) = env_from_dotenv(&project.root);
+    let (mut env, build_settings) = env_from_dotenv(&project.settings_here());
     // A warm build of `giong dev --warm` that runs now makes way rather
     // than hold cargo's lock (src/cmd/warm.rs).
     super::warm::make_way(&project.root);
@@ -563,6 +606,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "dotenv",
         json!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
     );
+    env.extend(as_giong_dev_builds(&project.root, nextest, &args.rest));
     if !build_settings.is_empty() {
         r.push(
             Finding::new(
@@ -887,7 +931,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         )
         .unwrap();
         std::fs::write(dir.join(".env"), "FROM_DOTENV=yes\n").unwrap();
-        let (env, _) = env_from_dotenv(&dir);
+        let (env, _) = env_from_dotenv(std::slice::from_ref(&dir));
         let (first, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert_eq!((first.passed, first.failed), (3, 0), "{first:?}");
         let (second, _, _) =
@@ -899,6 +943,50 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let (broken, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
         assert!(broken.build_error.is_some(), "{broken:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn giong_dev_was_where_it_left_a_file() {
+        let d = std::env::temp_dir().join(format!("giong-test-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".giong")).unwrap();
+        assert!(!giong_dev_was_here(&d));
+        for file in ["dev.json", "dev.log"] {
+            std::fs::write(d.join(".giong").join(file), "").unwrap();
+            assert!(giong_dev_was_here(&d), "{file}");
+            std::fs::remove_file(d.join(".giong").join(file)).unwrap();
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn tests_in_another_profile_are_not_built_as_giong_dev_builds() {
+        let changes = |nextest: bool, extra: &str| {
+            let extra: Vec<String> = extra.split_whitespace().map(String::from).collect();
+            changes_the_build(nextest, &extra)
+        };
+        for extra in ["", "-p api users -- --release", "-prest -q", "-F rt -jr"] {
+            assert!(!changes(false, extra) && !changes(true, extra), "{extra}");
+        }
+        for extra in [
+            "--release",
+            "-p api -r",
+            "-qr",
+            "--config profile.test.incremental=false",
+            "--config=build.incremental=false users",
+        ] {
+            assert!(changes(false, extra) && changes(true, extra), "{extra}");
+        }
+        for (extra, of_nextest) in [
+            ("--profile ci", false),
+            ("--profile=ci", false),
+            ("--cargo-profile release", true),
+            ("--cargo-profile=release", true),
+        ] {
+            assert!(changes(of_nextest, extra), "{extra}");
+            assert!(!changes(!of_nextest, extra), "{extra}");
+        }
+        assert!(!changes(true, "-P release"));
     }
 
     /// A test that leaves a process running, which holds the output pipes

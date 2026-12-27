@@ -102,6 +102,52 @@ fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
 
+/// What no type tells, said by hand.
+#[test]
+fn a_title_an_output_schema_and_a_closed_world() {
+    giong::block_on(async {
+        let schema = json!({
+            "type": "object",
+            "properties": { "sum": { "type": ["integer", "null"], "description": "a and b" } },
+        });
+        let tool = |name| Tool::new(name, "").output_schema(schema.clone());
+        let app = Mcp::new("t", "0")
+            .title("Sums")
+            .tool(tool("free").open_world(false), |_, _: ()| async {
+                Output::json(&json!({ "sum": null }))
+            })
+            .tool(tool("typed").returns::<Sum>(), |_, _: ()| async {
+                Output::json(&json!({ "sum": null }))
+            })
+            .tool(tool("list"), |_, _: ()| async { Output::json(&[1, 2]) })
+            .tool(tool("words"), |_, _: ()| async { Ok(Output::text("3")) })
+            .build(());
+        let (_, answer) = ask(&app, new("server/discover", json!({}), &[])).await;
+        let meta = &answer["result"]["_meta"];
+        let info = &meta["io.modelcontextprotocol/serverInfo"];
+        assert_eq!(
+            *info,
+            json!({ "name": "t", "version": "0", "title": "Sums" })
+        );
+        let (_, answer) = ask(&app, new("tools/list", json!({}), &[])).await;
+        let tools = &answer["result"]["tools"];
+        assert_eq!(tools[0]["outputSchema"], schema);
+        assert_eq!(tools[0]["annotations"], json!({ "openWorldHint": false }));
+        assert_eq!(tools[1]["outputSchema"], schema);
+        for (name, wrong) in [
+            ("free", false),
+            ("typed", true),
+            ("list", true),
+            ("words", true),
+        ] {
+            let (_, answer) = ask(&app, new("tools/call", json!({ "name": name }), &[])).await;
+            let result = &answer["result"];
+            assert_eq!(result["isError"], wrong, "{name}: {answer}");
+            assert_eq!(text(result).starts_with("GIONG-E4503"), wrong, "{answer}");
+        }
+    });
+}
+
 #[test]
 fn a_client_with_a_handshake() {
     giong::block_on(async {
@@ -810,7 +856,7 @@ fn declarations_that_cannot_be() {
         let _ = Mcp::<()>::new("t", "0").tool(tool, |_, _: Tags| text());
     }
     let tool = || Tool::new("t", "");
-    let cases: [(String, &str); 11] = [
+    let cases: [(String, &str); 12] = [
         (refused(|| drop(Tool::new("a b", ""))), "is not a tool name"),
         (
             refused(|| {
@@ -846,6 +892,10 @@ fn declarations_that_cannot_be() {
             "is not a header name",
         ),
         (refused(|| add(tool().returns::<u8>())), "not a struct"),
+        (
+            refused(|| add(tool().output_schema(json!({ "type": "array" })))),
+            "describes no object",
+        ),
         (
             refused(|| drop(Mcp::<()>::new("t", "0").allow_host("http://a"))),
             "is not a host",

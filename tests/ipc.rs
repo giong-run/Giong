@@ -711,6 +711,30 @@ fn an_accept_given_up_leaves_the_channel_to_the_others() {
     });
 }
 
+/// An accept that is given up leaves nothing with the listener: a server
+/// that gives each one a time limit makes a new one every time, and the
+/// listener outlives them all.
+#[test]
+fn an_accept_given_up_leaves_no_waker_behind() {
+    struct Nobody;
+    impl std::task::Wake for Nobody {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = IpcListener::bind(&path.0, 4096).unwrap();
+        let task = std::sync::Arc::new(Nobody);
+        let waker = std::task::Waker::from(task.clone());
+        let mut accepts: Vec<_> = (0..3).map(|_| Box::pin(listener.accept())).collect();
+        for accept in &mut accepts {
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(accept.as_mut().poll(&mut cx).is_pending());
+        }
+        drop((accepts, waker));
+        assert_eq!(std::sync::Arc::strong_count(&task), 1);
+    });
+}
+
 /// Waits until the listener at `path` has taken `n` connections out of its
 /// backlog (the kernel shows those as connected, 03, and one that still
 /// waits as connecting, 02).

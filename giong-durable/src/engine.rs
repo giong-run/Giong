@@ -349,8 +349,9 @@ impl<J: Journal> Durable<J> {
     /// on this worker or another, it returns why.
     ///
     /// The start is recorded together with the workflow's first
-    /// transactional step, or before its first other step: one write less
-    /// than [`start`](Self::start).
+    /// transactional step, or before its first other step, or together with
+    /// the end of a workflow that had none: with a transactional step or
+    /// none, one write less than [`start`](Self::start).
     ///
     /// A workflow waits while the journal does not answer, and so does a
     /// call for it: put a timeout around this to stop waiting. Only a call
@@ -588,9 +589,16 @@ pub(crate) struct Live {
     end: RefCell<Option<End>>,
     /// `durable` or `end` changed.
     changed: Notify,
+    /// `end` changed: apart, so that who waits for that is not woken by the
+    /// start.
+    over: Notify,
     /// Why the workflow's code cannot go on from where it is: set by the
     /// [`Run`] it was given, and taken by the engine.
     pub(crate) broken: RefCell<Option<Error>>,
+    /// The last step whose database seemed to go away under it, how often in a
+    /// row it did, and how often in a row though the journal took writes.
+    #[cfg(feature = "postgres")]
+    lost: Cell<(u32, u32, u32)>,
 }
 
 /// How this worker's part in a workflow ended.
@@ -610,29 +618,40 @@ impl Live {
         self.changed.notify_waiters();
     }
 
-    /// Waits until `look` finds something.
-    async fn until<T>(&self, look: impl Fn(&Live) -> Option<T>) -> T {
-        loop {
-            let changed = self.changed.notified();
-            if let Some(found) = look(self) {
-                return found;
-            }
-            changed.await;
-        }
+    /// Counts that the database seemed to go away under the step `seq`: how
+    /// often in a row it did, and how often though it `takes_writes`.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn lost_again(&self, seq: u32, takes_writes: bool) -> (u32, u32) {
+        let (all, there) = match self.lost.get() {
+            (last, all, there) if last == seq => (all + 1, there + 1),
+            _ => (1, 1),
+        };
+        let there = if takes_writes { there } else { 0 };
+        self.lost.set((seq, all, there));
+        (all, there)
     }
 
     async fn ended(&self) -> End {
-        self.until(|l| l.end.borrow().clone()).await
+        loop {
+            let over = self.over.notified();
+            if let Some(end) = &*self.end.borrow() {
+                return end.clone();
+            }
+            over.await;
+        }
     }
 
     /// Waits until the start is in the journal, or this worker's part is
     /// over, and returns how it ended if it did.
     async fn durable_or_ended(&self) -> Option<End> {
-        self.until(|l| {
-            let end = l.end.borrow().clone();
-            (l.durable.get() || end.is_some()).then_some(end)
-        })
-        .await
+        loop {
+            let changed = self.changed.notified();
+            let end = self.end.borrow().clone();
+            if self.durable.get() || end.is_some() {
+                return end;
+            }
+            changed.await;
+        }
     }
 }
 
@@ -827,6 +846,8 @@ thread_local! {
     /// How often it is read by what waits on this thread.
     pub(crate) static CLOCK_READ_EVERY: Cell<Duration> =
         const { Cell::new(Duration::from_secs(60)) };
+    /// What was said on this thread.
+    pub(crate) static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Milliseconds since the Unix epoch, by the wall clock.
@@ -855,6 +876,13 @@ pub(crate) fn left_until(until: u64) -> Option<Duration> {
     #[cfg(test)]
     let at_most = CLOCK_READ_EVERY.get();
     (!left.is_zero()).then_some(left.min(at_most))
+}
+
+/// Tells whoever reads this process's standard error.
+fn say(what: fmt::Arguments<'_>) {
+    eprintln!("giong-durable: {what}");
+    #[cfg(test)]
+    SAID.with_borrow_mut(|said| said.push(what.to_string()));
 }
 
 /// What the tasks waiting for `key` are registered under. Two workflows that
@@ -963,7 +991,10 @@ impl<J: Journal> Engine<J> {
             durable: Cell::new(matches!(begin, Begin::Resume(_))),
             end: RefCell::default(),
             changed: Notify::new(),
+            over: Notify::new(),
             broken: RefCell::default(),
+            #[cfg(feature = "postgres")]
+            lost: Cell::default(),
         });
         self.live.borrow_mut().insert(key, live.clone());
         if self.jobs.send((live.clone(), begin)).is_err() {
@@ -997,8 +1028,10 @@ impl<J: Journal> Engine<J> {
     /// This worker's part in `live` is over.
     fn end(&self, live: &Rc<Live>, end: End) {
         self.ends.borrow_mut().add(&live.key);
-        // Also when this worker learned late that its finish was recorded.
-        let finished = matches!(end, End::Finished(_));
+        // Also when this worker learned late that its finish was recorded, and
+        // when a start is there that it does not know for its own: that may be
+        // the one it wrote together with the finish, without hearing so.
+        let finished = matches!(end, End::Finished(_) | End::Elsewhere);
         {
             let mut all = self.live.borrow_mut();
             if all.get(&live.key).is_some_and(|l| Rc::ptr_eq(l, live)) {
@@ -1007,6 +1040,7 @@ impl<J: Journal> Engine<J> {
         }
         *live.end.borrow_mut() = Some(end);
         live.changed.notify_waiters();
+        live.over.notify_waiters();
         if finished {
             tell(Some(news_id(&live.key)));
         }
@@ -1188,7 +1222,7 @@ impl<J: Journal> Engine<J> {
 
     /// Waits for what `wait` says until `look` finds it, looking when there
     /// is news of its workflow, but not longer than `until` (milliseconds of
-    /// the wall clock).
+    /// the wall clock), when it looks for the last time.
     pub(crate) async fn wait<T>(
         &self,
         wait: Wait,
@@ -1203,16 +1237,19 @@ impl<J: Journal> Engine<J> {
         };
         loop {
             news.clear();
-            if let Some(found) = look().await? {
-                return Ok(Some(found));
+            let over = until.is_some_and(|until| left_until(until).is_none());
+            let found = look().await?;
+            if over || found.is_some() {
+                return Ok(found);
             }
             loop {
                 let Some(until) = until else {
                     news.next().await;
                     break;
                 };
+                // What came since the last look came in time.
                 let Some(left) = left_until(until) else {
-                    return Ok(None);
+                    break;
                 };
                 // Without news only the clock is looked at again.
                 if giong::time::timeout(left, news.next()).await.is_ok() {
@@ -1366,10 +1403,10 @@ impl<J: Journal> Engine<J> {
             return;
         }
         self.complained.set(Some(now));
-        eprintln!(
-            "giong-durable: the journal fails ({} workflows run here): {error}",
+        say(format_args!(
+            "the journal fails ({} workflows run here): {error}",
             self.live.borrow().len()
-        );
+        ));
     }
 
     /// Says that a step keeps failing, once a minute for each name of a
@@ -1384,17 +1421,18 @@ impl<J: Journal> Engine<J> {
     ) {
         let mut failing = self.failing.borrow_mut();
         if failing.is_due(store::split(key).0, name, Instant::now()) {
-            eprintln!(
-                "giong-durable: step {seq} {name:?} of workflow {key} failed {attempts} times and is tried again: {}",
+            say(format_args!(
+                "step {seq} {name:?} of workflow {key} failed {attempts} times and is tried \
+                 again: {}",
                 failure.text()
-            );
+            ));
         }
     }
 
     /// Stops a workflow whose code cannot go on, until its process starts
     /// next.
     async fn give_up(&self, live: &Rc<Live>, run: u128, error: Error) {
-        eprintln!("giong-durable: {error}");
+        say(format_args!("{error}"));
         let key = &live.key;
         if !live.durable.get() {
             // Of a call that recorded nothing, nothing is left to go on with.
@@ -1549,7 +1587,9 @@ async fn run_to_end<J: Journal>(e: &Rc<Engine<J>>, live: &Rc<Live>, begin: Begin
             Code::DurableClosed => return Some(End::Failed(error)),
             Code::DurableAlreadyStarted => return Some(End::Elsewhere),
             _ => {
-                e.give_up(live, run_id, error).await;
+                // Apart: every workflow that runs would hold the room for
+                // the statement in it, 5 KB, and copy it as it starts.
+                Box::pin(e.give_up(live, run_id, error)).await;
                 return None;
             }
         }
@@ -1781,6 +1821,94 @@ impl Drop for Execution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MemoryJournal;
+
+    /// The engine keeps what ended while somebody reads the journal, and what
+    /// is waited for while somebody waits; no longer, or it would grow with
+    /// each workflow.
+    #[test]
+    fn nothing_is_kept_that_nobody_needs() {
+        giong::block_on(async {
+            let d = Durable::builder(MemoryJournal::new())
+                .workflow("w", async |_: &mut Run<MemoryJournal>, _: ()| Ok(()))
+                .open()
+                .await
+                .unwrap();
+            let e = &d.0;
+            let ended = || e.ends.borrow().of.len();
+            d.call::<_, ()>("w", 0, &()).await.unwrap();
+            assert_eq!(ended(), 0);
+            let first = e.taking();
+            d.call::<_, ()>("w", 1, &()).await.unwrap();
+            let second = e.taking();
+            let key = Key::from("w/1");
+            assert!(first.is_stale(&key) && !second.is_stale(&key));
+            drop(first);
+            assert_eq!(ended(), 1);
+            drop(second);
+            assert_eq!(ended(), 0);
+
+            let wait = Wait::End("w/2".into());
+            let waits = || e.waiting.borrow().get(&wait).copied();
+            let begin = || {
+                let mut waiting = Box::pin(e.wait(wait.clone(), None, async || Ok(None::<()>)));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(waiting.as_mut().poll(&mut cx).is_pending());
+                waiting
+            };
+            let (one, two) = (begin(), begin());
+            assert_eq!(waits(), Some(2));
+            drop(one);
+            assert_eq!(waits(), Some(1));
+            drop(two);
+            assert_eq!(waits(), None);
+        });
+    }
+
+    /// News that comes while the journal is asked is of something the answer
+    /// may not have: it is asked again.
+    #[test]
+    fn news_during_a_look_lead_to_another() {
+        giong::block_on(async {
+            let d = Durable::builder(MemoryJournal::new()).open().await.unwrap();
+            let key = Key::from("w/1");
+            let looks = Cell::new(0);
+            let look = async || {
+                looks.set(looks.get() + 1);
+                if looks.get() == 1 {
+                    tell(Some(news_id(&key)));
+                    return Ok(None);
+                }
+                Ok(Some(()))
+            };
+            let mut found = Box::pin(d.0.wait(Wait::End(key.clone()), None, look));
+            // Without waiting: other tests of this process wake everybody.
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let found = found.as_mut().poll(&mut cx);
+            assert!(matches!(found, Poll::Ready(Ok(Some(())))));
+        });
+    }
+
+    /// What came in time is found when the time is over, although no news of
+    /// it came: another process's is heard of only once in a while. And who
+    /// does not wait looks once.
+    #[test]
+    fn a_wait_looks_when_its_time_is_over() {
+        giong::block_on(async {
+            let d = Durable::builder(MemoryJournal::new()).open().await.unwrap();
+            let wait = async |time, comes| {
+                let (until, looks) = (time_after(time), Cell::new(0));
+                let look = async || {
+                    looks.set(looks.get() + 1);
+                    Ok((comes && left_until(until).is_none()).then_some(()))
+                };
+                let found = d.0.wait(Wait::End("w/1".into()), Some(until), look).await;
+                (found.unwrap(), looks.get())
+            };
+            assert_eq!(wait(Duration::from_millis(50), true).await.0, Some(()));
+            assert_eq!(wait(Duration::ZERO, false).await, (None, 1));
+        });
+    }
 
     #[test]
     fn a_failing_step_is_named_once_a_minute() {
@@ -1801,5 +1929,17 @@ mod tests {
         assert_eq!(said(&mut failing, 200), 20);
         assert_eq!(said(&mut failing, 259), 0);
         assert_eq!(said(&mut failing, 260), 20);
+    }
+
+    /// A workflow is a task for as long as it runs, or waits for a message:
+    /// what is needed only when it goes wrong is not in there.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_workflow_that_waits_holds_little() {
+        fn made_by<A, B, C, F>(_: fn(A, B, C) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let size = made_by(drive::<crate::postgres::PgJournal>);
+        assert!(size < 2_000, "{size} bytes");
     }
 }

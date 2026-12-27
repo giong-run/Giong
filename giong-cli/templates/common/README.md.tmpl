@@ -123,8 +123,9 @@ made at the first start, so there is nothing to install or start. The service
 applies the files of `migrations/` when it starts, in order, each once: `giong db
 new add_age` writes the next file, and `giong dev` applies it when you save it.
 The files are built into the binary, so a container applies them too. `giong db
-status`, `giong db migrate` and `giong db reset --yes` (which empties the file) work
-from the shell; they need the `sqlite3` shell. The tests use a file of their own each.
+status` and `giong db migrate` work from the shell, through the `sqlite3` program;
+`giong db reset --yes` starts over on an empty file and keeps the old one next to it.
+The tests use a file of their own each.
 
 One process owns the file: run one copy of the service per database file (its
 workers share it). For several machines, `giong new --db postgres` writes the same

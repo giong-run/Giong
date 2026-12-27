@@ -74,8 +74,9 @@ const STALLED: Duration = Duration::from_millis(5);
 ///
 /// **With sentinels** ([`Config::sentinels`], the `sentinel` feature), each
 /// new connection goes to the primary the sentinels name, and the pool
-/// also listens to one sentinel at a time for failovers (`+switch-master`):
-/// when one is announced, the connections to the old primary take no new
+/// also listens to one sentinel at a time for failovers (`+switch-master`),
+/// and asks it where the primary is when it begins to: when that is another
+/// server, the connections to the old primary take no new
 /// command and close once the commands already on them are answered, so
 /// the next command goes to the new primary. Without this, the old
 /// primary, if still up, would take writes until the sentinels turn it
@@ -180,6 +181,9 @@ struct State {
     taken: usize,
     connecting: usize,
     waiting: usize,
+    /// The commands that wait for a connection.
+    commands: Commands,
+    /// The tasks that wait in `take`.
     waiters: Vec<Waker>,
     /// The last attempt to open a connection failed, and none has opened
     /// since: the error. Meanwhile one attempt runs at a time, and the tasks
@@ -198,9 +202,13 @@ struct State {
     /// The task that closes idle and old connections is running.
     reaper: bool,
     reaper_waker: Option<Waker>,
-    /// Counts the failovers seen (with sentinels): connections opened
-    /// before the last one go to the old primary, and are left behind.
+    /// Counts how often the watch on the sentinels said where the primary
+    /// is: a connection opened before the last time goes to the old one,
+    /// and is left behind, unless it goes to `primary`.
     generation: u64,
+    /// Where the primary was the last time.
+    #[cfg(feature = "sentinel")]
+    primary: Option<(String, u16)>,
     /// The task that watches the sentinels for failovers is running.
     #[cfg(feature = "sentinel")]
     watcher: bool,
@@ -208,6 +216,43 @@ struct State {
     watcher_waker: Option<Waker>,
     /// The pool was dropped.
     stopped: bool,
+}
+
+/// The shared commands that wait for a connection. All are woken at once.
+#[derive(Default)]
+struct Commands {
+    wakers: Vec<Waker>,
+    /// Those not woken: as many as `wakers`, less the ones that gave up.
+    asleep: usize,
+    /// Those woken that have not looked yet.
+    called: usize,
+    /// How often they were woken.
+    round: u64,
+}
+
+impl Commands {
+    /// One waits. Returns the round, for [`leave`](Self::leave).
+    fn wait(&mut self, waker: Waker) -> u64 {
+        self.wakers.push(waker);
+        self.asleep += 1;
+        self.round
+    }
+
+    /// One that waited since `round` looks again, or gives up.
+    fn leave(&mut self, round: u64) {
+        if round == self.round {
+            self.asleep -= 1;
+        } else {
+            self.called -= 1;
+        }
+    }
+
+    /// Those to wake now.
+    fn call(&mut self) -> Vec<Waker> {
+        self.round += 1;
+        self.called += std::mem::take(&mut self.asleep);
+        std::mem::take(&mut self.wakers)
+    }
 }
 
 /// An open connection that is not taken.
@@ -226,7 +271,8 @@ struct Member {
     /// Past its lifetime, or opened before a failover: takes no new shared
     /// command, and closes once free.
     retiring: bool,
-    /// The pool's `generation` when it was opened.
+    /// The pool's `generation` when it was opened, or the later one it was
+    /// found to be good for.
     generation: u64,
 }
 
@@ -341,11 +387,15 @@ impl State {
     /// Sets aside one connection for each task waiting in `take`, but
     /// leaves shared commands at least one unless the pool holds only one.
     /// Returns whether a connection went back to shared commands.
-    fn balance(&mut self, max_size: usize) -> bool {
+    ///
+    /// The only connection is set aside when a task of `take` looks, and not
+    /// for a command: those that wait go before that task.
+    fn balance(&mut self, max_size: usize, who: Waiter) -> bool {
         let untaken = self.shared.len() + self.draining.len();
         let keep = if max_size == 1 { 0 } else { 1 };
         let want = self.takers.len().min(untaken.saturating_sub(keep));
-        while self.draining.len() < want {
+        let aside = max_size > 1 || who == Waiter::Take;
+        while aside && self.draining.len() < want {
             // The least busy one is free soonest.
             let Some(i) =
                 (0..self.shared.len()).min_by_key(|&i| Rc::strong_count(&self.shared[i].client))
@@ -364,15 +414,32 @@ impl State {
         returned
     }
 
-    /// A failover: the open connections go to the old primary. They take no
-    /// new command, and close once the commands on them are answered; those
-    /// taken close when they come back.
+    /// The sentinels say where the primary is, maybe after a failover. The
+    /// open connections that go elsewhere take no new command, and close
+    /// once the commands on them are answered; those taken close when they
+    /// come back.
     #[cfg(feature = "sentinel")]
-    fn failed_over(&mut self) {
+    fn primary_is(&mut self, at: (String, u16)) {
         self.generation += 1;
         for m in self.shared.iter_mut().chain(&mut self.draining) {
-            m.retiring = true;
+            if m.client.goes_to(&at) {
+                m.generation = self.generation;
+            } else {
+                m.retiring = true;
+            }
         }
+        self.primary = Some(at);
+    }
+
+    /// Whether `client`, opened in `generation`, goes to the primary as far
+    /// as the pool knows.
+    fn is_current(&self, client: &Client, generation: u64) -> bool {
+        #[cfg(feature = "sentinel")]
+        if self.primary.as_ref().is_some_and(|at| client.goes_to(at)) {
+            return true;
+        }
+        let _ = client;
+        generation == self.generation
     }
 
     /// Hands a connection no command is using to the task taking it.
@@ -408,7 +475,7 @@ impl Drop for Ticket<'_> {
         {
             let mut st = self.pool.inner.state.borrow_mut();
             st.takers.retain(|&t| t != n);
-            st.balance(self.pool.inner.max_size);
+            st.balance(self.pool.inner.max_size, Waiter::Take);
         }
         // The next taker may go, and a connection set aside for this one
         // may be back with shared commands.
@@ -433,12 +500,29 @@ impl Drop for Connecting<'_> {
 }
 
 /// Undoes the `waiting` count however the wait ends.
-struct Waiting<'a>(&'a Pool);
+struct Waiting<'a> {
+    pool: &'a Pool,
+    /// Since when a command waits: see [`Commands::wait`].
+    round: Option<u64>,
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.inner.state.borrow_mut().waiting -= 1;
+        let mut st = self.pool.inner.state.borrow_mut();
+        st.waiting -= 1;
+        if let Some(round) = self.round {
+            st.commands.leave(round);
+        }
     }
+}
+
+/// What a task waits with [`Pool::acquire`] for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiter {
+    /// A shared connection, for one command.
+    Command,
+    /// A connection of its own, in [`Pool::take`].
+    Take,
 }
 
 impl Pool {
@@ -572,7 +656,9 @@ impl Pool {
     /// ```
     ///
     /// Waits up to the [wait timeout](Self::wait_timeout) when every
-    /// connection is taken or busy and the pool is full.
+    /// connection is taken or busy and the pool is full. Tasks waiting here
+    /// are served in the order they came, and commands that wait for a
+    /// connection go before a task that asks for one anew.
     ///
     /// Cancel safe: if the future is dropped, no connection is taken.
     pub async fn take(&self) -> Result<PooledClient, Error> {
@@ -581,7 +667,7 @@ impl Pool {
             number: Cell::new(None),
         };
         let client = self
-            .acquire(|st, max| {
+            .acquire(Waiter::Take, |st, max| {
                 // Tasks that came first go first.
                 if st.takers.front().copied() == ticket.number.get() || st.takers.is_empty() {
                     if let Some(client) = st.take_idle() {
@@ -597,7 +683,7 @@ impl Pool {
                     st.next_ticket += 1;
                     st.takers.push_back(n);
                     ticket.number.set(Some(n));
-                    st.balance(max);
+                    st.balance(max, Waiter::Take);
                 }
                 Decision::Wait
             })
@@ -671,16 +757,13 @@ impl Pool {
             st.watcher_waker = Some(waker.clone());
             !st.stopped
         };
-        let failed_over = move || {
+        let primary_is = move |at| {
             if let Some(state) = same.upgrade() {
-                state.borrow_mut().failed_over();
+                state.borrow_mut().primary_is(at);
             }
         };
-        giong::spawn(crate::sentinel::watch(
-            self.inner.config.clone(),
-            alive,
-            failed_over,
-        ));
+        let watch = crate::sentinel::watch(self.inner.config.clone(), alive, primary_is);
+        giong::spawn(watch);
     }
 
     /// The least busy shared connection, or a new one if every open one is
@@ -692,7 +775,7 @@ impl Pool {
     /// connection.
     async fn shared(&self) -> Result<Lent<'_>, Error> {
         let client = self
-            .acquire(|st, max| {
+            .acquire(Waiter::Command, |st, max| {
                 let room = st.room(max);
                 // The clock is read only if a connection is busy.
                 let mut now = None;
@@ -749,13 +832,14 @@ impl Pool {
                 let mut st = self.inner.state.borrow_mut();
                 // Opened to the primary of before a failover seen meanwhile:
                 // used for this command, then left behind.
-                let retiring = generation != st.generation;
+                let current = st.is_current(&c, generation);
+                let generation = if current { st.generation } else { generation };
                 st.shared.push(Member {
                     client: c.clone(),
                     lent: false,
                     used: Instant::now(),
                     expires: self.expiry(),
-                    retiring,
+                    retiring: !current,
                     generation,
                 });
                 c
@@ -767,11 +851,29 @@ impl Pool {
         })
     }
 
-    /// Wakes every task waiting for a connection, to look again.
+    /// Wakes every task waiting for a connection, to look again: the commands
+    /// first (see [`let_called_look`](Self::let_called_look)).
     fn notify(&self) {
-        let waiters = std::mem::take(&mut self.inner.state.borrow_mut().waiters);
-        for w in waiters {
+        let (commands, tasks) = {
+            let mut st = self.inner.state.borrow_mut();
+            (st.commands.call(), std::mem::take(&mut st.waiters))
+        };
+        for w in commands.into_iter().chain(tasks) {
             w.wake();
+        }
+    }
+
+    /// Before a task of `take` looks: a command that was called for room looks
+    /// first. That task may be the one which made the room, and asks again at
+    /// once, over and over. Two turns, as a set of futures in one task may poll
+    /// a future again at once when it wakes itself, before the command's task
+    /// runs; no more, as the command may be a future that nobody polls.
+    async fn let_called_look(&self) {
+        for _ in 0..2 {
+            if self.inner.state.borrow().commands.called == 0 {
+                break;
+            }
+            giong::yield_now().await;
         }
     }
 
@@ -779,6 +881,7 @@ impl Pool {
     /// opened for the caller (`Err(client)`), or the wait times out.
     async fn acquire<T>(
         &self,
+        kind: Waiter,
         mut decide: impl FnMut(&mut State, usize) -> Decision<T>,
     ) -> Result<Result<T, (Client, u64)>, Error> {
         let _wait = giong::observe::wait(giong::observe::Wait::Pool, "redis");
@@ -790,6 +893,9 @@ impl Pool {
         let failed_before = self.inner.state.borrow().connect_errors;
         let mut waited = false;
         loop {
+            if kind == Waiter::Take {
+                self.let_called_look().await;
+            }
             let (decision, returned) = {
                 let mut st = self.inner.state.borrow_mut();
                 let none_open = st.shared.is_empty() && st.draining.is_empty() && st.taken == 0;
@@ -811,7 +917,7 @@ impl Pool {
                 // (`READONLY`, after a failover), are left behind; they
                 // close once the commands on them are answered.
                 let swept = st.sweep(None, self.inner.idle_timeout);
-                let returned = st.balance(self.inner.max_size) || swept;
+                let returned = st.balance(self.inner.max_size, kind) || swept;
                 (decide(&mut st, self.inner.max_size), returned)
             };
             if returned {
@@ -848,18 +954,22 @@ impl Pool {
                 Decision::Wait => {
                     waited = true;
                     self.inner.state.borrow_mut().waiting += 1;
-                    let _waiting = Waiting(self);
+                    let mut waiting = Waiting {
+                        pool: self,
+                        round: None,
+                    };
                     let mut registered = false;
                     let woken = poll_fn(|cx| {
                         if registered {
                             return Poll::Ready(());
                         }
                         registered = true;
-                        self.inner
-                            .state
-                            .borrow_mut()
-                            .waiters
-                            .push(cx.waker().clone());
+                        let mut st = self.inner.state.borrow_mut();
+                        if kind == Waiter::Command {
+                            waiting.round = Some(st.commands.wait(cx.waker().clone()));
+                        } else {
+                            st.waiters.push(cx.waker().clone());
+                        }
                         Poll::Pending
                     });
                     let timed_out = match deadline {
@@ -923,7 +1033,9 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             st.rest(now, period);
             if room {
                 // Room for a new connection.
-                std::mem::take(&mut st.waiters)
+                let mut all = st.commands.call();
+                all.append(&mut st.waiters);
+                all
             } else {
                 Vec::new()
             }
@@ -1007,14 +1119,15 @@ impl Drop for PooledClient {
                     // Past its lifetime: closed (dropped) instead of going
                     // back.
                     st.recycled += 1;
-                } else if self.generation == st.generation {
+                } else if st.is_current(&client, self.generation) {
+                    let generation = st.generation;
                     st.shared.push(Member {
                         client: Rc::new(client),
                         lent: false,
                         used: now,
                         expires: self.expires,
                         retiring: false,
-                        generation: self.generation,
+                        generation,
                     });
                 }
             }

@@ -48,6 +48,9 @@ fn child() {
         "none" => case_none(),
         "read_only" => case_read_only(),
         "read_write" => case_read_write(),
+        "parent" => case_parent(),
+        "parent_of_another_kind" => case_parent_of_another_kind(),
+        "narrower" => case_narrower(),
         "require" => case_require(),
         "audit" => case_audit(),
         "conflict" => case_conflict(),
@@ -347,6 +350,114 @@ fn case_epoll() {
         .unwrap();
 }
 
+/// A process in a sandbox that allows every file operation starts one whose
+/// sandbox allows reading, then one whose sandbox allows none. The kernel
+/// keeps the parent's restrictions on both, and neither can take them back
+/// to give its own.
+fn case_parent() {
+    giong::Builder::new()
+        .sandbox(Sandbox::best_effort().files(FileAccess::ReadWrite))
+        .block_on(async {})
+        .unwrap();
+    run_case("read_only", &[]);
+    run_case("none", &[]);
+    if expect_complete() {
+        run_case("require", &[]);
+    }
+}
+
+/// The same with a parent that is not giong: a service manager may restrict
+/// a service by its privileges, without `no_new_privs`, and start it without
+/// them.
+fn case_parent_of_another_kind() {
+    // SAFETY: a plain query.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("note: only root restricts a thread without no_new_privs");
+        return;
+    }
+    // `struct io_uring_task_restriction`: how many there are, then 16 bytes
+    // for each. All operations of Linux 7.0 and what it registers, every flag.
+    let sqe_op = |op: u8| [1, 0, op, 0];
+    let register_op = |op: u8| [0, 0, op, 0];
+    let entries: Vec<[u8; 4]> = (0..=64)
+        .map(sqe_op)
+        .chain((0..=37).map(register_op))
+        .chain([[2, 0, 0xff, 0]])
+        .collect();
+    let mut arg = vec![0u32; 4 + 4 * entries.len()];
+    arg[0] = u32::from_ne_bytes({
+        let n = (entries.len() as u16).to_ne_bytes();
+        [0, 0, n[0], n[1]]
+    });
+    for (i, entry) in entries.iter().enumerate() {
+        arg[4 + 4 * i] = u32::from_ne_bytes(*entry);
+    }
+    const REGISTER_RESTRICTIONS: u32 = 11;
+    // SAFETY: the kernel reads the header and as many entries as it names.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            -1,
+            REGISTER_RESTRICTIONS,
+            arg.as_ptr(),
+            1,
+        )
+    };
+    if done != 0 {
+        let e = std::io::Error::last_os_error();
+        assert!(!expect_complete(), "{e}");
+        eprintln!("note: no per-task restrictions on this kernel: {e}");
+        return;
+    }
+    assert!(!no_new_privs());
+    const CAP_SYS_ADMIN: i32 = 21;
+    // SAFETY: plain prctl with integer arguments: what this thread starts
+    // does not get the capability.
+    let dropped = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0) };
+    assert_eq!(dropped, 0, "{}", std::io::Error::last_os_error());
+    run_case("read_only", &[]);
+    run_case("none", &[]);
+    if expect_complete() {
+        run_case("require", &[]);
+    }
+}
+
+/// A second runtime that allows less than the first of its process: the
+/// first one's restrictions are on the thread, and its worker's ring has them.
+fn case_narrower() {
+    let run = |files| {
+        giong::Builder::new()
+            .sandbox(Sandbox::best_effort().files(files))
+            .block_on(async { giong::sandbox::report().unwrap() })
+            .unwrap()
+    };
+    let first = run(FileAccess::ReadWrite);
+    if !has_task_layer(&first) {
+        eprintln!("note: no per-task restrictions on this kernel: {first:?}");
+        return;
+    }
+    for (files, operations) in [(FileAccess::ReadOnly, 19), (FileAccess::None, 17)] {
+        let report = run(files);
+        let of = |layer| report.layer(layer).unwrap();
+        // The thread cannot have both, and the report says so.
+        assert_eq!(of(Layer::TaskRestrictions).state, LayerState::Unavailable);
+        if files == FileAccess::ReadOnly {
+            assert_eq!(of(Layer::OpenFilters).state, LayerState::Unavailable);
+        }
+        let ring = of(Layer::RingRestrictions);
+        if ring.state != LayerState::NotNeeded {
+            assert_eq!(ring.state, LayerState::Applied, "{report:?}");
+            let narrowed = format!("filters keep them to the {operations} operations");
+            assert!(ring.detail.contains(&narrowed), "{narrowed}: {report:?}");
+        }
+    }
+    // The first one's sandbox is as it was.
+    let again = run(FileAccess::ReadWrite);
+    for (now, before) in again.layers.iter().zip(&first.layers) {
+        assert_eq!((now.layer, now.state), (before.layer, before.state));
+    }
+}
+
 /// A multi-worker runtime: every worker gets the sandbox, and so do the
 /// calling thread and a blocking thread.
 fn case_run() {
@@ -423,6 +534,23 @@ fn read_only_sandbox_reads_and_refuses_changes() {
 #[test]
 fn read_write_sandbox_allows_every_file_operation() {
     run_case("read_write", &[]);
+}
+
+#[test]
+fn a_process_started_in_a_wider_sandbox_keeps_to_its_own() {
+    run_case("parent", &[]);
+    run_case("parent", &[("GIONG_DRIVER", "epoll")]);
+}
+
+#[test]
+fn a_process_that_something_else_restricted_keeps_to_its_sandbox() {
+    run_case("parent_of_another_kind", &[]);
+    run_case("parent_of_another_kind", &[("GIONG_DRIVER", "epoll")]);
+}
+
+#[test]
+fn a_second_sandbox_that_allows_less_narrows_its_workers_rings() {
+    run_case("narrower", &[]);
 }
 
 #[test]

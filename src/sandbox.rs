@@ -23,9 +23,10 @@
 //!   classic BPF filters on `openat` and `openat2` that refuse an open for
 //!   writing, creating or truncating, on the workers' rings and on new rings.
 //! - `Layer::ConnectFilters` (Linux 7.2.11, feature `unstable-grants`, only
-//!   with an effect manifest whose connect rules are all addresses and
-//!   ranges): a classic BPF filter on io_uring's `connect` that lets a ring
-//!   reach only those addresses and ports (and Unix sockets), from start-up.
+//!   on the io_uring driver and with an effect manifest whose connect rules
+//!   are all addresses and ranges): a classic BPF filter on io_uring's
+//!   `connect` that lets a ring reach only those addresses and ports (and
+//!   Unix sockets), from start-up.
 //!   [`seal`] then refuses `connect(2)` on an io_uring runtime, so that the
 //!   rings are the only way to connect. Kernels from 7.2 to 7.2.10 gave the
 //!   filter a zeroed end of some IPv6 addresses (CVE-2026-99042): giong uses
@@ -36,9 +37,11 @@
 //! [`Builder::block_on`], every worker, and every thread they or giong's
 //! thread pools start after. The kernel keeps these restrictions for the life
 //! of each thread: they outlive the runtime and cannot be lifted. Child
-//! processes inherit the per-task restrictions too, except across `execve`
-//! on Linux 7.0 to 7.1.7, which drop them (CVE-2026-80713, fixed in 7.1.8
-//! and 7.2; a sealed process cannot `execve`).
+//! processes inherit the per-task restrictions too, except that `execve` on
+//! Linux 7.0 to 7.1.7 drops them from a thread that has used io_uring
+//! (CVE-2026-80713, fixed in 7.1.8 and 7.2; a sealed process cannot
+//! `execve`). A child with a sandbox of its own that allows less adds
+//! filters to what it inherited.
 //!
 //! What the sandbox allows:
 //!
@@ -112,7 +115,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{Code, Error};
@@ -399,9 +402,60 @@ fn sealed_lines() -> Vec<LayerReport> {
 }
 
 /// `true` once [`seal`] has run in this process.
-#[cfg(feature = "unstable-grants")]
-pub(crate) fn is_sealed() -> bool {
+fn is_sealed() -> bool {
     !SEALED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Set by the seal that takes away the right to open files, before it does:
+/// who is refused a file then always finds it set.
+static FILES_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// `true` once a [`seal`] with [`FileAccess::None`] has taken (or is about to
+/// take) away the right to open files, other than those of an effect
+/// manifest. For this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn cannot_open_files() -> bool {
+    FILES_CLOSED.load(Ordering::Acquire)
+}
+
+/// Whether a seal of `sandbox` takes away the right to open files.
+fn closes_files(sandbox: &Sandbox) -> bool {
+    cfg!(target_os = "linux")
+        && sandbox.mode != Mode::Audit
+        && baseline(sandbox) == FileAccess::None
+}
+
+/// What [`before_seal`] was given.
+type Asked = Vec<fn()>;
+
+/// `None` once a seal has called it.
+static BEFORE_SEAL: Mutex<Option<Asked>> = Mutex::new(Some(Asked::new()));
+
+/// Has [`seal`] call `f`, once, before it takes away the right to open files:
+/// for what is read from files only when it is needed, which can be after the
+/// seal. When it has called what it was given already, `f` is called here,
+/// where it may open files no more ([`cannot_open_files`]). `f` runs on a
+/// worker, so it must be quick; it must not panic nor call this function. For
+/// this workspace's crates, not part of the API.
+#[doc(hidden)]
+pub fn before_seal(f: fn()) {
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(asked) = &mut *asked {
+        return asked.push(f);
+    }
+    drop(asked);
+    f();
+}
+
+/// Opens and reads what is asked for later, before a seal of `sandbox` takes
+/// away the right to. Two seals at once: neither goes on before it is done.
+fn keep_files(sandbox: &Sandbox) {
+    if !closes_files(sandbox) || is_sealed() {
+        return;
+    }
+    crate::observe::keep_files();
+    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    asked.take().into_iter().flatten().for_each(|f| f());
 }
 
 /// Seals the current runtime's process: applies the sandbox's last layers
@@ -422,11 +476,16 @@ pub(crate) fn is_sealed() -> bool {
 /// because LeakSanitizer attaches to the process with `ptrace`; run sealed
 /// processes with `ASAN_OPTIONS=detect_leaks=0`.
 ///
-/// What says how much memory is left (`/proc/meminfo` and the memory limits
-/// and use of the process's cgroups) is opened before the layers are applied
-/// and stays open for reading, so that a server started after the seal still
-/// refuses new connections when memory runs out (giong-http's
-/// `Server::min_free_memory`).
+/// With [`FileAccess::None`] the process can open no file from then on, so
+/// the seal first sees to what giong's crates read later:
+///
+/// * What says how much memory is left (`/proc/meminfo` and the memory limits
+///   and use of the process's cgroups) stays open for reading, so that a
+///   server started after the seal still refuses new connections when memory
+///   runs out (giong-http's `Server::min_free_memory`). So do the process's
+///   figures in [`metrics`](crate::metrics).
+/// * giong-mcp's figures and limits stay readable for a server started before
+///   the seal.
 ///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.
@@ -449,9 +508,9 @@ pub(crate) fn is_sealed() -> bool {
 /// Returns the current worker's [`report`], with the new layers.
 ///
 /// Cancel safe in that dropping the future leaves nothing half done that
-/// matters: the layers are applied at its first poll, whole or not at all,
-/// and stay; a dropped proof is simply not reported (the next call proves
-/// again).
+/// matters: the layers are applied in one step, whole or not at all, and
+/// stay. Dropped before that step, it leaves the process unsealed; dropped
+/// after, its proof is simply not reported (the next call proves again).
 ///
 /// ```no_run
 /// use giong::sandbox::{FileAccess, Network, Sandbox};
@@ -491,7 +550,7 @@ pub async fn seal() -> io::Result<Report> {
     if sandbox.network == Network::Connect {
         warm_resolvers().await;
     }
-    crate::observe::keep_files();
+    keep_files(&sandbox);
     seal_layers(&sandbox);
     let proof = prove(&sandbox).await;
     {
@@ -555,7 +614,14 @@ fn seal_layers(sandbox: &Sandbox) {
         return;
     }
     #[cfg(target_os = "linux")]
-    lines.extend(seal::apply(sandbox));
+    {
+        FILES_CLOSED.store(closes_files(sandbox), Ordering::Release);
+        lines.extend(seal::apply(sandbox));
+        // Neither layer, with Sandbox::best_effort: files stay open to it.
+        if lines.iter().all(|l| l.state != LayerState::Applied) {
+            FILES_CLOSED.store(false, Ordering::Release);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = sandbox;
@@ -948,14 +1014,18 @@ pub(crate) fn apply_thread(sandbox: &Sandbox) -> io::Result<Vec<LayerReport>> {
             if sandbox.mode == Mode::Require {
                 return Err(conflict(files, other));
             }
-            return Ok(vec![LayerReport {
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut lines = vec![LayerReport {
                 layer: Layer::TaskRestrictions,
                 state: LayerState::Unavailable,
                 detail: format!(
                     "another runtime of this process already restricted its threads with \
                      FileAccess::{other:?}, and a thread keeps the first restriction it gets"
                 ),
-            }]);
+            }];
+            #[cfg(target_os = "linux")]
+            lines.extend(linux::apply_beside(files, other));
+            return Ok(lines);
         }
     }
     Ok(apply_thread_here(files))
@@ -982,18 +1052,41 @@ fn apply_thread_here(_files: FileAccess) -> Vec<LayerReport> {
     ]
 }
 
+/// The [`FileAccess`] of the thread layer this process applied, if any.
+fn thread_policy() -> Option<FileAccess> {
+    decode(THREAD_POLICY.load(Ordering::Acquire))
+}
+
+/// What a thread that the caller starts has from it: for [`note_given`] or
+/// [`cover_thread`], called on that thread.
+pub(crate) fn given_to_threads() -> u8 {
+    #[cfg(target_os = "linux")]
+    return linux::thread_filters();
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// Notes on a thread that giong starts what it has from the one that started
+/// it, before a sandbox is applied to it.
+pub(crate) fn note_given(given: u8) {
+    #[cfg(target_os = "linux")]
+    linux::note_given(given);
+    #[cfg(not(target_os = "linux"))]
+    let _ = given;
+}
+
 /// Gives a thread that giong starts (a blocking or compute thread) the
 /// thread layer this process applied, if any. A thread started by a covered
-/// thread already has it from its parent; this covers the others. Without a
-/// sandbox it is one atomic load.
-pub(crate) fn cover_thread() {
-    let Some(files) = decode(THREAD_POLICY.load(Ordering::Acquire)) else {
+/// thread already has it from its parent; this covers the others, and adds
+/// what the parent did not have (`given`). Without a sandbox it is one
+/// atomic load.
+pub(crate) fn cover_thread(given: u8) {
+    let Some(files) = thread_policy() else {
         return;
     };
+    note_given(given);
     #[cfg(target_os = "linux")]
-    {
-        let _ = linux::apply_thread(files);
-    }
+    let _ = linux::apply_thread(files);
     #[cfg(not(target_os = "linux"))]
     let _ = files;
 }
@@ -1056,7 +1149,23 @@ pub(crate) fn finish(
             // worker's ring and on new rings. The worst of the two counts.
             Layer::OpenFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
             #[cfg(feature = "unstable-grants")]
-            Layer::ConnectFilters => lines.max_by_key(|l| rank(l.state)).cloned(),
+            Layer::ConnectFilters => {
+                let line = lines.max_by_key(|l| rank(l.state)).cloned();
+                // On the thread's new rings alone it says nothing of the
+                // worker's own connects.
+                let on_ring = ring.iter().any(|l| l.layer == layer);
+                line.map(|l| match l.state {
+                    LayerState::Applied if !on_ring => LayerReport {
+                        state: LayerState::Unavailable,
+                        detail: "this worker runs on the epoll driver and connects with \
+                                 connect(2), which no ring's filter sees: Landlock keeps \
+                                 connects to the manifest's ports"
+                            .into(),
+                        ..l
+                    },
+                    _ => l,
+                })
+            }
             _ => lines.next().cloned(),
         };
         layers.push(line.unwrap_or_else(|| LayerReport {
@@ -1289,5 +1398,40 @@ mod tests {
             w.report.layer(Layer::OpenFilters).unwrap().state,
             LayerState::Unavailable
         );
+    }
+
+    /// An epoll worker connects with connect(2): a filter on its thread's
+    /// new rings is no filter on its connects.
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    fn connect_filters_on_new_rings_alone_do_not_hold_a_worker() {
+        let line = |layer, state| LayerReport {
+            layer,
+            state,
+            detail: String::new(),
+        };
+        let connects = |ring, thread| {
+            let lines = |state: Option<_>| {
+                state
+                    .map(|s| line(Layer::ConnectFilters, s))
+                    .into_iter()
+                    .collect()
+            };
+            finish(&Sandbox::best_effort(), lines(ring), lines(thread))
+                .unwrap()
+                .report
+                .layer(Layer::ConnectFilters)
+                .unwrap()
+                .clone()
+        };
+        let applied = Some(LayerState::Applied);
+        assert_eq!(connects(applied, applied).state, LayerState::Applied);
+        let l = connects(None, applied);
+        assert_eq!(l.state, LayerState::Unavailable);
+        assert!(l.detail.contains("epoll"), "{}", l.detail);
+        // What the thread says is otherwise kept.
+        let l = connects(None, Some(LayerState::NotNeeded));
+        assert_eq!(l.state, LayerState::NotNeeded);
+        assert_eq!(l.detail, "");
     }
 }

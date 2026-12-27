@@ -23,7 +23,7 @@ use crate::record::matcher::Missing;
 use crate::record::replay::{self, Outcome};
 use crate::record::secret;
 use crate::report::{Failure, Finding, Report, Severity};
-use crate::service::{self, DevState};
+use crate::service;
 use crate::web_client::Base;
 
 pub const COMMAND: Command = Command {
@@ -202,14 +202,14 @@ fn source(args: &Args) -> Result<Source, Failure> {
             (p.display().to_string(), exchange::read(BufReader::new(f)))
         }
         None => {
-            let root = service::project_root().ok_or_else(|| {
+            service::project_root().ok_or_else(|| {
                 Failure::new(
                     Code::NO_RECORDING,
                     "no project here, so no giong dev log to read",
                     "run giong record inside the project, or pass --from <log file>",
                 )
             })?;
-            let log = DevState::read(&root).and_then(|d| d.log).ok_or_else(|| {
+            let log = service::dev_state().and_then(|d| d.log).ok_or_else(|| {
                 Failure::new(
                     Code::NO_RECORDING,
                     "giong dev is not running here, so there is no log to read",

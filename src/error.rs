@@ -981,6 +981,9 @@ codes! {
     /// The answer to an MCP request is larger than giong-mcp-server sends
     /// (4 MiB).
     McpServerAnswerTooLarge = 4504, InvalidData, "the MCP answer is too large";
+    /// What a client held for a call that asked its user (`Call::ask`) is
+    /// not signed by this server, belongs to another call, or is too old.
+    McpServerState = 4505, InvalidInput, "the state of the call cannot be used";
 }
 
 impl Code {

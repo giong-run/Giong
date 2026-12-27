@@ -4,17 +4,19 @@
 //! reads its real environment and never a file.
 //!
 //! `.env.example` (committed) lists every key the service reads; `.env`
-//! (ignored by git) holds this machine's values.
+//! (ignored by git) holds this machine's values. In a member of a workspace
+//! both are the workspace's and the member's own together, the member's
+//! winning, as `giong dev` gives them to the service.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use giong_json::json;
+use giong_json::{json, Value};
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::code::Code;
 use crate::dotenv::{self, Var};
-use crate::project::find_manifest_dir;
+use crate::project::{find_manifest_dir, settings_folders};
 use crate::report::{Failure, Finding, Report, Severity};
 
 pub const COMMAND: Command = Command {
@@ -31,7 +33,9 @@ pub const COMMAND: Command = Command {
             error. init: writes .env from .env.example when there is none. get: one value, \
             the environment first, then .env (for scripts: giong env get DATABASE_URL). \
             show prints a value that only the environment sets as set, without the value, \
-            unless --reveal is given.",
+            unless --reveal is given. In a member of a workspace, the files of the \
+            workspace's root are read too, and the member's own win; init writes the \
+            member's.",
     flags: &[Flag {
         name: "reveal",
         kind: Kind::Switch,
@@ -212,21 +216,51 @@ fn root() -> Result<std::path::PathBuf, Failure> {
     })
 }
 
-/// The variables of a `.env`-style file, never read through a link (a
+/// A `.env` or `.env.example` that is there.
+struct File {
+    /// Its path as shown, from the package's directory.
+    name: String,
+    vars: Vec<Var>,
+    bad: Vec<dotenv::BadLine>,
+}
+
+/// The files called `name` in `folders`, never read through a link (a
 /// cloned repository can commit `.env -> ~/.aws/credentials`).
-fn read(path: &Path) -> Result<(Vec<Var>, Vec<dotenv::BadLine>, bool), Failure> {
-    match crate::state::read_to_string(path) {
-        Ok(text) => {
-            let (v, b) = dotenv::parse(&text);
-            Ok((v, b, true))
+fn read(folders: &[PathBuf], name: &str, package: &Path) -> Result<Vec<File>, Failure> {
+    let mut files = Vec::new();
+    for folder in folders {
+        let path = folder.join(name);
+        match crate::state::read_to_string(&path) {
+            Ok(text) => {
+                let (vars, bad) = dotenv::parse(&text);
+                files.push(File {
+                    name: crate::report::portable(crate::watch::relative(package, &path)),
+                    vars,
+                    bad,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Failure::new(
+                    Code::USAGE,
+                    format!("cannot read {}: {e}", path.display()),
+                    "make it a plain file in the project",
+                ))
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), Vec::new(), false)),
-        Err(e) => Err(Failure::new(
-            Code::USAGE,
-            format!("cannot read {}: {e}", path.display()),
-            "make it a plain file in the project",
-        )),
     }
+    Ok(files)
+}
+
+/// The files as one ([`dotenv::merge`]).
+fn merged(files: &[File]) -> Vec<Var> {
+    dotenv::merge(files.iter().map(|f| f.vars.clone()))
+}
+
+/// The file whose line `var`, one of [`merged`], is.
+fn file_of<'a>(files: &'a [File], var: &Var) -> Option<&'a str> {
+    let its = files.iter().rev().find(|f| f.vars.contains(var))?;
+    Some(&its.name)
 }
 
 fn process_env(key: &str) -> Option<String> {
@@ -236,13 +270,21 @@ fn process_env(key: &str) -> Option<String> {
 fn run(args: &Args) -> Result<Report, Failure> {
     let sub = args.words.first().map(String::as_str).unwrap_or("show");
     let root = root()?;
-    let (example, bad_example, has_example) = read(&root.join(".env.example"))?;
-    let (dot, bad_dot, has_dot) = read(&root.join(".env"))?;
+    // init writes the package's own file, from its own example.
+    let folders = if sub == "init" {
+        vec![root.clone()]
+    } else {
+        settings_folders(&root)
+    };
+    let examples = read(&folders, ".env.example", &root)?;
+    let dots = read(&folders, ".env", &root)?;
+    let (example, dot) = (merged(&examples), merged(&dots));
+    let has_example = !examples.is_empty();
     let mut r = Report::new("env");
     r.data("action", json!(sub));
     match sub {
         "init" => {
-            if has_dot {
+            if !dots.is_empty() {
                 r.line(".env exists; nothing written.");
                 r.data("written", json!(false));
                 // Why nothing was written, for a reader of the JSON.
@@ -286,7 +328,6 @@ fn run(args: &Args) -> Result<Report, Failure> {
             };
             let value = process_env(key).or_else(|| {
                 dot.iter()
-                    .rev()
                     .find(|v| &v.key == key)
                     .map(|v| v.value.clone())
                     .filter(|v| !v.is_empty())
@@ -333,6 +374,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let width = list.iter().map(|x| x.key.len()).max().unwrap_or(0);
     let mut json_rows = Vec::new();
     for row in &list {
+        let set = dot.iter().find(|v| v.key == row.key);
+        let listed = example.iter().find(|v| v.key == row.key);
+        let dot_file = set.and_then(|v| file_of(&dots, v)).unwrap_or(".env");
+        let example_file = listed
+            .and_then(|v| file_of(&examples, v))
+            .unwrap_or(".env.example");
         let (from, value) = match &row.source {
             Source::Environment(v) => ("environment", Some(v.as_str())),
             Source::DotEnv(v) => (".env", Some(v.as_str())),
@@ -341,8 +388,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         // A committed .env.example chooses which keys are listed, so a value
         // that only the process environment holds (AWS_ACCESS_KEY_ID, or
         // anything the name check misses) is not printed unless asked for.
-        let env_only =
-            matches!(row.source, Source::Environment(_)) && !dot.iter().any(|d| d.key == row.key);
+        let env_only = matches!(row.source, Source::Environment(_)) && set.is_none();
         let show = value.map(|v| {
             if env_only && !reveal {
                 ENV_ONLY.to_string()
@@ -354,12 +400,14 @@ fn run(args: &Args) -> Result<Report, Failure> {
             r.line(format!(
                 "{:width$}  {:<11}  {}",
                 row.key,
-                from,
+                if from == ".env" { dot_file } else { from },
                 show.as_deref().unwrap_or("")
             ));
         }
         json_rows.push(json!({
             "key": row.key, "source": from, "value": show,
+            // Which .env, in a workspace: the root's or the member's own.
+            "file": if from == ".env" { json!(dot_file) } else { Value::Null },
             "in_example": row.in_example,
             "secret": value.is_some_and(|v| secret(&row.key, v)),
         }));
@@ -370,12 +418,14 @@ fn run(args: &Args) -> Result<Report, Failure> {
                     Severity::Error,
                     format!("{} has no value", row.key),
                 )
-                .detail(".env.example lists it, and neither the environment nor .env sets it")
+                .detail(format!(
+                    "{example_file} lists it, and neither the environment nor .env sets it"
+                ))
                 .fix(match row.key.as_str() {
                     "DATABASE_URL" | "REDIS_URL" => "giong db up writes it into .env".to_string(),
                     k => format!("set {k}=... in .env"),
                 })
-                .at(".env.example", row.example_line, 1),
+                .at(example_file, row.example_line, 1),
             );
         }
         // GIONG_RECORD_* hold the secrets of recorded requests for giong
@@ -386,24 +436,24 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Warning,
-                    format!("{} is in .env but not in .env.example", row.key),
+                    format!("{} is in {dot_file} but not in .env.example", row.key),
                 )
                 .detail("others who clone the project will not know the service reads it")
                 .fix(format!("add {}= to .env.example", row.key)),
             );
         }
     }
-    for (file, bad) in [(".env", &bad_dot), (".env.example", &bad_example)] {
+    for File { name, bad, .. } in dots.iter().chain(&examples) {
         for b in bad {
             r.push(
                 Finding::new(
                     Code::ENV_MISSING,
                     Severity::Error,
-                    format!("{file} line {} cannot be read", b.line),
+                    format!("{name} line {} cannot be read", b.line),
                 )
                 .detail(b.why)
                 .fix("write KEY=value, one per line; quote values with spaces or #")
-                .at(file, b.line, 1),
+                .at(name, b.line, 1),
             );
         }
     }

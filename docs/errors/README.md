@@ -238,6 +238,7 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E4502](E4502.md) | `McpServerFailed` | the call failed |
 | [GIONG-E4503](E4503.md) | `McpServerOutput` | the tool's answer is not what it declares |
 | [GIONG-E4504](E4504.md) | `McpServerAnswerTooLarge` | the MCP answer is too large |
+| [GIONG-E4505](E4505.md) | `McpServerState` | the state of the call cannot be used |
 
 ## giong-compat
 
@@ -510,6 +511,8 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5074](E5074.md) | `ImageLoad` | the image could not be loaded into Docker or Podman |
 | [GIONG-E5075](E5075.md) | `ImagePush` | the image could not be pushed to the registry |
 | [GIONG-E5076](E5076.md) | `ImageTag` | the image name or tag is not valid |
+| [GIONG-E5077](E5077.md) | `BenchDebugBuild` | the service measured is a debug build |
+| [GIONG-E5078](E5078.md) | `NotFormatted` | files are not formatted as cargo fmt writes them |
 | [GIONG-E5080](E5080.md) | `FixDirty` | the project has changes that are not committed |
 | [GIONG-E5081](E5081.md) | `FixFailed` | cargo could not apply its fixes |
 | [GIONG-E5082](E5082.md) | `FixConflict` | a fix no longer matches the code |

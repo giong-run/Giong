@@ -160,6 +160,9 @@ pub(crate) struct Memory {
     input: RefCell<VecDeque<Vec<u8>>>,
     output: Rc<RefCell<Vec<u8>>>,
     closed: Cell<bool>,
+    /// How many answers it gave, for a server that waits for its commands.
+    #[cfg(test)]
+    answered: Option<Rc<Cell<usize>>>,
 }
 
 impl Memory {
@@ -168,6 +171,22 @@ impl Memory {
             input: RefCell::new(input),
             output,
             closed: Cell::new(false),
+            #[cfg(test)]
+            answered: None,
+        }
+    }
+
+    /// One that sends each of its `answers` only once the client has written
+    /// the command it is for, and counts them in `answered`.
+    #[cfg(test)]
+    pub(crate) fn answering(
+        answers: &[Vec<u8>],
+        output: Rc<RefCell<Vec<u8>>>,
+        answered: Rc<Cell<usize>>,
+    ) -> Self {
+        Self {
+            answered: Some(answered),
+            ..Self::new(answers.to_vec().into(), output)
         }
     }
 
@@ -175,6 +194,13 @@ impl Memory {
         // Other tasks run between reads, as they would while a socket
         // waits: tasks woken by an answer send their next request.
         giong::yield_now().await;
+        #[cfg(test)]
+        if let Some(answered) = &self.answered {
+            while !self.closed.get() && commands(&self.output.borrow()).len() <= answered.get() {
+                giong::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            answered.set(answered.get() + 1);
+        }
         if self.closed.get() {
             return Ok(Vec::new());
         }
@@ -330,6 +356,24 @@ pub(crate) async fn session(ops: [u8; 2], server: VecDeque<Vec<u8>>) -> Vec<u8> 
     let written = output.take();
     check_commands(&written);
     written
+}
+
+/// The commands in what a client wrote that the server answers: their first
+/// byte, and the SQL of those that have some.
+#[cfg(test)]
+pub(crate) fn commands(mut out: &[u8]) -> Vec<(u8, String)> {
+    let mut commands = Vec::new();
+    while let Some((len, _)) = protocol::header(out) {
+        let text = match out[4] {
+            // Neither COM_QUIT nor COM_STMT_CLOSE has an answer.
+            0x01 | 0x19 => None,
+            0x03 | 0x16 => Some(String::from_utf8_lossy(&out[5..4 + len]).into_owned()),
+            _ => Some(String::new()),
+        };
+        commands.extend(text.map(|text| (out[4], text)));
+        out = &out[4 + len..];
+    }
+    commands
 }
 
 /// Streams a statement's rows, or gives the stream up after its first row.
