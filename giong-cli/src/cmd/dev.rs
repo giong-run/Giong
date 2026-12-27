@@ -64,6 +64,7 @@ use super::echo::Echo;
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
 use crate::build;
+use crate::buildbox::{self, Stamps, Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::dotenv;
 use crate::keys::Keys;
@@ -79,7 +80,7 @@ pub const COMMAND: Command = Command {
     summary: "build and run the service, and restart it on every save without refusing a request",
     usage: "giong dev [--background] [--bin NAME] [--release] [--listen ADDR[,ADDR]] [--lan] \
             [--workers N] [--prod-like] [--once] [--grace S] [--ready-timeout S] \
-            [--ui] [--ui-port N] [--warm] [-- service arguments]\n\
+            [--ui] [--ui-port N] [--warm] [--sandbox | --no-sandbox] [-- service arguments]\n\
             giong dev status [--all]\n\
             giong dev wait [--timeout S]\n\
             giong dev restart [--timeout S]\n\
@@ -203,6 +204,8 @@ pub const COMMAND: Command = Command {
                    giong test build first, in the background at low priority, so they find it \
                    done; a save stops it at once (not with --once)",
         },
+        SANDBOX,
+        NO_SANDBOX,
     ],
     max_words: 1,
     run,
@@ -212,6 +215,11 @@ pub const COMMAND: Command = Command {
 /// runs to its end, so that a file written over and over (by the service, or
 /// by the project's own build script) does not keep the service from serving.
 const GIVE_UP_AT_MOST: u32 = 2;
+
+/// How many alarms of the build sandbox `giong dev status` goes on telling,
+/// and how many calls of each.
+const ALARMS: usize = 5;
+const ALARM_CALLS: usize = 5;
 /// How long the project's directory must be missing before the runner takes it
 /// as deleted ([`Dev::project_deleted`]).
 const DELETED_AFTER: Duration = Duration::from_secs(3);
@@ -470,6 +478,12 @@ struct Dev {
     build: BuildState,
     /// Why nothing serves, when nothing does because of a failure.
     failure: Option<Failed>,
+    /// What the build sandbox refused since this giong dev began that no
+    /// build needs: the next save may serve a moment later, and a script that
+    /// asks only once is quiet then.
+    alarms: Vec<Finding>,
+    /// And those of the last build, which its failure tells.
+    last_alarms: Vec<Finding>,
     /// A build is being started (until it serves or fails). `dev.json` says
     /// so of a start that is wanted too ([`Dev::restart_wanted`]).
     starting: bool,
@@ -520,6 +534,96 @@ struct Dev {
     /// What `giong db up` started for the project, as of `containers_read`.
     containers: Vec<crate::procs::Entry>,
     containers_read: Instant,
+    /// Whether the builds are in the build sandbox.
+    sandbox: Sandbox,
+}
+
+/// The switch of the build sandbox ([`Switch`]), decided again when a
+/// `Cargo.toml` changes that can change it while `giong dev` runs.
+struct Sandbox {
+    switch: Switch,
+    /// The command line, for its flags.
+    args: Args,
+    /// What `switch` was read from.
+    from: Stamps,
+    /// What the person was told last.
+    said: Option<Switch>,
+}
+
+impl Sandbox {
+    fn of(args: &Args, project: &Project) -> Result<Sandbox, Failure> {
+        let from = Stamps::of(Sandbox::places(project, project));
+        let switch = Switch::of(args, project, &[])?;
+        let sandbox = Sandbox {
+            switch,
+            args: args.clone(),
+            from,
+            said: None,
+        };
+        sandbox.goes_with_warm()?;
+        Ok(sandbox)
+    }
+
+    /// Every `Cargo.toml` that has a say, there or not: those above the
+    /// directory of `project`, where giong dev builds and cargo looks for
+    /// the root of a workspace, and those of the workspace that it is in
+    /// `now`.
+    fn places(project: &Project, now: &Project) -> Vec<PathBuf> {
+        let above = project.root.ancestors().map(Path::to_path_buf);
+        let members = now.packages().filter_map(|p| p["manifest_path"].as_str());
+        above
+            .chain([now.root.clone()])
+            .map(|d| d.join("Cargo.toml"))
+            .chain(members.map(PathBuf::from))
+            .collect()
+    }
+
+    /// The warm builds are not in the sandbox.
+    fn goes_with_warm(&self) -> Result<(), Failure> {
+        if self.args.has("warm") && !self.args.has("once") {
+            self.switch
+                .not_in_it("giong dev --warm", "leave out --warm")?;
+        }
+        Ok(())
+    }
+
+    /// Before a build: reads the project's line again when a `Cargo.toml`
+    /// changed. One that cargo cannot read is an error here, and not left to
+    /// the build: by then somebody may have saved a whole one, with a line.
+    /// But where nobody ever spoke of the sandbox it is the build's failure,
+    /// as without one.
+    fn look_again(&mut self, project: &Project) -> Result<(), Failure> {
+        if self.switch.is_the_projects() && self.from.changed() {
+            // As they were before cargo read them.
+            let mut from = Stamps::of(Sandbox::places(project, project));
+            match Project::at(&project.root) {
+                Ok(now) => {
+                    from.add(Sandbox::places(project, &now));
+                    self.switch = Switch::of(&self.args, &now, &[])?;
+                    self.from = from;
+                }
+                Err(_) if !self.switch.is_said(from.paths()) => {}
+                Err(f) => return Err(f),
+            }
+        }
+        self.goes_with_warm()
+    }
+
+    /// What to say as a build starts: notes, and the word for the build. It
+    /// names the sandbox with the first build and when that changes, not
+    /// with each save.
+    fn news(&mut self) -> (Vec<String>, &'static str) {
+        if self.said.as_ref() == Some(&self.switch) {
+            return (Vec::new(), "building");
+        }
+        let before = self.said.replace(self.switch.clone());
+        let word = match (self.switch.is_on(), before.is_some_and(|b| b.is_on())) {
+            (true, _) => "building in the sandbox",
+            (false, true) => "building without the sandbox",
+            (false, false) => "building",
+        };
+        (self.switch.notes().to_vec(), word)
+    }
 }
 
 /// What became of a build ([`Dev::build_once`]).
@@ -709,6 +813,7 @@ impl Dev {
         let settings = dotenv::folders(&project.root, &package_dir);
         let (listen_flag, lan) = (args.value("listen").map(String::from), args.has("lan"));
         let address = address(listen_flag.as_deref(), lan, args.has("once"), &settings)?;
+        let sandbox = Sandbox::of(args, &project)?;
         let log_path = state_dir.join("dev.log");
         let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
@@ -763,6 +868,8 @@ impl Dev {
             started_at: unix_ms(),
             build: BuildState::default(),
             failure: None,
+            alarms: Vec::new(),
+            last_alarms: Vec::new(),
             starting: false,
             synced_at: None,
             restart_wanted: false,
@@ -783,6 +890,7 @@ impl Dev {
             deps_built: false,
             containers: crate::procs::list(&project.root),
             containers_read: Instant::now(),
+            sandbox,
             project,
         };
         // A stop or a restart asked of a runner that had already gone, and a
@@ -1794,7 +1902,14 @@ impl Dev {
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
         self.fill_from_store();
-        self.say("build", "building".into(), json!({}));
+        let decided = self.sandbox.look_again(&self.project);
+        let switch = self.sandbox.switch.clone();
+        let (notes, building) = self.sandbox.news();
+        for note in notes {
+            self.say("note", note, json!({}));
+        }
+        let fields = json!({"build_sandbox": switch.to_json()});
+        self.say("build", building.into(), fields);
         let mut cargo_args = vec![
             "--package".to_string(),
             self.package.clone(),
@@ -1832,41 +1947,58 @@ impl Dev {
             build::incremental_in_ci(root, build::FOR_DEV)
         };
         let env = env.as_slice();
+        let mut watcher = watcher;
         let progress = Progress::start(&self.screen);
         let said = progress.as_ref().map(Progress::listener);
         let keys = self.keys.as_ref();
-        let ran = match watcher {
-            None => {
-                // This cargo has the terminal, and may ask for a password
-                // there to fetch a dependency.
-                keys.inspect(|k| k.pause(true));
-                let began = Instant::now();
-                let mut told = 0;
-                // The progress line says as much already.
-                let quiet = said.is_some();
-                let mut tell = |compiled: usize| {
-                    if quiet {
-                        return;
-                    }
-                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
-                        self.say("building", message, json!({"compiled": compiled}));
-                    }
-                };
-                let ran = build::run_for_service(root, "build", &cargo_args, env, said, &mut tell);
-                keys.inspect(|k| k.pause(false));
-                ran.map(Some)
-            }
-            Some(w) => {
-                let quit = || keys.is_some_and(Keys::quit);
-                let mut give_up = || quit() || w.saved_since(false);
-                let ran = build::run_unless(root, "build", &cargo_args, env, said, &mut give_up);
-                match ran {
-                    Ok(Some(_)) if w.saved_since(true) => Ok(None),
-                    ran => ran,
+        let ran = decided.map_or_else(
+            |why| build::not_begun(root, why).map(Some),
+            |()| match watcher.as_deref_mut() {
+                None => {
+                    // This cargo has the terminal, and may ask for a password
+                    // there to fetch a dependency.
+                    keys.inspect(|k| k.pause(true));
+                    let began = Instant::now();
+                    let mut told = 0;
+                    // The progress line says as much already.
+                    let quiet = said.is_some();
+                    let mut tell = |compiled: usize| {
+                        if quiet {
+                            return;
+                        }
+                        if let Some(message) = still_building(began.elapsed(), &mut told, compiled)
+                        {
+                            self.say("building", message, json!({"compiled": compiled}));
+                        }
+                    };
+                    let ran = build::run_for_service(
+                        root,
+                        "build",
+                        &cargo_args,
+                        env,
+                        &switch,
+                        said,
+                        &mut tell,
+                    );
+                    keys.inspect(|k| k.pause(false));
+                    ran.map(Some)
                 }
-            }
+                Some(w) => {
+                    let quit = || keys.is_some_and(Keys::quit);
+                    let mut give_up = || quit() || w.saved_since(false);
+                    build::run_unless(root, "build", &cargo_args, env, &switch, said, &mut give_up)
+                }
+            },
+        );
+        // Said whatever was saved since: what the sandbox refused.
+        let holds = match &ran {
+            Ok(Some(o)) => !o.alarms.is_empty(),
+            Ok(None) => true,
+            Err(f) => f.code == Code::BUILD_REFUSED,
         };
         drop(progress);
+        let old = !holds && watcher.is_some_and(|w| w.saved_since(true));
+        let ran = if old { Ok(None) } else { ran };
         let outcome = match ran {
             Ok(Some(mut o)) => {
                 self.note_packages(&mut o);
@@ -1880,12 +2012,20 @@ impl Dev {
                 self.build.finished_at = Some(unix_ms());
                 self.exe = None;
                 let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
-                self.report.push(finding.clone());
+                // While giong dev watches, the next save may well build.
+                if self.once {
+                    self.report.push(finding.clone());
+                }
                 let fields = json!({"findings": [finding.to_json()]});
                 self.fail("build_failed", "build", finding, fields, None);
                 return Built::Failed;
             }
         };
+        for f in &outcome.alarms {
+            buildbox::add_refusal(&mut self.alarms, f.clone());
+        }
+        self.alarms.truncate(ALARMS);
+        self.last_alarms = outcome.alarms;
         let errors = outcome
             .findings
             .iter()
@@ -1918,10 +2058,20 @@ impl Dev {
                        "line": v["line"], "column": v["column"]})
             })
             .collect();
+        let failure = (!outcome.ok).then(|| why::build_failure(&outcome.findings));
         if !self.json {
-            // Errors first, as cargo would show them, in colour.
-            for r in &outcome.rendered {
-                self.screen.text(r);
+            // Errors first, as cargo would show them, in colour. (What the
+            // sandbox refused first is in the failure, which comes last, unless
+            // that left some of it out.)
+            let last = failure.as_ref().and_then(|(why, _)| {
+                let is = |f: &Finding| (f.code, &f.title) == (why.code, &why.title);
+                let first = outcome.findings.iter().position(is);
+                first.filter(|i| why::shows_all(&outcome.findings[*i]))
+            });
+            for (i, r) in outcome.rendered.iter().enumerate() {
+                if last != Some(i) {
+                    self.screen.text(r);
+                }
             }
             // cargo that failed before the compiler said anything (a build
             // script, a crate it cannot fetch): what it printed was read, not
@@ -1932,25 +2082,28 @@ impl Dev {
                 }
             }
         }
-        if !outcome.ok {
+        if let Some((finding, first_errors)) = failure {
             self.build.state = "failed";
             self.build.error = outcome.findings.first().map(|f| clip_message(&f.title));
             self.exe = None;
             let fields = json!({"findings": outcome.findings.iter().map(Finding::to_json).collect::<Vec<_>>()});
-            let (finding, first_errors) = why::build_failure(&outcome.findings);
             self.build.first_errors = first_errors;
             if self.once {
                 for mut f in outcome.findings {
                     if !self.json {
                         // The terminal has the compiler's or cargo's text
-                        // already.
+                        // already, or the sandbox's in the failure.
                         f.detail.clear();
                     }
                     self.report.push(f);
                 }
             }
             self.fail("build_failed", "build", finding, fields, None);
-            return Built::Failed;
+            return if outcome.given_up {
+                Built::GivenUp
+            } else {
+                Built::Failed
+            };
         }
         let exe = outcome
             .executables
@@ -1987,7 +2140,8 @@ impl Dev {
                     String::new()
                 }
             ),
-            json!({"took_ms": outcome.took.as_millis() as u64, "warnings": warnings}),
+            json!({"took_ms": outcome.took.as_millis() as u64, "warnings": warnings,
+                   "build_sandbox": switch.to_json()}),
         );
         Built::Yes
     }
@@ -2102,7 +2256,9 @@ impl Dev {
         fields["serving"] = json!(false);
         fields["stopped_pid"] = json!(stopped);
         fields["failure"] = failed.to_json();
+        let code = failed.finding.code;
         let until = match stage {
+            "build" if code != Code::BUILD_FAILED => "until a build goes through",
             "build" => "until the code compiles",
             "start" => "until a save builds one that starts",
             _ => "until a save starts it again",
@@ -2117,11 +2273,19 @@ impl Dev {
             },
         );
         let fix = failed.finding.fix.clone();
+        let refused = (code == Code::BUILD_REFUSED).then(|| failed.finding.detail.clone());
         self.failure = Some(failed);
         self.write_state();
         self.say(event, message, fields);
-        if !self.json && !fix.is_empty() {
-            self.screen.say("fix", false, &format!("  fix: {fix}"));
+        if !self.json {
+            // Up to an empty line: what is behind it has been printed.
+            let refused = refused.iter().flat_map(|r| r.lines());
+            for l in refused.take_while(|l| !l.is_empty()) {
+                self.screen.say("", false, &format!("  {}", l.trim()));
+            }
+            if !fix.is_empty() {
+                self.screen.say("fix", false, &format!("  fix: {fix}"));
+            }
         }
     }
 
@@ -2920,6 +3084,7 @@ impl Dev {
             "errors": self.build.errors,
             "warnings": self.build.warnings,
             "error": self.build.error,
+            "build_sandbox": self.sandbox.switch.to_json(),
         })
     }
 
@@ -2995,6 +3160,7 @@ impl Dev {
             "restarts": self.restarts,
             "build": self.build_json(),
             "failure": self.failure.as_ref().map(Failed::to_json),
+            "alarms": self.alarms_json(),
             "starting": self.starting || self.restart_wanted,
             "synced_at": self.synced_at,
             "once": self.once,
@@ -3009,6 +3175,31 @@ impl Dev {
             doc["restart_taken_at"] = json!(self.restart_taken_at);
         }
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
+    }
+
+    /// What was refused in builds before this one, as warnings: the service
+    /// may well serve. Without those that [`Dev::failure`] tells.
+    fn alarms_json(&self) -> Vec<Value> {
+        let told = |a: &&Finding| {
+            let failure = self.failure.as_ref().map(|f| &f.finding);
+            // A long one is cut there.
+            let begins: String = a.title.chars().take(100).collect();
+            let named = |f: &Finding| f.title == a.title || f.detail.contains(&begins);
+            let last = self.last_alarms.iter().find(|l| l.title == a.title);
+            // An earlier build may have been refused more than the last.
+            !(failure.is_some_and(named) && last.is_some_and(|l| buildbox::has_all_calls(l, a)))
+        };
+        let earlier = |a: &Finding| {
+            let title = format!("in an earlier build of this giong dev, {}", a.title);
+            Finding::new(a.code, Severity::Warning, title)
+                .detail(why::calls(&a.detail, ALARM_CALLS, why::MESSAGE))
+                .fix(format!(
+                    "{}; giong dev says this until it is stopped and started again",
+                    a.fix
+                ))
+                .to_json()
+        };
+        self.alarms.iter().filter(told).map(earlier).collect()
     }
 
     /// Serves the dashboard on a thread of its own. Ports in use are a
@@ -4987,6 +5178,80 @@ fn lock_version(lock: &str, crate_name: &str) -> Option<(crate::host::Version, b
 mod tests {
     use super::*;
     use crate::host::Version;
+
+    /// The project's line may come and go while giong dev runs; it is said
+    /// when it does, and not with each save.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_builds_follow_the_projects_line_of_the_sandbox() {
+        if !crate::cmd::test::cargo_here() || std::env::var_os("GIONG_BUILD_SANDBOX").is_some() {
+            return;
+        }
+        let above = format!("giong-dev-test-{}-line", std::process::id());
+        let above = std::env::temp_dir().join(above);
+        let dir = above.join("in");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let put = |more: &str| {
+            let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+            fs::write(dir.join("Cargo.toml"), format!("{package}{more}")).unwrap();
+        };
+        let args = |line: &str| {
+            let argv: Vec<String> = line.split(' ').map(String::from).collect();
+            crate::args::parse(&argv, COMMAND.flags, COMMAND.max_words).unwrap()
+        };
+        const ON: &str = "[package.metadata.giong]\nbuild-sandbox = true\n";
+        put("");
+        let project = Project::at(&dir).unwrap();
+        let mut s = Sandbox::of(&args("dev"), &project).unwrap();
+        let mut save = |more: &str| {
+            put(more);
+            s.look_again(&project)
+                .map(|()| s.news().1)
+                .map_err(|f| f.code)
+        };
+        assert_eq!(save(""), Ok("building"));
+        assert_eq!(save(ON), Ok("building in the sandbox"));
+        assert_eq!(save(ON), Ok("building"));
+        let wrong = "[package.metadata.giong]\nbuild-sandbox = 1\n";
+        assert_eq!(save(wrong), Err(Code::BUILD_SANDBOX));
+        assert_eq!(save(wrong), Err(Code::BUILD_SANDBOX));
+        // Nothing builds from this, and cargo says why.
+        assert_eq!(save("[\n"), Err(Code::CARGO_FAILED));
+        assert_eq!(save(""), Ok("building without the sandbox"));
+        assert_eq!(save(""), Ok("building"));
+        // cargo's root becomes another file, whose line then counts.
+        let workspace = |on: &str| {
+            let line = format!("[workspace.metadata.giong]\nbuild-sandbox = {on}\n");
+            let text = format!("[workspace]\nmembers = [\"in\"]\n{line}");
+            fs::write(above.join("Cargo.toml"), text).unwrap();
+        };
+        workspace("true");
+        assert_eq!(save(""), Ok("building in the sandbox"));
+        workspace("false");
+        assert_eq!(save(""), Ok("building without the sandbox"));
+        fs::remove_file(above.join("Cargo.toml")).unwrap();
+        assert_eq!(save(""), Ok("building"));
+        // Left to the build, unless somebody was about to say something.
+        assert_eq!(save("[\n"), Ok("building"));
+        assert_eq!(save("[\nbuild-sandbox = t"), Err(Code::CARGO_FAILED));
+        assert_eq!(save(""), Ok("building"));
+
+        // The builds of --warm are not in it.
+        let mut warm = Sandbox::of(&args("dev --warm"), &project).unwrap();
+        put(ON);
+        let f = warm.look_again(&project).unwrap_err();
+        assert!(
+            f.fix.starts_with("leave out --warm, or build "),
+            "{}",
+            f.fix
+        );
+        let now = Project::at(&dir).unwrap();
+        assert!(Sandbox::of(&args("dev --warm"), &now).is_err());
+        assert!(Sandbox::of(&args("dev --warm --once"), &now).is_ok());
+        assert!(Sandbox::of(&args("dev --warm --no-sandbox"), &now).is_ok());
+        let _ = fs::remove_dir_all(&above);
+    }
 
     #[test]
     fn a_program_without_an_address_counts_from_when_its_code_runs() {

@@ -10,9 +10,7 @@
 //! restart; `giong dev wait` asks when the runner started, to tell it from
 //! another process with the same pid, many times a second.
 //!
-//! With `noinherit`, `winproc`, `devsock`, `inotify` and `fsevents`, one of the
-//! six modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
-//! keeps it to them.
+//! `[lints.rust]` in Cargo.toml lists the modules that may use `unsafe`.
 #![allow(unsafe_code)]
 
 use std::sync::atomic::{AtomicI32, Ordering};

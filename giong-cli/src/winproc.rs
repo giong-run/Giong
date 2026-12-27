@@ -10,9 +10,7 @@
 //! of one another, which std tells only on Unix. `giong dev` (src/term.rs)
 //! writes escape sequences, which a console shows only when asked to.
 //!
-//! With `noinherit`, `devsock`, `inotify`, `fsevents` and `unixproc`, one of the six
-//! modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code = "deny"`
-//! keeps it to them.
+//! `[lints.rust]` in Cargo.toml lists the modules that may use `unsafe`.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

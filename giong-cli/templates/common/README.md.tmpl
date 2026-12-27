@@ -77,6 +77,10 @@ Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`
 Without the `giong` command, plain cargo works too: `cargo run`, `cargo test`.
 {{/if}}
 
+`build-sandbox = true` in `Cargo.toml` is for the builds that `giong` starts, on Linux:
+their build scripts and macros get no network and no secrets. cargo itself, an editor,
+the CI workflow and the Dockerfile build without it.
+
 | Path | Holds |
 |---|---|
 {{#if web}}

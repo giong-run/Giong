@@ -23,19 +23,19 @@ use giong_json::{json, Value};
 
 use super::Command as Cmd;
 use crate::args::{Args, Flag, Kind};
+use crate::buildbox::{Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::dotenv;
 use crate::loadgen::{self, Outcome, Plan, Request, MAX_CONNS};
-use crate::project::{
-    cargo, cargo_missing, find_manifest_dir, first_error, settings_folders, Project,
-};
+use crate::project::{cargo_missing, find_manifest_dir, first_error, settings_folders, Project};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::service::{Endpoint, Service};
 
 pub const COMMAND: Cmd = Cmd {
     name: "bench",
     summary: "measure the service: latency at a fixed rate, or a change against an older commit",
-    usage: "giong bench [<url>] [--rate <n>|auto|max] [--conns 50] [--duration 10] [--warmup 2]\n\
+    usage: "giong bench [<url>] [--rate <n>|auto|max] [--conns 50] [--duration 10] [--warmup 2] \
+            [--sandbox | --no-sandbox]\n\
             giong bench --against <git ref> [--rounds 5] [--max-regression <percent>]\n\n\
             Without a URL, builds the project in release mode, starts it on a free port \
             (LISTEN), and measures /health, or / where that does not answer (--path names another); \
@@ -121,6 +121,8 @@ pub const COMMAND: Cmd = Cmd {
             kind: Kind::Value,
             help: "where to write the rounds (default .giong/bench/<time>.csv in a project)",
         },
+        SANDBOX,
+        NO_SANDBOX,
     ],
     max_words: 1,
     run,
@@ -551,11 +553,12 @@ fn build(
     target_dir: Option<&Path>,
     bin: Option<&str>,
     quiet: bool,
+    sandbox: &Switch,
 ) -> Result<PathBuf, Failure> {
     let extra: Vec<String> = target_dir
         .map(|t| vec!["--target-dir".to_string(), t.display().to_string()])
         .unwrap_or_default();
-    build_release(dir, "build", &extra, bin, quiet, "giong bench")
+    build_release(dir, "build", &extra, bin, quiet, "giong bench", sandbox)
 }
 
 /// `cargo <subcommand> --release` (`build`, or `zigbuild` to cross-build)
@@ -568,8 +571,17 @@ pub(crate) fn build_release(
     bin: Option<&str>,
     quiet: bool,
     command: &str,
+    sandbox: &Switch,
 ) -> Result<PathBuf, Failure> {
-    let mut cmd = cargo();
+    if subcommand != "build" {
+        // cargo-zigbuild keeps a cache and wrappers in the home directory.
+        sandbox.not_in_it(
+            &format!("cargo {subcommand}"),
+            "build for this machine: leave out --target",
+        )?;
+    }
+    let sandbox = crate::buildbox::Build::prepare(dir, subcommand, extra, sandbox)?;
+    let mut cmd = sandbox.cargo();
     cmd.args([
         subcommand,
         "--release",
@@ -592,6 +604,7 @@ pub(crate) fn build_release(
         cmd.args(["--bin", b]);
     }
     let out = cmd.output().map_err(cargo_missing)?;
+    sandbox.refusal()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let first = if err.trim().is_empty() {
@@ -605,10 +618,15 @@ pub(crate) fn build_release(
                 "cargo {subcommand} --release failed in {}: {first}",
                 dir.display()
             ),
-            format!("fix the build (cargo {subcommand} --release shows the errors)"),
+            // By hand it would be outside the sandbox.
+            if sandbox.is_boxed() {
+                "fix the build (giong check shows the errors)".to_string()
+            } else {
+                format!("fix the build (cargo {subcommand} --release shows the errors)")
+            },
         ));
     }
-    let mut bins: Vec<(String, PathBuf)> = Vec::new();
+    let mut bins = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(m) = giong_json::parse(line) else {
             continue;
@@ -621,27 +639,28 @@ pub(crate) fn build_release(
             .is_some_and(|k| k.iter().any(|x| x == "bin"));
         if let (true, Some(exe)) = (is_bin, m["executable"].as_str()) {
             let name = m["target"]["name"].as_str().unwrap_or("").to_string();
-            bins.push((name, PathBuf::from(exe)));
+            bins.push((PathBuf::from(exe), name));
         }
     }
+    let mut bins = sandbox.programs("release", bins)?;
     match bins.len() {
         0 => Err(Failure::new(
             Code::BENCH_TARGET,
             format!("the project in {} builds no binary", dir.display()),
             format!("run {command} in the service's package"),
         )),
-        1 => Ok(bins.remove(0).1),
+        1 => Ok(bins.remove(0).0),
         _ => Err(Failure::new(
             Code::USAGE,
             format!(
                 "the project builds {} binaries: {}",
                 bins.len(),
                 bins.iter()
-                    .map(|b| b.0.as_str())
+                    .map(|b| b.1.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            format!("choose one: {command} --bin {}", bins[0].0),
+            format!("choose one: {command} --bin {}", bins[0].1),
         )),
     }
 }
@@ -1169,10 +1188,19 @@ fn run(args: &Args) -> Result<Report, Failure> {
         )
     })?;
     let project = Project::at(&root)?;
+    // Both builds of --against are made as the working tree says.
+    let sandbox = Switch::of(args, &project, &[])?;
+    sandbox.say();
     // --path says that the service answers there, whatever it looks like.
     if args.value("path").is_none() {
         takes_http(&project)?;
     }
+    r.data("build_sandbox", sandbox.to_json());
+    let how = if sandbox.is_on() {
+        "(release, in the sandbox)"
+    } else {
+        "(release)"
+    };
     let bench_dir = crate::state::ensure_sub(&root, &["bench"]).map_err(|e| {
         Failure::new(
             Code::BENCH_TARGET,
@@ -1188,21 +1216,31 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let mut worktree = None;
     if let Some(reference) = reference {
         let (wt, base_label, change_label) = against(&root, reference)?;
-        progress(talk, &format!("building {base_label} (release)"));
+        progress(talk, &format!("building {base_label} {how}"));
         // Its own target directory: sharing the project's would let cargo
         // take one build's binary for the other's (same package, same
         // output file, newer than the sources). Kept between runs.
         let base_target = project.target_dir.join("giong-bench-base");
-        let base_bin = build(&wt.at(&root), Some(&base_target), bin, json_out).map_err(|f| {
-            Failure::new(
-                Code::BENCH_AGAINST,
-                format!("{reference} does not build: {}", f.what),
-                "pick a later commit, or build it by hand to see why",
-            )
-        })?;
+        let base_dir = wt.at(&root);
+        let base_bin =
+            build(&base_dir, Some(&base_target), bin, json_out, &sandbox).map_err(|f| {
+                // What the sandbox has to say names its own way out.
+                if [Code::BUILD_REFUSED, Code::BUILD_SANDBOX].contains(&f.code) {
+                    return Failure::new(f.code, format!("{reference}: {}", f.what), f.fix);
+                }
+                Failure::new(
+                    Code::BENCH_AGAINST,
+                    format!("{reference} does not build: {}", f.what),
+                    "pick a later commit, or build it by hand to see why",
+                )
+            })?;
         let base_bin = keep(&base_bin, &root, "base")?;
-        progress(talk, &format!("building {change_label} (release)"));
-        let change_bin = keep(&build(&root, None, bin, json_out)?, &root, "change")?;
+        progress(talk, &format!("building {change_label} {how}"));
+        let change_bin = keep(
+            &build(&root, None, bin, json_out, &sandbox)?,
+            &root,
+            "change",
+        )?;
         builds.push(Build {
             role: "base",
             label: base_label,
@@ -1222,8 +1260,12 @@ fn run(args: &Args) -> Result<Report, Failure> {
             notes.push("the two builds are the same binary: the change does not reach the release build, so any difference is noise".into());
         }
     } else {
-        progress(talk, "building the service (release)");
-        let b = keep(&build(&root, None, bin, json_out)?, &root, "service")?;
+        progress(talk, &format!("building the service {how}"));
+        let b = keep(
+            &build(&root, None, bin, json_out, &sandbox)?,
+            &root,
+            "service",
+        )?;
         let label = b
             .file_name()
             .unwrap_or_default()
@@ -1655,6 +1697,11 @@ fn finish(
         load.duration.as_secs_f64(),
         load.warmup.as_secs_f64()
     ));
+    if r.data_value("build_sandbox")
+        .is_some_and(|b| b["on"] == true)
+    {
+        r.line("Built in the sandbox.");
+    }
     for n in notes {
         r.line(format!("Note: {n}."));
     }
