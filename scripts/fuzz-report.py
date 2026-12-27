@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Opens an issue for each fuzz target that failed on main.
+"""Opens an issue for each fuzz target that failed on main or on a release's pull request.
 
     GITHUB_TOKEN=... scripts/fuzz-report.py --run ID [--attempt K] [--repo OWNER/NAME] [--dry-run]
 
-A short run after a merge and the nightly run have no pull request, so nobody is told when
-one fails. The `report` job of .github/workflows/fuzz.yml runs this: an issue labelled
+A short run after a merge and the nightly run have no pull request, and a release's has no
+author, so nobody is told when one fails. The `report` job of .github/workflows/fuzz.yml runs this: an issue labelled
 `fuzz-failure` for each target, with what it printed and the input that caused it. A target
 whose issue is still open gets no second one. A job that failed before it fuzzed (a
 download, say) is not reported.
@@ -64,7 +64,7 @@ def title(crate, target):
     return f"Fuzzing `{crate} {target}` fails on main" if target else f"Fuzzing `{crate}` fails on main"
 
 
-def reports(run_url, sha, jobs, log_of, issues):
+def reports(run_url, where, jobs, log_of, issues):
     """[(title, body)] of the issues to open."""
     known = {i["title"] for i in issues if "pull_request" not in i and ci_gate.trusted(i)}
     out = {}
@@ -77,7 +77,7 @@ def reports(run_url, sha, jobs, log_of, issues):
             if name in known or name in out:
                 continue
             out[name] = (
-                f"[{job['name']}]({job.get('html_url') or run_url}) failed on main at {sha}:\n\n"
+                f"[{job['name']}]({job.get('html_url') or run_url}) failed on {where}:\n\n"
                 f"```\n{excerpt(log, target)}\n```\n\n"
                 "The input is in the run's artifacts, and above in base64 when it is short. It may have "
                 "been there before the last merge: what a short run finds is chance. Give the "
@@ -95,7 +95,7 @@ def main():
     args = p.parse_args()
     api = ci_gate.Api(args.repo, os.environ.get("GITHUB_TOKEN"))
     run = api.call("GET", f"actions/runs/{args.run}")
-    found = reports(run["html_url"], run["head_sha"], api.jobs(args.run, args.attempt),
+    found = reports(run["html_url"], f"{run['head_branch']} at {run['head_sha']}", api.jobs(args.run, args.attempt),
                     lambda job: api.log(job["id"]), api.open_issues(LABEL))
     for name, body in found:
         if args.dry_run:

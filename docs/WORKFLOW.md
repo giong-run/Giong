@@ -11,7 +11,7 @@ tests tried under bad conditions before they can enter the queue, flaky tests ke
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
 that nothing can come of. v3.2 lets the queue have the runners first. v3.3 runs the same
 tests on fewer of them, and v3.4 gives each test binary a network of its own there. v3.5
-opens an issue when fuzzing fails on `main`.
+opens an issue when fuzzing fails on `main` or for a release.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -295,10 +295,12 @@ Linux only.
 ## Workflow v3.5
 
 The short fuzz run after a merge and the nightly one have no pull request, so a failure turned
-nothing red that anybody looks at. `acme_hello` of giong-tls failed 8 of the 56 short runs that ended
-from 2026-12-25 to 2026-12-27, always for the same reason, and nobody knew. A failure on `main`
-now opens an issue labelled `fuzz-failure` (`scripts/fuzz-report.py`), one for each target, with
-what it printed and its input. A job that failed before it fuzzed opens none.
+nothing red that anybody looks at. `acme_hello` of giong-tls failed 8 of the 56 short runs that
+ended from 2026-12-25 to 2026-12-27, always for the same reason, and nobody knew; then it failed
+on the pull request of 1.6.40, which has no author to look at it. A failure on `main` or on a
+release's pull request now opens an issue labelled `fuzz-failure` (`scripts/fuzz-report.py`),
+one for each target, with what it printed and its input. A job that failed before it fuzzed
+opens none.
 
 ## Workflow v3.2
 
@@ -527,7 +529,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
-- **v3.5** (2026-12-27): fuzzing that fails on `main` opens an issue labelled `fuzz-failure`.
+- **v3.5** (2026-12-27): fuzzing that fails on `main` or on a release's pull
+  request opens an issue labelled `fuzz-failure`.
 - **v3.4** (2026-12-26): test binaries that run at the same time have a network each, so
   none can take another's port.
 - **v3.3** (2026-12-26): in the merge queue four test binaries run at once, and one job holds

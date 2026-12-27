@@ -15,7 +15,7 @@ name: Fuzz
 # target when it changes this file), and a push to main a
 # one-minute run of every target, which catches a change in one crate that
 # breaks another's target. A crash fails the job and uploads the input that
-# caused it; on main it opens an issue as well (`report`).
+# caused it; on main and on a release's pull request it opens an issue as well (`report`).
 #
 # The nightly run has a job per target. The one-minute runs have a job per crate, which
 # builds the crate's targets once and runs them side by side (scripts/fuzz-short.sh): a job
@@ -368,10 +368,15 @@ jobs:
           key: fuzz-corpora-${{ github.run_id }}
 
   # A failure on main has no pull request whose checks turn red: it opens an issue, or
-  # nobody sees it (a fault of giong-tls failed 8 runs in the two days to 2026-12-27).
+  # nobody sees it (a fault of giong-tls failed 8 runs in the two days to 2026-12-27). So does
+  # one on a release's pull request, which fuzzes what is on main and has no author to look.
   report:
     needs: [short, fuzz]
-    if: ${{ failure() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    if: >-
+      ${{ failure() && (github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release/')
+      && github.event.pull_request.head.repo.full_name == github.repository
+      || github.event_name != 'pull_request' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

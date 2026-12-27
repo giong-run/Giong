@@ -33,7 +33,7 @@ BOT = {"login": "github-actions[bot]"}
 
 
 def reports(jobs, text, issues=()):
-    return fr.reports("https://run", "abc", jobs, lambda _: text, list(issues))
+    return fr.reports("https://run", "release/1.6.40 at abc", jobs, lambda _: text, list(issues))
 
 
 class Reports(unittest.TestCase):
@@ -42,7 +42,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(list(got), ["Fuzzing `giong-tls acme_hello` fails on main",
                                      "Fuzzing `giong-tls records` fails on main"])
         first, second = got.values()
-        for part in ('left: Check("a.")', "Base64: FgMB", "https://job", "abc"):
+        for part in ('left: Check("a.")', "Base64: FgMB", "https://job", "release/1.6.40 at abc"):
             self.assertIn(part, first)
         self.assertNotIn("timeout after", first)
         self.assertIn("timeout after", second)
