@@ -2134,6 +2134,13 @@ impl Dev {
         };
         self.keys_pause(!may);
         self.fill_from_store(terminal);
+        // Asked to stop meanwhile: no cargo starts for it, whose git a stop so
+        // soon after can miss (`leash::kill_family`).
+        let stop = state::dir(&self.project.root).join(STOP_FILE);
+        if self.quits() || state::asked(&stop) {
+            self.keys_pause(false);
+            return Built::GivenUp;
+        }
         self.say("build", "building".into(), json!({}));
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -2177,7 +2184,6 @@ impl Dev {
         let keys = self.keys.as_ref();
         // `giong dev stop` ends any build, a save only one of the project's own
         // code. So does the key `q`: no key is read during the others.
-        let stop = state::dir(root).join(STOP_FILE);
         let mut watcher = watcher;
         let began = Instant::now();
         let mut told = 0;

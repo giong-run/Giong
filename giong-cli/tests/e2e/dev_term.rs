@@ -880,9 +880,10 @@ fn a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was() {
 }
 "#,
     );
-    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let script = "read -r _\n\"$1\" dev\necho \"ended: $?\"\nread -r _";
     let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
     let before = t.settings();
+    t.types("\n");
     wait_for("the question", Duration::from_secs(120), || {
         p.gate.join("asks").exists()
     });
@@ -995,11 +996,12 @@ fn a_stop_while_git_asks_before_the_build_leaves_the_terminal_as_it_was() {
         "trap 'kill $! 2>/dev/null; stty echo </dev/tty; exit 1' TERM\nstty -echo </dev/tty\n\
          sleep 300 &\n: > \"$E2E_GATE/asks\"\nwait;;",
     );
-    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let script = "read -r _\n\"$1\" dev\necho \"ended: $?\"\nread -r _";
     let mut cmd = p.command("sh", &["-c", script, "sh", GIONG]);
     p.with_its_git(&mut cmd);
     let mut t = Terminal::start(cmd);
     let before = t.settings();
+    t.types("\n");
     wait_for("the question", Duration::from_secs(120), || {
         p.gate.join("asks").exists()
     });
