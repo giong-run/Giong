@@ -98,7 +98,7 @@ impl Project {
             // The line of a mistake in the file: ` --> Cargo.toml:4:2`.
             let place = err.lines().find_map(|l| l.trim().strip_prefix("--> "));
             let place = place.map_or(String::new(), |p| format!(" ({p})"));
-            let toolchain = err.lines().find_map(crate::build::of_half_a_toolchain);
+            let toolchain = err.lines().find_map(crate::build::of_the_toolchain);
             return Err(Failure::new(
                 Code::CARGO_FAILED,
                 format!("cargo metadata failed: {}{place}", first_error(&err)),

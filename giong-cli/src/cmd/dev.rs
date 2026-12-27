@@ -2342,6 +2342,9 @@ impl Dev {
             self.toolchain = toolchain;
             // It compiles them again, though no file that is watched says so.
             self.deps_built = false;
+            if let Some(warm) = &mut self.warm {
+                warm.has_another_toolchain();
+            }
         }
         let asked = from.map(|from| (from, Project::said(&out)));
         let decided = self.sandbox.decide(&self.project, asked);

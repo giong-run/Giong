@@ -1056,7 +1056,7 @@ fn cargo_failed(stderr: &[String]) -> Finding {
         .any(|l| l.contains("failed to authenticate when "))
     {
         HAVE_GIT_ASK.to_string()
-    } else if let Some(fix) = said.iter().find_map(|l| of_half_a_toolchain(l)) {
+    } else if let Some(fix) = said.iter().find_map(|l| of_the_toolchain(l)) {
         fix
     } else {
         "fix what cargo reports (run the same cargo command by hand to see all of it)".into()
@@ -1080,25 +1080,57 @@ fn cargo_failed(stderr: &[String]) -> Finding {
     }
 }
 
-/// What to do about a toolchain of which rustup has only a part, by the `line`
-/// that it then has in place of rustc's or cargo's words: `error: missing
-/// manifest in toolchain '1.99.0-x86_64-...'`. (A build script could write one,
-/// so its name is looked at.)
-pub fn of_half_a_toolchain(line: &str) -> Option<String> {
-    let (_, name) = line.split_once("missing manifest in toolchain '")?;
-    let (name, _) = name.split_once('\'')?;
-    let of_a_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    (name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(of_a_name)).then(
-        || {
-            format!(
-                "{INSTALL}{name}: an install of it was ended before it was done; but when another \
-                 cargo or rustup installs it just now (an editor's), only wait for that"
-            )
-        },
-    )
+/// What to do about a toolchain of which rustup has only a part, or that it
+/// could not install, by the `line` that it then has in place of rustc's or
+/// cargo's words. (A build script could write one, so the name in it is looked
+/// at.)
+///
+/// - `error: missing manifest in toolchain '1.99.0-x86_64-...'`: an install that
+///   was ended, with which rustup does not go on by itself.
+/// - `error: the 'cargo' binary, normally provided by the 'cargo' component, is
+///   not applicable to the '1.99.0-x86_64-...' toolchain`: two installs at once,
+///   one of which took away what the other had. To rustup it is complete.
+pub fn of_the_toolchain(line: &str) -> Option<String> {
+    let name_after = |before: &str| {
+        let (_, name) = line.split_once(before)?;
+        let (name, _) = name.split_once('\'')?;
+        let of_a_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let starts = name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        (starts && name.chars().all(of_a_name)).then_some(name)
+    };
+    if let Some(name) = name_after("missing manifest in toolchain '") {
+        return Some(format!(
+            "{INSTALL}{name}: an install of it was ended before it was done; but when another \
+             cargo or rustup installs it just now (an editor's), only wait for that"
+        ));
+    }
+    let said = line.strip_prefix("error: ")?;
+    if ["the 'cargo' binary, ", "the 'rustc' binary, "]
+        .iter()
+        .any(|b| said.starts_with(b))
+    {
+        let name = name_after(" is not applicable to the '")?;
+        return Some(format!(
+            "{UNINSTALL}{name}: a part of it is missing, as after two installs at once, and rustup \
+             installs all of it for the next build"
+        ));
+    }
+    let failed = [
+        "could not download file from '",
+        "component download failed for ",
+        "failed to install component: ",
+    ];
+    failed
+        .iter()
+        .any(|f| said.starts_with(f))
+        .then(|| NO_INSTALL.to_string())
 }
 
 const INSTALL: &str = "run rustup toolchain install ";
+const UNINSTALL: &str = "run rustup toolchain uninstall ";
+const NO_INSTALL: &str =
+    "rustup could not install the toolchain that the project names: see that there is a network, \
+     and that no other cargo or rustup (an editor's) installs it just now";
 
 /// Where the error begins that cargo ended with. What it was doing before
 /// (`Updating crates.io index`, `Compiling thiserror v2.0.17`) says nothing of
@@ -1149,7 +1181,8 @@ const HAVE_GIT_ASK: &str =
 /// Whether `fix` is what to do for want of a password, a key or a toolchain: no
 /// change of the code mends that.
 pub fn is_of_the_machine(fix: &str) -> bool {
-    [ASK_GIT_YOURSELF, HAVE_GIT_ASK].contains(&fix) || fix.starts_with(INSTALL)
+    [ASK_GIT_YOURSELF, HAVE_GIT_ASK, NO_INSTALL].contains(&fix)
+        || [INSTALL, UNINSTALL].iter().any(|run| fix.starts_with(run))
 }
 
 /// Whether `line` is cargo saying that it could not get a package, or an index
@@ -1954,8 +1987,34 @@ mod tests {
         // What a build script makes of it is no command to run.
         for name in ["x; rm -r y", "--help", "", "a b", "1.99.0$(z)"] {
             let line = format!("error: missing manifest in toolchain '{name}'");
-            assert_eq!(of_half_a_toolchain(&line), None, "{name}");
+            assert_eq!(of_the_toolchain(&line), None, "{name}");
         }
+    }
+
+    /// The words of rustup 1.29 after two installs at once, and without a
+    /// network.
+    #[test]
+    fn a_toolchain_that_was_not_installed_is_no_mistake_in_the_code() {
+        let fix = |said: &str| cargo_failed(&[said.to_string()]).fix;
+        let part = fix(
+            "error: the 'cargo' binary, normally provided by the 'cargo' component, is not \
+             applicable to the '1.99.0-x86_64-unknown-linux-gnu' toolchain",
+        );
+        let run = "run rustup toolchain uninstall 1.99.0-x86_64-unknown-linux-gnu: ";
+        assert!(part.starts_with(run), "{part}");
+        for said in [
+            "error: could not download file from 'https://static.rust-lang.org/a' to '/tmp/a'",
+            "error: component download failed for cargo-x86_64-unknown-linux-gnu",
+            "error: failed to install component: 'cargo-x86_64-unknown-linux-gnu', detected conflict",
+        ] {
+            assert_eq!(fix(said), NO_INSTALL, "{said}");
+        }
+        assert!([&part[..], NO_INSTALL].into_iter().all(is_of_the_machine));
+        // A name that is none is a mistake in rust-toolchain.toml.
+        let none =
+            "error: could not download nonexistent rust version `1.999.0-x86_64`: could not \
+                    download file from 'https://static.rust-lang.org/a' to '/tmp/a'";
+        assert!(!is_of_the_machine(&fix(none)));
     }
 
     /// Cargo writes the warnings of the last build faster than they are read,

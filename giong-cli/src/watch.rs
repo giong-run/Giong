@@ -18,6 +18,7 @@
 
 #[cfg(any(target_os = "macos", test))]
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
@@ -333,20 +334,27 @@ impl Snapshot {
         }
     }
 
-    /// Forgets what is in `dir`.
-    fn leave_out(&mut self, dir: &Path) {
-        self.files.retain(|p, _| !p.starts_with(dir));
-        self.dirs.retain(|p| !p.starts_with(dir));
-        self.with_rules.retain(|p| !p.starts_with(dir));
+    /// Forgets what is in `dir`, but for what one of `roots` in it has.
+    fn leave_out(&mut self, roots: &[PathBuf], dir: &Path) {
+        let stays =
+            |p: &Path| !p.starts_with(dir) || deepest(roots, p).is_some_and(|r| r.starts_with(dir));
+        self.files.retain(|p, _| stays(p));
+        self.dirs.retain(|p| stays(p));
+        self.with_rules.retain(|p| stays(p));
     }
 
     /// Looks again at the files known one by one ([`Alone`]).
     fn add_alone(&mut self, alone: &Alone) {
         for path in alone.files.keys() {
             // Through a link, as cargo reads it. (One that was not there may
-            // come as a directory: [`Alone::moved`].)
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_file() || meta.is_dir() => {
+            // come as a directory: [`Alone::moved`].) Of a link to a directory
+            // only where it leads counts: that directory is a root.
+            let there = fs::metadata(path).and_then(|meta| match meta.is_dir() {
+                true => fs::symlink_metadata(path),
+                false => Ok(meta),
+            });
+            match there {
+                Ok(meta) if meta.is_file() || meta.is_dir() || meta.is_symlink() => {
                     self.files.insert(path.clone(), Stamp::of(&meta));
                 }
                 _ => {
@@ -532,51 +540,53 @@ impl Ignore {
 
     /// Whether all that is in `rel`, a directory as in [`Ignore::says`], is
     /// ignored whatever its name (`dist/*`); `None` when no pattern is about
-    /// that. Files that keep the directory in git are none of it: hidden ones
-    /// (`!dist/.gitkeep`), and any other but in a `package`, whose file may name
-    /// all that git has of it (`*`, `!src/`, `!*.rs`).
-    fn empties(&self, rel: &Path, package: impl Fn() -> bool) -> Option<bool> {
+    /// that. Hidden files that keep the directory in git (`!dist/.gitkeep`) are
+    /// none of it. (Any other that is taken back is: a file may name all that git
+    /// has of a directory, with `*`, `!src/`, `!*.rs`.)
+    fn empties(&self, rel: &Path) -> Option<bool> {
         let any = self.says(&rel.join(ANY_NAME), false)?;
         let takes_back = |rule: &Rule| {
             let (dir, name) = rule.glob.rsplit_once('/').unwrap_or(("", &rule.glob));
             let there = !rule.anchored || dir.contains('*') || Path::new(dir) == rel;
             rule.negated && there && !name.starts_with('.')
         };
-        Some(any && !(self.rules.iter().any(takes_back) && package()))
+        Some(any && !self.rules.iter().any(takes_back))
     }
 
-    /// Takes out the patterns for every name in the directory of the file (`*`).
-    fn name_not_all(&mut self) {
+    /// Takes out the patterns for every name in `rel` (`dist/*`), a directory as
+    /// in [`Ignore::says`]; the directory of the file itself when it is empty.
+    fn name_not_all(&mut self, rel: &Path) {
         self.rules
-            .retain(|rule| rule.negated || !glob(rule.glob.as_bytes(), ANY_NAME.as_bytes()));
+            .retain(|rule| rule.negated || !rule.hits(&rel.join(ANY_NAME), false));
     }
 
     /// Whether `rel`, a path relative to the directory of the file, is
     /// ignored; `None` when no pattern is about it.
     pub fn says(&self, rel: &Path, is_dir: bool) -> Option<bool> {
-        let rel = rel.to_str()?;
-        // Windows separates components with `\`; elsewhere it is part of a name.
-        let rel = if cfg!(windows) {
-            rel.replace('\\', "/")
-        } else {
-            rel.to_string()
-        };
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
-        let mut said = None;
-        for rule in &self.rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            let hit = if rule.anchored {
-                glob(rule.glob.as_bytes(), rel.as_bytes())
-            } else {
-                glob(rule.glob.as_bytes(), name.as_bytes())
-            };
-            if hit {
-                said = Some(!rule.negated);
-            }
+        let last = self.rules.iter().rev().find(|rule| rule.hits(rel, is_dir));
+        last.map(|rule| !rule.negated)
+    }
+}
+
+impl Rule {
+    /// Whether it is about `rel` ([`Ignore::says`]).
+    fn hits(&self, rel: &Path, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
         }
-        said
+        let Some(rel) = rel.to_str() else {
+            return false;
+        };
+        // Windows separates components with `\`; elsewhere it is part of a name.
+        let rel = match cfg!(windows) {
+            true => Cow::Owned(rel.replace('\\', "/")),
+            false => Cow::Borrowed(rel),
+        };
+        let named = match self.anchored {
+            true => &rel,
+            false => rel.rsplit('/').next().unwrap_or(&rel),
+        };
+        glob(self.glob.as_bytes(), named.as_bytes())
     }
 }
 
@@ -599,16 +609,19 @@ impl Rules {
             // A root that git ignores as a whole is watched all the same,
             // and what ignores it says nothing of what is in it (a home
             // directory kept in git, with `*` in its .gitignore).
-            if rules.ignores(dir, true) || (dir == root && rules.empty_around(dir)) {
+            if rules.ignores(dir, true) {
                 rules.0.clear();
             }
             rules.enter(dir);
         }
-        // Nor does a pattern for all there is in its own file. What else that
-        // names holds: the log beside it, which the service writes.
+        // Nor does a pattern for all there is in it, in its own file or in one
+        // above. What else these name holds: the log beside it, which the
+        // service writes.
         if rules.empty(root) {
-            if let Some((_, own)) = rules.0.last_mut() {
-                own.name_not_all();
+            for (dir, ignore) in &mut rules.0 {
+                if let Ok(rel) = root.strip_prefix(dir) {
+                    ignore.name_not_all(rel);
+                }
             }
         }
         rules
@@ -639,16 +652,10 @@ impl Rules {
     /// file is read when it is not here yet.
     fn empty(&self, dir: &Path) -> bool {
         let entered = self.0.last().is_some_and(|(last, _)| last == dir);
-        let own = (!entered).then(|| Ignore::read(dir).empties(Path::new(""), is_package(dir)));
-        own.flatten().unwrap_or_else(|| self.empty_around(dir))
-    }
-
-    /// [`Rules::empty`], by the files that are here.
-    fn empty_around(&self, dir: &Path) -> bool {
-        let says = |(d, ignore): &(PathBuf, Ignore)| {
-            ignore.empties(dir.strip_prefix(d).ok()?, is_package(dir))
-        };
-        self.0.iter().rev().filter_map(says).next().unwrap_or(false)
+        let own = (!entered).then(|| Ignore::read(dir).empties(Path::new("")));
+        let says = |(d, ignore): &(PathBuf, Ignore)| ignore.empties(dir.strip_prefix(d).ok()?);
+        let above = || self.0.iter().rev().filter_map(says).next();
+        own.flatten().or_else(above).unwrap_or(false)
     }
 
     fn ignores(&self, path: &Path, is_dir: bool) -> bool {
@@ -658,6 +665,21 @@ impl Rules {
             .next()
             .unwrap_or(false)
     }
+}
+
+/// Whether git ignores the file at `path`, or the directory or all that is in
+/// it, by the `.gitignore` files of the repository around it.
+fn git_ignores(path: &Path, is_dir: bool) -> bool {
+    let around: Vec<&Path> = path.ancestors().skip(1).collect();
+    let top = around.iter().position(|d| d.join(".git").exists());
+    let mut rules = Rules::default();
+    for dir in around.into_iter().take(top.unwrap_or(0) + 1).rev() {
+        if rules.ignores(dir, true) {
+            return true;
+        }
+        rules.enter(dir);
+    }
+    rules.ignores(path, is_dir) || (is_dir && rules.empty(path))
 }
 
 /// Files that a build read and that a look at the roots does not come to: one
@@ -675,7 +697,9 @@ pub struct Alone {
     away: BTreeSet<PathBuf>,
     /// The roots that are here because the build read them where git ignores
     /// them: a build script that makes the output of a front end asks to run
-    /// again for its directory, so that a deleted one is made again.
+    /// again for its directory, so that a deleted one is made again. And those
+    /// of `files` that git ignores and that no root is around: the front end
+    /// may be beside the service.
     made: BTreeSet<PathBuf>,
 }
 
@@ -791,7 +815,7 @@ pub fn watched<'a>(
             break;
         }
         if kept_empty(&snap, &roots, &dir) {
-            snap.leave_out(&dir);
+            snap.leave_out(&roots, &dir);
         }
         // A directory that is not there yet counts once it is made.
         let covered =
@@ -810,14 +834,18 @@ pub fn watched<'a>(
     for path in read {
         let has = |snap: &Snapshot, p: &Path| snap.files.contains_key(p) || snap.dirs.contains(p);
         if kept_empty(&snap, &roots, path) {
-            snap.leave_out(path);
+            snap.leave_out(&roots, path);
         } else if has(&snap, path) {
             continue;
         }
         let real = resolved(path);
         // (Behind a link.)
         if kept_empty(&snap, &roots, &real) {
-            snap.leave_out(&real);
+            snap.leave_out(&roots, &real);
+        }
+        if path.is_symlink() && real.is_dir() {
+            // It may come to lead elsewhere.
+            files.insert(path.clone(), real.clone());
         }
         // A database that the build has a copy of is still one that a
         // running service may write.
@@ -829,12 +857,15 @@ pub fn watched<'a>(
             // One behind a link is known by the path the code has for it. One
             // that is away may come as a file that a root shows, but also as a
             // directory, a link, or with a `.gitignore` of its own beside it.
+            if deepest(&roots, &real).is_none() && git_ignores(&real, false) {
+                made.insert(path.clone());
+            }
             files.insert(path.clone(), real);
         } else if !project.starts_with(&real) {
             // (One around the project may be all of a large repository.)
             snap.add(&roots, &real, false);
             if snap.dirs.contains(&real) {
-                if deepest(&roots, &real).is_some() {
+                if deepest(&roots, &real).is_some() || git_ignores(&real, true) {
                     made.insert(real.clone());
                 }
                 roots.push(real);
@@ -844,10 +875,6 @@ pub fn watched<'a>(
     let mut alone = Alone::new(files);
     alone.made = made;
     (roots, alone)
-}
-
-fn is_package(dir: &Path) -> impl Fn() -> bool + '_ {
-    || dir.join("Cargo.toml").exists()
 }
 
 /// Whether git keeps `dir` as an empty directory (`dist/*` and
@@ -1222,15 +1249,16 @@ impl Watcher {
     /// one that was there: what ignored it may have gone with it, as when a
     /// script empties the directory that has the `.gitignore`.)
     fn made_as(&self, look: &Snapshot, path: &Path) -> bool {
-        if self.alone.made.iter().any(|dir| path.starts_with(dir)) {
+        let root = deepest(&self.roots, path);
+        if self.alone.made.contains(path) || root.is_some_and(|r| self.alone.made.contains(r)) {
             return true;
         }
-        let root = deepest(&self.roots, path).map(|root| resolved(root));
         let Some((real, root)) = self.alone.files.get(path).zip(root) else {
             return false;
         };
         let shown = self.alone.away.contains(real) && look.shows(&self.roots, path);
-        real.starts_with(root) && !shown
+        // (A link to a directory is no file that a build makes.)
+        real.starts_with(resolved(root)) && !shown && !look.dirs.contains(real)
     }
 
     /// The files as they were last seen.
@@ -1252,10 +1280,13 @@ impl Watcher {
     /// Whether the way to one of `changed` may be another one now, so that
     /// what to watch has to be found out again: one that was away has come, a
     /// link leads elsewhere, git ignores what no look shows any more, or one
-    /// that the build read is gone, and may come back as either.
+    /// that the build read, a directory around it too, is gone, and may come back
+    /// as either.
     pub fn moved(&self, changed: &[PathBuf]) -> bool {
-        let hidden =
-            |p: &PathBuf| !self.seen.files.contains_key(p) && (p.exists() || self.read.contains(p));
+        let gone = |p: &Path| self.read.contains(p) && !p.exists();
+        let hidden = |p: &PathBuf| {
+            !self.seen.files.contains_key(p) && (p.exists() || p.ancestors().any(gone))
+        };
         self.alone.moved(changed) || changed.iter().any(hidden)
     }
 
@@ -1280,9 +1311,16 @@ impl Watcher {
         &self.alone
     }
 
-    /// The roots, then the files watched one by one.
+    /// The roots, then the files watched one by one: but for a link to a root,
+    /// and for one that is away and that a root shows once it is back, which
+    /// tell nobody anything.
     pub fn watched(&self) -> Vec<PathBuf> {
-        let files = self.alone.files.keys();
+        let back = |p: &Path, real: &PathBuf| {
+            self.alone.away.contains(real) && self.seen.shows(&self.roots, p)
+        };
+        let files = self.alone.files.iter();
+        let files = files.filter(|(p, real)| !self.roots.contains(real) && !back(p, real));
+        let files = files.map(|(p, _)| p);
         self.roots.iter().chain(files).cloned().collect()
     }
 
@@ -2827,8 +2865,7 @@ mod tests {
         fs::write(app.join("pkg/.gitignore"), "*\n").unwrap();
         let read = ["src", "web/dist", "pkg", "config"];
         let read = read.iter().map(|p| app.join(p)).collect();
-        let want = ["config", "pkg", "web/dist"].map(|p| app.join(p));
-        let want: Vec<PathBuf> = [app.clone()].into_iter().chain(want).collect();
+        let want = [app.clone(), app.join("pkg"), app.join("web/dist")];
         for (n, new) in [Watcher::new, Watcher::polling].into_iter().enumerate() {
             let (roots, alone) = watched(&app, [&app], &read);
             assert_eq!(roots, want);
@@ -2836,21 +2873,18 @@ mod tests {
             let mode = w.mode();
             let later = SystemTime::now() + Duration::from_secs(3600);
             assert!(!w.set_roots(roots, alone, later));
-            // (Also beside a file that is in git: cargo looks at them all.)
-            for file in [
-                "pkg/a.wasm",
-                "web/dist/index.html",
-                "web/dist/new.js",
-                "config/local.toml",
-                "config/default.toml",
-            ] {
+            for file in ["pkg/a.wasm", "web/dist/index.html", "web/dist/new.js"] {
                 fs::write(app.join(file), "made\n".repeat(n + 1)).unwrap();
                 assert!(!w.saved_since(true), "{mode}: {file}");
                 assert_eq!(next_change(&mut w).files, [app.join(file)], "{mode}");
             }
-            fs::write(app.join("src/main.rs"), "saved\n".repeat(n + 1)).unwrap();
-            assert!(w.saved_since(true), "{mode}");
-            assert_eq!(next_change(&mut w).files, [app.join("src/main.rs")]);
+            for file in ["config/default.toml", "src/main.rs"] {
+                fs::write(app.join(file), "saved\n".repeat(n + 1)).unwrap();
+                assert!(w.saved_since(true), "{mode}: {file}");
+                assert_eq!(next_change(&mut w).files, [app.join(file)], "{mode}");
+            }
+            fs::write(app.join("config/local.toml"), "not read alone").unwrap();
+            assert!(w.look_now(&mut || {}).is_none(), "{mode}");
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -2970,6 +3004,170 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A service may write into a directory that a build script asks for. What
+    /// `.gitignore` names there by its own name is no change, or the service
+    /// would be started again without end.
+    #[test]
+    fn what_git_ignores_by_name_in_a_directory_that_it_keeps_empty_is_no_change() {
+        let d = tree("named", &["src/main.rs", "data/.gitkeep"]);
+        fs::create_dir(d.join(".git")).unwrap();
+        let rules = "data/*\n!data/.gitkeep\ndata/cache.json\n*.log\n";
+        fs::write(d.join(".gitignore"), rules).unwrap();
+        let read = BTreeSet::from([d.join("data")]);
+        for new in [Watcher::new, Watcher::polling] {
+            let (roots, alone) = watched(&d, [&d], &read);
+            assert_eq!(roots, [d.clone(), d.join("data")]);
+            let mut w = new(vec![d.clone()]);
+            w.set_roots(roots, alone, SystemTime::now() + Duration::from_secs(3600));
+            for own in ["data/cache.json", "data/access.log"] {
+                fs::write(d.join(own), w.mode()).unwrap();
+            }
+            let file = d.join("data").join(w.mode());
+            fs::write(&file, "").unwrap();
+            assert_eq!(next_change(&mut w).files, [file], "{}", w.mode());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A package in such a directory is watched as before: a save there ends a
+    /// build that runs, which what is made beside it does not.
+    #[test]
+    fn a_package_in_a_directory_that_git_keeps_empty_is_still_one() {
+        let files = [
+            "Cargo.toml",
+            "src/main.rs",
+            "web/.gitkeep",
+            "web/wasm/Cargo.toml",
+            "web/wasm/src/lib.rs",
+        ];
+        for rules in [
+            "web/*\n!web/.gitkeep\n",
+            "web/*\n!web/.gitkeep\n!web/wasm\n",
+            "*\n!*/\n!*.rs\n!*.toml\n",
+        ] {
+            let d = tree("package-in", &files);
+            fs::write(d.join(".gitignore"), rules).unwrap();
+            let read = ["web", "web/wasm/src/lib.rs", "src/main.rs"];
+            let read = read.map(|p| d.join(p)).into();
+            let packages = [d.clone(), d.join("web/wasm")];
+            for new in [Watcher::new, Watcher::polling] {
+                let (roots, alone) = watched(&d, &packages, &read);
+                assert!(alone.files.is_empty(), "{rules}: {alone:?}");
+                let mut w = new(vec![d.clone()]);
+                let mode = w.mode();
+                w.set_roots(roots, alone, SystemTime::now() + Duration::from_secs(3600));
+                for file in ["web/wasm/Cargo.toml", "web/wasm/src/lib.rs"] {
+                    fs::write(d.join(file), mode).unwrap();
+                    assert!(w.saved_since(true), "{mode}: {file} with {rules}");
+                    assert_eq!(next_change(&mut w).files, [d.join(file)], "{mode}: {rules}");
+                }
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// The front end may be beside the service, in a directory that no root is
+    /// around: what the build makes there ends no build either.
+    #[test]
+    fn what_the_build_makes_beside_the_project_ends_no_build() {
+        for rules in ["dist\n", "dist/*\n!dist/.gitkeep\n"] {
+            let files = ["server/src/main.rs", "web/app.ts", "web/dist/a.js"];
+            let d = tree("beside", &files);
+            fs::create_dir(d.join(".git")).unwrap();
+            fs::write(d.join("web/.gitignore"), rules).unwrap();
+            let project = d.join("server");
+            for (asked, new) in [
+                ("web/dist", Watcher::new as fn(_) -> _),
+                ("web/dist/a.js", Watcher::new),
+                ("web/dist", Watcher::polling),
+                ("web/dist/a.js", Watcher::polling),
+            ] {
+                let read = [asked, "web/app.ts"].map(|p| d.join(p)).into();
+                let (roots, alone) = watched(&project, [&project], &read);
+                let mut w: Watcher = new(vec![project.clone()]);
+                let mode = w.mode();
+                w.set_roots(roots, alone, SystemTime::now() + Duration::from_secs(3600));
+                for (file, saved) in [("web/dist/a.js", false), ("web/app.ts", true)] {
+                    fs::write(d.join(file), format!("{asked}{mode}")).unwrap();
+                    assert_eq!(w.saved_since(true), saved, "{mode}: {file}, {asked}");
+                    assert_eq!(next_change(&mut w).files, [d.join(file)], "{mode}: {asked}");
+                }
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// A build script asks for a directory by the name of a link, which comes
+    /// to lead elsewhere; or the directory goes, and comes back as a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_the_build_reads_may_become_another() {
+        use std::os::unix::fs::symlink;
+        for new in [Watcher::new, Watcher::polling] {
+            let d = tree("leads", &["app/src/main.rs", "v1/a.txt", "v2/a.txt"]);
+            let app = d.join("app");
+            let conf = app.join("conf");
+            let read = BTreeSet::from([app.join("src/main.rs"), conf.clone()]);
+            symlink("../v1", &conf).unwrap();
+            let mut w = new(vec![app.clone()]);
+            let mode = w.mode();
+            let look = |w: &mut Watcher| {
+                let (roots, alone) = watched(&app, [&app], &read);
+                w.know(&read, &BTreeSet::new());
+                w.set_roots(roots, alone, SystemTime::now() + Duration::from_secs(3600));
+            };
+            look(&mut w);
+            assert_eq!(w.watched(), [app.clone(), d.join("v1")], "{mode}");
+            // Not what is new in it, which is told by itself.
+            fs::write(d.join("v1/b.txt"), "").unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("v1/b.txt")], "{mode}");
+            symlink("../v2", app.join("new")).unwrap();
+            fs::rename(app.join("new"), &conf).unwrap();
+            assert!(w.saved_since(true), "{mode}");
+            let files = next_change(&mut w).files;
+            assert_eq!(files, std::slice::from_ref(&conf), "{mode}");
+            assert!(w.moved(&files), "{mode}");
+            look(&mut w);
+            assert_eq!(w.watched(), [app.clone(), d.join("v2")], "{mode}");
+            fs::write(d.join("v2/a.txt"), "saved").unwrap();
+            assert_eq!(next_change(&mut w).files, [d.join("v2/a.txt")], "{mode}");
+
+            fs::remove_file(&conf).unwrap();
+            fs::rename(d.join("v1"), &conf).unwrap();
+            let files = next_change(&mut w).files;
+            assert!(w.moved(&files), "{mode}: {files:?}");
+            look(&mut w);
+            assert_eq!(w.watched(), std::slice::from_ref(&app), "{mode}");
+            fs::rename(&conf, d.join("v3")).unwrap();
+            let files = next_change(&mut w).files;
+            assert!(w.moved(&files), "{mode}: {files:?}");
+            look(&mut w);
+            symlink("../v3", &conf).unwrap();
+            let files = next_change(&mut w).files;
+            assert!(w.moved(&files), "{mode}: {files:?}");
+            look(&mut w);
+            assert_eq!(w.watched(), [app.clone(), d.join("v3")], "{mode}");
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// Nothing is said of a module that goes and comes in a directory that is
+    /// watched all along.
+    #[test]
+    fn a_module_that_goes_is_no_news_of_what_is_watched() {
+        let d = tree("module", &["src/main.rs", "src/old.rs"]);
+        let read = BTreeSet::from([d.join("src/main.rs"), d.join("src/old.rs")]);
+        let mut w = Watcher::polling(vec![d.clone()]);
+        fs::rename(d.join("src/old.rs"), d.join("src/new.rs")).unwrap();
+        next_change(&mut w);
+        for read in [read, BTreeSet::from([d.join("src/main.rs")])] {
+            let (roots, alone) = watched(&d, [&d], &read);
+            w.set_roots(roots, alone, SystemTime::now() + Duration::from_secs(3600));
+            assert_eq!(w.watched(), std::slice::from_ref(&d));
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A build script may empty the directory it makes first, and with it goes
     /// the `.gitignore` in there that says that it is not the user's.
     #[test]
@@ -3053,7 +3251,8 @@ mod tests {
                 w.set_roots(roots, alone, later);
             };
             look(&mut w);
-            assert_eq!(w.watched(), [app.clone(), app.join(".env")]);
+            // (Of the `.env` that the root shows once it is there nothing is said.)
+            assert_eq!(w.watched(), std::slice::from_ref(&app));
             fs::write(app.join("src/main.rs"), "saved").unwrap();
             let files = next_change(&mut w).files;
             assert!(!w.moved(&files), "{mode}");
@@ -3145,21 +3344,26 @@ mod tests {
             [true, false, false, false]
         );
         // Those that ignore the project itself say nothing of what is in it.
-        for around in ["app/\n*.log\n", "app/*\n*.log\n", "*\n"] {
+        for around in ["app/\n*.log\n", "*\n"] {
             assert_eq!(
                 shown(around, "data/\n"),
                 [true, true, false, true],
                 "{around}"
             );
         }
+        // Nor what ignores all that is in it, but what else they name holds.
+        for (around, own) in [
+            ("app/*\n*.log\n", "data/\n"),
+            ("app/*\n*.log\n", "*\ndata/\n"),
+        ] {
+            assert_eq!(shown(around, own), code_and_front_end, "{around}, {own}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn a_directory_all_of_which_is_ignored() {
-        let dist = |rules: &str, package: bool| {
-            Ignore::parse(rules).empties(Path::new("web/dist"), || package)
-        };
+        let dist = |rules: &str| Ignore::parse(rules).empties(Path::new("web/dist"));
         for (rules, all) in [
             ("web/dist/*", Some(true)),
             ("/web/dist/**", Some(true)),
@@ -3172,11 +3376,7 @@ mod tests {
             ("web/dist/*.js\n*.map\nd*", None),
             ("docs/*", None),
         ] {
-            assert_eq!(dist(rules, true), all, "{rules}");
-            // Cargo looks at all that is in a directory which is no package.
-            let not_named = rules.ends_with("!web/dist/*");
-            let all = all.map(|_| !not_named);
-            assert_eq!(dist(rules, false), all, "{rules}");
+            assert_eq!(dist(rules), all, "{rules}");
         }
     }
 
