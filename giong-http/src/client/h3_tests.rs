@@ -1311,7 +1311,9 @@ async fn given_up_in_early_data(refused: bool, after: bool) -> Vec<u8> {
         decoder.clone(),
     );
     let client = client();
-    // One poll writes the request, before any answer can come.
+    // The connection opens without an answer from the server. One poll writes
+    // the request, before any can come.
+    client.preconnect(&to).await.unwrap();
     let mut given_up = Some(Box::pin(client.get(&to).send()));
     poll_fn(|cx| {
         let request = given_up.as_mut().unwrap().as_mut();
@@ -2297,6 +2299,65 @@ fn a_dead_first_address_does_not_hide_the_next_one_with_a_ticket() {
             .await
             .expect("the connection is to the address that does not answer");
         assert!(conn.is_open());
+    });
+}
+
+/// Polls `fut` once and keeps it, as a `select!` that turns to something else
+/// does: returns whether it is still pending.
+async fn polled_once<F: Future + Unpin>(fut: &mut F) -> bool {
+    poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx).is_pending())).await
+}
+
+/// As over HTTP/2: the first request has the connection opened that all
+/// others wait for, and may not be polled again.
+#[test]
+fn a_first_request_that_is_not_polled_again_holds_up_no_other() {
+    run(|| async {
+        let (url, client) = served();
+        let url = format!("{url}/");
+        let mut first = Box::pin(client.get(&url).send());
+        assert!(polled_once(&mut first).await);
+        for _ in 0..3 {
+            let other = client.get(&url).send().await.unwrap();
+            assert_eq!(other.version(), Version::Http3);
+        }
+        // It was not given up.
+        assert_eq!(first.await.unwrap().version(), Version::Http3);
+        assert_eq!(PEERS.with(|p| p.borrow().len()), 1);
+    });
+}
+
+/// As over HTTP/2: what is being opened belongs to those who wait for it.
+#[test]
+fn an_opening_goes_on_while_a_request_waits_for_it() {
+    run(|| async {
+        let (endpoint, url, client) = pair();
+        let url = format!("{url}/");
+        let opening = |client: &Client| {
+            let origins = client.shared.h3.origins.borrow();
+            let slot = origins.values().next();
+            slot.map(|slot| match slot {
+                super::H3Slot::Opening(gate) => Rc::as_ptr(gate),
+                super::H3Slot::Open(_) => panic!("nobody accepts yet"),
+            })
+        };
+        let mut waiting: Vec<_> = (0..3).map(|_| Box::pin(client.get(&url).send())).collect();
+        for request in &mut waiting {
+            assert!(polled_once(request).await);
+        }
+        let begun = opening(&client).expect("a connection is being opened");
+        let last = waiting.pop().unwrap();
+        drop(waiting);
+        assert_eq!(opening(&client), Some(begun), "one waits for it");
+        drop(last);
+        assert_eq!(opening(&client), None, "nobody waits for it");
+
+        // The next one has another opened.
+        drop(giong::spawn(async move {
+            Server::new().serve_h3(endpoint, App).await
+        }));
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.version(), Version::Http3);
     });
 }
 

@@ -211,3 +211,46 @@ fn a_secret_header_goes_over_http2_only_to_its_origin() {
             .unwrap();
     });
 }
+
+/// A request has a connection opened that others wait for, and does so under
+/// its own grant: that it is refused is its own error, and no other's, also
+/// when it is not there any more to take it.
+#[test]
+fn a_refused_connection_is_refused_to_its_request_alone() {
+    use std::future::Future;
+    use std::task::Poll;
+    giong::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        giong::spawn(async move {
+            giong_http::Server::new()
+                .serve(listener, authorization_and_version)
+                .await
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let nothing = Grant::builder("nothing").build().unwrap();
+        for given_up in [false, true] {
+            let client = Client::builder().http2_prior_knowledge(true).build();
+            let (asks, to) = (client.clone(), url.clone());
+            let refused = Scope::new().grant(nothing.clone());
+            let mut refused = Box::pin(refused.run(async {
+                let e = asks.get(&to).send().await.unwrap_err();
+                assert_eq!(source_code(&e), Some(Code::GrantDenied), "{e}");
+                Ok::<_, io::Error>(())
+            }));
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(refused.as_mut().poll(cx).is_pending()));
+            assert!(pending.await);
+            let mut other = Box::pin(client.get(&url).send());
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(other.as_mut().poll(cx).is_pending()));
+            assert!(pending.await);
+            if !given_up {
+                refused.await.unwrap();
+            } else {
+                drop(refused);
+            }
+            assert_eq!(other.await.unwrap().text().unwrap(), "none HTTP/2");
+        }
+    });
+}
