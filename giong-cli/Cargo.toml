@@ -34,13 +34,13 @@ giong-json = { path = "../giong-json", version = "1.6.39" }
 libc = "0.2"
 
 [lints.rust]
-# Two Windows-only modules (src/noinherit.rs, src/winproc.rs), one Unix-only
-# one (src/devsock.rs), one Linux-only one (src/inotify.rs) and one for macOS
-# (src/fsevents.rs) need system calls std does not offer; everything else
-# stays free of `unsafe`.
+# Two Windows-only modules (src/noinherit.rs, src/winproc.rs), two Unix-only
+# ones (src/devsock.rs, src/unixproc.rs), two Linux-only ones (src/inotify.rs,
+# src/buildbox/kernel.rs) and one for macOS (src/fsevents.rs) need system calls
+# std does not offer; everything else stays free of `unsafe`.
 unsafe_code = "deny"
-# Set by `scripts/check.sh tsan`.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_tsan)'] }
+# Set by `scripts/check.sh` for `asan` and `tsan`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_asan)', 'cfg(giong_tsan)'] }
 
 # The end-to-end tests run a real service (giong-web routes, giong-mcp) and
 # drive the `giong` binary against it. Unix only: giong-web does not build on

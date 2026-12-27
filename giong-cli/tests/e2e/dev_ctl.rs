@@ -322,6 +322,66 @@ fn without_env_the_address_comes_from_env_example() {
     assert!(log.contains(".env.example's"), "{log}");
 }
 
+/// "It already runs" is no answer to somebody who asks for the build sandbox
+/// while the one that runs builds outside it, or the other way round.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_runner_that_builds_another_way_than_asked_is_not_taken_for_an_answer() {
+    let test = "a_runner_that_builds_another_way_than_asked_is_not_taken_for_an_answer";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = project("devctl-sandbox");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let ask = |words: &[&str], variable: Option<&str>| {
+        let run = dev(&dir, words, port);
+        let run = match variable {
+            Some(v) => run.env("GIONG_BUILD_SANDBOX", v),
+            None => run.env_remove("GIONG_BUILD_SANDBOX"),
+        };
+        let out = run.run();
+        (out.report("dev"), out.stderr)
+    };
+    let refused = |v: &giong_json::Value, who: &str| {
+        assert_eq!(v["error"]["code"], "GIONG-E5022", "{v:#}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains(who), "{said}");
+        assert!(v["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("giong dev stop"));
+    };
+    let (v, _) = ask(&["--background"], None);
+    assert_eq!(v["ok"], true, "{v:#}");
+    refused(&ask(&["--background", "--sandbox"], None).0, "(--sandbox)");
+    let by_variable = ask(&["--background"], Some("1")).0;
+    refused(&by_variable, "(GIONG_BUILD_SANDBOX)");
+    for (words, variable) in [
+        (&["--background"][..], None),
+        (&["--background", "--no-sandbox"], Some("1")),
+        (&["--background"], Some("0")),
+    ] {
+        let (v, _) = ask(words, variable);
+        assert_eq!(v["ok"], true, "{words:?}: {v:#}");
+    }
+    ask(&["stop"], None);
+
+    let (v, said) = ask(&["--background", "--sandbox"], None);
+    if !sandbox_worked(test, &v.to_string()) {
+        return;
+    }
+    assert_eq!(v["ok"], true, "{v:#}\n{said}");
+    assert_eq!(v["data"]["build"]["build_sandbox"]["on"], true, "{v:#}");
+    refused(
+        &ask(&["--background", "--no-sandbox"], None).0,
+        "(--no-sandbox)",
+    );
+    // Nobody asks for anything, and it is the safer of the two.
+    assert_eq!(ask(&["--background"], None).0["ok"], true);
+}
+
 /// A first build that fails: `--background` returns with the compiler's
 /// error, coded, and the runner stays to build again on the next save.
 #[test]

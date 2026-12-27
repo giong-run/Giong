@@ -4,6 +4,7 @@
 //! `.env` is read for the tests (development only); each failing test becomes
 //! a finding with its panic message.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,6 +16,7 @@ use giong_json::json;
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::build;
+use crate::buildbox::{self, Build, Switch, Unready, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::dotenv;
 use crate::project::{cargo, cargo_missing, Project};
@@ -23,7 +25,8 @@ use crate::report::{Failure, Finding, Report, Severity};
 pub const COMMAND: Command = Command {
     name: "test",
     summary: "run the tests on io_uring and again on epoll",
-    usage: "giong test [--quick] [--nextest] [--timeout <secs>] [-- <cargo test flags>]\n\n\
+    usage: "giong test [--quick] [--nextest] [--timeout <secs>] [--sandbox | --no-sandbox] \
+            [-- <cargo test flags>]\n\n\
             Runs cargo test twice on Linux: on the driver giong picks here (io_uring where it is \
             allowed), then with GIONG_DRIVER=epoll, the driver containers with Docker's default \
             seccomp profile get. Elsewhere it runs once. Variables in .env that the environment \
@@ -47,6 +50,8 @@ pub const COMMAND: Command = Command {
             kind: Kind::Value,
             help: "stop a run that takes longer than this many seconds (default 1800, 0: never)",
         },
+        SANDBOX,
+        NO_SANDBOX,
     ],
     max_words: 0,
     run,
@@ -62,8 +67,10 @@ pub struct RunResult {
     pub failures: Vec<(String, String)>,
     /// The first compiler error, when the tests did not build.
     pub build_error: Option<String>,
-    /// The run was stopped after this many seconds.
-    pub timed_out: Option<u64>,
+    /// What the build sandbox refused in it: why the build failed.
+    pub refused: Vec<Finding>,
+    /// The run was stopped when its time was over.
+    pub timed_out: bool,
     /// Tests libtest said had been running for over 60 seconds.
     pub slow: Vec<String>,
 }
@@ -78,8 +85,24 @@ pub fn parse_output(out: &str) -> RunResult {
     // running can write a line of its own between them ("test result: beat"
     // then "ok. 2 passed; ..."). The counts come on a later line.
     let mut counts_pending = false;
+    // The names between "failures:" and the summary: all that there is of them
+    // with `-q` and `--nocapture`.
+    let mut listed: Option<Vec<&str>> = None;
     for line in out.lines() {
         let t = line.trim();
+        if t == "failures:" {
+            listed = Some(Vec::new());
+        } else if t.starts_with("test result: FAILED") {
+            for name in listed.take().unwrap_or_default() {
+                if !r.failures.iter().any(|(n, _)| n == name) {
+                    r.failures.push((name.to_string(), String::new()));
+                }
+            }
+        } else if let Some(names) = listed.as_mut().filter(|_| line.starts_with("    ")) {
+            names.push(t);
+        } else if !t.is_empty() {
+            listed = None;
+        }
         // libtest: "test users::create has been running for over 60 seconds"
         if let Some(name) = t
             .strip_prefix("test ")
@@ -217,6 +240,7 @@ fn is_build_setting(key: &str) -> bool {
     key.starts_with("CARGO")
         || key.starts_with("RUSTC")
         || key.starts_with("RUSTUP_")
+        || key.starts_with("GIONG_BUILD_SANDBOX")
         || matches!(key, "RUSTFLAGS" | "RUSTDOCFLAGS")
 }
 
@@ -264,20 +288,9 @@ fn giong_dev_was_here(root: &Path) -> bool {
 fn changes_the_build(nextest: bool, extra: &[String]) -> bool {
     // To nextest `--profile` names a profile of its own.
     let profile = ["--profile", "--cargo-profile"][usize::from(nextest)];
-    let asks = |arg: &String| match arg.strip_prefix('-') {
-        Some(long) if long.starts_with('-') => {
-            let name = arg.split('=').next().unwrap_or_default();
-            [profile, "--release", "--config"].contains(&name)
-        }
-        // `-r`, also joined with others: `-qr`. The rest of one that takes a
-        // value is that value: `-prest`.
-        Some(short) => short
-            .chars()
-            .take_while(|c| !"pjFCZPE".contains(*c))
-            .any(|c| c == 'r'),
-        None => false,
-    };
-    extra.iter().take_while(|arg| *arg != "--").any(asks)
+    let own = extra.iter().take_while(|arg| *arg != "--");
+    own.flat_map(|arg| buildbox::flags_of(arg))
+        .any(|(name, _)| [profile, "--release", "-r", "--config"].contains(&&*name))
 }
 
 /// The unit tests build small projects with cargo while they run inside
@@ -317,12 +330,21 @@ pub(crate) fn cargo_here() -> bool {
 }
 
 /// How often the run checks whether cargo ended and the limit passed.
-const POLL: Duration = Duration::from_millis(100);
+pub const POLL: Duration = Duration::from_millis(100);
 
 /// How long the output may stay open once cargo ended: a process that left
 /// the run's group (or, on Windows, any process a test left running) keeps
 /// the pipes open, and `cargo test` itself does not wait for it either.
-const LEFT_OPEN: Duration = Duration::from_secs(2);
+pub const LEFT_OPEN: Duration = Duration::from_secs(2);
+
+/// How long to wait for the next piece of a command's output: when it has
+/// `ended`, for what is still on its way, and no longer than `until` before.
+pub fn next_look(ended: Option<Instant>, until: Option<Instant>) -> Duration {
+    let last = ended.map(|at| at + LEFT_OPEN).or(until);
+    last.map_or(POLL, |t| {
+        t.saturating_duration_since(Instant::now()).min(POLL)
+    })
+}
 
 /// Stops what is left of the run's process group after cargo ended. Only on
 /// Unix, where the group outlives its leader; elsewhere [`LEFT_OPEN`] bounds
@@ -380,6 +402,26 @@ fn echo_again(line: &str) -> bool {
         || ["PASS [", "FAIL [", "SIGSEGV [", "TIMEOUT [", "Summary ["]
             .iter()
             .any(|p| t.starts_with(p))
+}
+
+/// Whether a line of cargo's says what it does now ("   Compiling a v0.1.0"):
+/// the first build of a project takes minutes. What went wrong comes as
+/// findings.
+fn is_status(line: &str) -> bool {
+    let line = crate::build::strip_ansi(line);
+    let word = line.split_whitespace().next().unwrap_or("");
+    line.starts_with(' ')
+        && [
+            "Adding",
+            "Blocking",
+            "Compiling",
+            "Downloaded",
+            "Downloading",
+            "Finished",
+            "Locking",
+            "Updating",
+        ]
+        .contains(&word)
 }
 
 /// A failing test as a finding: where it panicked, what it printed, and how
@@ -447,7 +489,9 @@ pub(crate) fn cargo_words(nextest: bool) -> &'static [&'static str] {
     }
 }
 
-/// Runs the suite once, streaming what `echo` says to stderr.
+/// Runs the suite once, streaming what `echo` says to stderr, and stops it at
+/// `until`.
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     root: &Path,
     driver: Option<&str>,
@@ -455,13 +499,14 @@ fn run_once(
     extra: &[String],
     env: &[(String, String)],
     echo: Echo,
-    timeout: Option<Duration>,
-) -> Result<(RunResult, String, f64), Failure> {
-    let mut cmd = cargo();
+    until: Option<Instant>,
+    // When it is on, all is built by now (`run`); what cargo still compiles
+    // here, the documentation's examples, is in it.
+    sandbox: Build,
+) -> Result<(RunResult, String), Failure> {
+    let mut cmd = sandbox.cargo_that_runs(root, env);
     cmd.args(cargo_words(nextest))
         .args(extra)
-        .current_dir(root)
-        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(test)]
@@ -472,20 +517,14 @@ fn run_once(
     // Its own process group, so a timeout stops cargo and the test binary it runs.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let started = Instant::now();
     let mut child = cmd.spawn().map_err(cargo_missing)?;
     // Both streams, in the order they come, read on two threads.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
     let mut readers = Vec::new();
-    for stream in [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    for (is_error, stream) in [
+        out.map(|s| (false, Box::new(s) as Box<dyn std::io::Read + Send>)),
+        err.map(|s| (true, Box::new(s) as Box<dyn std::io::Read + Send>)),
     ]
     .into_iter()
     .flatten()
@@ -493,33 +532,33 @@ fn run_once(
         let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
             for line in crate::build::lossy_lines(stream) {
-                if tx.send(line).is_err() {
+                if tx.send((is_error, line)).is_err() {
                     break;
                 }
             }
         }));
     }
     drop(tx);
-    let mut all = String::new();
+    let (mut all, mut errors) = (String::new(), String::new());
     let stderr = std::io::stderr();
     let mut timed_out = false;
     // When cargo ended; the pipes can stay open after it, held by a process
     // a test started and left running (a server it never stopped).
     let mut ended: Option<(Instant, std::process::ExitStatus)> = None;
     loop {
-        let mut wait = POLL;
-        if let Some(limit) = timeout {
-            wait = wait.min(limit.saturating_sub(started.elapsed()));
-        }
-        if let Some((at, _)) = ended {
-            wait = wait.min(LEFT_OPEN.saturating_sub(at.elapsed()));
-        }
-        match rx.recv_timeout(wait) {
-            Ok(line) => {
-                if echo == Echo::All || (echo == Echo::Progress && echo_again(&line)) {
+        match rx.recv_timeout(next_look(ended.map(|(at, _)| at), until)) {
+            Ok((is_error, line)) => {
+                // With CARGO_TERM_COLOR=always, as CI sets it, cargo's words
+                // and nextest's are in colour here too.
+                let plain = crate::build::strip_ansi(&line);
+                if is_error {
+                    errors.push_str(&plain);
+                    errors.push('\n');
+                }
+                if echo == Echo::All || (echo == Echo::Progress && echo_again(&plain)) {
                     let _ = writeln!(stderr.lock(), "{line}");
                 }
-                all.push_str(&line);
+                all.push_str(&plain);
                 all.push('\n');
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -538,7 +577,7 @@ fn run_once(
                     // What the tests left running, so it does not hold the
                     // pipes, a port or a file into the next run (the epoll one).
                     stop_group(&child);
-                } else if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                } else if until.is_some_and(|end| Instant::now() >= end) {
                     timed_out = true;
                     stop_tree(&mut child);
                     break;
@@ -555,33 +594,73 @@ fn run_once(
         Some((_, status)) => status,
         None => child.wait().map_err(cargo_missing)?,
     };
-    // cargo and nextest colour what a program reads too, when they are told to.
-    let plain = crate::build::strip_ansi(&all);
-    let mut result = parse_output(&plain);
-    if timed_out {
-        result.timed_out = timeout.map(|t| t.as_secs());
-        return Ok((result, all, started.elapsed().as_secs_f64()));
+    let mut result = parse_output(&all);
+    result.timed_out = timed_out;
+    if status.success() {
+        // cargo's word is the last one: a test that passed may print what looks
+        // like a failed one, or like the compiler's, and nextest tries again.
+        result.failed = 0;
+        result.failures.clear();
+        result.build_error = None;
+    } else if result.failed > 0 || !result.failures.is_empty() {
+        // What ran was built, but for the documentation's tests, which come
+        // last.
+        result.build_error = docs_error(&errors);
+    }
+    result.refused = sandbox.refused();
+    if let Some(f) = result.refused.first() {
+        result.build_error = Some(f.title.clone());
     }
     if !status.success()
+        && !timed_out
         && result.failed == 0
         && result.failures.is_empty()
         && result.build_error.is_none()
     {
-        result.build_error = Some(
-            plain
-                .lines()
-                .rev()
-                .find(|l| l.trim_start().starts_with("error"))
-                .unwrap_or("cargo test failed without a test failing")
-                .trim()
-                .to_string(),
-        );
+        result.build_error = Some(last_error(&all));
     }
-    Ok((result, all, started.elapsed().as_secs_f64()))
+    Ok((result, all))
+}
+
+/// The first compiler error of the documentation's tests of a package of which
+/// none could run, by what cargo wrote on standard error: what the tests print
+/// comes on the other stream, at any time.
+fn docs_error(stderr: &str) -> Option<String> {
+    let mut first: Option<String> = None;
+    // Whether these are such tests, and not one of them that failed alone, which
+    // says so here with `--nocapture`.
+    let mut docs = false;
+    for line in stderr.lines() {
+        let t = line.trim();
+        if t.starts_with("Doc-tests ") || t.starts_with("Running ") {
+            docs = t.starts_with("Doc-tests ");
+            first = None;
+        } else if t.starts_with("error: doctest failed") {
+            if docs && first.is_some() {
+                return first;
+            }
+        } else if t == "Couldn't compile the test." || t.starts_with("Test executable failed") {
+            docs = false;
+        } else if t.starts_with("error") {
+            first = first.or_else(|| Some(t.to_string()));
+        }
+    }
+    None
+}
+
+/// Why a cargo that wrote `all` did not get as far as a test.
+fn last_error(all: &str) -> String {
+    all.lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with("error"))
+        .unwrap_or("cargo test failed without a test failing")
+        .trim()
+        .to_string()
 }
 
 fn run(args: &Args) -> Result<Report, Failure> {
     let project = Project::here()?;
+    let sandbox = Switch::of(args, &project, &args.rest)?;
     let nextest = args.has("nextest");
     if nextest {
         let ok = cargo()
@@ -600,7 +679,15 @@ fn run(args: &Args) -> Result<Report, Failure> {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
     };
-    let (mut env, build_settings) = env_from_dotenv(&project.settings_here());
+    let (mut env, mut build_settings) = env_from_dotenv(&project.settings_here());
+    if sandbox.is_on() {
+        // There it names the sandbox's own program around rustdoc.
+        let given = env.len();
+        env.retain(|(k, _)| k != "RUSTDOC");
+        if env.len() < given {
+            build_settings.push("RUSTDOC".into());
+        }
+    }
     // A warm build of `giong dev --warm` that runs now makes way rather
     // than hold cargo's lock (src/cmd/warm.rs).
     super::warm::make_way(&project.root);
@@ -609,6 +696,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         "dotenv",
         json!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
     );
+    let dotenv: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
     env.extend(as_giong_dev_builds(&project.root, nextest, &args.rest));
     if !build_settings.is_empty() {
         r.push(
@@ -621,7 +709,15 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 ".env is the service's configuration; a cargo or rustc setting in it would change \
                  how the tests are built, and only for giong test.",
             )
-            .fix("set it in the shell or in .cargo/config.toml, and delete it from .env"),
+            .fix(
+                if build_settings.iter().any(|k| k == "GIONG_BUILD_SANDBOX") {
+                    "set it in the shell, and delete it from .env (GIONG_BUILD_SANDBOX: or write \
+                 build-sandbox = true under [package.metadata.giong] in Cargo.toml; other \
+                 settings may be in .cargo/config.toml)"
+                } else {
+                    "set it in the shell or in .cargo/config.toml, and delete it from .env"
+                },
+            ),
         );
     }
     let user_driver = std::env::var("GIONG_DRIVER").ok().filter(|d| !d.is_empty());
@@ -647,9 +743,53 @@ fn run(args: &Args) -> Result<Report, Failure> {
         );
     }
     let echo = !args.json();
+    sandbox.say();
+    r.data("build_sandbox", sandbox.to_json());
+    let prepare = |until: Option<Instant>| {
+        let show = if echo { show_status } else { |_: &str| {} };
+        let (dir, rest) = (&project.root, &args.rest);
+        let build = Build::prepare_until(dir, "test", rest, &sandbox, until, show);
+        build.map(|b| b.with_dotenv(&dotenv))
+    };
     let mut runs = Vec::new();
+    let mut began = Instant::now();
+    let end = |began: Instant| timeout.and_then(|t| began.checked_add(t));
+    let mut first = None;
+    // Without the sandbox it is a part of the first run, and here that counts
+    // it too.
+    let mut building = String::new();
+    if sandbox.is_on() {
+        let built = build_in_sandbox(
+            &project.root,
+            nextest,
+            &args.rest,
+            &env,
+            echo,
+            &prepare,
+            end(began),
+            timeout,
+            &sandbox,
+            &mut r,
+        )?;
+        match built {
+            Ok(build) => {
+                let took = began.elapsed().as_secs_f64();
+                building = format!("; the build before it took {took:.1} s of that");
+                first = Some(build);
+            }
+            // It will not build on the other driver either.
+            Err(result) => {
+                runs.push(one_run(&drivers[0].0, &result, began.elapsed()));
+                drivers.clear();
+            }
+        }
+    }
     let mut failed_first: Vec<String> = Vec::new();
     for (index, (label, driver)) in drivers.into_iter().enumerate() {
+        if index > 0 {
+            began = Instant::now();
+        }
+        let until = end(began);
         if echo {
             eprintln!("giong test: running on {label} driver");
         }
@@ -660,21 +800,25 @@ fn run(args: &Args) -> Result<Report, Failure> {
             (true, 0) => Echo::All,
             (true, _) => Echo::Progress,
         };
-        let (result, _, secs) = run_once(
-            &project.root,
-            driver,
-            nextest,
-            &args.rest,
-            &env,
-            shown,
-            timeout,
-        )?;
-        if let Some(limit) = result.timed_out {
-            let still = if result.slow.is_empty() {
+        // What was found out for the build holds for the first run, which comes
+        // right after it. The tests may take long: files can have changed by
+        // the second.
+        let result = match first.take().map_or_else(|| prepare(until), Ok) {
+            Ok(build) => {
+                let root = &project.root;
+                run_once(root, driver, nextest, &args.rest, &env, shown, until, build)?.0
+            }
+            // As when the run's own cargo says it: the run before counts.
+            Err(why) => not_run(why),
+        };
+        if result.timed_out {
+            let limit = timeout.map_or(0, |t| t.as_secs());
+            let mut still = if result.slow.is_empty() {
                 "libtest named no test running for over 60 seconds".to_string()
             } else {
                 format!("running for over 60 seconds: {}", result.slow.join(", "))
             };
+            still += &std::mem::take(&mut building);
             r.push(
                 Finding::new(
                     Code::TEST_TIMEOUT,
@@ -688,7 +832,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 ),
             );
         }
-        if let Some(err) = &result.build_error {
+        if !result.refused.is_empty() {
+            for f in &result.refused {
+                r.push(f.clone());
+            }
+        } else if let Some(err) = &result.build_error {
             r.push(
                 Finding::new(
                     Code::BUILD_FAILED,
@@ -703,17 +851,23 @@ fn run(args: &Args) -> Result<Report, Failure> {
             let only_here = index > 0 && !failed_first.contains(name);
             r.push(failure_finding(name, text, &label, only_here));
         }
-        runs.push(json!({
-            "driver": label,
-            "passed": result.passed,
-            "failed": result.failed,
-            "ignored": result.ignored,
-            "failures": result.failures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-            "seconds": (secs * 10.0).round() / 10.0,
-            "built": result.build_error.is_none(),
-            "timed_out": result.timed_out.is_some(),
-        }));
-        if result.build_error.is_some() || result.timed_out.is_some() {
+        if result.failed > 0 && result.failures.is_empty() {
+            r.push(
+                Finding::new(
+                    Code::TEST_FAILED,
+                    Severity::Error,
+                    format!(
+                        "{} failed on the {label} driver, without a name",
+                        result.failed
+                    ),
+                )
+                .detail("the output has only the number of the failed tests")
+                .fix("run giong test --quick without the arguments that change its output"),
+            );
+        }
+        building.clear();
+        runs.push(one_run(&label, &result, began.elapsed()));
+        if result.build_error.is_some() || result.timed_out {
             break; // It will not build (or finish) on the other driver either.
         }
         if index == 0 {
@@ -736,6 +890,250 @@ fn run(args: &Args) -> Result<Report, Failure> {
     Ok(r)
 }
 
+/// What a run comes to that cannot begin, for `why`.
+fn not_run(why: Unready) -> RunResult {
+    let mut result = RunResult::default();
+    match why {
+        Unready::Late => result.timed_out = true,
+        Unready::Cargo(said) => {
+            result.build_error = Some(last_error(&String::from_utf8_lossy(&said)));
+        }
+        Unready::Failure(f) => {
+            result.build_error = Some(f.what.clone());
+            let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
+            result.refused.push(finding);
+        }
+    }
+    result
+}
+
+/// A run on `driver` that took `time`, for `--json`.
+fn one_run(driver: &str, result: &RunResult, time: Duration) -> giong_json::Value {
+    json!({
+        "driver": driver,
+        "passed": result.passed,
+        "failed": result.failed,
+        "ignored": result.ignored,
+        "failures": result.failures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "seconds": (time.as_secs_f64() * 10.0).round() / 10.0,
+        "built": result.build_error.is_none(),
+        "timed_out": result.timed_out,
+    })
+}
+
+/// The arguments of the `cargo test` that builds in the sandbox what a run
+/// with `extra` needs. cargo refuses some of those together with `--no-run`,
+/// and most of nextest's own in any case. What the run then finds missing it
+/// compiles itself, in the sandbox's inner layer.
+fn to_build(nextest: bool, extra: &[String]) -> Vec<String> {
+    // Of nextest's, those that cargo has too and that have a say in what is
+    // built. `-j` is how many tests run at once there.
+    const ALONE: &[&str] = &[
+        "--workspace",
+        "--all",
+        "--lib",
+        "--bins",
+        "--examples",
+        "--tests",
+        "--benches",
+        "--all-targets",
+        "--all-features",
+        "--no-default-features",
+        "--release",
+        "-r",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--ignore-rust-version",
+    ];
+    const WITH_A_VALUE: &[&str] = &[
+        "--package",
+        "-p",
+        "--exclude",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "--features",
+        "-F",
+        "--target",
+        "--target-dir",
+        "--manifest-path",
+        "--config",
+        "-Z",
+        "--cargo-profile",
+        "--build-jobs",
+    ];
+    let mut words = vec!["--no-run".to_string()];
+    let mut extra = extra.iter().take_while(|a| *a != "--");
+    while let Some(arg) = extra.next() {
+        match arg.as_str() {
+            "--no-run" => {}
+            "--message-format" => {
+                extra.next();
+            }
+            _ if arg.starts_with("--message-format=") => {}
+            // cargo has no way to build only what the documentation's examples
+            // use: the library, and what it needs. This one builds the tests in
+            // the library ([`stands_in`]), and all that it needs.
+            "--doc" => words.push("--lib".into()),
+            _ if !nextest => words.push(arg.clone()),
+            _ => {
+                for (name, value) in buildbox::flags_of(arg) {
+                    if ALONE.contains(&&*name) {
+                        words.push(name);
+                    } else if WITH_A_VALUE.contains(&&*name) {
+                        let value = value.map(String::from).or_else(|| extra.next().cloned());
+                        let Some(value) = value else { continue };
+                        words.push(match &*name {
+                            "--cargo-profile" => "--profile".into(),
+                            "--build-jobs" => "--jobs".into(),
+                            _ => name,
+                        });
+                        words.push(value);
+                    }
+                }
+            }
+        }
+    }
+    words
+}
+
+/// Whether what [`to_build`] builds for a run with `extra` has more in it than
+/// the run needs, which may not even compile.
+fn stands_in(extra: &[String]) -> bool {
+    extra
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--doc")
+}
+
+/// What tells a message of the compiler's from another one of the same title
+/// and place: what the linker says, the use of a macro. A lint's notes do not:
+/// what switched it on is in the first of its kind in a target.
+fn reason(f: &Finding) -> &str {
+    let name = f
+        .title
+        .rsplit_once(" [")
+        .and_then(|(_, n)| n.strip_suffix(']'));
+    let is_error = |n: &str| n.starts_with('E') && n[1..].parse::<u32>().is_ok();
+    match name {
+        Some(lint) if !is_error(lint) => "",
+        _ => &f.detail,
+    }
+}
+
+/// Whether `line` is cargo's word for a `cargo::warning` of a build script:
+/// `warning: ring@0.17.8: ...`.
+fn is_a_scripts_warning(line: &str) -> bool {
+    let line = crate::build::plain(line);
+    let package = line
+        .strip_prefix("warning: ")
+        .and_then(|rest| rest.split_once(": "));
+    package.is_some_and(|(p, _)| p.contains('@') && !p.contains(' '))
+}
+
+/// Shows a line of cargo's that says what it does now.
+fn show_status(line: &str) {
+    if is_status(line) {
+        eprintln!("{line}");
+    }
+}
+
+/// Builds the tests in the build sandbox, when it is on, before cargo runs
+/// them outside it: tests are the project's own code and may need the
+/// network. `extra` are the run's arguments, and `env` is that of the run: with
+/// another one cargo would compile again there, or not at all here (`env!` of a
+/// variable of `.env`). Gives the run's own [`Build`], or, with the findings in
+/// `r`, what a run comes to that does not build, or not by `until`.
+#[allow(clippy::too_many_arguments)]
+fn build_in_sandbox(
+    root: &Path,
+    nextest: bool,
+    extra: &[String],
+    env: &[(String, String)],
+    echo: bool,
+    prepare: &dyn Fn(Option<Instant>) -> Result<Build, Unready>,
+    until: Option<Instant>,
+    timeout: Option<Duration>,
+    switch: &Switch,
+    r: &mut Report,
+) -> Result<Result<Build, RunResult>, Failure> {
+    if echo {
+        eprintln!("giong test: building in the sandbox (the tests run outside it)");
+    }
+    let progress: fn(&str) = if echo { show_status } else { |_| {} };
+    // But for the loader's variables, which are the tests': cargo takes no
+    // account of them, and a path in one may be relative to where a program
+    // starts, which for the giong around a compiler is in that crate.
+    let env = env.iter().filter(|(k, _)| !buildbox::is_for_the_loader(k));
+    let env: Vec<(&str, &str)> = env.map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let sandbox = prepare(until);
+    let run = sandbox.as_ref().ok().map(|b| b.again(switch));
+    let words = to_build(nextest, extra);
+    let outcome = build::run_showing(root, "test", &words, &env, sandbox, progress, until)?;
+    let of_sandbox = |f: &Finding| [Code::BUILD_REFUSED, Code::BUILD_SANDBOX].contains(&f.code);
+    // Then the run says whether what it needs compiles.
+    let is_no_verdict =
+        stands_in(extra) && !outcome.given_up && !outcome.findings.iter().any(of_sandbox);
+    if let Some(again) = run.filter(|_| outcome.ok || is_no_verdict) {
+        return again().map(Ok);
+    }
+    let mut result = RunResult {
+        build_error: Some("the tests do not build".into()),
+        ..RunResult::default()
+    };
+    if outcome.given_up {
+        let limit = timeout.map_or(0, |t| t.as_secs());
+        result.timed_out = true;
+        r.push(
+            Finding::new(
+                Code::TEST_TIMEOUT,
+                Severity::Error,
+                format!("building the tests took over {limit} s and was stopped"),
+            )
+            .detail(match outcome.compiled {
+                0 => "cargo had compiled nothing by then: it may still have been downloading, or \
+                      waiting for another cargo"
+                    .to_string(),
+                n => format!("cargo had compiled {n} crates by then"),
+            })
+            .fix(
+                "raise --timeout where a first build takes longer; or a build script or a macro \
+                 waits for something that never comes",
+            ),
+        );
+    }
+    // The errors come with the report, and build scripts' warnings as cargo
+    // tells them: one may be the reason.
+    let mut told = HashSet::new();
+    for line in outcome.stderr_tail.iter().filter(|_| echo) {
+        if is_a_scripts_warning(line) && told.insert(line) {
+            eprintln!("{line}");
+        }
+    }
+    // One comes once per target that compiles the file, as for the library and
+    // for its tests: keep one.
+    let mut seen = HashSet::new();
+    let rendered = outcome
+        .rendered
+        .iter()
+        .map(Some)
+        .chain(std::iter::repeat(None));
+    for (f, text) in outcome.findings.into_iter().zip(rendered) {
+        let place = f.place.as_ref().map(|p| (p.file.clone(), p.line, p.column));
+        if !seen.insert((f.title.clone(), place, reason(&f).to_string())) {
+            continue;
+        }
+        match text {
+            _ if f.severity == Severity::Error => r.push(f),
+            Some(text) if echo => eprint!("{text}"),
+            _ => {}
+        }
+    }
+    Ok(Err(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,12 +1145,72 @@ mod tests {
             "CARGO_TARGET_DIR",
             "RUSTC_WRAPPER",
             "RUSTUP_TOOLCHAIN",
+            "GIONG_BUILD_SANDBOX",
         ] {
             assert!(is_build_setting(key), "{key}");
         }
         for key in ["DATABASE_URL", "RUST_LOG", "RUST_BACKTRACE"] {
             assert!(!is_build_setting(key), "{key}");
         }
+    }
+
+    #[test]
+    fn what_cargo_does_now_is_shown_and_not_what_went_wrong() {
+        for line in [
+            "   Compiling serde v1.0.228",
+            "\u{1b}[1m\u{1b}[32m    Finished\u{1b}[0m `test` profile in 3 s",
+            " Downloading crates ...",
+        ] {
+            assert!(is_status(line), "{line}");
+        }
+        for line in [
+            "error: could not compile `x`",
+            "  Compile error",
+            "Finished",
+            "",
+        ] {
+            assert!(!is_status(line), "{line}");
+        }
+    }
+
+    /// The first of its kind in a target has a note, which for the library and
+    /// for its tests may be another one.
+    #[test]
+    fn the_note_of_the_lint_makes_no_other_message() {
+        let of = |title: &str, detail: &str| {
+            let f = Finding::new(Code::BUILD_FAILED, Severity::Error, title).detail(detail);
+            reason(&f).to_string()
+        };
+        let lint = "unused variable: `x` [unused_variables]";
+        assert_eq!(of(lint, "= note: `-D warnings`"), of(lint, ""));
+        for title in [
+            "mismatched types [E0308]",
+            "linking with `cc` failed",
+            "a [b] c",
+        ] {
+            assert_ne!(of(title, "one"), of(title, "two"), "{title}");
+        }
+        assert!(is_a_scripts_warning(
+            "\u{1b}[33mwarning\u{1b}[0m: a@1.0.0: old"
+        ));
+        for other in [
+            "warning: unused manifest key: a@b",
+            "error: a@1.0.0: no",
+            "a@1: b",
+        ] {
+            assert!(!is_a_scripts_warning(other), "{other}");
+        }
+    }
+
+    /// It does not come to a wait of no time, again and again, when the limit
+    /// is over and somebody has the output of a cargo that has ended.
+    #[test]
+    fn the_wait_for_output_goes_by_the_end_of_cargo() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        assert_eq!(next_look(None, None), POLL);
+        assert_eq!(next_look(None, ago(1)), Duration::ZERO);
+        assert_eq!(next_look(Some(Instant::now()), ago(1)), POLL);
+        assert_eq!(next_look(ago(3), None), Duration::ZERO);
     }
 
     #[test]
@@ -895,6 +1353,27 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(panic_place(text).is_some());
     }
 
+    /// Then the summary has their number, and the list above it their names.
+    #[test]
+    fn failures_that_only_the_list_names_are_found() {
+        let of = |list: &str, n: u32| {
+            let out = format!(
+                "\nrunning 3 tests\nmine\n\nthread 'b::two' (9) panicked at src/lib.rs:3:5:\n\
+                 no\nnote: run with `RUST_BACKTRACE=1`\nF.F\nfailures:\n\nfailures:\n{list}\ntest result: FAILED. 1 passed; \
+                 {n} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+            );
+            parse_output(&out)
+        };
+        let r = of("    a::one\n    b::two\n", 2);
+        let texts = ["", "thread 'b::two' (9) panicked at src/lib.rs:3:5:\nno"];
+        let names = ["a::one", "b::two"].map(String::from);
+        let want: Vec<_> = names.into_iter().zip(texts.map(String::from)).collect();
+        assert_eq!((r.failed, r.failures), (2, want));
+        // What a test wrote is no list.
+        let r = of("    a::one\nsomething else\n", 2);
+        assert_eq!((r.failed, r.failures.len()), (2, 0));
+    }
+
     #[test]
     fn nextest_output() {
         let out = "        PASS [   0.003s] api tests::a\n        FAIL [   0.010s] api tests::b\n     Summary [   0.2s] 3 tests run: 1 passed, 1 failed, 1 skipped\n";
@@ -910,6 +1389,28 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             r.build_error.as_deref(),
             Some("error[E0425]: cannot find value `y`")
         );
+    }
+
+    /// Whatever runs before and after them.
+    #[test]
+    fn documentation_that_does_not_build() {
+        let bad = "   Doc-tests a\nerror[E0432]: unresolved import `x`\nerror: aborting due to 1 \
+                   previous error\nerror: doctest failed, to rerun pass `-p a --doc`\n";
+        let unit = "error: test failed, to rerun pass `-p b --lib`\n";
+        let fails = "   Doc-tests b\nerror: doctest failed, to rerun pass `-p b --doc`\n";
+        let end = "error: 2 targets failed:\n    `-p a --doc`\n    `-p b --doc`\n";
+        let first = Some("error[E0432]: unresolved import `x`".to_string());
+        assert_eq!(docs_error(&format!("{unit}{bad}{fails}{end}")), first);
+        assert_eq!(docs_error(&format!("{fails}{bad}{end}")), first);
+        assert_eq!(docs_error(&format!("{unit}{fails}{end}")), None);
+        // Of `--nocapture`: these are one example's words.
+        for said in [
+            "Couldn't compile the test.",
+            "Test executable failed (exit status: 101).",
+        ] {
+            let alone = bad.replace("error: aborting", &format!("{said}\nerror: aborting"));
+            assert_eq!(docs_error(&alone), None, "{said}");
+        }
     }
 
     /// A real project with one test that passes and one that fails only on
@@ -935,24 +1436,132 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         .unwrap();
         std::fs::write(dir.join(".env"), "FROM_DOTENV=yes\n").unwrap();
         let (env, _) = env_from_dotenv(std::slice::from_ref(&dir));
-        let (first, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
+        let (first, _) = run_once(
+            &dir,
+            None,
+            false,
+            &[],
+            &env,
+            Echo::Nothing,
+            None,
+            Build::default(),
+        )
+        .unwrap();
         assert_eq!((first.passed, first.failed), (3, 0), "{first:?}");
-        let (second, _, _) =
-            run_once(&dir, Some("epoll"), false, &[], &env, Echo::Nothing, None).unwrap();
+        let (second, _) = run_once(
+            &dir,
+            Some("epoll"),
+            false,
+            &[],
+            &env,
+            Echo::Nothing,
+            None,
+            Build::default(),
+        )
+        .unwrap();
         assert_eq!((second.passed, second.failed), (2, 1));
         assert_eq!(second.failures[0].0, "not_on_epoll");
         assert!(second.failures[0].1.contains("epoll!"));
+        // What a test prints is not the compiler's word, whether it passes or
+        // not, and a failure without a name counts.
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[test]\nfn says() { println!(\"error[E0001]: no\");\n\
+             assert!(std::env::var(\"GIONG_DRIVER\").is_err()); }\n",
+        )
+        .unwrap();
+        for driver in [None, Some("epoll")] {
+            let extra = ["--", "-q", "--nocapture"].map(String::from);
+            let (says, all) = run_once(
+                &dir,
+                driver,
+                false,
+                &extra,
+                &env,
+                Echo::Nothing,
+                None,
+                Build::default(),
+            )
+            .unwrap();
+            assert!(all.contains("error[E0001]"), "{all}");
+            assert_eq!(says.build_error, None, "{all}");
+            let failed = u64::from(driver.is_some());
+            assert_eq!(says.failed, failed, "{all}");
+            let names: Vec<_> = says.failures.iter().map(|(n, _)| &**n).collect();
+            assert_eq!(names, ["says"][..failed as usize], "{all}");
+        }
         std::fs::write(dir.join("src/lib.rs"), "fn broken( {}\n").unwrap();
-        // In colour, as CI has cargo write it.
-        let mut env = env;
-        env.push(("CARGO_TERM_COLOR".into(), "always".into()));
-        let (broken, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
-        let error = broken.build_error.unwrap();
-        assert!(
-            error.starts_with("error: could not compile `suite`"),
-            "{error:?}"
-        );
+        let (broken, _) = run_once(
+            &dir,
+            None,
+            false,
+            &[],
+            &env,
+            Echo::Nothing,
+            None,
+            Build::default(),
+        )
+        .unwrap();
+        // The first error, not cargo's last word (`could not compile`).
+        std::fs::write(dir.join("src/lib.rs"), "fn broken() -> u8 { \"\" }\n").unwrap();
+        for colour in ["never", "always"] {
+            let mut env = env.clone();
+            env.push(("CARGO_TERM_COLOR".into(), colour.into()));
+            let (mismatched, _) = run_once(
+                &dir,
+                None,
+                false,
+                &[],
+                &env,
+                Echo::Nothing,
+                None,
+                Build::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                mismatched.build_error.as_deref(),
+                Some("error[E0308]: mismatched types"),
+                "{colour}"
+            );
+        }
+        assert!(broken.build_error.is_some(), "{broken:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_run_needs_is_built_before_it() {
+        let words = |nextest: bool, extra: &str| {
+            let extra: Vec<String> = extra.split_whitespace().map(String::from).collect();
+            to_build(nextest, &extra)[1..].join(" ")
+        };
+        for (extra, built) in [
+            ("", ""),
+            ("-p api users -qr -- --nocapture", "-p api users -qr"),
+            ("--doc -p api", "--lib -p api"),
+            ("--no-run --message-format short users", "users"),
+            ("--message-format=short --profile ci", "--profile ci"),
+        ] {
+            assert_eq!(words(false, extra), built, "{extra}");
+        }
+        for (extra, built) in [
+            ("--profile ci -E test(x) --retries 2 --no-capture users", ""),
+            (
+                "-p api --partition count:1/2 --features=a,b -Fc",
+                "-p api --features a,b -F c",
+            ),
+            ("--cargo-profile release -j 1", "--profile release"),
+            (
+                "--build-jobs=2 --cargo-profile=x -r",
+                "--jobs 2 --profile x -r",
+            ),
+            (
+                "--workspace --exclude x --no-run -p",
+                "--workspace --exclude x",
+            ),
+            ("-rFx -rp api -j2 -vFy", "-r -F x -r -p api -F y"),
+        ] {
+            assert_eq!(words(true, extra), built, "{extra}");
+        }
     }
 
     #[test]
@@ -1037,18 +1646,19 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         without_outer_build(&mut build);
         assert!(build.status().unwrap().success());
         let started = Instant::now();
-        let (r, all, _) = run_once(
+        let (r, all) = run_once(
             &dir,
             None,
             false,
             &[],
             &[],
             Echo::Nothing,
-            Some(Duration::from_secs(60)),
+            Some(Instant::now() + Duration::from_secs(60)),
+            Build::default(),
         )
         .unwrap();
         let took = started.elapsed();
-        assert_eq!(r.timed_out, None, "{r:?}");
+        assert!(!r.timed_out, "{r:?}");
         // The output's lines with "test", to show how a count went missing.
         let lines: Vec<&str> = all.lines().filter(|l| l.contains("test")).collect();
         assert_eq!((r.passed, r.failed), (2, 0), "{r:?}\n{}", lines.join("\n"));
@@ -1115,17 +1725,18 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         without_outer_build(&mut build);
         assert!(build.status().unwrap().success());
         let started = Instant::now();
-        let (r, _, _) = run_once(
+        let (r, _) = run_once(
             &dir,
             None,
             false,
             &[],
             &[],
             Echo::Nothing,
-            Some(Duration::from_secs(3)),
+            Some(Instant::now() + Duration::from_secs(3)),
+            Build::default(),
         )
         .unwrap();
-        assert_eq!(r.timed_out, Some(3));
+        assert!(r.timed_out);
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{:?}",

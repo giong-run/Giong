@@ -30,6 +30,7 @@ use super::dev::{
 };
 use super::echo::Echo;
 use crate::args::Args;
+use crate::buildbox::Switch;
 use crate::code::Code;
 use crate::procs;
 use crate::project::Project;
@@ -575,6 +576,10 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
             .fix("giong dev logs shows its last lines; fix the cause and save a file to start it again"),
         );
     }
+    // Of builds before: one that was given up for a newer save, or that the
+    // next one replaced before anybody looked.
+    let alarms = state["alarms"].as_array().filter(|_| running);
+    findings.extend(alarms.into_iter().flatten().filter_map(finding_from_json));
     let all = procs::list(root);
     for e in all.iter().filter(|e| !e.is_safe()) {
         findings.push(unsafe_entry(e));
@@ -735,10 +740,15 @@ fn status_lines(p: &Value) -> Vec<String> {
         };
         let restarts = p["restarts"].as_u64().unwrap_or(0);
         out.push(format!(
-            "giong dev {how} (pid {}{}, {restarts} restart{}) in {root}",
+            "giong dev {how} (pid {}{}{}, {restarts} restart{}) in {root}",
             p["pid"],
             if p["background"] == true {
                 ", in the background"
+            } else {
+                ""
+            },
+            if p["build"]["build_sandbox"]["on"] == true {
+                ", builds in the sandbox"
             } else {
                 ""
             },
@@ -802,6 +812,17 @@ fn status_lines(p: &Value) -> Vec<String> {
     out
 }
 
+/// What to know about how the runner's builds are switched into the build
+/// sandbox or out of it, a sentence each.
+fn build_notes(p: &Value) -> Vec<&str> {
+    let notes = p["build"]["build_sandbox"]["notes"].as_array();
+    notes
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 /// One runtime error of `recent_errors`, for people, on one line: what
 /// happened, the request when it is known, the message and the place.
 fn runtime_error_line(e: &Value) -> String {
@@ -847,6 +868,9 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
             for l in status_lines(&p) {
                 report.line(l);
             }
+            for n in build_notes(&p) {
+                report.line(format!("  Note: {n}."));
+            }
             for f in findings {
                 report.push(f);
             }
@@ -863,6 +887,9 @@ pub fn status(args: &Args) -> Result<Report, Failure> {
     let (p, findings) = project_status(&root);
     for l in status_lines(&p) {
         report.line(l);
+    }
+    for n in build_notes(&p) {
+        report.line(format!("  Note: {n}."));
     }
     for f in findings {
         report.push(f);
@@ -1063,7 +1090,9 @@ fn ask_and_wait(args: &Args, asks: &Asks) -> Result<Report, Failure> {
     };
     let waited = started.elapsed();
     let mut report = Report::new("dev");
-    report.line(if findings.is_empty() {
+    // A warning (an alarm of an earlier build) is none of this one.
+    let serves = findings.iter().all(|f| f.severity != Severity::Error);
+    report.line(if serves {
         format!("{} (waited {:.1} s).", asks.serves, waited.as_secs_f64())
     } else {
         format!("{} (waited {:.1} s):", asks.fails, waited.as_secs_f64())
@@ -1614,6 +1643,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
             report.push(serves_another(&state, &missing, argv));
             return Ok(fill(report, &root, None));
         }
+        builds_as_asked(&Switch::of(args, &project, &[])?, &now["build"])?;
         // One in a terminal said there where its dashboard is.
         let dashboard = (now["background"] == true)
             .then(|| state::read_to_string(&log_path).ok())
@@ -1930,6 +1960,31 @@ fn serves_another(state: &Value, missing: &[String], argv: &[String]) -> Finding
     ))
 }
 
+/// Fails when the runner that is there builds outside the build sandbox and
+/// `asked` is for one in it, or the other way round by a flag or the
+/// variable: it goes by those that it was started with, and by the
+/// project's line at each build.
+fn builds_as_asked(asked: &Switch, build: &Value) -> Result<(), Failure> {
+    let its = &build["build_sandbox"];
+    let by_the_line = its.is_object() && (its["by"].is_null() || its["by"] == "project");
+    let on = its["on"] == true;
+    if asked.is_on() == on || (asked.is_the_projects() && (by_the_line || on)) {
+        return Ok(());
+    }
+    let place = |on: bool| if on { "in" } else { "outside" };
+    Err(Failure::new(
+        Code::DEV_RUNNING,
+        format!(
+            "giong dev already runs for this project and builds {} the build sandbox; this one is \
+             to build {} it ({})",
+            place(on),
+            place(asked.is_on()),
+            asked.who()
+        ),
+        "giong dev stop, then this command again",
+    ))
+}
+
 /// The address of the dashboard, when `line` of a runner's log is the event
 /// that says it. It holds the token that lets a browser in, so only the one
 /// who starts the runner is told it: `giong dev status` does not have it, nor
@@ -1946,6 +2001,10 @@ fn dashboard_of(line: &str) -> Option<String> {
 /// where the runner serves the dashboard.
 fn fill(mut report: Report, root: &Path, dashboard: Option<String>) -> Report {
     let (p, findings) = project_status(root);
+    // As each build says it (`Switch::say`): the runner has no terminal.
+    for n in build_notes(&p) {
+        eprintln!("giong: {n}");
+    }
     for l in status_lines(&p) {
         report.line(l);
     }
@@ -2382,6 +2441,22 @@ mod tests {
         let lines = status_lines(&p);
         assert!(lines[3].contains("the sum"), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("no config")), "{lines:#?}");
+    }
+
+    /// giong dev in the background has no other place to say it: the word
+    /// for where it builds, and what `Switch` notes.
+    #[test]
+    fn status_says_where_the_runner_builds() {
+        let on = json!({"on": true, "by": "project", "notes": []});
+        let mut p = json!({"root": "/p", "running": true, "pid": 7, "service_pid": 8,
+                           "state": "serving", "urls": [], "restarts": 0, "background": true,
+                           "build": {"build_sandbox": on}});
+        let first = |p: &Value| status_lines(p)[0].clone();
+        assert!(first(&p).contains("in the background, builds in the sandbox, 0 restarts"));
+        p["build"]["build_sandbox"] = json!({"on": false, "by": "project", "notes": ["x is so"]});
+        assert!(!first(&p).contains("sandbox"));
+        assert_eq!(build_notes(&p), ["x is so"]);
+        assert!(build_notes(&json!({"build": null})).is_empty());
     }
 
     #[test]

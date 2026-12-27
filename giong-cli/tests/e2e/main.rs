@@ -6,12 +6,16 @@
 //!   command `giong help --json` lists, so new commands are covered at once.
 //! - one file per command with its scenarios (`dev_ctl`: giong dev --background, status, logs, stop;
 //!   `dev_layouts`: giong dev with path dependencies and in workspaces; `dev_restart`: giong dev
-//!   restart; `dev_term`: giong dev in a terminal; `dev_warm`: giong dev --warm).
+//!   restart; `dev_term`: giong dev in a terminal; `dev_warm`: giong dev --warm;
+//!   `sandbox_layouts`: what the build sandbox knows of a project; `sandbox_honest`: what honest
+//!   projects ask of it).
 //! - `scenarios`: whole workflows across commands (new, dev, edit, reload).
 //!
 //! `GIONG_E2E_SLOW=1` also runs the scenarios that build generated projects;
-//! `GIONG_E2E_KEEP=1` keeps the temporary directories. Owned by the dev kit's
-//! test thread; builders add unit tests next to their code instead.
+//! `GIONG_E2E_SANDBOX=1` fails where the build sandbox cannot work, instead of
+//! skipping its tests; `GIONG_E2E_KEEP=1` keeps the temporary directories.
+//! Owned by the dev kit's test thread; builders add unit tests next to their
+//! code instead.
 
 // Helpers for every command's scenarios; not each is used by every build.
 #[allow(dead_code)]
@@ -20,6 +24,9 @@ mod schema;
 
 mod add;
 mod bench;
+// The sandbox is Linux only (src/buildbox).
+#[cfg(target_os = "linux")]
+mod build_sandbox;
 mod cache;
 mod check;
 mod clean;
@@ -40,5 +47,9 @@ mod explain;
 mod mcp;
 mod new_ai;
 mod record;
+#[cfg(target_os = "linux")]
+mod sandbox_honest;
+#[cfg(target_os = "linux")]
+mod sandbox_layouts;
 mod scenarios;
 mod upgrade;

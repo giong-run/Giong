@@ -20,9 +20,13 @@ Each `giong dashboard` or `giong dev --ui` makes a random token, printed as part
 - A value that still looks like a secret, such as a card number (by the Luhn check), a JWT or a value under a secret name, stops the save with `GIONG-E5050`, and nothing is written. `--keep-secrets` saves anyway, with warnings, for test values such as the `4242 4242 4242 4242` card.
 - giong-web's `Record` middleware redacts the same names as `[redacted]` (`redact_field` and `keep_field` change the list), and it is compiled out of release builds unless the `dev` feature is on (`GIONG-E1213`).
 
+## A new project's dependencies build in a sandbox, on Linux
+
+Build scripts and procedural macros of dependencies run on your machine while a project is built. `giong new` writes `build-sandbox = true` into the project's `Cargo.toml`: under `giong check`, `test`, `dev`, `fix`, `bench` and `image` that code then has no network and does not see your home directory, and a crate that tries fails the build with `GIONG-E5089`. `--no-sandbox` turns it off for one build, `GIONG_BUILD_SANDBOX=0` for a machine, and `false` in `Cargo.toml` for the project. An existing project has it off until it gets the line. What it covers and what it does not: [the build sandbox](../../giong-cli/README.md#the-build-sandbox).
+
 ## Agents read; they change things only when you allow it
 
-`giong mcp` serves the commands that only read. Commands that change the project need `giong mcp --allow-writes`. Emptying or removing a database, `giong clean --all`, printing a secret value (`giong env get`, `--reveal`) and pushing an image are never tools.
+`giong mcp` serves the commands that only read. Commands that change the project need `giong mcp --allow-writes`. Emptying or removing a database, `giong clean --all`, printing a secret value (`giong env get`, `--reveal`) and pushing an image are never tools, and no tool takes `--no-sandbox`.
 
 ## Development code stays out of production
 

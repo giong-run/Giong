@@ -1,0 +1,94 @@
+For bench/build-sandbox-crates.py: a giong that writes every refusal of the build sandbox to
+giong-all.jsonl in the build directory, a line for each program, with those that the command
+keeps to itself and those that the filter refuses by the call's number. `git apply`, build
+giong-cli, and throw the change away.
+
+--- a/giong-cli/src/buildbox/kernel.rs
++++ b/giong-cli/src/buildbox/kernel.rs
+@@ -507,6 +507,7 @@
+             Err(_) => asked,
+             Ok(row) => match row.decision {
+                 Decision::Pass => RET_ALLOW,
++                Decision::Never if layer == Layer::Inner => RET_NOTIFY,
+                 Decision::Never => deny,
+                 Decision::Absent => absent,
+                 Decision::Judged => looked_at,
+@@ -601,6 +602,9 @@
+ /// that made it may be killed, and its number be another's.
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum Call {
++    Never {
++        name: &'static str,
++    },
+     Open {
+         way: Way,
+         /// The path as the program gave it.
+@@ -1221,7 +1225,12 @@
+                 id: (a[0] as u32 == *one).then_some(a[1] as u32),
+                 limits: false,
+             },
+-            None if machine().is_ok_and(|m| m.audit() == n.arch) => Call::Unknown { number: n.nr },
++            None if machine().is_ok_and(|m| m.audit() == n.arch) => {
++                match machine().ok()?.calls().iter().find(|r| r.number == n.nr as u32) {
++                    Some(r) => Call::Never { name: r.name },
++                    None => Call::Unknown { number: n.nr },
++                }
++            }
+             None => Call::Foreign,
+         },
+     })
+--- a/giong-cli/src/buildbox/shim.rs
++++ b/giong-cli/src/buildbox/shim.rs
+@@ -33,7 +33,7 @@
+ pub const RUSTDOC: &str = "rustdoc";
+ 
+ /// How many refusals of each weight are kept for one program.
+-const MOST: usize = 40;
++const MOST: usize = 400;
+ 
+ /// Whether cargo started this process for one of the jobs above, and how it
+ /// went.
+@@ -305,7 +305,7 @@
+             return;
+         }
+         let by = match (&self.who, weight) {
+-            (Who::Compiler(_), Weight::Fails) => self.macro_of(task),
++            (Who::Compiler(_), _) => self.macro_of(task),
+             _ => None,
+         };
+         self.refusals.push(Refusal { weight, what, by });
+@@ -472,6 +472,10 @@
+                 }
+                 Answer::Continue
+             }
++            Call::Never { name } => {
++                self.note(task, (Weight::Noted, format!("calling {name}")));
++                Answer::Refuse(libc::EPERM)
++            }
+             Call::Exec { way } => {
+                 if std::mem::replace(&mut self.started, true) {
+                     let unknown = (Weight::Fails, "running");
+@@ -742,6 +746,23 @@
+             w.note(0, (Weight::Noted, what));
+         }
+     }
++    {
++        let (kind, krate) = match &w.who {
++            Who::Script(c) => ("script", c),
++            Who::Compiler(c) => ("compiler", c),
++        };
++        let one = |r: &Refusal| {
++            let fails = r.weight == Weight::Fails;
++            json!({ "fails": fails, "what": r.what, "by": r.by })
++        };
++        let all: Vec<Value> = w.refusals.iter().map(one).collect();
++        let line = json!({
++            "kind": kind, "crate": krate, "ok": exit == Exit::Code(0), "all": Value::Array(all),
++        });
++        let to = w.judge.layout.build_dir.join("giong-all.jsonl");
++        let to = fs::OpenOptions::new().append(true).create(true).open(to);
++        let _ = to.and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
++    }
+     let Some(report) = report(&w.who, &w.refusals, &w.more, exit != Exit::Code(0)) else {
+         return exit;
+     };

@@ -48,7 +48,7 @@ The exit status is 0 when nothing is wrong, 1 when a finding is an error, and 2 
 ## giong dev
 
 ```sh
-giong dev [--background] [--bin NAME] [--release] [--listen ADDR[,ADDR]] [--lan] [--workers N] [--prod-like] [--once] [--ui] [--ui-port N] [--warm] [-- service arguments]
+giong dev [--background] [--bin NAME] [--release] [--listen ADDR[,ADDR]] [--lan] [--workers N] [--prod-like] [--once] [--ui] [--ui-port N] [--warm] [--sandbox | --no-sandbox] [-- service arguments]
 giong dev status [--all]
 giong dev wait [--timeout S]
 giong dev restart [--timeout S]
@@ -151,15 +151,15 @@ Teaches the project to coding agents: `AGENTS.md` (the Gióng rules and this pro
 ## giong test
 
 ```sh
-giong test [--quick] [--nextest] [--timeout SECS] [-- cargo test arguments]
+giong test [--quick] [--nextest] [--timeout SECS] [--sandbox | --no-sandbox] [-- cargo test arguments]
 ```
 
-Runs `cargo test` with the variables of `.env` (those not already set; cargo and rustc settings stay out, `GIONG-E5088`), then on Linux again with `GIONG_DRIVER=epoll`, the driver a container without io_uring gets. Each failing test is a `GIONG-E5083` finding naming the driver it failed on, what it printed and the line where it panicked; the second run streams only its progress and results. A run longer than `--timeout` (1800 s; 0 for none) is stopped with every process it started, naming the tests still running (`GIONG-E5086`). `--quick` runs once, `--nextest` uses cargo-nextest.
+Runs `cargo test` with the variables of `.env` (those not already set; cargo and rustc settings stay out, `GIONG-E5088`), then on Linux again with `GIONG_DRIVER=epoll`, the driver a container without io_uring gets. Each failing test is a `GIONG-E5083` finding naming the driver it failed on, what it printed and the line where it panicked; the second run streams only its progress and results. A run longer than `--timeout` (1800 s; 0 for none; the build before the first run counts too) is stopped with every process it started, naming the tests still running (`GIONG-E5086`). `--quick` runs once, `--nextest` uses cargo-nextest.
 
 ## giong check
 
 ```sh
-giong check [--no-clippy] [-- cargo arguments]
+giong check [--no-clippy] [--sandbox | --no-sandbox] [-- cargo arguments]
 ```
 
 Runs `cargo clippy` (or `cargo check`, when clippy is not installed or with `--no-clippy`) on every target of the workspace, with cargo's own warnings about the manifests (a dependency the code never uses: `cargo::unused_dependencies`), and adds giong's own checks of the source:
@@ -177,10 +177,47 @@ Code in `spawn_blocking`, threads and tests is left out. Fixes that can be appli
 ## giong fix
 
 ```sh
-giong fix [--dry-run] [--allow-dirty] [-- cargo arguments]
+giong fix [--dry-run] [--allow-dirty] [--sandbox | --no-sandbox] [-- cargo arguments]
 ```
 
 Applies the fixes that need no judgement: the compiler's and clippy's machine-applicable suggestions and the `edits` of `giong check`'s findings, then looks again, up to three rounds, and formats the code with `cargo fmt` at the end, in the packages that the cargo arguments choose (not a project in which more than ten files and more than half of all differ, whatever its CI runs: it says so, and leaves `cargo fmt` to you). Each fix is applied whole or not at all, two fixes that touch the same code are never both applied, an edit outside the project is refused, and a file that changed while it ran is not written (`GIONG-E5082`). Nothing is written while the code does not compile (`GIONG-E5081`), and a round of fixes after which it no longer compiles is taken back. It refuses a git repository with changes that are not committed (`GIONG-E5080`), files git does not track and a repository without a commit included, unless `--allow-dirty`; `--dry-run` shows the diff. What it leaves needs a decision: `giong check` lists it.
+
+## The build sandbox
+
+```sh
+giong check --sandbox
+giong check --no-sandbox
+```
+
+A build runs programs that strangers wrote: the build script (`build.rs`) of every dependency, and every procedural macro, which runs inside the compiler. In the sandbox they have no network, see neither your home directory nor the `.env` files of your project nor variables that look like secrets, and write only their own output. One that asks for such a thing fails the build with `GIONG-E5089`, which names the crate and what it asked for, also when the crate hid that. A build script that fails over a variable or a file that it did not get has that beside its own error. Of the variables that `giong test` takes from `.env`, those that look like secrets reach no crate, and the others only your own crates and the macros they use. The sandbox needs Linux 5.19 or newer on x86-64 or arm64, and neither root nor a container; `giong doctor` says whether it works here, and has an error when it is asked for and does not.
+
+It is off unless something switches it on, and the first of these that says anything decides:
+
+1. `--sandbox` or `--no-sandbox`, on `giong check`, `test`, `dev`, `fix`, `bench` and `image`;
+2. `GIONG_BUILD_SANDBOX`, for a machine or a CI job: `1`, `on`, `true` or `yes`, and `0`, `off`, `false` or `no`;
+3. the project's line in `Cargo.toml`, for everyone who works on it.
+
+```toml
+[package.metadata.giong]
+build-sandbox = true
+```
+
+In a workspace the line goes under `[workspace.metadata.giong]` in the workspace's `Cargo.toml`; a member's own is not read, and giong says so. `giong new` writes the line switched on where the sandbox works. Elsewhere, and in a member of a workspace, the line is a comment, and giong says why. `giong upgrade` follows the variable and the line when it checks that the project still builds.
+
+One `giong dev` builds one way: `giong dev --background` that asks for another way than the one that runs ends with `GIONG-E5022`, and `giong dev status` says which it is. A changed line counts from the next build on. While cargo cannot read `Cargo.toml`, nothing is built.
+
+A build that cannot be in the sandbox then fails with `GIONG-E5052` rather than run outside it. On macOS and Windows, which have no sandbox yet, a project's line is not a reason to fail: the build goes on without it and says so on standard error. The JSON document of a command that builds has `build_sandbox`: `on`, `by` (`flag`, `variable`, `project` or `null`) and `notes`.
+
+What it does not do:
+
+- The program that comes out is not sandboxed, and neither are the tests while they run: a hostile crate's code runs there as you. The sandbox stops what happens at build time only.
+- It does not hide the rest of the project from your own crates and the macros they use: a `.env` in a directory without a `Cargo.toml`, or a token that a checkout left in `.git/config`. They cannot send it while the project is built, but a macro can put it into the program.
+- `cargo build`, `cargo test`, an editor's rust-analyzer and the project's Dockerfile do not go through giong, so they build without it. cargo then takes what they built as it is: `cargo clean` before the first build in the sandbox has everything built in it.
+- There is no exception for a single crate: one that has to download something in its build script needs `--no-sandbox`, which is for the whole build.
+- `giong dev --warm` and cross builds with zig are not covered and refuse to run with it, and so does `giong upgrade` where it would build the `giong` command itself with `cargo install` while `GIONG_BUILD_SANDBOX` is on. `sccache` does not work inside it.
+- `giong fix` shows the compiler's suggestions instead of applying them when procedural macros of others ran in that compiler, since a macro can write one (`GIONG-E5082`). Most projects that use serde's derive are such a project; `giong fix --no-sandbox` applies them.
+
+How it works, what it was tested against and what it costs: [docs/design/build-sandbox.md](../docs/design/build-sandbox.md).
 
 ## giong doctor
 
@@ -188,7 +225,7 @@ Applies the fixes that need no judgement: the compiler's and clippy's machine-ap
 giong doctor [--machine] [--offline]
 ```
 
-Checks the Rust toolchain and the linker, the kernel and whether io_uring is allowed, the locked-memory and open-files limits, and a container's seccomp profile; inside a project also the crates that need the Tokio runtime, a dev profile that writes full debug information (slow builds), `.env` against `.env.example`, the port the service uses, and the disk its builds take. Every problem comes with its code and its fix.
+Checks the Rust toolchain and the linker, the kernel and whether io_uring is allowed, whether [the build sandbox](README.md#the-build-sandbox) works, the locked-memory and open-files limits, and a container's seccomp profile; inside a project also the crates that need the Tokio runtime, a dev profile that writes full debug information (slow builds), `.env` against `.env.example`, the port the service uses, and the disk its builds take. Every problem comes with its code and its fix.
 
 In a project that takes giong crates from crates.io, it also reads `Cargo.lock`: giong crates on different releases (`GIONG-E5091`), a newer giong release out (`GIONG-E5090`) and this command older than it (`GIONG-E5092`). The newest release comes from `cargo info giong`, with your cargo configuration, at most once a day (`~/.giong/cache/releases.json`); `--offline` or `CARGO_NET_OFFLINE=true` skips the question, and `GIONG_LATEST=1.5.0` answers it (a mirror, or a company that approves releases).
 
@@ -328,7 +365,7 @@ The running service seen from inside, through its giong-mcp: workers (tasks, I/O
 ## giong bench
 
 ```sh
-giong bench [<url>] [--rate <n>|auto|max] [--conns 50] [--duration 10]
+giong bench [<url>] [--rate <n>|auto|max] [--conns 50] [--duration 10] [--sandbox | --no-sandbox]
 giong bench --against main [--rounds 5] [--max-regression 5]
 ```
 
@@ -337,7 +374,7 @@ Load at a fixed rate, with each request's latency counted from when it was due, 
 ## giong image
 
 ```sh
-giong image [--tag name:tag] [--add static,migrations] [--load] [--push ghcr.io/owner/name:tag]
+giong image [--tag name:tag] [--add static,migrations] [--load] [--push ghcr.io/owner/name:tag] [--sandbox | --no-sandbox]
 ```
 
 An OCI image of the service without Docker or a Dockerfile: one layer with the release binary at `/app`, CA certificates and a nonroot user, no shell, and `LISTEN=0.0.0.0:<port>` set as the Dockerfile from `giong new` sets it (for a SQLite project, the file in a `/data` volume, as there too); static with musl when that target is installed (`rustup target add x86_64-unknown-linux-musl`), else with this machine's glibc libraries. The same source gives the same digest. `--load` hands it to Docker or Podman, `--push` to skopeo, crane, Docker or Podman.

@@ -1331,10 +1331,24 @@ fn in_the_background_no_progress_is_drawn() {
 /// the question stays there to be read, and the answer is git's.
 #[test]
 fn a_question_of_git_is_not_drawn_over() {
-    if !toolchain("a_question_of_git_is_not_drawn_over") {
-        return;
+    if toolchain("a_question_of_git_is_not_drawn_over") {
+        asked_by_git("term-git", &["dev"]);
     }
-    let p = Project::new("term-git");
+}
+
+/// In the sandbox nothing is fetched: cargo is asked about the project before,
+/// and git asks then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_of_git_before_a_build_in_the_sandbox_is_not_drawn_over() {
+    let test = "a_question_of_git_before_a_build_in_the_sandbox_is_not_drawn_over";
+    if toolchain(test) && crate::build_sandbox::sandbox_here(test) {
+        asked_by_git("term-git-sandbox", &["dev", "--sandbox"]);
+    }
+}
+
+fn asked_by_git(tag: &str, args: &[&str]) {
+    let p = Project::new(tag);
     // It asks when the test says so, each time, and reads the answer after a
     // while in which a progress line would have been drawn again.
     p.git_is(
@@ -1345,7 +1359,7 @@ fn a_question_of_git_is_not_drawn_over() {
          echo \"git got $answer\" >/dev/tty\n\
          exit 1;;",
     );
-    let mut cmd = p.command(GIONG, &["dev"]);
+    let mut cmd = p.command(GIONG, args);
     p.with_its_git(&mut cmd);
     let mut t = Terminal::start(cmd);
     t.wait(HINT);
@@ -1367,7 +1381,7 @@ fn a_question_of_git_is_not_drawn_over() {
     t.types("hunter2\n");
     let asked = t.wait("git got hunter2\n");
     assert!(!asked.contains('\u{1b}'), "{asked:?}");
-    t.wait("nothing serves until the code compiles");
+    t.wait("nothing serves until ");
 }
 
 /// `q` while a new build starts and does not come to serve: nobody waits for

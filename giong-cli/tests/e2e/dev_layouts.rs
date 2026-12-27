@@ -54,28 +54,28 @@ fn main() {
 }
 "#;
 
-fn service(answer: &str) -> String {
+pub fn service(answer: &str) -> String {
     format!("{SERVICE}\nfn answer() -> String {{\n    {answer}\n}}\n")
 }
 
 /// The Cargo.toml of a package that is no workspace's member.
-fn alone(name: &str, rest: &str) -> String {
+pub fn alone(name: &str, rest: &str) -> String {
     format!("{}\n[workspace]\n", member(name, rest))
 }
 
-fn member(name: &str, rest: &str) -> String {
+pub fn member(name: &str, rest: &str) -> String {
     format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}\n")
 }
 
 /// A `giong dev` run in `at`, a directory of `dir`, stopped at the end of the
 /// test whatever happened.
-struct Dev<'a> {
-    dir: &'a TempDir,
-    at: &'static str,
+pub struct Dev<'a> {
+    pub dir: &'a TempDir,
+    pub at: &'static str,
 }
 
 impl Dev<'_> {
-    fn giong(&self, at: &str, words: &[&str]) -> Run {
+    pub fn giong(&self, at: &str, words: &[&str]) -> Run {
         // What the environment of the test run may set, and these tests are
         // about.
         ["LISTEN", "WORKERS", "CI", "CARGO_INCREMENTAL", "SETTING"]
@@ -92,14 +92,14 @@ impl Dev<'_> {
     }
 
     /// `giong dev wait`: its report, and its exit code checked.
-    fn wait(&self, code: i32) -> Value {
+    pub fn wait(&self, code: i32) -> Value {
         let out = self.giong(self.at, &["dev", "wait"]).run();
         let v = out.report("dev");
         assert_eq!(out.code(), code, "{}\n{}", out.dump(), self.log());
         v
     }
 
-    fn log(&self) -> String {
+    pub fn log(&self) -> String {
         let root = self.root();
         std::fs::read_to_string(root.join(".giong/runner.log")).unwrap_or_default()
     }
@@ -122,7 +122,7 @@ impl Dev<'_> {
 
     /// Checks what the first request that gets an answer gets. One that
     /// came to the old build as it stopped has none, and is sent again.
-    fn answers(&self, port: u16, want: &str) {
+    pub fn answers(&self, port: u16, want: &str) {
         let start = Instant::now();
         let got = loop {
             if let Some(body) = body_of(port) {
@@ -147,7 +147,7 @@ impl Drop for Dev<'_> {
 }
 
 /// The body of the answer on `port`, when a whole one comes.
-fn body_of(port: u16) -> Option<String> {
+pub fn body_of(port: u16) -> Option<String> {
     let mut s =
         TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
             .ok()?;
@@ -159,7 +159,7 @@ fn body_of(port: u16) -> Option<String> {
     out.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
 }
 
-fn listen(port: u16) -> String {
+pub fn listen(port: u16) -> String {
     format!("LISTEN=127.0.0.1:{port}\n")
 }
 
