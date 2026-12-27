@@ -213,8 +213,9 @@ pub(crate) struct Warm {
     settings: Vec<PathBuf>,
     schedule: Schedule,
     child: Option<Child>,
-    /// Whether `giong check` runs clippy here, asked once.
-    clippy: Option<bool>,
+    /// `giong check` runs clippy here. Asked before each cycle until it does: it
+    /// tells how to add clippy.
+    clippy: bool,
     /// The builds were ended because one asked for something at the terminal.
     asked: bool,
 }
@@ -226,9 +227,14 @@ impl Warm {
             settings,
             schedule: Schedule::new(Instant::now()),
             child: None,
-            clippy: None,
+            clippy: false,
             asked: false,
         }
+    }
+
+    /// The project has another toolchain now, which may have no clippy.
+    pub(crate) fn has_another_toolchain(&mut self) {
+        self.clippy = false;
     }
 
     /// Whether the builds were ended because one asked for something at the
@@ -320,11 +326,8 @@ impl Warm {
         let mut env = Vec::new();
         match step {
             Step::Check => {
-                let root = self.root.clone();
-                let clippy = *self
-                    .clippy
-                    .get_or_insert_with(|| super::check::clippy_installed(&root));
-                words.push(if clippy { "clippy" } else { "check" }.into());
+                self.clippy = self.clippy || super::check::clippy_installed(&self.root);
+                words.push(if self.clippy { "clippy" } else { "check" }.into());
                 words.push(crate::build::MESSAGE_FORMAT.into());
                 words.extend(super::check::cargo_args_with(&[]));
             }

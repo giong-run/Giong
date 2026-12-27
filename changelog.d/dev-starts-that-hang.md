@@ -10,7 +10,8 @@
 - **giong-cli**: when the project comes to name a toolchain that is not installed while `giong dev`
   runs (`rust-toolchain.toml`, after a `git switch` for example), `giong dev` says that rustup
   installs it, and `giong dev stop` and the key `q` end that too. A save does not: it left a part of
-  the toolchain, with which nothing builds. An error about such a part now says what to run.
+  the toolchain, with which nothing builds. An error about such a part now says what to run, and an
+  install that failed (no network) is no longer told as a mistake in the code.
 - **giong-cli**: what `giong dev --background` builds no longer waits for good for a password that
   git asks for where nobody can answer: git says that it cannot ask, and the build fails with that
   and what to do. What `--warm` builds ahead waited too, with cargo's locks, and ends there now.

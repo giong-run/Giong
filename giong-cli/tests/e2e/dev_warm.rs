@@ -282,6 +282,53 @@ fn files_below(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A warm build lints as soon as `giong check` would: once clippy was added while
+/// `giong dev` runs, and no more with a toolchain that has none.
+#[cfg(unix)]
+#[test]
+fn a_warm_build_lints_while_clippy_is_there() {
+    if !has_command("dev") || !toolchain("a_warm_build_lints_while_clippy_is_there") {
+        return;
+    }
+    let dir = project("devwarm-clippy");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // (No cargo or rustc of the test's shall look for the toolchain.)
+    let w = TempDir::new("devwarm-clippy-tools");
+    let fake = fake_tool(
+        &w.join("bin"),
+        "cargo",
+        r#"case "$1 $2" in
+  "clippy --version") exec test -e "$WARM_DIR/clippy" ;;
+  "metadata "*) rm -f rust-toolchain.toml ;;
+  "clippy "*|"check "*|"test "*) echo "$1" >> "$WARM_DIR/ran"; exit 0 ;;
+esac
+exec "$REAL_CARGO" "$@""#,
+        "",
+    );
+    in_project(&dir, "dev", &["--background", "--warm"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("WARM_DIR", w.path())
+        .run()
+        .expect_code(0);
+    let warms = |ran: &str| {
+        let limit = Duration::from_secs(120);
+        wait_for(ran, &dir, limit, || w.read("ran").ends_with(ran));
+    };
+    w.write("ran", "");
+    warms("check\ntest\n");
+    w.write("clippy", "");
+    dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));
+    warms("clippy\ntest\n");
+    std::fs::remove_file(w.join("clippy")).unwrap();
+    dir.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n");
+    dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-3"));
+    warms("check\ntest\n");
+}
+
 /// A save while a warm build runs stops it at once, the processes it
 /// started too, before the save's own build; the next state that serves is
 /// warmed again. A request to make way (what `giong check` and `giong test`

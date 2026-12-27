@@ -720,7 +720,7 @@ mod tests {
         // Nothing in the code is wrong when git wants a password, nor when a
         // crate is not here that the sandbox has cargo look for.
         // Nor when a toolchain is there in part.
-        let half = crate::build::of_half_a_toolchain("missing manifest in toolchain '1.99.0'");
+        let half = crate::build::of_the_toolchain("missing manifest in toolchain '1.99.0'");
         for what_helps in [crate::build::ASK_GIT_YOURSELF, FETCH, &half.unwrap()] {
             let title = "error: failed to get `x`";
             let git = Finding::new(Code::CARGO_FAILED, Severity::Error, title).fix(what_helps);
