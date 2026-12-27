@@ -1243,7 +1243,7 @@ impl Client {
         url: &Url,
         headers: &[(String, String)],
         #[cfg(feature = "unstable-grants")] secrets: &[(String, giong::grant::SecretRef)],
-        body: Option<&[u8]>,
+        body: &mut Option<Vec<u8>>,
         source: &mut Option<StreamBody>,
         trailers: bool,
     ) -> Result<Pending, Error> {
@@ -1282,7 +1282,16 @@ impl Client {
             if let Some(to) = to {
                 return self
                     .execute_h3(
-                        http3, to, method, url, headers, body, source, decompress, trailers, what,
+                        http3,
+                        to,
+                        method,
+                        url,
+                        headers,
+                        body.as_deref(),
+                        source,
+                        decompress,
+                        trailers,
+                        what,
                     )
                     .await;
             }
@@ -1310,11 +1319,7 @@ impl Client {
                             method,
                             url,
                             &all,
-                            if streamed {
-                                Payload::Streamed
-                            } else {
-                                Payload::Whole(body)
-                            },
+                            payload(body.as_deref(), streamed),
                             &config.user_agent,
                             route.absolute_form(),
                             decompress,
@@ -1325,11 +1330,7 @@ impl Client {
                             method,
                             url,
                             headers,
-                            if streamed {
-                                Payload::Streamed
-                            } else {
-                                Payload::Whole(body)
-                            },
+                            payload(body.as_deref(), streamed),
                             &config.user_agent,
                             route.absolute_form(),
                             decompress,
@@ -1356,6 +1357,7 @@ impl Client {
                                 .conn()
                                 .send(
                                     request,
+                                    body.as_mut().filter(|b| b.len() >= APART),
                                     reused,
                                     method == "HEAD",
                                     config.max_head_size,
@@ -1415,10 +1417,17 @@ impl Client {
                 revealed = reveal_headers(headers, secrets, url, &conn, &what)?;
                 &revealed[..]
             };
+            // A large body is lent to the connection, not copied, and back
+            // when the request may be sent again.
+            let whole = match body {
+                Some(large) if large.len() >= APART => body.take().map(Rc::new),
+                _ => None,
+            };
+            let sent = whole.as_ref().map(|w| &w[..]).or(body.as_deref());
             let fields = h2_fields(
                 method,
                 headers,
-                body,
+                sent,
                 &config.user_agent,
                 decompress,
                 streamed,
@@ -1434,14 +1443,21 @@ impl Client {
                 authority: &authority,
                 path: &url.target,
                 fields: &fields,
-                body,
+                body: sent,
                 head_request: method == "HEAD",
             };
-            let Some(mut stream) = conn.send(&req, source) else {
+            let Some(mut stream) = conn.send(&req, source, whole.as_ref()) else {
                 // Its room went to another request meanwhile.
+                take_back(whole, body);
                 continue;
             };
-            match stream.response().await {
+            let answered = stream.response().await;
+            // Nobody asks for it again after any other answer, and one that
+            // came early leaves the body with the connection.
+            if answered.is_err() || (300..400).contains(&stream.head().status) {
+                take_back(whole, body);
+            }
+            match answered {
                 Ok(()) => {
                     let fields = stream.take_fields();
                     let head = h2_head(stream.head(), fields);
@@ -1917,7 +1933,7 @@ impl Client {
                     &headers,
                     #[cfg(feature = "unstable-grants")]
                     &secrets,
-                    body.as_deref(),
+                    &mut body,
                     &mut source,
                     trailers,
                 )
@@ -2488,8 +2504,31 @@ fn is_idempotent(method: &str) -> bool {
 enum Payload<'a> {
     /// In memory, if there is one: sent with the head, with its length.
     Whole(Option<&'a [u8]>),
+    /// In memory, of this length: sent right behind the head, out of the
+    /// buffer it is in.
+    Apart(usize),
     /// Produced piece by piece: sent chunked, after the head.
     Streamed,
+}
+
+/// A body this large is not copied behind the head: over 64 KiB, making the
+/// buffer costs more than the copy.
+const APART: usize = 32 * 1024;
+
+/// Ends the loan of a large body to an HTTP/2 connection. If that still
+/// sends it, it is copied.
+fn take_back(whole: Option<Rc<Vec<u8>>>, body: &mut Option<Vec<u8>>) {
+    if let Some(whole) = whole {
+        *body = Some(Rc::try_unwrap(whole).unwrap_or_else(|whole| whole.to_vec()));
+    }
+}
+
+fn payload(body: Option<&[u8]>, streamed: bool) -> Payload<'_> {
+    match body {
+        _ if streamed => Payload::Streamed,
+        Some(body) if body.len() >= APART => Payload::Apart(body.len()),
+        body => Payload::Whole(body),
+    }
 }
 
 /// `headers` and the secret headers with their values, revealed to `conn`:
@@ -2569,12 +2608,12 @@ fn encode_request(
     accept_encoding: bool,
 ) -> Vec<u8> {
     let streamed = matches!(body, Payload::Streamed);
-    let body = match body {
-        Payload::Whole(body) => body,
-        Payload::Streamed => None,
+    let (body, body_len) = match body {
+        Payload::Whole(body) => (body.unwrap_or_default(), body.map(<[u8]>::len)),
+        Payload::Apart(len) => (&[][..], Some(len)),
+        Payload::Streamed => (&[][..], None),
     };
-    let body_len = body.map_or(0, <[u8]>::len);
-    let mut out = Vec::with_capacity(256 + url.target.len() + body_len);
+    let mut out = Vec::with_capacity(256 + url.target.len() + body.len());
     let has = |name: &str| headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
@@ -2613,15 +2652,13 @@ fn encode_request(
     }
     if streamed {
         out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-    } else if body.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
+    } else if body_len.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
         out.extend_from_slice(b"Content-Length: ");
-        crate::response::push_number(&mut out, body_len);
+        crate::response::push_number(&mut out, body_len.unwrap_or(0));
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    if let Some(body) = body {
-        out.extend_from_slice(body);
-    }
+    out.extend_from_slice(body);
     out
 }
 

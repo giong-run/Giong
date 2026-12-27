@@ -539,7 +539,7 @@ fn run_once(
         }));
     }
     drop(tx);
-    let (mut all, mut errors) = (String::new(), String::new());
+    let (mut all, mut errors, mut said) = (String::new(), String::new(), String::new());
     let stderr = std::io::stderr();
     let mut timed_out = false;
     // When cargo ended; the pipes can stay open after it, held by a process
@@ -551,10 +551,9 @@ fn run_once(
                 // With CARGO_TERM_COLOR=always, as CI sets it, cargo's words
                 // and nextest's are in colour here too.
                 let plain = crate::build::strip_ansi(&line);
-                if is_error {
-                    errors.push_str(&plain);
-                    errors.push('\n');
-                }
+                let stream = if is_error { &mut errors } else { &mut said };
+                stream.push_str(&plain);
+                stream.push('\n');
                 if echo == Echo::All || (echo == Echo::Progress && echo_again(&plain)) {
                     let _ = writeln!(stderr.lock(), "{line}");
                 }
@@ -594,7 +593,9 @@ fn run_once(
         Some((_, status)) => status,
         None => child.wait().map_err(cargo_missing)?,
     };
-    let mut result = parse_output(&all);
+    // One stream after the other, not as they came: with `--nocapture` a panic
+    // is on standard error, and could come amid the names of what failed.
+    let mut result = parse_output(&(errors.clone() + &said));
     result.timed_out = timed_out;
     if status.success() {
         // cargo's word is the last one: a test that passed may print what looks
@@ -1624,6 +1625,55 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             assert!(!changes(!of_nextest, extra), "{extra}");
         }
         assert!(!changes(true, "-P release"));
+    }
+
+    /// With `--nocapture` a panic goes to standard error, and libtest's list of
+    /// the names to standard output: here each comes amid the other.
+    #[test]
+    fn a_panic_amid_the_list_of_names_hides_neither() {
+        if !cargo_here() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("giong-test-amid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"amid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
+             [[test]]\nname = \"amid\"\nharness = false\n",
+        )
+        .unwrap();
+        // In place of libtest: the same words, and time for each to be read.
+        std::fs::write(
+            dir.join("tests/amid.rs"),
+            "use std::{io::Write, process::exit, thread::sleep, time::Duration};\n\
+             fn main() {\n\
+             for (is_error, text) in [\n\
+             (true, \"\\nthread 'says' (7) panicked at src/lib.rs:3:1:\\n\"),\n\
+             (false, \"\\nfailures:\\n\\nfailures:\\n\"),\n\
+             (true, \"it is wet\\nnote: run with `RUST_BACKTRACE=1`\\n\"),\n\
+             (false, \"    says\\n\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\\n\"),\n\
+             ] {\n\
+             if is_error { eprint!(\"{text}\") } else { print!(\"{text}\") }\n\
+             std::io::stdout().flush().unwrap();\n\
+             sleep(Duration::from_millis(300));\n}\nexit(101)\n}\n",
+        )
+        .unwrap();
+        let (r, all) = run_once(
+            &dir,
+            None,
+            false,
+            &["--test".into(), "amid".into()],
+            &[],
+            Echo::Nothing,
+            None,
+            Build::default(),
+        )
+        .unwrap();
+        let text = "thread 'says' (7) panicked at src/lib.rs:3:1:\nit is wet";
+        let want = vec![("says".to_string(), text.to_string())];
+        assert_eq!((r.failed, r.failures), (1, want), "{all}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A test that leaves a process running, which holds the output pipes

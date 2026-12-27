@@ -433,26 +433,96 @@ impl User {
         res
     }
 
+    /// [`read_tls`](Self::read_tls), but data goes to the end of `buf` as long
+    /// as that has room for it, and the rest to `plain`.
+    pub(crate) fn read_tls_into(
+        &mut self,
+        input: &[u8],
+        buf: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<(), ReadError> {
+        let reads = self.failed.is_none() && !self.peer_closed;
+        if !reads || !matches!(self.side, Side::Records(_)) {
+            return self.read_tls(input, plain);
+        }
+        let mut input = input;
+        while self.join_partial(&mut input) {
+            let room = buf.capacity() - buf.len();
+            let fits = plain.is_empty() && records::fitting(&self.partial, room) > 0;
+            self.open_records(None, if fits { &mut *buf } else { &mut *plain })?;
+        }
+        let room = buf.capacity() - buf.len();
+        let fits = match plain.is_empty() {
+            true => records::fitting(input, room),
+            false => 0,
+        };
+        for (records, onto) in [(&input[..fits], buf), (&input[fits..], plain)] {
+            if !records.is_empty() && !self.peer_closed {
+                self.open_records(Some(records), onto)?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`read_tls`](Self::read_tls) once [`Records`] has the connection.
+    #[inline]
     fn read_records(&mut self, input: &[u8], plain: &mut Vec<u8>) -> Result<(), ReadError> {
+        let mut input = input;
+        if !self.partial.is_empty() {
+            self.read_partial(&mut input, plain)?;
+        }
+        if input.is_empty() || self.peer_closed {
+            return Ok(());
+        }
+        self.open_records(Some(input), plain)
+    }
+
+    /// Opens the record whose start arrived before, once the rest of it is
+    /// here, and leaves what follows it in `input`.
+    // Out of line: most reads find no such record.
+    #[inline(never)]
+    fn read_partial(&mut self, input: &mut &[u8], plain: &mut Vec<u8>) -> Result<(), ReadError> {
+        while self.join_partial(input) {
+            self.open_records(None, plain)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the rest of the record whose start arrived before from `input` to
+    /// `partial`, and only that, so that the records after it are not copied.
+    /// `true` if that has something to open; `false` with `input` empty, or
+    /// `partial`.
+    fn join_partial(&mut self, input: &mut &[u8]) -> bool {
+        while !self.partial.is_empty() {
+            let n = records::missing(&self.partial).min(input.len());
+            if n == 0 {
+                return !input.is_empty();
+            }
+            let (more, rest) = input.split_at(n);
+            self.partial.extend_from_slice(more);
+            *input = rest;
+            if records::missing(&self.partial) == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Decrypts the records in `input`, or in `partial` if there is none.
+    // Part of every read: a call of its own is 0.2% of a small request.
+    #[inline(always)]
+    fn open_records(&mut self, input: Option<&[u8]>, plain: &mut Vec<u8>) -> Result<(), ReadError> {
         let Side::Records(records) = &mut self.side else {
             unreachable!("records read without records");
         };
-        let held = !self.partial.is_empty();
-        let opened = if held {
-            // The start of a record arrived before: the rest of it joins it.
-            self.partial.extend_from_slice(input);
-            records.open(&self.partial, plain, &mut self.queued)
-        } else {
-            records.open(input, plain, &mut self.queued)
-        };
+        let opened = records.open(input.unwrap_or(&self.partial), plain, &mut self.queued);
         match opened {
             Ok(opened) if opened.closed => {
                 self.peer_closed = true;
                 self.partial = Vec::new();
                 Ok(())
             }
-            Ok(opened) if held => {
+            Ok(opened) if input.is_none() => {
                 if opened.used == self.partial.len() {
                     // An idle connection keeps no buffer.
                     self.partial = Vec::new();
@@ -461,7 +531,7 @@ impl User {
                 }
                 Ok(())
             }
-            Ok(opened) => self.keep_partial(&input[opened.used..]),
+            Ok(opened) => self.keep_partial(&input.unwrap_or_default()[opened.used..]),
             Err(failure) => {
                 if let Some(alert) = failure.alert {
                     records.seal_alert(alert, &mut self.queued);
