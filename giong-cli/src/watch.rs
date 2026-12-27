@@ -3030,9 +3030,11 @@ mod tests {
             for own in ["data/cache.json", "data/access.log"] {
                 fs::write(d.join(own), w.mode()).unwrap();
             }
-            let file = d.join("data").join(w.mode());
+            let file = d.join("data/other.json");
             fs::write(&file, "").unwrap();
-            assert_eq!(next_change(&mut w).files, [file], "{}", w.mode());
+            assert_eq!(next_change(&mut w).files, [&*file], "{}", w.mode());
+            // Emptied once more, it would be as it was on Windows.
+            fs::remove_file(&file).unwrap();
         }
         fs::remove_dir_all(&d).unwrap();
     }
