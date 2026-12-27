@@ -38,6 +38,13 @@ use crate::trailers::Trailers;
 
 /// Responses to pipelined requests are sent together, up to this many bytes.
 const FLUSH_AT: usize = 64 * 1024;
+/// How many times a write of a streamed body waits a turn of the worker for
+/// the producer's next small piece to join it, while the producer has one
+/// ready each time: 16 pieces of 4 KiB fill a write of `FLUSH_AT`, and tiny
+/// ones are not held back for longer than that. A producer that had nothing
+/// ready is not waited for again until it sends faster than the connection
+/// writes.
+pub(crate) const GATHER_ROUNDS: u8 = 16;
 /// A body at least this large is not copied after its head: the two go out
 /// in one vectored write instead (see `Transport::write_all_with_body`).
 const SEPARATE_BODY_AT: usize = 32 * 1024;
@@ -4464,15 +4471,38 @@ impl<T: Transport> Conn<T> {
         async move {
             // A large piece went out without the CRLF that ends its chunk.
             let mut open = false;
+            // How often more small pieces may still be waited for before the
+            // next write, plus one; 0 once the producer had none ready. A
+            // guess at first.
+            let mut gather = GATHER_ROUNDS + 1;
             loop {
-                let waiting = body.is_waiting();
+                let mut waiting = body.is_waiting();
+                if waiting
+                    && gather > 1
+                    && !self.out.is_empty()
+                    && self.out.len() < FLUSH_AT
+                    && matches!(self.body, Body::Empty)
+                {
+                    // Taking the last piece woke the producer: it runs before
+                    // what there is goes out, so that a producer that is
+                    // always ready costs a write per `FLUSH_AT`, not one per
+                    // piece.
+                    giong::yield_now().await;
+                    waiting = body.is_waiting();
+                    gather = if waiting { 0 } else { gather - 1 };
+                }
                 if waiting && self.buf.capacity() != 0 {
                     self.release_read_buffer();
                 }
                 // Nothing more yet: what there is goes out now. And nothing may
                 // be appended after a separate body.
-                if waiting || !matches!(self.body, Body::Empty) {
+                if waiting || self.out.len() >= FLUSH_AT || !matches!(self.body, Body::Empty) {
                     self.flush().await?;
+                    // A producer that kept up still does; one that did not
+                    // does now if it sent a piece during the write.
+                    if gather > 0 || !body.is_waiting() {
+                        gather = GATHER_ROUNDS + 1;
+                    }
                 }
                 // The next piece may be minutes away: neither buffer is kept.
                 if body.is_waiting() {
@@ -5526,7 +5556,6 @@ mod tests {
     fn a_shared_piece_of_4_kib_goes_to_the_transport_uncopied() {
         /// What reached the transport: plain bytes, or a piece with what goes
         /// before and after it.
-        #[derive(Debug, PartialEq)]
         enum Wrote {
             Plain(Vec<u8>),
             Shared(Vec<u8>, *const u8, &'static [u8]),
@@ -5588,15 +5617,23 @@ mod tests {
         let wrote = notes.take();
         let shared: Vec<_> = wrote
             .iter()
-            .filter(|w| matches!(w, Wrote::Shared(..)))
+            .filter_map(|w| match w {
+                Wrote::Shared(head, piece, end) => Some((head, *piece, *end)),
+                Wrote::Plain(_) => None,
+            })
             .collect();
-        let frame = Wrote::Shared(b"1000\r\n".to_vec(), large.as_ptr(), b"\r\n");
-        assert_eq!(shared, [&frame]);
+        let [(head, piece, b"\r\n")] = shared[..] else {
+            panic!("{} shared writes", shared.len());
+        };
+        assert_eq!(piece, large.as_ptr());
+        // What was sent before it may be in the same write.
+        assert!(head.ends_with(b"\r\n1000\r\n"));
         for piece in [&small, &large] {
             let chunk = [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat();
             let copied = |w: &Wrote| match w {
-                Wrote::Plain(bytes) => bytes.windows(chunk.len()).any(|w| w == chunk),
-                Wrote::Shared(..) => false,
+                Wrote::Plain(bytes) | Wrote::Shared(bytes, ..) => {
+                    bytes.windows(chunk.len()).any(|w| w == chunk)
+                }
             };
             assert!(wrote.iter().any(copied), "{} bytes", piece.len());
         }
@@ -5604,6 +5641,101 @@ mod tests {
             (Arc::strong_count(&small), Arc::strong_count(&large)),
             (1, 1)
         );
+    }
+
+    /// Serves `request` over a transport that keeps each write apart, with a
+    /// body of which `produce` sends the pieces from a task of its own; it
+    /// can see what was written so far.
+    fn writes_of_a_streamed_body<P, F>(request: Vec<u8>, produce: P) -> Vec<Vec<u8>>
+    where
+        P: Fn(crate::BodySender, Rc<RefCell<Vec<Vec<u8>>>>) -> F + 'static,
+        F: Future<Output = ()> + 'static,
+    {
+        struct Writes(RefCell<Vec<u8>>, Rc<RefCell<Vec<Vec<u8>>>>);
+
+        impl Transport for Writes {
+            type Chunk = Vec<u8>;
+
+            async fn recv(&self) -> io::Result<Vec<u8>> {
+                Ok(self.0.take())
+            }
+
+            async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+                self.1.borrow_mut().push(buf.clone());
+                (Ok(()), buf)
+            }
+
+            async fn close_write(&self) {}
+        }
+
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        giong::block_on(async {
+            let seen = writes.clone();
+            let handler = move |_: Request| {
+                let (tx, body) = Body::channel();
+                drop(giong::spawn(produce(tx, seen.clone())));
+                async { Response::new(200).body(body) }
+            };
+            let stream = Writes(RefCell::new(request), writes.clone());
+            let server = Server::new().http2_prior_knowledge(true);
+            server.serve_connection(stream, Rc::new(handler)).await;
+        });
+        writes.take()
+    }
+
+    /// GET / over HTTP/1.1, and over HTTP/2.
+    fn both_requests() -> [Vec<u8>; 2] {
+        let http1 = b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec();
+        [http1, Scripted::start()]
+    }
+
+    /// A producer that always has its next piece ready paid for a write, and
+    /// a turn of the worker, with every piece.
+    #[test]
+    fn small_pieces_of_a_fast_producer_leave_together() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, _| async move {
+                for i in 0..60 {
+                    tx.send(vec![b'A' + i; 1024]).await.unwrap();
+                }
+            });
+            assert!(
+                writes.len() <= 10,
+                "{} writes for 60 pieces of 1 KiB",
+                writes.len()
+            );
+            let all = writes.concat();
+            for i in 0..60 {
+                let sent = all.iter().filter(|&&b| b == b'A' + i).count();
+                assert!(sent >= 1024, "piece {i}: {sent} bytes");
+            }
+            // In order.
+            let at = |i| all.windows(64).position(|w| w == [b'A' + i; 64]).unwrap();
+            assert!((1..60).all(|i| at(i - 1) < at(i)));
+        }
+    }
+
+    /// Nothing is held back for a producer that pauses: each piece is written
+    /// before the next one is asked for.
+    #[test]
+    fn a_piece_leaves_at_once_when_no_other_is_ready() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                for i in 0..5 {
+                    let piece = [b'A' + i; 100];
+                    tx.send(piece).await.unwrap();
+                    // One of a few turns, not of a time that has passed.
+                    let written = || seen.borrow().concat().windows(100).any(|w| w == piece);
+                    let mut turns = 0;
+                    while !written() {
+                        turns += 1;
+                        assert!(turns < 20, "piece {i} is held back");
+                        giong::yield_now().await;
+                    }
+                }
+            });
+            assert!(writes.len() >= 5);
+        }
     }
 
     /// A shared handler answers through the handler it shares, and keeps its
