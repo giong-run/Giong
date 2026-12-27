@@ -5660,8 +5660,10 @@ mod tests {
                 Ok(self.0.take())
             }
 
+            // In flight for a few turns, as in the kernel.
             async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
                 self.1.borrow_mut().push(buf.clone());
+                turns(3).await;
                 (Ok(()), buf)
             }
 
@@ -5669,24 +5671,33 @@ mod tests {
         }
 
         let writes = Rc::new(RefCell::new(Vec::new()));
+        let finished = Rc::new(Cell::new(false));
         giong::block_on(async {
-            let seen = writes.clone();
+            let (seen, finished) = (writes.clone(), finished.clone());
             let handler = move |_: Request| {
                 let (tx, body) = Body::channel();
-                drop(giong::spawn(produce(tx, seen.clone())));
+                let (producing, finished) = (produce(tx, seen.clone()), finished.clone());
+                drop(giong::spawn(async move {
+                    producing.await;
+                    finished.set(true);
+                }));
                 async { Response::new(200).body(body) }
             };
             let stream = Writes(RefCell::new(request), writes.clone());
             let server = Server::new().http2_prior_knowledge(true);
             server.serve_connection(stream, Rc::new(handler)).await;
         });
+        assert!(finished.get(), "the producer panicked");
         writes.take()
     }
 
-    /// GET / over HTTP/1.1, and over HTTP/2.
+    /// GET / over HTTP/1.1, and over HTTP/2 with windows of 16 MiB.
     fn both_requests() -> [Vec<u8>; 2] {
         let http1 = b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec();
-        [http1, Scripted::start()]
+        let mut http2 = Scripted::start();
+        http2.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0]);
+        http2.extend_from_slice(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        [http1, http2]
     }
 
     /// A producer that always has its next piece ready paid for a write, and
@@ -5715,26 +5726,90 @@ mod tests {
         }
     }
 
+    /// A download from a producer that is always ready goes out as it is
+    /// made: neither a write nor what waits for one grows with the body.
+    #[test]
+    fn a_long_body_leaves_in_writes_of_about_64_kib() {
+        const PIECE: usize = 16_000;
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                for i in 1..=64 {
+                    tx.send(vec![b'x'; PIECE]).await.unwrap();
+                    let written: usize = seen.borrow().iter().map(Vec::len).sum();
+                    let held = (i * PIECE).saturating_sub(written);
+                    assert!(held <= 2 * FLUSH_AT, "{held} bytes held at piece {i}");
+                }
+            });
+            let sent: usize = writes.iter().map(Vec::len).sum();
+            assert!(sent > 64 * PIECE);
+            let largest = writes.iter().map(Vec::len).max().unwrap();
+            assert!(largest <= FLUSH_AT + PIECE + 100, "a write of {largest}");
+            assert!(writes.len() <= 24, "{} writes", writes.len());
+        }
+    }
+
+    /// Lets the worker's other tasks run this many times.
+    async fn turns(count: u32) {
+        for _ in 0..count {
+            giong::yield_now().await;
+        }
+    }
+
+    /// The turns of the worker until `piece`, just sent, is written.
+    async fn turns_until_written(seen: &RefCell<Vec<Vec<u8>>>, piece: &[u8]) -> u32 {
+        let written = || {
+            seen.borrow()
+                .concat()
+                .windows(piece.len())
+                .any(|w| w == piece)
+        };
+        let mut took = 0;
+        while !written() {
+            took += 1;
+            assert!(took < 20, "a piece is held back");
+            turns(1).await;
+        }
+        took
+    }
+
     /// Nothing is held back for a producer that pauses: each piece is written
     /// before the next one is asked for.
     #[test]
     fn a_piece_leaves_at_once_when_no_other_is_ready() {
         for request in both_requests() {
             let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                let mut first = None;
                 for i in 0..5 {
                     let piece = [b'A' + i; 100];
                     tx.send(piece).await.unwrap();
-                    // One of a few turns, not of a time that has passed.
-                    let written = || seen.borrow().concat().windows(100).any(|w| w == piece);
-                    let mut turns = 0;
-                    while !written() {
-                        turns += 1;
-                        assert!(turns < 20, "piece {i} is held back");
-                        giong::yield_now().await;
-                    }
+                    let took = turns_until_written(&seen, &piece).await;
+                    turns(10).await;
+                    // The first was held for one more, which did not come.
+                    let first = *first.get_or_insert(took);
+                    assert!(i == 0 || took < first, "piece {i}: {took} turns");
                 }
             });
             assert!(writes.len() >= 5);
+        }
+    }
+
+    /// One that paused is waited for again once it sends faster than the
+    /// connection writes.
+    #[test]
+    fn pieces_leave_together_again_after_a_pause() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                for i in 0..3 {
+                    let piece = [b'A' + i; 100];
+                    tx.send(piece).await.unwrap();
+                    turns_until_written(&seen, &piece).await;
+                    turns(10).await;
+                }
+                for _ in 0..60 {
+                    tx.send(vec![b'x'; 1024]).await.unwrap();
+                }
+            });
+            assert!(writes.len() <= 16, "{} writes", writes.len());
         }
     }
 

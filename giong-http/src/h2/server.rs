@@ -812,14 +812,15 @@ impl<'a> Session<'a> {
     /// that a write is in flight.
     pub(crate) fn gathers(&mut self, writing: bool) -> bool {
         const FULL: u8 = GATHER_ROUNDS + 1;
-        let fed = mem::take(&mut self.fed);
         if writing {
-            if fed {
-                // Pieces come faster than they are written.
+            if self.fed {
+                // Pieces come faster than they are written. `fed` stays: the
+                // write may end before the producer has run again.
                 self.gather = FULL;
             }
             return false;
         }
+        let fed = mem::take(&mut self.fed);
         if self.out.is_empty() {
             return false;
         }
