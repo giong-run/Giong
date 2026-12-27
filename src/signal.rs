@@ -120,8 +120,9 @@ const SIGNALS: usize = 65;
 static COUNTS: [AtomicU64; SIGNALS] = [const { AtomicU64::new(0) }; SIGNALS];
 /// Signals giong has installed its handler for.
 static INSTALLED: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIGNALS];
-/// The write end of the pipe that wakes the signal thread; never closed once
-/// made, so the handler cannot race with a close.
+/// The write end of the pipe that wakes the signal thread, -1 until that
+/// thread runs; never closed once stored, so the handler cannot race with a
+/// close.
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// One listener's way to be woken.
@@ -131,7 +132,8 @@ struct Shared {
 }
 
 struct Registry {
-    /// Serialises installing handlers.
+    /// Serialises installing handlers, and starting the thread before the
+    /// first.
     install: Mutex<()>,
     listeners: Mutex<Vec<Arc<Shared>>>,
 }
@@ -179,41 +181,36 @@ extern "C" fn on_signal(signal: libc::c_int) {
     unsafe { *errno = saved };
 }
 
-/// Starts the signal thread once, and returns whether it runs.
+/// Starts the signal thread unless it runs. Called with the lock of
+/// [`Registry::install`] held, so by one caller at a time. Only success is
+/// kept: what stopped this try, such as no free descriptor, may be over at the
+/// next call.
 fn start_thread() -> io::Result<()> {
-    static STARTED: OnceLock<Result<(), i32>> = OnceLock::new();
-    let res = STARTED.get_or_init(|| {
-        let [read_fd, write_fd] = match crate::sys::cloexec_pipe() {
-            Ok(fds) => fds,
-            Err(e) => return Err(e.raw_os_error().unwrap_or(libc::EIO)),
-        };
-        // The handler must never block: a full pipe means a wake-up is
-        // queued already.
-        // SAFETY: fcntl on a descriptor we own.
+    if WAKE_FD.load(Ordering::SeqCst) >= 0 {
+        return Ok(());
+    }
+    let [read_fd, write_fd] = crate::sys::cloexec_pipe()?;
+    // The handler must never block: a full pipe means a wake-up is
+    // queued already.
+    // SAFETY: fcntl on a descriptor we own.
+    unsafe {
+        let flags = libc::fcntl(write_fd, libc::F_GETFL);
+        libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let spawned = crate::runtime::spawn_helper(
+        std::thread::Builder::new().name("giong-signal".into()),
+        move || dispatch(read_fd),
+    );
+    if let Err(e) = spawned {
+        // SAFETY: our descriptors, unused.
         unsafe {
-            let flags = libc::fcntl(write_fd, libc::F_GETFL);
-            libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            libc::close(read_fd);
+            libc::close(write_fd);
         }
-        let spawned = crate::runtime::spawn_helper(
-            std::thread::Builder::new().name("giong-signal".into()),
-            move || dispatch(read_fd),
-        );
-        match spawned {
-            Ok(_) => {
-                WAKE_FD.store(write_fd, Ordering::SeqCst);
-                Ok(())
-            }
-            Err(e) => {
-                // SAFETY: our descriptors, unused.
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
-                }
-                Err(e.raw_os_error().unwrap_or(libc::EAGAIN))
-            }
-        }
-    });
-    res.map_err(io::Error::from_raw_os_error)
+        return Err(e);
+    }
+    WAKE_FD.store(write_fd, Ordering::SeqCst);
+    Ok(())
 }
 
 /// The signal thread: wakes the listeners of each signal the handler reports.

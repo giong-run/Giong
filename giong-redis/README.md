@@ -4,8 +4,8 @@ A Redis client and connection pool for the [giong](../README.md) runtime. It spe
 
 ```toml
 [dependencies]
-giong = "1.6.39"
-giong-redis = "1.6.39"
+giong = "1.6.40"
+giong-redis = "1.6.40"
 ```
 
 ```rust,no_run

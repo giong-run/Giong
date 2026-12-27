@@ -1,11 +1,13 @@
 //! A server out of file descriptors says so (GIONG-E1123) instead of
-//! leaving new clients waiting in silence. The test runs itself again in a
-//! child process with a low limit on open files, since the limit is
-//! process-wide, and opens the connections from here.
+//! leaving new clients waiting in silence, and one that starts when there are
+//! none learns later how much memory is left. The tests run themselves again
+//! in a child process with a low limit on open files, since the limit is
+//! process-wide.
 
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -75,8 +77,8 @@ fn a_server_out_of_file_descriptors_says_so() {
     assert_eq!(stderr.matches("GIONG-E1123").count(), 1, "{stderr}");
 }
 
-/// Serves for a second and a half with at most LIMIT open files.
-fn child() {
+/// Leaves this process [`LIMIT`] open files.
+fn limit_open_files() {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -87,6 +89,11 @@ fn child() {
         lim.rlim_cur = LIMIT;
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0);
     }
+}
+
+/// Serves for a second and a half with at most LIMIT open files.
+fn child() {
+    limit_open_files();
     let rt = giong::Builder::new()
         .workers(1)
         .raise_open_files_limit(false)
@@ -106,4 +113,62 @@ fn child() {
     std::thread::sleep(Duration::from_millis(1500));
     handle.shutdown();
     server.join().unwrap();
+}
+
+/// A server looks up how much memory the process may use and how much is left
+/// as it starts, which takes descriptors. If there are none then, it looks
+/// again: `min_free_memory` would be off for the life of the process.
+#[test]
+fn a_server_started_out_of_file_descriptors_learns_the_memory_left() {
+    const NAME: &str = "a_server_started_out_of_file_descriptors_learns_the_memory_left";
+    if std::env::var_os(CHILD).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && ran, "{err}");
+        return;
+    }
+    limit_open_files();
+    giong::Builder::new()
+        .raise_open_files_limit(false)
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut all = Vec::new();
+            let none_left = loop {
+                match File::open("/dev/null") {
+                    Ok(file) => all.push(file),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(none_left.raw_os_error(), Some(libc::EMFILE));
+            let _serving = giong::spawn(async move {
+                // A tebibyte: more than any machine that runs this has left.
+                let server = Server::new().min_free_memory(1 << 40);
+                let answer = |_: Request| async { Response::text("ok") };
+                server.serve(listener, answer).await;
+            });
+            // It has started by the time this task runs again.
+            giong::yield_now().await;
+            drop(all);
+            let ask = move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                let limit = Some(Duration::from_secs(60));
+                client.set_read_timeout(limit).unwrap();
+                // A server that refuses the connection may have closed it
+                // before the request arrives.
+                let _ = client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+                let mut answer = Vec::new();
+                let _ = client.read_to_end(&mut answer);
+                String::from_utf8_lossy(&answer).into_owned()
+            };
+            let answer = giong::spawn_blocking(ask).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+            assert!(answer.contains("GIONG-E1121"), "{answer}");
+        })
+        .unwrap();
 }
