@@ -432,6 +432,14 @@ impl Config {
         }
     }
 
+    /// Has `giong::sandbox::seal` load the machine's certificate authorities
+    /// if the first connection, which may come after it, would.
+    pub(crate) fn keep_system_roots(&self) {
+        if self.tls.is_none() && !self.is_local() {
+            giong_tls::keep_system_roots();
+        }
+    }
+
     /// The connector to use, or `None` for no TLS.
     pub(crate) fn tls_connector(&self) -> Result<Option<TlsConnector>, Error> {
         match (&self.tls, &self.host) {
@@ -448,9 +456,14 @@ impl Config {
                         ErrorKind::Config,
                         format!(
                             "a connection to {host} uses TLS checked against the machine's \
-                             certificate authorities, but they could not be loaded ({e}); give \
-                             the server's authority with ssl-ca=/path/ca.pem or Config::tls, or \
-                             add ssl-mode=DISABLED if the network is trusted"
+                             certificate authorities, but they could not be loaded ({e}){}",
+                            // A sealed process cannot open a file of its own either.
+                            if giong::sandbox::cannot_open_files() {
+                                ""
+                            } else {
+                                "; give the server's authority with ssl-ca=/path/ca.pem or \
+                                 Config::tls, or add ssl-mode=DISABLED if the network is trusted"
+                            }
                         ),
                     )),
                 }

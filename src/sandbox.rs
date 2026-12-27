@@ -486,6 +486,19 @@ fn keep_files(sandbox: &Sandbox) {
 ///   figures in [`metrics`](crate::metrics).
 /// * giong-mcp's figures and limits stay readable for a server started before
 ///   the seal.
+/// * The machine's certificate authorities are read, if a client that may
+///   need them was made before the seal: giong-http's client, a Postgres or
+///   MySQL pool for a server on another machine, a `rediss://` URL, giong-web's
+///   `Otlp` with an `https` collector, or
+///   `giong_tls::TlsConnector::with_system_roots`. Each worker can then make
+///   its own later. A service that makes its first one after the seal is told
+///   so by the error.
+///
+/// Files of the service's own are its to read before: a database URL that
+/// names a CA file (`sslrootcert`, `ssl-ca`, `cacert`) reads it when it is
+/// parsed, so parse it once and clone the `Config` for each worker.
+/// `giong_http::acme` writes each renewed certificate to its state directory
+/// and needs [`FileAccess::ReadWrite`].
 ///
 /// The layers ([`Layer::Landlock`], [`Layer::Seccomp`]) are those of the
 /// [module documentation](self); like the others, they cannot be lifted.

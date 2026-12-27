@@ -519,6 +519,7 @@ impl Pool {
             max_size > 0,
             "a pool needs room for at least one connection"
         );
+        config.keep_system_roots();
         let state: Rc<RefCell<State>> = Rc::new(RefCell::default());
         let observed = Rc::new(Observed {
             name: config.describe(),

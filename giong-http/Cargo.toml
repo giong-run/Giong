@@ -110,6 +110,10 @@ name = "client_h2"
 required-features = ["client", "tls"]
 
 [[test]]
+name = "sealed_client"
+required-features = ["client", "tls"]
+
+[[test]]
 name = "client_grants"
 required-features = ["unstable-grants", "tls"]
 
