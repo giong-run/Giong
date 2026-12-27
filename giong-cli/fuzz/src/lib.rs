@@ -32,5 +32,7 @@ pub mod record;
 pub mod dashboard_http;
 #[path = "../../src/manifest.rs"]
 pub mod manifest;
+#[path = "../../src/cmd/add/deps.rs"]
+pub mod deps;
 #[path = "../../src/lockfile.rs"]
 pub mod lockfile;

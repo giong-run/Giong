@@ -159,6 +159,7 @@ the cause and the fix.
 | You want | Run |
 |---|---|
 | Start a project | `giong new api` (a users API on SQLite; templates `web`, `grpc`, `worker`; `--db postgres`, `mysql`, `sqlite`, `redis`, comma-separated, or `none`; `--tls`) |
+| A store in the project I have | `giong add postgres`, `mysql` or `redis` (crate, variable, files; put the lines it prints, `snippets` with `--json`, into the code, the last of each file first) |
 | Teach this project to your agent | `giong ai init` (`giong new` does it) |
 | Work on it | `giong dev --background`, once (see Local development) |
 | Is my machine right? | `giong doctor` |
@@ -183,7 +184,7 @@ One project folder, one runner, on this machine, like `npm run dev`:
    another binary or address than it serves. A failed build says why (`GIONG-E5009`) and keeps
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
-   connection.
+   connection. `giong dev restart` starts it again without a change to the code.
 3. After each edit, `giong dev wait --json` returns once the build of the files as they are
    now serves (exit 0), or with the error that stopped it (exit 1); then try it with `curl`
    on the printed address.

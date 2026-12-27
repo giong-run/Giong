@@ -1157,7 +1157,13 @@ fn another_users_giong_dev_runs_and_is_left_alone() {
         std::fs::set_permissions(dir.join(shared), mode).unwrap();
     }
     let exe = dir.join("giong");
-    std::fs::copy(GIONG, &exe).unwrap();
+    // By a program of its own: what another test starts while this one has the
+    // copy open to write it holds it open too, and nobody can run it then.
+    let copied = std::process::Command::new("cp")
+        .arg(GIONG)
+        .arg(&exe)
+        .status();
+    assert!(copied.unwrap().success());
     let run = |words: &[&str]| {
         std::process::Command::new(&exe)
             .args(words)
