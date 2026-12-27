@@ -311,7 +311,7 @@ fn on_a_leash(cmd: &Command, mut held: Command) -> Command {
 /// as a build ([`run_for_service`]).
 pub fn write_lock(root: &Path, terminal: Terminal, give_up: &mut dyn FnMut() -> bool) -> bool {
     let mut cmd = cargo();
-    cmd.arg("generate-lockfile").current_dir(root);
+    cmd.args(crate::store::WRITE_LOCK).current_dir(root);
     let Ok(Started {
         mut child,
         end,
