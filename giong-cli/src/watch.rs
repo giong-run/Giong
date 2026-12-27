@@ -4971,6 +4971,8 @@ mod tests {
                 ("web/dist/index.html", ""),
             ],
         );
+        // As cargo names a project. macOS has its temporary files behind a link.
+        let d = resolved(&d);
         let mut fed = Fed::new(&d);
         fed.tell("web/dist/index.html", SAVED);
         assert!(!fed.asks());
