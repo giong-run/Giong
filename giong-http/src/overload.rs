@@ -35,7 +35,9 @@
 //! retry.
 //!
 //! The state is per thread: a worker is a thread, and its requests never
-//! leave it. With several servers on a worker, the shortest target applies.
+//! leave it. With several servers on a worker, the shortest target applies of
+//! those that are there: a [`Target`] counts for as long as its server
+//! accepts connections or has one open.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write as _;
@@ -66,13 +68,20 @@ const QUIET_PROBES: u32 = 50;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
 thread_local! {
-    static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
+    /// Kept by the [`Target`]s of this worker's servers, and by the probe
+    /// while it runs: a second runtime on the thread starts anew.
+    static STATE: RefCell<Weak<State>> = const { RefCell::new(Weak::new()) };
+    /// Requests refused since the last report on stderr, and when that was.
+    static UNREPORTED: Cell<(u64, Option<Instant>)> = const { Cell::new((0, None)) };
 }
 
 /// One worker's view of its own load.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct State {
-    /// The shortest target of the servers on this worker, in nanoseconds.
+    /// The targets of the servers on this worker, in nanoseconds, each with
+    /// how many have it.
+    targets: RefCell<Vec<(u64, usize)>>,
+    /// The shortest of them; the last one when there is none left.
     target_ns: Cell<u64>,
     /// How late the last probe ran, in nanoseconds.
     delay_ns: Cell<u64>,
@@ -87,27 +96,33 @@ struct State {
     credit: Cell<f64>,
     /// The probe task runs.
     probing: Cell<bool>,
+    /// It is among the runtime's sources (`giong::observe::register`).
+    shown: Cell<bool>,
     /// Requests seen, admitted or not.
     seen: Cell<u64>,
     /// Requests refused, in all.
     refused: Cell<u64>,
-    /// Refused since the last report on stderr, and when that was.
-    unreported: Cell<(u64, Option<Instant>)>,
 }
 
 impl State {
-    fn new(target: Duration) -> Self {
+    fn new() -> Self {
         Self {
-            target_ns: Cell::new(nanos(target)),
-            delay_ns: Cell::new(0),
-            above_since: Cell::new(None),
-            last: Cell::new(None),
             admit: Cell::new(1.0),
-            credit: Cell::new(0.0),
-            probing: Cell::new(false),
-            seen: Cell::new(0),
-            refused: Cell::new(0),
-            unreported: Cell::new((0, None)),
+            ..Self::default()
+        }
+    }
+
+    /// One server more with the target `ns`, or one fewer.
+    fn count(&self, ns: u64, more: bool) {
+        let mut targets = self.targets.borrow_mut();
+        match targets.iter_mut().find(|(target, _)| *target == ns) {
+            Some((_, servers)) if more => *servers += 1,
+            Some((_, servers)) => *servers -= 1,
+            None => targets.push((ns, 1)),
+        }
+        targets.retain(|&(_, servers)| servers > 0);
+        if let Some(&(shortest, _)) = targets.iter().min() {
+            self.target_ns.set(shortest);
         }
     }
 
@@ -169,13 +184,13 @@ impl State {
     }
 
     fn note_refused(&self) {
-        let (count, last) = self.unreported.get();
+        let (count, last) = UNREPORTED.get();
         let now = Instant::now();
         if last.is_some_and(|last| now.duration_since(last) < REPORT_EVERY) {
-            self.unreported.set((count + 1, last));
+            UNREPORTED.set((count + 1, last));
             return;
         }
-        self.unreported.set((0, Some(now)));
+        UNREPORTED.set((0, Some(now)));
         let _ = writeln!(
             std::io::stderr(),
             "giong-http: GIONG-E1135 refused {} request(s) on this worker: the time ready work \
@@ -226,30 +241,54 @@ pub(crate) fn target_us(delay: Duration) -> u32 {
     u32::try_from(delay.as_micros()).unwrap_or(u32::MAX)
 }
 
-/// Whether this worker admits a new request (or connection), for a server
-/// whose `max_queue_delay` is `target_us` microseconds (not 0). Starts the
-/// worker's probe if it is not running.
-pub(crate) fn admit(target_us: u32) -> bool {
-    let target = Duration::from_micros(u64::from(target_us));
-    let state = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        match &*s {
-            Some(state) => {
-                if nanos(target) < state.target_ns.get() {
-                    state.target_ns.set(nanos(target));
-                }
-                state.clone()
-            }
-            None => {
-                let state = Rc::new(State::new(target));
-                let source: Weak<dyn giong::observe::Source> = Rc::downgrade(&state) as _;
-                giong::observe::register(source);
-                *s = Some(state.clone());
-                state
-            }
+/// The `max_queue_delay` of a server on this worker, which counts among
+/// those of the worker's servers until this is dropped: it is part of the
+/// configuration that the accept loop and its connections, which outlive it,
+/// share (`server::SharedConfig`). What another worker answers for this one
+/// (`rescue_after`) goes by that worker's own.
+#[derive(Debug)]
+pub(crate) struct Target {
+    ns: u64,
+    state: Rc<State>,
+}
+
+impl Target {
+    /// `None` for a server without one (`target_us` is 0).
+    pub(crate) fn new(target_us: u32) -> Option<Self> {
+        if target_us == 0 {
+            return None;
         }
-    });
+        let state = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.upgrade().unwrap_or_else(|| {
+                let state = Rc::new(State::new());
+                *s = Rc::downgrade(&state);
+                state
+            })
+        });
+        let ns = nanos(Duration::from_micros(u64::from(target_us)));
+        state.count(ns, true);
+        Some(Self { ns, state })
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        self.state.count(self.ns, false);
+    }
+}
+
+/// Whether this worker admits a new request (or connection), for a server that
+/// has a [`Target`] on it. Starts the worker's probe if it is not running.
+pub(crate) fn admit() -> bool {
+    let Some(state) = STATE.with(|s| s.borrow().upgrade()) else {
+        return true;
+    };
     if !state.probing.replace(true) {
+        if !state.shown.get() {
+            let source: Weak<dyn giong::observe::Source> = Rc::downgrade(&state) as _;
+            state.shown.set(giong::observe::register(source));
+        }
         // For every request of the worker: outside the budget of the task that
         // the first one came in on.
         let probe = probe(state.clone());
@@ -313,9 +352,15 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    fn state(target: Duration) -> State {
+        let state = State::new();
+        state.count(nanos(target), true);
+        state
+    }
+
     #[test]
     fn a_burst_refuses_nothing_and_a_standing_queue_does() {
-        let s = State::new(20 * MS);
+        let s = state(20 * MS);
         let t = Instant::now();
         // 90 ms above the target: a burst.
         for i in 0..=18 {
@@ -355,7 +400,7 @@ mod tests {
 
     #[test]
     fn one_late_probe_after_a_blocked_worker_is_a_burst() {
-        let s = State::new(20 * MS);
+        let s = state(20 * MS);
         let t = Instant::now();
         s.update(MS, t);
         // The worker was blocked 300 ms: one very late probe.
@@ -370,17 +415,43 @@ mod tests {
     #[test]
     fn the_probe_is_outside_the_budget_of_the_first_request() {
         giong::block_on(async {
+            let server = Target::new(target_us(20 * MS)).unwrap();
             let tenant = Budget::new("tenant", Limits::new().tasks(1));
-            let first = tenant.spawn(async { admit(target_us(20 * MS)) });
+            let first = tenant.spawn(async { admit() });
             assert!(first.await.await.unwrap());
-            assert!(STATE.with_borrow(|s| s.as_ref().unwrap().probing.get()));
+            assert!(server.state.probing.get());
             assert_eq!(tenant.stats().tasks.used, 0);
         });
     }
 
+    /// The shortest of the targets that are there, in whatever order servers
+    /// come and go.
+    #[test]
+    fn the_shortest_target_of_those_there_counts() {
+        let server = |ms: u32| Target::new(target_us(ms * MS)).unwrap();
+        let long = server(2000);
+        let state = long.state.clone();
+        let shows = || state.target().as_millis();
+        assert_eq!(shows(), 2000);
+        let (short, middle, twin) = (server(5), server(20), server(5));
+        assert!(Rc::ptr_eq(&state, &twin.state), "one for the worker");
+        assert_eq!(shows(), 5);
+        drop(short);
+        assert_eq!(shows(), 5, "another one has it");
+        drop(twin);
+        assert_eq!(shows(), 20);
+        drop(long);
+        assert_eq!(shows(), 20);
+        drop(middle);
+        assert!(state.targets.borrow().is_empty());
+        let _next = server(50);
+        assert_eq!(shows(), 50);
+        assert!(Target::new(0).is_none());
+    }
+
     #[test]
     fn the_share_admitted_is_kept_exactly() {
-        let s = State::new(20 * MS);
+        let s = state(20 * MS);
         s.admit.set(0.25);
         let admitted = (0..1000).filter(|_| s.admit_one()).count();
         assert_eq!(admitted, 250);

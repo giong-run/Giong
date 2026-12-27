@@ -3,11 +3,14 @@
 //! from the same `redis-server` as the other tests and killed at its end.
 
 use std::cell::Cell;
+use std::future::{poll_fn, Future};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use giong::budget::{Budget, Limits};
@@ -976,6 +979,206 @@ fn what_every_task_uses_is_outside_the_budget_of_the_one_that_needs_it_first() {
         asked.unwrap().expect("the map was not read again");
         assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
         may.send(()).unwrap();
+    });
+}
+
+/// Serves `listener` as a made-up node: `answer` has the reply to each
+/// command but `HELLO`, or none for one it does not know. Returns how many
+/// connections it took.
+fn made_up_node(
+    listener: std::net::TcpListener,
+    answer: impl Fn(&[&str]) -> Option<String> + Send + Sync + 'static,
+) -> Arc<AtomicUsize> {
+    let answer = Arc::new(answer);
+    let connections = Arc::new(AtomicUsize::new(0));
+    let taken = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            taken.fetch_add(1, SeqCst);
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut from = BufReader::new(stream.try_clone().unwrap());
+                while let Some(words) = command(&mut from) {
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let reply = match words[0] {
+                        "HELLO" => "%1\r\n$7\r\nversion\r\n$5\r\n8.0.0\r\n".to_owned(),
+                        _ => answer(&words).unwrap_or("-ERR not known here\r\n".to_owned()),
+                    };
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    connections
+}
+
+/// `CLUSTER SLOTS` of a cluster in which one node serves every slot.
+fn served_by(port: u16) -> String {
+    format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+}
+
+/// Polls `fut` once, and expects it to wait for something.
+async fn begin<F: Future>(fut: Pin<&mut F>) {
+    let mut fut = Some(fut);
+    let waits = poll_fn(|cx| Poll::Ready(fut.take().unwrap().poll(cx).is_pending())).await;
+    assert!(waits, "it ended at once");
+}
+
+/// The first command that needs a node's connection opens it for all. When its
+/// future was not polled again (one arm of a loop over several, say), the
+/// connection was not opened, and the commands of every other task waited for
+/// it past every timeout.
+#[test]
+fn a_command_that_is_no_longer_polled_holds_up_no_other_ones_connection() {
+    let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = [0, 1].map(|i| listeners[i].local_addr().unwrap().port());
+    let [seed, serving] = listeners;
+    made_up_node(seed, move |words| match words {
+        ["CLUSTER", "SLOTS"] => Some(served_by(ports[1])),
+        _ => None,
+    });
+    let connections = made_up_node(serving, |words| match words {
+        ["GET", _] => Some("+here\r\n".to_owned()),
+        _ => None,
+    });
+    giong::block_on(async move {
+        for (i, dropped) in [false, true].into_iter().enumerate() {
+            let cluster = Cluster::connect(&[config(ports[0])]).await.unwrap();
+            let mut first = Some(Box::pin(cluster.get::<String>("k")));
+            begin(first.as_mut().unwrap().as_mut()).await;
+            if dropped {
+                first = None;
+            }
+            let others = cluster.get::<String>("k");
+            let got = giong::time::timeout(Duration::from_secs(30), others).await;
+            let got = got.expect("held up by a command that is not polled");
+            assert_eq!(got.unwrap(), "here", "dropped: {dropped}");
+            // Polled again, it goes on, on the same connection.
+            if let Some(first) = first {
+                assert_eq!(first.await.unwrap(), "here");
+            }
+            assert_eq!(connections.load(SeqCst), i + 1, "dropped: {dropped}");
+        }
+        // Nor does the connection count in the budget of the first one.
+        let tenant = Budget::new("tenant", Limits::new());
+        let cluster = Cluster::connect(&[config(ports[0])]).await.unwrap();
+        let first = tenant.spawn(async move {
+            let got = cluster.get::<String>("k").await;
+            (cluster, got)
+        });
+        let (_cluster, got) = first.await.await.unwrap();
+        assert_eq!(got.unwrap(), "here");
+        let stats = tenant.stats();
+        assert_eq!((stats.tasks.used, stats.io.used), (0, 0), "{stats:?}");
+    });
+}
+
+/// So is the slot map read for all by the first command that needs it anew.
+#[test]
+fn a_command_that_is_no_longer_polled_holds_up_no_other_ones_slot_map() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gets = AtomicUsize::new(0);
+    let maps = Arc::new(AtomicUsize::new(0));
+    // The second read of the map waits until it may be answered.
+    let (may, answer) = mpsc::channel::<()>();
+    let answer = std::sync::Mutex::new(answer);
+    made_up_node(listener, {
+        let maps = maps.clone();
+        move |words| match words {
+            ["CLUSTER", "SLOTS"] => {
+                if maps.fetch_add(1, SeqCst) == 1 {
+                    let _ = answer.lock().unwrap().recv();
+                }
+                Some(served_by(port))
+            }
+            // The first command, and the second once.
+            ["GET", _] if gets.fetch_add(1, SeqCst) < 2 => {
+                Some("-CLUSTERDOWN The cluster is down\r\n".to_owned())
+            }
+            ["GET", _] => Some("+here\r\n".to_owned()),
+            _ => None,
+        }
+    });
+    giong::block_on(async move {
+        let cluster = Cluster::connect(&[config(port)]).await.unwrap();
+        let mut first = Box::pin(cluster.get::<String>("k"));
+        // Until it has asked for the map.
+        let asked = Instant::now();
+        while maps.load(SeqCst) < 2 {
+            assert!(asked.elapsed() < Duration::from_secs(30), "never asked");
+            begin(first.as_mut()).await;
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        may.send(()).unwrap();
+        let others = cluster.get::<String>("k");
+        let got = giong::time::timeout(Duration::from_secs(30), others).await;
+        let got = got.expect("held up by a command that is not polled");
+        assert_eq!(got.unwrap(), "here");
+        assert_eq!(first.await.unwrap(), "here");
+    });
+}
+
+/// A task that waited for a read of the slot map gets the result of that read,
+/// also when it looks only once the next one has begun.
+#[test]
+fn whoever_waits_for_the_slot_map_gets_the_result_of_that_read() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gets = AtomicUsize::new(0);
+    let maps = Arc::new(AtomicUsize::new(0));
+    // The fourth read of the map waits until it may be answered.
+    let (may, answer) = mpsc::channel::<()>();
+    let answer = std::sync::Mutex::new(answer);
+    made_up_node(listener, {
+        let maps = maps.clone();
+        move |words| match words {
+            ["CLUSTER", "SLOTS"] => match maps.fetch_add(1, SeqCst) {
+                // No node has been given slots yet.
+                0 | 1 => Some("*0\r\n".to_owned()),
+                n => {
+                    if n == 3 {
+                        let _ = answer.lock().unwrap().recv();
+                    }
+                    Some(served_by(port))
+                }
+            },
+            ["GET", _] if gets.fetch_add(1, SeqCst) == 0 => {
+                Some("-CLUSTERDOWN The cluster is down\r\n".to_owned())
+            }
+            ["GET", _] => Some("+here\r\n".to_owned()),
+            ["PING"] => Some("+PONG\r\n".to_owned()),
+            _ => None,
+        }
+    });
+    giong::block_on(async move {
+        let cluster = Cluster::connect(&[config(port)]).await.unwrap();
+        let ping = cmd("PING");
+        let e = cluster.query_all::<String>(&ping).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Cluster, "{e}");
+        assert!(e.to_string().contains("no slots"), "{e}");
+        let mut waited = Box::pin(cluster.query_all::<String>(&ping));
+        begin(waited.as_mut()).await;
+        // The same read of the map gives this one its answer.
+        let other = cluster.query_all::<String>(&ping);
+        let other = giong::time::timeout(Duration::from_secs(30), other).await;
+        assert_eq!(other.expect("no slot map").unwrap(), ["PONG"]);
+        assert_eq!(maps.load(SeqCst), 3);
+        let mut next = Box::pin(cluster.get::<String>("k"));
+        let asked = Instant::now();
+        while maps.load(SeqCst) < 4 {
+            assert!(asked.elapsed() < Duration::from_secs(30), "never asked");
+            begin(next.as_mut()).await;
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        // It has its map, and sends its command (behind that read).
+        begin(waited.as_mut()).await;
+        may.send(()).unwrap();
+        assert_eq!(waited.await.unwrap(), ["PONG"]);
+        assert_eq!(next.await.unwrap(), "here");
     });
 }
 

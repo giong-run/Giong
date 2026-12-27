@@ -449,17 +449,20 @@ impl Drop for Child {
         // or if the runtime ends first and drops the task, the child stays
         // a zombie until this process exits, and only `fd` is closed.
         let fd = CloseOnDrop(fd);
-        runtime::try_with_worker(|_| {
-            crate::spawn(async move {
-                // The whole of it, not the number in it.
-                let fd = fd;
-                // Until it has been reaped (or something fails).
-                while let Ok(None) = sys::try_reap(fd.0) {
-                    if readable(fd.0).await.is_err() {
-                        break;
-                    }
+        let reap = async move {
+            // The whole of it, not the number in it.
+            let fd = fd;
+            // Until it has been reaped (or something fails).
+            while let Ok(None) = sys::try_reap(fd.0) {
+                if readable(fd.0).await.is_err() {
+                    break;
                 }
-            });
+            }
+        };
+        // Outside the budget of the task that drops the child: it would have
+        // an operation less for as long as the child runs.
+        runtime::try_with_worker(|_| {
+            crate::budget::outside(|| crate::spawn(reap));
         });
     }
 }

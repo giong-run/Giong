@@ -567,3 +567,35 @@ fn sessions_with_a_hostile_server_end_every_request() {
         }
     }
 }
+
+/// At the server's limit on prepared statements, the prepares of a connection
+/// take turns. A statement whose future was not polled again while it had the
+/// turn, or was the next one to have it, held up all others for good.
+#[test]
+fn a_statement_that_is_no_longer_polled_does_not_keep_the_turn() {
+    giong::block_on(async {
+        let at_limit = || server::single(&server::error(1461, "too many"));
+        let [p, o] = [prepared, ok];
+        let wire = Wire::default();
+        // The first one is refused twice. Then each is prepared, and runs.
+        let client = wire.client(&[at_limit(), at_limit(), p(), p(), p(), o(), o(), o()]);
+        let mut first = Box::pin(client.execute("DO 1", &[]));
+        for answers in 1..=2 {
+            let waits = poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending()));
+            assert!(waits.await, "it does not wait");
+            while wire.answered.get() < answers {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let mut second = Box::pin(client.execute("DO 2", &[]));
+        let waits = poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending()));
+        assert!(waits.await, "it does not wait");
+        let next = client.execute("DO 3", &[]);
+        let next = giong::time::timeout(Duration::from_secs(30), next).await;
+        next.expect("held up by a statement that is not polled")
+            .unwrap();
+        // Polled again, they go on.
+        first.await.unwrap();
+        second.await.unwrap();
+    });
+}

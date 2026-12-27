@@ -76,7 +76,8 @@
 //! * HTTP proxies, when given one ([`ClientBuilder::proxy`], or
 //!   [`Proxy::from_env`] for `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`):
 //!   `https` requests go through a `CONNECT` tunnel, so they stay encrypted
-//!   end to end. The environment is not read unless asked.
+//!   end to end. A WebSocket goes through one too, also to a `ws://` URL.
+//!   The environment is not read unless asked.
 //!
 //! Not there yet: streaming request bodies, cookies.
 
@@ -592,7 +593,8 @@ pub struct Client {
 
 struct Shared {
     config: ClientBuilder,
-    tls: OnceCell<Result<TlsConnector, Error>>,
+    /// What `https` connections are made with, once it could be loaded.
+    tls: OnceCell<TlsConnector>,
     hosts: RefCell<HashMap<Rc<Route>, pool::Shared>>,
     /// The route of the last request and its pool: a client's requests
     /// mostly go where the last one went, and comparing the route costs a
@@ -1060,27 +1062,28 @@ impl Client {
     }
 
     fn tls(&self) -> Result<TlsConnector, Error> {
+        if let Some(connector) = self.shared.tls.get() {
+            return Ok(connector.clone());
+        }
         let alpn: &[&[u8]] = if self.shared.config.http2 {
             &[b"h2", b"http/1.1"]
         } else {
             &[b"http/1.1"]
         };
-        self.shared
-            .tls
-            .get_or_init(|| match &self.shared.config.tls {
-                Some(c) => Ok(c.clone().alpn(alpn)),
-                None => TlsConnector::with_system_roots()
-                    .map(|c| c.alpn(alpn))
-                    .map_err(|e| {
-                        Error::io(
-                            ErrorKind::Connect,
-                            "no certificate authorities to check HTTPS servers against \
-                             (ClientBuilder::tls can give the client its own)",
-                            e,
-                        )
-                    }),
-            })
-            .clone()
+        let connector = match &self.shared.config.tls {
+            Some(connector) => connector.clone(),
+            // An error is this request's alone: the next one looks again.
+            None => TlsConnector::with_system_roots().map_err(|e| {
+                Error::io(
+                    ErrorKind::Connect,
+                    "no certificate authorities to check HTTPS servers against \
+                     (ClientBuilder::tls can give the client its own)",
+                    e,
+                )
+            })?,
+        };
+        let connector = connector.alpn(alpn);
+        Ok(self.shared.tls.get_or_init(|| connector).clone())
     }
 
     /// Where connections for `url` go: through the proxy, or not.
@@ -1188,7 +1191,7 @@ impl Client {
         // future (DNS, TCP, a proxy tunnel, the TLS handshake) is large, so
         // it would otherwise make every request's future larger to move.
         // Outside this request's budget: others may wait to share it.
-        let open = Conn::open(route, tls.as_ref(), config);
+        let open = Conn::open(route, tls.as_ref(), config, false);
         let conn = Box::pin(giong::budget::run_outside(open)).await?;
         opening.pool = None;
         drop(opening);

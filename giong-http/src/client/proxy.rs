@@ -4,7 +4,8 @@
 //! target (`GET http://host/path HTTP/1.1`). A request to an `https` URL
 //! asks the proxy for a tunnel (`CONNECT host:443`) and does its TLS
 //! handshake with the server through it, so the proxy sees neither the
-//! request nor the response.
+//! request nor the response. A WebSocket goes through a tunnel in both
+//! cases.
 
 use std::fmt;
 use std::net::IpAddr;

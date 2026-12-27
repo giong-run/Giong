@@ -2009,6 +2009,8 @@ fn slow_after_begin(at: Pg, dir: &std::path::Path) -> Option<Pg> {
                         let _ = client.write_all(later);
                     }
                 }
+                // As the server does, also when nothing more is asked of it.
+                let _ = client.shutdown(std::net::Shutdown::Both);
             });
         }
     });

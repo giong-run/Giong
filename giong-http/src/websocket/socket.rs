@@ -1218,8 +1218,9 @@ impl Inner {
             }
             // Boxed: a write's future is large, and a `send` future sits in
             // every handler's future for as long as its connection lives,
-            // most of it waiting in `recv`.
-            Box::pin(self.drive(Some(target))).await?;
+            // most of it waiting in `recv`. Outside this task's budget: others
+            // wait for the one writer, and their frames go out with it.
+            Box::pin(giong::budget::run_outside(self.drive(Some(target)))).await?;
         }
     }
 
@@ -1241,9 +1242,11 @@ impl Inner {
     /// loop rather than the next.
     fn spawn_writer(self: &Rc<Self>) {
         let me = self.clone();
-        drop(giong::spawn_at_turn_end(async move {
+        let write = async move {
             let _ = me.drive(None).await;
-        }));
+        };
+        // For all who send: outside the budget of the task that queued first.
+        drop(giong::budget::outside(|| giong::spawn_at_turn_end(write)));
     }
 
     /// Writes the queue (up to `target`, or all of it), as the one writer.
