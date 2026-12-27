@@ -14,6 +14,7 @@ use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
+use crate::buildbox::Switch;
 use crate::code::Code;
 use crate::dotenv;
 use crate::host::{self, Version};
@@ -26,7 +27,8 @@ pub const COMMAND: Command = Command {
     summary: "check that this machine and project are ready for giong",
     usage: "giong doctor [--machine] [--offline]\n\n\
             Checks the Rust toolchain, the linker, the kernel and io_uring, the locked-memory and \
-            open-files limits and a container's seccomp profile; inside a project also crates that \
+            open-files limits, a container's seccomp profile and whether the build sandbox \
+            (giong check --sandbox) works; inside a project also crates that \
             need Tokio, the dev profile, .env against .env.example, the port the service uses and \
             the disk its builds take, and whether its giong crates are on one release and on the \
             newest one (asked of crates.io through cargo, at most once a day; --offline skips it). \
@@ -84,17 +86,23 @@ fn run(args: &Args) -> Result<Report, Failure> {
     if !args.has("machine") {
         match Project::here() {
             Ok(project) => {
+                build_sandbox(Some((args, &project)), &mut r);
                 project_checks(&project, &mut r);
                 giong_versions(&project, args.has("offline"), &mut r);
             }
             // Outside a project there is nothing to check; a project cargo
             // cannot read is the first thing to fix.
-            Err(f) if f.code == Code::NOT_A_PROJECT => r.data("project", json!(null)),
+            Err(f) if f.code == Code::NOT_A_PROJECT => {
+                r.data("project", json!(null));
+                build_sandbox(None, &mut r);
+            }
             Err(f) => {
                 r.data("project", json!(null));
                 r.push(Finding::new(f.code, Severity::Error, f.what).fix(f.fix));
             }
         }
+    } else {
+        build_sandbox(None, &mut r);
     }
     let errors = r
         .findings()
@@ -117,6 +125,19 @@ fn run(args: &Args) -> Result<Report, Failure> {
         )
     });
     Ok(r)
+}
+
+/// Where every build would fail over the build sandbox: it is asked for and
+/// does not work here, or what asks for it says neither on nor off.
+fn build_sandbox(project: Option<(&Args, &Project)>, r: &mut Report) {
+    let switch = match project {
+        Some((args, p)) => Switch::of(args, p, &[]),
+        None => Switch::of_the_machine(),
+    };
+    let dir = project.map(|(_, p)| &*p.root);
+    if let Err(f) = switch.and_then(|s| crate::buildbox::can(dir, &s)) {
+        r.push(Finding::new(f.code, Severity::Error, f.what).fix(f.fix));
+    }
 }
 
 /// One line for people saying what was checked, from the report's data:
@@ -147,6 +168,12 @@ fn checked(r: &Report) -> String {
     } else if let Some(soft) = files["soft"].as_u64() {
         parts.push(format!("open files {soft}"));
     }
+    let sandbox = get("build_sandbox");
+    if sandbox["works"] == true {
+        parts.push("the build sandbox works".into());
+    } else if let (Some("linux"), Some(why)) = (get("os").as_str(), sandbox["why"].as_str()) {
+        parts.push(format!("no build sandbox ({why})"));
+    }
     let mut line = format!("Checked: {}", parts.join(", "));
     if let Some(p) = get("project").as_str() {
         line += &format!("; project {p}");
@@ -173,6 +200,11 @@ fn machine(r: &mut Report) {
     r.data("os", json!(std::env::consts::OS));
     r.data("arch", json!(std::env::consts::ARCH));
     r.data("cpus", json!(host::cpus()));
+    let sandbox = crate::buildbox::works(None);
+    r.data(
+        "build_sandbox",
+        json!({"works": sandbox.is_ok(), "why": sandbox.err()}),
+    );
 
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     match host::run(std::process::Command::new(&rustc).arg("--version"))
@@ -1099,11 +1131,30 @@ mod tests {
             "Checked: Rust 1.100.1, linux 6.18.5 x86_64 (io_uring driver), 4 CPUs, open files \
              20000 (hard limit); project /home/u/api on giong 1.6.17 (newest 1.6.17)."
         );
+        r.data("build_sandbox", json!({"works": true, "why": null}));
+        assert!(
+            checked(&r).contains("(hard limit), the build sandbox works; project"),
+            "{}",
+            checked(&r)
+        );
+        r.data(
+            "build_sandbox",
+            json!({"works": false, "why": "the kernel has no Landlock"}),
+        );
+        assert!(
+            checked(&r).contains("limit), no build sandbox (the kernel has no Landlock); project"),
+            "{}",
+            checked(&r)
+        );
         let mut r = Report::new("doctor");
         r.data("os", json!("macos"));
         r.data("arch", json!("aarch64"));
         r.data("cpus", json!(8));
         r.data("driver", json!("kqueue"));
+        r.data(
+            "build_sandbox",
+            json!({"works": false, "why": "Linux only"}),
+        );
         r.data("project", json!(null));
         assert_eq!(
             checked(&r),

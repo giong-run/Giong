@@ -487,6 +487,7 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5049](E5049.md) | `DbStartFailed` | the database container could not start |
 | [GIONG-E5050](E5050.md) | `RecordSecret` | a recorded value looks like a secret |
 | [GIONG-E5051](E5051.md) | `DashboardToken` | the dashboard refused a request without its token |
+| [GIONG-E5052](E5052.md) | `BuildSandbox` | the build sandbox cannot be used here |
 | [GIONG-E5053](E5053.md) | `DashboardPortInUse` | the dashboard's port is in use |
 | [GIONG-E5054](E5054.md) | `DashboardFailed` | the dashboard could not do what the page asked |
 | [GIONG-E5055](E5055.md) | `WorkerBlocked` | a worker of the service is stuck in one task |
@@ -522,6 +523,7 @@ The `giong` command reports `GIONG-E5000` to `GIONG-E5099`. Its findings can als
 | [GIONG-E5086](E5086.md) | `TestTimeout` | the tests took longer than the time limit |
 | [GIONG-E5087](E5087.md) | `GitInitFailed` | git init failed in the new project |
 | [GIONG-E5088](E5088.md) | `DotenvBuildSetting` | .env sets a cargo or rustc setting |
+| [GIONG-E5089](E5089.md) | `BuildRefused` | the build sandbox refused what a crate did at build time |
 | [GIONG-E5090](E5090.md) | `GiongOutdated` | a newer giong release is out |
 | [GIONG-E5091](E5091.md) | `GiongMixed` | the project's giong crates are on different releases |
 | [GIONG-E5092](E5092.md) | `CliOutdated` | this giong command is older than the newest release |

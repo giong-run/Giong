@@ -19,6 +19,7 @@ use giong_json::json;
 
 use super::Command as Cmd;
 use crate::args::{Args, Flag, Kind};
+use crate::buildbox::{Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::project::{find_manifest_dir, Project};
 use crate::report::{Failure, Finding, Report, Severity};
@@ -27,7 +28,8 @@ use crate::sha256;
 pub const COMMAND: Cmd = Cmd {
     name: "image",
     summary: "build an OCI container image of the service, without Docker",
-    usage: "giong image [--tag name:tag] [--add static,migrations] [--port 8080] [--out <file>]\n\
+    usage: "giong image [--tag name:tag] [--add static,migrations] [--port 8080] [--out <file>] \
+            [--sandbox | --no-sandbox]\n\
             giong image --load\n\
             giong image --push ghcr.io/owner/name:tag\n\n\
             Builds the service in release mode for Linux (static with musl when that target is \
@@ -76,6 +78,8 @@ pub const COMMAND: Cmd = Cmd {
             kind: Kind::Value,
             help: "push the image to this reference afterwards (registry/name:tag)",
         },
+        SANDBOX,
+        NO_SANDBOX,
     ],
     max_words: 0,
     run,
@@ -807,6 +811,8 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let (target, sub) = choose_target(args.value("target"))?;
 
     let project = Project::at(&cwd)?;
+    let sandbox = Switch::of(args, &project, &[])?;
+    sandbox.say();
     let manifest =
         std::fs::canonicalize(root.join("Cargo.toml")).unwrap_or_else(|_| root.join("Cargo.toml"));
     let package = project
@@ -852,8 +858,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let mut notes: Vec<String> = Vec::new();
     let auto_musl =
         args.value("target").is_none() && target.as_deref().is_some_and(|t| t.contains("musl"));
-    let mut built =
-        super::bench::build_release(&cwd, sub, &extra, args.value("bin"), quiet, "giong image");
+    let build = |sub: &str, extra: &[String]| {
+        let bin = args.value("bin");
+        super::bench::build_release(&cwd, sub, extra, bin, quiet, "giong image", &sandbox)
+    };
+    let mut built = build(sub, &extra);
     let mut target = target;
     if auto_musl && cfg!(target_os = "linux") {
         if let Err(f) = &built {
@@ -863,14 +872,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
                 // libraries instead.
                 notes.push(format!("the static musl build failed ({}), so the image uses glibc and this machine's libraries", f.what));
                 target = None;
-                built = super::bench::build_release(
-                    &cwd,
-                    "build",
-                    &[],
-                    args.value("bin"),
-                    quiet,
-                    "giong image",
-                );
+                built = build("build", &[]);
             }
         }
     }
@@ -1031,9 +1033,14 @@ fn run(args: &Args) -> Result<Report, Failure> {
     };
     let full = format!("{name}:{tag}");
     r.line(format!(
-        "{full}  linux/{}  {}  ({kind})",
+        "{full}  linux/{}  {}  ({kind}{})",
         elf.arch,
-        mib(layer.len())
+        mib(layer.len()),
+        if sandbox.is_on() {
+            ", built in the sandbox"
+        } else {
+            ""
+        }
     ));
     let mut line = format!("  /app/{bin_name} {}", mib(binary.len()));
     if !added.is_empty() {
@@ -1125,6 +1132,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
     }
 
     r.data("image", json!(full));
+    r.data("build_sandbox", sandbox.to_json());
     r.data("digest", json!(digest));
     r.data("file", json!(out.display().to_string()));
     r.data("architecture", json!(elf.arch));

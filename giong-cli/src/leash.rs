@@ -4,6 +4,8 @@
 //! (src/build.rs).
 
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::{Child, Command as Process, Stdio};
 
@@ -90,9 +92,14 @@ fn on_leash(program: &OsStr, priority: Priority) -> Process {
         Priority::Lowest => "lowest",
     };
     let mut cmd = Process::new("sh");
-    cmd.args(["-c", LEASH, name])
-        .arg(program)
-        .stdin(Stdio::piped());
+    cmd.args(["-c", LEASH, name]);
+    let lost = lost_in_a_shell(std::env::vars_os());
+    // `env` would take such a path for one more variable.
+    let is_path = !program.as_encoded_bytes().contains(&b'=');
+    if !lost.is_empty() && is_path {
+        cmd.arg("env").args(lost);
+    }
+    cmd.arg(program).stdin(Stdio::piped());
     cmd
 }
 
@@ -109,6 +116,67 @@ pub(crate) fn stopped_to_ask(child: &Child) -> bool {
         let _ = child;
         false
     }
+}
+
+/// Those of `vars` that builds go by and `sh` does not pass on, as it cannot
+/// use their names: `CC_x86_64-unknown-linux-gnu`, `CFLAGS_thumbv7m-none-eabi`.
+/// Each as `name=value`, for `env`. Only what is for one target, as compiler
+/// settings are, and looks like no secret: a command's arguments can be read by
+/// every user of the machine, and other names of this kind hold secrets
+/// (`npm_config_//registry.npmjs.org/:_authToken`, `TF_VAR_db-login`).
+#[cfg(unix)]
+fn lost_in_a_shell(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
+    /// How the names of targets begin.
+    const PROCESSORS: &[&str] = &[
+        "aarch64",
+        "amdgcn",
+        "arm",
+        "avr",
+        "bpf",
+        "csky",
+        "hexagon",
+        "i386",
+        "i586",
+        "i686",
+        "loongarch",
+        "m68k",
+        "mips",
+        "msp430",
+        "nvptx",
+        "powerpc",
+        "riscv",
+        "s390x",
+        "sparc",
+        "thumb",
+        "wasm",
+        "x86",
+        "xtensa",
+    ];
+    let of_a_target = |name: &OsString, value: &OsString| {
+        let name = name.to_str().unwrap_or_default();
+        let at = name.find(|c: char| c.is_ascii_lowercase());
+        let (what, target) = name.split_at(at.unwrap_or(0));
+        let upper = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        what.starts_with(|c: char| c.is_ascii_uppercase())
+            && what.ends_with('_')
+            && what.chars().all(upper)
+            && PROCESSORS.iter().any(|p| target.starts_with(p))
+            && target.contains('-')
+            && target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+            && !["TOKEN", "SECRET", "PASS", "PWD", "AUTH", "CRED", "KEY"]
+                .iter()
+                .any(|w| what.contains(w))
+            && !crate::buildbox::secrets::is_secret(name, &value.to_string_lossy())
+    };
+    vars.filter(|(name, value)| of_a_target(name, value))
+        .map(|(mut name, value)| {
+            name.push("=");
+            name.push(value);
+            name
+        })
+        .collect()
 }
 
 /// The command that `child` leads has ended by itself: what it may have left
@@ -332,6 +400,36 @@ fn parents() -> Vec<(u32, u32)> {
 mod tests {
     use super::*;
     use std::io::Read as _;
+
+    #[test]
+    fn a_variable_for_one_target_is_not_lost_in_the_shell() {
+        let vars = [
+            ("CC_x86_64-unknown-linux-gnu", "clang -m64"),
+            ("CFLAGS_thumbv8m.main-none-eabi", "a\nb"),
+            ("CC", "gcc"),
+            ("npm_config_//registry.npmjs.org/:_authToken", "secret"),
+            ("BASH_FUNC_x-y%%", "() { :; }"),
+            ("-n", "x"),
+            ("A.B", "x"),
+            ("INPUT_NPM-TOKEN", "secret"),
+            ("DEPLOY_TOKEN_my-app", "secret"),
+            ("DEPLOY_TOKEN_x86-farm", "secret"),
+            ("SIGN_KEY_arm-farm", "secret"),
+            ("CREDS_x86-farm", "secret"),
+            ("TF_VAR_db-login", "secret"),
+            ("DATABASE_URL_arm-farm", "postgres://u:secret@h/x"),
+            ("spring.datasource.password", "secret"),
+            ("my_x-y", "x"),
+        ];
+        let lost = lost_in_a_shell(vars.iter().map(|(k, v)| (k.into(), v.into())));
+        assert_eq!(
+            lost,
+            [
+                "CC_x86_64-unknown-linux-gnu=clang -m64",
+                "CFLAGS_thumbv8m.main-none-eabi=a\nb"
+            ]
+        );
+    }
 
     /// What a command that ended by itself left running, a compiler cache's
     /// server started by the first rustc, goes on for the next build.

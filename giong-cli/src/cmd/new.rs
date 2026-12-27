@@ -220,47 +220,59 @@ pub(super) fn make_dirs(path: &Path, made: &mut Vec<PathBuf>) -> std::io::Result
     Ok(())
 }
 
+fn write_failed(what: &Path, e: std::io::Error) -> Failure {
+    Failure::new(
+        Code::WRITE_FAILED,
+        format!("{}: {e}", what.display()),
+        "check that the disk has space and that you may write there",
+    )
+}
+
+/// The files and directories that [`write_all`] made.
+#[derive(Debug, Default)]
+struct Made {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Made {
+    fn take_back(&self) {
+        for path in self.files.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        for d in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
 /// Writes every file; on a failure, takes back every file and directory it
 /// made (and nothing that was there before).
-fn write_all(dir: &Path, files: &[scaffold::File]) -> Result<(), Failure> {
-    let failed = |what: String, e: std::io::Error| {
-        Failure::new(
-            Code::WRITE_FAILED,
-            format!("{what}: {e}"),
-            "check that the disk has space and that you may write there",
-        )
-    };
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut made: Vec<PathBuf> = Vec::new();
+fn write_all(dir: &Path, files: &[scaffold::File]) -> Result<Made, Failure> {
+    let mut made = Made::default();
     let result = (|| {
-        make_dirs(dir, &mut made).map_err(|e| failed(dir.display().to_string(), e))?;
+        make_dirs(dir, &mut made.dirs).map_err(|e| write_failed(dir, e))?;
         for f in files {
             let path = dir.join(&f.path);
             if let Some(parent) = path.parent() {
-                make_dirs(parent, &mut made)
-                    .map_err(|e| failed(parent.display().to_string(), e))?;
+                make_dirs(parent, &mut made.dirs).map_err(|e| write_failed(parent, e))?;
             }
             // create_new: never replace a file, even one that appeared meanwhile.
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-                .map_err(|e| failed(path.display().to_string(), e))?;
-            written.push(path.clone());
+                .map_err(|e| write_failed(&path, e))?;
+            made.files.push(path.clone());
             std::io::Write::write_all(&mut file, f.text.as_bytes())
-                .map_err(|e| failed(path.display().to_string(), e))?;
+                .map_err(|e| write_failed(&path, e))?;
         }
         Ok(())
     })();
     if result.is_err() {
-        for path in written.iter().rev() {
-            let _ = fs::remove_file(path);
-        }
-        for d in made.iter().rev() {
-            let _ = fs::remove_dir(d);
-        }
+        made.take_back();
     }
-    result
+    result.map(|()| made)
 }
 
 /// Formats the project's Rust files: how rustfmt orders the imports and breaks
@@ -304,7 +316,9 @@ fn git_init(dir: &Path) -> Result<bool, String> {
 }
 
 fn run(args: &Args) -> Result<Report, Failure> {
-    let (dir, o) = options(args)?;
+    let (dir, mut o) = options(args)?;
+    let sandbox = crate::buildbox::works(Some(&dir));
+    o.build_sandbox = sandbox.is_ok();
     let files = scaffold::render(&o)?;
     let mut r = Report::new("new");
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
@@ -317,6 +331,10 @@ fn run(args: &Args) -> Result<Report, Failure> {
     );
     r.data("tls", json!(o.tls));
     r.data("giong_version", json!(scaffold::GIONG_VERSION));
+    r.data(
+        "build_sandbox",
+        json!({"on": o.build_sandbox, "why": sandbox.as_ref().err()}),
+    );
 
     check_target(&dir)?;
     if args.has("dry-run") {
@@ -327,6 +345,11 @@ fn run(args: &Args) -> Result<Report, Failure> {
         crate::order::sort(&mut paths);
         r.data("files", json!(paths));
         r.data("written", json!(false));
+        // Only cargo can say whether it is a member, of files that are there.
+        if let Some(above) = manifest_above(&dir).filter(|_| o.build_sandbox) {
+            let why = format!("{} decides if this is a member", above.display());
+            r.data("build_sandbox", json!({"on": null, "why": why}));
+        }
         r.line(format!(
             "giong new would write {} files to {}:",
             paths.len(),
@@ -338,7 +361,25 @@ fn run(args: &Args) -> Result<Report, Failure> {
         return Ok(r);
     }
 
-    write_all(&dir, &files)?;
+    let made = write_all(&dir, &files)?;
+    // In a workspace the line of its root decides for all members.
+    let root = workspace_above(&dir).filter(|_| o.build_sandbox);
+    if let Some(root) = &root {
+        o.build_sandbox = false;
+        for f in scaffold::render(&o)? {
+            if f.path == "Cargo.toml" {
+                let path = dir.join(&f.path);
+                fs::write(&path, &f.text).map_err(|e| {
+                    made.take_back();
+                    write_failed(&path, e)
+                })?;
+            }
+        }
+        r.data(
+            "build_sandbox",
+            json!({"on": false, "why": format!("the workspace's {} decides", root.display())}),
+        );
+    }
     format_rust(&dir, &files);
     let mut all_paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
 
@@ -402,6 +443,17 @@ fn run(args: &Args) -> Result<Report, Failure> {
         all_paths.len(),
         scaffold::GIONG_VERSION
     ));
+    if let Err(why) = sandbox {
+        r.line(format!(
+            "The build sandbox does not work here ({why}): its line in Cargo.toml is a comment."
+        ));
+    } else if let Some(root) = root {
+        r.line(format!(
+            "The build sandbox's line is a comment, as this is a member of a workspace: it goes \
+             under [workspace.metadata.giong] in {}.",
+            root.display()
+        ));
+    }
     r.line(String::new());
     r.line("Next:".to_string());
     for step in next {
@@ -412,6 +464,39 @@ fn run(args: &Args) -> Result<Report, Failure> {
         r.line("Without the giong command: cargo run, cargo test.".to_string());
     }
     Ok(r)
+}
+
+/// The `Cargo.toml` of the workspace that the project in `dir` is a member
+/// of. None where cargo knows none: the project is then its own root, or
+/// cargo first wants it named in the `Cargo.toml` above, as a member or not.
+fn workspace_above(dir: &Path) -> Option<PathBuf> {
+    // Most projects have none above, and need no cargo to say so.
+    manifest_above(dir)?;
+    let dir = fs::canonicalize(dir).ok()?;
+    let own = dir.join("Cargo.toml");
+    let out = crate::project::cargo()
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .arg("--manifest-path")
+        .arg(&own)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim_end());
+    (root.is_absolute() && fs::canonicalize(&root).ok()? != own).then_some(root)
+}
+
+/// The nearest `Cargo.toml` above `dir`, which may not be there yet.
+fn manifest_above(dir: &Path) -> Option<PathBuf> {
+    let above = match fs::canonicalize(dir) {
+        Ok(real) => real.parent()?.to_path_buf(),
+        Err(_) => std::path::absolute(dir)
+            .ok()?
+            .ancestors()
+            .skip(1)
+            .find_map(|d| fs::canonicalize(d).ok())?,
+    };
+    let mut files = above.ancestors().map(|d| d.join("Cargo.toml"));
+    files.find(|f| f.is_file())
 }
 
 fn db_list(o: &Options) -> String {
@@ -515,6 +600,11 @@ mod tests {
         assert!(dir.join(".github/workflows/ci.yml").is_file());
         assert!(dir.join("src/db.rs").is_file());
         assert!(dir.join("src/users.rs").is_file());
+        // The build sandbox's line is on where a build would be in it.
+        let works = crate::buildbox::works(Some(&dir)).is_ok();
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert_eq!(manifest.contains("\nbuild-sandbox = true\n"), works);
+        assert_eq!(r.data_value("build_sandbox").unwrap()["on"], works);
         let files = r.data_value("files").unwrap().as_array().unwrap().len();
         let mut o = Options::new(&project_name(&dir).unwrap(), Template::Web);
         o.dbs = vec![scaffold::Db::Sqlite];
