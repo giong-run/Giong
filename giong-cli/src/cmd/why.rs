@@ -6,6 +6,7 @@
 
 use giong_json::{json, Value};
 
+use crate::build::ASK_GIT_YOURSELF;
 use crate::code::Code;
 use crate::pages::PAGES;
 use crate::report::{Finding, Severity};
@@ -89,7 +90,10 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
         ),
     )
     .detail(detail)
-    .fix("fix the code and save: giong dev builds and starts it again");
+    .fix(match errors.iter().any(|e| e.fix == ASK_GIT_YOURSELF) {
+        true => format!("{ASK_GIT_YOURSELF}; then giong dev restart"),
+        false => "fix the code and save: giong dev builds and starts it again".to_string(),
+    });
     // The first error's place, where giong check gives one.
     let finding = match errors.iter().find_map(|f| f.place.as_ref()) {
         Some(p) => finding.at(p.file.clone(), p.line, p.column),
@@ -631,6 +635,17 @@ mod tests {
         assert!(f.place.is_none());
         assert_eq!(errors[0]["code"], "GIONG-E5002");
         assert_eq!(errors[0]["file"], Value::Null);
+        assert!(f.fix.starts_with("fix the code and save"), "{}", f.fix);
+
+        // Nothing in the code is wrong when git wants a password.
+        let git = Finding::new(
+            Code::CARGO_FAILED,
+            Severity::Error,
+            "error: failed to get `x`",
+        )
+        .fix(ASK_GIT_YOURSELF);
+        let (f, _) = build_failure(&[git]);
+        assert_eq!(f.fix, format!("{ASK_GIT_YOURSELF}; then giong dev restart"));
     }
 
     /// The same mistake at many places does not hide the others.

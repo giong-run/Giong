@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use crate::leash::{kill_tree, leashed, Priority};
+use crate::leash::{kill_tree, leashed, stopped_to_ask, Priority};
 use crate::state;
 
 /// The file in `.giong/` by which `giong check` and `giong test` ask the
@@ -256,6 +256,11 @@ impl Warm {
         let mut changed = false;
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
+                // It would wait for good, with cargo's locks.
+                Ok(None) if stopped_to_ask(child) => {
+                    self.kill();
+                    start = self.schedule.ended(now, false);
+                }
                 Ok(None) => return false,
                 Ok(Some(status)) => {
                     self.child = None;

@@ -146,6 +146,13 @@ impl Screen {
         self.write(true, line.as_bytes());
     }
 
+    /// Goes to the start of a line, after what asked at the terminal and got no
+    /// answer: in the place of its question, where the terminal can.
+    pub(crate) fn over_a_question(&self) {
+        let end = if self.err { CLEAR_LINE } else { "\n" };
+        self.write(true, end.as_bytes());
+    }
+
     /// Text of the compiler or of cargo, in the colours it has, on standard
     /// error. A person who asked for no colours at a terminal gets none.
     pub(crate) fn text(&self, text: &str) {
@@ -282,7 +289,14 @@ impl Progress {
     /// What to call with each line and each progress bar that cargo prints.
     pub(crate) fn listener(&self) -> crate::build::Said {
         let (screen, says) = (Arc::clone(&self.screen), Arc::clone(&self.says));
+        let mut failed = false;
         Box::new(move |text| {
+            // Why git asks again, as it says so. What comes with cargo's error
+            // is shown with that.
+            failed |= text.starts_with("error");
+            if !failed && crate::build::is_of_git(text) {
+                screen.hint(text);
+            }
             if let Some(now) = cargo_says(text) {
                 let mut says = lock(&says);
                 if may_ask(&now) {
