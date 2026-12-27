@@ -16,8 +16,8 @@ giong's `unstable-udp-offload` (all of it, not only what giong-quic uses) and gi
 
 Every published library crate: `giong`, `giong-http` (its `http3` feature too), `giong-web`,
 `giong-tls`, `giong-quic`, `giong-grpc`, `giong-grpc-build`, `giong-proto`, `giong-postgres`,
-`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp` and
-`giong-compat`. `scripts/semver.sh` checks each of them.
+`giong-mysql`, `giong-redis`, `giong-json`, `giong-flate`, `giong-gateway`, `giong-mcp`,
+`giong-mcp-server` and `giong-compat`. `scripts/semver.sh` checks each of them.
 
 - **The Rust API**: every public item that shows in the documentation, with its
   signature, its trait implementations and its auto traits. Whether a type is `Send` or
