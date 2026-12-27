@@ -614,12 +614,19 @@ impl Drop for EndsWithUs {
 /// (`app.d`), for make (`target/debug/app: a.rs b.sql`): what its build read
 /// from disk but for the packages of a registry, with what `include_str!`
 /// names and what a build script asked to be run again for. The watcher names
-/// `/p/app/src/../../a.sql` as `/p/a.sql`, and so does this.
+/// `/p/app/src/../../a.sql` as `/p/a.sql`, and so does this. A link behind the
+/// last `..` keeps its name, since it may come to lead elsewhere.
 pub fn files_read(list: &str, root: &Path) -> BTreeSet<PathBuf> {
     let mut read = BTreeSet::new();
-    let named = |path: PathBuf| match path.components().any(|c| c == Component::ParentDir) {
-        true => watch::resolved(&path),
-        false => path,
+    let named = |path: PathBuf| {
+        let parts: Vec<Component> = path.components().collect();
+        let Some(last) = parts.iter().rposition(|c| *c == Component::ParentDir) else {
+            return path;
+        };
+        let (up, rest) = parts.split_at(last + 1);
+        let mut named = watch::resolved(&up.iter().collect::<PathBuf>());
+        named.extend(rest);
+        named
     };
     for line in list.lines() {
         // The program's own path may have a colon in it (`C:\...`).
@@ -1105,10 +1112,18 @@ pub fn of_the_toolchain(line: &str) -> Option<String> {
         ));
     }
     let said = line.strip_prefix("error: ")?;
-    if ["the 'cargo' binary, ", "the 'rustc' binary, "]
-        .iter()
-        .any(|b| said.starts_with(b))
-    {
+    // (`cargo.exe` on Windows.)
+    let lacks = |tool: &str| {
+        let rest = said
+            .strip_prefix("the '")
+            .and_then(|s| s.strip_prefix(tool));
+        rest.is_some_and(|r| {
+            r.strip_prefix(".exe")
+                .unwrap_or(r)
+                .starts_with("' binary, ")
+        })
+    };
+    if lacks("cargo") || lacks("rustc") {
         let name = name_after(" is not applicable to the '")?;
         return Some(format!(
             "{UNINSTALL}{name}: a part of it is missing, as after two installs at once, and rustup \
@@ -1836,6 +1851,23 @@ mod tests {
         assert_eq!(files_read("", root), BTreeSet::new());
     }
 
+    /// The link may come to lead elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_a_build_read_keeps_its_name() {
+        let d = std::env::temp_dir().join(format!("giong-cli-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app/src")).unwrap();
+        std::fs::create_dir_all(d.join("web/v1")).unwrap();
+        std::os::unix::fs::symlink("v1", d.join("web/dist")).unwrap();
+        std::os::unix::fs::symlink("app", d.join("same")).unwrap();
+        let d = watch::resolved(&d);
+        let list = "target/debug/app: src/../../web/dist ../same/src/../a.sql";
+        let read = files_read(list, &d.join("app"));
+        assert_eq!(read, [d.join("app/a.sql"), d.join("web/dist")].into());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn edits_outside_the_project_are_ignored() {
         // An `include!`d file has any name. (What the sandbox lets a
@@ -1996,12 +2028,18 @@ mod tests {
     #[test]
     fn a_toolchain_that_was_not_installed_is_no_mistake_in_the_code() {
         let fix = |said: &str| cargo_failed(&[said.to_string()]).fix;
-        let part = fix(
-            "error: the 'cargo' binary, normally provided by the 'cargo' component, is not \
-             applicable to the '1.99.0-x86_64-unknown-linux-gnu' toolchain",
-        );
-        let run = "run rustup toolchain uninstall 1.99.0-x86_64-unknown-linux-gnu: ";
-        assert!(part.starts_with(run), "{part}");
+        let mut part = String::new();
+        for (cargo, name) in [
+            ("cargo", "1.99.0-x86_64-unknown-linux-gnu"),
+            ("cargo.exe", "1.99.0-x86_64-pc-windows-msvc"),
+        ] {
+            part = fix(&format!(
+                "error: the '{cargo}' binary, normally provided by the 'cargo' component, is not \
+                 applicable to the '{name}' toolchain"
+            ));
+            let run = format!("run rustup toolchain uninstall {name}: ");
+            assert!(part.starts_with(&run), "{part}");
+        }
         for said in [
             "error: could not download file from 'https://static.rust-lang.org/a' to '/tmp/a'",
             "error: component download failed for cargo-x86_64-unknown-linux-gnu",
