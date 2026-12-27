@@ -1242,7 +1242,9 @@ fn what_git_says_between_two_questions_is_shown() {
         p.with_its_git(&mut cmd);
         cmd.env("CARGO_NET_RETRY", "1");
         if plain {
-            cmd.env("NO_COLOR", "1");
+            cmd.env("NO_COLOR", "1").env_remove("CARGO_TERM_COLOR");
+        } else {
+            cmd.env("CARGO_TERM_COLOR", "always");
         }
         let mut t = Terminal::start(cmd);
         t.wait("again, so that it can be answered\n");

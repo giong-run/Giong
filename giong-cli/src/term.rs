@@ -326,9 +326,11 @@ impl Progress {
         let mut why: Vec<String> = Vec::new();
         Box::new(move |text| {
             let now = cargo_says(text);
-            if crate::build::is_of_git(text) {
+            // In colour with `CARGO_TERM_COLOR=always`.
+            let plain = strip_ansi(text);
+            if crate::build::is_of_git(&plain) {
                 why.push(text.to_string());
-            } else if now.is_some() || text.starts_with("warning: spurious") {
+            } else if now.is_some() || plain.starts_with("warning: spurious") {
                 why.drain(..).for_each(|line| screen.hint(&line));
             }
             if let Some(now) = now {
