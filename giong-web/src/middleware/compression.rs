@@ -44,6 +44,10 @@ const SMALL_BODY_LIMIT: usize = 16 * 1024;
 /// connections run in between, so one big response does not hold up the
 /// others on its worker.
 ///
+/// A [`Body::file`](crate::Body::file) is sent as it is, from the page cache.
+/// The files of [`files`](crate::files) are read and compressed when they are
+/// text of up to 1 MiB.
+///
 /// Bodies are compressed by giong-flate, Gióng's own deflate, written in
 /// Rust. With the `fast-gzip` feature, a body of up to 16 KiB at level 1
 /// (the default) is compressed by libdeflate, a C library, in one call:
@@ -132,8 +136,11 @@ impl Compression {
 }
 
 impl<S: 'static> Middleware<S> for Compression {
-    async fn call(&self, req: Req<S>, next: Next<'_, S>) -> Result<Response, Error> {
+    async fn call(&self, mut req: Req<S>, next: Next<'_, S>) -> Result<Response, Error> {
         let accepts = req.header_str("accept-encoding").is_some_and(accepts_gzip);
+        if accepts {
+            req.gzip_up_to = self.max_size;
+        }
         let resp = next.run(req).await;
         if !self.eligible(&resp) {
             return Ok(resp);
@@ -176,7 +183,7 @@ fn accepts_gzip(value: &str) -> bool {
 }
 
 /// Media types worth compressing.
-fn compressible(content_type: &str) -> bool {
+pub(crate) fn compressible(content_type: &str) -> bool {
     let mime = content_type
         .split(';')
         .next()

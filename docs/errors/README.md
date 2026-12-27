@@ -218,6 +218,9 @@ renumbered, and its page stays when it is no longer raised.
 | [GIONG-E1219](E1219.md) | `WebOtlpExport` | cannot export traces to the collector |
 | [GIONG-E1220](E1220.md) | `WebJwtKey` | invalid key for checking tokens |
 | [GIONG-E1221](E1221.md) | `WebOtlpConfig` | invalid OpenTelemetry setting |
+| [GIONG-E1222](E1222.md) | `WebNoSuchFile` | no such file |
+| [GIONG-E1223](E1223.md) | `WebRangeNotSatisfiable` | the range is past the end of the file |
+| [GIONG-E1224](E1224.md) | `WebFileChanged` | the file has changed |
 
 ## giong-mcp
 

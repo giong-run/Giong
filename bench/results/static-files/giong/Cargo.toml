@@ -1,0 +1,15 @@
+[package]
+name = "static-giong"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+giong = { path = "../../../.." }
+giong-web = { path = "../../../../giong-web" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]

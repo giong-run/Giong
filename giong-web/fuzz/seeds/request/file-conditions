@@ -1,0 +1,6 @@
+GET /files/a HTTP/1.1
+Host: t
+Range: bytes=5-9
+If-Range: Sun, 06 Nov 1994 08:49:37 GMT
+If-None-Match: W/"5-a", *
+

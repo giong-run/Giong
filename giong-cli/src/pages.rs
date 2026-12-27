@@ -2438,7 +2438,7 @@ A browser asked, with an `OPTIONS` preflight, whether a page from another origin
 "#),
     (1213, r#"# GIONG-E1213: invalid giong-web setting
 
-Raised by giong-web as a panic, when a middleware is built with settings that cannot work: `Cors`, `Compression`, `Timeout`, `RequestId`. The panic points at the line. In code: `giong::error::Code::WebConfig`.
+Raised by giong-web as a panic, when a middleware is built with settings that cannot work: `Cors`, `Compression`, `Timeout`, `RequestId`. The panic points at the line. `files::Dir` raises it as the logged cause of a `500` when its directory cannot be opened. In code: `giong::error::Code::WebConfig`.
 
 ## What happened
 
@@ -2446,6 +2446,7 @@ A setting is out of range or contradicts another, so the middleware could never 
 
 ## How to fix it
 
+- For `files::Dir`: create the directory, or give `Dir::new` the right path. One that is not absolute starts at the directory the program runs in, which for a service is often `/`.
 - Follow the message's fix. For CORS with cookies, list the origins with `allow_origin` instead of `allow_any_origin`.
 - Write origins as the browser sends them: `https://app.example.com`, `http://localhost:5173`.
 
@@ -2620,6 +2621,59 @@ The message names the variable. Depending on which one:
 ## How to fix it
 
 Correct the variable as the OpenTelemetry specification describes it (<https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/>). giong-web speaks OTLP over HTTP with protobuf only: set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` or leave it unset, and point the endpoint at the collector's HTTP port (4318 by default).
+
+[All error codes](README.md)
+"#),
+    (1222, r#"# GIONG-E1222: no such file
+
+Raised by giong-web's `files`: answered with `404 Not Found`. In code: `giong::error::Code::WebNoSuchFile`.
+
+## What happened
+
+There is no file to answer with. The client learns no more than that; the error in the request's log line has the cause:
+
+- the file does not exist, or the program may not read it;
+- the path has a `..`, is absolute, or goes through a symbolic link (`GIONG-E0205`), which `files::Dir` refuses wherever it leads;
+- its name, or a directory's on the way, starts with a `.`, such as `.env` or `.git`;
+- it is a directory without an `index.html`, or no regular file.
+
+## How to fix it
+
+- For links: put the files themselves in the directory, or make the path given to `Dir::new` the link; that one is followed.
+- For names that start with a `.`: `Dir::hidden(true)` serves them. Look first at what the directory holds.
+- For a single-page application whose router handles the path: `Dir::fallback("index.html")`.
+
+[All error codes](README.md)
+"#),
+    (1223, r#"# GIONG-E1223: the range is past the end of the file
+
+Raised by giong-web's `files`: answered with `416 Range Not Satisfiable`. In code: `giong::error::Code::WebRangeNotSatisfiable`.
+
+## What happened
+
+The request's `Range` starts at or after the end of the file. `Content-Range: bytes */<length>` in the answer says how long the file is. A download tool gets this when it asks for the rest of a file it already has all of (`curl -C -`), or when the file has become shorter.
+
+## How to fix it
+
+- For the client: compare the length it has with the one in `Content-Range`. The same: the download is complete. Otherwise get the file again without `Range`.
+- Send `If-Range` with the `ETag` of the first answer: if the file has changed, the whole new one comes instead of a part that does not fit.
+
+[All error codes](README.md)
+"#),
+    (1224, r#"# GIONG-E1224: the file has changed
+
+Raised by giong-web's `files`: answered with `412 Precondition Failed`. In code: `giong::error::Code::WebFileChanged`.
+
+## What happened
+
+The request asks for one version of the file, by its `ETag` in `If-Match` or by its date in `If-Unmodified-Since`, and the file is another by now. Download managers that fetch a file in parts send these so that no part comes from another version.
+
+An `ETag` that starts with `W/` never matches in `If-Match`: it is that of an answer the `Compression` middleware compressed, whose bytes are not those of the file.
+
+## How to fix it
+
+- For the client: start again, with the `ETag` a request without these headers gives.
+- If the file did not change: several servers behind one address must have it with the same modification time, since the `ETag` is made of that and the length. Copy files with their times (`rsync -t`, `cp -p`).
 
 [All error codes](README.md)
 "#),

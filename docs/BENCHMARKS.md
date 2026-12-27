@@ -1224,6 +1224,7 @@ does nothing), and its parsers against the crates they replace:
 | `middleware::RateLimit` | 1,319 instructions and one allocation more per counted request | | |
 | `middleware::Otlp` (feature `otlp`) | 10,946 unsampled, 15,514 sampled | | |
 | `Req::multipart`, 100 MiB upload, parsing only | 4,059 MB/s | multer 3: 1,720 MB/s | **2.36×** ([results](../bench/results/web-multipart/README.md)) |
+| `files::Dir`, a file of 1 KiB / 64 KiB / 4 MiB, one CPU | 125,345 / 52,561 / 1,369 requests/s | tower-http 0.7 `ServeDir` on axum 0.8: 23,372 / 17,232 / 513 | **5.4× / 3.1× / 2.7×** ([results](../bench/results/static-files/README.md)) |
 | `middleware::Jwt`, HS256 / HS512 | 0.91 / 1.17 µs | jsonwebtoken 12 (aws-lc-rs): 1.30 / 1.95 µs | **1.43× / 1.67×** |
 | `middleware::Jwt`, ES384 (giong-tls's own P-384) | 141.4 µs | 175.9 µs | **1.24×** |
 | `middleware::Jwt`, EdDSA / ES256 / RS256 / PS256 (ring) | 38.6 / 54.5 / 21.0 / 21.5 µs | 39.8 / 53.8 / 20.0 / 19.6 µs | 1.03× / 0.99× / 0.95× / 0.91× |

@@ -372,6 +372,28 @@ async fn upload(req: Req) -> Result<Response, Error> {
 
 `field.file_name()` is only the last component of what the client sent (after its last `/` or `\`; empty for `.` and `..`). Limits (`MultipartLimits`, through `req.multipart_with(..)`): 1,000 parts, 1 MiB for a field that is not a file, 8 KiB of header fields per part, files bounded by the route's limit. A malformed form is answered `400` with `GIONG-E1214`, one past a limit `413` with `GIONG-E1215`, one that is not a form `415` with `GIONG-E1208`. A part left unread is skipped by the next `next_field()`.
 
+## Files
+
+```rust,no_run
+use giong_web::files::Dir;
+use giong_web::Router;
+
+let site = Dir::new("dist").fallback("index.html").route();
+let app = Router::new()
+    // Their names have a hash of their content in them.
+    .get("/assets/{*path}", Dir::new("dist/assets").cache_control("public, max-age=31536000, immutable").route())
+    // A single-page application: every other page address gets index.html.
+    .get("/", site.clone())
+    .get("/{*path}", site)
+    .build(());
+```
+
+`Dir` serves a directory: `ETag` and `Last-Modified` with `304`, `If-Match` and `If-Unmodified-Since` with `412`, `Range` with `206` and `416` and `If-Range`, so that downloads go on where they broke off and videos can be sought in, and `Content-Type` by extension with `nosniff`. Unless `cache_control` says otherwise, a browser keeps its copy and asks each time whether it still holds. Files go from the page cache to the socket; under the `Compression` middleware, text of up to 1 MiB is read and compressed for each request that accepts gzip. Several ranges in one request get the whole file, and `file.js.gz` beside `file.js` is not looked for.
+
+Nothing outside the directory is sent: `..`, absolute paths and symbolic links are refused by `giong::fs::Root` during the open. Names that start with a `.` (`.env`, `.git`) are a `404`, except `/.well-known`, and a directory without an `index.html` is not listed.
+
+A handler that decides who gets a file answers with `dir.send(&req, path).await`, for a path from the request, or `files::send(&req, path).await`, for one the program chose; add headers such as `Content-Disposition` to what they return.
+
 ## Redirects and cookies
 
 `Response::redirect(303, "/orders/7")` answers a form so that reloading the page does not send it again; `302` and `307` redirect for now, `301` and `308` for good. What no URL can hold is percent-encoded, so a location from the request cannot start a header of its own. It can still name another site: take a `?next=` only when it starts with one `/`.
@@ -481,7 +503,7 @@ Apps are served over HTTP/2 as well as HTTP/1.1, with nothing to change: giong-h
 
 ## Not there yet
 
-Sessions and signed cookies, serving static files, and compressions other than gzip. The crate has had no independent security audit.
+Sessions and signed cookies, compressions other than gzip, and static files compressed in advance. The crate has had no independent security audit.
 
 ## Tests
 
