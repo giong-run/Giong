@@ -67,7 +67,7 @@ impl Method {
             ),
             Method::Cargo { .. } => format!("cargo install giong-cli --locked --version {target}"),
             Method::Unknown { dir } => format!(
-                "nothing: the command in {} was not installed by the install script or cargo",
+                "the command in {} was not installed by the install script or cargo",
                 dir.display()
             ),
         }

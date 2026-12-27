@@ -91,6 +91,10 @@
 //! * `json`: [`Json`], any serde type as a value.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod engine;
 pub mod error;
@@ -128,3 +132,21 @@ pub use store::{Journal, Status};
 #[cfg(feature = "json")]
 pub use value::Json;
 pub use value::Value;
+
+/// Wakes a task that waits for a journal. Its waker may be one that the
+/// application wrote, and panic: that costs this wake-up, not those of the
+/// others that wait with it.
+pub(crate) fn wake(waker: std::task::Waker) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+        drop_quietly(payload);
+    }
+}
+
+/// Drops `value`, which is the application's or what its code panicked with:
+/// a panic in its destructor must not end the task that others depend on. What
+/// that one carries may panic as well when it is dropped, and is leaked then.
+pub(crate) fn drop_quietly<T>(value: T) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+        std::mem::forget(catch_unwind(AssertUnwindSafe(|| drop(payload))));
+    }
+}

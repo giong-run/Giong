@@ -2,7 +2,15 @@
 
 Write [MCP](https://modelcontextprotocol.io) servers on the [giong](../README.md) runtime: a tool that AI agents call is one `async fn`, and so is a prompt or a resource.
 
-> Not on crates.io yet. [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
+> [`giong-mcp`](../giong-mcp/README.md) is another crate: a ready server that shows an agent what a running giong service is doing.
+
+```toml
+[dependencies]
+giong = "1.6.40"
+giong-http = "1.6.40"
+giong-mcp-server = "1.6.40"
+serde = { version = "1", features = ["derive"] }
+```
 
 ```rust,no_run
 use giong_mcp_server::{App, Call, Error, Mcp, Output, Tool};

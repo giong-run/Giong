@@ -442,6 +442,43 @@ fn a_statement_given_up_before_it_is_sent_stops_the_commit() {
     assert_eq!(committed, [], "(how, late)");
 }
 
+/// The statements of several tasks share a connection. A waker that an
+/// application wrote may panic: that ended the task that reads the
+/// connection, and every other statement on it waited for good.
+#[test]
+fn a_waker_that_panics_holds_up_no_other_statement() {
+    /// What it panics with may panic as well, when it is dropped.
+    struct Panics;
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("this payload panics");
+            }
+        }
+    }
+    struct Broken;
+    impl std::task::Wake for Broken {
+        fn wake(self: std::sync::Arc<Self>) {
+            std::panic::panic_any(Panics);
+        }
+    }
+    giong::block_on(async {
+        let wire = Wire::default();
+        let client = wire.client(&[ok(), ok()]);
+        let waker = std::task::Waker::from(std::sync::Arc::new(Broken));
+        let mut broken = Box::pin(client.batch_execute("DO 1"));
+        let polled = broken
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        let next = client.batch_execute("DO 2");
+        let next = giong::time::timeout(Duration::from_secs(20), next).await;
+        next.expect("nobody reads the connection").unwrap();
+        // What it was to tell of is there.
+        broken.await.unwrap();
+    });
+}
+
 #[test]
 fn a_statement_that_fails_before_it_is_sent_is_not_given_up() {
     giong::block_on(async {

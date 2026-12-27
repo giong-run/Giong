@@ -92,3 +92,22 @@ fn text_output_is_the_page_and_its_link() {
         out.dump()
     );
 }
+
+/// Without rustc the compiler's codes cannot be explained: that is said, not
+/// that a newer giong would know them. giong's own need no rustc.
+#[test]
+fn a_compiler_code_without_rustc_says_what_is_missing() {
+    let explain = |code: &str| {
+        giong(["explain", code, "--json"])
+            .env("RUSTC", "no-such-rustc-here")
+            .run()
+    };
+    let out = explain("E0425");
+    out.expect_code(2);
+    let v = out.report("explain");
+    assert_eq!(v["error"]["code"], "GIONG-E5005", "{v:#}");
+    let said = |k: &str| v["error"][k].as_str().unwrap_or("").to_string();
+    assert!(said("message").contains("no-such-rustc-here"), "{v:#}");
+    assert!(said("fix").contains("error_codes/E0425.html"), "{v:#}");
+    explain("E0106").expect_code(0);
+}

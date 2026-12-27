@@ -37,7 +37,9 @@
 //!   the account's key and the certificates with their private keys, in
 //!   files only their owner can read. Without it every start would order
 //!   new certificates, and authorities limit those: Let's Encrypt issues
-//!   five for the same names in a week.
+//!   five for the same names in a week. A service that calls
+//!   `giong::sandbox::seal` needs `FileAccess::ReadWrite` there: sealed
+//!   without it, no certificate can be ordered or renewed.
 //!
 //! Processes that serve the same names on one machine share the directory:
 //! one of them renews, the others pick the certificate up within a minute,
@@ -67,6 +69,7 @@ mod schedule;
 mod store;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -1077,7 +1080,10 @@ impl Task {
                 .to_string();
             }
         }
-        eprintln!("giong-http: no new certificate for {names}: {error}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "giong-http: no new certificate for {names}: {error}"
+        );
         entry.failures = failures;
         entry.renewal.failures = failures;
         entry.renewal.last_attempt = Some(now);

@@ -200,6 +200,7 @@ const TAKEN: &[&str] = &[
     "giong-mysql",
     "giong-redis",
     "giong-mcp",
+    "giong-mcp-server",
     "giong-grpc",
     "giong-proto",
     "giong-grpc-build",
@@ -598,6 +599,13 @@ mod tests {
                     "TransactionBehavior::Immediate"
                 };
                 assert!(migrations.contains(lock), "{o:?}");
+                // SQLite says where in a file it stopped: giong dev reads the
+                // line from the message.
+                assert_eq!(
+                    migrations.contains("SqlInputError") && migrations.contains("{line} failed"),
+                    o.has(Db::Sqlite),
+                    "{o:?}"
+                );
                 assert_eq!(
                     paths.contains(&"tests/migrations.rs"),
                     !o.has(Db::Sqlite),
@@ -658,6 +666,13 @@ mod tests {
                 o.has(Db::Sqlite),
                 "{o:?}: {cargo}"
             );
+            // A mistake in the .proto reads as one line with its place, not
+            // as the debug form of an error in a panic.
+            if o.template == Template::Grpc {
+                let build = &files.iter().find(|f| f.path == "build.rs").unwrap().text;
+                assert!(build.contains("eprintln!(\"{e}\")"), "{build}");
+                assert!(!build.contains("unwrap"), "{build}");
+            }
             // SQLite needs no server: nothing to start, in development or CI.
             let ci = &files
                 .iter()
@@ -668,6 +683,17 @@ mod tests {
             assert_eq!(ci.contains("services:"), servers, "{o:?}");
             let readme = &files.iter().find(|f| f.path == "README.md").unwrap().text;
             assert_eq!(readme.contains("giong db up"), servers, "{o:?}");
+            // `cargo test` finds the variables of `.env` only where the tests
+            // read it, which the README must not promise elsewhere.
+            let tests_read_env = files
+                .iter()
+                .any(|f| f.path.starts_with("tests/") && f.text.contains(".env"));
+            let words: Vec<&str> = readme.split_whitespace().collect();
+            assert_eq!(
+                words.join(" ").contains("the tests read `.env`"),
+                tests_read_env,
+                "{o:?}: {readme}"
+            );
             if o.giong_path.is_some() {
                 assert!(cargo.contains("giong = { path = '/src/giong' }"), "{cargo}");
                 assert!(!cargo.contains(GIONG_VERSION), "{cargo}");
@@ -858,6 +884,12 @@ mod tests {
             assert_eq!(f.code, Code::BAD_NAME);
             assert!(f.what.contains(says), "{bad:?}: {}", f.what);
             assert!(!f.fix.is_empty());
+        }
+        for released in crate::versions::CRATES {
+            assert!(
+                TAKEN.contains(released),
+                "{released} is released: add it to TAKEN"
+            );
         }
         check_name("com0").unwrap();
         check_name("console").unwrap();

@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use giong::observe::{Location, StuckWait, WaitCause, WaitKind};
@@ -257,6 +258,28 @@ fn a_lock_taken_twice_by_one_task_is_reported() {
     });
 }
 
+/// The guard wakes who waits for a mutex, to read again who has it. A waker
+/// that panics then does not end the guard.
+#[test]
+fn a_waker_that_panics_does_not_end_the_guard() {
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    guarded(1, |handle| async move {
+        let lock = Mutex::new(());
+        let _guard = lock.lock().await;
+        let mut again = Box::pin(lock.lock());
+        let waker = Waker::from(Arc::new(Panics));
+        let polled = again.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        // Not polled again, so the guard is not sure who has it.
+        reported(&handle, WaitCause::Held).await;
+    });
+}
+
 /// The holder took a free lock and waits for something that is no lock:
 /// its worker is asked for its name.
 #[test]
@@ -333,9 +356,9 @@ fn a_guard_given_away_is_not_the_waiting_tasks_own() {
 /// task, whichever was polled last.
 #[test]
 fn a_lock_taken_while_a_task_is_built_is_not_the_last_polled_tasks() {
-    for balanced in [false, true] {
+    static LOCKS: [Mutex<u32>; 2] = [Mutex::new(0), Mutex::new(0)];
+    for (balanced, lock) in [false, true].into_iter().zip(&LOCKS) {
         let waits = guarded(1, move |handle| async move {
-            let lock: &'static Mutex<u32> = Box::leak(Box::new(Mutex::new(0)));
             let (go, went) = oneshot::channel::<()>();
             let build = move || {
                 let guard = lock.try_lock().unwrap();

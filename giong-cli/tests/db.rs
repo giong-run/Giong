@@ -915,8 +915,8 @@ while not os.path.exists("stop"):
             old.execute("select count(*) from t").fetchall()
     except sqlite3.Error:
         pass
+    c = old if n % 2 else None
     try:
-        c = old if n % 2 else None
         if not c:
             c = sqlite3.connect("data/app.db", timeout=5, isolation_level=None)
             c.execute("pragma journal_mode=" + mode)
@@ -928,7 +928,11 @@ while not os.path.exists("stop"):
         elif c is not old:
             c.close()
     except sqlite3.Error:
-        pass
+        # A write that a reset came between. Python closes a connection that
+        # is only dropped much later, if at all, and on Windows no reset goes
+        # through as long as it is open.
+        if c and c is not old:
+            c.close()
     # So that there are moments when nobody has it open.
     time.sleep(random.random() * pause)
 "#;

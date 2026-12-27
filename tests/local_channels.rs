@@ -4,6 +4,8 @@
 #![cfg(feature = "unstable-local-sync")]
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -386,5 +388,96 @@ fn a_channel_that_never_makes_a_task_wait_still_lets_other_tasks_run() {
         }
         assert!(took < N / 10, "the other task waited for {took} sends");
         drop(rx);
+    });
+}
+
+/// A channel that closes wakes every sender that waits. What the waker of one
+/// panics with, an application's own, keeps none of the others waiting.
+#[test]
+fn a_waker_that_panics_keeps_no_other_sender_waiting() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+    let mut cx = std::task::Context::from_waker(&waker);
+    giong::block_on(async {
+        let (tx, rx) = local::bounded(1);
+        tx.try_send(0).unwrap();
+        let mut broken = [0, 1].map(|_| Box::pin(tx.send(1)));
+        for waits in &mut broken {
+            assert!(waits.as_mut().poll(&mut cx).is_pending());
+        }
+        let last = tx.clone();
+        let last = giong::spawn(async move { last.send(2).await.is_err() });
+        giong::yield_now().await;
+        drop(rx);
+        let closed = timeout(Duration::from_secs(20), last)
+            .await
+            .expect("nobody woke it");
+        assert!(closed.unwrap());
+    });
+}
+
+/// Nor does it hurt whoever drops the last sender and wakes the receiver with
+/// it: a task that does so because it panicked aborted the process.
+#[test]
+fn a_waker_that_panics_is_no_loss_of_the_last_sender() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    /// Drops `end` in a task that panics.
+    async fn unwind(end: impl Sized + 'static) {
+        let task = giong::spawn(async move {
+            let _end = end;
+            panic!("on purpose");
+        });
+        let why = task.await.unwrap_err().try_into_panic().unwrap();
+        assert_eq!(why.downcast_ref::<&str>(), Some(&"on purpose"));
+    }
+    let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+    let mut cx = std::task::Context::from_waker(&waker);
+    giong::block_on(async {
+        let (tx, mut rx) = local::unbounded::<()>();
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        unwind(tx).await;
+        assert_eq!(rx.recv().await, None);
+
+        let (tx, mut rx) = local::bounded::<()>(1);
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        unwind(tx).await;
+        assert_eq!(rx.recv().await, None);
+    });
+}
+
+/// Panics when dropped, if told to.
+struct Value(bool);
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        if self.0 && !std::thread::panicking() {
+            panic!("the destructor of this value panics");
+        }
+    }
+}
+
+/// The receiver goes with the values nobody took. What one of them panics
+/// with keeps no sender waiting.
+#[test]
+fn a_value_that_panics_when_dropped_keeps_no_sender_waiting() {
+    giong::block_on(async {
+        let (tx, rx) = local::bounded(1);
+        assert!(tx.try_send(Value(true)).is_ok());
+        let waits = giong::spawn(async move { tx.send(Value(false)).await.is_err() });
+        giong::yield_now().await;
+        let closes = giong::spawn(async move { drop(rx) });
+        assert!(closes.await.unwrap_err().is_panic());
+        let closed = timeout(Duration::from_secs(20), waits).await;
+        assert!(closed.expect("nobody told the sender").unwrap());
     });
 }

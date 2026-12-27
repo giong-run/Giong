@@ -597,7 +597,7 @@ The runtime's sandbox allows operations by path only as far as its `FileAccess` 
 - `FileAccess::ReadOnly`: opening for reading and reading metadata; not opening for writing, creating or truncating, removing, renaming or creating directories.
 - `FileAccess::ReadWrite`: every operation by path.
 
-giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited.
+giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited, except that after `giong::sandbox::seal()` the kernel answers `EPERM` to a change of an open file's mode, owner, times or extended attributes without `FileAccess::ReadWrite`.
 
 Where the kernel has the sandbox's layers, it refuses the same operations submitted to io_uring by anything else in the process, with `EACCES` (see `giong::sandbox`).
 
@@ -707,7 +707,7 @@ The old process gets no acknowledgement for the batch, and closes those connecti
 ## How to fix it
 
 - Deploy builds whose giong-http writes the same hand-over format: the version is in the message. A deploy across a format change drops connections once, as a deploy without hand-over does.
-- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Use one hand-over path per kind of listener when a service serves both HTTP and HTTPS.
+- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Give each listener of a service a hand-over path of its own, such as HTTP and HTTPS: servers of one kind that share a path take up each other's connections, without an error.
 - A malformed batch from a process of the same build is a bug in giong: report it with the message.
 
 [All error codes](README.md)
@@ -1337,9 +1337,9 @@ Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(S
 
 ## What happened
 
-`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open, a removal and a change of an open file's mode beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT` or `EBADF`).
 
-None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
+None of the attempts can do harm when it is not refused: they name a path that does not exist, a descriptor that is not open, `/dev/null`, and a directory such as `/dev`, which cannot be removed as a file; and they close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
 
 The usual cause is a kernel that lacks a layer the sandbox's settings rely on. For example, `FileAccess::ReadOnly` relies on io_uring's open filters (Linux 7.0) or on a Landlock domain for every thread (Landlock ABI 8, `LANDLOCK_RESTRICT_SELF_TSYNC`) to refuse an open for writing submitted to a worker's ring; a kernel with neither lets it through. `giong::sandbox::report()` says what each layer got.
 
@@ -1634,6 +1634,7 @@ Opening the connection failed: the host name did not resolve, the TCP connection
 - Check the host and the port, and that the server is reachable from here (`curl -v` from the same machine or container shows the same thing).
 - For certificate errors, see the TLS code in the message (`GIONG-E2004`): the certificate must name the host in the URL. A private authority is trusted with `ClientBuilder::tls(TlsConnector::with_root_pem(..))`.
 - On a machine without certificate authorities installed (a `FROM scratch` image), install `ca-certificates` or pass `TlsConnector::with_webpki_roots()` (giong-tls's `webpki-roots` feature).
+- In a process sealed with `giong::sandbox::seal`, make the first client before the seal, which then reads the machine's certificate authorities for all of them (`GIONG-E2001`).
 - If the server is far away or slow to accept, raise `ClientBuilder::connect_timeout`.
 - Through a proxy, the message names the proxy when it is the proxy that cannot be reached: check its address, or leave the host out with `Proxy::no_proxy`.
 - It is transient (`Error::is_transient`): retrying after a pause can work.
@@ -2760,11 +2761,14 @@ Raised by giong-tls, `TlsConnector`. In code: `giong::error::Code::NoTrustedRoot
 
 There is no certificate authority to check servers against: `TlsConnector::with_system_roots` found none on this machine (minimal container images often have none), or the deprecated `with_roots` was given an empty store.
 
+Or `giong::sandbox::seal` has taken away the right to open files, and nothing that may need the authorities was made before it, so they were not read. The message then names the seal.
+
 ## How to fix it
 
 - Install the system's CA certificates (`ca-certificates` on Debian, Ubuntu and Alpine).
 - Or point `SSL_CERT_FILE` at a PEM bundle, or `SSL_CERT_DIR` at a directory of them.
 - Or use `TlsConnector::with_webpki_roots` (feature `webpki-roots`), which compiles Mozilla's list into the program.
+- In a sealed process, make the first `giong_http::client::Client`, database pool or `TlsConnector::with_system_roots` before `giong::sandbox::seal`, which then reads the authorities for all that come later, or pass a connector made before the seal.
 
 [All error codes](README.md)
 "#),
@@ -5253,7 +5257,7 @@ The word given to `giong explain` is not an error code, or no giong crate of thi
 
 - Copy the code from the start of the error message, such as `GIONG-E0102`.
 - A code from a newer giong needs a newer command: `giong upgrade --self`.
-- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number.
+- A code of the Rust compiler (`[E0425]` in its message) is explained by `rustc --explain E0425`; `giong explain E0425` asks rustc itself when giong has no page of that number. Without rustc on the PATH it says so: <https://doc.rust-lang.org/error_codes/> has the same texts.
 
 [All error codes](README.md)
 "#),
@@ -5268,14 +5272,14 @@ The code calls something that blocks the thread (`std::fs`, `std::net`, `std::th
 ## How to fix it
 
 - Use the giong equivalent: `giong::fs`, `giong::net`, `giong::time::sleep`.
-- Run heavy computation or a blocking library on `std::thread::spawn` and await a `giong::sync::oneshot` for the result.
-- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, in a thread of its own), the finding does not apply.
+- Run a blocking library with `giong::spawn_blocking(f).await` and heavy computation with `giong::spawn_compute(f).await`: both run it on another thread and give its result back.
+- The check reads the source, not the types: if the call is not on a worker (in `main` before the runtime starts, inside `spawn_blocking`), the finding does not apply.
 
 [All error codes](README.md)
 "#),
     (5007, r#"# GIONG-E5007: binding a host name
 
-Raised by the `giong` command (giong-cli): `giong check`. In JSON output: `"code": "GIONG-E5007"`.
+Raised by the `giong` command (giong-cli): `giong check`, and `giong dev` for `--listen` and `LISTEN`. In JSON output: `"code": "GIONG-E5007"`.
 
 ## What happened
 
@@ -5284,7 +5288,7 @@ A listener binds a host name such as `"localhost:8080"`. giong binds IP addresse
 ## How to fix it
 
 - Bind an IP address: `"127.0.0.1:8080"` for this machine only, `"0.0.0.0:8080"` for every interface.
-- `giong fix` makes the change for `localhost`.
+- `giong fix` makes the change for `localhost` in the code. In `.env`, write the address: `LISTEN=127.0.0.1:8080`.
 
 [All error codes](README.md)
 "#),
@@ -5449,6 +5453,7 @@ When what ended the service is an error of giong with a code of its own (`GIONG-
 ## How to fix it
 
 - Read the last lines of its output in the finding: a panic message names the file and line.
+- When it names a variable that is not set, or whose value it cannot use, set it in `.env`: `giong env` shows each one and where it comes from. `giong dev` starts the service again when `.env` changes.
 - `giong dev logs` prints more of its output.
 - Fix the code and save: `giong dev` builds and starts it again.
 
@@ -5524,6 +5529,8 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 Another `giong dev` is running for the same project: `.giong/dev.json` names its process, and that process is alive. Two would fight over the same port and the same build directory.
 
 `giong dev --background` reports the one that runs and succeeds, since that is what it was asked for. It is this error when the start asks for something else than what runs: another binary (`--bin`, or the directory of another package of the workspace), `--release`, another `--listen`, `--workers`, `--lan`, `--prod-like` or other service arguments. The message says which binary runs and where; nothing was started or stopped.
+
+`giong dev stop` gives it when the one that runs is another user's, in a project that several users share: only that user can stop it.
 
 ## How to fix it
 
@@ -6051,7 +6058,7 @@ The dashboard page asked the `giong` command for something it could not do: the 
 "#),
     (5055, r#"# GIONG-E5055: a worker of the service is stuck in one task
 
-Raised by the `giong` command (giong-cli): `giong top` and the dashboard. In JSON output: `"code": "GIONG-E5055"`.
+Raised by the `giong` command (giong-cli): `giong top`, `giong dev status` and the dashboard; and `giong routes` and `giong openapi`, when no worker can answer. In JSON output: `"code": "GIONG-E5055"`.
 
 ## What happened
 
@@ -6059,8 +6066,9 @@ giong-mcp saw a worker that is awake but has not moved on for a while: one task'
 
 ## How to fix it
 
+- `giong check` names the blocking calls it knows by file and line (`GIONG-E5006`).
 - Look for a blocking call in the code the task runs: `std::fs`, `std::thread::sleep`, `std::net`, a blocking client, a `Mutex` held long, or a loop that computes without `.await`.
-- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), move the work to a thread of its own, or let other tasks run with `giong::yield_now().await` inside long loops.
+- Use the giong equivalent (`giong::fs`, `giong::time::sleep`, `giong::net`, giong's database and HTTP clients), run a blocking call with `giong::spawn_blocking(f).await` and a computation with `giong::spawn_compute(f).await`, or let other tasks run with `giong::yield_now().await` inside long loops.
 - `giong top --profile 2000` shows where the workers spend their time.
 
 [All error codes](README.md)
@@ -6087,11 +6095,15 @@ Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `gio
 
 The command reads a running service through its giong-mcp server, and found none to ask: no `--mcp` flag, no `GIONG_MCP` in the environment, and no `giong dev` serving the project in the current directory (`.giong/dev.json`).
 
+`giong dev` can run and still have no service to ask: its last build failed, or no build serves yet. The message says which, and `giong dev status` shows the errors. Or `GIONG_MCP` is set for the service, in `.env` or where `giong dev` was started: its giong-mcp then listens there, and not on the socket that `giong dev` gives a service and these commands find.
+
 `giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
 
 ## How to fix it
 
 - For `giong dev wait`: start `giong dev --background` in the project, then wait.
+- When `giong dev` runs and its build failed: fix the code and save, run `giong dev wait`, then ask again.
+- When `GIONG_MCP` is set for the service: pass that address with `--mcp`, with the service's `GIONG_MCP_TOKEN`, or take `GIONG_MCP` out of `.env`.
 - Start the service with `giong dev` in the project and run the command from the same project.
 - Or run the service with `GIONG_MCP=127.0.0.1:7777` and `GIONG_MCP_TOKEN` set (16 characters or more), keep `let _mcp = giong_mcp::start_from_env(&handle);` alive in it, and pass `--mcp 127.0.0.1:7777` with the same `GIONG_MCP_TOKEN`.
 - A service listening on a Unix socket: `--mcp unix:/path/to/mcp.sock` (no token needed).

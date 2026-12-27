@@ -5,6 +5,9 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
+use giong::budget::{Budget, Limits};
+use giong::net::UnixStream;
+use giong::time::{sleep, timeout};
 use giong_redis::{cmd, Client, ErrorKind, Pipeline, Pool, Value};
 
 use crate::{key, run};
@@ -679,5 +682,74 @@ fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
         pool.query::<Value>(&cmd("PING")).await.unwrap_err();
         pool.query::<Value>(&cmd("PING")).await.unwrap_err();
         assert_eq!(pool.stats().connect_errors, attempts + 1);
+    });
+}
+
+/// The connection that one task's command opened is the pool's: the budget
+/// of that task pays for none of it, and holds up nobody when it is used up.
+#[test]
+fn a_connection_is_outside_the_budget_of_the_task_that_opened_it() {
+    run(|server| async move {
+        let pool = Pool::new(server.tcp(), 1);
+        let tenant = Budget::new("tenant", Limits::new().tasks(1).io(1));
+        let opens = pool.clone();
+        let first = tenant.spawn(async move { opens.ping().await });
+        timeout(Duration::from_secs(20), first.await)
+            .await
+            .expect("reading holds the only I/O slot, and writing waits for it")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
+
+        // The tenant's only I/O slot goes to a write that nobody reads.
+        let (stream, _unread) = UnixStream::pair().unwrap();
+        let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+        let stuck = stuck.await;
+        while tenant.stats().io.used == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        timeout(Duration::from_secs(20), pool.ping())
+            .await
+            .expect("the connection waits for the tenant's I/O slot")
+            .unwrap();
+        stuck.abort();
+    });
+}
+
+/// Every command's task waits on the connection that all of them share, and
+/// one that has the pool's place gives it on. A waker that an application
+/// wrote may panic: that ended the task that reads the connection, and every
+/// other command on it waited for good.
+#[test]
+fn a_waker_that_panics_holds_up_nobody_else() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    let limit = Duration::from_secs(20);
+    run(|server| async move {
+        let pool = Pool::new(server.tcp(), 1);
+        let k = key("panics");
+        pool.set(&k, 1).await.unwrap();
+        let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut broken = Box::pin(pool.get::<Option<i64>>(&k));
+        assert!(broken.as_mut().poll(&mut cx).is_pending());
+        timeout(limit, pool.get::<Option<i64>>(&k))
+            .await
+            .expect("nobody reads the connection")
+            .unwrap();
+        // What it was to tell of is there.
+        broken.await.unwrap();
+
+        // The task that gives a connection back does not get the panic.
+        let taken = pool.take().await.unwrap();
+        let mut broken = Box::pin(pool.take());
+        assert!(broken.as_mut().poll(&mut cx).is_pending());
+        drop(taken);
+        drop(timeout(limit, broken).await.unwrap().unwrap());
+        assert_eq!(pool.stats().opened, 1);
     });
 }

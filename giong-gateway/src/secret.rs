@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::fs::File;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -109,7 +110,8 @@ impl KeyFile {
             // Checked again: the file may have changed since it was opened.
             Ok(secret) if secret.with(fits_a_header) => Held::Vault(secret),
             Ok(_) => {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "giong-gateway: an engine's key file now holds a character a header \
                      cannot carry: requests to it go without a key"
                 );
@@ -125,7 +127,8 @@ impl KeyFile {
                 key.map_or(Held::Missing, Held::Heap)
             }
             Err(e) => {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "giong-gateway: an engine's key file cannot be read again ({e}): requests \
                      to it go without a key"
                 );

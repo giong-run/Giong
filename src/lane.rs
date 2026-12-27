@@ -144,7 +144,7 @@ use std::time::Duration;
 
 use crate::budget::ComputeCharge;
 use crate::error::{raise, Code};
-use crate::executor::{drop_quietly, JoinError};
+use crate::executor::{drop_quietly, store_waker, wake, JoinError};
 pub use crate::pool::PoolStats;
 use crate::pool::{Job, Pool, PoolConfig};
 use crate::runtime::{self, lock};
@@ -337,7 +337,7 @@ impl<T> Slot<T> {
         // Woken outside the lock: giong's wakers are thread-safe, so this
         // reaches the awaiting task on whichever worker it lives.
         if let Some(waker) = waker {
-            waker.wake();
+            wake(waker);
         }
     }
 }
@@ -436,6 +436,7 @@ impl<T> Future for BlockingHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _old;
         let mut state = lock(&self.slot.state);
         #[cfg(feature = "unstable-record")]
         if crate::record::on() {
@@ -453,7 +454,7 @@ impl<T> Future for BlockingHandle<T> {
                 }
             } else if state.result.is_some() {
                 // Finished sooner than in the recorded run: not seen yet.
-                state.waker = Some(cx.waker().clone());
+                _old = store_waker(&mut state.waker, cx.waker());
                 return Poll::Pending;
             }
         }
@@ -462,10 +463,7 @@ impl<T> Future for BlockingHandle<T> {
             return Poll::Ready(result);
         }
         assert!(!state.taken, "BlockingHandle polled after completion");
-        match &state.waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => state.waker = Some(cx.waker().clone()),
-        }
+        _old = store_waker(&mut state.waker, cx.waker());
         Poll::Pending
     }
 }

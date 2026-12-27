@@ -123,9 +123,9 @@ impl Guard {
                 thread: Some(thread),
             }),
             Err(e) => {
-                eprintln!(
+                crate::error::say(format_args!(
                     "giong: the hang guard could not start its thread ({e}); running without it"
-                );
+                ));
                 None
             }
         }
@@ -213,7 +213,7 @@ fn look(rt: &RuntimeShared, i: usize, s: &mut Seen, after: Duration, now: Instan
                 h.ended = true;
                 h.cpu = cpu.or(h.cpu);
             });
-            eprintln!("{}", ended_line(i, blocked, &rt.hangs, cpu));
+            crate::error::say(format_args!("{}", ended_line(i, blocked, &rt.hangs, cpu)));
         }
         s.ticks = pulse.ticks;
         s.polls = pulse.polls;
@@ -250,7 +250,7 @@ fn look(rt: &RuntimeShared, i: usize, s: &mut Seen, after: Duration, now: Instan
         cpu: cpu_since(rt, i, s.cpu_from),
         syscall: waiting_in(s),
     };
-    eprintln!("{}", hang_line(&hang));
+    crate::error::say(format_args!("{}", hang_line(&hang)));
     rt.hangs.push(hang);
 }
 

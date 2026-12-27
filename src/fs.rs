@@ -767,8 +767,28 @@ impl File {
     /// you wrote.
     pub async fn close(self) -> io::Result<()> {
         let fd = self.fd;
-        mem::forget(self);
-        close(fd).await
+        // ThreadSanitizer keeps track of descriptors, but cannot see a close
+        // that goes through the ring (see `Driver::close_fd`). The epoll
+        // driver's close is a close(2) it sees.
+        #[cfg(giong_tsan)]
+        if runtime::driver_kind() == crate::DriverKind::IoUring {
+            mem::forget(self);
+            // Queued operations on `fd` go to the kernel first, or they could
+            // act on whatever gets this number next.
+            runtime::with_worker(|w| w.driver.borrow_mut().submit_queued());
+            // SAFETY: the descriptor is ours and is closed exactly once.
+            return if unsafe { libc::close(fd) } < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+        }
+        let res = crate::op::close(Io::Close { fd }, self).await;
+        if res < 0 {
+            Err(os_err(res))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -797,31 +817,6 @@ impl Drop for File {
 impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("File").field("fd", &self.fd).finish()
-    }
-}
-
-async fn close(fd: RawFd) -> io::Result<()> {
-    // ThreadSanitizer keeps track of descriptors, but cannot see a close that
-    // goes through the ring (see `Driver::close_fd`). The epoll driver's
-    // close is a close(2) it sees.
-    #[cfg(giong_tsan)]
-    if runtime::driver_kind() == crate::DriverKind::IoUring {
-        // Queued operations on `fd` go to the kernel first, or they could
-        // act on whatever gets this number next.
-        runtime::with_worker(|w| w.driver.borrow_mut().submit_queued());
-        // SAFETY: the descriptor is ours and is closed exactly once.
-        return if unsafe { libc::close(fd) } < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        };
-    }
-    // SAFETY: the operation has no pointers.
-    let (res, _, ()) = unsafe { Op::new(Io::Close { fd }, ()) }.await;
-    if res < 0 {
-        Err(os_err(res))
-    } else {
-        Ok(())
     }
 }
 

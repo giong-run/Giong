@@ -155,6 +155,44 @@ fn draining_sets_off_an_armed_alarm() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+/// The runtime calls each of them with a clone of its waker, and a waker made
+/// by hand may panic in that as well: it came out of `block_on`, and the other
+/// alarms did not go off.
+#[test]
+fn a_waker_that_panics_when_cloned_keeps_no_other_alarm_from_going_off() {
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+    static CLONES: AtomicUsize = AtomicUsize::new(0);
+    // The first clone is the one that the alarm keeps.
+    fn clone(_: *const ()) -> RawWaker {
+        if CLONES.fetch_add(1, Ordering::Relaxed) > 0 {
+            panic!("this waker panics when it is cloned");
+        }
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, |_| {}, |_| {}, |_| {});
+    // SAFETY: the functions use no data.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let start = Instant::now();
+    let rang = Rc::new(Cell::new(None));
+    let r = rang.clone();
+    let far = start + Duration::from_secs(60);
+    let mut broken = Alarm::new();
+    with_grace(Duration::from_secs(30))
+        .block_on(async {
+            let polled = broken.poll_until(far, &mut Context::from_waker(&waker));
+            assert!(polled.is_pending());
+            giong::spawn(async move {
+                let mut alarm = Alarm::new();
+                r.set(Some(poll_fn(|cx| alarm.poll_until(far, cx)).await));
+            });
+            giong::yield_now().await;
+        })
+        .unwrap();
+    assert!(CLONES.load(Ordering::Relaxed) > 0);
+    assert_eq!(rang.get(), Some(Rang::Shutdown));
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 #[test]
 fn tasks_spawned_while_draining_also_run() {
     let finished = Rc::new(Cell::new(false));

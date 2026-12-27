@@ -2,17 +2,20 @@
 
 #![cfg(target_os = "linux")]
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use giong::budget::{Budget, Limits};
 use giong::error::{self, Code};
 use giong::ipc::{self, IpcListener};
+use giong::net::UnixStream;
 use giong::time::{sleep, timeout};
 
 /// A fresh socket path, removed when dropped.
@@ -869,6 +872,48 @@ fn handshakes_that_end_together_end_an_accept_each() {
                 .unwrap()
                 .unwrap_err();
         }
+    });
+}
+
+/// Whichever `accept` took the connection, its handshake is there for all of
+/// them, and not in the budget of that one's task. With the tenant's one I/O
+/// slot taken it could not read, and a client that had sent its part at once
+/// was refused after 5 seconds, beside an accept with nothing in its way.
+#[test]
+fn a_handshake_does_not_wait_for_the_budget_of_the_accept_that_took_it() {
+    let path = SockPath::new();
+    giong::block_on(async {
+        let listener = std::rc::Rc::new(IpcListener::bind(&path.0, 4096).unwrap());
+        let tenant = Budget::new("tenant", Limits::new().io(1));
+        let (full, _unread) = UnixStream::pair().unwrap();
+        #[allow(clippy::async_yields_async)]
+        let busy = tenant.spawn({
+            let listener = listener.clone();
+            async move {
+                let mut write = pin!(full.write_all(vec![0; 8 << 20]));
+                let mut accept = pin!(listener.accept());
+                poll_fn(|cx| {
+                    assert!(write.as_mut().poll(cx).is_pending());
+                    accept.as_mut().poll(cx)
+                })
+                .await
+                .map(drop)
+            }
+        });
+        let busy = busy.await;
+        // It waits first, so the first connection is its to take.
+        while tenant.stats().io.used == 0 {
+            giong::yield_now().await;
+        }
+        let other = giong::spawn(async move { listener.accept().await.map(drop) });
+        giong::yield_now().await;
+        for _ in 0..2 {
+            ipc::connect(&path.0, 4096).await.unwrap();
+        }
+        busy.await.unwrap().unwrap();
+        other.await.unwrap().unwrap();
+        // Nor is it one of the tenant's tasks.
+        assert_eq!(tenant.stats().tasks.peak, 1);
     });
 }
 

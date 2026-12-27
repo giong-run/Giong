@@ -12,7 +12,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::harness::*;
@@ -715,7 +716,6 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     let first = v["data"]["service_pid"].as_u64().expect("a service pid");
 
     dir.write("README.md", "# devctl\n\nNotes.\n");
-    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
     wait_built(&dir, port, 2);
     // A restart would follow the build at once.
     std::thread::sleep(Duration::from_millis(1500));
@@ -729,6 +729,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     wait_for("the kept build's ready", Duration::from_secs(10), || {
         events(&dir, "ready") == 2
     });
+    // Not in one go with the README: two saves are one build or two.
+    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    wait_built(&dir, port, 3);
+    wait_for(
+        "the other kept build's ready",
+        Duration::from_secs(10),
+        || events(&dir, "ready") == 3,
+    );
     let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
     let ready: Vec<giong_json::Value> = log
         .lines()
@@ -736,12 +744,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
         .filter(|v| v["event"] == "ready")
         .collect();
     assert_eq!(ready[0]["kept"], false, "{log}");
-    assert_eq!(ready[1]["kept"], true, "{log}");
-    assert_eq!(ready[1]["pid"].as_u64(), Some(first), "{log}");
+    for kept in &ready[1..] {
+        assert_eq!(kept["kept"], true, "{log}");
+        assert_eq!(kept["pid"].as_u64(), Some(first), "{log}");
+    }
 
     // A file outside the code that the service could read when it starts.
     dir.write("static/page.html", "<p>hello</p>\n");
-    wait_built(&dir, port, 3);
+    wait_built(&dir, port, 4);
     wait_for("the restart", Duration::from_secs(60), || {
         status(&dir, port)["data"]["restarts"] == 1
     });
@@ -970,6 +980,148 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
     let out = with_docker(dev(&dir, &["stop"], port)).run();
     out.expect_code(0);
+}
+
+/// The same in a workspace: `giong db up` is said in the member whose database
+/// it is, and the one `giong dev` of the workspace is at its root. The
+/// container was not in `giong dev status`, and `giong dev stop` left it
+/// running.
+#[cfg(unix)]
+#[test]
+fn a_members_database_stops_and_starts_with_the_workspaces_dev() {
+    if !toolchain("a_members_database_stops_and_starts_with_the_workspaces_dev") {
+        return;
+    }
+    let dir = TempDir::new("devctl-member-db");
+    members_database(&dir, "svc/api", "");
+    // A member need not lie below the root: it names its workspace then.
+    let dir = TempDir::new("devctl-beside-db");
+    let beside = TempDir::new("devctl-beside-api");
+    let root = format!("workspace = \"{}\"\n", dir.path().display());
+    members_database(&dir, &beside.path().display().to_string(), &root);
+}
+
+/// The database of the member at `api` of the workspace in `dir`.
+#[cfg(unix)]
+fn members_database(dir: &TempDir, api: &str, workspace: &str) {
+    dir.write(
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = [\"{api}\"]\n"),
+    );
+    dir.write(
+        &format!("{api}/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{workspace}\n\
+             [package.metadata.e2e]\ngiong-redis = \"1\"\n"
+        ),
+    );
+    dir.write(&format!("{api}/src/main.rs"), SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(dir);
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let port = free_port();
+    let with_docker = |run: Run| {
+        run.env("PATH", path_with(&fake))
+            .env("FAKE_DOCKER_DIR", &fake)
+    };
+    let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
+    // The database answers on its port once giong db up has recorded it.
+    let (redis, db_json) = (free_port(), dir.join(api).join(".giong/db.json"));
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TcpListener::bind(("127.0.0.1", redis)).unwrap()
+    });
+    let db = |words: &[&str]| {
+        let run = giong(["db", "--json"].iter().chain(words))
+            .dir(dir.join(api))
+            .env("GIONG_HOME", dir.join("home"));
+        let out = with_docker(run).timeout(Duration::from_secs(120)).run();
+        out.expect_code(0);
+    };
+    db(&["up", "--port", &redis.to_string()]);
+    let _redis = listener.join().unwrap();
+
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    let listed = &v["data"]["processes"][0];
+    assert_eq!(listed["dir"], api, "{v:#}");
+    let out = with_docker(dev(dir, &["stop"], port)).run();
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["kind"], "db", "{}", out.dump());
+    assert!(calls().contains("\nstop giong-api-redis-"), "{}", calls());
+
+    let out = with_docker(dev(dir, &["--background"], port)).run();
+    out.expect_code(0);
+    assert_eq!(calls().matches("\nstart ").count(), 1, "{}", calls());
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+
+    db(&["down"]);
+    let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+}
+
+/// Users who share a project can meet the giong dev of another one. The system
+/// tells less of it, but it runs: it was taken for one that had been killed,
+/// and `giong dev stop` deleted its state.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_users_giong_dev_runs_and_is_left_alone() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = TempDir::new("devctl-anothers");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+    );
+    dir.write("src/main.rs", "fn main() {}\n");
+    // This process is the runner.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let mut after_name = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
+    let started = after_name.nth(19).unwrap().to_string();
+    let pid = std::process::id();
+    let port = free_port();
+    dir.write(
+        ".giong/dev.json",
+        &format!(
+            "{{\"pid\": {pid}, \"pid_started\": \"{started}\", \"synced_at\": null, \
+             \"addresses\": [\"127.0.0.1:{port}\"], \"build\": {{\"state\": \"ok\"}}}}\n"
+        ),
+    );
+    // Whoever may write in the project may delete the file.
+    for shared in [".", ".giong"] {
+        let mode = std::fs::Permissions::from_mode(0o777);
+        std::fs::set_permissions(dir.join(shared), mode).unwrap();
+    }
+    let exe = dir.join("giong");
+    std::fs::copy(GIONG, &exe).unwrap();
+    let run = |words: &[&str]| {
+        std::process::Command::new(&exe)
+            .args(words)
+            .arg("--json")
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .uid(65534)
+            .output()
+    };
+    let status = match run(&["dev", "status"]) {
+        Ok(out) => giong_json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap(),
+        Err(e) => {
+            eprintln!("skipped: only root can run a program as another user: {e}");
+            return;
+        }
+    };
+    assert_eq!(status["data"]["running"], true, "{status:#}");
+    let out = run(&["dev", "stop"]).unwrap();
+    let v = giong_json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v:#}");
+    assert_eq!(v["findings"][0]["code"], "GIONG-E5022", "{v:#}");
+    let title = v["findings"][0]["title"].as_str().unwrap();
+    assert!(title.contains("is another user's"), "{title}");
+    assert!(dir.join(".giong/dev.json").exists());
 }
 
 /// Outside a checkout the folders above may be anybody's, and whoever leaves
@@ -1217,7 +1369,8 @@ fn port_notes(dir: &TempDir) -> Vec<String> {
 /// A service that binds once the services of three worktrees have started, so
 /// that each runner chose its port before any of them had one: by itself, or
 /// with the socket of giong dev as giong takes it. Where `target/late` is, it
-/// binds a second after another one answers at its address.
+/// binds a second after another one answers at its address, and still does: a
+/// giong dev that looks whether the port is free answers for a moment too.
 const MEETS: &str = r#"use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -1231,10 +1384,13 @@ fn main() {
     }
     if std::fs::remove_file("target/late").is_ok() {
         let (start, to) = (Instant::now(), address.parse().unwrap());
+        let answers = || TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok();
         while start.elapsed().as_secs() < 120 {
-            if TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok() {
+            if answers() {
                 std::thread::sleep(Duration::from_secs(1));
-                break;
+                if answers() {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1533,12 +1689,10 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     let main = of("devctl-answers-main", MEETS);
     let _stop_main = StopOnDrop(&main);
     main.write("target/late", "");
-    let out = std::thread::scope(|s| {
-        let first = run(&main, &start);
-        let first = s.spawn(move || first.run());
-        other_takes_the_port(&main);
-        first.join().unwrap()
-    });
+    let first = run(&main, &start);
+    let first = std::thread::spawn(move || first.run());
+    other_takes_the_port(&main);
+    let out = first.join().unwrap();
     assert_ne!(out.code(), 0, "{}", out.dump());
     assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
 
@@ -1556,6 +1710,98 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
 }
 
+/// A giong dev that wants to know whether a port is free listens there for a
+/// moment, and so may any program. An answer that is gone again is no sign of
+/// the service, nor that the port is taken: the service counts as started
+/// once it binds, no sooner and no later.
+#[test]
+fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
+    if !has_command("dev")
+        || !toolchain("a_port_that_answers_for_a_moment_is_neither_taken_nor_served")
+    {
+        return;
+    }
+    let dir = project("devctl-answers-once");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    // The build and the service each say that they are there and go on once
+    // the test says so: neither goes by unseen.
+    let waits = |here: &str, on: &str| {
+        format!(
+            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+             while !std::path::Path::new({on:?}).exists() {{\n        \
+             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+        )
+    };
+    let builds = waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    let listen = "\n    let l = ";
+    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let service = service_by_listen().replacen(listen, &waits, 1);
+    assert!(service.contains("target/bind"));
+    dir.write("src/main.rs", &service);
+    known_address(&dir, port);
+
+    let start = dev(&dir, &["--background", "--ready-timeout", "240"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let (say, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || say.send(start.run()));
+    // Nothing of this comes any more once giong dev has given up, or takes the
+    // service for started: said at once, with what it said.
+    let wait = |what: &str, pause: Duration, ok: &mut dyn FnMut() -> bool| {
+        let since = Instant::now();
+        while !ok() {
+            if let Ok(out) = started.try_recv() {
+                panic!("before {what}: {}", out.dump());
+            }
+            let log = || dir.read(".giong/runner.log");
+            assert!(
+                since.elapsed().as_secs() < 100,
+                "waited in vain for {what}: {}",
+                log()
+            );
+            std::thread::sleep(pause);
+        }
+    };
+    let comes = |file: &str| {
+        let pause = Duration::from_millis(10);
+        wait(file, pause, &mut || dir.join(file).exists());
+    };
+    let listens = || {
+        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        moment.set_nonblocking(true).unwrap();
+        moment
+    };
+    // Gone as soon as giong dev has found it: no sleep that may last. Whether
+    // it was found once more by then: this thread did not run for that long.
+    let found = |moment: TcpListener| {
+        let what = "a look at the port";
+        wait(what, Duration::ZERO, &mut || moment.accept().is_ok());
+        moment.accept().is_ok()
+    };
+
+    // At the look before the service starts the port is taken.
+    comes("target/builds");
+    let moment = listens();
+    dir.write("target/build", "");
+    found(moment);
+    // At a later one it is not any more, and then it is again.
+    comes("target/up");
+    std::thread::sleep(Duration::from_millis(500));
+    let again = found(listens());
+    // Long enough for a start that took that for its service.
+    std::thread::sleep(Duration::from_secs(2));
+    let told = started.try_recv().ok();
+    dir.write("target/bind", "");
+    if let Some(out) = &told {
+        assert!(again, "nothing listens yet: {}", out.dump());
+    }
+    let out = told.unwrap_or_else(|| started.recv().unwrap());
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+    wait_for("the service", Duration::from_secs(100), || answers(port));
+}
+
 /// A worktree's runner that was killed left its service behind: the next one
 /// waits for the port that service had, not for the one the files name, which
 /// the main checkout goes on holding.
@@ -1567,8 +1813,7 @@ fn a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port() {
     {
         return;
     }
-    let port = free_ports(8);
-    let _main = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (_main, port) = held_ports(8);
     let dir = project("devctl-left-worktree");
     let _stop = StopOnDrop(&dir);
     dir.write("src/main.rs", &service_by_listen());
@@ -1791,8 +2036,8 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
 /// address (#908), and there is nothing here to check. macOS does that on
 /// some machines, for about 0.3 s and longer when busy, and at every start:
 /// cargo writes the program as a new file at each build there, also when
-/// nothing changed. The program prints when its main begins, which is set
-/// against the time of the runner's `ready` event to tell the two apart.
+/// nothing changed. The program prints when it has said its panic, which is
+/// set against the time of the runner's `ready` event to tell the two apart.
 #[test]
 fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     if !has_command("dev")
@@ -1804,11 +2049,11 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let now = std::time::SystemTime::now();\n    \
-         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
-         eprintln!(\"main began at {}\", at.as_millis());\n    \
-         let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         let now = std::time::SystemTime::now();\n        \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n        \
+         eprintln!(\"panicked at {}\", at.as_millis());\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
     );
@@ -1829,12 +2074,12 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
             .filter(|v| v["event"] == "ready")
             .filter_map(|v| v["time"].as_u64())
             .next_back();
-        let began = service
+        let panicked = service
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|l| l.trim().strip_prefix("panicked at "))
             .filter_map(|ms| ms.parse::<u64>().ok())
             .next_back();
-        let (Some(ready), Some(began)) = (ready, began) else {
+        let (Some(ready), Some(panicked)) = (ready, panicked) else {
             panic!(
                 "the start counted, and the logs do not say when:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
                 out.dump()
@@ -1843,16 +2088,16 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
         // A panic printed a tenth of a second before the start counted was
         // there to be read.
         assert!(
-            began + 100 > ready,
-            "giong dev counted the start {} ms after the program's main thread began and \
+            panicked + 100 > ready,
+            "giong dev counted the start {} ms after the program's main thread \
              panicked:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
-            ready - began,
+            ready - panicked,
             out.dump()
         );
         eprintln!(
-            "the system held the program back: its main began {} ms after the start counted \
+            "the system held the program back: its main panicked {} ms after the start counted \
              (#908); nothing to check",
-            began.saturating_sub(ready)
+            panicked.saturating_sub(ready)
         );
         return;
     }
@@ -1869,8 +2114,13 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
 /// program before its first run (macOS, #908) holds it back before `main`,
 /// so a moment after the spawn may find it not started at all. The program
 /// here begins `main` 150 ms late, as such a system would make it, and says
-/// so; the runner's `ready` event must come 300 ms after that line, unless
-/// the line came only after the runner stopped waiting for one.
+/// so; the runner's `ready` event must come 300 ms after that line.
+///
+/// A line that is written, or read, only as the runner stops waiting for one
+/// changes nothing: alive counts then, as it must, and on a busy machine that
+/// is one start or another (#1258). So up to eight are made, and one that
+/// counted from the line is enough. A runner that counts from the spawn makes
+/// none: its starts count 150 ms after the line and a look later, or sooner.
 #[test]
 fn a_start_without_an_address_counts_from_when_main_began() {
     if !has_command("dev") || !toolchain("a_start_without_an_address_counts_from_when_main_began") {
@@ -1882,60 +2132,80 @@ fn a_start_without_an_address_counts_from_when_main_began() {
         "src/main.rs",
         "fn main() {\n    std::thread::sleep(std::time::Duration::from_millis(150));\n    \
          let now = std::time::SystemTime::now();\n    \
-         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
-         eprintln!(\"main began at {}\", at.as_millis());\n    \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();\n    \
+         eprintln!(\"main of {} began at {at}\", std::process::id());\n    \
          loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    }\n}\n",
     );
     let port = free_port();
-    let out = dev(&dir, &["--background"], port).run();
-    assert_eq!(out.code(), 0, "{}", out.dump());
-    // On a busy machine `--background` can be back before the program has
-    // written its line: the start counted without it then.
+    // How long after the spawn the runner waits for a line.
+    let waits = if cfg!(target_os = "macos") { 2000 } else { 300 };
+    let (mut starts, mut in_time) = (Vec::new(), false);
+    while starts.len() < 8 {
+        if !starts.is_empty() {
+            let out = dev(&dir, &["stop"], port).run();
+            assert_eq!(out.code(), 0, "{}", out.dump());
+        }
+        let out = dev(&dir, &["--background"], port).run();
+        assert_eq!(out.code(), 0, "{}", out.dump());
+        let (built, ready, began) = built_ready_began(&dir, &out);
+        // The two stamps are wall-clock times of two processes, and a machine
+        // may set its clock while the test runs: a Windows runner had them
+        // 286 ms apart, although the runner waits its 300 ms by a clock that
+        // cannot go back (#1075). A start counted from the spawn would be
+        // 150 ms after `main` began, so half of that difference is the slack:
+        // 75 ms.
+        if ready + 75 >= began + 300 {
+            return;
+        }
+        // The spawn comes after the build. A line this long after the build
+        // may have come when the runner no longer waited.
+        in_time |= began + 75 < built + waits;
+        starts.push(format!(
+            "main began {} ms after the build, and the start counted {} ms after that",
+            began.saturating_sub(built),
+            ready as i64 - began as i64
+        ));
+    }
+    let starts = starts.join("\n");
+    assert!(
+        !in_time,
+        "giong dev counted no start 300 ms after the program's main began:\n{starts}"
+    );
+    eprintln!("the system held every start back until giong dev waited no more:\n{starts}");
+}
+
+/// When the build of the start `out` tells of was done, when that start
+/// counted, and when its `main` began by its own word, in Unix ms. On a busy
+/// machine `--background` can be back before the program has written its line:
+/// the start counted without it then.
+fn built_ready_began(dir: &TempDir, out: &Out) -> (u64, u64, u64) {
     let (mut runner, mut service) = (String::new(), String::new());
-    let (mut ready, mut began) = (None, None);
     let since = Instant::now();
-    while (ready.is_none() || began.is_none()) && since.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
+    while since.elapsed() < Duration::from_secs(60) {
         runner = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
         service = std::fs::read_to_string(dir.join(".giong/dev.log")).unwrap_or_default();
-        ready = runner
+        let events: Vec<_> = runner
             .lines()
             .filter_map(|l| giong_json::parse(l).ok())
-            .filter(|v| v["event"] == "ready")
-            .filter_map(|v| v["time"].as_u64())
-            .next_back();
-        began = service
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("main began at "))
-            .filter_map(|ms| ms.parse::<u64>().ok())
-            .next_back();
+            .collect();
+        let last = |event: &str| events.iter().rfind(|v| v["event"] == event);
+        if let (Some(built), Some(ready)) = (last("built"), last("ready")) {
+            let line = format!("main of {} began at ", ready["pid"].as_u64().unwrap_or(0));
+            let began = service
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix(line.as_str()))
+                .find_map(|ms| ms.parse().ok());
+            if let (Some(built), Some(ready), Some(began)) =
+                (built["time"].as_u64(), ready["time"].as_u64(), began)
+            {
+                return (built, ready, began);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let (Some(ready), Some(began)) = (ready, began) else {
-        panic!(
-            "the logs do not say when the start counted and when main began:\n{}\nthe \
-             runner's log:\n{runner}\nthe service's output:\n{service}",
-            out.dump()
-        );
-    };
-    if began > ready {
-        // A machine so busy that the program's first line came after the
-        // runner stopped waiting for one: alive counted, as it must.
-        eprintln!(
-            "main began {} ms after the start counted; nothing to check",
-            began - ready
-        );
-        return;
-    }
-    // The two stamps are wall-clock times of two processes, and a machine
-    // may set its clock while the test runs: a Windows runner had them 286 ms
-    // apart, although the runner waits its 300 ms by a clock that cannot go
-    // back (#1075). A start counted from the spawn would be 150 ms after
-    // `main` began, so half of that difference is the slack: 75 ms.
-    assert!(
-        ready + 75 >= began + 300,
-        "giong dev counted the start {} ms after the program's main began, not 300:\n{}\nthe \
-         runner's log:\n{runner}\nthe service's output:\n{service}",
-        ready - began,
+    panic!(
+        "the logs do not say when the start counted and when main began:\n{}\nthe runner's \
+         log:\n{runner}\nthe service's output:\n{service}",
         out.dump()
     );
 }
@@ -2156,6 +2426,25 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     assert_eq!(out.code(), 1, "{}", out.dump());
     assert_eq!(v["data"]["state"], "failed", "{}", out.dump());
     assert_eq!(v["findings"][0]["code"], "GIONG-E5009", "{}", out.dump());
+    // A command that asks the service says that giong dev runs and why it has
+    // none to ask, not that giong dev has to be started.
+    let routes_say = |why: &str| {
+        let out = giong(["routes", "--json"])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("GIONG_MCP")
+            .run();
+        let v = out.report("routes");
+        assert_eq!(out.code(), 2, "{}", out.dump());
+        assert_eq!(v["error"]["code"], "GIONG-E5057", "{}", out.dump());
+        let message = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("giong dev runs here") && message.contains(why),
+            "{}",
+            out.dump()
+        );
+    };
+    routes_say("the build failed");
 
     // Fixed: it serves again.
     dir.write("src/main.rs", &service_saying("dev-wait-4"));
@@ -2168,6 +2457,13 @@ fn wait_returns_once_the_saved_files_serve_or_fail() {
     out.expect_code(0);
     assert_eq!(out.report("dev")["data"]["state"], "serving");
     assert_eq!(body_of(port).as_deref(), Some("dev-wait-4"));
+
+    // As .env.example offers it: the service then has no socket of giong dev.
+    dir.write(".env", "GIONG_MCP=127.0.0.1:7777\n");
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    assert_eq!(out.report("dev")["data"]["state"], "serving");
+    routes_say("GIONG_MCP is set for its service");
 }
 
 /// A service that takes giong dev's sockets as giong does (the protocol is in
@@ -2542,9 +2838,11 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
 
 /// Saves at the moments that matter, made by a cargo that stands in for the
 /// real one: `during` is run before the build and `after` once the program
-/// is linked, each once, and `log` has a line for the start of each build and
-/// one for the end of each that was not given up before that. `after` comes
-/// last: the runner may see that save before this cargo has ended.
+/// is linked and before cargo says so, each once, and `log` has a line for the
+/// start of each build and one for the end of each that was not given up
+/// before that. `after` comes last: the runner may see that save before this
+/// cargo has ended. A save is one rename: the runner ends a build with all that
+/// it started, a `cp` too that has emptied the file and not yet written it.
 #[cfg(unix)]
 #[test]
 fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
@@ -2564,12 +2862,14 @@ fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
         "cargo",
         r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
 step() { [ -e "$STEPS/$1" ] && mv "$STEPS/$1" "$STEPS/ran" && . "$STEPS/ran"; }
+save() { cp "$STEPS/next" "$STEPS/now" && mv "$STEPS/now" "$1"; }
 echo start >> "$STEPS/log"
 step during
-"$REAL_CARGO" "$@"
+out=$("$REAL_CARGO" "$@")
 code=$?
 echo end >> "$STEPS/log"
 step after
+printf '%s\n' "$out"
 exit $code"#,
         "",
     );
@@ -2591,8 +2891,8 @@ exit $code"#,
     let built = events(&dir, "built");
 
     // The program is linked when the save comes, and never started.
-    steps.write("next.rs", &service_saying("dev-saved2"));
-    steps.write("after", "cp \"$STEPS/next.rs\" src/main.rs");
+    steps.write("next", &service_saying("dev-saved2"));
+    steps.write("after", "save src/main.rs");
     dir.write("src/main.rs", &service_saying("dev-saved1"));
     run(&["wait"]).expect_code(0);
     assert_eq!(body_of(port).as_deref(), Some("dev-saved2"));
@@ -2600,7 +2900,8 @@ exit $code"#,
     assert_eq!(events(&dir, "built"), built + 1, "the older save served");
 
     // `.env` alone needs no build, but this one was given up for it.
-    steps.write("during", "echo SAID=1 > .env; sleep 60");
+    steps.write("next", "SAID=1\n");
+    steps.write("during", "save .env; sleep 60");
     dir.write("src/main.rs", &service_saying("dev-saved3"));
     run(&["wait"]).expect_code(0);
     assert_eq!(body_of(port).as_deref(), Some("dev-saved3"));
@@ -2609,11 +2910,9 @@ exit $code"#,
     // A build that may be one of the dependencies' is left to end: given up,
     // it would start over.
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    steps.write("next.rs", &service_saying("dev-saved4"));
-    steps.write(
-        "during",
-        "cp \"$STEPS/next.rs\" src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"",
-    );
+    steps.write("next", &service_saying("dev-saved4"));
+    let during = "save src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"";
+    steps.write("during", during);
     dir.write(
         "Cargo.toml",
         &format!("{manifest}\n[package.metadata.test]\nn = 1\n"),
@@ -2622,6 +2921,71 @@ exit $code"#,
     assert_eq!(body_of(port).as_deref(), Some("dev-saved4"));
     let log = builds();
     assert!(log.starts_with("start slept end"), "given up: {log}");
+}
+
+/// Cargo exits a moment after it said that the build is done. The service
+/// starts, and an error is told, without that moment: the stand-in for cargo
+/// here stays until the test lets it go.
+#[cfg(unix)]
+#[test]
+fn a_build_serves_or_fails_before_cargo_exits() {
+    if !has_command("dev") || !toolchain("a_build_serves_or_fails_before_cargo_exits") {
+        return;
+    }
+    let dir = project("devctl-cargo-exit");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let tools = TempDir::new("devctl-cargo-exit-bin");
+    // The stand-ins also go when the test ends early: their directory does.
+    let held = TempDir::new("devctl-cargo-exit-held");
+    let fake = fake_tool(
+        tools.path(),
+        "cargo",
+        r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
+"$REAL_CARGO" "$@"
+code=$?
+echo $$ >> "$HELD/pids"
+while [ -d "$HELD" ] && [ ! -e "$HELD/go" ]; do sleep 0.05; done
+exit $code"#,
+        "",
+    );
+    let run = |words: &[&str]| {
+        dev(&dir, words, port)
+            .env("CARGO", &fake)
+            .env("REAL_CARGO", &real)
+            .env("HELD", held.path())
+            .timeout(Duration::from_secs(120))
+            .run()
+    };
+    let staying = || -> Vec<u32> {
+        let pids = std::fs::read_to_string(held.join("pids")).unwrap_or_default();
+        let pids = pids.lines().filter_map(|p| p.parse().ok());
+        pids.filter(|p| alive(*p)).collect()
+    };
+    run(&["--background"]).expect_code(0);
+    assert!(answers(port));
+
+    dir.write("src/main.rs", &service_saying("dev-newer-"));
+    run(&["wait"]).expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("dev-newer-"));
+
+    dir.write("src/main.rs", "fn main() { 1 + }");
+    run(&["wait"]).expect_code(1);
+    let v = status(&dir, port);
+    assert_eq!(v["data"]["failure"]["stage"], "build", "{v:#}");
+    // Each of the three cargos is past its build and has not exited, and no
+    // later build ended one.
+    let mut pids = Vec::new();
+    wait_for("the third cargo to stay", Duration::from_secs(60), || {
+        pids = staying();
+        pids.len() == 3
+    });
+    held.write("go", "");
+    wait_for("the cargos to exit", Duration::from_secs(60), || {
+        staying().is_empty()
+    });
 }
 
 /// A build script that writes into the project looks like a save during every
@@ -3060,6 +3424,161 @@ fn a_failed_start_gives_giongs_code_and_only_its_own_errors() {
     assert_eq!(errors.len(), 1, "{v:#}");
     assert_eq!(errors[0]["message"], "no config", "{v:#}");
     assert_eq!(errors[0]["kind"], "panic", "{v:#}");
+}
+
+/// What a person sees when a service fails as it starts: the cause in one
+/// line, what to do, and of the backtrace only the project's own frames (those
+/// of a handler on giong are 80 and push the message off the screen). The log
+/// has them all.
+#[test]
+fn a_failed_start_says_its_cause_and_where_to_set_a_variable() {
+    if !has_command("dev")
+        || !toolchain("a_failed_start_says_its_cause_and_where_to_set_a_variable")
+    {
+        return;
+    }
+    let dir = project("devctl-unset");
+    let port = free_port();
+    known_address(&dir, port);
+    let once = || {
+        giong(["dev", "--once"])
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env_remove("LISTEN")
+            .env_remove("SHOP_KEY")
+            .env_remove("CARGO_TARGET_DIR")
+            .timeout(Duration::from_secs(300))
+    };
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let key = std::env::var(\"SHOP_KEY\").expect(\"SHOP_KEY\");\n    \
+         println!(\"{key}\");\n}\n",
+    );
+    let out = once().run();
+    out.expect_code(1);
+    assert!(
+        out.stderr.contains("SHOP_KEY: NotPresent"),
+        "{}",
+        out.dump()
+    );
+    assert!(out.stderr.contains("stack backtrace ("), "{}", out.dump());
+    assert!(!out.stderr.contains("core::panicking"), "{}", out.dump());
+    let log = dir.read(".giong/dev.log");
+    assert!(log.contains("core::panicking"), "{log}");
+    assert!(
+        out.stdout.contains("Fix: set SHOP_KEY in .env"),
+        "{}",
+        out.dump()
+    );
+
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    eprintln!(\"devctl: SHOP_KEY is not set\");\n    \
+         std::process::exit(1);\n}\n",
+    );
+    let out = once().arg("--json").run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    let f = &v["findings"][0];
+    assert_eq!(f["code"], "GIONG-E5017", "{v:#}");
+    assert_eq!(
+        f["title"], "the service stopped with status 1: SHOP_KEY is not set",
+        "{v:#}"
+    );
+    assert!(
+        f["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("set SHOP_KEY in .env")),
+        "{v:#}"
+    );
+
+    // As an error of anyhow is printed, which `main` returned.
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    eprintln!(\"Error: PORT is not set\\n\\nCaused by:\\n    \
+         environment variable not found\n\nStack backtrace:\n   0: anyhow::Error::msg\n             \
+         at /cargo/anyhow/src/lib.rs:1:1\");\n    std::process::exit(1);\n}\n",
+    );
+    let out = once().arg("--json").run();
+    out.expect_code(1);
+    let report = out.stdout.lines().last().expect("the report is last");
+    let v = giong_json::parse(report).expect("a JSON report");
+    let f = &v["findings"][0];
+    assert_eq!(
+        f["title"],
+        "the service stopped with status 1: PORT is not set Caused by: environment variable \
+         not found",
+        "{v:#}"
+    );
+    assert!(
+        f["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("set PORT in .env")),
+        "{v:#}"
+    );
+}
+
+/// `giong dev --background` said nothing until the first build served, a
+/// minute or more in a new project; and `giong dev logs --follow` printed
+/// every frame of a backtrace, which `giong dev logs` cuts.
+#[test]
+fn a_person_sees_that_it_builds_and_short_backtraces() {
+    if !has_command("dev") || !toolchain("a_person_sees_that_it_builds_and_short_backtraces") {
+        return;
+    }
+    let dir = project("devctl-person");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", PANICKY);
+    let port = free_port();
+    known_address(&dir, port);
+    let for_people = |words: &[&str]| {
+        giong(words.iter().copied())
+            .dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env("E2E_PORT", port.to_string())
+            .env_remove("LISTEN")
+            .env_remove("CARGO_TARGET_DIR")
+            .timeout(Duration::from_secs(300))
+    };
+    let out = for_people(&["dev", "--background"]).run();
+    out.expect_code(0);
+    assert!(out.stderr.contains("giong dev: building"), "{}", out.dump());
+
+    let follow = for_people(&["dev", "logs", "--follow", "--lines", "1000"]);
+    let follow = std::thread::spawn(move || follow.run());
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let _ = s.read_to_string(&mut String::new());
+    // All of the panic is in the log once the request after it is.
+    wait_for("the panic in the log", Duration::from_secs(60), || {
+        let log = dir.read(".giong/dev.log");
+        log.contains("core::panicking") && log.contains("RUST_BACKTRACE=full")
+    });
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let out = follow.join().unwrap();
+    assert!(out.stdout.contains("no user 7"), "{}", out.dump());
+    assert!(out.stdout.contains("stack backtrace ("), "{}", out.dump());
+    assert!(!out.stdout.contains("core::panicking"), "{}", out.dump());
+
+    // Whoever read these lines may be gone (`2>&1 | head -1`): the start goes
+    // on, and stdout still says where it serves.
+    let mut child = as_from_a_shell(&mut Command::new(GIONG))
+        .args(["dev", "--background"])
+        .current_dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env("E2E_PORT", port.to_string())
+        .env_remove("LISTEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}: {said}", out.status);
+    assert!(said.contains("giong dev serves on"), "{said}");
 }
 
 /// SERVICE that prints a line per request with its path, and on `/flood` 180,000 lines
