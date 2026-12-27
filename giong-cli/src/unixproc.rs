@@ -37,8 +37,40 @@ pub(crate) fn kill_group(group: u32) -> bool {
     signal(group, true, libc::SIGKILL)
 }
 
+/// Stops process `pid` (`SIGSTOP`) until [`go_on`], or until [`kill`] ends it.
+#[cfg(target_os = "linux")]
+pub(crate) fn stop(pid: u32) -> bool {
+    signal(pid, false, libc::SIGSTOP)
+}
+
+/// Has process `pid` go on after [`stop`].
+#[cfg(target_os = "linux")]
+pub(crate) fn go_on(pid: u32) -> bool {
+    signal(pid, false, libc::SIGCONT)
+}
+
+/// Whether `pid`, a child of this process, is stopped because its group, which
+/// is not the terminal's, has read there or set how it works (`SIGTTIN`,
+/// `SIGTTOU`).
+pub(crate) fn stopped_by_the_terminal(pid: u32) -> bool {
+    // SAFETY: all-zero is a valid `siginfo_t`.
+    let mut told: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // Not asked whether it ended: that is for whoever holds the `Child`.
+    let about = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: it writes to a `siginfo_t` of this frame. What it writes about a
+    // child has the status, and it leaves the zeros when there is nothing.
+    let signal = unsafe {
+        match libc::waitid(libc::P_PID, pid, &mut told, about) {
+            0 => told.si_status(),
+            _ => 0,
+        }
+    };
+    signal == libc::SIGTTIN || signal == libc::SIGTTOU
+}
+
 /// Whether process `pid` is there, if only as one that ended and that its
 /// parent has not looked at.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn is_there(pid: u32) -> bool {
     signal(pid, false, 0) || is_anothers(pid)
 }

@@ -1,7 +1,8 @@
 //! `giong cache` on real cargo builds: two projects with the same dependency
 //! (from a git repository on disk, so no network) end up with one copy of its
 //! build, and cargo sees both builds as fresh afterwards; a third project
-//! takes that build before its first one and compiles only its own crate.
+//! takes that build before its first one and compiles only its own crate. A
+//! lock that cargo keeps elsewhere is not written for it.
 
 use std::path::Path;
 use std::process::Command;
@@ -224,4 +225,83 @@ fn two_projects_share_one_build_of_their_dependency() {
         "{}",
         gc.dump()
     );
+}
+
+/// Cargo can keep the lock elsewhere (`resolver.lockfile-path`). Where it looked
+/// for one, giong found none, and had cargo write it: with every dependency at
+/// its newest version, in place of what the person had locked.
+#[test]
+fn a_lock_that_is_kept_elsewhere_keeps_its_versions() {
+    if !toolchain("a_lock_that_is_kept_elsewhere_keeps_its_versions")
+        || !new_cargo()
+        || Command::new("git").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let t = TempDir::new("cache-lock");
+    let home = t.join("cargo-home");
+    t.write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"locked-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    t.write("dep/src/lib.rs", "pub fn word() -> u8 { 1 }\n");
+    let dep = t.join("dep");
+    git(&dep, &["init", "-q"]);
+    git(&dep, &["add", "."]);
+    git(&dep, &["commit", "-q", "-m", "one"]);
+    let path = dep.display().to_string().replace('\\', "/");
+    let url = format!("file:///{}", path.trim_start_matches('/'));
+    t.write(
+        "app/Cargo.toml",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nlocked-dep = {{ git = \"{url}\" }}\n\n[workspace]\n"
+        ),
+    );
+    t.write(
+        "app/src/main.rs",
+        "fn main() { std::process::exit(locked_dep::word().into()) }\n",
+    );
+    t.write(
+        "app/.cargo/config.toml",
+        "[resolver]\nlockfile-path = \"locks/Cargo.lock\"\n",
+    );
+    let out = cargo(&home)
+        .arg("generate-lockfile")
+        .current_dir(t.join("app"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = t.read("app/locks/Cargo.lock");
+    // There is a newer one from here on.
+    t.write("dep/src/lib.rs", "pub fn word() -> u8 { 2 }\n");
+    git(&dep, &["commit", "-q", "-a", "-m", "two"]);
+    for words in [&["cache", "fill"][..], &["dev", "--once"]] {
+        let run = words
+            .iter()
+            .skip(1)
+            .fold(giong([words[0]]), |run, word| run.arg(word))
+            .arg("--json")
+            .dir(t.join("app"))
+            .env("GIONG_HOME", t.join("giong-home"))
+            .env("CARGO_HOME", &home)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .run();
+        assert_eq!(
+            t.read("app/locks/Cargo.lock"),
+            lock,
+            "{words:?}: {}",
+            run.dump()
+        );
+        assert!(!t.join("app/Cargo.lock").exists(), "{words:?}");
+        if words[0] == "dev" {
+            let text = run.dump();
+            assert!(text.contains("the service stopped with status 1"), "{text}");
+        }
+    }
 }

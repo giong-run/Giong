@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use giong_json::Value;
 
 use crate::code::Code;
-use crate::leash::{kill_family, kill_tree, leashed, leashed_apart, let_go, Priority};
+use crate::leash::{
+    kill_family, kill_tree, leashed, leashed_apart, let_go, stopped_to_ask, Priority,
+};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
 use crate::watch;
@@ -59,6 +61,9 @@ pub struct Outcome {
     scripts: BTreeSet<String>,
     /// It was ended before it was done, or is older than a save.
     pub given_up: bool,
+    /// It was ended because something in it asks at the terminal, where this
+    /// one may not ([`Terminal::Written`]). Also `given_up`.
+    pub asks: bool,
 }
 
 impl Outcome {
@@ -182,11 +187,12 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
 /// binary is started next: the outcome is given as soon as cargo says that
 /// the build is done ([`leave`]).
 ///
-/// `give_up` is asked every [`ASK_EVERY`] until then, with how many crates
-/// cargo has compiled: the first build of a project can take minutes, and
-/// cargo prints nothing to a pipe. When it says so the build ends, with every
-/// process cargo started ([`Outcome::given_up`]). With `said`, cargo is asked
-/// for its progress bar there.
+/// `give_up` is asked before cargo starts, and every [`ASK_EVERY`] until then,
+/// with how many crates cargo has compiled: the first build of a project can
+/// take minutes, and cargo prints nothing to a pipe. When it says so the build
+/// ends, with every process cargo started ([`Outcome::given_up`]). So does one
+/// that has to ask a person where it cannot ([`Outcome::asks`]). With `said`,
+/// cargo is asked for its progress bar there.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
@@ -196,17 +202,32 @@ pub fn run_for_service(
     terminal: Terminal,
     give_up: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Outcome, Failure> {
-    let start = Instant::now();
     let mut cmd = cargo();
     set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
+    watched(cmd, dir, said, terminal, give_up)
+}
+
+/// `cmd`, a cargo that works in `dir`, run as [`run_for_service`] says.
+fn watched(
+    cmd: Command,
+    dir: &Path,
+    said: Option<Said>,
+    terminal: Terminal,
+    give_up: &mut dyn FnMut(usize) -> bool,
+) -> Result<Outcome, Failure> {
+    let start = Instant::now();
+    let mut out = Outcome::default();
+    if give_up(0) {
+        out.given_up = true;
+        return Ok(out);
+    }
     let Started {
         mut child,
         end,
         with_us: _with_us,
-    } = begin(cmd, Stdio::piped, terminal).map_err(cargo_missing)?;
+    } = begin(cmd, terminal).map_err(cargo_missing)?;
     let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
-    let mut out = Outcome::default();
     let mut asked = Instant::now();
     loop {
         match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
@@ -220,7 +241,8 @@ pub fn run_for_service(
             return Ok(out);
         }
         if asked.elapsed() >= ASK_EVERY {
-            if give_up(out.compiled) {
+            out.asks = terminal == Terminal::Written && stopped_to_ask(&child);
+            if out.asks || give_up(out.compiled) {
                 end(&mut child);
                 out.over();
                 out.given_up = true;
@@ -244,9 +266,12 @@ pub fn run_for_service(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Terminal {
     /// Cargo may have to ask for something there, such as the password of a
-    /// git server.
+    /// git server. Nothing else may read there meanwhile.
     Asks,
-    /// It has nothing to ask. A build script may write there.
+    /// What it asks there it does not get: the kernel stops it, and it has to
+    /// run again as one that [`Asks`](Terminal::Asks) ([`Outcome::asks`]). A
+    /// build of the project's own code seldom has to ask. A build script may
+    /// write there.
     Written,
     /// None: `giong dev` runs in the background, or was started from none.
     /// What would ask a person says that it cannot ([`leashed_apart`]).
@@ -263,15 +288,15 @@ struct Started {
     with_us: Option<EndsWithUs>,
 }
 
-/// Starts `cmd`, a cargo, with its output going to `out`.
-fn begin(mut cmd: Command, out: fn() -> Stdio, terminal: Terminal) -> std::io::Result<Started> {
-    cmd.stdout(out()).stderr(out());
+/// Starts `cmd`, a cargo, whose output is read.
+fn begin(mut cmd: Command, terminal: Terminal) -> std::io::Result<Started> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let held = match terminal {
         Terminal::Asks => None,
         Terminal::Written => Some(leashed(cmd.get_program(), Priority::Normal)),
         Terminal::None => Some(leashed_apart(cmd.get_program())),
     };
-    let held = held.map(|held| on_a_leash(&cmd, held).stdout(out()).stderr(out()).spawn());
+    let held = held.map(|held| on_a_leash(&cmd, held).spawn());
     if let Some(Ok(child)) = held {
         return Ok(Started {
             child,
@@ -290,7 +315,7 @@ fn begin(mut cmd: Command, out: fn() -> Stdio, terminal: Terminal) -> std::io::R
 }
 
 /// `held`, which has the program of `cmd` on a leash ([`leashed`]), with all
-/// that `cmd` was given.
+/// that `cmd` was given, and its output read as that of `cmd`.
 fn on_a_leash(cmd: &Command, mut held: Command) -> Command {
     held.args(cmd.get_args());
     for (name, value) in cmd.get_envs() {
@@ -302,45 +327,34 @@ fn on_a_leash(cmd: &Command, mut held: Command) -> Command {
     if let Some(dir) = cmd.get_current_dir() {
         held.current_dir(dir);
     }
+    held.stdout(Stdio::piped()).stderr(Stdio::piped());
     held
 }
 
 /// Has cargo write the `Cargo.lock` that the workspace at `root` does not have
-/// yet, as its first build would (it may fetch the index of the registry, and
-/// the packages that are in git), and says whether it did. `give_up` ends that,
-/// as a build ([`run_for_service`]).
-pub fn write_lock(root: &Path, terminal: Terminal, give_up: &mut dyn FnMut() -> bool) -> bool {
+/// yet, as its first build would: it may fetch the index of the registry, and
+/// the packages that are in git. When it fails, that build would too, for the
+/// same reason. Run as a build is ([`run_for_service`]).
+///
+/// `cargo update --workspace` does what `cargo generate-lockfile` does where
+/// there is no lock yet. Where cargo's `resolver.lockfile-path` keeps the lock
+/// elsewhere there may be one, in which the second raises every version and the
+/// first none.
+///
+/// It is given up after [`crate::store::LOCK_TIMEOUT`], but not while it may
+/// ask: a person may take longer to answer, and the build would ask again.
+pub fn write_lock(
+    root: &Path,
+    said: Option<Said>,
+    terminal: Terminal,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Outcome, Failure> {
     let mut cmd = cargo();
-    cmd.arg("generate-lockfile").current_dir(root);
-    let Ok(Started {
-        mut child,
-        end,
-        with_us: _with_us,
-    }) = begin(cmd, Stdio::null, terminal)
-    else {
-        return false;
-    };
+    cmd.args(crate::store::WRITE_LOCK).current_dir(root);
     let began = Instant::now();
-    let mut asked = began;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let_go(&mut child);
-                return status.success();
-            }
-            Ok(None) if began.elapsed() < crate::store::LOCK_TIMEOUT => {}
-            _ => break,
-        }
-        if asked.elapsed() >= ASK_EVERY {
-            if give_up() {
-                break;
-            }
-            asked = Instant::now();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    end(&mut child);
-    false
+    let limit = (terminal != Terminal::Asks).then_some(crate::store::LOCK_TIMEOUT);
+    let mut over = |_| limit.is_some_and(|limit| began.elapsed() >= limit) || give_up();
+    watched(cmd, root, said, terminal, &mut over)
 }
 
 /// While it is held, a `SIGTERM` that ends the runner ends this cargo too
@@ -504,25 +518,66 @@ fn cargo_failed(stderr: &[String]) -> Finding {
     // says that they could not.
     let from = tail.iter().position(|l| l.starts_with("error"));
     let (before, said) = tail.split_at(from.unwrap_or(0));
-    let why = before.iter().filter(|l| is_of_git(l));
+    // Once, however often cargo tried.
+    let mut why: Vec<&String> = Vec::new();
+    for line in before.iter().filter(|l| is_of_git(l)) {
+        if !why.contains(&line) {
+            why.push(line);
+        }
+    }
+    let fix = match why.iter().any(|l| wants_a_person(l)) {
+        true => ASK_GIT_YOURSELF,
+        false => "fix what cargo reports (run the same cargo command by hand to see all of it)",
+    };
     let title = said
         .iter()
         .find(|l| l.contains("error"))
         .map_or("cargo failed", String::as_str);
     let finding = Finding::new(Code::CARGO_FAILED, Severity::Error, title)
-        .detail(why.chain(said).cloned().collect::<Vec<_>>().join("\n"))
-        .fix("fix what cargo reports (run the same cargo command by hand to see all of it)");
+        .detail(
+            why.into_iter()
+                .chain(said)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .fix(fix);
     match manifest_place(said) {
         Some((file, line, column)) => finding.at(file, line, column),
         None => finding,
     }
 }
 
-/// Whether git, or the ssh it started, said `line`.
-fn is_of_git(line: &str) -> bool {
+/// What to do when git could not fetch for want of a password or a key: what is
+/// fetched once is not asked for again.
+pub const ASK_GIT_YOURSELF: &str =
+    "run cargo fetch once in a terminal and answer git there, or give git a credential helper, or \
+     ssh a key";
+
+/// Whether `line` is git, or ssh, saying that it could not ask a person for a
+/// password, or that the server took none of what it got.
+fn wants_a_person(line: &str) -> bool {
     [
+        "fatal: could not read Username",
+        "fatal: could not read Password",
+        "fatal: Authentication failed",
+        "Host key verification failed",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line.contains(": Permission denied (")
+}
+
+/// Whether git, the ssh it started, or their server said `line`, of something
+/// other than how far it is (`remote: Counting objects:  20% (1/5)`).
+pub(crate) fn is_of_git(line: &str) -> bool {
+    if let Some(server) = line.strip_prefix("remote: ") {
+        return !(server.contains(" objects: ") || server.starts_with("Total "));
+    }
+    [
+        // GitHub over ssh: `ERROR: Repository not found.`
+        "ERROR: ",
         "fatal: ",
-        "remote: ",
         "ssh: ",
         "Host key verification failed",
     ]
@@ -1181,6 +1236,25 @@ mod tests {
         assert!(f.title.starts_with("error: failed to get `shop`"));
         assert!(f.detail.starts_with(git), "{}", f.detail);
         assert_eq!(f.detail.lines().count(), 2, "{}", f.detail);
+        assert_eq!(f.fix, ASK_GIT_YOURSELF);
+
+        // Once, however often cargo tried, and the server's own words too.
+        let ssh = "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n";
+        let f = cargo_failed(&lines(&format!("{ssh}{ssh}error: failed to get `shop`")));
+        assert_eq!(f.detail, format!("{ssh}error: failed to get `shop`"));
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+
+        // Not how far it was with another package.
+        let far = [
+            "Enumerating objects: 5, done.        ",
+            "Counting objects:  20% (1/5)        ",
+            "Compressing objects: 100% (3/3), done.        ",
+            "Total 5 (delta 0), reused 0 (delta 0), pack-reused 0        ",
+        ];
+        for line in far {
+            assert!(!is_of_git(&format!("remote: {line}")), "{line}");
+        }
+        assert!(is_of_git("remote: Invalid username or token."));
 
         // Without a line that starts with it, all of what cargo said.
         let f = cargo_failed(&lines("one\ntwo"));
@@ -1188,6 +1262,26 @@ mod tests {
             (f.title.as_str(), f.detail.as_str()),
             ("cargo failed", "one\ntwo")
         );
+    }
+
+    /// Asked to end before it began, a build starts no cargo: this one could
+    /// not even be started.
+    #[test]
+    fn a_build_that_is_over_before_it_begins_starts_no_cargo() {
+        let nowhere = Path::new("/nonexistent/giong");
+        let built = run_for_service(
+            nowhere,
+            "build",
+            &[],
+            &[],
+            None,
+            Terminal::None,
+            &mut |_| true,
+        );
+        assert!(built.unwrap().given_up);
+        let written = write_lock(nowhere, None, Terminal::None, &mut || true);
+        assert!(written.unwrap().given_up);
+        assert!(write_lock(nowhere, None, Terminal::None, &mut || false).is_err());
     }
 
     /// `giong dev` says how far a first build is by this count.

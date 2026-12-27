@@ -560,6 +560,9 @@ struct Dev {
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
+    /// Cargo keeps no `Cargo.lock` at the root of the workspace
+    /// (`resolver.lockfile-path`): it is not asked for one again.
+    lock_elsewhere: bool,
     /// `--warm`: the builds of giong check and giong test, run ahead
     /// (src/cmd/warm.rs). Not with `--once`, which watches nothing.
     warm: Option<warm::Warm>,
@@ -591,7 +594,8 @@ struct Dev {
 enum Built {
     Yes,
     Failed,
-    /// Files were saved while it ran: what it made is older than they are.
+    /// Files were saved while it ran: what it made is older than they are. Or
+    /// `giong dev stop` or the key `q` ended it, or came before it.
     GivenUp,
 }
 
@@ -868,6 +872,7 @@ impl Dev {
             store_pass: None,
             cargo_leaving: None,
             filled_for: None,
+            lock_elsewhere: false,
             warm: (args.has("warm") && !args.has("once"))
                 .then(|| warm::Warm::new(&project.root, project.settings_here())),
             missing_since: None,
@@ -2141,23 +2146,6 @@ impl Dev {
             .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
-        let terminal = match (self.background || !has_terminal(), may) {
-            (true, _) => Terminal::None,
-            (false, true) => Terminal::Written,
-            // A build of the dependencies may have to fetch them, and cargo
-            // then asks for a password at the terminal, where nothing else may
-            // read.
-            (false, false) => Terminal::Asks,
-        };
-        self.keys_pause(!may);
-        self.fill_from_store(terminal);
-        // Asked to stop meanwhile: no cargo starts for it, whose git a stop so
-        // soon after can miss (`leash::kill_family`).
-        let stop = state::dir(&self.project.root).join(STOP_FILE);
-        if self.quits() || state::asked(&stop) {
-            self.keys_pause(false);
-            return Built::GivenUp;
-        }
         self.say("build", "building".into(), json!({}));
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -2189,44 +2177,80 @@ impl Dev {
                 }
             }
         }
-        let root = &self.project.root;
+        let root = self.project.root.clone();
         let env = if self.release {
             None
         } else {
-            build::incremental_in_ci(root, build::FOR_DEV)
+            build::incremental_in_ci(&root, build::FOR_DEV)
         };
         let env = env.as_slice();
         let progress = Progress::start(&self.screen);
-        let said = progress.as_ref().map(Progress::listener);
-        let keys = self.keys.as_ref();
-        // `giong dev stop` ends any build, a save only one of the project's own
-        // code. So does the key `q`: no key is read during the others.
+        let said = || progress.as_ref().map(Progress::listener);
+        let mut terminal = match (self.background || !has_terminal(), may) {
+            (true, _) => Terminal::None,
+            (false, true) => Terminal::Written,
+            // A build of the dependencies may have to fetch them, and cargo
+            // then asks for a password at the terminal, where nothing else may
+            // read.
+            (false, false) => Terminal::Asks,
+        };
+        let mut may = may;
         let mut watcher = watcher;
         let began = Instant::now();
         let mut told = 0;
-        // The progress line says as much already.
-        let quiet = may || said.is_some();
-        let mut give_up = |compiled: usize| {
-            self.write_state_if_asked();
-            // Also when the build goes on: a save that is taken back before
-            // it ends is one that it may have read.
-            let saved = watcher.as_deref_mut().is_some_and(|w| w.saved_since(false));
-            if !quiet {
-                if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
-                    self.say("building", message, json!({"compiled": compiled}));
+        let mut ran = loop {
+            self.keys_pause(terminal == Terminal::Asks);
+            let no_lock = self.fill_from_store(said(), terminal);
+            // `giong dev stop` ends any build, a save only one of the project's
+            // own code. So does the key `q`: no key is read during the others.
+            let stop = state::dir(&self.project.root).join(STOP_FILE);
+            let keys = self.keys.as_ref();
+            // The progress line says as much already.
+            let quiet = may || progress.is_some();
+            let mut give_up = |compiled: usize| {
+                self.write_state_if_asked();
+                // Also when the build goes on: a save that is taken back before
+                // it ends is one that it may have read.
+                let saved = watcher.as_deref_mut().is_some_and(|w| w.saved_since(false));
+                if !quiet {
+                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                        self.say("building", message, json!({"compiled": compiled}));
+                    }
                 }
+                (may && saved) || keys.is_some_and(Keys::quit) || state::asked(&stop)
+            };
+            let ran = match no_lock {
+                Some(outcome) => Ok(outcome),
+                None => build::run_for_service(
+                    &root,
+                    "build",
+                    &cargo_args,
+                    env,
+                    said(),
+                    terminal,
+                    &mut give_up,
+                ),
+            };
+            match ran {
+                // Such as git, for a dependency that was fetched before and is
+                // gone, or that a save has just named.
+                Ok(o) if o.asks => {
+                    if let Some(until) = o.scripts_until {
+                        self.own.scripts_ran(self.build_began, until, true);
+                    }
+                    self.screen.over_a_question();
+                    self.say(
+                        "note",
+                        "the build asks for something at the terminal: again, so that it can be \
+                         answered"
+                            .into(),
+                        json!({}),
+                    );
+                    (terminal, may) = (Terminal::Asks, false);
+                }
+                ran => break ran,
             }
-            (may && saved) || keys.is_some_and(Keys::quit) || state::asked(&stop)
         };
-        let mut ran = build::run_for_service(
-            root,
-            "build",
-            &cargo_args,
-            env,
-            said,
-            terminal,
-            &mut give_up,
-        );
         self.keys_pause(false);
         // The last writes of its scripts too, before what the files held is
         // forgotten ([`Watcher::build_over`]).
@@ -3534,36 +3558,49 @@ impl Dev {
     /// takes the dependency builds another project already made, so cargo
     /// compiles only what is left (src/store.rs, `fill`). Release builds
     /// are always cargo's own.
-    fn fill_from_store(&mut self, terminal: Terminal) {
+    ///
+    /// Gives what became of cargo when it could not write the `Cargo.lock` for
+    /// that: the build, which would write it too, would fail for the same
+    /// reason, was asked to end, or has to ask at the terminal.
+    fn fill_from_store(
+        &mut self,
+        said: Option<build::Said>,
+        terminal: Terminal,
+    ) -> Option<build::Outcome> {
         if self.release || self.store_unwanted() {
-            return;
+            return None;
         }
         let workspace = self.project.workspace_root();
         let lock = fs::read(workspace.join("Cargo.lock")).ok();
-        if lock.is_some() && lock == self.filled_for {
-            return;
+        if lock.is_none() && self.lock_elsewhere || lock.is_some() && lock == self.filled_for {
+            return None;
         }
-        let Ok(store) = store::Store::open() else {
-            return;
-        };
+        let store = store::Store::open().ok()?;
         let started = Instant::now();
         if lock.is_none() {
             let stop = state::dir(&self.project.root).join(STOP_FILE);
+            let stops = || self.quits() || state::asked(&stop);
             let mut give_up = || {
                 self.write_state_if_asked();
-                self.quits() || state::asked(&stop)
+                stops()
             };
-            // The build writes it, or says why it cannot be written.
-            if !build::write_lock(&workspace, terminal, &mut give_up) {
-                return;
+            let written = build::write_lock(&workspace, said, terminal, &mut give_up).ok()?;
+            if !written.ok {
+                // Not when it took too long: the build tries as well.
+                let gone = written.given_up && !written.asks && !stops();
+                return (!gone).then_some(written);
+            }
+            if !workspace.join("Cargo.lock").is_file() {
+                self.lock_elsewhere = true;
+                return None;
             }
         }
         let never = AtomicBool::new(false);
         let filled = store::fill_project(&store, &self.project.build_dir, &workspace, &never);
         self.filled_for = fs::read(workspace.join("Cargo.lock")).ok();
-        let Ok(filled) = filled else { return };
+        let filled = filled.ok()?;
         if filled.units == 0 {
-            return;
+            return None;
         }
         let from = sources(&filled.from);
         self.say(
@@ -3581,6 +3618,7 @@ impl Dev {
                 "from": filled.from.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             }),
         );
+        None
     }
 
     /// Shares the dependency builds of the build that now serves with the

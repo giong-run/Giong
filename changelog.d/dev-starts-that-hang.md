@@ -8,7 +8,13 @@
   ends cargo and what it started too. They went on, and a build script that did not come to an end
   kept cargo's lock, so that the next `giong dev` waited without end.
 - **giong-cli**: what `giong dev --background` builds no longer waits for good for a password that
-  git asks for where nobody can answer: git says that it cannot ask, and the build fails with that.
+  git asks for where nobody can answer: git says that it cannot ask, and the build fails with that
+  and what to do. What `--warm` builds ahead waited too, with cargo's locks, and ends there now.
+- **giong-cli**: what git and ssh say of a fetch that fails (`Authentication failed`,
+  `Repository not found`) is shown, before git asks again and with the error of cargo.
+- **giong-cli**: `giong dev` and `giong cache fill` no longer raise every dependency to its newest
+  version in a project whose lock cargo keeps elsewhere (`resolver.lockfile-path`): they found no
+  `Cargo.lock` at the root, and had cargo write one.
 - **giong-cli**: a mistake in a macro that makes tens of thousands of compiler errors no longer
   keeps `giong check` and `giong dev` busy: 150,000 errors were read in 39 s and are in 2.3.
 - **giong-cli**: `giong dev` started right after Ctrl-C was at times refused its port

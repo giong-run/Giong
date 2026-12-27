@@ -979,9 +979,10 @@ fn a_lock_written_in_the_background_finds_no_terminal_to_ask_at() {
     p.with_its_git(&mut cmd);
     let mut t = Terminal::start(cmd);
     t.wait("fatal: could not read Username");
+    t.wait("run cargo fetch once in a terminal");
     t.wait("ended: ");
-    // Once for the lock, and once in the build that then had none.
-    assert_eq!(p.gate.read("asked").lines().count(), 2);
+    // Nothing is built then, which would only fetch again.
+    assert_eq!(p.gate.read("asked").lines().count(), 1);
 }
 
 /// In the foreground git may ask then, and `giong dev stop` ends that at once,
@@ -1043,6 +1044,120 @@ fn main() {
     p.dir.write("what", "two");
     t.wait("the script makes two\n");
     t.wait("ready");
+}
+
+/// A build script that asks a person asks after a save too. The build then runs
+/// where it may only write, so the kernel stops it: it is built again where it
+/// is answered, and the keys leave the answer to it.
+#[test]
+fn a_question_after_a_save_is_answered_too() {
+    if !toolchain("a_question_after_a_save_is_answered_too") {
+        return;
+    }
+    let p = Project::new("term-script-asks");
+    p.dir.write(
+        "build.rs",
+        r#"use std::io::{BufRead, Write};
+fn main() {
+    println!("cargo:rerun-if-changed=what");
+    let what = std::fs::read_to_string("what").unwrap();
+    let tty = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
+    write!(tty(), "Which {what}? ").unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(tty()).read_line(&mut answer).unwrap();
+    writeln!(tty(), "the script got {}", answer.trim()).unwrap();
+}
+"#,
+    );
+    p.dir.write("what", "tree");
+    let mut t = Terminal::start(p.command(GIONG, &["dev"]));
+    t.wait("Which tree? ");
+    t.types("oak\n");
+    t.wait("the script got oak\n");
+    t.wait(HINT);
+    p.dir.write("what", "bird");
+    t.wait("so that it can be answered\n");
+    t.wait("Which bird? ");
+    t.types("owl\n");
+    let asked = t.wait("the script got owl\n");
+    assert!(!asked.contains("no key"), "{asked:?}");
+    t.wait("ready");
+    // The keys are read again.
+    t.types("q\n");
+    t.wait("stopping");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// Nobody is asked anything for what `--warm` builds ahead: a build that has to
+/// ask ends there. It waited for good, with the locks that the person's own
+/// cargo needs.
+#[test]
+fn what_is_built_ahead_does_not_wait_for_an_answer() {
+    if !toolchain("what_is_built_ahead_does_not_wait_for_an_answer") {
+        return;
+    }
+    let p = Project::new("term-warm-asks");
+    let manifest = p.dir.read("Cargo.toml");
+    p.dir.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[dev-dependencies]\nasks = {{ path = \"asks\" }}\n"),
+    );
+    p.dir.write(
+        "asks/Cargo.toml",
+        "[package]\nname = \"asks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    p.dir.write("asks/src/lib.rs", "");
+    p.dir.write(
+        "asks/build.rs",
+        r#"use std::io::Read;
+fn main() {
+    let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
+    std::fs::write(gate.join("asks"), std::process::id().to_string()).unwrap();
+    let _ = std::fs::File::open("/dev/tty").unwrap().read(&mut [0]);
+}
+"#,
+    );
+    let mut t = Terminal::start(p.command(GIONG, &["dev", "--warm"]));
+    t.wait(HINT);
+    wait_for("the end of what asks", Duration::from_secs(120), || {
+        p.gate.join("asks").exists() && p.state()["warm"]["state"] == "failed"
+    });
+    assert!(!alive(p.gate.read("asks").parse().unwrap()));
+    t.types("q\n");
+    assert_eq!(t.ends(), Some(0));
+}
+
+/// Why git asks once more is on the screen before it does.
+#[test]
+fn what_git_says_between_two_questions_is_shown() {
+    if !toolchain("what_git_says_between_two_questions_is_shown") {
+        return;
+    }
+    let p = Project::with_a_git_that_asks(
+        "term-git-says",
+        "printf 'Password for e2e: ' >/dev/tty\n\
+         read -r answer </dev/tty\n\
+         echo \"$answer\" >>\"$E2E_GATE/answers\"\n\
+         echo \"fatal: Authentication failed for e2e\" >&2\n\
+         exit 128;;",
+    );
+    let mut cmd = p.command(GIONG, &["dev"]);
+    p.with_its_git(&mut cmd);
+    cmd.env("CARGO_NET_RETRY", "1");
+    let mut t = Terminal::start(cmd);
+    let first = t.wait("Password for e2e: ");
+    let updates = format!("updating git repository `{SECRET}`");
+    assert!(first.contains(&updates), "{first:?}");
+    t.types("one\n");
+    let why = t.wait("Password for e2e: ");
+    assert!(
+        why.contains("fatal: Authentication failed for e2e"),
+        "{why:?}"
+    );
+    t.types("two\n");
+    t.wait("run cargo fetch once in a terminal");
+    // As often as cargo tries, and not again for a build.
+    assert_eq!(p.gate.read("answers"), "one\ntwo\n");
 }
 
 /// Started with `&`, giong dev draws no progress: the line it would draw on is
