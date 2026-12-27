@@ -49,6 +49,7 @@ use engine::{Dir, Engine, Sid};
 mod common;
 mod config;
 mod crypto;
+mod depth;
 #[cfg(feature = "unstable-native-quic")]
 mod drive;
 mod engine;

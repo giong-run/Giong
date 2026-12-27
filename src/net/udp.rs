@@ -1403,6 +1403,15 @@ impl UdpSocket {
         self.sock.send_buffer_size()
     }
 
+    /// What the send buffer holds that the interface has not sent, in bytes
+    /// as [`send_buffer_size`](Self::send_buffer_size) counts them. On Linux
+    /// and Android. For giong-quic, and outside the semver promise.
+    #[cfg(feature = "unstable-udp-offload")]
+    #[doc(hidden)]
+    pub fn send_queued(&self) -> io::Result<usize> {
+        self.sock.send_queued()
+    }
+
     #[cfg(feature = "unstable-udp-offload")]
     fn before_recv(&self, what: &str) -> io::Result<()> {
         if runtime::with_worker(|w| self.recv.is_active(w)) {

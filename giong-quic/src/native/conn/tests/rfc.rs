@@ -1029,6 +1029,97 @@ fn a_probe_timeout_probes_the_next_space_too() {
     assert_eq!(p.server.accept_stream(), Some(id), "the request came too");
 }
 
+/// The client's Finished is lost and a 1-RTT packet behind it is not: the
+/// server, that may have nothing in flight, says so at once, and the client
+/// sends it again a round trip later, not after its probe timeout. What the
+/// server cannot read draws no more than that.
+#[test]
+fn a_lost_finished_is_asked_for_at_once() {
+    let half = Duration::from_millis(15);
+    // The client's ACK of the server's flight comes not at all, before the
+    // 1-RTT packet, or after it, when the server has asked in vain.
+    for (acked_before, acked_after) in [(false, false), (true, false), (false, true)] {
+        let mut p = pair(Config::default());
+        while let Some(mut d) = next(&mut p.server, p.now) {
+            p.client.handle(p.now + half, &mut d);
+        }
+        p.now += half;
+        let mut lost = Vec::new();
+        while let Some(d) = next(&mut p.client, p.now) {
+            lost.push(kinds(&d));
+        }
+        assert!(lost.concat().contains(&Kind::Handshake), "{lost:?}");
+        let id = p.client.open(Dir::Uni).unwrap();
+        p.client.write(id, Bytes::from_static(b"x"));
+        let mut early = next(&mut p.client, p.now).unwrap();
+        assert_eq!(kinds(&early), [Kind::Short]);
+        p.client.spaces[1].ack_again();
+        let mut ack = next(&mut p.client, p.now).unwrap();
+        assert_eq!(kinds(&ack), [Kind::Handshake]);
+        let timeout = p.client.loss_timer().unwrap().0;
+
+        p.now += half;
+        if acked_before {
+            p.server.handle(p.now, &mut ack);
+        }
+        // Two that come together are one sign.
+        p.server.handle(p.now, &mut early.clone());
+        p.server.handle(p.now, &mut early.clone());
+        if acked_after {
+            assert_eq!(
+                kinds(&next(&mut p.server, p.now).unwrap()),
+                [Kind::Handshake]
+            );
+            p.server.handle(p.now, &mut ack);
+        }
+        let mut asked = Vec::new();
+        for _ in 0..10 {
+            while let Some(d) = next(&mut p.server, p.now) {
+                assert_eq!(kinds(&d), [Kind::Handshake]);
+                asked.push(d);
+            }
+            if !acked_after {
+                p.server.handle(p.now, &mut early);
+            }
+        }
+        let most = usize::from(HANDSHAKE_SPEEDUPS) - usize::from(acked_after);
+        assert_eq!(asked.len(), most);
+
+        p.now += half;
+        p.client.handle(p.now, &mut asked[0]);
+        while let Some(mut d) = next(&mut p.client, p.now) {
+            p.server.handle(p.now + half, &mut d);
+        }
+        assert!(p.server.is_established());
+        assert!(p.now < timeout);
+    }
+}
+
+/// So does the server's probe timeout, when it has asked in vain.
+#[test]
+fn a_probe_timeout_of_a_server_acknowledges_what_came() {
+    let mut p = pair(Config::default());
+    while let Some(mut d) = next(&mut p.server, p.now) {
+        p.client.handle(p.now, &mut d);
+    }
+    while next(&mut p.client, p.now).is_some() {}
+    let id = p.client.open(Dir::Uni).unwrap();
+    p.client.write(id, Bytes::from_static(b"x"));
+    let mut early = next(&mut p.client, p.now).unwrap();
+    p.client.spaces[1].ack_again();
+    p.server
+        .handle(p.now, &mut next(&mut p.client, p.now).unwrap());
+    p.server.handle(p.now, &mut early);
+    while next(&mut p.server, p.now).is_some() {}
+    p.now = p.server.loss_timer().unwrap().0;
+    p.server.on_timeout(p.now);
+    let mut d = next(&mut p.server, p.now).unwrap();
+    assert_eq!(kinds(&d), [Kind::Handshake]);
+    let acked = p.client.spaces[1].largest_acked();
+    p.client.handle(p.now, &mut d);
+    assert!(p.client.spaces[1].largest_acked() > acked);
+}
+
 /// The same for a client with early data in flight behind its ClientHello.
 #[test]
 fn a_probe_timeout_of_a_client_brings_its_early_data() {
