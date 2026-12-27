@@ -915,8 +915,8 @@ while not os.path.exists("stop"):
             old.execute("select count(*) from t").fetchall()
     except sqlite3.Error:
         pass
+    c = old if n % 2 else None
     try:
-        c = old if n % 2 else None
         if not c:
             c = sqlite3.connect("data/app.db", timeout=5, isolation_level=None)
             c.execute("pragma journal_mode=" + mode)
@@ -928,7 +928,11 @@ while not os.path.exists("stop"):
         elif c is not old:
             c.close()
     except sqlite3.Error:
-        pass
+        # A write that a reset came between. Python closes a connection that
+        # is only dropped much later, if at all, and on Windows no reset goes
+        # through as long as it is open.
+        if c and c is not old:
+            c.close()
     # So that there are moments when nobody has it open.
     time.sleep(random.random() * pause)
 "#;
@@ -1288,91 +1292,4 @@ fn a_failed_up_leaves_no_volume_and_can_be_retried() {
     let message = r["error"]["message"].as_str().unwrap_or_default();
     assert!(!message.contains("no longer known"), "{r}");
     assert!(message.contains("429"), "{r}");
-}
-
-const MEASURED: &str = r#"
-import collections, os, random, sqlite3, sys, time
-name, mode, pause, closing = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4] == "true"
-n, errors, holds, gaps, steps = 0, collections.Counter(), [], [], collections.defaultdict(list)
-closed = time.time()
-c = None
-while not os.path.exists("stop"):
-    n += 1
-    at = "connect"
-    try:
-        c = None
-        began = time.time()
-        gaps.append(began - closed)
-        c = sqlite3.connect("data/app.db", timeout=5, isolation_level=None)
-        for at, sql in [("mode", "pragma journal_mode=" + mode), ("create", "create table if not exists t(k text primary key)"), ("insert", None)]:
-            t = time.time()
-            if sql: c.execute(sql)
-            else: c.execute("insert into t values(?)", (f"{name}-{n}",))
-            steps[at].append(time.time() - t)
-        at = "close"
-        t = time.time()
-        c.close()
-        steps[at].append(time.time() - t)
-        closed = time.time()
-        holds.append(closed - began)
-    except sqlite3.Error as e:
-        errors[f"{at}: {e}"] += 1
-        steps["failed " + at].append(time.time() - began)
-        if closing and c:
-            c.close()
-            closed = time.time()
-        elif not c:
-            closed = time.time()
-        else:
-            closed = None
-    slept = time.time()
-    time.sleep(random.random() * pause)
-    if closed is None:
-        closed = time.time()
-def q(v):
-    v = sorted(v)
-    return "-" if not v else f"n={len(v)} p10={v[len(v)//10]*1000:.0f} p50={v[len(v)//2]*1000:.0f} p90={v[len(v)*9//10]*1000:.0f} max={v[-1]*1000:.0f} ms"
-print(f"  writer {name}: {n} turns, held {q(holds)}; gaps {q(gaps)}", *[f"    {k}: {q(v)}" for k, v in steps.items()], *[f"    ERR {v} x {k}" for k, v in errors.items()], sep="\n", file=sys.stderr, flush=True)
-"#;
-
-#[test]
-fn measured_reset_under_load() {
-    let Some(python) = python() else { return };
-    for (mode, writers, pause, closing) in [
-        ("wal", 3, "0.5", "false"),
-        ("wal", 3, "0.5", "true"),
-        ("delete", 3, "0.5", "false"),
-        ("delete", 3, "0.5", "true"),
-        ("wal", 1, "0.5", "true"),
-        ("wal", 1, "0.05", "true"),
-        ("wal", 2, "0.05", "true"),
-        ("delete", 1, "0.05", "true"),
-    ] {
-        eprintln!("== {mode} writers {writers} pause {pause} closing {closing}");
-        let p = sqlite_project(&format!("m{mode}{writers}{pause}{closing}"));
-        let children: Vec<_> = (0..writers)
-            .map(|name| {
-                Command::new(python)
-                    .args(["-c", MEASURED, &name.to_string(), mode, pause, closing])
-                    .current_dir(&p.dir)
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        let (mut moved, mut runs, since) = (0, Vec::new(), Instant::now());
-        while since.elapsed() < Duration::from_secs(45) {
-            let t = Instant::now();
-            let (_, v) = p.giong_with_path(&["db", "reset", "--yes"], Some("".as_ref()));
-            let took = t.elapsed().as_millis();
-            let went = v["data"]["moved"].is_object();
-            moved += usize::from(went);
-            runs.push(format!("{took}{}", if went { "+" } else if v["error"]["code"].is_null() { "0" } else { "-" }));
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        p.write("stop", "");
-        for mut w in children {
-            w.wait().unwrap();
-        }
-        eprintln!("  moved {moved} of {}: {}", runs.len(), runs.join(" "));
-    }
 }
