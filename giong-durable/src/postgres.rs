@@ -46,7 +46,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use giong_postgres::types::{Encoded, Format};
-use giong_postgres::{Client, ErrorKind, FromSql, Pool, Row, ToSql, Transaction, Type};
+use giong_postgres::{
+    Client, ErrorKind, FromSql, Pool, PooledClient, Row, ToSql, Transaction, Type,
+};
 
 use crate::engine::news_id;
 use crate::group::{Backend, GroupCommit};
@@ -82,7 +84,7 @@ struct Tables {
     steps: String,
     inbox: String,
     workers: String,
-    write: [OnceCell<String>; 16],
+    write: [OnceCell<String>; 32],
     write_one: [OnceCell<String>; 4],
     send: [OnceCell<String>; 2],
     is_there: OnceCell<String>,
@@ -139,9 +141,11 @@ struct Writer {
 
 /// A write that joins the worker turn's statement.
 enum Item {
+    /// A start; with an outcome, that of a workflow which ended at once.
     Start {
         start: Start,
         owner: i64,
+        outcome: Option<Vec<u8>>,
     },
     Step {
         start: Start,
@@ -588,9 +592,50 @@ impl PgJournal {
         known(&self.tables)
     }
 
-    async fn query(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
-        let rows = apart(self.pool().query(sql, params)).await;
-        rows.map_err(Error::journal)
+    /// The rows of `select`, from a server that takes writes.
+    ///
+    /// During a failover the database's name may lead to a standby for a
+    /// while, and the pool keeps what it connected to then. What a standby
+    /// says is no word on a workflow or a message: it may be behind. So
+    /// each question has a write in it, for which the standby refuses it:
+    /// not every server says by itself that it is one.
+    async fn ask(
+        &self,
+        select: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<Vec<Row>, giong_postgres::Error> {
+        let sql = format!("WITH on_primary AS ({}) {select}", self.touch());
+        apart(self.pool().query(&sql, params)).await
+    }
+
+    /// [`ask`](Self::ask), where whatever fails is the journal's error.
+    async fn query(&self, select: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
+        self.ask(select, params).await.map_err(Error::journal)
+    }
+
+    /// A write that changes nothing. A standby refuses it, and the pool then
+    /// closes the connection.
+    fn touch(&self) -> String {
+        let Tables { workers, .. } = self.tables();
+        format!("UPDATE {workers} SET until = until WHERE false")
+    }
+
+    /// Whether the database answers now and takes writes.
+    async fn takes_writes(&self) -> bool {
+        let sql = self.touch();
+        apart(self.pool().batch_execute(&sql)).await.is_ok()
+    }
+
+    /// A connection for a step, to a server that does not say that it is a
+    /// standby (from PostgreSQL 14 on they do): one refuses the step's
+    /// statements for reasons of its own, and may be behind.
+    async fn primary(&self) -> Result<PooledClient, giong_postgres::Error> {
+        let client = self.pool().get().await?;
+        if client.parameter("in_hot_standby").as_deref() == Some("on") {
+            // Unless it was promoted meanwhile.
+            client.batch_execute(&self.touch()).await?;
+        }
+        Ok(client)
     }
 }
 
@@ -811,9 +856,26 @@ impl Backend for Writer {
         // comes back is its row and nobody else's.
         order.dedup_by_key(|i| batch[*i].place());
         let chunks = chunks(order, |i| batch[i].len());
-        let written = together(async || self.store(batch, &chunks).await).await?;
+        let written = together(async || {
+            // The places of records are free, unless two executions of a
+            // workflow met or an answer was lost. Then the statement fails,
+            // and is made again in the form that passes over what is there,
+            // which costs nearly twice as much.
+            match self.store(batch, &chunks, RECORDS_ARE_NEW).await {
+                Err(e) if e.server_code() == Some("23505") => {
+                    self.store(batch, &chunks, SOME_ARE_THERE).await
+                }
+                result => result,
+            }
+        });
+        let written = written.await?;
         for (item, written) in batch.iter().zip(&written) {
-            if let (Item::Finish { start, .. }, true) = (item, written) {
+            let ended = match item {
+                Item::Finish { start, .. } => Some(start),
+                Item::Start { start, outcome, .. } => outcome.as_ref().map(|_| start),
+                Item::Step { .. } => None,
+            };
+            if let (Some(start), true) = (ended, written) {
                 self.finished(&start.key);
             }
         }
@@ -823,21 +885,23 @@ impl Backend for Writer {
 
 impl Writer {
     /// Writes the items of `batch`; says for each whether it was written.
+    /// `records` is [`RECORDS_ARE_NEW`] or [`SOME_ARE_THERE`].
     async fn store(
         &self,
         batch: &[Item],
         chunks: &[Vec<usize>],
+        records: usize,
     ) -> Result<Vec<bool>, giong_postgres::Error> {
         let tables = known(&self.tables);
         let mut written = vec![false; batch.len()];
         if let [chunk] = chunks {
             // One statement in a transaction of its own: one round trip.
-            write(&self.pool, tables, batch, chunk, &mut written).await?;
+            write(&self.pool, tables, batch, chunk, records, &mut written).await?;
         } else {
             let mut c = self.pool.get().await?;
             let tx = c.transaction().await?;
             for chunk in chunks {
-                write(&*tx, tables, batch, chunk, &mut written).await?;
+                write(&*tx, tables, batch, chunk, records, &mut written).await?;
             }
             tx.commit().await?;
         }
@@ -845,20 +909,28 @@ impl Writer {
     }
 }
 
+/// What an item writes to: no two items of one place are both written.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Target<'a> {
+    Workflow(&'a str),
+    Record(u128, u32),
+}
+
 impl Item {
-    /// What it writes to: no two items of one place are both written.
-    fn place(&self) -> (u8, &str, u128, u32) {
+    fn place(&self) -> Target<'_> {
         match self {
-            Item::Start { start, .. } => (0, &start.key, 0, 0),
+            Item::Start { start, .. } => Target::Workflow(&start.key),
             Item::Step { start, record } | Item::Finish { start, record, .. } => {
-                (1, "", start.run, record.seq)
+                Target::Record(start.run, record.seq)
             }
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            Item::Start { start, .. } => start.input.len(),
+            Item::Start { start, outcome, .. } => {
+                start.input.len() + outcome.as_ref().map_or(0, Vec::len)
+            }
             Item::Step { record, .. } | Item::Finish { record, .. } => {
                 record.name.len() + record.data.len()
             }
@@ -911,12 +983,18 @@ const RECORDS: usize = 2;
 const FINISHES: usize = 4;
 /// Messages that some of the records received.
 const TAKES: usize = 8;
+/// Beside the parts of a statement: it fails (23505) if a record's place is
+/// taken,
+const RECORDS_ARE_NEW: usize = 0;
+/// or passes over the records whose place is taken.
+const SOME_ARE_THERE: usize = 16;
 
 impl Tables {
     /// The statement that writes the `parts` of a batch (a sum of [`STARTS`],
     /// [`RECORDS`], [`FINISHES`] and [`TAKES`]) and returns the part, run and
-    /// place of each row it wrote. Made once each, so that the prepared
-    /// statements are reused.
+    /// place of each row it wrote; of the records only if the sum has
+    /// [`SOME_ARE_THERE`], since otherwise it writes them all or fails. Made
+    /// once each, so that the prepared statements are reused.
     fn write(&self, parts: usize) -> &str {
         let Tables {
             workflows,
@@ -932,11 +1010,17 @@ impl Tables {
             };
             let mut with = Vec::new();
             let mut select = Vec::new();
+            let mut alone = None;
+            let some_are_there = parts & SOME_ARE_THERE != 0;
             if parts & STARTS != 0 {
                 with.push(format!(
-                    "s AS (INSERT INTO {workflows} (key, run, owner, input)
-                     SELECT * FROM unnest(${}::text[], ${}::uuid[], ${}::bigint[], ${}::bytea[])
+                    "s AS (INSERT INTO {workflows} (key, run, owner, input, finished, outcome)
+                     SELECT key, run, owner, input,
+                            CASE WHEN outcome IS NOT NULL THEN {NOW} END, outcome
+                     FROM unnest(${}::text[], ${}::uuid[], ${}::bigint[], ${}::bytea[], ${}::bytea[])
+                          AS v (key, run, owner, input, outcome)
                      ON CONFLICT DO NOTHING RETURNING run)",
+                    p(),
                     p(),
                     p(),
                     p(),
@@ -945,16 +1029,31 @@ impl Tables {
                 select.push(format!("SELECT {STARTS} AS part, run, 0 AS seq FROM s"));
             }
             if parts & RECORDS != 0 {
-                with.push(format!(
-                    "r AS (INSERT INTO {steps} (run, seq, name, data)
-                     SELECT * FROM unnest({}, {}, {}, {})
-                     ON CONFLICT DO NOTHING RETURNING run, seq)",
+                // `ON CONFLICT` looks for each record before it writes it, and
+                // writes each to the log twice; and `unnest` of them all in
+                // `FROM` keeps the values of each array in a store of its own
+                // before the first row comes.
+                let on_conflict = match some_are_there {
+                    true => "ON CONFLICT DO NOTHING RETURNING run, seq",
+                    false => "",
+                };
+                let insert = format!(
+                    "INSERT INTO {steps} (run, seq, name, data)
+                     SELECT unnest({}), unnest({}), unnest({}), unnest({}) {on_conflict}",
                     unseen(p(), "uuid"),
                     unseen(p(), "int"),
                     unseen(p(), "text"),
                     unseen(p(), "bytea")
-                ));
-                select.push(format!("SELECT {RECORDS} AS part, run, seq FROM r"));
+                );
+                if some_are_there {
+                    select.push(format!("SELECT {RECORDS} AS part, run, seq FROM r"));
+                } else if parts & (STARTS | FINISHES) == 0 {
+                    // Nothing else has rows to return.
+                    alone = Some(insert.clone());
+                }
+                if alone.is_none() {
+                    with.push(format!("r AS ({insert})"));
+                }
             }
             if parts & FINISHES != 0 {
                 // Each workflow is looked up by itself, and updated where it was
@@ -989,7 +1088,10 @@ impl Tables {
                 // A message goes with the record that has it: another execution
                 // may have recorded something else at that place, and the
                 // message is still to be received then.
-                //
+                let recorded = match some_are_there {
+                    true => "WHERE EXISTS (SELECT 1 FROM r WHERE r.run = v.run AND r.seq = v.seq)",
+                    false => "",
+                };
                 // As one condition, `run` and `once` fit no index, and that of
                 // `id` is left: the one of the messages with a `once` has all
                 // that the workflow got.
@@ -1002,7 +1104,7 @@ impl Tables {
                     "v AS MATERIALIZED (
                          SELECT v.run, v.id
                          FROM unnest({runs}, {seqs}, {ids}) AS v (run, seq, id)
-                         WHERE EXISTS (SELECT 1 FROM r WHERE r.run = v.run AND r.seq = v.seq)
+                         {recorded}
                      ), d AS (
                          DELETE FROM {inbox} WHERE ctid = ANY(ARRAY(SELECT (
                              SELECT b.ctid FROM {inbox} b
@@ -1016,13 +1118,18 @@ impl Tables {
                      )"
                 ));
             }
-            format!("WITH {} {}", with.join(", "), select.join(" UNION ALL "))
+            let main = alone.unwrap_or_else(|| select.join(" UNION ALL "));
+            if with.is_empty() {
+                return main;
+            }
+            format!("WITH {} {main}", with.join(", "))
         })
     }
 
     /// The statement that writes one item alone, one with `part` of
-    /// [`STARTS`] to [`TAKES`]: a row or none. A batch of one is common, and
-    /// costs the server half as much this way.
+    /// [`STARTS`] to [`TAKES`]: a row or none, or an error for a record whose
+    /// place is taken. A batch of one is common, and costs the server half as
+    /// much this way.
     fn write_one(&self, part: usize) -> &str {
         let Tables {
             workflows,
@@ -1032,26 +1139,21 @@ impl Tables {
         } = self;
         self.write_one[part.ilog2() as usize].get_or_init(|| match part {
             STARTS => format!(
-                "INSERT INTO {workflows} (key, run, owner, input) VALUES ($1, $2, $3, $4)
+                "INSERT INTO {workflows} (key, run, owner, input, finished, outcome)
+                 VALUES ($1, $2, $3, $4, CASE WHEN $5::bytea IS NOT NULL THEN {NOW} END, $5)
                  ON CONFLICT DO NOTHING"
             ),
-            RECORDS => format!(
-                "INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT DO NOTHING"
-            ),
+            RECORDS => {
+                format!("INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)")
+            }
             TAKES => format!(
-                "WITH r AS (
-                     INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)
-                     ON CONFLICT DO NOTHING RETURNING seq
-                 ), d AS (
+                "WITH d AS (
                      DELETE FROM {inbox} WHERE id = $5 AND run = $1 AND once IS NULL
-                     AND EXISTS (SELECT 1 FROM r)
                  ), o AS (
                      UPDATE {inbox} SET consumed = true
                      WHERE id = $5 AND (run = $1 AND once IS NOT NULL) IS TRUE
-                     AND EXISTS (SELECT 1 FROM r)
                  )
-                 SELECT seq FROM r"
+                 INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)"
             ),
             // What `write` asks for, of one key: any index finds one row.
             _ => format!(
@@ -1115,6 +1217,11 @@ fn unseen(n: usize, of: &str) -> String {
     format!("(SELECT ${n}::{of}[])::{of}[]")
 }
 
+/// Who has a workflow that starts: nobody one that has ended.
+fn owner_of(owner: i64, outcome: &Option<Vec<u8>>) -> Option<i64> {
+    outcome.is_none().then_some(owner)
+}
+
 /// Writes one item, and says whether it was written.
 async fn write_one(
     on: &impl Queries,
@@ -1122,8 +1229,14 @@ async fn write_one(
     item: &Item,
 ) -> Result<bool, giong_postgres::Error> {
     let rows = match item {
-        Item::Start { start, owner } => {
-            let params: [&dyn ToSql; 4] = [&&*start.key, &RunId(start.run), owner, &&*start.input];
+        Item::Start {
+            start,
+            owner,
+            outcome,
+        } => {
+            let (key, run, input) = (&*start.key, RunId(start.run), &*start.input);
+            let owner = owner_of(*owner, outcome);
+            let params: [&dyn ToSql; 5] = [&key, &run, &owner, &input, outcome];
             on.count(tables.write_one(STARTS), &params).await?
         }
         Item::Step { start, record } => {
@@ -1153,29 +1266,40 @@ async fn write_one(
 }
 
 /// Writes the items `chunk` of `batch`, and marks those that were written.
+/// `records` is [`RECORDS_ARE_NEW`] or [`SOME_ARE_THERE`].
 async fn write(
     on: &impl Queries,
     tables: &Tables,
     batch: &[Item],
     chunk: &[usize],
+    records: usize,
     written: &mut [bool],
 ) -> Result<(), giong_postgres::Error> {
-    if let &[i] = chunk {
+    if let (&[i], RECORDS_ARE_NEW) = (chunk, records) {
         written[i] = write_one(on, tables, &batch[i]).await?;
         return Ok(());
     }
     let (mut keys, mut runs, mut owners, mut inputs) = (vec![], vec![], vec![], vec![]);
-    let (mut step_runs, mut seqs, mut names, mut values) = (vec![], vec![], vec![], vec![]);
+    let mut ended = vec![];
+    // Most of what a batch holds is steps.
+    let most = chunk.len();
+    let (mut step_runs, mut seqs) = (Vec::with_capacity(most), Vec::with_capacity(most));
+    let (mut names, mut values) = (Vec::with_capacity(most), Vec::with_capacity(most));
     let (mut done_keys, mut done_runs, mut done_seqs) = (vec![], vec![], vec![]);
     let (mut done_by, mut outcomes) = (vec![], vec![]);
     let (mut take_runs, mut take_seqs, mut taken) = (vec![], vec![], vec![]);
     for &i in chunk {
         match &batch[i] {
-            Item::Start { start, owner } => {
+            Item::Start {
+                start,
+                owner,
+                outcome,
+            } => {
                 keys.push(&*start.key);
                 runs.push(RunId(start.run));
-                owners.push(*owner);
+                owners.push(owner_of(*owner, outcome));
                 inputs.push(Bytes(&start.input));
+                ended.push(outcome.as_deref().map(Bytes));
             }
             Item::Step { start, record } => {
                 step_runs.push(RunId(start.run));
@@ -1201,11 +1325,11 @@ async fn write(
             }
         }
     }
-    let mut parts = 0;
+    let mut parts = records;
     let mut params: Vec<&dyn ToSql> = Vec::with_capacity(16);
     if !keys.is_empty() {
         parts |= STARTS;
-        params.extend([&keys as &dyn ToSql, &runs, &owners, &inputs]);
+        params.extend([&keys as &dyn ToSql, &runs, &owners, &inputs, &ended]);
     }
     if !step_runs.is_empty() {
         parts |= RECORDS;
@@ -1221,7 +1345,11 @@ async fn write(
         params.extend([&take_runs as &dyn ToSql, &take_seqs, &taken]);
     }
     let rows = on.rows(tables.write(parts), &params).await?;
-    if rows.len() == chunk.len() {
+    let not_told = match records {
+        RECORDS_ARE_NEW => step_runs.len(),
+        _ => 0,
+    };
+    if rows.len() + not_told == chunk.len() {
         for &i in chunk {
             written[i] = true;
         }
@@ -1238,6 +1366,10 @@ async fn write(
     for &i in chunk {
         written[i] = there.contains(&match &batch[i] {
             Item::Start { start, .. } => (STARTS, start.run, 0),
+            Item::Step { .. } if records == RECORDS_ARE_NEW => {
+                written[i] = true;
+                continue;
+            }
             Item::Step { start, record } => (RECORDS, start.run, record.seq),
             Item::Finish { start, record, .. } => (FINISHES, start.run, record.seq),
         });
@@ -1260,7 +1392,7 @@ impl ToSql for Bytes<'_> {
 /// a result ([`Config::max_result_size`](giong_postgres::Config::max_result_size));
 /// `None` if there is no such row, or no longer.
 async fn large_value(
-    pool: &Pool,
+    j: &PgJournal,
     column: &str,
     from: &str,
     keys: &[&dyn ToSql],
@@ -1277,9 +1409,12 @@ async fn large_value(
         let at = data.len() as i32 + 1;
         let mut params = keys.to_vec();
         params.extend([&at as &dyn ToSql, &slice]);
-        match pool.query_opt(&sql, &params).await {
-            Ok(Some(row)) => {
-                let Some(got) = get::<Option<Vec<u8>>>(&row, 0)? else {
+        match j.ask(&sql, &params).await {
+            Ok(rows) => {
+                let Some(row) = rows.first() else {
+                    return Ok(None);
+                };
+                let Some(got) = get::<Option<Vec<u8>>>(row, 0)? else {
                     return Ok(None);
                 };
                 data.extend_from_slice(&got);
@@ -1287,7 +1422,6 @@ async fn large_value(
                     return Ok(Some(data));
                 }
             }
-            Ok(None) => return Ok(None),
             Err(e) if e.kind() == ErrorKind::TooLarge && slice > 1024 => slice /= 2,
             Err(e) => return Err(Error::journal(e)),
         }
@@ -1297,15 +1431,11 @@ async fn large_value(
 /// `column` of workflow `key`, `None` if there is no such row or no value.
 async fn value(j: &PgJournal, column: &str, key: &Key) -> Result<Option<Vec<u8>>, Error> {
     let from = format!("{} WHERE key = $1", j.tables().workflows);
-    match j
-        .pool()
-        .query_opt(&format!("SELECT {column} FROM {from}"), &[&&**key])
-        .await
-    {
-        Ok(None) => Ok(None),
-        Ok(Some(row)) => get(&row, 0),
+    let sql = format!("SELECT {column} FROM {from}");
+    match j.ask(&sql, &[&&**key]).await {
+        Ok(rows) => rows.first().map_or(Ok(None), |row| get(row, 0)),
         Err(e) if e.kind() == ErrorKind::TooLarge => {
-            large_value(j.pool(), column, &from, &[&&**key]).await
+            large_value(j, column, &from, &[&&**key]).await
         }
         Err(e) => Err(Error::journal(e)),
     }
@@ -1341,8 +1471,7 @@ impl PgJournal {
         let keys: Vec<&str> = keys.iter().map(|k| &**k).collect();
         let me = self.owner.get();
         let rows = self
-            .pool()
-            .query(
+            .ask(
                 &format!(
                     "SELECT key, run, input FROM {workflows}
                      WHERE key = ANY($1::text[]) AND (owner = $2 AND finished IS NULL) IS TRUE"
@@ -1367,8 +1496,7 @@ impl PgJournal {
             });
         }
         let rows = self
-            .pool()
-            .query(
+            .ask(
                 &format!(
                     "SELECT run, seq, name, data FROM {steps}
                      WHERE run = ANY($1::uuid[]) ORDER BY run, seq"
@@ -1396,7 +1524,6 @@ impl PgJournal {
         let Tables {
             workflows, steps, ..
         } = self.tables();
-        let pool = self.pool();
         let me = self.owner.get();
         let rows = self
             .query(
@@ -1434,7 +1561,7 @@ impl PgJournal {
                     takes: None,
                 })
             };
-            match pool.query(&page, &[&run, &last, &limit]).await {
+            match self.ask(&page, &[&run, &last, &limit]).await {
                 Ok(rows) => {
                     for r in &rows {
                         records.push(step(r, get(r, 2)?)?);
@@ -1450,7 +1577,7 @@ impl PgJournal {
                     let Some(r) = rows.first() else { break };
                     let from = format!("{steps} WHERE run = $1 AND seq = $2");
                     let seq: i32 = get(r, 0)?;
-                    let Some(data) = large_value(pool, "data", &from, &[&run, &seq]).await? else {
+                    let Some(data) = large_value(self, "data", &from, &[&run, &seq]).await? else {
                         return Ok(None);
                     };
                     records.push(step(r, data)?);
@@ -1638,16 +1765,15 @@ impl Store for PgJournal {
                 .await
                 .map_err(Error::journal)?;
         }
-        let rows = self
-            .query(
+        let me = self
+            .pool()
+            .query_one(
                 &format!("INSERT INTO {workers} (until) VALUES ({NOW} + $1) RETURNING id"),
                 &[&millis(length)],
             )
-            .await?;
-        let me = rows
-            .first()
-            .ok_or_else(|| Error::journal("no row came back"))?;
-        self.owner.set(get(me, 0)?);
+            .await
+            .map_err(Error::journal)?;
+        self.owner.set(get(&me, 0)?);
         // A worker that lost its lease while a start of its own was on the
         // way, and then crashed, leaves a workflow whose owner nobody knows.
         self.pool()
@@ -1752,8 +1878,12 @@ impl Store for PgJournal {
     }
 
     async fn start(&self, start: Start) -> Result<(), Error> {
-        let owner = self.owner.get();
-        self.gc.append(Item::Start { start, owner }).await
+        let item = Item::Start {
+            start,
+            owner: self.owner.get(),
+            outcome: None,
+        };
+        self.gc.append(item).await
     }
 
     fn append(&self, start: &Start, record: Record) -> impl Future<Output = Result<(), Error>> {
@@ -1767,6 +1897,15 @@ impl Store for PgJournal {
             _ => Item::Step { start, record },
         };
         self.gc.append(item)
+    }
+
+    async fn start_and_finish(&self, start: Start, finish: Record) -> Result<(), Error> {
+        let item = Item::Start {
+            start,
+            owner: self.owner.get(),
+            outcome: Some(finish.data),
+        };
+        self.gc.append(item).await
     }
 
     async fn input(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
@@ -1836,9 +1975,11 @@ impl Store for PgJournal {
         };
         let keys: [&dyn ToSql; 2] = [&&**key, &topic];
         apart(async {
-            match self.pool().query_opt(&first("id, data"), &keys).await {
-                Ok(None) => Ok(None),
-                Ok(Some(r)) => Ok(Some((get::<i64>(&r, 0)? as u64, get(&r, 1)?))),
+            match self.ask(&first("id, data"), &keys).await {
+                Ok(rows) => {
+                    let message = |r| Ok((get::<i64>(r, 0)? as u64, get(r, 1)?));
+                    rows.first().map(message).transpose()
+                }
                 Err(e) if e.kind() == ErrorKind::TooLarge => {
                     let rows = self.query(&first("run, id"), &keys).await?;
                     let Some(r) = rows.first() else {
@@ -1846,7 +1987,7 @@ impl Store for PgJournal {
                     };
                     let (run, id): (RunId, i64) = (get(r, 0)?, get(r, 1)?);
                     let from = format!("{inbox} WHERE run = $1 AND id = $2");
-                    let data = large_value(self.pool(), "data", &from, &[&run, &id]).await?;
+                    let data = large_value(self, "data", &from, &[&run, &id]).await?;
                     Ok(data.map(|data| (id as u64, data)))
                 }
                 Err(e) => Err(Error::journal(e)),
@@ -1995,9 +2136,17 @@ impl Store for PgJournal {
     }
 }
 
+/// How often in a row a step may seem to lose its database, though that takes
+/// a write right after each, before it is taken for the step's own doing.
+/// The workflow rests ever longer in between, more than 6 s in all: a proxy
+/// that drops connections for a moment is not the step's fault.
+const LOST: u32 = 8;
+
 /// Whether the database could not be asked, went away under the statement,
 /// is starting or stopping, or takes no writes: the pool's connection is to
-/// a server that is a standby since a failover.
+/// a server that is a standby since a failover. Not that the server ended the
+/// session for another reason: that the step was idle in its transaction for
+/// too long (`25P03`), say, which it would be the next time too.
 fn is_down(e: &giong_postgres::Error) -> bool {
     match e.server_code() {
         None => e.is_transient(),
@@ -2025,8 +2174,24 @@ impl Run<PgJournal> {
     /// ```
     ///
     /// When `body` fails the transaction is rolled back, and it is tried
-    /// again as [`step`](Self::step) is. While the database does not answer,
-    /// the workflow waits for it, and no attempt is counted.
+    /// again as [`step`](Self::step) is. So it is when `body` gave up a
+    /// statement before its answer came, with a timeout around it, say, since
+    /// such a transaction cannot be committed. And so it is when the server
+    /// ended the session for what `body` did with it: when it was idle in the
+    /// transaction for longer than `idle_in_transaction_session_timeout`
+    /// allows, say.
+    ///
+    /// While the database does not answer, the workflow waits for it, and no
+    /// attempt is counted: `body` runs again when it does. Some of what `body`
+    /// itself can bring about looks the same, such as a time limit of a
+    /// connection pooler in front of the server (PgBouncer reports its own as
+    /// a connection failure), or a transaction that `body` made read-only.
+    /// When that happens to one step eight times in a row, and the database
+    /// answers and takes writes right after each of them, it counts as a
+    /// failed attempt from then on. A `body` that takes the whole server down
+    /// (a statement for which the system runs out of memory, say) looks like a
+    /// failover each time, and runs without an end: standard error names the
+    /// step from the third time on.
     ///
     /// The record is written with the role that is in force when `body`
     /// returns: if that sets another one, it needs `INSERT` on the journal's
@@ -2070,6 +2235,20 @@ impl Run<PgJournal> {
                     return Ok(value);
                 }
                 Err(Broken::Step(failure)) => failure,
+                Err(Broken::Lost(e, failure)) => {
+                    // The workflow was read from the journal again after each
+                    // of those before.
+                    let takes_writes = engine.journal.takes_writes().await;
+                    let (times, though_there) = self.live.lost_again(self.next, takes_writes);
+                    if though_there < LOST {
+                        if times > 2 {
+                            let key = &self.start.key;
+                            engine.say_failing(key, self.next, name, times, &failure);
+                        }
+                        return self.broke(Error::journal(e)).await;
+                    }
+                    failure
+                }
                 Err(Broken::Run(e)) => return self.broke(e).await,
             };
             // From here on it is tried again after a crash too. And if the
@@ -2090,7 +2269,9 @@ impl Run<PgJournal> {
     ) -> Result<T, Broken> {
         let journal = &self.engine.journal;
         let down = |e| Broken::Run(Error::journal(e));
-        let mut client = journal.pool().get().await.map_err(down)?;
+        // From here on it may be the step's own doing.
+        let lost = |e: giong_postgres::Error| Broken::Lost(e.clone(), e.into());
+        let mut client = journal.primary().await.map_err(down)?;
         let tx = client.transaction().await.map_err(down)?;
         let result = {
             let mut body = pin!(body(&tx));
@@ -2106,6 +2287,7 @@ impl Run<PgJournal> {
                 }
             });
             let mut known = false;
+            let mut done = None;
             poll_fn(|cx| {
                 if !known {
                     match there.as_mut().poll(cx) {
@@ -2115,23 +2297,61 @@ impl Run<PgJournal> {
                             let e = Error::already_started(&self.start.key);
                             return Poll::Ready(Err(Broken::Run(e)));
                         }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(down(e))),
+                        // On a connection that has to prepare it first, a
+                        // statement of the step's may come before it, and
+                        // fail or be given up (which has no code): that is
+                        // the step's to say, or the commit's.
+                        Poll::Ready(Err(e))
+                            if e.kind() == ErrorKind::Db
+                                && matches!(e.server_code(), None | Some("25P02")) =>
+                        {
+                            known = true
+                        }
+                        // Or it may end the session.
+                        Poll::Ready(Err(e)) if tx.is_closed() && !is_down(&e) => known = true,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(lost(e))),
                     }
                 }
-                body.as_mut().poll(cx).map(Ok)
+                if done.is_none() {
+                    if let Poll::Ready(result) = body.as_mut().poll(cx) {
+                        done = Some(result);
+                    }
+                }
+                // A step that waited for no statement is done before the
+                // answer, and a statement that is given up ends the
+                // transaction.
+                match done.take_if(|_| known) {
+                    Some(result) => Poll::Ready(Ok(result)),
+                    None => Poll::Pending,
+                }
             })
             .await?
         };
         let value = match result {
             Ok(value) => value,
             Err(failure) => {
-                // Wherever the step's own error types keep it.
+                // Wherever the step's own error types keep it. Without a code
+                // of the server's it says nothing here: it may be of another
+                // database, which could not be reached, and if it is of this
+                // connection, that one is closed.
                 let causes = std::iter::successors(failure.source(), |e| e.source());
-                let cause = causes.filter_map(|e| e.downcast_ref()).next();
-                return Err(match cause {
+                let cause = causes
+                    .filter_map(|e| e.downcast_ref::<giong_postgres::Error>())
+                    .next()
+                    .filter(|e| e.server_code().is_some());
+                // The step may have made something else of the error, of a
+                // connection that died before its first statement, say, which
+                // `BEGIN` goes out with. A closed one answers at once, with
+                // the reason.
+                let closed = match tx.is_closed() {
+                    true => tx.batch_execute("").await.err(),
+                    false => None,
+                };
+                let away = cause.into_iter().chain(&closed).find(|e| is_down(e));
+                return Err(match away.cloned() {
                     // The database is away, not the step wrong.
-                    Some(e) if is_down(e) => down(e.clone()),
-                    _ => Broken::Step(failure),
+                    Some(e) => Broken::Lost(e, failure),
+                    None => Broken::Step(failure),
                 });
             }
         };
@@ -2155,7 +2375,9 @@ impl Run<PgJournal> {
         // What the commit itself found wrong: a place that is taken, a
         // workflow that is not this worker's any more (it has no `run` then),
         // a constraint of the application's that was deferred to the commit,
-        // or a conflict of a serializable transaction.
+        // a conflict of a serializable transaction, a statement that the step
+        // gave up, or a session that the server ended because of what the step
+        // did with it.
         let constraint = e.db().and_then(|e| e.constraint()).unwrap_or_default();
         let table = e.db().and_then(|e| e.table()).unwrap_or_default();
         let not_ours = e.server_code() == Some("23502") && table == STEPS;
@@ -2164,10 +2386,10 @@ impl Run<PgJournal> {
                 Broken::Run(Error::conflict(&self.start.key, self.next))
             } else if constraint.strip_suffix("_pkey") == Some(WORKFLOWS) {
                 Broken::Run(Error::already_started(&self.start.key))
-            } else if e.server_code().is_some() && !is_down(&e) {
-                Broken::Step(e.into())
+            } else if is_down(&e) {
+                lost(e)
             } else {
-                down(e)
+                Broken::Step(e.into())
             },
         )
     }
@@ -2177,6 +2399,9 @@ impl Run<PgJournal> {
 enum Broken {
     /// The step failed, and may be tried again.
     Step(Failure),
+    /// The database went away under the step, as it seems; or it is what the
+    /// step did that fails, as this says.
+    Lost(giong_postgres::Error, Failure),
     /// This execution cannot go on.
     Run(Error),
 }
@@ -2191,7 +2416,10 @@ mod tests {
     fn the_planner_sees_no_array_it_finds_rows_by() {
         let tables = Tables::of("s");
         // The starts find no rows, they only insert.
-        for parts in (0..16).filter(|parts| parts & STARTS == 0 && *parts != 0) {
+        let all = STARTS + RECORDS + FINISHES + TAKES + SOME_ARE_THERE;
+        // Messages are taken by records.
+        let made = |parts: &usize| parts & (RECORDS + FINISHES) != 0;
+        for parts in (0..=all).filter(|parts| made(parts) && parts & STARTS == 0) {
             let sql = tables.write(parts);
             assert!(sql.contains("$1"), "{sql}");
             for (at, _) in sql.match_indices('$') {
@@ -2220,5 +2448,56 @@ mod tests {
             [1000, 1000, 500]
         );
         assert!(split(&[]).is_empty());
+    }
+
+    /// PostgreSQL refuses a notification of 8000 bytes, and nobody would hear
+    /// of what is in it before the next look.
+    #[test]
+    fn many_numbers_are_told_in_notifications_that_fit() {
+        let ids: Vec<u64> = (0..1000).map(|n| u64::MAX - n).collect();
+        let payloads = payloads(ids.iter().copied());
+        assert!(payloads.iter().all(|p| p.len() < 8000));
+        let told = payloads.iter().flat_map(|p| p.split(','));
+        let told: Vec<u64> = told.map(|id| id.parse().unwrap()).collect();
+        assert_eq!(told, ids);
+    }
+
+    /// A step that takes the server down with it, as one does that has the
+    /// system run out of memory, runs again each time: that is what a
+    /// failover looks like. But it is said which step it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_ends_the_server_is_named() {
+        let Some(at) = crate::alike::pg::Pair::new() else {
+            return;
+        };
+        giong::block_on(async {
+            // What was committed is there after the crash.
+            let config = giong_postgres::Config::from_url(&at.url("postgres")).unwrap();
+            let pool = Pool::new(config.param("synchronous_commit", "on"), 2);
+            PgJournal::migrate(&pool).await.unwrap();
+            let runs = Rc::new(Cell::new(0));
+            let d = crate::Durable::builder(PgJournal::new(pool))
+                .workflow("w", async move |run: &mut Run<PgJournal>, _: ()| {
+                    run.tx_step_with("eats", Retry::never(), async |tx| {
+                        runs.set(runs.get() + 1);
+                        if runs.get() < 4 {
+                            // The server ends every session when one dies.
+                            let kill = "COPY (SELECT 1) TO PROGRAM 'kill -9 $PPID'";
+                            tx.batch_execute(kill).await?;
+                        }
+                        Ok(runs.get())
+                    })
+                    .await
+                    .map_err(Failure::from)
+                })
+                .open()
+                .await
+                .unwrap();
+            assert_eq!(d.call::<_, i32>("w", 1, &()).await.unwrap(), 4);
+            let said = crate::engine::SAID.take();
+            let named = "step 1 \"eats\" of workflow w/1 failed 3 times and is tried again: ";
+            assert!(said.iter().any(|s| s.starts_with(named)), "{said:?}");
+        });
     }
 }

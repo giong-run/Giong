@@ -13,14 +13,14 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::store::{Key, Kind, Loaded, Message, Record, Start, Store, Wait};
+use crate::store::{self, Key, Kind, Loaded, Message, Record, Start, Store, Wait};
 use crate::tests::{random, seeds};
 use crate::{Error, MemoryJournal};
 
 #[cfg(all(unix, feature = "postgres"))]
 #[path = "../tests/common/pg.rs"]
 #[allow(dead_code)]
-mod pg;
+pub(crate) mod pg;
 
 const HOUR: Duration = Duration::from_secs(3600);
 const NAMES: [&str; 2] = ["a", "ab"];
@@ -37,6 +37,8 @@ fn keys() -> Vec<Key> {
 #[derive(Clone, Debug)]
 enum Write {
     Start(Start),
+    /// A start with its finish.
+    Whole(Start, Record),
     /// With the topic whose first message it takes.
     Append(Start, Record, Option<&'static str>),
     Send(Message),
@@ -79,6 +81,7 @@ async fn write<J: Store>(j: &J, writes: &[Write]) -> Vec<Answer> {
         calls.push(async move {
             answer(match w {
                 Write::Start(s) => j.start(s).await.map(|()| true),
+                Write::Whole(s, r) => j.start_and_finish(s, r).await.map(|()| true),
                 Write::Append(s, r, _) => j.append(&s, r).await.map(|()| true),
                 Write::Send(m) => j.send(m).await,
             })
@@ -183,20 +186,32 @@ impl Drawn {
         let keys = keys();
         // One alone is written by statements of its own.
         let n = if rng(3) == 0 { 1 } else { 1 + rng(8) };
-        let kind = rng(4);
+        // Messages go by themselves; all else may share a batch.
+        let sends = rng(4) == 1;
         let mut batch = Vec::new();
         for _ in 0..n {
             let key = keys[rng(keys.len() as u64) as usize].clone();
             let data = vec![rng(3) as u8; rng(4) as usize];
-            match kind {
+            match if sends { 1 } else { [0, 2, 3][rng(3) as usize] } {
                 0 => {
                     self.runs += 1;
                     let start = Start {
                         key,
                         run: self.runs << 64 | rng(u64::MAX) as u128,
-                        input: data.into(),
+                        input: data.clone().into(),
                     };
-                    batch.push(Write::Start(start));
+                    if rng(3) > 0 {
+                        batch.push(Write::Start(start));
+                        continue;
+                    }
+                    let finish = Record {
+                        seq: 1,
+                        kind: Kind::Finish,
+                        name: "".into(),
+                        data: [&[0][..], &data].concat(),
+                        takes: None,
+                    };
+                    batch.push(Write::Whole(start, finish));
                 }
                 1 => batch.push(Write::Send(Message {
                     to: key,
@@ -249,9 +264,13 @@ impl Drawn {
     /// Keeps the runs that `writes` started, by what came of them.
     fn keep(&mut self, writes: &[Write], answers: &[Answer]) {
         for (w, a) in writes.iter().zip(answers) {
-            if let (Write::Start(s), Ok(true)) = (w, a) {
-                self.live.insert(s.key.clone(), (s.clone(), 1, false));
-            }
+            let (start, next, ended) = match (w, a) {
+                (Write::Start(s), Ok(true)) => (s, 1, false),
+                (Write::Whole(s, _), Ok(true)) => (s, 2, true),
+                _ => continue,
+            };
+            let live = (start.clone(), next, ended);
+            self.live.insert(start.key.clone(), live);
         }
     }
 }
@@ -280,7 +299,8 @@ async fn compare<J: Store>(seed: u64, open: impl AsyncFn(Option<J>) -> J) {
                 }
             }
             0 => {
-                for (age, max) in [(HOUR, 100), (Duration::ZERO, 100)] {
+                let now = Duration::ZERO;
+                for (age, max) in [(HOUR, 100), (now, 1), (now, 2), (now, 100)] {
                     let expected = model.forget(age, max).await.unwrap();
                     assert_eq!(j.forget(age, max).await.unwrap(), expected, "{at}");
                 }
@@ -323,6 +343,9 @@ async fn compare<J: Store>(seed: u64, open: impl AsyncFn(Option<J>) -> J) {
                 for (w, taken) in writes.iter().zip(taken) {
                     expected.push(answer(match w.clone() {
                         Write::Start(s) => one_by_one.start(s).await.map(|()| true),
+                        Write::Whole(s, r) => {
+                            one_by_one.start_and_finish(s, r).await.map(|()| true)
+                        }
                         Write::Append(s, r, _) => {
                             let takes = taken.map(|(id, _)| id);
                             let r = Record { takes, ..r };
@@ -356,6 +379,7 @@ fn a_file_answers_as_memory_does() {
         giong::block_on(async {
             j.register(HOUR).await.unwrap();
             takes_with_its_record_only(&j).await;
+            finishes_at_a_free_place_only(&j).await;
         });
     }
 }
@@ -384,6 +408,234 @@ fn postgres_answers_as_memory_does() {
         let j = PgJournal::new(pool.clone());
         j.register(HOUR).await.unwrap();
         takes_with_its_record_only(&j).await;
+        finishes_at_a_free_place_only(&j).await;
+    });
+}
+
+/// A standby may be behind: what it answers is no word on anything, so each
+/// question fails there, as it does when the database is away.
+#[cfg(all(unix, feature = "postgres"))]
+#[test]
+fn postgres_asks_no_standby() {
+    use crate::postgres::PgJournal;
+    use giong_postgres::{Config, Pool};
+    async fn refused<T: std::fmt::Debug>(ask: impl AsyncFn() -> Result<T, Error>) {
+        for _ in 0..1000 {
+            let e = ask().await.expect_err("the standby is believed");
+            assert_eq!(e.code(), crate::Code::DurableJournal, "{e}");
+            if e.to_string().contains("in a read-only transaction") {
+                return;
+            }
+            // On a connection to the server that ran before.
+            giong::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the standby does not answer");
+    }
+    let Some(mut at) = pg::Pair::new() else {
+        return;
+    };
+    giong::block_on(async {
+        let j = PgJournal::new(Pool::new(Config::from_url(&at.url("postgres")).unwrap(), 2));
+        PgJournal::migrate(j.pool()).await.unwrap();
+        j.register(HOUR).await.unwrap();
+        at.copy().await;
+        at.lead_to("standby").await;
+        let (key, names) = (Key::from("a/1"), NAMES.map(String::from));
+        refused(async || j.claim(&names, 9).await).await;
+        refused(async || j.held().await).await;
+        refused(async || j.load(&key).await).await;
+        refused(async || j.input(&key).await).await;
+        refused(async || j.outcome(&key).await).await;
+        refused(async || j.answer(&key).await).await;
+        refused(async || j.receive(&key, "t").await).await;
+        refused(async || j.news(&[Wait::Answer(key.clone())]).await).await;
+        refused(async || j.tally("a", "s").await.map(|t| t.none)).await;
+    });
+}
+
+/// A worker takes over from those whose lease has run out, and only while it
+/// has one itself. Another dead worker is there each time, so that it is the
+/// statement that takes over which decides, not the look before it.
+#[cfg(all(unix, feature = "postgres"))]
+#[test]
+fn only_a_live_worker_takes_over_and_only_from_a_dead_one() {
+    use crate::postgres::PgJournal;
+    use giong_postgres::{Config, Pool};
+    use std::cell::RefCell;
+    let name = format!("alike_{}_leases", std::process::id());
+    let (Some(admin), Some(url)) = (pg::url("postgres"), pg::url(&name)) else {
+        return;
+    };
+    giong::block_on(async {
+        let pool = |url: &str| Pool::new(Config::from_url(url).unwrap(), 4);
+        for sql in ["DROP DATABASE IF EXISTS", "CREATE DATABASE"] {
+            let sql = format!("{sql} {name}");
+            pool(&admin).batch_execute(&sql).await.unwrap();
+        }
+        // Whatever the transactions of the database are otherwise.
+        let isolation = "SET default_transaction_isolation = 'repeatable read'";
+        let isolation = format!("ALTER DATABASE {name} {isolation}");
+        pool(&admin).batch_execute(&isolation).await.unwrap();
+        let pool = pool(&url);
+        PgJournal::migrate(&pool).await.unwrap();
+        let start = |run: u128| Start {
+            key: format!("a/{run}").into(),
+            run,
+            input: Rc::default(),
+        };
+        // A worker with a workflow of its own, `a/<run>`.
+        let worker = async |run: u128, lease: Duration| {
+            let j = PgJournal::new(pool.clone());
+            j.register(lease).await.unwrap();
+            j.start(start(run)).await.unwrap();
+            j
+        };
+        // Its lease ends soon, and has not ended.
+        let live = worker(1, Duration::from_secs(15)).await;
+        // The first dead one left nothing: the next is looked at at once.
+        let idle = PgJournal::new(pool.clone());
+        idle.register(HOUR).await.unwrap();
+        idle.release().await.unwrap();
+        worker(2, HOUR).await.release().await.unwrap();
+        let taker = worker(3, HOUR).await;
+        let taken = claim(&taker).await;
+        assert!(
+            matches!(&taken[..], [w] if w.starts_with("a/2 ")),
+            "{taken:?}"
+        );
+
+        // As if the taker had been suspended until its own lease was over.
+        live.release().await.unwrap();
+        let suspend = "UPDATE giong_durable_workers SET until = 1 WHERE until > 0";
+        assert_eq!(pool.execute(suspend, &[]).await.unwrap(), 1);
+        // Once: if it took what it has itself, it would never be done.
+        let taken = taker.claim(&NAMES.map(String::from), 9).await.unwrap();
+        assert_eq!(taken.len(), 0);
+        let renewed = taker.renew(HOUR).await.unwrap();
+        assert_eq!(renewed, store::Lease::Held);
+        let taken = claim(&taker).await;
+        assert!(
+            matches!(&taken[..], [w] if w.starts_with("a/1 ")),
+            "{taken:?}"
+        );
+
+        // Nobody takes over from a worker while it takes over itself, also
+        // when its lease ends just then: nobody would look for what it gets.
+        worker(4, HOUR).await.release().await.unwrap();
+        let slow = Rc::new(worker(5, HOUR).await);
+        let mut other = pool.get().await.unwrap();
+        let tx = other.transaction().await.unwrap();
+        let change = "UPDATE giong_durable_workflows SET stuck = 'why' WHERE key = 'a/4'";
+        assert_eq!(tx.execute(change, &[]).await.unwrap(), 1);
+        let lease = Duration::from_secs(1);
+        let (began, taking) = loop {
+            // Anew if this machine stood still for longer than the lease.
+            let began = std::time::Instant::now();
+            slow.renew(lease).await.unwrap();
+            let slow = slow.clone();
+            let names = NAMES.map(String::from);
+            let taking = giong::spawn(async move { slow.claim(&names, 9).await });
+            let waits = "SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            while pool.query(waits, &[]).await.unwrap().is_empty() && !taking.is_finished() {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !taking.is_finished() {
+                break (began, taking);
+            }
+        };
+        giong::time::sleep((2 * lease).saturating_sub(began.elapsed())).await;
+        assert_eq!(claim(&taker).await.len(), 0);
+        tx.commit().await.unwrap();
+        assert_eq!(taking.await.unwrap().unwrap().len(), 1);
+        assert_eq!(claim(&taker).await.len(), 2);
+
+        // What a dead worker had of others' names is left to them. Until
+        // then it is known by it, and learns that its lease was lost.
+        let both = worker(6, HOUR).await;
+        let theirs = Start {
+            key: "other/6".into(),
+            ..start(7)
+        };
+        both.start(theirs).await.unwrap();
+        pool.execute(suspend, &[]).await.unwrap();
+        taker.renew(HOUR).await.unwrap();
+        assert_eq!(claim(&taker).await.len(), 1);
+        assert_eq!(both.renew(HOUR).await.unwrap(), store::Lease::Lost);
+        let theirs = ["other".to_owned()];
+        assert_eq!(taker.claim(&theirs, 9).await.unwrap().len(), 1);
+        let workers = "SELECT id FROM giong_durable_workers";
+        assert_eq!(pool.query(workers, &[]).await.unwrap().len(), 1);
+
+        // A worker that begins again waits for the starts it has on their
+        // way: they are there before others look for what its old lease left.
+        let tx = other.transaction().await.unwrap();
+        let hold = "LOCK TABLE giong_durable_workflows IN EXCLUSIVE MODE";
+        tx.batch_execute(hold).await.unwrap();
+        let both = Rc::new(both);
+        let done = Rc::new(RefCell::new(Vec::new()));
+        let (starting, first) = (both.clone(), done.clone());
+        let last = start(8);
+        let starting = giong::spawn(async move {
+            starting.start(last).await.unwrap();
+            first.borrow_mut().push("started");
+        });
+        giong::yield_now().await;
+        let (begins, second) = (both.clone(), done.clone());
+        let begins = giong::spawn(async move {
+            begins.register(HOUR).await.unwrap();
+            second.borrow_mut().push("registered");
+        });
+        giong::time::sleep(Duration::from_millis(100)).await;
+        tx.commit().await.unwrap();
+        starting.await.unwrap();
+        begins.await.unwrap();
+        assert_eq!(*done.borrow(), ["started", "registered"]);
+        // And it ends that lease, also one that others still believe in.
+        both.start(start(9)).await.unwrap();
+        both.register(HOUR).await.unwrap();
+        assert_eq!(claim(&taker).await.len(), 2);
+    });
+}
+
+/// The same of the journal in memory, for which no time has to pass: a lease
+/// of no length is over at once.
+#[test]
+fn memory_is_taken_over_by_a_live_worker_from_a_dead_one() {
+    giong::block_on(async {
+        let dead = MemoryJournal::new();
+        dead.register(Duration::ZERO).await.unwrap();
+        let start = Start {
+            key: "a/1".into(),
+            run: 1,
+            input: Rc::default(),
+        };
+        dead.start(start.clone()).await.unwrap();
+        // What it said of its workflow went with it.
+        dead.stuck(&"a/1".into(), 1, "a bug").await.unwrap();
+        let answer = dead.answer(&"a/1".into()).await.unwrap();
+        assert_eq!(answer, Some(store::Answer::Running));
+
+        let taker = dead.clone();
+        taker.register(Duration::ZERO).await.unwrap();
+        // Once: if it took what it has itself, it would never be done.
+        let taken = taker.claim(&NAMES.map(String::from), 9).await.unwrap();
+        assert_eq!(taken.len(), 0);
+        let renewed = taker.renew(HOUR).await.unwrap();
+        assert_eq!(renewed, store::Lease::Held);
+        assert_eq!(claim(&taker).await.len(), 1);
+        // Nor has the one that had it a say in it any more.
+        dead.stuck(&"a/1".into(), 1, "a bug").await.unwrap();
+        let finish = Record {
+            seq: 1,
+            kind: Kind::Finish,
+            name: "".into(),
+            data: Vec::new(),
+            takes: None,
+        };
+        dead.append(&start, finish).await.unwrap_err();
+        let answer = taker.answer(&"a/1".into()).await.unwrap();
+        assert_eq!(answer, Some(store::Answer::Running));
     });
 }
 
@@ -395,12 +647,21 @@ fn memory_takes_a_message_with_its_record_only() {
         let j = MemoryJournal::new();
         j.register(HOUR).await.unwrap();
         takes_with_its_record_only(&j).await;
+        finishes_at_a_free_place_only(&j).await;
     });
 }
 
-/// A message is received by the record that was written, not by one whose
-/// place was taken: one that was sent with a key, and one without.
+/// A message is received by the record of its workflow that was written, not
+/// by one whose place was taken: one that was sent with a key, and one
+/// without.
 async fn takes_with_its_record_only<J: Store>(j: &J) {
+    let record = |seq, takes| Record {
+        seq,
+        kind: Kind::Step,
+        name: "s".into(),
+        data: vec![0],
+        takes,
+    };
     for (run, once) in [(1, None), (2, Some("k"))] {
         let start = Start {
             key: format!("takes/{run}").into(),
@@ -416,32 +677,71 @@ async fn takes_with_its_record_only<J: Store>(j: &J) {
         };
         assert!(j.send(message(1)).await.unwrap());
         assert!(j.send(message(2)).await.unwrap());
-        let take = async || {
+        // The first message there is, received by a record of `of` at 1 that
+        // is written with `beside`.
+        let take = async |of: &Start, beside: &[(&Start, u32)]| {
             let (id, data) = j.receive(&start.key, "t").await.unwrap().unwrap();
-            let record = Record {
-                seq: 1,
-                kind: Kind::Step,
-                name: "s".into(),
-                data: vec![0],
-                takes: Some(id),
-            };
-            (data[0], j.append(&start, record).await.is_ok())
+            let mut all = vec![j.append(of, record(1, Some(id)))];
+            all.extend(
+                beside
+                    .iter()
+                    .map(|(of, seq)| j.append(of, record(*seq, None))),
+            );
+            (data[0], together(all).await[0].is_ok())
         };
-        assert_eq!(take().await, (1, true));
-        assert_eq!(take().await, (2, false));
-        assert_eq!(take().await, (2, false));
+        // Not by one of a run that was forgotten, whose id is another's by
+        // now, whatever comes of it.
+        let gone = |n: u128| Start {
+            run: n << 64 | run,
+            ..start.clone()
+        };
+        assert_eq!(take(&gone(1), &[]).await.0, 1);
+        assert_eq!(take(&gone(2), &[(&gone(2), 2)]).await.0, 1);
+        assert_eq!(take(&start, &[]).await, (1, true));
+        assert_eq!(take(&start, &[]).await, (2, false));
+        // Nor because others are written with it: the next of the workflow,
+        // or one of another run at the same place.
+        let beside = [(&start, 5), (&gone(3), 1)];
+        assert_eq!(take(&start, &beside).await, (2, false));
+        assert_eq!(take(&start, &[]).await, (2, false));
         // What was received with a key does not come again under it.
         assert!(j.send(message(1)).await.unwrap());
         let (id, _) = j.receive(&start.key, "t").await.unwrap().unwrap();
-        let second = Record {
-            seq: 2,
-            kind: Kind::Step,
-            name: "s".into(),
-            data: vec![0],
-            takes: Some(id),
-        };
-        j.append(&start, second).await.unwrap();
+        j.append(&start, record(2, Some(id))).await.unwrap();
         let left = j.receive(&start.key, "t").await.unwrap();
         assert_eq!(left.map(|(_, data)| data[0]), once.is_none().then_some(1));
     }
+}
+
+/// A finish whose place is taken is refused, alone and among others: another
+/// execution of the workflow goes on from what is there.
+async fn finishes_at_a_free_place_only<J: Store>(j: &J) {
+    let start = |run| Start {
+        key: format!("ends/{run}").into(),
+        run,
+        input: Rc::default(),
+    };
+    let record = |seq, kind| Record {
+        seq,
+        kind,
+        name: "s".into(),
+        data: vec![0],
+        takes: None,
+    };
+    let (one, other) = (start(4), start(5));
+    for start in [&one, &other] {
+        j.start(start.clone()).await.unwrap();
+        j.append(start, record(1, Kind::Step)).await.unwrap();
+    }
+    j.append(&one, record(1, Kind::Finish)).await.unwrap_err();
+    let two = vec![
+        j.append(&one, record(1, Kind::Finish)),
+        j.append(&other, record(2, Kind::Finish)),
+    ];
+    let two = together(two).await;
+    assert!(two[0].is_err() && two[1].is_ok());
+    assert_eq!(j.outcome(&one.key).await.unwrap(), None);
+    j.append(&one, record(2, Kind::Finish)).await.unwrap();
+    // It ends once, whatever place is free.
+    j.append(&one, record(3, Kind::Finish)).await.unwrap_err();
 }
