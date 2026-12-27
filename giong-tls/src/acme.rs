@@ -151,7 +151,8 @@ fn checked_name(hello: &[u8]) -> Option<String> {
         }
     }
     if check {
-        name.map(str::to_ascii_lowercase)
+        // A name with its trailing dot is the same name, to rustls too.
+        name.map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
     } else {
         None
     }
@@ -377,6 +378,18 @@ mod tests {
             more.extend([20, 3, 3, 0, 1, 1]);
             assert_eq!(read_hello(&more), whole, "{size}");
         }
+    }
+
+    #[test]
+    fn a_trailing_dot_is_not_part_of_the_name() {
+        for name in ["example.co.", "EXAMPLE.co."] {
+            let sent = records(&hello(name, &[ALPN]), 16_384);
+            assert_eq!(read_hello(&sent), Hello::Check("example.co".into()));
+            check_hello(&sent);
+        }
+        // Two dots are no name to rustls.
+        check_hello(&records(&hello("example.co..", &[ALPN]), 16_384));
+        check_hello(&records(&hello(".", &[ALPN]), 16_384));
     }
 
     #[test]
