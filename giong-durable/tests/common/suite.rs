@@ -335,6 +335,7 @@ pub fn messages_of_many_at_once_all_come_once<P: Place>(at: P) {
     life(async {
         let d = builder(&at)
             .await
+            .lease(LONG)
             .workflow("w", async move |run: &mut Run<P::J>, _: ()| {
                 let mut got = Vec::new();
                 for _ in 0..SENDERS * EACH {
@@ -443,11 +444,16 @@ pub fn a_wait_ends_when_it_first_should<P: Place>(at: P) {
                     log.add(run.id());
                     Ok(none.is_none())
                 })
+                .workflow("after", async |run: &mut Run<P::J>, _: ()| {
+                    Ok(run.step("s", async |_| Ok(())).await?)
+                })
                 .open()
                 .await
                 .unwrap();
             if crash {
                 d.start("w", 1, &()).await.unwrap();
+                // Its record is stored after the one of when the nap ends.
+                d.call::<_, ()>("after", 1, &()).await.unwrap();
                 giong::time::sleep(nap / 2).await;
             } else {
                 d.start("w", 2, &()).await.unwrap();
@@ -646,8 +652,12 @@ pub fn finished_workflows_are_forgotten_in_time<P: Place>(at: P) {
             .open()
             .await
             .unwrap();
+        let start = Instant::now();
         d.call::<_, u64>("w", 1, &1u64).await.unwrap();
-        assert_eq!(d.status("w", 1).await.unwrap(), Some(Status::Done));
+        let status = d.status("w", 1).await.unwrap();
+        // Forgotten by now only if the machine stood still for that long.
+        let early = start.elapsed() < 200 * MS;
+        assert!(status == Some(Status::Done) || status.is_none() && !early);
         until(async || d.status("w", 1).await.unwrap().is_none()).await;
     });
 }
@@ -1255,7 +1265,9 @@ pub fn many_at_once_all_finish<P: Place>(at: P) {
             for (n, call) in (0..N).zip(calls) {
                 assert_eq!(call.await.unwrap(), n + 3);
             }
-            assert_eq!(d.running(), 0);
+            // A call may read in the journal how a workflow ended before the
+            // worker that ran it hears that this is written.
+            until(async || d.running() == 0).await;
         });
     }
 }

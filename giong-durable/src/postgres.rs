@@ -605,12 +605,19 @@ impl PgJournal {
         params: &[&dyn ToSql],
     ) -> Result<Vec<Row>, giong_postgres::Error> {
         let sql = format!("WITH on_primary AS ({}) {select}", self.touch());
-        apart(self.pool().query(&sql, params)).await
+        apart(together(async || self.pool().query(&sql, params).await)).await
     }
 
     /// [`ask`](Self::ask), where whatever fails is the journal's error.
     async fn query(&self, select: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, Error> {
         self.ask(select, params).await.map_err(Error::journal)
+    }
+
+    /// Runs a write that may be made again; returns the number of its rows.
+    async fn write(&self, sql: &str, params: &[&dyn ToSql]) -> Result<u64, Error> {
+        together(async || self.pool().execute(sql, params).await)
+            .await
+            .map_err(Error::journal)
     }
 
     /// A write that changes nothing. A standby refuses it, and the pool then
@@ -708,20 +715,21 @@ impl Backend for Sender {
         let mut order: Vec<usize> = (0..batch.len()).collect();
         order.sort_by_key(|&i| &batch[i].to);
         let chunks = chunks(order, |i| batch[i].data.len());
-        let stored = together(async || self.store(batch, &chunks).await).await?;
+        let stored = together(async || self.store(batch, &chunks).await).await;
+        let stored = stored.map_err(Error::journal)?;
         Ok(stored)
     }
 }
 
 /// The result of `batch`, a transaction that is made again when it lost
-/// against another: nothing of it was stored then. That is so in a deadlock
-/// (the keys of one workflow, in another order on each side), and for a
-/// database whose transactions are repeatable read or serializable unless
-/// they say otherwise, whenever PostgreSQL cannot tell that two of them
-/// would have the same result one after the other.
+/// against another: nothing of it was stored then, and what it read does not
+/// count. That is so in a deadlock (the keys of one workflow, in another
+/// order on each side), and for a database whose transactions are repeatable
+/// read or serializable unless they say otherwise, whenever PostgreSQL cannot
+/// tell that two of them would have the same result one after the other.
 async fn together<T>(
     mut batch: impl AsyncFnMut() -> Result<T, giong_postgres::Error>,
-) -> Result<T, Error> {
+) -> Result<T, giong_postgres::Error> {
     let mut tries = 0;
     loop {
         match batch().await {
@@ -731,7 +739,7 @@ async fn together<T>(
                 giong::time::sleep(Duration::from_micros(new_run() as u64 % most)).await;
                 tries += 1;
             }
-            result => return result.map_err(Error::journal),
+            result => return result,
         }
     }
 }
@@ -868,7 +876,7 @@ impl Backend for Writer {
                 result => result,
             }
         });
-        let written = written.await?;
+        let written = written.await.map_err(Error::journal)?;
         for (item, written) in batch.iter().zip(&written) {
             let ended = match item {
                 Item::Finish { start, .. } => Some(start),
@@ -1640,15 +1648,17 @@ impl PgJournal {
             return Ok(None);
         }
         // The lock on the dead worker's row decides who takes its workflows,
-        // and holds back a renewal, which then finds `until` at 0.
+        // and holds back a renewal, which then finds `until` at 0. The clock
+        // goes on between two statements: this worker's own lease may be over
+        // by this one.
         let dead = tx
             .query_opt(
                 &format!(
-                    "SELECT id FROM {workers} WHERE until <= {NOW}
+                    "SELECT id FROM {workers} WHERE until <= {NOW} AND id <> $2
                      AND (remaining IS NULL OR remaining && $1::text[])
                      ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
                 ),
-                &[&names],
+                &[&names, &me],
             )
             .await
             .map_err(Error::journal)?;
@@ -1754,52 +1764,30 @@ impl Store for PgJournal {
         } = self.tables();
         let before = self.owner.get();
         if before != 0 {
-            self.pool()
-                .execute(
-                    &format!(
-                        "INSERT INTO {workers} (id, until) VALUES ($1, 0)
-                         ON CONFLICT (id) DO UPDATE SET until = 0, remaining = NULL"
-                    ),
-                    &[&before],
-                )
-                .await
-                .map_err(Error::journal)?;
+            let sql = format!(
+                "INSERT INTO {workers} (id, until) VALUES ($1, 0)
+                 ON CONFLICT (id) DO UPDATE SET until = 0, remaining = NULL"
+            );
+            self.write(&sql, &[&before]).await?;
         }
-        let me = self
-            .pool()
-            .query_one(
-                &format!("INSERT INTO {workers} (until) VALUES ({NOW} + $1) RETURNING id"),
-                &[&millis(length)],
-            )
-            .await
-            .map_err(Error::journal)?;
-        self.owner.set(get(&me, 0)?);
+        let sql = format!("INSERT INTO {workers} (until) VALUES ({NOW} + $1) RETURNING id");
+        let me = together(async || self.pool().query_one(&sql, &[&millis(length)]).await).await;
+        self.owner.set(get(&me.map_err(Error::journal)?, 0)?);
         // A worker that lost its lease while a start of its own was on the
         // way, and then crashed, leaves a workflow whose owner nobody knows.
-        self.pool()
-            .execute(
-                &format!(
-                    "INSERT INTO {workers} (id, until)
-                     SELECT DISTINCT owner, 0 FROM {workflows} w
-                     WHERE finished IS NULL AND owner IS NOT NULL
-                     AND NOT EXISTS (SELECT 1 FROM {workers} o WHERE o.id = w.owner)
-                     ON CONFLICT DO NOTHING"
-                ),
-                &[],
-            )
-            .await
-            .map_err(Error::journal)?;
+        let sql = format!(
+            "INSERT INTO {workers} (id, until)
+             SELECT DISTINCT owner, 0 FROM {workflows} w
+             WHERE finished IS NULL AND owner IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM {workers} o WHERE o.id = w.owner)
+             ON CONFLICT DO NOTHING"
+        );
+        self.write(&sql, &[]).await?;
         // Or it gives the workflow to a row that was looked through before.
-        self.pool()
-            .execute(
-                &format!(
-                    "UPDATE {workers} SET remaining = NULL WHERE until = 0 AND remaining IS NOT NULL"
-                ),
-                &[],
-            )
-            .await
-            .map(|_| ())
-            .map_err(Error::journal)
+        let sql = format!(
+            "UPDATE {workers} SET remaining = NULL WHERE until = 0 AND remaining IS NOT NULL"
+        );
+        self.write(&sql, &[]).await.map(|_| ())
     }
 
     async fn renew(&self, length: Duration) -> Result<Lease, Error> {
@@ -1810,16 +1798,17 @@ impl Store for PgJournal {
         let params: [&dyn ToSql; 2] = [&me, &length_ms];
         // The steps may hold every connection of the pool for longer than
         // the lease: it must not run out over that.
-        let pooled = giong::time::timeout(length / 12, self.pool().get()).await;
-        let renewed = match pooled {
-            Ok(Ok(c)) => c.execute(&sql, &params).await,
-            Ok(Err(e)) => Err(e),
-            Err(_) => match self.pool().connect_outside().await {
-                Ok(c) => c.execute(&sql, &params).await,
-                Err(e) => Err(e),
-            },
-        };
-        let renewed = renewed.map_err(Error::journal)?;
+        let renewed =
+            together(
+                async || match giong::time::timeout(length / 12, self.pool().get()).await {
+                    Ok(c) => c?.execute(&sql, &params).await,
+                    Err(_) => {
+                        let c = self.pool().connect_outside().await?;
+                        c.execute(&sql, &params).await
+                    }
+                },
+            );
+        let renewed = renewed.await.map_err(Error::journal)?;
         Ok(if renewed == 1 {
             Lease::Held
         } else {
@@ -1831,14 +1820,8 @@ impl Store for PgJournal {
         let Tables { workers, .. } = self.tables();
         self.gc.close().await;
         self.sends.close().await;
-        self.pool()
-            .execute(
-                &format!("UPDATE {workers} SET until = 0 WHERE id = $1"),
-                &[&self.owner.get()],
-            )
-            .await
-            .map(|_| ())
-            .map_err(Error::journal)
+        let sql = format!("UPDATE {workers} SET until = 0 WHERE id = $1");
+        self.write(&sql, &[&self.owner.get()]).await.map(|_| ())
     }
 
     async fn claim(&self, names: &[String], max: usize) -> Result<Vec<Loaded>, Error> {
@@ -1926,8 +1909,7 @@ impl Store for PgJournal {
         // cannot.
         let error = error.replace('\0', "");
         let params: [&dyn ToSql; 4] = [&&**key, &RunId(run), &self.owner.get(), &error];
-        let written = self.pool().execute(&sql, &params).await;
-        written.map_err(Error::journal)?;
+        self.write(&sql, &params).await?;
         self.gc.backend().finished(key);
         Ok(())
     }
@@ -2063,7 +2045,7 @@ impl Store for PgJournal {
         );
         let (age, mut most, mut gone) = (millis(older_than), max as i64, 0);
         loop {
-            match self.forget_some(&sql, age, most).await {
+            match together(async || self.forget_some(&sql, age, most).await).await {
                 Ok(n) => {
                     gone += n;
                     if n < most || gone >= max as i64 {
