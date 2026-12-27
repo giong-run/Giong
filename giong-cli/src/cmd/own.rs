@@ -42,7 +42,9 @@
 //! or like clockwork while an open page holds each build, or every so many
 //! seconds, more than [`LONGEST_WAIT`] and less than a start takes. Its saves
 //! are known for what they are, though, once `giong dev wait` has said that a
-//! build serves. And what a service writes later than all that is a save:
+//! build serves. That is also why the last line of a service is not learned
+//! while a program asks `giong dev wait` again and again from the first start
+//! on. And what a service writes later than all that is a save:
 //! `giong dev` says what to do about a file that comes the same time after
 //! each start ([`LATER_AFTER`]).
 
@@ -364,8 +366,14 @@ impl Own {
                 sorted.wait = sorted.wait.max(Some(wait));
             }
             if row == Count::Enough {
-                // For a directory, what one of its files was written at besides.
-                let files = || self.written.keys().filter(|p| p.parent() == Some(&*name));
+                // For a directory, what a file that came into it was written
+                // at besides. One that was there all along may be a person's.
+                let came = self.written.get(&name);
+                let new = |(p, at): &(&PathBuf, &BTreeSet<SystemTime>)| {
+                    let below = **p != name && p.starts_with(&name);
+                    below && came.is_some_and(|came| !came.is_disjoint(at))
+                };
+                let files = || self.written.iter().filter(new).map(|(p, _)| p);
                 let also = |what| {
                     let one = |name: &Path| self.has_one(what, name);
                     self.row_of(what, &name) > Count::Short || one(&name) || files().any(|p| one(p))
@@ -921,30 +929,59 @@ mod tests {
         }
     }
 
-    /// The same with a new log for each start: the directory is known for the
-    /// starts, and what each of its files was written at besides counts for it.
+    /// The same with a new log for each start, also in a directory of its own:
+    /// the directory is known for the starts, and what each of its files was
+    /// written at besides counts for it.
     #[test]
     fn a_new_log_for_each_start_is_known_for_its_last_line_too() {
+        for log in ["logs/#.log", "logs/#/app.log"] {
+            let mut row = Row::default();
+            for start in 0..12 {
+                let from = f64::from(start) * 10.0;
+                let name = |n: i32| log.replace('#', &n.to_string());
+                let (old, new) = (name(start - 1), name(start));
+                row.start(from, from + 1.0);
+                let told = row.told(&[(&new, &[from + 0.5], Some("logs"))]);
+                assert_eq!(told.0.is_empty(), start >= 4, "{log}: start {start}");
+                if start > 0 {
+                    row.own.answered = (start > 4).then(|| at(from + 1.05));
+                    row.end(from + 1.0, from + 1.1, None);
+                    let told = row.told(&[(&old, &[from + 1.1], None)]);
+                    // The one before the start that made the directory known is
+                    // not known itself.
+                    assert_eq!(told.0.is_empty(), start > 4, "{log}: end {start}");
+                    row.end(from + 1.0, from + 1.2, Some(from + 1.2));
+                }
+            }
+            // Somebody who saves another file there then is still heard.
+            let told = row.told(&[("logs/README", &[111.15], None)]);
+            assert_eq!(told, built(&["logs/README"]), "{log}");
+        }
+    }
+
+    /// What was saved in a file that had been there all along says nothing of
+    /// the files that the service makes beside it.
+    #[test]
+    fn a_save_beside_new_files_is_not_what_they_are_known_for() {
         let mut row = Row::default();
-        for start in 0..12 {
+        for start in 0..5 {
             let from = f64::from(start) * 10.0;
-            let [old, new] = [start - 1, start].map(|n| format!("logs/{n}.log"));
             row.start(from, from + 1.0);
-            let told = row.told(&[(&new, &[from + 0.5], Some("logs"))]);
-            assert_eq!(told.0.is_empty(), start >= 4, "start {start}");
-            if start > 0 {
-                row.own.answered = (start > 4).then(|| at(from + 1.05));
-                row.end(from + 1.0, from + 1.1, None);
-                let told = row.told(&[(&old, &[from + 1.1], None)]);
-                // The one before the start that made the directory known is
-                // not known itself.
-                assert_eq!(told.0.is_empty(), start > 4, "end {start}");
-                row.end(from + 1.0, from + 1.2, Some(from + 1.2));
+            let new = format!("data/{start}.json");
+            let told = row.told(&[(&new, &[from + 0.5], Some("data"))]);
+            assert_eq!(told.0.is_empty(), start == 4, "start {start}");
+            if start == 2 {
+                // So early that it may be the service's work.
+                let told = row.told(&[("data/page.html", &[from + 2.0], None)]);
+                assert_eq!(told.0, ["data/page.html"]);
+                assert!(!row.saved);
             }
         }
-        // Somebody who saves another file there then is still heard.
-        let told = row.told(&[("logs/README", &[111.15], None)]);
-        assert_eq!(told, built(&["logs/README"]));
+        row.start(50.0, 51.0);
+        row.own.answered = Some(at(51.05));
+        let told = row.told(&[("data/new.html", &[52.0], Some("data"))]);
+        assert_eq!(told, built(&["data/new.html"]));
+        assert!(row.saved);
     }
 
     /// The same for one that the service writes to as it starts and once more
