@@ -646,6 +646,10 @@ async fn web(m: &Meter) {
     }
 }
 
+/// How long the TLS connections of [`idle`] are idle before they park:
+/// longer than it takes to open them all.
+const IDLE_TLS_PARKS: Duration = Duration::from_secs(3);
+
 /// Opens `n` idle connections to a giong-http server in this process from
 /// a child process (`bench-instr idle-client`, blocking std sockets) and
 /// prints the server's heap and RSS growth per connection.
@@ -680,8 +684,12 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
         .expect("the test certificate");
         let acceptor =
             giong_tls::TlsAcceptor::with_certificates(&certs).expect("the test certificate");
-        let _server =
-            giong::spawn(async move { Server::new().serve_tls(listener, acceptor, json).await });
+        // No connection parks before the last one is open: the memory of its
+        // task would serve a later one, and the resident set would depend on
+        // how long the machine takes for the handshakes (after 1 s, -11% on a
+        // slow CI runner, half on a busy machine).
+        let server = Server::new().park_idle_after(IDLE_TLS_PARKS);
+        let _server = giong::spawn(async move { server.serve_tls(listener, acceptor, json).await });
         // One request first, so whatever the server sets up once is not
         // counted.
         let connector =
@@ -777,10 +785,10 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
     while !done.load(Ordering::Acquire) {
         giong::time::sleep(Duration::from_millis(5)).await;
     }
-    // An idle connection parks after Server::park_idle_after (1 s), and its
+    // An idle connection parks after Server::park_idle_after, and its
     // task's memory goes back to the allocator at the latest a second after
     // the last connection parked (`Parking::release_at` in giong-http). Over
-    // TLS, wait until every connection has (2.5 s), or the count would
+    // TLS, wait until every connection has, or the count would
     // depend on how long the handshakes took. The other cases measure what
     // a connection holds before it parks, after 200 ms.
     // BENCH_IDLE_SETTLE_MS overrides them all.
@@ -788,7 +796,7 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(match proto {
-            Proto::Https | Proto::H2Tls => 2500,
+            Proto::Https | Proto::H2Tls => IDLE_TLS_PARKS.as_millis() as u64 + 1500,
             _ => 200,
         });
     giong::time::sleep(Duration::from_millis(settle)).await;

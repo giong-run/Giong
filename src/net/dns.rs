@@ -461,6 +461,7 @@ impl Resolver {
         // under way waits for its result. If that one is dropped first, its
         // waiters see their channel close, and one of them takes over.
         loop {
+            let mut given_up = Vec::new();
             let waiting = match self.inner.flights.borrow_mut().entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut flight) => {
                     let (tx, rx) = oneshot::channel();
@@ -469,7 +470,8 @@ impl Resolver {
                     // before the list would grow, it stays within twice
                     // the lookups that still wait.
                     if waiting.len() == waiting.capacity() {
-                        waiting.retain(|tx| !tx.is_closed());
+                        let all = std::mem::take(waiting).into_iter();
+                        (given_up, *waiting) = all.partition(|tx| tx.is_closed());
                         waiting.reserve(waiting.len().max(4));
                     }
                     waiting.push(tx);
@@ -480,6 +482,10 @@ impl Resolver {
                     break;
                 }
             };
+            // Outside the borrow: with the channel goes the waker of who gave
+            // up, and with that maybe a task that looks up another name and
+            // now leaves the map.
+            drop(given_up);
             if let Ok(result) = waiting.await {
                 return result;
             }
@@ -492,7 +498,10 @@ impl Resolver {
         // make every lookup's future (and every connect's by name) that
         // large, in every task that connects. Only a lookup that goes to the
         // network allocates it; one allocation is nothing next to a query.
-        let result = Box::pin(self.resolve(host, &key)).await;
+        // Outside the budget of the task that asked first: with its I/O
+        // slots taken it could not ask over TCP, and the lookups that wait
+        // for this one would time out with it.
+        let result = Box::pin(crate::budget::run_outside(self.resolve(host, &key))).await;
         for waiter in flight.land() {
             let _ = waiter.send(copy_result(&result));
         }
@@ -877,8 +886,25 @@ fn query_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     use crate::sys::socket::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     crate::sys::set_exclusive_address(&sock)?;
-    sock.bind(&local.into())?;
+    bind_again(|| sock.bind(&local.into()))?;
     Ok(sock.into())
+}
+
+/// Calls `bind` again when it fails with `WSAENOBUFS`. A bind to port 0 meets
+/// that now and then on Windows, and the next one works: 167 of 167 on CI's
+/// runners, most within 50 µs. Without this the query fails, and the lookup
+/// asks the server both of its questions again, or fails too when it has no
+/// attempt left.
+#[cfg(any(windows, test))]
+fn bind_again(mut bind: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const WSAENOBUFS: i32 = 10055;
+    for _ in 0..3 {
+        match bind() {
+            Err(e) if e.raw_os_error() == Some(WSAENOBUFS) => {}
+            done => return done,
+        }
+    }
+    bind()
 }
 
 async fn exchange_tcp(
@@ -1524,6 +1550,56 @@ mod tests {
         });
     }
 
+    /// With a lookup given up goes its waker, which may be the last to own a
+    /// task that looks up another name: that lookup leaves the map as well,
+    /// instead of keeping the name from being looked up ever again.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn a_lookup_given_up_may_take_another_with_it() {
+        type Lookup = Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>>>>;
+        thread_local! {
+            static OWNED: RefCell<Option<Lookup>> = const { RefCell::new(None) };
+        }
+        struct Owns;
+        impl std::task::Wake for Owns {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        impl Drop for Owns {
+            fn drop(&mut self) {
+                drop(OWNED.take());
+            }
+        }
+
+        let server = half_a_server(false);
+        crate::block_on(async {
+            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
+            let look_up = |name: &'static str| -> Lookup {
+                let r = r.clone();
+                Box::pin(async move { r.lookup_ip(name).await })
+            };
+            let once = |lookup: &mut Lookup, waker: &std::task::Waker| {
+                let mut cx = std::task::Context::from_waker(waker);
+                assert!(lookup.as_mut().poll(&mut cx).is_pending());
+            };
+            let noop = std::task::Waker::noop();
+            let mut under_way = look_up("slow.test");
+            once(&mut under_way, noop);
+            let mut other = look_up("other.test");
+            once(&mut other, noop);
+            OWNED.set(Some(other));
+            let owns = std::task::Waker::from(std::sync::Arc::new(Owns));
+            once(&mut look_up("slow.test"), &owns);
+            drop(owns);
+            assert!(r.inner.flights.borrow().contains_key("other.test"));
+            for _ in 0..20 {
+                once(&mut look_up("slow.test"), noop);
+            }
+            assert!(OWNED.take().is_none(), "the waker is still kept");
+            assert!(!r.inner.flights.borrow().contains_key("other.test"));
+            assert!(r.inner.flights.borrow().contains_key("slow.test"));
+        });
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sockets")]
     fn lookups_given_up_do_not_pile_up_behind_the_one_under_way() {
@@ -1559,6 +1635,28 @@ mod tests {
         // bind take the port's datagrams unless the first bind is exclusive.
         let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
         assert!(taken.is_err(), "bound {:?} over the query's port", taken);
+    }
+
+    #[test]
+    fn a_bind_refused_for_a_moment_is_made_again() {
+        // Fails `refused` times with OS error `code`; how often it was called.
+        let calls = |refused: usize, code: i32| {
+            let mut calls = 0;
+            let done = bind_again(|| {
+                calls += 1;
+                if calls <= refused {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                Ok(())
+            });
+            (calls, done.err().and_then(|e| e.raw_os_error()))
+        };
+        assert_eq!(calls(0, 10055), (1, None));
+        assert_eq!(calls(1, 10055), (2, None));
+        assert_eq!(calls(3, 10055), (4, None));
+        // Refused for good, or for another reason (WSAEACCES).
+        assert_eq!(calls(9, 10055), (4, Some(10055)));
+        assert_eq!(calls(9, 10013), (1, Some(10013)));
     }
 
     /// The threads that read the system stamps, for the test below.

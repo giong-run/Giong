@@ -192,6 +192,99 @@ fn a_dropped_waiting_reservation_leaves_the_queue() {
     });
 }
 
+/// Whoever gives up may have held up others, and wakes them as it goes. What
+/// one of their wakers panics with is neither its loss nor that of the next.
+#[test]
+fn a_waker_that_panics_holds_up_nobody_behind_it() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new().memory(10));
+        let _held = b.try_reserve(5).unwrap();
+        let mut large = Box::pin(b.reserve(10));
+        assert!(poll_once(&mut large).is_none());
+        let waker = std::task::Waker::from(Arc::new(Panics));
+        let mut broken = Box::pin(b.reserve(1));
+        let polled = broken.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        let same = b.clone();
+        let next = giong::spawn(async move { same.reserve(1).await.unwrap().bytes() });
+        while b.stats().memory.waiting < 3 {
+            giong::yield_now().await;
+        }
+        drop(large);
+        let next = giong::time::timeout(Duration::from_secs(20), next).await;
+        assert_eq!(next.expect("nobody woke it").unwrap(), 1);
+        assert_eq!(broken.await.unwrap().bytes(), 1);
+    });
+}
+
+/// An operation that has used up the task's share of this turn wakes the task
+/// as it starts, on epoll and kqueue. If that waker panics, the operation has
+/// not begun, and its I/O slot is free again.
+#[test]
+fn an_operation_that_does_not_start_holds_no_slot() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new().io(1));
+        let same = b.clone();
+        #[allow(clippy::async_yields_async)]
+        let task = b.spawn(async move {
+            let (writer, _reader) = giong::net::UnixStream::pair().unwrap();
+            let waker = std::task::Waker::from(Arc::new(Panics));
+            let writes = std::panic::AssertUnwindSafe(|| {
+                let mut cx = Context::from_waker(&waker);
+                // As many as it takes: they are done at once, until none is.
+                while pin!(writer.write_all("x")).poll(&mut cx).is_ready() {}
+            });
+            let panicked = std::panic::catch_unwind(writes).is_err();
+            let kind = giong::driver_kind();
+            let at_once = matches!(kind, DriverKind::Epoll | DriverKind::Kqueue);
+            assert_eq!(panicked, at_once, "{kind}");
+            settle().await;
+            assert_eq!(same.stats().io.used, 0);
+            assert_eq!(giong::observe::worker_stats().tracked_ops, 0);
+        });
+        task.await.await.unwrap();
+    });
+}
+
+/// A file whose close still waits for an I/O slot when it is given up is closed
+/// all the same.
+#[cfg(unix)]
+#[test]
+fn a_close_given_up_before_it_got_a_slot_closes_the_file() {
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new().io(1));
+        #[allow(clippy::async_yields_async)]
+        let task = b.spawn(async {
+            let (silent, _open) = giong::net::UnixStream::pair().unwrap();
+            let mut read = Box::pin(silent.read(vec![0; 8]));
+            assert!(poll_once(&mut read).is_none());
+            // A socket, whose peer hears of the close.
+            let (file, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let file = giong::fs::File::from_std(std::os::fd::OwnedFd::from(file).into());
+            // Under ThreadSanitizer, io_uring's close is a close(2) at once.
+            let at_once = cfg!(giong_tsan) && giong::driver_kind() == DriverKind::IoUring;
+            let waits = poll_once(&mut Box::pin(file.close())).is_none();
+            assert_eq!(waits, !at_once);
+            peer
+        });
+        let peer = giong::net::UnixStream::from_std(task.await.await.unwrap());
+        let end = giong::time::timeout(Duration::from_secs(20), peer.recv()).await;
+        assert!(end.expect("the file is still open").unwrap().is_empty());
+    });
+}
+
 #[test]
 fn a_granted_but_dropped_reservation_gives_its_bytes_back() {
     giong::block_on(async {
@@ -490,5 +583,105 @@ fn work_outside_any_budget_is_not_charged() {
         giong::spawn_compute(|| ()).await.unwrap();
         assert_eq!(b.stats().tasks.peak, 0);
         assert_eq!(b.stats().compute.peak, 0);
+    });
+}
+
+/// An operation of a budget that is given up takes along what the driver holds
+/// for others that were. The panic of one of those buffers was the loss of
+/// the task that gave its operation up, and aborted the process when that one
+/// was panicking already.
+#[test]
+fn a_buffer_that_panics_when_dropped_is_no_loss_of_who_gives_up_next() {
+    struct Bomb(Vec<u8>);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the destructor of this buffer panics");
+        }
+    }
+    // SAFETY: the bytes are those of the vector, which nothing changes or
+    // moves while the value lives.
+    unsafe impl giong::IoBuf for Bomb {
+        fn as_ptr(&self) -> *const u8 {
+            self.0.as_ptr()
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new().io(4));
+        #[allow(clippy::async_yields_async)]
+        let task = b.spawn(async {
+            let (one, _unread) = giong::net::UnixStream::pair().unwrap();
+            let (two, _unread) = giong::net::UnixStream::pair().unwrap();
+            let mut writes = [&one, &two].map(|full| {
+                let all = Bomb(vec![1; 8 << 20]);
+                Box::pin(async move { drop(full.write_all(all).await.0) })
+            });
+            assert!(writes.iter_mut().all(|w| poll_once(w).is_none()));
+            panic!("on purpose");
+        });
+        let why = task.await.await.unwrap_err().try_into_panic().unwrap();
+        assert_eq!(why.downcast_ref::<&str>(), Some(&"on purpose"));
+        settle().await;
+        assert_eq!(b.stats().io.used, 0);
+    });
+}
+
+#[test]
+fn what_starts_outside_is_charged_to_nobody() {
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new());
+        let (tx, rx) = giong::sync::oneshot::channel::<()>();
+        #[allow(clippy::async_yields_async)]
+        let task = b.spawn(async move {
+            let late = budget::outside(|| {
+                assert!(budget::current().is_none());
+                giong::spawn(async move {
+                    assert!(budget::current().is_none());
+                    rx.await
+                })
+            });
+            budget::run_outside(async {
+                giong::yield_now().await;
+                assert!(budget::current().is_none());
+                giong::spawn_compute(|| ()).await.unwrap();
+            })
+            .await;
+            // The task itself is still the budget's, after a panic too.
+            assert_eq!(budget::current().unwrap().name(), "t");
+            let panics = || budget::outside(|| panic!("on purpose"));
+            std::panic::catch_unwind(panics).unwrap_err();
+            assert_eq!(budget::current().unwrap().name(), "t");
+            late
+        });
+        let late = task.await.await.unwrap();
+        let stats = b.stats();
+        assert_eq!((stats.tasks.used, stats.tasks.peak), (0, 1), "{stats:?}");
+        assert_eq!(stats.compute.peak, 0, "{stats:?}");
+        tx.send(()).unwrap();
+        late.await.unwrap().unwrap();
+    });
+    // Outside a runtime there is no budget to leave.
+    assert_eq!(budget::outside(|| 7), 7);
+}
+
+/// What another worker does for a budget's work is charged to that budget, and
+/// nothing after it.
+#[test]
+fn work_within_a_budget_is_charged_to_it() {
+    giong::block_on(async {
+        let b = Budget::new("t", Limits::new());
+        let name = || budget::current().map(|b| b.name().to_owned());
+        let task = budget::within(Some(&b), || {
+            assert_eq!(name().as_deref(), Some("t"));
+            assert_eq!(budget::outside(name), None);
+            assert_eq!(budget::within(None, name), None);
+            giong::spawn(async move { name() })
+        });
+        assert_eq!(name(), None);
+        assert_eq!(b.stats().tasks.used, 1);
+        assert_eq!(task.await.unwrap().as_deref(), Some("t"));
+        assert_eq!(b.stats().tasks.used, 0);
     });
 }

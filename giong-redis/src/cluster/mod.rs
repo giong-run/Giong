@@ -181,7 +181,10 @@ impl Node {
             };
             let Some(attempt) = waiting_for else {
                 let mut opening = Opening { node: self };
-                let result = Client::connect(&self.config).await;
+                // Outside the budget of the task that needs it first: every
+                // task of the worker shares the connection.
+                let connect = Client::connect(&self.config);
+                let result = giong::budget::run_outside(connect).await;
                 return opening.finish(result.map(Rc::new));
             };
             poll_fn(|cx| {
@@ -240,7 +243,7 @@ impl Drop for Opening<'_> {
         c.opening = false;
         c.attempts += 1;
         for w in c.waiters.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -340,7 +343,9 @@ impl Cluster {
         }
         let mut last = None;
         for seed in seeds {
-            match first_contact(seed).await {
+            // Outside the budget of the task that connects: the connection
+            // serves its node for every task that uses the cluster.
+            match giong::budget::run_outside(first_contact(seed)).await {
                 Ok((client, ranges, keys)) => {
                     let inner = Rc::new(Inner {
                         template: template.clone(),
@@ -1077,10 +1082,11 @@ impl Inner {
                 return;
             }
         }
+        // Not a task of the budget that the redirected command ran in: the map
+        // is every task's (see `refresh_now`).
         let inner = self.clone();
-        drop(giong::spawn(async move {
-            let _ = inner.refresh_now().await;
-        }));
+        let refresh = async move { drop(inner.refresh_now().await) };
+        drop(giong::budget::outside(|| giong::spawn(refresh)));
     }
 
     /// Reads the slot map again, or waits for the read under way.
@@ -1107,7 +1113,8 @@ impl Inner {
             return Ok(());
         }
         let _ending = Ending { inner: self };
-        self.read_map().await
+        // For every task, not only the one that met the redirection.
+        giong::budget::run_outside(self.read_map()).await
     }
 
     /// Asks the known primaries, then the seeds, for the slot map.
@@ -1173,7 +1180,7 @@ impl Drop for Ending<'_> {
         r.done += 1;
         r.last = Some(Instant::now());
         for w in r.waiters.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

@@ -892,6 +892,47 @@ fn a_file_is_closed_only_once_a_blocking_thread_is_done_with_it() {
     }
 }
 
+/// An operation keeps a clone of the waker as it starts, and a waker made by
+/// hand may panic in that. On epoll, the operation that did not start was
+/// counted as one that uses the file, which then stayed open for good.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn an_operation_that_does_not_start_keeps_no_file_open() {
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |_| panic!("this waker panics when it is cloned"),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    // SAFETY: the functions use no data.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    giong::block_on(async {
+        for close in [false, true] {
+            // A socket, whose peer hears of the close.
+            let (file, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let file = File::from_std(std::os::fd::OwnedFd::from(file).into());
+            let peer = giong::net::UnixStream::from_std(peer);
+            let poll = std::panic::AssertUnwindSafe(|| {
+                let mut cx = Context::from_waker(&waker);
+                if close {
+                    std::pin::pin!(file.close()).poll(&mut cx).is_ready()
+                } else {
+                    std::pin::pin!(file.sync_all()).poll(&mut cx).is_ready()
+                }
+            });
+            // Under ThreadSanitizer, io_uring's close is a close(2) at once.
+            let io_uring = giong::driver_kind() == giong::DriverKind::IoUring;
+            let clones = !(cfg!(giong_tsan) && io_uring && close);
+            assert_eq!(std::panic::catch_unwind(poll).is_err(), clones);
+            let end = timeout(Duration::from_secs(20), peer.recv()).await;
+            let end = end.unwrap_or_else(|_| panic!("still open (closed by hand: {close})"));
+            assert!(end.unwrap().is_empty());
+        }
+    });
+}
+
 /// The file descriptor `fd` refers to.
 #[cfg(target_os = "linux")]
 fn fd_path(fd: i32) -> std::path::PathBuf {

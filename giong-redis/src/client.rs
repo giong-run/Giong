@@ -524,7 +524,7 @@ impl Drop for Client {
         let mut st = self.conn.state.borrow_mut();
         st.closing = true;
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -672,11 +672,11 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         if deadline.is_some() {
             if let Some(w) = st.reader.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
         Ok(slot)
@@ -691,10 +691,10 @@ impl Conn {
             }
             st.broken = Some(err.clone());
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             for w in st.room.drain(..) {
-                w.wake();
+                crate::wake(w);
             }
             std::mem::take(&mut st.queue)
         };
@@ -704,7 +704,7 @@ impl Conn {
             let mut inner = slot.inner.borrow_mut();
             inner.outcome = Some(Err(err.clone()));
             if let Some(w) = inner.waker.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
         self.stream.shutdown(Shutdown::Both);
@@ -731,7 +731,7 @@ impl Conn {
                         inner.one = None;
                         inner.replies = Vec::new();
                         if let Some(w) = inner.waker.take() {
-                            w.wake();
+                            crate::wake(w);
                         }
                     }
                 }
@@ -855,7 +855,7 @@ impl Conn {
                 // The client is gone and the last reply came: the write
                 // loop closes the connection.
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         }
@@ -871,7 +871,7 @@ impl Conn {
         };
         inner.outcome = Some(outcome);
         if let Some(w) = inner.waker.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -998,7 +998,7 @@ async fn write_loop(conn: Rc<Conn>) {
             }
             if !st.out.is_empty() {
                 for w in st.room.drain(..) {
-                    w.wake();
+                    crate::wake(w);
                 }
                 return Poll::Ready(Some(std::mem::replace(
                     &mut st.out,

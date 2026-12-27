@@ -757,9 +757,9 @@ impl Guard {
                 })
             }
             Err(e) => {
-                eprintln!(
+                crate::error::say(format_args!(
                     "giong: the wait guard could not start its thread ({e}); running without it"
-                );
+                ));
                 None
             }
         }
@@ -926,7 +926,7 @@ fn check(rt: &RuntimeShared, after: Duration) {
             .collect()
     };
     for waker in wakers {
-        waker.wake();
+        crate::executor::wake(waker);
     }
 }
 
@@ -991,7 +991,7 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
         report.wait.ended = !waiting;
         rt.waits.update(report.id, &report.wait);
         if !waiting {
-            eprintln!("{}", ended_line(&report.wait));
+            crate::error::say(format_args!("{}", ended_line(&report.wait)));
         }
         waiting
     });
@@ -1049,7 +1049,7 @@ fn look(rt: &Arc<RuntimeShared>, after: Duration, memory: &mut Memory, last: boo
             cause,
             holder,
         };
-        eprintln!("{}", line(&wait));
+        crate::error::say(format_args!("{}", line(&wait)));
         match id {
             Some(id) => rt.waits.update(id, &wait),
             None => rt.waits.push(seq, wait.clone()),

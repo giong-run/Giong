@@ -602,7 +602,7 @@ impl Tx {
 
     fn wake_all(&mut self) {
         for w in self.waiters.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

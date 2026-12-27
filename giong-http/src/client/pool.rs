@@ -103,7 +103,7 @@ impl HostPool {
 fn grant(waiter: &Waiter, grant: Grant) {
     *waiter.grant.borrow_mut() = Some(grant);
     if let Some(w) = waiter.waker.borrow_mut().take() {
-        w.wake();
+        crate::wake(w);
     }
 }
 

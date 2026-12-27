@@ -23,6 +23,7 @@
 //! giong-tls and giong-quic each keep an identical copy of the files in
 //! `src/pq`; a change to one goes to both.
 
+use std::io::Write as _;
 use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -545,7 +546,8 @@ fn setting(name: &str, known: &[&'static str]) -> Setting {
             Some(k) => Setting::Known(k),
             None => {
                 let value = v.to_string_lossy().into_owned();
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "giong-tls: {name}={value:?} is not a value giong-tls knows ({}): it is \
                      taken as {}",
                     known.join(", "),

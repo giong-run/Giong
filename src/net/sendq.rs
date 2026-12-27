@@ -21,12 +21,14 @@
 
 use std::future::poll_fn;
 use std::io;
+use std::mem;
 #[cfg(unix)]
 use std::ptr;
-use std::task::{Poll, Waker};
+use std::task::Poll;
 
 use crate::sys::socket::SockAddr;
 
+use crate::executor::KeptWaker;
 use crate::runtime;
 use crate::slab::Slab;
 use crate::sys::RawSock as RawFd;
@@ -43,7 +45,7 @@ const NO_SOCKET: RawFd = RawFd::MAX;
 /// What became of a queued datagram.
 enum State {
     /// Waiting for the end of the turn; the waker of its sender.
-    Queued(Waker),
+    Queued(KeptWaker),
     /// `sendmmsg`'s answer: bytes sent, or a negative errno.
     Done(isize),
     /// The socket had no room: the sender takes the slower path.
@@ -96,8 +98,8 @@ impl SendQueue {
     }
 
     /// Sends what is queued and returns the wakers of the senders.
-    pub(crate) fn flush(&mut self) -> Vec<Waker> {
-        let order = std::mem::take(&mut self.order);
+    pub(crate) fn flush(&mut self) -> Vec<KeptWaker> {
+        let order = mem::take(&mut self.order);
         let mut wakers = Vec::with_capacity(order.len());
         let mut i = 0;
         while i < order.len() {
@@ -121,7 +123,7 @@ impl SendQueue {
 
     /// One `sendmmsg` (more after an error) for `keys`, all on one socket.
     #[cfg(unix)]
-    fn send_run(&mut self, keys: &[usize], wakers: &mut Vec<Waker>) {
+    fn send_run(&mut self, keys: &[usize], wakers: &mut Vec<KeptWaker>) {
         let mut iov: Vec<libc::iovec> = Vec::with_capacity(keys.len());
         let mut msgs: Vec<crate::sys::MMsgHdr> = Vec::with_capacity(keys.len());
         let fd = self.entries.get(keys[0]).map_or(NO_SOCKET, |e| e.fd);
@@ -135,7 +137,7 @@ impl SendQueue {
         for (n, &k) in keys.iter().enumerate() {
             let e = self.entries.get(k).expect("queued datagram");
             // SAFETY: an all-zero `mmsghdr` is a valid empty header.
-            let mut m: crate::sys::MMsgHdr = unsafe { std::mem::zeroed() };
+            let mut m: crate::sys::MMsgHdr = unsafe { mem::zeroed() };
             if let Some(a) = &e.addr {
                 m.msg_hdr.msg_name = a.as_ptr().cast_mut().cast();
                 m.msg_hdr.msg_namelen = a.len();
@@ -191,7 +193,7 @@ impl SendQueue {
     /// takes several datagrams. A socket without room ends the run, and the
     /// rest wait for room on their own.
     #[cfg(windows)]
-    fn send_run(&mut self, keys: &[usize], wakers: &mut Vec<Waker>) {
+    fn send_run(&mut self, keys: &[usize], wakers: &mut Vec<KeptWaker>) {
         for (at, &k) in keys.iter().enumerate() {
             let e = self.entries.get(k).expect("queued datagram");
             let res = loop {
@@ -230,9 +232,9 @@ impl SendQueue {
         }
     }
 
-    fn finish(&mut self, key: usize, state: State, wakers: &mut Vec<Waker>) {
+    fn finish(&mut self, key: usize, state: State, wakers: &mut Vec<KeptWaker>) {
         if let Some(e) = self.entries.get_mut(key) {
-            if let State::Queued(w) = std::mem::replace(&mut e.state, state) {
+            if let State::Queued(w) = mem::replace(&mut e.state, state) {
                 wakers.push(w);
             }
         }
@@ -246,13 +248,16 @@ struct Guard(Option<usize>);
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(key) = self.0.take() {
-            runtime::try_with_worker(|w| {
+            let gone = runtime::try_with_worker(|w| {
                 let mut q = w.sends.borrow_mut();
-                q.entries.remove(key);
                 if let Some(at) = q.order.iter().position(|&k| k == key) {
                     q.order.remove(at);
                 }
+                q.entries.remove(key)
             });
+            // After the borrow: the waker in it may own the future of
+            // another datagram, which then has to leave the queue too.
+            drop(gone);
         }
     }
 }
@@ -317,7 +322,7 @@ pub(crate) async unsafe fn send(
                     buf,
                     len,
                     addr: addr.cloned(),
-                    state: State::Queued(cx.waker().clone()),
+                    state: State::Queued(KeptWaker::new(cx.waker())),
                 });
                 q.order.push(key);
                 w.turn_end.set(w.turn_end.get() | runtime::SENDS_WAITING);
@@ -328,7 +333,10 @@ pub(crate) async unsafe fn send(
             let sent = match &mut e.state {
                 State::Queued(waker) => {
                     if !waker.will_wake(cx.waker()) {
-                        *waker = cx.waker().clone();
+                        let old = mem::replace(waker, KeptWaker::new(cx.waker()));
+                        // After the borrow, as in `Guard`.
+                        drop(q);
+                        drop(old);
                     }
                     return Poll::Pending;
                 }

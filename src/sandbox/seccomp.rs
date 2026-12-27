@@ -4,8 +4,9 @@
 //!
 //! It is a list of doors, not a list of everything a process may call: the
 //! allocator, threads, timers, the vault of `giong-tls` (`memfd_secret`,
-//! `pkey_mprotect`, `mseal`) and every operation on a descriptor the process
-//! already has keep working. What it refuses, with `EPERM`:
+//! `pkey_mprotect`, `mseal`) and reading, writing, sending and receiving on
+//! a descriptor the process already has keep working. What it refuses, with
+//! `EPERM`:
 //!
 //! - running another program (`execve`, `execveat`), which also closes the
 //!   hole of CVE-2026-80713 (Linux 7.0 to 7.1.7 drop per-task io_uring
@@ -23,8 +24,14 @@
 //! - operations by path beyond the sandbox's
 //!   [`FileAccess`](super::FileAccess): opening (by the open's flags, which
 //!   the program can test), creating, removing, renaming, linking,
-//!   truncating by path, changing modes, owners, times and extended
-//!   attributes;
+//!   truncating by path, changing modes, owners, times, extended attributes
+//!   and flags;
+//! - changing the mode, owner, times and extended attributes of a file that
+//!   is open, unless the sandbox allows every operation by path. A service
+//!   could otherwise open a file it only reads to others, as its owner or as
+//!   root, and as root make a program run as root for anyone. The contents
+//!   can still be written through a descriptor that is open for writing, and
+//!   the `chattr` flags changed, by `ioctl`;
 //! - new sockets beyond the sandbox's [`Network`](super::Network): none at
 //!   all with [`Network::None`](super::Network::None) (and no `connect`,
 //!   `bind` or `listen`); with [`Network::Connect`](super::Network::Connect)
@@ -100,6 +107,10 @@ pub(crate) struct Calls {
     /// Changes by path, refused unless the sandbox allows
     /// [`FileAccess::ReadWrite`].
     pub(crate) path_changes: &'static [u32],
+    /// Changes of who may use an open file, refused as those by path are:
+    /// extended attributes hold access control lists and the capabilities of
+    /// programs. (`futimens` is `utimensat`, among those by path.)
+    pub(crate) open_file_changes: &'static [u32],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -204,6 +215,13 @@ pub(crate) const X86_64: Calls = Calls {
         198, // lremovexattr
         463, // setxattrat
         466, // removexattrat
+        469, // file_setattr
+    ],
+    open_file_changes: &[
+        91,  // fchmod
+        93,  // fchown
+        190, // fsetxattr
+        199, // fremovexattr
     ],
 };
 
@@ -286,6 +304,13 @@ pub(crate) const AARCH64: Calls = Calls {
         15,  // lremovexattr
         463, // setxattrat
         466, // removexattrat
+        469, // file_setattr
+    ],
+    open_file_changes: &[
+        52, // fchmod
+        55, // fchown
+        7,  // fsetxattr
+        16, // fremovexattr
     ],
 };
 
@@ -435,6 +460,7 @@ pub(crate) fn program(calls: &Calls, policy: Policy) -> Vec<Insn> {
     let mut denied: Vec<u32> = calls.always.to_vec();
     if policy.files != FileAccess::ReadWrite {
         denied.extend_from_slice(calls.path_changes);
+        denied.extend_from_slice(calls.open_file_changes);
         denied.extend(calls.creat);
     }
     let opens_by_flags = match policy.files {
@@ -686,9 +712,6 @@ pub(crate) mod tests {
                 EPERM
             );
             assert_eq!(r(calls.openat2, [0; 6]), EPERM);
-            for &nr in calls.path_changes {
-                assert_eq!(r(nr, [0; 6]), EPERM, "call {nr}");
-            }
             if let Some(open) = calls.open {
                 assert_eq!(
                     r(open, [0, libc::O_RDONLY as u64, 0, 0, 0, 0]),
@@ -715,18 +738,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// Also where Landlock decides on opens: it has no rule for these.
     #[test]
-    fn read_write_leaves_paths_alone() {
-        let p = program(
-            &X86_64,
-            policy(FileAccess::ReadWrite, Network::Connect, false),
-        );
-        for nr in [257, 437, 2, 85, 263, 82] {
-            assert_eq!(
-                run(&p, X86_64.audit_arch, nr, [0; 6]),
-                SECCOMP_RET_ALLOW,
-                "{nr}"
-            );
+    fn changes_of_files_need_read_write() {
+        for calls in [X86_64, AARCH64] {
+            for files in [FileAccess::None, FileAccess::ReadOnly] {
+                for (landlock, audit) in [(false, false), (true, false), (false, true)] {
+                    let mut pol = policy(files, Network::Connect, landlock);
+                    pol.audit = audit;
+                    let p = program(&calls, pol);
+                    let want = if audit { SECCOMP_RET_LOG } else { EPERM };
+                    for &nr in calls.path_changes.iter().chain(calls.open_file_changes) {
+                        let got = run(&p, calls.audit_arch, nr, [0; 6]);
+                        assert_eq!(got, want, "call {nr}, {pol:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_write_leaves_files_alone() {
+        for calls in [X86_64, AARCH64] {
+            let all = policy(FileAccess::ReadWrite, Network::Connect, false);
+            let p = program(&calls, all);
+            let opens = [calls.openat, calls.openat2];
+            let changes = calls.path_changes.iter().chain(calls.open_file_changes);
+            for &nr in changes.chain(&opens).chain(&calls.open).chain(&calls.creat) {
+                assert_eq!(
+                    run(&p, calls.audit_arch, nr, [0; 6]),
+                    SECCOMP_RET_ALLOW,
+                    "{nr}"
+                );
+            }
         }
     }
 
@@ -850,6 +894,42 @@ pub(crate) mod tests {
             assert_eq!(nr, sys as u32);
             assert!(c.path_changes.contains(&nr));
         }
+    }
+
+    /// Calls added since Linux 5.1 have one number on every architecture.
+    #[test]
+    fn both_tables_refuse_the_same_new_calls() {
+        let new = |calls: &[u32]| -> Vec<u32> {
+            let mut new: Vec<_> = calls.iter().copied().filter(|&nr| nr >= 424).collect();
+            new.sort_unstable();
+            new
+        };
+        assert_eq!(new(X86_64.path_changes), new(AARCH64.path_changes));
+        assert_eq!(new(X86_64.always), new(AARCH64.always));
+    }
+
+    /// The numbers of both tables, so that a slip in one shows on a machine
+    /// of the other kind too.
+    #[test]
+    fn changes_of_open_files_are_named_by_number() {
+        assert_eq!(X86_64.open_file_changes, [91, 93, 190, 199]);
+        assert_eq!(AARCH64.open_file_changes, [52, 55, 7, 16]);
+        for calls in [X86_64, AARCH64] {
+            assert!(calls.path_changes.contains(&469)); // file_setattr
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn changes_of_open_files_match_the_c_library() {
+        let changes = [
+            libc::SYS_fchmod,
+            libc::SYS_fchown,
+            libc::SYS_fsetxattr,
+            libc::SYS_fremovexattr,
+        ];
+        let named = NATIVE.unwrap().open_file_changes;
+        assert_eq!(named, changes.map(|sys| sys as u32));
     }
 
     #[test]

@@ -38,6 +38,7 @@
 //! leave it. With several servers on a worker, the shortest target applies.
 
 use std::cell::{Cell, RefCell};
+use std::io::Write as _;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -175,7 +176,8 @@ impl State {
             return;
         }
         self.unreported.set((0, Some(now)));
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1135 refused {} request(s) on this worker: the time ready work \
              waits for it ({} ms) stayed above max_queue_delay ({} ms), and it admits {:.0}% of \
              new requests; see docs/errors/E1135.md",
@@ -248,7 +250,10 @@ pub(crate) fn admit(target_us: u32) -> bool {
         }
     });
     if !state.probing.replace(true) {
-        drop(giong::spawn(probe(state.clone())));
+        // For every request of the worker: outside the budget of the task that
+        // the first one came in on.
+        let probe = probe(state.clone());
+        drop(giong::budget::outside(|| giong::spawn(probe)));
     }
     state.admit_one()
 }
@@ -304,6 +309,7 @@ async fn probe(state: Rc<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use giong::budget::{Budget, Limits};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -357,6 +363,19 @@ mod tests {
         assert_eq!(s.admit.get(), 1.0);
         s.update(MS, t + 310 * MS);
         assert_eq!(s.admit.get(), 1.0);
+    }
+
+    /// It measures for every request of the worker, for as long as there are
+    /// any: not in a place that the tenant with the first one has paid for.
+    #[test]
+    fn the_probe_is_outside_the_budget_of_the_first_request() {
+        giong::block_on(async {
+            let tenant = Budget::new("tenant", Limits::new().tasks(1));
+            let first = tenant.spawn(async { admit(target_us(20 * MS)) });
+            assert!(first.await.await.unwrap());
+            assert!(STATE.with_borrow(|s| s.as_ref().unwrap().probing.get()));
+            assert_eq!(tenant.stats().tasks.used, 0);
+        });
     }
 
     #[test]

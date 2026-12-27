@@ -115,7 +115,7 @@ pub(crate) use linux::callers_own;
 mod linux {
     use std::ffi::OsStr;
     use std::fmt;
-    use std::io;
+    use std::io::{self, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -549,7 +549,7 @@ mod linux {
         // socket. Not `main` either: a server that starts key processes
         // would start one more, and that one the next.
         if let Err(why) = callers_own(0) {
-            eprintln!("{NAME}: {why}");
+            let _ = writeln!(std::io::stderr(), "{NAME}: {why}");
             // SAFETY: as below.
             unsafe { libc::_exit(1) }
         }
@@ -557,7 +557,7 @@ mod linux {
         let code = match serve() {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("{NAME}: {e}");
+                let _ = writeln!(std::io::stderr(), "{NAME}: {e}");
                 1
             }
         };

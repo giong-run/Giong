@@ -597,7 +597,7 @@ The runtime's sandbox allows operations by path only as far as its `FileAccess` 
 - `FileAccess::ReadOnly`: opening for reading and reading metadata; not opening for writing, creating or truncating, removing, renaming or creating directories.
 - `FileAccess::ReadWrite`: every operation by path.
 
-giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited.
+giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited, except that after `giong::sandbox::seal()` the kernel answers `EPERM` to a change of an open file's mode, owner, times or extended attributes without `FileAccess::ReadWrite`.
 
 Where the kernel has the sandbox's layers, it refuses the same operations submitted to io_uring by anything else in the process, with `EACCES` (see `giong::sandbox`).
 
@@ -707,7 +707,7 @@ The old process gets no acknowledgement for the batch, and closes those connecti
 ## How to fix it
 
 - Deploy builds whose giong-http writes the same hand-over format: the version is in the message. A deploy across a format change drops connections once, as a deploy without hand-over does.
-- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Use one hand-over path per kind of listener when a service serves both HTTP and HTTPS.
+- Give the old and the new process the same listeners in the same order, so that each accept loop hands its connections to one that serves the same kind. Give each listener of a service a hand-over path of its own, such as HTTP and HTTPS: servers of one kind that share a path take up each other's connections, without an error.
 - A malformed batch from a process of the same build is a bug in giong: report it with the message.
 
 [All error codes](README.md)
@@ -1337,9 +1337,9 @@ Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(S
 
 ## What happened
 
-`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open, a removal and a change of an open file's mode beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT` or `EBADF`).
 
-None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
+None of the attempts can do harm when it is not refused: they name a path that does not exist, a descriptor that is not open, `/dev/null`, and a directory such as `/dev`, which cannot be removed as a file; and they close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
 
 The usual cause is a kernel that lacks a layer the sandbox's settings rely on. For example, `FileAccess::ReadOnly` relies on io_uring's open filters (Linux 7.0) or on a Landlock domain for every thread (Landlock ABI 8, `LANDLOCK_RESTRICT_SELF_TSYNC`) to refuse an open for writing submitted to a worker's ring; a kernel with neither lets it through. `giong::sandbox::report()` says what each layer got.
 
@@ -1634,6 +1634,7 @@ Opening the connection failed: the host name did not resolve, the TCP connection
 - Check the host and the port, and that the server is reachable from here (`curl -v` from the same machine or container shows the same thing).
 - For certificate errors, see the TLS code in the message (`GIONG-E2004`): the certificate must name the host in the URL. A private authority is trusted with `ClientBuilder::tls(TlsConnector::with_root_pem(..))`.
 - On a machine without certificate authorities installed (a `FROM scratch` image), install `ca-certificates` or pass `TlsConnector::with_webpki_roots()` (giong-tls's `webpki-roots` feature).
+- In a process sealed with `giong::sandbox::seal`, make the first client before the seal, which then reads the machine's certificate authorities for all of them (`GIONG-E2001`).
 - If the server is far away or slow to accept, raise `ClientBuilder::connect_timeout`.
 - Through a proxy, the message names the proxy when it is the proxy that cannot be reached: check its address, or leave the host out with `Proxy::no_proxy`.
 - It is transient (`Error::is_transient`): retrying after a pause can work.
@@ -2760,11 +2761,14 @@ Raised by giong-tls, `TlsConnector`. In code: `giong::error::Code::NoTrustedRoot
 
 There is no certificate authority to check servers against: `TlsConnector::with_system_roots` found none on this machine (minimal container images often have none), or the deprecated `with_roots` was given an empty store.
 
+Or `giong::sandbox::seal` has taken away the right to open files, and nothing that may need the authorities was made before it, so they were not read. The message then names the seal.
+
 ## How to fix it
 
 - Install the system's CA certificates (`ca-certificates` on Debian, Ubuntu and Alpine).
 - Or point `SSL_CERT_FILE` at a PEM bundle, or `SSL_CERT_DIR` at a directory of them.
 - Or use `TlsConnector::with_webpki_roots` (feature `webpki-roots`), which compiles Mozilla's list into the program.
+- In a sealed process, make the first `giong_http::client::Client`, database pool or `TlsConnector::with_system_roots` before `giong::sandbox::seal`, which then reads the authorities for all that come later, or pass a connector made before the seal.
 
 [All error codes](README.md)
 "#),
