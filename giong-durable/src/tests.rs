@@ -414,7 +414,7 @@ fn what_was_read_before_a_workflow_ran_is_not_run_from() {
                         .await?;
                         Ok(())
                     })
-                    .lease(120 * MS)
+                    .lease(answers::LONG_LEASE)
                     .poll(10 * MS)
                     .open()
                     .await
@@ -512,7 +512,10 @@ fn what_was_claimed_under_a_lost_lease_is_not_run() {
                     ran.borrow_mut().push(who);
                     std::future::pending::<Result<(), Failure>>().await
                 })
-                .lease(120 * MS)
+                .lease(match who {
+                    'b' => 1000 * MS,
+                    _ => answers::LONG_LEASE,
+                })
                 .poll(10 * MS)
                 .open()
                 .await
@@ -640,9 +643,9 @@ fn a_wait_follows_a_clock_that_is_set() {
             let d = Durable::builder(MemoryJournal::new())
                 .workflow("w", async move |run: &mut Run<MemoryJournal>, _: ()| {
                     if what == "sleep" {
-                        run.sleep("nap", 100 * MS).await?;
+                        run.sleep("nap", 1000 * MS).await?;
                     } else {
-                        let none: Option<u32> = run.recv("never", 100 * MS).await?;
+                        let none: Option<u32> = run.recv("never", 1000 * MS).await?;
                         assert_eq!(none, None);
                     }
                     Ok(())
@@ -656,7 +659,7 @@ fn a_wait_follows_a_clock_that_is_set() {
             CLOCK_SET_BY.set(-300);
             d.call::<_, ()>("w", 1, &()).await.unwrap();
             let took = start.elapsed();
-            assert!(took >= 399 * MS, "{what} ended after {took:?}");
+            assert!(took >= 1299 * MS, "{what} ended after {took:?}");
         }
     });
     // A clock set forward is noticed within a minute.

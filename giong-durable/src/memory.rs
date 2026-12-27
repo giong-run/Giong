@@ -149,10 +149,12 @@ impl Store for MemoryJournal {
     async fn claim(&self, names: &[String], max: usize) -> Result<Vec<Loaded>, Error> {
         let mut world = self.world.borrow_mut();
         let me = self.owner();
+        // One moment for all of them: this worker's own lease must not end
+        // between two looks, and be taken for that of another.
+        let now = Instant::now();
         if !world.holds(me) {
             return Ok(Vec::new());
         }
-        let now = Instant::now();
         // An owner whose lease ended is gone for good from the first claim.
         world.leases.retain(|_, end| *end > now);
         let World {
