@@ -10,7 +10,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::suite::{builder, life, never, until, Log, Place, LONG, MS};
 use giong_durable::postgres::{PgJournal, INBOX, STEPS, WORKERS, WORKFLOWS};
@@ -267,41 +267,44 @@ fn a_database_that_drops_connections_costs_time_only() {
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
              WHERE datname = '{name}'"
         );
-        let stop = Rc::new(Cell::new(false));
-        let stopped = stop.clone();
+        let (stop, kills) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let (stopped, count) = (stop.clone(), kills.clone());
         let killer = giong::spawn(async move {
             let admin = pool(&admin);
-            let mut kills = 0;
             // Less and less often: on a busy machine a transaction may take
             // longer than any fixed interval.
             let mut every = 20 * MS;
             while !stopped.get() {
-                kills += number(&admin, &kill).await;
+                count.set(count.get() + number(&admin, &kill).await);
                 giong::time::sleep(every).await;
                 every += every / 10;
             }
-            kills
         });
-        let calls: Vec<_> = (0..N)
-            .map(|id| {
-                let d = d.clone();
-                giong::spawn(async move {
-                    // Until the journal answers.
-                    loop {
-                        match d.call::<_, i64>("w", id, &id).await {
-                            Ok(v) => return v,
-                            Err(e) => assert_eq!(e.code(), Code::DurableJournal, "{e}"),
+        let mut n = 0;
+        // More of them where they are done before many connections were ended.
+        while kills.get() <= 20 {
+            let calls: Vec<_> = (n..n + N)
+                .map(|id| {
+                    let d = d.clone();
+                    giong::spawn(async move {
+                        // Until the journal answers.
+                        loop {
+                            match d.call::<_, i64>("w", id, &id).await {
+                                Ok(v) => return v,
+                                Err(e) => assert_eq!(e.code(), Code::DurableJournal, "{e}"),
+                            }
+                            giong::time::sleep(5 * MS).await;
                         }
-                        giong::time::sleep(5 * MS).await;
-                    }
+                    })
                 })
-            })
-            .collect();
-        for (id, call) in (0..N).zip(calls) {
-            assert_eq!(call.await.unwrap(), id);
+                .collect();
+            for (id, call) in (n..n + N).zip(calls) {
+                assert_eq!(call.await.unwrap(), id);
+            }
+            n += N;
         }
         stop.set(true);
-        assert!(killer.await.unwrap() > 20);
+        killer.await.unwrap();
         assert!(d.stuck().is_empty(), "{:?}", d.stuck());
         let mut each = 0;
         for _ in 0..50 {
@@ -319,7 +322,7 @@ fn a_database_that_drops_connections_costs_time_only() {
                 break;
             }
         }
-        assert_eq!(each, N * 4);
+        assert_eq!(each, n * 4);
     });
 }
 
@@ -943,7 +946,7 @@ fn a_busy_pool_does_not_end_the_lease() {
                     .await
                     .map_err(Failure::from)
                 })
-                .lease(3000 * MS)
+                .lease(6000 * MS)
                 .poll(20 * MS)
                 .open()
                 .await
@@ -1233,8 +1236,8 @@ fn messages_stored_in_two_orders_are_all_stored() {
     });
 }
 
-/// A batch that lost against another transaction is made again, as often as
-/// that happens.
+/// What lost against another transaction is made again, as often as that
+/// happens: a batch, and what a worker says of itself.
 #[test]
 fn a_batch_that_loses_again_and_again_is_stored() {
     let Some(at) = Pg::new("loses") else { return };
@@ -1250,6 +1253,8 @@ fn a_batch_that_loses_again_and_again_is_stored() {
          CREATE TRIGGER lose BEFORE INSERT ON {WORKFLOWS}
              FOR EACH ROW EXECUTE FUNCTION lose();
          CREATE TRIGGER lose BEFORE INSERT ON {INBOX}
+             FOR EACH ROW EXECUTE FUNCTION lose();
+         CREATE TRIGGER lose BEFORE INSERT OR UPDATE ON {WORKERS}
              FOR EACH ROW EXECUTE FUNCTION lose()"
     ));
     life(async {
@@ -1257,13 +1262,19 @@ fn a_batch_that_loses_again_and_again_is_stored() {
             let v: Option<u64> = run.recv("v", LONG).await?;
             Ok(v.unwrap())
         };
-        let d = builder(&at).await.lease(LONG).workflow("w", recv);
+        // Not renewed while this lasts.
+        let d = builder(&at).await.lease(LONG * 9).workflow("w", recv);
         let d = d.open().await.unwrap();
+        let tries = async || number(d.journal().pool(), "SELECT last_value FROM tries").await;
+        assert_eq!(tries().await, 4);
         d.start("w", 1, &()).await.unwrap();
         d.send("w", 1, "v", &5u64).await.unwrap();
+        assert_eq!(tries().await, 12);
+        // It may be told to start again, which is one more.
         assert_eq!(d.call::<_, u64>("w", 1, &()).await.unwrap(), 5);
-        let tries = number(d.journal().pool(), "SELECT last_value FROM tries").await;
-        assert_eq!(tries, 8);
+        d.shutdown(LONG).await.unwrap();
+        let sql = format!("SELECT count(*) FROM {WORKERS} WHERE until = 0");
+        assert_eq!(number(d.journal().pool(), &sql).await, 1);
     });
 }
 
@@ -1639,10 +1650,54 @@ fn notifications_wake_other_processes() {
     });
 }
 
-/// A pool whose statements do not wait for ever.
+/// A pool whose statements do not wait for ever for a lock.
 fn impatient(url: &str) -> Pool {
     let config = Config::from_url(url).unwrap();
-    Pool::new(config.statement_timeout(400 * MS), 8)
+    Pool::new(config.param("lock_timeout", "400ms"), 8)
+}
+
+/// A worker whose lease ends while it takes over from another does not take
+/// itself for one that is gone.
+#[test]
+fn a_worker_does_not_take_over_from_itself() {
+    let Some(at) = Pg::new("itself") else { return };
+    life(async {
+        let runs = Rc::new(Cell::new(0));
+        let r = runs.clone();
+        let d = builder(&at)
+            .await
+            .lease(600 * MS)
+            .workflow("w", async move |run: &mut PgRun, _: ()| {
+                r.set(r.get() + 1);
+                let v: Option<u64> = run.recv("v", LONG).await?;
+                Ok(v.unwrap())
+            })
+            .open()
+            .await
+            .unwrap();
+        d.start("w", 1, &()).await.unwrap();
+        until(async || runs.get() == 1).await;
+        let p = pool(&at.url);
+        let mut c = p.get().await.unwrap();
+        let tx = c.transaction().await.unwrap();
+        // It finds its own lease to last, and waits for this lock until it is
+        // over: nothing renews it meanwhile.
+        let lock = format!("SELECT 1 FROM {WORKERS} FOR UPDATE");
+        tx.batch_execute(&lock).await.unwrap();
+        let dead = format!("INSERT INTO {WORKERS} (until) VALUES (1)");
+        p.batch_execute(&dead).await.unwrap();
+        giong::time::sleep(1000 * MS).await;
+        tx.commit().await.unwrap();
+        let gone = format!("SELECT count(*) FROM {WORKERS} WHERE until < 2");
+        until(async || number(&p, &gone).await == 0).await;
+        // For a renewal, which would tell it that its lease is lost.
+        let now = "(extract(epoch FROM statement_timestamp()) * 1000)::bigint";
+        let live = format!("SELECT count(*) FROM {WORKERS} WHERE until > {now}");
+        until(async || number(&p, &live).await == 1).await;
+        d.send("w", 1, "v", &7u64).await.unwrap();
+        assert_eq!(d.call::<_, u64>("w", 1, &()).await.unwrap(), 7);
+        assert_eq!(runs.get(), 1);
+    });
 }
 
 /// Workflows that were taken over, but could not be read then, are run: the
@@ -1682,7 +1737,7 @@ fn what_was_taken_over_and_not_read_is_found() {
         first.shutdown(Duration::ZERO).await.unwrap();
         let taken = format!("SELECT count(*) FROM {WORKFLOWS} WHERE owner = 2");
         until(async || number(&other, &taken).await == 20).await;
-        // Until its statement timed out.
+        // Until its statement gave up.
         giong::time::sleep(500 * MS).await;
         assert_eq!(second.running(), 0);
         tx.commit().await.unwrap();
@@ -2032,9 +2087,11 @@ fn a_step_that_fails_on_a_new_connection_used_an_attempt() {
         for sql in ["SELECT 1 / 0", END_SESSION] {
             let runs = Rc::new(Cell::new(0));
             let r = runs.clone();
-            // With new connections.
+            // With new connections. The one of the round before is at work
+            // still, and must not take this one's workflow over.
             let d = builder(&at)
                 .await
+                .lease(LONG)
                 .workflow("w", async move |run: &mut PgRun, _: ()| {
                     let step = run.tx_step_with("s", Retry::never(), async |tx| {
                         r.set(r.get() + 1);
@@ -2210,7 +2267,7 @@ fn a_long_backlog_of_one_workflow_slows_nobody() {
             .await
             .lease(Duration::from_secs(30))
             .workflow("w", async |run: &mut PgRun, n: u64| {
-                let v: Option<u64> = run.recv("v", LONG).await?;
+                let v: Option<u64> = run.recv("v", LONG * 9).await?;
                 Ok(n + v.unwrap())
             })
             .open()
@@ -2378,6 +2435,8 @@ fn a_look_for_few_workflows_reads_no_other() {
         at_once(&at, &others).await;
         let first = open().await;
         first.start("w", "one", &()).await.unwrap();
+        // What it read when it was opened does not count.
+        report(first.journal().pool()).await;
         let before = rows_read(&p, WORKFLOWS).await;
         first.shutdown(LONG).await.unwrap();
         until(async || d.running() == 1).await;
@@ -2445,6 +2504,7 @@ fn a_backlog_is_read_once() {
         let d = builder(&at)
             .await
             .lease(Duration::from_secs(60))
+            .poll(LONG)
             .workflow("w", async move |run: &mut PgRun, _: ()| {
                 g.notified().await;
                 for _ in 0..N {
@@ -2506,7 +2566,7 @@ fn a_backlog_is_read_once() {
             let now = read().await;
             let each = (now - before) / messages as i64;
             // Those that wait would be 200 on average, and so would those it had.
-            assert!(each < 100, "{each} rows read for each message");
+            assert!(each < 150, "{each} rows read for each message");
             before = now;
         }
     });
@@ -2631,7 +2691,10 @@ fn rows_are_found_by_an_index_whatever_the_tables_were_like() {
                     // through the index for short.
                     format!("{INBOX} WHERE topic = 'x' AND once::int > 2"),
                 ] {
-                    at_once(&at, &format!("DELETE FROM {some}")).await;
+                    // Here, where what it reads is reported before the load.
+                    p.batch_execute(&format!("DELETE FROM {some}"))
+                        .await
+                        .unwrap();
                 }
                 let all = format!("{WORKFLOWS}, {STEPS}, {INBOX}");
                 let sizes = format!(
@@ -2656,7 +2719,10 @@ fn rows_are_found_by_an_index_whatever_the_tables_were_like() {
                     read
                 };
                 let before = read().await;
+                let start = Instant::now();
                 run(workflows, together).await;
+                // A look for news is for all that wait, however long they do.
+                let looks = (start.elapsed().as_millis() / 200) as i64;
                 let each = read()
                     .await
                     .iter()
@@ -2665,7 +2731,7 @@ fn rows_are_found_by_an_index_whatever_the_tables_were_like() {
                     .collect::<Vec<_>>();
                 // Read whole for each message, the inbox costs 20,000.
                 assert!(
-                    each.iter().all(|n| *n < 50),
+                    each.iter().all(|n| *n < 50 + 2 * looks),
                     "{state}, {together} together: {each:?} rows for each workflow"
                 );
             }

@@ -289,6 +289,12 @@ impl Space {
         (self.received.len() + refused) * 2 * Pack::NUMBER
     }
 
+    /// Leaves out none from here on.
+    #[cfg(test)]
+    pub fn skip_none(&mut self) {
+        self.skip_at = u64::MAX;
+    }
+
     /// The number the next packet gets.
     pub fn next_pn(&self) -> u64 {
         self.next_pn

@@ -86,6 +86,7 @@ fn run_with_kills(case: &str, at_once: usize, env: &[(&str, String)]) -> u64 {
             .args([case, "--exact", "--nocapture", "--test-threads=1"])
             .env("GIONG_DURABLE_CRASH_CHILD", "1")
             .envs(env.iter().map(|(k, v)| (*k, v)))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -118,6 +119,10 @@ fn run_with_kills(case: &str, at_once: usize, env: &[(&str, String)]) -> u64 {
             lives[i].child.wait().unwrap();
             lives[i] = start();
             kills += 1;
+            // From here on they may end: see [`finish_all`].
+            for life in &mut lives {
+                life.child.stdin = None;
+            }
         }
     }
     for mut life in lives {
@@ -207,6 +212,8 @@ async fn finish_all<J: Journal>(
         call.await.unwrap();
     }
     assert!(d.stuck().is_empty(), "{:?}", d.stuck());
+    // A fast one waits for the first kill, or there would be none.
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
 }
 
 #[test]

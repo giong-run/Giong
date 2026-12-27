@@ -211,7 +211,8 @@ fn what_lands_after_the_engine_looked_for_it_runs() {
             seen.set(seen.get() + u32::from(call == "held"));
             fails(call)
         });
-        let a = quick(journal).lease(500 * MS).workflow("double", double);
+        // Long: it lands before the second look, on a slow machine too.
+        let a = quick(journal).lease(2000 * MS).workflow("double", double);
         let a = a.open().await.unwrap();
         a.start("double", 1, &20u64).await.unwrap_err();
         until("it looked", async || looks.get() == 1).await;

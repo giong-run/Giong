@@ -534,7 +534,9 @@ impl<J: Journal> Durable<J> {
             .collect()
     }
 
-    /// How many workflows this worker runs now, waiting ones included.
+    /// How many workflows this worker runs now, waiting ones included. One that
+    /// has ended counts until the worker hears that its end is recorded, which
+    /// may be a moment after a call for it returned.
     pub fn running(&self) -> usize {
         self.0.live.borrow().len()
     }
