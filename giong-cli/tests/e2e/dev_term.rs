@@ -62,6 +62,31 @@ const GATE: &str = r#"fn main() {
 }
 "#;
 
+/// A build script that asks at the terminal which of what the file `what` names
+/// it is to take, and asks nothing when that is `nothing`.
+const ASKS: &str = r#"use std::io::{BufRead, Write};
+fn main() {
+    println!("cargo:rerun-if-changed=what");
+    let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
+    let cargo = std::os::unix::process::parent_id();
+    std::fs::write(gate.join("cargo"), cargo.to_string()).unwrap();
+    std::fs::write(gate.join("script"), std::process::id().to_string()).unwrap();
+    let what = std::fs::read_to_string("what").unwrap();
+    if what == "nothing" {
+        return;
+    }
+    let tty = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
+    write!(tty(), "Which {what}? ").unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(tty()).read_line(&mut answer).unwrap();
+    writeln!(tty(), "the script got {}", answer.trim()).unwrap();
+}
+"#;
+
+/// What giong dev says before it runs a build again that has to ask.
+const AGAIN: &str = "giong dev:\u{1b}[0m the build asks for something at the terminal: again, so \
+                     that it can be answered\n";
+
 /// Where no git server is.
 const SECRET: &str = "http://127.0.0.1:1/secret";
 
@@ -829,35 +854,43 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
     assert_eq!(t.ends(), Some(0));
 }
 
-/// `giong dev stop` ends the first build in a terminal too, where cargo is in
-/// the group of giong dev, to be able to ask for a password. What else is in
-/// that group, as a second program of the script that started it, goes on.
+/// `giong dev stop` ends the first build in a terminal too, also one that asks
+/// there: its cargo is in the group of giong dev then. What else is in that
+/// group, as a second program of the script that started it, goes on.
 #[test]
 fn a_stop_ends_the_first_build_and_nothing_beside_it() {
     if !toolchain("a_stop_ends_the_first_build_and_nothing_beside_it") {
         return;
     }
-    let p = Project::new("term-stop-first");
-    p.dir.write("build.rs", GATE);
-    p.gate.write("closed", "");
-    let script =
-        "sleep 300 & echo $! > \"$E2E_GATE/beside\"\n\"$1\" dev\necho \"ended: $?\"\nread -r _";
-    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
-    t.wait("compiling ");
-    let pid = |name: &str| p.gate.read(name).trim().parse::<u32>().unwrap();
-    wait_for("the build script", Duration::from_secs(120), || {
-        std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
-    });
-    assert!(alive(pid("script")));
-    let out = giong(["dev", "stop"])
-        .dir(p.dir.path())
-        .env("GIONG_HOME", &p.home)
-        .run();
-    out.expect_code(0);
-    t.wait("ended: 0");
-    assert!(!alive(pid("script")), "its build script still runs");
-    assert!(alive(pid("beside")), "what ran beside giong dev was ended");
-    let _ = Command::new("kill").arg(pid("beside").to_string()).status();
+    for asks in [false, true] {
+        let p = Project::new("term-stop-first");
+        p.dir.write("build.rs", if asks { ASKS } else { GATE });
+        p.dir.write("what", "tree");
+        p.gate.write("closed", "");
+        let script = "sleep 300 & echo $! > \"$E2E_GATE/beside\"\n\"$1\" dev\n\
+                      echo \"ended: $?\"\nread -r _";
+        let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+        if asks {
+            t.wait(AGAIN);
+            t.wait("Which tree? ");
+        } else {
+            t.wait("compiling ");
+        }
+        let pid = |name: &str| p.gate.read(name).trim().parse::<u32>().unwrap();
+        wait_for("the build script", Duration::from_secs(120), || {
+            std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
+        });
+        assert!(alive(pid("script")));
+        let out = giong(["dev", "stop"])
+            .dir(p.dir.path())
+            .env("GIONG_HOME", &p.home)
+            .run();
+        out.expect_code(0);
+        t.wait("ended: 0");
+        assert!(!alive(pid("script")), "its build script still runs");
+        assert!(alive(pid("beside")), "what ran beside giong dev was ended");
+        let _ = Command::new("kill").arg(pid("beside").to_string()).status();
+    }
 }
 
 /// A stop while git asks for a password: git has switched off what shows the
@@ -900,31 +933,39 @@ fn a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was() {
 }
 
 /// A `SIGTERM` to the runner alone, as an editor sends, ends the cargo of the
-/// first build with it: its lock on the build directory would keep the next
-/// one waiting.
+/// first build with it, also of one that asks for something: its lock on the
+/// build directory would keep the next one waiting.
 #[test]
 fn a_runner_that_is_told_to_end_takes_its_first_build_with_it() {
     if !toolchain("a_runner_that_is_told_to_end_takes_its_first_build_with_it") {
         return;
     }
-    let p = Project::new("term-first-build");
-    p.dir.write("build.rs", GATE);
-    p.gate.write("closed", "");
-    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
-    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
-    wait_for("the build script", Duration::from_secs(120), || {
-        std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
-    });
-    let cargo = p.gate.read("cargo").trim().parse::<u32>().unwrap();
-    assert!(alive(cargo));
-    let runner = p.state()["pid"].as_u64().unwrap();
-    let told = Command::new("kill").arg(runner.to_string()).status();
-    assert!(told.unwrap().success());
-    // 128 and the number of the signal.
-    t.wait("ended: 143");
-    wait_for("the end of cargo", Duration::from_secs(10), || {
-        !alive(cargo)
-    });
+    for asks in [false, true] {
+        let p = Project::new("term-first-build");
+        p.dir.write("build.rs", if asks { ASKS } else { GATE });
+        p.dir.write("what", "tree");
+        p.gate.write("closed", "");
+        let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+        let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+        if asks {
+            t.wait(AGAIN);
+            t.wait("Which tree? ");
+        } else {
+            wait_for("the build script", Duration::from_secs(120), || {
+                std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
+            });
+        }
+        let cargo = p.gate.read("cargo").trim().parse::<u32>().unwrap();
+        assert!(alive(cargo));
+        let runner = p.state()["pid"].as_u64().unwrap();
+        let told = Command::new("kill").arg(runner.to_string()).status();
+        assert!(told.unwrap().success());
+        // 128 and the number of the signal.
+        t.wait("ended: 143");
+        wait_for("the end of cargo", Duration::from_secs(10), || {
+            !alive(cargo)
+        });
+    }
 }
 
 /// What `giong dev --background` builds has no terminal, though the command
@@ -1046,51 +1087,102 @@ fn main() {
     t.wait("ready");
 }
 
-/// A build script that asks a person asks after a save too. The build then runs
-/// where it may only write, so the kernel stops it: it is built again where it
-/// is answered, and the keys leave the answer to it.
+/// A build script that asks a person is answered, in the first build and after a
+/// save. The build runs where it may only write, so the kernel stops it: it is
+/// built again where it is answered. The question stays on the line where the
+/// progress would be drawn, and the keys leave the answer to it.
 #[test]
-fn a_question_after_a_save_is_answered_too() {
-    if !toolchain("a_question_after_a_save_is_answered_too") {
+fn a_question_of_a_build_script_stays_and_is_answered() {
+    if !toolchain("a_question_of_a_build_script_stays_and_is_answered") {
         return;
     }
     let p = Project::new("term-script-asks");
-    p.dir.write(
-        "build.rs",
-        r#"use std::io::{BufRead, Write};
-fn main() {
-    println!("cargo:rerun-if-changed=what");
-    let what = std::fs::read_to_string("what").unwrap();
-    let tty = || std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
-    write!(tty(), "Which {what}? ").unwrap();
-    let mut answer = String::new();
-    std::io::BufReader::new(tty()).read_line(&mut answer).unwrap();
-    writeln!(tty(), "the script got {}", answer.trim()).unwrap();
-}
-"#,
-    );
+    p.dir.write("build.rs", ASKS);
     p.dir.write("what", "tree");
     let mut t = Terminal::start(p.command(GIONG, &["dev"]));
-    t.wait("Which tree? ");
-    t.types("oak\n");
-    t.wait("the script got oak\n");
-    t.wait(HINT);
-    p.dir.write("what", "bird");
-    t.wait("so that it can be answered\n");
-    t.wait("Which bird? ");
-    t.types("owl\n");
-    let asked = t.wait("the script got owl\n");
-    assert!(!asked.contains("no key"), "{asked:?}");
-    t.wait("ready");
+    for (what, answer) in [("tree", "oak"), ("bird", "owl")] {
+        if what != "tree" {
+            p.dir.write("what", what);
+        }
+        t.wait(AGAIN);
+        t.wait(&format!("Which {what}? "));
+        // The progress is drawn once a second.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(t.new_text(), "");
+        t.types(&format!("{answer}\n"));
+        let asked = t.wait(&format!("the script got {answer}\n"));
+        assert!(!asked.contains("no key"), "{asked:?}");
+        t.wait("ready");
+    }
     // The keys are read again.
     t.types("q\n");
     t.wait("stopping");
     assert_eq!(t.ends(), Some(0));
 }
 
-/// Nobody is asked anything for what `--warm` builds ahead: a build that has to
-/// ask ends there. It waited for good, with the locks that the person's own
-/// cargo needs.
+/// A save that takes the question out of a build script ends the build that
+/// waits for the answer: nobody may sit at that terminal, as at an agent's.
+#[test]
+fn a_question_that_a_save_takes_back_needs_no_answer() {
+    if !toolchain("a_question_that_a_save_takes_back_needs_no_answer") {
+        return;
+    }
+    let p = Project::new("term-asks-no-more");
+    p.dir.write("build.rs", ASKS);
+    p.dir.write("what", "nothing");
+    let mut t = Terminal::start(p.command(GIONG, &["dev"]));
+    t.wait(HINT);
+    p.dir.write("what", "bird");
+    t.wait(AGAIN);
+    t.wait("Which bird? ");
+    p.dir.write("what", "nothing");
+    t.wait("ready");
+    p.runner_answers();
+}
+
+/// A build that has to ask while the shell has giong dev in the background waits
+/// for `fg`, and what served goes on serving: the kernel would stop all of giong
+/// dev, the service too.
+#[test]
+fn a_question_in_the_background_waits_and_the_service_serves() {
+    if !toolchain("a_question_in_the_background_waits_and_the_service_serves") {
+        return;
+    }
+    let p = Project::new("term-bg-asks");
+    p.dir.write("build.rs", ASKS);
+    p.dir.write("what", "nothing");
+    let mut cmd = p.command("sh", &["-ic"]);
+    cmd.arg(
+        "\"$E2E_GIONG\" dev\n\
+         bg\n\
+         echo 'in the background'\n\
+         until [ -e \"$E2E_GATE/fg\" ]; do sleep 0.05; done\n\
+         fg\n\
+         echo \"left with $?\"\n",
+    )
+    .env("E2E_GIONG", GIONG)
+    .env_remove("ENV");
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    t.types("\u{1a}");
+    t.wait("in the background\n");
+    let first = p.get("/ok");
+    p.dir.write("what", "bird");
+    t.wait("again when giong dev is brought back to it (fg)\n");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(p.get("/ok"), first);
+    p.gate.write("fg", "");
+    t.wait("Which bird? ");
+    t.types("owl\n");
+    t.wait("the script got owl\n");
+    t.wait("ready");
+    t.types("q\n");
+    t.wait("left with 0\n");
+}
+
+/// Nobody is asked anything for what `--warm` builds ahead: when a build has to
+/// ask, that is the end of it, and giong dev says so. It waited for good, with
+/// the locks that the person's own cargo needs.
 #[test]
 fn what_is_built_ahead_does_not_wait_for_an_answer() {
     if !toolchain("what_is_built_ahead_does_not_wait_for_an_answer") {
@@ -1109,55 +1201,65 @@ fn what_is_built_ahead_does_not_wait_for_an_answer() {
     p.dir.write("asks/src/lib.rs", "");
     p.dir.write(
         "asks/build.rs",
-        r#"use std::io::Read;
+        r#"use std::io::{Read, Write};
 fn main() {
     let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
-    std::fs::write(gate.join("asks"), std::process::id().to_string()).unwrap();
+    let mut asks = std::fs::OpenOptions::new().create(true).append(true)
+        .open(gate.join("asks")).unwrap();
+    writeln!(asks, "{}", std::process::id()).unwrap();
     let _ = std::fs::File::open("/dev/tty").unwrap().read(&mut [0]);
 }
 "#,
     );
     let mut t = Terminal::start(p.command(GIONG, &["dev", "--warm"]));
     t.wait(HINT);
-    wait_for("the end of what asks", Duration::from_secs(120), || {
-        p.gate.join("asks").exists() && p.state()["warm"]["state"] == "failed"
-    });
-    assert!(!alive(p.gate.read("asks").parse().unwrap()));
+    t.wait("what --warm builds ahead asks for something at the terminal, and was ended");
+    assert_eq!(p.state()["warm"]["state"], "failed");
+    // Not once more for the tests.
+    assert!(!alive(p.gate.read("asks").trim().parse().unwrap()));
     t.types("q\n");
     assert_eq!(t.ends(), Some(0));
 }
 
-/// Why git asks once more is on the screen before it does.
+/// Why git asks once more is on the screen before it does, also in a terminal
+/// without colours, and what it said last only with the error of cargo.
 #[test]
 fn what_git_says_between_two_questions_is_shown() {
     if !toolchain("what_git_says_between_two_questions_is_shown") {
         return;
     }
-    let p = Project::with_a_git_that_asks(
-        "term-git-says",
-        "printf 'Password for e2e: ' >/dev/tty\n\
-         read -r answer </dev/tty\n\
-         echo \"$answer\" >>\"$E2E_GATE/answers\"\n\
-         echo \"fatal: Authentication failed for e2e\" >&2\n\
-         exit 128;;",
-    );
-    let mut cmd = p.command(GIONG, &["dev"]);
-    p.with_its_git(&mut cmd);
-    cmd.env("CARGO_NET_RETRY", "1");
-    let mut t = Terminal::start(cmd);
-    let first = t.wait("Password for e2e: ");
-    let updates = format!("updating git repository `{SECRET}`");
-    assert!(first.contains(&updates), "{first:?}");
-    t.types("one\n");
-    let why = t.wait("Password for e2e: ");
-    assert!(
-        why.contains("fatal: Authentication failed for e2e"),
-        "{why:?}"
-    );
-    t.types("two\n");
-    t.wait("run cargo fetch once in a terminal");
-    // As often as cargo tries, and not again for a build.
-    assert_eq!(p.gate.read("answers"), "one\ntwo\n");
+    for plain in [false, true] {
+        let p = Project::with_a_git_that_asks(
+            "term-git-says",
+            "printf 'Password for e2e: ' >/dev/tty\n\
+             read -r answer </dev/tty\n\
+             echo \"$answer\" >>\"$E2E_GATE/answers\"\n\
+             echo \"error: unable to read askpass response from e2e\" >&2\n\
+             echo \"fatal: Authentication failed for e2e: $answer\" >&2\n\
+             exit 128;;",
+        );
+        let mut cmd = p.command(GIONG, &["dev"]);
+        p.with_its_git(&mut cmd);
+        cmd.env("CARGO_NET_RETRY", "1");
+        if plain {
+            cmd.env("NO_COLOR", "1");
+        }
+        let mut t = Terminal::start(cmd);
+        t.wait("again, so that it can be answered\n");
+        let first = t.wait("Password for e2e: ");
+        let updates = format!("updating git repository `{SECRET}`");
+        assert!(first.contains(&updates), "{first:?}");
+        t.types("one\n");
+        let why = t.wait("Password for e2e: ");
+        let one = "fatal: Authentication failed for e2e: one";
+        assert!(why.contains(one), "{why:?}");
+        t.types("two\n");
+        let failed = t.wait("run cargo fetch once in a terminal");
+        let two = "fatal: Authentication failed for e2e: two";
+        assert_eq!(failed.matches(two).count(), 1, "{failed:?}");
+        // As often as cargo tries, and not again for a build.
+        assert_eq!(p.gate.read("answers"), "one\ntwo\n");
+    }
 }
 
 /// Started with `&`, giong dev draws no progress: the line it would draw on is
@@ -1223,6 +1325,10 @@ fn a_question_of_git_is_not_drawn_over() {
     );
     t.wait(&format!("updating git repository `{SECRET}`"));
     p.gate.write("ask", "");
+    // First where it cannot be answered.
+    t.wait("Password for e2e: ");
+    let again = t.wait(AGAIN);
+    assert_eq!(again, format!("\r\u{1b}[K\u{1b}[2m{AGAIN}"));
     t.wait("Password for e2e: ");
     t.types("hunter2\n");
     let asked = t.wait("git got hunter2\n");

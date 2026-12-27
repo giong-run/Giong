@@ -269,9 +269,8 @@ pub enum Terminal {
     /// git server. Nothing else may read there meanwhile.
     Asks,
     /// What it asks there it does not get: the kernel stops it, and it has to
-    /// run again as one that [`Asks`](Terminal::Asks) ([`Outcome::asks`]). A
-    /// build of the project's own code seldom has to ask. A build script may
-    /// write there.
+    /// run again as one that [`Asks`](Terminal::Asks) ([`Outcome::asks`]). Few
+    /// builds have to ask. A build script may write there.
     Written,
     /// None: `giong dev` runs in the background, or was started from none.
     /// What would ask a person says that it cannot ([`leashed_apart`]).
@@ -515,19 +514,30 @@ fn cargo_failed(stderr: &[String]) -> Finding {
     // From the error on: what cargo was doing before it (`Updating crates.io
     // index`, `Compiling thiserror v2.0.17`) says nothing of it. But git, and
     // the ssh it starts, say themselves why they could not fetch, before cargo
-    // says that they could not.
-    let from = tail.iter().position(|l| l.starts_with("error"));
+    // says that they could not. When it says something else, git was answered
+    // the next time it asked.
+    let error = |l: &String| l.starts_with("error");
+    // git has lines that start so too.
+    let of_fetch = tail.iter().rposition(|l| error(l) && is_of_a_fetch(l));
+    let from = of_fetch.or_else(|| tail.iter().position(error));
     let (before, said) = tail.split_at(from.unwrap_or(0));
     // Once, however often cargo tried.
     let mut why: Vec<&String> = Vec::new();
-    for line in before.iter().filter(|l| is_of_git(l)) {
+    let fetch = said.iter().any(|l| is_of_a_fetch(l));
+    for line in before.iter().filter(|l| fetch && is_of_git(l)) {
         if !why.contains(&line) {
             why.push(line);
         }
     }
-    let fix = match why.iter().any(|l| wants_a_person(l)) {
-        true => ASK_GIT_YOURSELF,
-        false => "fix what cargo reports (run the same cargo command by hand to see all of it)",
+    let fix = if why.iter().any(|l| wants_a_person(l)) {
+        ASK_GIT_YOURSELF
+    } else if said
+        .iter()
+        .any(|l| l.contains("failed to authenticate when "))
+    {
+        HAVE_GIT_ASK
+    } else {
+        "fix what cargo reports (run the same cargo command by hand to see all of it)"
     };
     let title = said
         .iter()
@@ -554,6 +564,34 @@ pub const ASK_GIT_YOURSELF: &str =
     "run cargo fetch once in a terminal and answer git there, or give git a credential helper, or \
      ssh a key";
 
+/// [`ASK_GIT_YOURSELF`] for the git that is part of cargo, which asks nobody.
+const HAVE_GIT_ASK: &str =
+    "give git a credential helper, or ssh-agent a key; or set net.git-fetch-with-cli = true in \
+     cargo's configuration: the git command then asks for the password";
+
+/// Whether `fix` is what to do for want of a password or a key: no change of the
+/// code mends that.
+pub fn asks_for_a_secret(fix: &str) -> bool {
+    [ASK_GIT_YOURSELF, HAVE_GIT_ASK].contains(&fix)
+}
+
+/// Whether `line` is cargo saying that it could not get a package, or an index
+/// of them.
+fn is_of_a_fetch(line: &str) -> bool {
+    [
+        "failed to get `",
+        "failed to load source",
+        "nable to update ",
+        "failed to fetch",
+        "failed to clone",
+        "failed to update submodule",
+        "failed to download",
+        "`git fetch ",
+    ]
+    .iter()
+    .any(|said| line.contains(said))
+}
+
 /// Whether `line` is git, or ssh, saying that it could not ask a person for a
 /// password, or that the server took none of what it got.
 fn wants_a_person(line: &str) -> bool {
@@ -577,6 +615,9 @@ pub(crate) fn is_of_git(line: &str) -> bool {
     [
         // GitHub over ssh: `ERROR: Repository not found.`
         "ERROR: ",
+        "error: RPC failed",
+        "error: cannot run ",
+        "error: unable to read askpass response",
         "fatal: ",
         "ssh: ",
         "Host key verification failed",
@@ -1242,6 +1283,35 @@ mod tests {
         let ssh = "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n";
         let f = cargo_failed(&lines(&format!("{ssh}{ssh}error: failed to get `shop`")));
         assert_eq!(f.detail, format!("{ssh}error: failed to get `shop`"));
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+
+        // git has errors of its own.
+        let askpass = "error: unable to read askpass response from /bin/false";
+        let tried = "warning: spurious network error (1 tries remaining): process failed";
+        let got = "error: failed to get `shop` as a dependency of package `web`";
+        let f = cargo_failed(&lines(&format!(
+            "{askpass}\n{git}\n{tried}\n{askpass}\n{git}\n{got}\n\nCaused by:\n  failed to load source"
+        )));
+        assert_eq!(f.title, got);
+        assert!(
+            f.detail.starts_with(&format!("{askpass}\n{git}\n{got}")),
+            "{}",
+            f.detail
+        );
+        assert_eq!(f.fix, ASK_GIT_YOURSELF);
+
+        // The git in cargo asks nobody.
+        let f = cargo_failed(&lines(&format!(
+            "{got}\n\nCaused by:\n  failed to authenticate when downloading repository"
+        )));
+        assert_eq!(f.fix, HAVE_GIT_ASK);
+
+        // Asked once more, git got the right password: that is not why.
+        let f = cargo_failed(&lines(&format!(
+            "{git}\n   Compiling web v0.1.0\nerror: failed to run custom build command for \
+             `web`\n  no openssl here"
+        )));
+        assert!(!f.detail.contains("fatal"), "{}", f.detail);
         assert_ne!(f.fix, ASK_GIT_YOURSELF);
 
         // Not how far it was with another package.

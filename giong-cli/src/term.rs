@@ -147,10 +147,13 @@ impl Screen {
     }
 
     /// Goes to the start of a line, after what asked at the terminal and got no
-    /// answer: in the place of its question, where the terminal can.
+    /// answer: in the place of its question, where that line is giong dev's.
     pub(crate) fn over_a_question(&self) {
-        let end = if self.err { CLEAR_LINE } else { "\n" };
-        self.write(true, end.as_bytes());
+        if self.err && may_draw() {
+            self.write(true, CLEAR_LINE.as_bytes());
+        } else if self.terminal {
+            self.write(true, b"\n");
+        }
     }
 
     /// Text of the compiler or of cargo, in the colours it has, on standard
@@ -244,7 +247,8 @@ fn may_draw() -> bool {
 
 /// The progress of one cargo run, on a line of its own that is redrawn while
 /// the value lives and gone after it. Nothing is shown of a run that ends
-/// within [`SHOW_AFTER`], nor while git may ask for a password ([`may_ask`]).
+/// within [`SHOW_AFTER`], nor while git may ask for a password ([`may_ask`]),
+/// nor once something else has asked ([`Progress::makes_way`]).
 pub(crate) struct Progress {
     screen: Arc<Screen>,
     /// What cargo said last ([`cargo_says`]).
@@ -255,12 +259,21 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// None when standard error is not shown to a person.
+    /// None when standard error is not shown to a person. A terminal that shows
+    /// no colours has no such line, only what stands beside it.
     pub(crate) fn start(screen: &Arc<Screen>) -> Option<Progress> {
-        if !screen.err {
+        if !screen.terminal {
             return None;
         }
         let says = Arc::new(Mutex::new(String::from("building")));
+        if !screen.err {
+            return Some(Progress {
+                screen: Arc::clone(screen),
+                says,
+                end: None,
+                draws: None,
+            });
+        }
         let (on, latest) = (Arc::clone(screen), Arc::clone(&says));
         let (end, ended) = std::sync::mpsc::channel();
         let started = Instant::now();
@@ -286,18 +299,39 @@ impl Progress {
         })
     }
 
+    /// Draws nothing any more: what asks at the terminal writes its question on
+    /// the line where the progress would be, and nothing tells when.
+    pub(crate) fn makes_way(&mut self) {
+        self.end = None;
+        if let Some(draws) = self.draws.take() {
+            let _ = draws.join();
+        }
+    }
+
+    /// Whether there is such a line.
+    pub(crate) fn draws(&self) -> bool {
+        self.draws.is_some()
+    }
+
+    /// Whether the last that cargo said is what git or a login may ask at.
+    pub(crate) fn may_ask(&self) -> bool {
+        may_ask(&lock(&self.says))
+    }
+
     /// What to call with each line and each progress bar that cargo prints.
     pub(crate) fn listener(&self) -> crate::build::Said {
         let (screen, says) = (Arc::clone(&self.screen), Arc::clone(&self.says));
-        let mut failed = false;
+        // What git said of a fetch that failed: why it asks again. Without
+        // another try it comes with the error of cargo, and is shown with that.
+        let mut why: Vec<String> = Vec::new();
         Box::new(move |text| {
-            // Why git asks again, as it says so. What comes with cargo's error
-            // is shown with that.
-            failed |= text.starts_with("error");
-            if !failed && crate::build::is_of_git(text) {
-                screen.hint(text);
+            let now = cargo_says(text);
+            if crate::build::is_of_git(text) {
+                why.push(text.to_string());
+            } else if now.is_some() || text.starts_with("warning: spurious") {
+                why.drain(..).for_each(|line| screen.hint(&line));
             }
-            if let Some(now) = cargo_says(text) {
+            if let Some(now) = now {
                 let mut says = lock(&says);
                 if may_ask(&now) {
                     screen.draw("");
@@ -311,10 +345,7 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        self.end = None;
-        if let Some(draws) = self.draws.take() {
-            let _ = draws.join();
-        }
+        self.makes_way();
     }
 }
 

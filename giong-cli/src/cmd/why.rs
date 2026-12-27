@@ -6,7 +6,7 @@
 
 use giong_json::{json, Value};
 
-use crate::build::ASK_GIT_YOURSELF;
+use crate::build::asks_for_a_secret;
 use crate::code::Code;
 use crate::pages::PAGES;
 use crate::report::{Finding, Severity};
@@ -90,9 +90,12 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
         ),
     )
     .detail(detail)
-    .fix(match errors.iter().any(|e| e.fix == ASK_GIT_YOURSELF) {
-        true => format!("{ASK_GIT_YOURSELF}; then giong dev restart"),
-        false => "fix the code and save: giong dev builds and starts it again".to_string(),
+    .fix(match errors.iter().find(|e| asks_for_a_secret(&e.fix)) {
+        Some(e) => format!(
+            "{}; then giong dev restart, or giong dev where it has ended",
+            e.fix
+        ),
+        None => "fix the code and save: giong dev builds and starts it again".to_string(),
     });
     // The first error's place, where giong check gives one.
     let finding = match errors.iter().find_map(|f| f.place.as_ref()) {
@@ -643,9 +646,14 @@ mod tests {
             Severity::Error,
             "error: failed to get `x`",
         )
-        .fix(ASK_GIT_YOURSELF);
+        .fix(crate::build::ASK_GIT_YOURSELF);
         let (f, _) = build_failure(&[git]);
-        assert_eq!(f.fix, format!("{ASK_GIT_YOURSELF}; then giong dev restart"));
+        assert!(
+            f.fix.starts_with(crate::build::ASK_GIT_YOURSELF),
+            "{}",
+            f.fix
+        );
+        assert!(f.fix.contains("; then giong dev restart"), "{}", f.fix);
     }
 
     /// The same mistake at many places does not hide the others.
