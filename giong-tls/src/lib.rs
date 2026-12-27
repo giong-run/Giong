@@ -439,11 +439,21 @@ const SEND_AT: usize = 64 * 1024;
 /// took per write.
 const ENCRYPT_AT: usize = 64 * 1024;
 
+/// When no more than this is left after [`ENCRYPT_AT`] bytes, it is encrypted
+/// and sent with them. HTTP/2 writes 64 KiB of DATA and the frames' heads: the
+/// few bytes over used to leave in a record and a send of their own, and on
+/// io_uring that small send waits for the end of the worker's turn, which
+/// keeps every large send after it from going out at once.
+const SHORT_REST: usize = 16 * 1024;
+
 #[cfg(test)]
 thread_local! {
     /// How many bytes one [`TlsStream::flush_now`] may hand to the socket,
     /// for tests of a socket that takes a record in pieces.
     static FLUSH_ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
+
+    /// The sends of records that writes on this thread made.
+    static WIRES_SENT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How many bytes one `flush_now` may hand to the socket: no limit outside
@@ -2111,6 +2121,8 @@ impl TlsStream {
     #[allow(clippy::manual_async_fn)]
     fn send_wire<'a>(&'a self, wire: &'a mut Vec<u8>) -> impl Future<Output = io::Result<()>> + 'a {
         async move {
+            #[cfg(test)]
+            WIRES_SENT.set(WIRES_SENT.get() + 1);
             let (res, mut sent) = self.tcp.write_all(mem::take(wire)).await;
             sent.clear();
             *wire = sent;
@@ -2142,7 +2154,15 @@ impl TlsStream {
         async move {
             let mut sent = 0;
             while sent < data.len() {
-                let piece = &data[sent..data.len().min(sent + ENCRYPT_AT)];
+                let left = data.len() - sent;
+                // A short rest goes with the records before it, not into a
+                // send of its own (see `SHORT_REST`).
+                let take = if left <= ENCRYPT_AT + SHORT_REST {
+                    left
+                } else {
+                    ENCRYPT_AT
+                };
+                let piece = &data[sent..sent + take];
                 let (carried, refused) = {
                     let mut conn = self.conn();
                     conn.write_tls(wire);
@@ -3043,6 +3063,61 @@ mod tests {
             }
             assert_eq!(got, b"after the tickets");
             assert!(tls.received_close_notify());
+            server.await.unwrap();
+        });
+    }
+
+    /// What HTTP/2 writes for a large answer, 64 KiB of DATA in four frames,
+    /// was two sends: the second, of the 36 bytes of the frames' heads, cost
+    /// as much as the first.
+    #[test]
+    fn the_short_rest_of_a_write_goes_out_with_what_comes_before_it() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = key.cert.pem();
+        let acceptor = TlsAcceptor::with_certificates(
+            &Certificates::from_pem(cert.as_bytes(), key.key_pair.serialize_pem().as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        let connector = TlsConnector::with_root_pem(cert.as_bytes()).unwrap();
+        const SIZES: [(usize, usize); 6] = [
+            (1, 1),
+            (ENCRYPT_AT, 1),
+            (ENCRYPT_AT + 36, 1),
+            (ENCRYPT_AT + SHORT_REST, 1),
+            (ENCRYPT_AT + SHORT_REST + 1, 2),
+            (3 * ENCRYPT_AT + 36, 3),
+        ];
+        giong::block_on(async move {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = giong::spawn(async move {
+                let tcp = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                // The session tickets leave with the first write.
+                tls.write_all(vec![0]).await.0.unwrap();
+                for (byte, (len, sends)) in (1..).zip(SIZES) {
+                    let before = WIRES_SENT.get();
+                    tls.write_all(vec![byte; len]).await.0.unwrap();
+                    assert_eq!(WIRES_SENT.get() - before, sends, "{len} bytes");
+                }
+                tls.shutdown().await.unwrap();
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector.connect("localhost", tcp).await.unwrap();
+            let mut got = Vec::new();
+            loop {
+                let data = tls.recv().await.unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                got.extend_from_slice(&data);
+            }
+            let mut want = vec![0];
+            for (byte, (len, _)) in (1..).zip(SIZES) {
+                want.resize(want.len() + len, byte);
+            }
+            assert!(got == want, "{} bytes of {}", got.len(), want.len());
             server.await.unwrap();
         });
     }

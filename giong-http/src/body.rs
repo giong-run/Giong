@@ -612,11 +612,12 @@ pub struct BodySender {
 }
 
 impl BodySender {
-    /// Sends one piece of the body, after waiting until the previous one
-    /// has been written to the connection: one piece in flight, so a slow
-    /// client slows the producer down instead of filling memory. Empty
-    /// pieces are skipped. Several tasks may send; which of them goes next
-    /// is not promised.
+    /// Sends one piece of the body, after waiting until the connection has
+    /// taken the previous one: a slow client slows the producer down instead
+    /// of filling memory. Small pieces that are ready one after the other
+    /// leave in one write of about 64 KiB; one with nothing ready behind it
+    /// is written at once. Empty pieces are skipped. Several tasks may send;
+    /// which of them goes next is not promised.
     ///
     /// Cancel safe: if the future is dropped before it returns, the piece
     /// was not sent.
