@@ -217,6 +217,20 @@ pub(crate) fn write_window_update(out: &mut Vec<u8>, stream: u32, increment: u32
 }
 // verus-mirror: end
 
+/// How many bytes `input`, the start of a frame, needs to hold its header,
+/// or the whole frame once it holds that. 0 when the frame is whole, or
+/// longer than `most`.
+#[cfg(any(test, feature = "client"))]
+pub(crate) fn missing(input: &[u8], most: usize) -> usize {
+    let Some(head) = input.get(..HEAD_LEN) else {
+        return HEAD_LEN - input.len();
+    };
+    match Head::parse(head).len {
+        len if len > most => 0,
+        len => (HEAD_LEN + len).saturating_sub(input.len()),
+    }
+}
+
 /// Writes a header block as one HEADERS frame and as many CONTINUATION
 /// frames as `max_frame` makes necessary.
 pub(crate) fn write_headers(

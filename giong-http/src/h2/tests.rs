@@ -1006,24 +1006,24 @@ fn settings_frames_full_of_window_sizes_cost_one_pass_over_the_streams() {
 
 #[test]
 fn bodies_held_by_a_connection_stay_within_a_budget() {
-    // Bodies of up to 64 KiB: the budget is then 1 MiB, half of it shared
-    // by 100 streams at first.
+    // Bodies of up to 64 KiB: the budget is then 1 MiB. Every stream starts
+    // with 256 KiB, which the connection's window bounds.
     let server = TestServer::start(Server::new().max_body_size(64 * 1024));
     let mut c = server.client();
-    assert_eq!(c.peer_initial, (1 << 20) / 200);
+    assert_eq!(c.peer_initial, 256 * 1024);
     let body = pattern(60_000);
     let mut ids = Vec::new();
     for _ in 0..100 {
         ids.push(c.open("POST", "/echo", &[("content-length", "60000")], false));
     }
     c.frames_within(Duration::from_millis(100));
-    // No more than the budget, and the oldest stream's top-up. A hundred
-    // streams at the protocol's 64 KiB would be 6.4 MiB, at full window
+    // No more than the budget. A hundred streams at full window would be
     // 25 MiB.
     let granted: i64 = ids.iter().map(|id| c.send_windows[id]).sum();
     assert!(
-        granted <= (1 << 20) + 256 * 1024,
-        "{granted} bytes of window granted"
+        c.send_conn.min(granted) <= 1 << 20,
+        "{granted} bytes of window granted, {} on the connection",
+        c.send_conn
     );
     // Sent in turn as the windows allow, every body gets through.
     for &id in &ids {
@@ -1036,9 +1036,8 @@ fn bodies_held_by_a_connection_stay_within_a_budget() {
 
 #[test]
 fn streams_opened_before_our_settings_are_acknowledged_share_the_budget() {
-    // A client that has not acknowledged our SETTINGS counts with the
-    // protocol's 64 KiB windows: only as many streams may carry a body as
-    // the 1 MiB budget holds.
+    // A first flight of more bodies than the budget holds: none is refused,
+    // and the client may not send more of them than the budget.
     let server = TestServer::start(Server::new());
     let mut c = Client::connect(server.addr);
     let mut out = PREFACE.to_vec();
@@ -1048,22 +1047,15 @@ fn streams_opened_before_our_settings_are_acknowledged_share_the_budget() {
         .map(|_| c.open("POST", "/echo", &[("content-length", "60000")], false))
         .collect();
     c.frames_within(Duration::from_millis(200));
-    let refused: Vec<u32> = ids
-        .iter()
-        .copied()
-        .filter(|id| c.resets.get(id) == Some(&(Reason::RefusedStream as u32)))
-        .collect();
-    assert_eq!(refused, ids[16..], "the streams past the budget");
-    // The others get their bodies through; then the window is the budget's
-    // share.
+    assert!(c.resets.is_empty(), "{:?}", c.resets);
+    assert!(c.send_conn <= 1 << 20, "{}", c.send_conn);
     let body = pattern(60_000);
-    for &id in &ids[..16] {
+    for &id in &ids {
         c.send_body(id, &body, true);
     }
-    for &id in &ids[..16] {
+    for &id in &ids {
         assert_eq!(c.reply(id).unwrap().body, body);
     }
-    assert_eq!(c.peer_initial, (1 << 20) / 200);
     assert_eq!(c.request("POST", "/echo", &[], &body).body, body);
 }
 
@@ -1168,8 +1160,7 @@ fn a_streamed_body_gets_window_only_as_the_handler_reads() {
 #[test]
 fn every_streamed_body_that_is_read_gets_window() {
     // Long-lived streams whose handlers read as the data arrives, as with
-    // gRPC: the first ones take the budget with their full windows, and the
-    // others still get back the share they started with.
+    // gRPC: every one gets its window back.
     let server = TestServer::start(Server::new());
     let mut c = server.client();
     let ids: Vec<u32> = (0..16)
@@ -1180,17 +1171,146 @@ fn every_streamed_body_that_is_read_gets_window() {
     for &id in ids.iter().rev() {
         c.send_body(id, &body, false);
     }
-    // Still within the budget, and the oldest stream's top-up.
+    // The client may still not send more than the budget holds.
     c.frames_within(Duration::from_millis(100));
     let granted: i64 = ids.iter().map(|id| c.send_windows[id].max(0)).sum();
-    assert!(
-        granted <= (1 << 20) + 256 * 1024,
-        "{granted} bytes of window granted"
-    );
+    assert!(granted >= 16 * 128 * 1024, "{granted} bytes on the streams");
+    assert!(c.send_conn <= 1 << 20, "{} on the connection", c.send_conn);
     for &id in &ids {
         c.send_body(id, &body, true);
         assert_eq!(c.reply(id).unwrap().text(), "read 200000");
     }
+}
+
+#[test]
+fn a_body_that_fits_the_first_window_needs_no_round_trip() {
+    // The second request of a connection, when the client knows our
+    // SETTINGS: its body goes out in full with its head.
+    let server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let body = pattern(250_000);
+    for path in ["/echo", "/pipe"] {
+        c.request("GET", "/", &[], b"");
+        let id = c.open("POST", path, &[("content-length", "250000")], false);
+        assert!(c.send_windows[&id] >= 250_000, "{}", c.send_windows[&id]);
+        c.send_body(id, &body, true);
+        assert_eq!(c.reply(id).unwrap().status, 200);
+    }
+}
+
+#[test]
+fn a_body_alone_on_its_connection_gets_a_wide_window() {
+    let server = TestServer::start(Server::new());
+    let mut c = server.client();
+    // Received in full: as long as it says it is, at once.
+    let body = pattern(1 << 20);
+    let id = c.open("POST", "/echo", &[("content-length", "1048576")], false);
+    c.frames_within(Duration::from_millis(100));
+    assert!(c.send_windows[&id] >= 900_000, "{}", c.send_windows[&id]);
+    c.send_body(id, &body, true);
+    c.conn_window += 1 << 20;
+    assert_eq!(c.reply(id).unwrap().body, body);
+    // Read as a stream: once its handler has shown that it reads.
+    let id = c.open("POST", "/pipe", &[], false);
+    c.frames_within(Duration::from_millis(100));
+    assert!(c.send_windows[&id] <= 256 * 1024);
+    for _ in 0..4 {
+        c.send_body(id, &body[..100_000], false);
+    }
+    c.frames_within(Duration::from_millis(100));
+    assert!(c.send_windows[&id] >= 700_000, "{}", c.send_windows[&id]);
+    // Another body beside it: what it uses of that does not come back.
+    let beside = c.open("POST", "/pipe", &[], false);
+    c.send_body(id, &body[..900_000], false);
+    c.frames_within(Duration::from_millis(100));
+    assert!(c.send_windows[&id] <= 256 * 1024, "{}", c.send_windows[&id]);
+    c.send_body(beside, b"x", true);
+    c.send_body(id, b"", true);
+    assert_eq!(c.reply(beside).unwrap().text(), "read 1");
+    assert_eq!(c.reply(id).unwrap().text(), "read 1300000");
+}
+
+#[test]
+fn bodies_side_by_side_make_the_connection_tight() {
+    // A client that sends what the windows allow on a hundred streams, and
+    // completes none of the bodies: the first one with a wide window, which
+    // it leaves unused.
+    let server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let first = c.open("POST", "/echo", &[("content-length", "1048576")], false);
+    c.frames_within(Duration::from_millis(100));
+    let ids: Vec<u32> = (1..100)
+        .map(|_| c.open("POST", "/echo", &[("content-length", "200000")], false))
+        .collect();
+    let body = pattern(1 << 20);
+    let mut sent: HashMap<u32, usize> = ids.iter().map(|&id| (id, 0)).collect();
+    for _ in 0..200 {
+        let before: usize = sent.values().sum();
+        for &id in &ids {
+            let window = c.send_conn.min(c.send_windows[&id]).max(0) as usize;
+            let n = window.min(199_999 - sent[&id]);
+            if n > 0 {
+                c.send_body(id, &body[..n], false);
+                *sent.get_mut(&id).unwrap() += n;
+            }
+        }
+        c.frames_within(Duration::from_millis(20));
+        if sent.values().sum::<usize>() == before {
+            break;
+        }
+    }
+    assert_eq!(c.peer_initial, 0);
+    let received: usize = sent.values().sum();
+    let open: i64 = c.send_windows.values().map(|w| (*w).max(0)).sum();
+    let held = received as i64 + open.min(c.send_conn);
+    // The budget, as long as the connection's window was the bound; then the
+    // first body, which always goes on. 6.4 MiB if the connection's window
+    // had come back at once.
+    let bound = (1 << 20) + (1 << 20);
+    assert!(
+        held <= bound,
+        "{received} bytes held, {held} with the windows"
+    );
+    // The first body can go on, and once it is in the others follow in turn.
+    c.send_body(first, &body, true);
+    assert_eq!(c.reply(first).unwrap().status, 200);
+    for &id in &ids {
+        c.send_body(id, &body[..200_000 - sent[&id]], true);
+        assert_eq!(c.reply(id).unwrap().status, 200, "{id}");
+    }
+    assert!(c.resets.is_empty(), "{:?}", c.resets);
+}
+
+#[test]
+fn a_streamed_body_goes_on_beside_bodies_that_never_end() {
+    // Bodies buffered whole take the budget and stay incomplete: the
+    // connection is tight. A body its handler reads still gets a share.
+    let server = TestServer::start(Server::new());
+    let mut c = server.client();
+    let body = pattern(256 * 1024);
+    let stuck: Vec<u32> = (0..4)
+        .map(|_| {
+            let id = c.open("POST", "/echo", &[("content-length", "300000")], false);
+            c.send_body(id, &body, false);
+            id
+        })
+        .collect();
+    c.frames_within(Duration::from_millis(100));
+    assert_eq!(c.peer_initial, 0);
+    let ids: Vec<u32> = (0..8)
+        .map(|_| c.open("POST", "/pipe", &[], false))
+        .collect();
+    for &id in &ids {
+        c.send_body(id, &body[..100_000], true);
+        assert_eq!(c.reply(id).unwrap().text(), "read 100000");
+    }
+    // An ordinary request too: one that ends makes room for its body.
+    c.send_body(stuck[0], &body[..300_000 - body.len()], true);
+    assert_eq!(c.reply(stuck[0]).unwrap().status, 200);
+    assert_eq!(
+        c.request("POST", "/echo", &[], &body[..100_000]).body,
+        body[..100_000]
+    );
 }
 
 #[test]
@@ -1223,16 +1343,15 @@ fn bodies_buffered_whole_stay_within_the_budget() {
             break;
         }
     }
-    // Received and still open to send: within the budget, and the oldest
-    // stream's top-up.
-    let held: i64 = ids
-        .iter()
-        .map(|id| sent[id] as i64 + c.send_windows[id].max(0))
-        .sum();
-    assert!(
-        held <= (1 << 20) + 256 * 1024,
-        "{held} bytes held or granted"
-    );
+    // Received and still open to send: the budget, and the oldest body, which
+    // always goes on: here it stops after 100,000 bytes, with a window of
+    // 256 KiB open. How much of that is used depends on when the client
+    // learns that the first windows are gone.
+    let received: usize = sent.values().sum();
+    let open: i64 = ids.iter().map(|id| c.send_windows[id].max(0)).sum();
+    let held = received as i64 + open.min(c.send_conn);
+    let bound = (1 << 20) + 100_000 + 256 * 1024;
+    assert!(held <= bound, "{held} bytes held or granted");
     // Sent in turn as the windows allow, every body gets through.
     for &id in &ids {
         c.send_body(id, &body[sent[&id]..], true);

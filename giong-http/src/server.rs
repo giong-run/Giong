@@ -55,6 +55,22 @@ const SHARED_PIECE_AT: usize = 4 * 1024;
 /// straight into the read buffer (`Transport::recv_into`), not copied out of
 /// the runtime's receive buffers.
 const RECV_INTO_AT: usize = 64 * 1024;
+/// How much of a body read as a stream, or sent in chunks, is received at a
+/// time without the runtime's receive buffers. From 128 KiB on, glibc's
+/// `malloc` maps each piece anew and the kernel clears its pages: measured,
+/// that costs more than the calls it saves.
+pub(crate) const DIRECT_PIECE: usize = 64 * 1024;
+/// A peer that sent this much at once is worth waiting for with a buffer of
+/// its own. One that sends less waits without one.
+pub(crate) const DIRECT_AT: usize = 8 * 1024;
+
+/// How many pieces of a streamed body one connection takes and hands to its
+/// handler in a turn, while the client keeps up: about a megabyte. With one
+/// piece a turn, the pieces of many connections push each other out of the
+/// CPU's cache, and each costs a turn of the worker: 5 MB bodies from 8
+/// clients went up at half the speed. More would keep the other
+/// connections waiting for longer than a small answer takes.
+const PUMP_ROUNDS: u32 = 16;
 
 /// The room `recv_body_into` makes in the read buffer at a time: as much as
 /// the buffer already holds, at least `FIRST_STEP` and at most `RESERVE_STEP`.
@@ -352,6 +368,12 @@ pub trait Transport: 'static {
     /// while the server can still read what it sends.
     fn close_write(&self) -> impl Future<Output = ()>;
 
+    /// Whether [`recv_into`](Self::recv_into) receives into its buffer
+    /// without copying, and how many bytes of a large one it leaves free then.
+    /// Not part of the API either.
+    #[doc(hidden)]
+    const RECEIVES_INTO: Option<usize> = None;
+
     /// Receives into the free capacity at the end of `buf` and hands it back
     /// with the number of bytes added; `Ok(0)` is the end of the stream. The
     /// server uses it for the rest of a large request body, whose size it
@@ -457,6 +479,8 @@ impl Transport for TcpStream {
         TcpStream::write_all(self, buf)
     }
 
+    const RECEIVES_INTO: Option<usize> = Some(0);
+
     fn recv_into(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> {
         TcpStream::recv_into(self, buf)
     }
@@ -511,6 +535,8 @@ impl Transport for UnixStream {
         UnixStream::write_all(self, buf)
     }
 
+    const RECEIVES_INTO: Option<usize> = Some(0);
+
     fn recv_into(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> {
         UnixStream::recv_into(self, buf)
     }
@@ -554,6 +580,13 @@ impl Transport for giong_tls::TlsStream {
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
         giong_tls::TlsStream::write_all(self, buf)
+    }
+
+    // Kernel TLS receives in the runtime's buffers either way.
+    const RECEIVES_INTO: Option<usize> = Some(giong_tls::TlsStream::RECV_INTO_SPARE);
+
+    fn recv_into(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> {
+        giong_tls::TlsStream::recv_into(self, buf)
     }
 
     async fn write_all_with_body(&self, head: Vec<u8>, body: Body) -> (io::Result<()>, Vec<u8>) {
@@ -3249,6 +3282,17 @@ fn park_in<T: Transport>(
     parking.unreserve(reserved);
 }
 
+/// A buffer that held `.1` bytes before what was just received.
+struct Onto(Vec<u8>, usize);
+
+impl Deref for Onto {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[self.1..]
+    }
+}
+
 /// What is left to receive of a request's body.
 enum Wait {
     /// The rest of a chunked body, decoded so far by this decoder.
@@ -4313,12 +4357,20 @@ impl<T: Transport> Conn<T> {
                 let mut pump = pin!(self.pump(&body));
                 let mut fut = pin!(Caught { fut, trace });
                 poll_fn(|cx| {
-                    if pumped.is_none() {
-                        if let Poll::Ready(result) = pump.as_mut().poll(cx) {
-                            pumped = Some(result);
+                    let mut rounds = PUMP_ROUNDS;
+                    loop {
+                        if pumped.is_none() {
+                            if let Poll::Ready(result) = pump.as_mut().poll(cx) {
+                                pumped = Some(result);
+                            }
+                        }
+                        let taken = body.pipe.taken();
+                        let answer = fut.as_mut().poll(cx);
+                        rounds -= 1;
+                        if answer.is_ready() || rounds == 0 || body.pipe.taken() == taken {
+                            return answer;
                         }
                     }
-                    fut.as_mut().poll(cx)
                 })
                 .await
             }
@@ -4377,8 +4429,26 @@ impl<T: Transport> Conn<T> {
         if left > 0 {
             self.continue_body(body).await?;
         }
+        let mut direct = T::RECEIVES_INTO.is_some() && have >= DIRECT_AT;
+        let spare = T::RECEIVES_INTO.unwrap_or(0);
         while left > 0 {
-            let chunk = self.recv_body(&mut clock).await?;
+            if direct && left >= RECV_INTO_AT as u64 {
+                // At most `left`: the next request stays in the socket.
+                let room = usize::try_from(left).map_or(DIRECT_PIECE, |n| n.min(DIRECT_PIECE));
+                let mut piece = self
+                    .recv_body_onto(Vec::with_capacity(room + spare), &mut clock)
+                    .await?;
+                direct = piece.len() >= DIRECT_AT;
+                if piece.len() < room / 2 {
+                    // The handler may keep it.
+                    piece.shrink_to_fit();
+                }
+                left -= piece.len() as u64;
+                body.pipe.put(piece).await;
+                continue;
+            }
+            let chunk = self.recv_body(&mut clock, self.stream.recv()).await?;
+            direct = T::RECEIVES_INTO.is_some() && chunk.len() >= DIRECT_AT;
             let n = usize::try_from(left).map_or(chunk.len(), |left| left.min(chunk.len()));
             let piece = chunk[..n].to_vec();
             if n < chunk.len() {
@@ -4405,7 +4475,10 @@ impl<T: Transport> Conn<T> {
             got: input.len() as u64,
             ..RateClock::default()
         };
+        let mut direct = false;
         loop {
+            // As much as it can hold: growing it chunk by chunk copies it.
+            decoder.body.reserve_exact(input.len());
             let progress = decoder.feed(&input);
             let piece = mem::take(&mut decoder.body);
             if !piece.is_empty() {
@@ -4425,8 +4498,17 @@ impl<T: Transport> Conn<T> {
                         waited = true;
                         self.continue_body(body).await?;
                     }
-                    let chunk = self.recv_body(&mut clock).await?;
-                    input.extend_from_slice(&chunk);
+                    let had = input.len();
+                    if direct {
+                        input.reserve(DIRECT_PIECE + T::RECEIVES_INTO.unwrap_or(0));
+                        input = self.recv_body_onto(input, &mut clock).await?;
+                    } else {
+                        // Without a buffer while it waits for a slow client.
+                        input.shrink_to_fit();
+                        let chunk = self.recv_body(&mut clock, self.stream.recv()).await?;
+                        input.extend_from_slice(&chunk);
+                    }
+                    direct = T::RECEIVES_INTO.is_some() && input.len() - had >= DIRECT_AT;
                 }
                 Err(413) => return Err(Failure::TooLarge(body.limit)),
                 Err(_) => return Err(Failure::Malformed),
@@ -4444,10 +4526,30 @@ impl<T: Transport> Conn<T> {
         Ok(())
     }
 
-    /// The next piece of a streamed request body, within the request
-    /// timeout, and within `min_body_rate` when it is on (`clock` counts
-    /// what the body has received and waited for).
-    async fn recv_body(&self, clock: &mut RateClock) -> Result<T::Chunk, Failure> {
+    /// The next piece of a streamed request body, received at the end of
+    /// `buf` rather than copied there out of the runtime's receive buffers;
+    /// otherwise as [`recv_body`](Self::recv_body).
+    async fn recv_body_onto(
+        &self,
+        buf: Vec<u8>,
+        clock: &mut RateClock,
+    ) -> Result<Vec<u8>, Failure> {
+        let had = buf.len();
+        let received = async {
+            let (res, buf) = self.stream.recv_into(buf).await;
+            res.map(|_| Onto(buf, had))
+        };
+        Ok(self.recv_body(clock, received).await?.0)
+    }
+
+    /// What `receive` returns, the next piece of a streamed request body,
+    /// within the request timeout, and within `min_body_rate` when it is on
+    /// (`clock` counts what the body has received and waited for).
+    async fn recv_body<B: Deref<Target = [u8]>>(
+        &self,
+        clock: &mut RateClock,
+        receive: impl Future<Output = io::Result<B>>,
+    ) -> Result<B, Failure> {
         if crate::memlimit::pausing(self.cfg.memory_exempt) {
             let deadline = Instant::now() + self.cfg.request_timeout;
             if Box::pin(self.pause_for_memory(deadline)).await.is_err() {
@@ -4456,14 +4558,14 @@ impl<T: Transport> Conn<T> {
         }
         let rate = self.cfg.min_body_rate;
         if !rate.is_on() {
-            return match timeout(self.cfg.request_timeout, self.stream.recv()).await {
+            return match timeout(self.cfg.request_timeout, receive).await {
                 Ok(Ok(chunk)) if !chunk.is_empty() => Ok(chunk),
                 _ => Err(Failure::Cut),
             };
         }
         let (wait, by_rate) = rate.wait(clock, self.cfg.request_timeout);
         let start = Instant::now();
-        let received = timeout(wait, self.stream.recv()).await;
+        let received = timeout(wait, receive).await;
         let now = Instant::now();
         clock.waited += now - start;
         match received {
@@ -4751,13 +4853,43 @@ impl<T: Transport> Conn<T> {
         let len = match wait {
             Wait::Chunked(mut decoder) => loop {
                 self.send_continue(head, &mut interim_sent);
+                if T::RECEIVES_INTO.is_some() && decoder.body.len() >= RECV_INTO_AT {
+                    // A large body: received straight into the read buffer
+                    // from here on, whatever arrives next.
+                    if let Some(buf) = Rc::get_mut(&mut self.buf) {
+                        buf.reserve(DIRECT_PIECE);
+                        self.body_into = true;
+                        self.scanned = buf.len() - self.pos + 1;
+                    }
+                }
                 self.read_more(false).await?;
-                let data = &self.buf[self.pos + head.len..];
-                let progress = decoder.feed(data).map_err(End::Status)?;
-                self.account(decoder.body.len())?;
+                self.body_into = false;
+                self.scanned = 0;
+                let start = self.pos + head.len;
+                let come = self.buf.len() - start;
+                let body = &mut decoder.body;
+                if body.len() >= RECV_INTO_AT && body.capacity() - body.len() < come {
+                    // In steps as large as `recv_body_into`'s, for the same
+                    // reason: each may copy the body.
+                    let step = body.len().clamp(FIRST_STEP, RESERVE_STEP);
+                    let most = self.cfg.max_body_size.saturating_sub(body.len());
+                    body.reserve_exact(step.min(most.max(come)));
+                }
+                let progress = decoder.feed(&self.buf[start..]).map_err(End::Status)?;
                 if let Progress::Done(used) = progress {
+                    if decoder.body.len() < decoder.body.capacity() / 2 {
+                        // The handler may keep it.
+                        decoder.body.shrink_to_fit();
+                    }
+                    self.account(decoder.body.len())?;
                     return Ok((BodyBytes::Decoded(decoder.body), head.len + used));
                 }
+                // What has been decoded is not kept a second time.
+                if let Some(buf) = Rc::get_mut(&mut self.buf) {
+                    let used = decoder.consume();
+                    buf.drain(start..start + used);
+                }
+                self.account(decoder.body.len())?;
             },
             Wait::Length(len) => len,
         };
@@ -4791,6 +4923,7 @@ impl<T: Transport> Conn<T> {
         let deadline = *self
             .deadline
             .get_or_insert_with(|| Instant::now() + request_timeout);
+        let spare = T::RECEIVES_INTO.unwrap_or(0);
         while self.buf.len() < want {
             if crate::memlimit::pausing(self.cfg.memory_exempt) {
                 Box::pin(self.pause_for_memory(deadline)).await?;
@@ -4805,10 +4938,11 @@ impl<T: Transport> Conn<T> {
             // for what it announced. Each step past the first may copy the
             // buffer, so they are not smaller: growing from 64 KiB costs a
             // third of the 1 MiB uploads per second on io_uring.
-            if buf.capacity() == buf.len() {
+            if buf.capacity() - buf.len() <= spare {
                 let step = buf.len().clamp(FIRST_STEP, RESERVE_STEP);
-                let more = (want - buf.len()).min(step);
-                if let Some(old) = large::grow(&mut buf, more) {
+                let more = (want - buf.len()).min(step) + spare;
+                let whole = want - buf.len() + spare;
+                if let Some(old) = large::grow(&mut buf, more, whole) {
                     give_buffer(old);
                 }
             }
@@ -5546,6 +5680,149 @@ mod tests {
             [rx.recv().await, rx.recv().await]
         });
         assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);
+    }
+
+    /// A client that sends `bytes` in pieces of the sizes `sizes` gives, and
+    /// a transport that fills the buffer it is given, as sockets do.
+    struct Uploads {
+        bytes: Vec<u8>,
+        at: Cell<usize>,
+        random: Cell<u64>,
+        written: Rc<RefCell<Vec<u8>>>,
+        filled: Rc<Cell<usize>>,
+    }
+
+    fn next(random: &Cell<u64>) -> usize {
+        // Xorshift.
+        let mut x = random.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        random.set(x);
+        (x >> 8) as usize
+    }
+
+    impl Uploads {
+        fn take(&self, most: usize) -> &[u8] {
+            let rest = &self.bytes[self.at.get()..];
+            // Fast for a while, then slow for a while.
+            let n = match next(&self.random) % 8 {
+                0 => 1 + next(&self.random) % 40,
+                1 | 2 => 1 + next(&self.random) % 9_000,
+                _ => 60_000,
+            };
+            let n = n.min(most).min(rest.len());
+            self.at.set(self.at.get() + n);
+            &rest[..n]
+        }
+    }
+
+    impl Transport for Uploads {
+        type Chunk = Vec<u8>;
+
+        const RECEIVES_INTO: Option<usize> = Some(0);
+
+        async fn recv(&self) -> io::Result<Vec<u8>> {
+            Ok(self.take(16 * 1024).to_vec())
+        }
+
+        async fn recv_into(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            let room = buf.capacity() - buf.len();
+            assert!(room > 0, "nowhere to receive to");
+            let came = self.take(room);
+            buf.extend_from_slice(came);
+            self.filled.set(self.filled.get() + 1);
+            (Ok(came.len()), buf)
+        }
+
+        async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+            self.written.borrow_mut().extend_from_slice(&buf);
+            (Ok(()), buf)
+        }
+
+        async fn close_write(&self) {}
+    }
+
+    /// Answers with the length of the body and a sum of it, read whole
+    /// (`/whole`) or as a stream.
+    struct Sums;
+
+    fn sum(all: &[u8]) -> String {
+        let sum = all.iter().fold(7u64, |sum, &b| {
+            sum.wrapping_mul(31).wrapping_add(u64::from(b))
+        });
+        format!("[{} {sum:x}]", all.len())
+    }
+
+    impl Handler for Sums {
+        fn stream_body(&self, req: &Request) -> Option<u64> {
+            (req.path() != "/whole").then_some(u64::MAX)
+        }
+
+        async fn call(&self, req: Request) -> Response {
+            let Some(body) = req.body_stream() else {
+                return Response::text(sum(req.body()));
+            };
+            let mut all = Vec::new();
+            while let Some(piece) = body.chunk().await.unwrap() {
+                assert!(!piece.is_empty());
+                all.extend_from_slice(&piece);
+            }
+            Response::text(sum(&all))
+        }
+    }
+
+    /// Bodies of many sizes, announced and in chunks, read whole and as a
+    /// stream, one behind the other on one connection, in pieces that end
+    /// anywhere: each handler gets its body and no byte of the next request.
+    #[test]
+    fn bodies_received_in_any_pieces_are_the_ones_sent() {
+        let mut filled = 0;
+        for seed in 1..=60u64 {
+            let random = Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (mut bytes, mut expected) = (Vec::new(), Vec::new());
+            for _ in 0..8 {
+                let most = [30, 5_000, 70_000, 400_000][next(&random) % 4];
+                let len = next(&random) % most;
+                let body: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
+                expected.push(sum(&body));
+                let path = ["/whole", "/stream"][next(&random) % 2];
+                bytes.extend_from_slice(format!("POST {path} HTTP/1.1\r\nHost: t\r\n").as_bytes());
+                if next(&random) % 2 == 0 {
+                    bytes.extend_from_slice(format!("Content-Length: {len}\r\n\r\n").as_bytes());
+                    bytes.extend_from_slice(&body);
+                    continue;
+                }
+                bytes.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                let largest = [20, 2_000, 100_000][next(&random) % 3];
+                let mut rest = &body[..];
+                while !rest.is_empty() {
+                    let n = (1 + next(&random) % largest).min(rest.len());
+                    bytes.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                    bytes.extend_from_slice(&rest[..n]);
+                    bytes.extend_from_slice(b"\r\n");
+                    rest = &rest[n..];
+                }
+                bytes.extend_from_slice(b"0\r\n\r\n");
+            }
+            let stream = Uploads {
+                bytes,
+                at: Cell::new(0),
+                random,
+                written: Rc::default(),
+                filled: Rc::default(),
+            };
+            let (written, into) = (stream.written.clone(), stream.filled.clone());
+            giong::block_on(Server::new().serve_connection(stream, Rc::new(Sums)));
+            let written = String::from_utf8(written.take()).unwrap();
+            let answers: Vec<&str> = written
+                .split_inclusive(']')
+                .filter_map(|part| part.rfind('[').map(|at| &part[at..]))
+                .collect();
+            assert_eq!(answers, expected, "seed {seed}");
+            filled += into.get();
+        }
+        assert!(filled > 500, "{filled} times straight into the buffer");
     }
 
     /// From `SHARED_PIECE_AT` on, the transport gets a shared piece itself,
