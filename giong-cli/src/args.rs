@@ -215,28 +215,32 @@ fn unknown_flag(name: &str, flags: &[Flag]) -> Failure {
 }
 
 /// The word of `choices` that `word` most likely misspells: within two
-/// edits, or one for a word of three letters or fewer. Two neighbouring
-/// letters swapped (`stauts`), the commonest slip of all, are one edit.
+/// edits, or one where a word has five letters or fewer (two would take
+/// `http` for `help`), and never for a single letter, which is a word of its
+/// own (`rails s`).
 pub fn closest<'a>(word: &str, choices: &[&'a str]) -> Option<&'a str> {
+    let letters = |w: &str| w.chars().count();
     choices
         .iter()
         .copied()
-        .map(|c| {
-            (
-                c,
-                if swapped(c, word) {
-                    1
-                } else {
-                    distance(c, word)
-                },
-            )
-        })
+        .filter(|_| letters(word) > 1)
+        .map(|c| (c, edits(c, word)))
         .filter(|(c, d)| {
-            let short = c.chars().count().min(word.chars().count()) <= 3;
+            let short = letters(c).min(letters(word)) <= 5;
             *d <= if short { 1 } else { 2 }
         })
         .min_by_key(|(_, d)| *d)
         .map(|(c, _)| c)
+}
+
+/// [`distance`], where two neighbouring letters swapped (`stauts`), the
+/// commonest slip of all, are one edit.
+pub fn edits(a: &str, b: &str) -> usize {
+    if swapped(a, b) {
+        1
+    } else {
+        distance(a, b)
+    }
 }
 
 /// Whether the two words differ only in two neighbouring letters that

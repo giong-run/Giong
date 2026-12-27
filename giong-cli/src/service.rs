@@ -319,13 +319,55 @@ pub fn locate(mcp_flag: Option<&str>) -> Result<Service, Failure> {
             });
         }
     }
-    Err(Failure::new(
-        Code::NO_SERVICE,
-        "no running service to ask: no --mcp, no GIONG_MCP and no giong dev running here",
-        "start the service with giong dev, or run it with GIONG_MCP=127.0.0.1:7777 and \
-         GIONG_MCP_TOKEN set and pass --mcp 127.0.0.1:7777 (the service must keep \
-         giong_mcp::start_from_env(&handle) alive)",
-    ))
+    Err(no_service())
+}
+
+/// Why there is nothing to ask. `giong dev` may well run here: after a build
+/// that failed, or before the first one serves, it has no service, and to be
+/// told to start it would send people the wrong way.
+fn no_service() -> Failure {
+    let dev = std::env::current_dir()
+        .ok()
+        .and_then(|dir| served_from(&dir))
+        .map(|root| crate::cmd::devctl::project_status(&root));
+    let (state, why) = match &dev {
+        Some((p, findings)) if p["running"] == true => (
+            p["state"].as_str().unwrap_or(""),
+            findings.first().map(|f| f.title.as_str()),
+        ),
+        _ => ("", None),
+    };
+    match state {
+        "building" | "starting" => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: giong dev runs here, but no build serves yet",
+            "giong dev wait returns once it serves: run it, then ask again",
+        ),
+        "failed" => Failure::new(
+            Code::NO_SERVICE,
+            format!(
+                "no running service to ask: giong dev runs here, but nothing serves{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
+            "giong dev status shows the errors: fix the code and save, and giong dev builds and \
+             starts it again; giong dev wait returns once it serves",
+        ),
+        // Its giong-mcp listens where that says, which dev.json does not have.
+        "serving" => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: giong dev runs here, but GIONG_MCP is set for its service, \
+             in .env or where giong dev was started",
+            "pass that address with --mcp, and set GIONG_MCP_TOKEN to the service's token; without \
+             GIONG_MCP there, giong dev sets one that this command finds by itself",
+        ),
+        _ => Failure::new(
+            Code::NO_SERVICE,
+            "no running service to ask: no --mcp, no GIONG_MCP and no giong dev running here",
+            "start the service with giong dev, or run it with GIONG_MCP=127.0.0.1:7777 and \
+             GIONG_MCP_TOKEN set and pass --mcp 127.0.0.1:7777 (the service must keep \
+             giong_mcp::start_from_env(&handle) alive)",
+        ),
+    }
 }
 
 impl Service {
@@ -670,6 +712,41 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&rest[..size]);
         rest = &rest[size + 2..];
     }
+}
+
+/// A giong-mcp for tests: it gives these answers, one to each call, and at the
+/// end the names of the tools that were asked for.
+#[cfg(all(test, unix))]
+pub(crate) fn fake<const N: usize>(
+    listener: std::os::unix::net::UnixListener,
+    answers: [Value; N],
+) -> std::thread::JoinHandle<Vec<String>> {
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for answer in answers {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(stream);
+            let (mut line, mut length) = (String::new(), 0);
+            while request.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            request.read_exact(&mut body).unwrap();
+            let body = giong_json::parse_bytes(&body).unwrap();
+            asked.push(body["params"]["name"].as_str().unwrap().to_string());
+            let result = json!({"structuredContent": answer});
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            let mut stream = request.into_inner();
+            stream.write_all((head + &answer).as_bytes()).unwrap();
+        }
+        asked
+    })
 }
 
 #[cfg(test)]

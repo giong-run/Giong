@@ -1,5 +1,9 @@
 fn main() {
     // Parses the .proto in Rust (no protoc) and writes $OUT_DIR/giong_proto.rs:
     // the messages, the `Greeter` trait, `GreeterServer` and `GreeterClient`.
-    giong_grpc_build::compile(&["proto/service.proto"], &["proto"]).unwrap();
+    if let Err(e) = giong_grpc_build::compile(&["proto/service.proto"], &["proto"]) {
+        // The file, the line and what is wrong there.
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
 }

@@ -454,7 +454,12 @@ fn main() {
 
 /// `giong bench` in the project of [`ROUTED`], with a short light load.
 fn bench_project(dir: &TempDir, extra: &[&str], health: bool) -> (Out, Value) {
-    bench_in(dir.path(), extra, if health { 200 } else { 404 })
+    bench_project_at(dir, "", extra, health)
+}
+
+/// [`bench_project`], said in the directory `at` of it.
+fn bench_project_at(dir: &TempDir, at: &str, extra: &[&str], health: bool) -> (Out, Value) {
+    bench_in(&dir.join(at), extra, if health { 200 } else { 404 })
 }
 
 /// The same in `dir`, where `/health` answers with the status `health`.
@@ -664,6 +669,30 @@ fn a_path_the_service_refuses_gets_no_load() {
     let log = dir.read(".giong/bench/service.log");
     let sent = log.matches("request GET /nope").count();
     assert!((1..=5).contains(&sent), "{sent} requests were sent\n{log}");
+}
+
+/// The service runs where `giong dev` runs it, at the root of the workspace,
+/// also when the command is said deeper: a relative path in its settings
+/// (`sqlite:data/app.db`) then names the same file. Said in `src/`, it made a
+/// new database there.
+#[test]
+fn the_service_runs_at_the_root_of_the_workspace() {
+    if !toolchain("the_service_runs_at_the_root_of_the_workspace") {
+        return;
+    }
+    let dir = TempDir::new("bench-where");
+    dir.write("Cargo.toml", "[workspace]\nmembers = [\"routed\"]\n");
+    dir.write(
+        "routed/Cargo.toml",
+        "[package]\nname = \"routed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let marks = "fn main() {\n    std::fs::write(\"ran-here\", \"\").unwrap();";
+    dir.write("routed/src/main.rs", &ROUTED.replace("fn main() {", marks));
+    let (out, v) = bench_project_at(&dir, "routed/src", &["--path", "/items"], true);
+    out.expect_code(0);
+    assert_eq!(v["data"]["path"], "/items", "{}", out.dump());
+    assert!(dir.join("ran-here").is_file(), "{}", out.dump());
+    assert!(!dir.join("routed/src/ran-here").exists());
 }
 
 /// With `--against`, both builds answer the request before any load, one after
