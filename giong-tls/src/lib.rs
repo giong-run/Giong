@@ -1552,6 +1552,12 @@ impl Roots {
     ) -> Result<(), NoRoots> {
         let unreadable = |what: String, fix: &'static str, e: io::Error| {
             let message = format!("cannot read {what}: {e}");
+            let fix = if is_out_of_files(&e) {
+                "raise the process's limit on open files (ulimit -n), or find what keeps so many \
+                 open."
+            } else {
+                fix
+            };
             let error = giong::error::Error::new(Code::BadCertificateData, message, fix);
             (e.kind(), error.with_source(e))
         };
@@ -1567,7 +1573,8 @@ impl Roots {
                 })?;
             }
             for dir in dirs.map(std::env::split_paths).into_iter().flatten() {
-                self.add_dir(&dir);
+                self.add_dir(&dir)
+                    .map_err(|e| unreadable(format!("SSL_CERT_DIR {dir:?}"), "", e))?;
             }
         } else if let Some(bundle) = bundles.iter().map(Path::new).find(|p| p.is_file()) {
             self.add_file(bundle).map_err(|e| {
@@ -1579,7 +1586,9 @@ impl Roots {
                 )
             })?;
         } else {
-            self.add_dir(Path::new(dir));
+            self.add_dir(Path::new(dir)).map_err(|e| {
+                unreadable(format!("the machine's CA certificates in {dir:?}"), "", e)
+            })?;
         }
         if self.store.is_empty() {
             let code = Code::NoTrustedRoots;
@@ -1613,16 +1622,19 @@ impl Roots {
         Ok(())
     }
 
-    fn add_dir(&mut self, dir: &Path) {
-        let Ok(entries) = self.opened(std::fs::read_dir(dir)) else {
-            return;
+    /// Adds the files in `dir`. One unreadable file does not spoil the others:
+    /// fails only for want of a descriptor.
+    fn add_dir(&mut self, dir: &Path) -> io::Result<()> {
+        let entries = match self.opened(std::fs::read_dir(dir)) {
+            Ok(entries) => entries,
+            Err(e) => return pass_over(e),
         };
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
         paths.sort();
         for path in paths.iter().filter(|p| p.is_file()) {
-            // One unreadable file does not spoil the others.
-            let _ = self.add_file(path);
+            self.add_file(path).or_else(pass_over)?;
         }
+        Ok(())
     }
 
     /// `result` of opening a file or a directory, after taking note of a
@@ -1632,6 +1644,27 @@ impl Roots {
             self.refused = true;
         }
         result
+    }
+}
+
+/// Goes on without a file or directory that cannot be read, unless it is for
+/// want of a descriptor: that says nothing about the file, and some of the
+/// authorities would pass for all of them.
+fn pass_over(e: io::Error) -> io::Result<()> {
+    if is_out_of_files(&e) {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether the process, or the machine, has as many files open as it may.
+fn is_out_of_files(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
     }
 }
 
@@ -3080,6 +3113,65 @@ mod tests {
                 .unwrap();
             assert!(connector.config.enable_secret_extraction, "{mode:?}");
         }
+    }
+
+    /// Without a free descriptor the directory was passed over like one that
+    /// is not there: "no trusted CA certificates found on this machine", or
+    /// only those read before the last one was taken. In a child process of
+    /// its own: it uses up the descriptors.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_roots_is_read_whole_or_not_at_all() {
+        const CHILD: &str = "GIONG_TLS_ROOTS_CHILD";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("giong-tls-roots-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (ca, _) = authority("ours");
+            std::fs::write(dir.join("ours.pem"), ca.pem()).unwrap();
+            let name = "tests::a_directory_of_roots_is_read_whole_or_not_at_all";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{}\n{stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: each call is given a valid struct.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+            lim.rlim_cur = 128;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0);
+        }
+        let mut files = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            files.push(file);
+        }
+        let mut roots = Roots::new();
+        let file = roots.add_file(&Path::new(&dir).join("ours.pem"));
+        let whole = [None, Some(&*dir)].map(|d| load_roots(None, d, &[], dir.to_str().unwrap()));
+        drop(files);
+        let e = file.expect_err("read without a descriptor");
+        assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+        assert!(pass_over(e).is_err());
+        for roots in whole {
+            let e = roots.expect_err("read without a descriptor");
+            assert_eq!(giong::error::code(&e), Some(Code::BadCertificateData));
+            assert!(e.to_string().contains("ulimit -n"), "{e}");
+        }
+        let found = load_roots(None, Some(&*dir), &[], "/nonexistent").unwrap();
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

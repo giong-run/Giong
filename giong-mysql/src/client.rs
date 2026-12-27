@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use giong::task::TaskGroup;
+
 use crate::config::Config;
 use crate::connect::{self, Identity, Message, ReadBuf, Startup, Stream};
 use crate::error::{DbError, Error, ErrorKind};
@@ -1384,8 +1386,33 @@ impl Conn {
 
     /// Prepares `sql` in its turn, while the server is at its
     /// `max_prepared_stmt_count`; `first` is the error that showed it.
+    ///
+    /// In a task of its own, which ends when this future is dropped: the
+    /// other prepares wait for the turn, and this future may be kept without
+    /// being polled again.
     #[cold]
     async fn statement_at_limit(
+        &self,
+        sql: &str,
+        first: Option<Error>,
+    ) -> Result<Rc<Statement>, Error> {
+        let conn = self.weak.upgrade().expect("borrowed from its Rc");
+        let sql = sql.to_owned();
+        let mut task = TaskGroup::new();
+        task.spawn(async move { conn.prepare_in_turn(&sql, first).await });
+        match task.join_next().await.expect("one task") {
+            Ok(result) => result,
+            Err(e) => match e.try_into_panic() {
+                Ok(payload) => std::panic::resume_unwind(payload),
+                Err(e) => Err(Error::closed(format!(
+                    "the statement was not prepared: {e}"
+                ))),
+            },
+        }
+    }
+
+    /// The task of [`statement_at_limit`](Self::statement_at_limit).
+    async fn prepare_in_turn(
         &self,
         sql: &str,
         mut first: Option<Error>,

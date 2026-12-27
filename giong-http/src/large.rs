@@ -96,7 +96,8 @@ fn take(room: usize) -> Option<Vec<u8>> {
         !std::mem::replace(&mut kept.keeper, true)
     });
     if start {
-        giong::spawn(keeper(Keeper));
+        // For every upload of the worker: outside the budget of the first.
+        drop(giong::budget::outside(|| giong::spawn(keeper(Keeper))));
         return None;
     }
     KEPT.with(|kept| {
@@ -201,6 +202,8 @@ async fn keeper(kept: Keeper) {
 
 #[cfg(test)]
 mod tests {
+    use giong::budget::{Budget, Limits};
+
     use super::*;
 
     fn kept() -> (usize, usize) {
@@ -220,9 +223,14 @@ mod tests {
             give(Vec::with_capacity(MIB));
             assert_eq!(kept(), (0, 0));
 
+            let tenant = Budget::new("tenant", Limits::new().tasks(1));
             let mut buf = b"head".to_vec();
             buf.shrink_to_fit();
-            assert!(grow(&mut buf, MIB, MIB).is_none());
+            assert!(tenant
+                .enter(async { grow(&mut buf, MIB, MIB) })
+                .await
+                .is_none());
+            assert_eq!(tenant.stats().tasks.used, 0, "the keeper is nobody's");
             assert_eq!(buf, b"head");
             assert!(buf.capacity() >= MIB + 4);
             let capacity = buf.capacity();

@@ -1705,6 +1705,56 @@ fn proxies_that_fail_or_refuse_say_so_and_no_proxy_goes_around_them() {
     });
 }
 
+/// The machine's certificate authorities cannot be read when the first request
+/// needs them (no descriptor is left, their file is being replaced): that
+/// request fails, and not every later one of the client and its clones. The
+/// file is named by the environment, so the test runs itself again in a child
+/// process, which starts without the file.
+#[test]
+fn authorities_that_could_not_be_read_are_read_for_the_next_request() {
+    const NAME: &str = "authorities_that_could_not_be_read_are_read_for_the_next_request";
+    const CHILD: &str = "GIONG_HTTP_TEST_ROOTS_CHILD";
+    let roots = "SSL_CERT_FILE";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!("giong-http-roots-{}.pem", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .env(roots, &file)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && ran, "{err}");
+        return;
+    }
+    giong::block_on(async {
+        let ok = |_: Request| async { Response::text("ok") };
+        let ((a, cert_a), (b, cert_b)) = (serve_tls(ok), serve_tls(ok));
+        let client = Client::new();
+        let get = |client: &Client, port| {
+            let request = client.get(&format!("https://localhost:{port}/"));
+            async move { request.send().await?.text().map(str::to_owned) }
+        };
+        let e = get(&client, a).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Connect, "{e}");
+        assert!(e.to_string().contains("no certificate authorities"), "{e}");
+
+        let file = std::env::var_os(roots).unwrap();
+        std::fs::write(&file, cert_a + &cert_b).unwrap();
+        for client in [&client.clone(), &client] {
+            assert_eq!(get(client, a).await.unwrap(), "ok");
+        }
+        // Read once: another connection needs the file no more.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(get(&client, b).await.unwrap(), "ok");
+    });
+}
+
 /// The real thing: a public HTTPS API, through the machine's certificate
 /// authorities, and through the proxy the environment names if it names one
 /// (`HTTPS_PROXY`). Needs the internet, so it runs only when asked:

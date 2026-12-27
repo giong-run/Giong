@@ -361,6 +361,67 @@ fn required_fails_up_front_and_says_why_when_the_kernel_cannot() {
     assert_eq!(code(&err), Some(Code::KtlsUnavailable), "{err}");
 }
 
+/// The first probe may find no descriptor for its sockets. Then the kernel was
+/// not asked, and yet "unavailable" was the answer for the life of the
+/// process. In a child process of its own: it uses up the descriptors, and an
+/// answer is kept per process.
+#[cfg(unix)]
+#[test]
+fn a_probe_that_could_not_be_made_is_not_kept() {
+    const CHILD: &str = "GIONG_KTLS_PROBE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "a_probe_that_could_not_be_made_is_not_kept";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: each call is given a valid struct.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+        lim.rlim_cur = 128;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0);
+    }
+    let mut files = Vec::new();
+    while let Ok(file) = std::fs::File::open("/dev/null") {
+        files.push(file);
+    }
+    // A probe needs three sockets: it cannot begin, or not get to the end.
+    let without = [(); 3].map(|()| {
+        let why = ktls_support().unavailable_reason().expect("no descriptor");
+        files.pop();
+        why
+    });
+    drop(files);
+    // Now the kernel is asked, and what it answers is kept.
+    let support = ktls_support();
+    let line = support.to_string();
+    assert!(!line.contains("cannot open a loopback socket"), "{line}");
+    assert!(std::ptr::eq(support, ktls_support()));
+    if line.contains("Linux 6.0") {
+        // Known to be broken there: it needs no socket to say so.
+        return;
+    }
+    for why in without {
+        assert!(why.contains("cannot open a loopback socket"), "{why}");
+        // `EMFILE`: too many open files.
+        assert!(why.contains("os error 24"), "{why}");
+    }
+}
+
 #[test]
 fn configurations_with_0rtt_data_cannot_use_kernel_tls() {
     let pki = pki();

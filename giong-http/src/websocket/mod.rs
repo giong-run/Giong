@@ -383,6 +383,10 @@ impl fmt::Debug for Frame {
 /// task that sends while another receives, or for a list of subscribers.
 ///
 /// Only one task may [`recv`](Self::recv) at a time; any number may send.
+/// Their frames go out in one queue, so writing them is charged to none of the
+/// tasks' budgets ([`giong::budget`]): a tenant that has used up its own holds
+/// up nobody else's messages.
+///
 /// The connection lives as long as the `on_open` future given to
 /// [`upgrade`]: when it returns, giong closes the connection (with `1000`
 /// if it was not closed), and the clones left can only fail.

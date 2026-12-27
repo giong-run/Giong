@@ -246,12 +246,13 @@ impl Failure {
 
 impl Conn {
     /// Opens a connection on `route`: to the origin, or to the proxy (with
-    /// a tunnel through it for `https`), with TLS when the origin is
-    /// `https`.
+    /// a tunnel through it for `https`, and with `tunnel` for `http` too),
+    /// with TLS when the origin is `https`.
     pub(crate) async fn open(
         route: &Route,
         tls: Option<&TlsConnector>,
         config: &ClientBuilder,
+        tunnel: bool,
     ) -> Result<Conn, Error> {
         let origin = &route.origin;
         let connect_timeout = config.connect_timeout;
@@ -283,8 +284,8 @@ impl Conn {
                     })?,
             };
             let _ = tcp.set_nodelay(true);
-            if let (Some(proxy), true) = (&route.proxy, origin.https) {
-                tunnel(&tcp, proxy, route, config.max_head_size).await?;
+            if let (Some(proxy), true) = (&route.proxy, origin.https || tunnel) {
+                open_tunnel(&tcp, proxy, route, config.max_head_size).await?;
             }
             let stream = match tls {
                 None => Stream::Tcp(tcp),
@@ -676,8 +677,9 @@ fn protocol(what: &str, message: &str) -> Failure {
 /// Asks `proxy` for a tunnel to the route's origin (`CONNECT host:port`)
 /// and reads its answer. The bytes that follow a 2xx answer belong to the
 /// server, so the answer is read without reading past it: the server only
-/// speaks once TLS has, and anything after the answer's head is an error.
-async fn tunnel(
+/// speaks once TLS or a WebSocket's upgrade request has, and anything after
+/// the answer's head is an error.
+async fn open_tunnel(
     tcp: &TcpStream,
     proxy: &Server,
     route: &Route,
@@ -736,7 +738,7 @@ async fn tunnel(
         200..=299 if buf.len() == end => Ok(()),
         200..=299 => Err(Error::proxy(
             Some(head.status),
-            format!("{what} sent bytes after its answer, before TLS began"),
+            format!("{what} sent bytes after its answer, before anything went through it"),
         )),
         407 => Err(Error::proxy(
             Some(407),
