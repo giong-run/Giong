@@ -6,11 +6,12 @@ faster without lowering the bar. This page holds the current version, what chang
 the last one, and the numbers. [DEVELOPMENT.md](DEVELOPMENT.md) holds the day-to-day
 rules that follow from it; [AGENTS.md](../AGENTS.md) the rules for the code.
 
-**Current: Workflow v3.4** (2026-12-26): a queue run cut into parts that run side by side, new
+**Current: Workflow v3.5** (2026-12-27): a queue run cut into parts that run side by side, new
 tests tried under bad conditions before they can enter the queue, flaky tests kept as
 issues, and short instructions for the agents that do the work. v3.1 stops the queue runs
 that nothing can come of. v3.2 lets the queue have the runners first. v3.3 runs the same
-tests on fewer of them, and v3.4 gives each test binary a network of its own there.
+tests on fewer of them, and v3.4 gives each test binary a network of its own there. v3.5
+opens an issue when fuzzing fails on `main` or for a release.
 
 **Numbering.** A small change to the current version (a setting, a tier, a rule) is a
 minor version: v2.1, v2.2. A change to how work flows (what runs where, how pull requests
@@ -282,6 +283,25 @@ min 40 s for a clippy that takes others 2 min 20 s, ran into the job's 45 minute
 linked the tests, and threw a pull request out of the queue, twice. When a job runs out of time
 and its log shows cargo compiling and no test started, the gate reruns it once.
 
+**A day of it** (2026-12-26 12:30Z to 2026-12-27 11:30Z, 30 pull requests merged). A group that
+passed at once took 12.9 to 13.9 hours of runners (medians 13.1 before v3.4 and 13.5 after,
+against 16.8 for v3.2) and about 50 minutes. The queue got no calmer: it threw out 19, where it
+had thrown out 6 for 22 merged on 2026-12-24 and 9 for 30 on 2026-12-25. Two of the first eight
+were ports that two binaries wanted. Of the eleven since v3.4 none was: two were faults of the
+change itself, three were tests that failed on Linux, and six failed on Windows or macOS, five by
+a test and one by the time limit of its job (30 minutes, now 45). `burn-in` tries new tests on
+Linux only.
+
+## Workflow v3.5
+
+The short fuzz run after a merge and the nightly one have no pull request, so a failure turned
+nothing red that anybody looks at. `acme_hello` of giong-tls failed 8 of the 56 short runs that
+ended from 2026-12-25 to 2026-12-27, always for the same reason, and nobody knew; then it failed
+on the pull request of 1.6.40, which has no author to look at it. A failure on `main` or on a
+release's pull request now opens an issue labelled `fuzz-failure` (`scripts/fuzz-report.py`),
+one for each target, with what it printed and its input. A job that failed before it fuzzed
+opens none.
+
 ## Workflow v3.2
 
 v3's queue run is as fast as it was meant to be only when it is alone: 34 minutes, against 42
@@ -509,6 +529,8 @@ request of its own. Measured over 1.5.0 to 1.5.1: [workflow/data/v1](workflow/da
 
 ## Changelog
 
+- **v3.5** (2026-12-27): fuzzing that fails on `main` or on a release's pull
+  request opens an issue labelled `fuzz-failure`.
 - **v3.4** (2026-12-26): test binaries that run at the same time have a network each, so
   none can take another's port.
 - **v3.3** (2026-12-26): in the merge queue four test binaries run at once, and one job holds
