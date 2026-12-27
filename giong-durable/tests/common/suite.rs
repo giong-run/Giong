@@ -35,8 +35,9 @@ pub async fn builder<P: Place>(at: &P) -> Builder<P::J> {
 /// Runs `body` on a runtime of its own, whose end is a crash: every task of
 /// the engine is dropped where it is.
 pub fn life(body: impl Future<Output = ()>) {
-    // ThreadSanitizer makes everything about ten times slower.
-    let limit = if cfg!(giong_tsan) { 300 } else { 60 };
+    // Only for a test that hangs: the longest takes half a minute if others
+    // want the machine too. ThreadSanitizer makes it several times slower.
+    let limit = if cfg!(giong_tsan) { 300 } else { 180 };
     giong::block_on(async {
         giong::time::timeout(Duration::from_secs(limit), body)
             .await

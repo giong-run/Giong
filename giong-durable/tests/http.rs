@@ -72,6 +72,9 @@ fn a_recorded_response_is_not_asked_for_again() {
                         .await?;
                     assert!(r.is_success());
                     assert_eq!(r.header("x-charge"), Some("ch_1"));
+                    // Sent as `X-Charge`.
+                    let kept = ("x-charge".to_owned(), b"ch_1".to_vec());
+                    assert!(r.headers.contains(&kept), "{:?}", r.headers);
                     // Refused, and still a response.
                     let no = run
                         .http("tip", &client, "POST", &url, |r| r.body("0"))

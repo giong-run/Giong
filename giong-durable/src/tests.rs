@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use giong::sync::Notify;
 
 mod answers;
+mod upkeep;
 
 use crate::engine::CLOCK_SET_BY;
 use crate::store::{Answer, Key, Lease, Loaded, Message, Record, Start, Store, Tally, Wait};
@@ -114,6 +115,10 @@ impl<const S: bool> Store for Faulty<S> {
     async fn append(&self, start: &Start, record: Record) -> Result<(), Error> {
         self.go("append", self.inner.append(start, record)).await
     }
+    async fn start_and_finish(&self, start: Start, finish: Record) -> Result<(), Error> {
+        let both = self.inner.start_and_finish(start, finish);
+        self.go("start_and_finish", both).await
+    }
     async fn input(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         self.go("input", self.inner.input(key)).await
     }
@@ -188,6 +193,42 @@ fn a_start_that_failed_did_not_start_and_can_be_made_again() {
     });
 }
 
+/// A call of a workflow that records nothing is one write, whatever becomes
+/// of the answer, and an id that is there already keeps its output.
+#[test]
+fn a_call_without_a_step_is_one_write() {
+    for (fate, writes) in [(Fate::Works, 1), (Fate::Fails, 2), (Fate::Lies, 1)] {
+        giong::block_on(async {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let (seen, fate) = (calls.clone(), once("start_and_finish", fate));
+            let journal = faulty(&MemoryJournal::new(), move |call| {
+                if ["start", "append", "start_and_finish"].contains(&call) {
+                    seen.borrow_mut().push(call.to_owned());
+                }
+                fate(call)
+            });
+            let ran = Rc::new(Cell::new(0));
+            let count = ran.clone();
+            let d = Durable::builder(journal)
+                .workflow("w", async move |_: &mut Run<Faulty>, n: u64| {
+                    count.set(count.get() + 1);
+                    Ok(n + count.get())
+                })
+                .open()
+                .await
+                .unwrap();
+            let first = d.call::<_, u64>("w", 1, &10u64).await.unwrap();
+            assert_eq!(*calls.borrow(), vec!["start_and_finish"; writes]);
+            assert_eq!(d.output::<u64>("w", 1).await.unwrap(), Some(first));
+            // Called again, its code runs and is refused: the first stands.
+            assert_eq!(d.call::<_, u64>("w", 1, &10u64).await.unwrap(), first);
+            let e = d.call::<_, u64>("w", 1, &11u64).await.unwrap_err();
+            assert_eq!(e.code(), Code::DurableAlreadyStarted);
+            assert_eq!(d.running(), 0);
+        });
+    }
+}
+
 /// A record that was written although the journal said it failed is found
 /// again, and one that could not be written is written later: the step does
 /// not run a second time.
@@ -222,8 +263,8 @@ fn a_step_does_not_run_again_because_of_its_record() {
     }
 }
 
-/// While the lease is in doubt no step begins; when it is confirmed, the
-/// same execution goes on.
+/// While the lease is in doubt no step begins, nor an attempt at one; when it
+/// is confirmed, the same execution goes on.
 #[test]
 fn steps_wait_while_the_lease_is_in_doubt() {
     giong::block_on(async {
@@ -237,7 +278,8 @@ fn steps_wait_while_the_lease_is_in_doubt() {
             }
         });
         let began = Rc::new(Cell::new(0));
-        let count = began.clone();
+        let tried = Rc::new(Cell::new(0));
+        let (count, attempts) = (began.clone(), tried.clone());
         let d = Durable::builder(journal)
             .workflow("w", async move |run: &mut Run<Faulty>, _: ()| {
                 for i in 0..1000 {
@@ -250,24 +292,34 @@ fn steps_wait_while_the_lease_is_in_doubt() {
                 }
                 Ok(())
             })
+            .workflow("tries", async move |run: &mut Run<Faulty>, _: ()| {
+                let often = Retry::new().attempts(u32::MAX).longest_wait(5 * MS);
+                let fails = async |_: &str| {
+                    attempts.set(attempts.get() + 1);
+                    Err::<(), _>(Failure::new("no"))
+                };
+                Ok(run.step_with("fails", often, fails).await?)
+            })
             .lease(150 * MS)
             .open()
             .await
             .unwrap();
         d.start("w", 1, &()).await.unwrap();
+        d.start("tries", 1, &()).await.unwrap();
+        let both = || (began.get(), tried.get());
         giong::time::sleep(100 * MS).await;
         down.set(true);
         giong::time::sleep(300 * MS).await;
-        let stopped = began.get();
+        let stopped = both();
         giong::time::sleep(100 * MS).await;
-        assert_eq!(began.get(), stopped, "no step begins without a lease");
-        assert!(stopped > 0);
+        assert_eq!(both(), stopped, "none begins without a lease");
+        assert!(stopped.0 > 0 && stopped.1 > 0);
         // Nobody took it over: the lease is renewed, and the run goes on
         // where it was.
         down.set(false);
-        giong::time::sleep(200 * MS).await;
-        assert!(began.get() > stopped);
-        assert_eq!(d.running(), 1);
+        let go_on = async || began.get() > stopped.0 && tried.get() > stopped.1;
+        answers::until("they go on", go_on).await;
+        assert_eq!(d.running(), 2);
     });
 }
 
@@ -536,15 +588,51 @@ fn a_wait_looks_when_there_is_news_of_it() {
     });
 }
 
+/// The wall clock is right again when this is dropped.
+struct SetBack;
+
+impl Drop for SetBack {
+    fn drop(&mut self) {
+        CLOCK_SET_BY.set(0);
+    }
+}
+
+/// A sleep that a workflow went on from is over, also when the clock was set
+/// back since.
+#[test]
+fn a_sleep_that_was_over_is_not_slept_again() {
+    let _back = SetBack;
+    let memory = MemoryJournal::new();
+    for again in [false, true] {
+        giong::block_on(async {
+            let d = answers::quick(faulty(&memory, answers::works))
+                .workflow("w", async move |run: &mut Run<Faulty>, _: ()| {
+                    run.sleep("nap", MS).await?;
+                    run.step("after it", async |_| Ok(())).await?;
+                    if !again {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                })
+                .open()
+                .await
+                .unwrap();
+            if again {
+                CLOCK_SET_BY.set(-3_600_000);
+                let done = d.call::<_, ()>("w", 1, &());
+                let done = giong::time::timeout(10_000 * MS, done).await;
+                return done.expect("it sleeps on").unwrap();
+            }
+            d.start("w", 1, &()).await.unwrap();
+            answers::until("it goes on", async || memory.steps("w", "1") == 2).await;
+            d.shutdown(Duration::ZERO).await.unwrap();
+        });
+    }
+}
+
 /// The wall clock says when a wait ends, and it may be set while one lasts.
 #[test]
 fn a_wait_follows_a_clock_that_is_set() {
-    struct SetBack;
-    impl Drop for SetBack {
-        fn drop(&mut self) {
-            CLOCK_SET_BY.set(0);
-        }
-    }
     let _back = SetBack;
     giong::block_on(async {
         for what in ["sleep", "recv"] {
@@ -589,6 +677,11 @@ fn a_wait_follows_a_clock_that_is_set() {
         assert!(until >= since + asked, "{asked:?}");
     }
     assert_eq!(crate::engine::time_after(Duration::MAX), u64::MAX);
+    // And one for no time at all is over.
+    for _ in 0..20 {
+        let now = crate::engine::time_after(Duration::ZERO);
+        assert_eq!(crate::engine::left_until(now), None);
+    }
 }
 
 /// A message that is stored while its receiver is being told that there is
@@ -873,6 +966,7 @@ async fn one_random_history(seed: u64) {
         });
         let (seen, keys) = (seen.clone(), keys.clone());
         let draws = Rc::new(RefCell::new(random(seed * 77 + worker + 3)));
+        let at_once = RefCell::new(random(seed * 57 + worker + 5));
         let d = Durable::builder(journal)
             .workflow("w", async move |run: &mut Run<Faulty>, n: u64| {
                 let mut v = n;
@@ -908,6 +1002,10 @@ async fn one_random_history(seed: u64) {
                 }
                 Ok(v)
             })
+            // Without a step, its start and its end are one write.
+            .workflow("at once", async move |_: &mut Run<Faulty>, _: u64| {
+                Ok(at_once.borrow_mut()(1 << 40))
+            })
             .lease(100 * MS)
             .poll(10 * MS)
             .open()
@@ -928,6 +1026,23 @@ async fn one_random_history(seed: u64) {
     giong::time::sleep(MS * rng(20) as u32).await;
     let _ = engines[leaves].shutdown(MS * rng(5) as u32).await;
     let asks = &engines[(leaves + 1) % 3];
+    for n in 0..WORKFLOWS {
+        // Of two workers at once: both hear what the first one recorded.
+        let ask = |d: &Durable<Faulty>| {
+            let d = d.clone();
+            giong::spawn(async move {
+                loop {
+                    match d.call::<_, u64>("at once", n, &n).await {
+                        Ok(v) => return v,
+                        Err(e) => assert_eq!(e.code(), Code::DurableJournal, "seed {seed}: {e}"),
+                    }
+                }
+            })
+        };
+        let (one, two) = (ask(asks), ask(&engines[(leaves + 2) % 3]));
+        let (one, two) = (one.await.unwrap(), two.await.unwrap());
+        assert_eq!(one, two, "seed {seed}: {n} ran twice");
+    }
     let mut outputs = BTreeMap::new();
     for n in 0..WORKFLOWS {
         loop {

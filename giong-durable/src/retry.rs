@@ -48,7 +48,7 @@ impl Retry {
     /// `u32::MAX` it is tried until it succeeds, or fails with a
     /// [`permanent`](crate::Failure::permanent) failure.
     pub fn attempts(mut self, n: u32) -> Self {
-        self.attempts = n.max(1);
+        self.attempts = n;
         self
     }
 
