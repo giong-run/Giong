@@ -942,7 +942,12 @@ fn a_dropped_open_closes_the_descriptor_it_produced() {
     giong::block_on(async {
         // io_uring closes a dropped file through the ring, a turn later.
         drop(giong::fs::File::open(&path).await.unwrap());
-        sleep(Duration::from_millis(5)).await;
+        for _ in 0..100 {
+            if open_fds(&path) == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(open_fds(&path), 0);
         for round in 0..200 {
             let mut open = Box::pin(giong::fs::File::open(&path));

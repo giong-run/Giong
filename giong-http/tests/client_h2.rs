@@ -1066,6 +1066,63 @@ fn a_large_body_is_sent_whole_again_after_a_refusal_or_a_redirect() {
     });
 }
 
+/// A redirect that comes before the server has read the body, while the
+/// connection still sends it: the body goes to the new address whole.
+#[test]
+fn a_large_body_is_sent_whole_after_a_redirect_that_came_early() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            let (mut first, mut body) = (None, Vec::new());
+            while let Some(f) = h2.frame().await {
+                match f.kind {
+                    SETTINGS if f.flags & 1 == 0 => h2.send(frame(SETTINGS, 1, 0, &[])).await,
+                    DATA => {
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                        }
+                        let answered = first.is_some();
+                        if *first.get_or_insert(f.stream) == f.stream {
+                            // Its window stays as it is and the answer goes
+                            // on, so the connection keeps the body.
+                            if !answered {
+                                let to = block(&[(":status", "307"), ("location", "/there")]);
+                                let mut out = frame(HEADERS, END_HEADERS, f.stream, &to);
+                                out.extend(frame(PING, 0, 0, &[7; 8]));
+                                h2.send(out).await;
+                            }
+                            continue;
+                        }
+                        body.extend_from_slice(&f.payload);
+                        if f.flags & END_STREAM != 0 {
+                            let right = body == text_of(300_000);
+                            let answer: &[u8] = if right { b"right" } else { b"wrong" };
+                            h2.respond(f.stream, OK, answer).await;
+                        } else if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, f.stream, &more)).await;
+                        }
+                    }
+                    // The client has the head: only now the answer ends.
+                    PING if f.flags & 1 != 0 => {
+                        h2.send(frame(DATA, END_STREAM, first.unwrap(), b"moved"))
+                            .await;
+                    }
+                    // A request with no body at all.
+                    HEADERS if f.flags & END_STREAM != 0 => {
+                        h2.respond(f.stream, OK, b"empty").await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let client = h2c();
+        let request = client.post(&base).body(text_of(300_000));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.text().unwrap(), "right");
+        assert!(response.url().ends_with("/there"), "{}", response.url());
+    });
+}
+
 #[test]
 fn frames_cut_anywhere_are_put_back_together() {
     giong::block_on(async {

@@ -5944,6 +5944,38 @@ mod tests {
         }
     }
 
+    /// A client whose upload never waits does not keep the worker: other
+    /// tasks have a turn after every `PUMP_ROUNDS` pieces.
+    #[test]
+    fn a_fast_upload_leaves_other_tasks_their_turns() {
+        const PIECES: usize = 40 * PUMP_ROUNDS as usize;
+        let len = PIECES * DIRECT_PIECE;
+        let head = format!("POST /stream HTTP/1.1\r\nHost: t\r\nContent-Length: {len}\r\n\r\n");
+        let mut bytes = head.into_bytes();
+        bytes.resize(bytes.len() + len, b'x');
+        let stream = Uploads {
+            bytes,
+            at: Cell::new(0),
+            random: Cell::new(1),
+            written: Rc::default(),
+            filled: Rc::default(),
+            fast: true,
+        };
+        let filled = stream.filled.clone();
+        let most = giong::block_on(async move {
+            let upload = giong::spawn(Server::new().serve_connection(stream, Rc::new(Sums)));
+            let (mut most, mut before) = (0, 0);
+            while !upload.is_finished() {
+                giong::yield_now().await;
+                most = most.max(filled.get() - before);
+                before = filled.get();
+            }
+            assert!(before >= PIECES - 1, "{before} pieces");
+            most
+        });
+        assert!(most <= PUMP_ROUNDS as usize, "{most} pieces in one turn");
+    }
+
     /// From `SHARED_PIECE_AT` on, the transport gets a shared piece itself,
     /// with its chunk's frame around it; a smaller one, and one of `send`, in
     /// the plain write it always went out in.
