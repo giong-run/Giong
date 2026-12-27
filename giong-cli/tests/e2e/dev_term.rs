@@ -1432,8 +1432,8 @@ fn a_question_of_git_is_not_drawn_over() {
 /// and git asks then.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_question_of_git_before_a_build_in_the_sandbox_is_not_drawn_over() {
-    let test = "a_question_of_git_before_a_build_in_the_sandbox_is_not_drawn_over";
+fn a_question_of_git_before_a_boxed_build_is_not_drawn_over() {
+    let test = "a_question_of_git_before_a_boxed_build_is_not_drawn_over";
     if toolchain(test) && crate::build_sandbox::sandbox_here(test) {
         asked_by_git("term-git-sandbox", &["dev", "--sandbox"]);
     }

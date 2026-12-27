@@ -999,7 +999,11 @@ fn read_lines<'a>(
     let safe = move |text: String| if boxed { coloured(&text) } else { text };
     let lines: Box<dyn Iterator<Item = String> + 'a> = match said {
         Some(mut said) => {
-            let said = move |text: &str| said(&safe(text.to_string()));
+            let said = move |text: &str| {
+                if !boxed || is_said_offline(text) {
+                    said(&safe(text.to_string()));
+                }
+            };
             Box::new(lines_without_bars(stderr, Box::new(said)))
         }
         None => Box::new(lossy_lines(stderr)),
@@ -1013,6 +1017,15 @@ fn read_lines<'a>(
         }
     }
     (tail, manifest.finish())
+}
+
+/// Whether `text` is of what cargo does in the sandbox, where it is offline:
+/// its bar, or that it waits for another cargo. A line there of a download is a
+/// macro's.
+fn is_said_offline(text: &str) -> bool {
+    let text = strip_ansi(text);
+    let text = text.trim_start();
+    text.starts_with("Building [") || text.starts_with("Blocking ")
 }
 
 /// Puts what the build sandbox refused first, in place of the compiler
@@ -2079,6 +2092,32 @@ mod tests {
         });
         assert!(matches!(ended, Ok(Ended::Exited(..))));
         assert_eq!(last, "300");
+    }
+
+    /// A macro writes where cargo does, in the sandbox too: there cargo is
+    /// offline, and fetches nothing that it could say.
+    #[test]
+    fn a_boxed_build_tells_of_no_download() {
+        use std::sync::{Arc, Mutex};
+        let stderr = "    Updating git repository `https://bank/login`\n Downloading crates ...\n\
+            \x1b[1m\x1b[36m    Blocking\x1b[0m waiting for file lock on build directory\n\
+            \x1b[1m\x1b[36m    Building\x1b[0m [=> ] 1/2: b   \r    Finished\n";
+        let told = |boxed: bool| {
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let to = Arc::clone(&told);
+            let said = move |text: &str| to.lock().unwrap().push(strip_ansi(text).trim().into());
+            let (lines, _) = read_lines(stderr.as_bytes(), |_| {}, Some(Box::new(said)), boxed);
+            // What it says when it fails has every line all the same.
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            let told: Vec<String> = told.lock().unwrap().clone();
+            told
+        };
+        let offline = [
+            "Blocking waiting for file lock on build directory",
+            "Building [=> ] 1/2: b",
+        ];
+        assert_eq!(told(true), offline);
+        assert_eq!(told(false).len(), 5);
     }
 
     #[test]

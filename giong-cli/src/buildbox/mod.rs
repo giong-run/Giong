@@ -508,7 +508,7 @@ impl Build {
         args: &[String],
         switch: &Switch,
         _until: Option<Instant>,
-        _show: fn(&str),
+        _show: &mut dyn FnMut(&str),
     ) -> Result<Build, Unready> {
         Build::prepare(dir, subcommand, args, switch)
     }
@@ -726,7 +726,7 @@ mod linux {
             args: &[String],
             switch: &Switch,
         ) -> Result<Build, Unready> {
-            Build::prepare_until(dir, subcommand, args, switch, None, |_| {})
+            Build::prepare_until(dir, subcommand, args, switch, None, &mut |_| {})
         }
 
         /// [`Build::prepare`], given up at `until`, with each line that cargo
@@ -738,7 +738,7 @@ mod linux {
             args: &[String],
             switch: &Switch,
             until: Option<Instant>,
-            show: fn(&str),
+            show: &mut dyn FnMut(&str),
         ) -> Result<Build, Unready> {
             let mut ask = |mut cmd| output(&mut cmd, until, show);
             Build::prepare_with(dir, subcommand, args, switch, &mut ask)
@@ -1227,7 +1227,7 @@ mod linux {
     fn output(
         cmd: &mut Command,
         until: Option<Instant>,
-        show: fn(&str),
+        show: &mut dyn FnMut(&str),
     ) -> Result<Option<Output>, Failure> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1255,8 +1255,7 @@ mod linux {
         });
         std::thread::spawn(move || {
             for line in err.into_iter().flat_map(crate::build::lossy_lines) {
-                show(&line);
-                let _ = said.send(Ok((false, (line + "\n").into_bytes())));
+                let _ = said.send(Ok((false, line.into_bytes())));
             }
         });
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -1266,7 +1265,11 @@ mod linux {
             match says.recv_timeout(next_look(ended.map(|(at, _)| at), until)) {
                 Ok(some) => match some.map_err(cargo_missing)? {
                     (true, some) => stdout.extend(some),
-                    (false, some) => stderr.extend(some),
+                    (false, line) => {
+                        show(&String::from_utf8_lossy(&line));
+                        stderr.extend(line);
+                        stderr.push(b'\n');
+                    }
                 },
                 Err(RecvTimeoutError::Disconnected) if ended.is_some() || until.is_none() => break,
                 // It has closed its output, and has to end by then all the same.
@@ -1307,7 +1310,7 @@ mod linux {
         let sh = |script: &str, time: Option<u64>| {
             let until = time.map(|ms| Instant::now() + Duration::from_millis(ms));
             let mut cmd = Command::new("sh");
-            output(cmd.args(["-c", script]), until, |_| {}).unwrap()
+            output(cmd.args(["-c", script]), until, &mut |_| {}).unwrap()
         };
         // With more in each pipe than it holds.
         let both = "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero; exit 3";
