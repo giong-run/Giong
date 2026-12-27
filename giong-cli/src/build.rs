@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use giong_json::Value;
 
 use crate::code::Code;
-use crate::leash::{kill_family, kill_tree, leashed, let_go, Priority};
+use crate::leash::{kill_family, kill_tree, leashed, leashed_apart, let_go, Priority};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
 use crate::watch;
@@ -187,35 +187,23 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
 /// cargo prints nothing to a pipe. When it says so the build ends, with every
 /// process cargo started ([`Outcome::given_up`]). With `said`, cargo is asked
 /// for its progress bar there.
-///
-/// `asks`: cargo may have to ask for something at the terminal, such as the
-/// password of a git server. It is then not on a leash ([`leashed`]), which
-/// has no terminal, and a `SIGTERM` that ends the runner is passed on to it.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
     said: Option<Said>,
-    asks: bool,
+    terminal: Terminal,
     give_up: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let bar = said.is_some();
-    let begin = |mut cmd: Command| {
-        set_up(&mut cmd, dir, subcommand, args, env, bar);
-        cmd.spawn()
-    };
-    let on_leash = match asks {
-        true => None,
-        // Nor without a `sh` to hold the leash.
-        false => begin(leashed(cargo().get_program(), Priority::Normal)).ok(),
-    };
-    let (mut child, end): (Child, fn(&mut Child)) = match on_leash {
-        Some(child) => (child, kill_tree),
-        None => (begin(cargo()).map_err(cargo_missing)?, kill_family),
-    };
-    let _with_us = asks.then(|| EndsWithUs::new(&child));
+    let mut cmd = cargo();
+    set_up(&mut cmd, dir, subcommand, args, env, said.is_some());
+    let Started {
+        mut child,
+        end,
+        with_us: _with_us,
+    } = begin(cmd, Stdio::piped, terminal).map_err(cargo_missing)?;
     let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
     let mut out = Outcome::default();
@@ -251,9 +239,113 @@ pub fn run_for_service(
     Ok(out)
 }
 
+/// What a cargo that `giong dev` starts has of the terminal that `giong dev`
+/// was started from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Terminal {
+    /// Cargo may have to ask for something there, such as the password of a
+    /// git server.
+    Asks,
+    /// It has nothing to ask. A build script may write there.
+    Written,
+    /// None: `giong dev` runs in the background, or was started from none.
+    /// What would ask a person says that it cannot ([`leashed_apart`]).
+    None,
+}
+
+/// A cargo that `giong dev` can stop.
+struct Started {
+    child: Child,
+    /// Stops it, with what it started.
+    end: fn(&mut Child),
+    /// For one that is not on a leash, which would keep it from reading at the
+    /// terminal.
+    with_us: Option<EndsWithUs>,
+}
+
+/// Starts `cmd`, a cargo, with its output going to `out`.
+fn begin(mut cmd: Command, out: fn() -> Stdio, terminal: Terminal) -> std::io::Result<Started> {
+    cmd.stdout(out()).stderr(out());
+    let held = match terminal {
+        Terminal::Asks => None,
+        Terminal::Written => Some(leashed(cmd.get_program(), Priority::Normal)),
+        Terminal::None => Some(leashed_apart(cmd.get_program())),
+    };
+    let held = held.map(|held| on_a_leash(&cmd, held).stdout(out()).stderr(out()).spawn());
+    if let Some(Ok(child)) = held {
+        return Ok(Started {
+            child,
+            end: kill_tree,
+            with_us: None,
+        });
+    }
+    // Also without a `sh` to hold the leash.
+    let child = cmd.spawn()?;
+    let with_us = Some(EndsWithUs::new(&child));
+    Ok(Started {
+        child,
+        end: kill_family,
+        with_us,
+    })
+}
+
+/// `held`, which has the program of `cmd` on a leash ([`leashed`]), with all
+/// that `cmd` was given.
+fn on_a_leash(cmd: &Command, mut held: Command) -> Command {
+    held.args(cmd.get_args());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => held.env(name, value),
+            None => held.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        held.current_dir(dir);
+    }
+    held
+}
+
+/// Has cargo write the `Cargo.lock` that the workspace at `root` does not have
+/// yet, as its first build would (it may fetch the index of the registry, and
+/// the packages that are in git), and says whether it did. `give_up` ends that,
+/// as a build ([`run_for_service`]).
+pub fn write_lock(root: &Path, terminal: Terminal, give_up: &mut dyn FnMut() -> bool) -> bool {
+    let mut cmd = cargo();
+    cmd.arg("generate-lockfile").current_dir(root);
+    let Ok(Started {
+        mut child,
+        end,
+        with_us: _with_us,
+    }) = begin(cmd, Stdio::null, terminal)
+    else {
+        return false;
+    };
+    let began = Instant::now();
+    let mut asked = began;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let_go(&mut child);
+                return status.success();
+            }
+            Ok(None) if began.elapsed() < crate::store::LOCK_TIMEOUT => {}
+            _ => break,
+        }
+        if asked.elapsed() >= ASK_EVERY {
+            if give_up() {
+                break;
+            }
+            asked = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    end(&mut child);
+    false
+}
+
 /// While it is held, a `SIGTERM` that ends the runner ends this cargo too
-/// (Unix). Its compilers come to their end; the lock on the build directory is
-/// cargo's own, and free at once.
+/// (Unix), which lets go of its lock on the build directory. What cargo
+/// started comes to its own end; a git that asks for a password goes on asking.
 struct EndsWithUs;
 
 impl EndsWithUs {
@@ -407,20 +499,36 @@ fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant)
 fn cargo_failed(stderr: &[String]) -> Finding {
     let tail: Vec<String> = stderr.iter().map(|l| strip_ansi(l)).collect();
     // From the error on: what cargo was doing before it (`Updating crates.io
-    // index`, `Compiling thiserror v2.0.17`) says nothing of it.
+    // index`, `Compiling thiserror v2.0.17`) says nothing of it. But git, and
+    // the ssh it starts, say themselves why they could not fetch, before cargo
+    // says that they could not.
     let from = tail.iter().position(|l| l.starts_with("error"));
-    let said = &tail[from.unwrap_or(0)..];
+    let (before, said) = tail.split_at(from.unwrap_or(0));
+    let why = before.iter().filter(|l| is_of_git(l));
     let title = said
         .iter()
         .find(|l| l.contains("error"))
         .map_or("cargo failed", String::as_str);
     let finding = Finding::new(Code::CARGO_FAILED, Severity::Error, title)
-        .detail(said.join("\n"))
+        .detail(why.chain(said).cloned().collect::<Vec<_>>().join("\n"))
         .fix("fix what cargo reports (run the same cargo command by hand to see all of it)");
     match manifest_place(said) {
         Some((file, line, column)) => finding.at(file, line, column),
         None => finding,
     }
+}
+
+/// Whether git, or the ssh it started, said `line`.
+fn is_of_git(line: &str) -> bool {
+    [
+        "fatal: ",
+        "remote: ",
+        "ssh: ",
+        "Host key verification failed",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line.contains(": Permission denied (")
 }
 
 /// Cargo's warnings about a manifest, from its stderr: a block that starts
@@ -1063,6 +1171,17 @@ mod tests {
             (place.file.as_str(), place.line, place.column),
             ("Cargo.toml", 12, 6)
         );
+        // What git said of it comes first.
+        let git = "fatal: could not read Username for 'https://git.example': No such device or \
+                   address";
+        let f = cargo_failed(&lines(&format!(
+            "    Updating git repository `https://git.example/shop`\n{git}\nerror: failed to \
+             get `shop` as a dependency of package `web v0.1.0`"
+        )));
+        assert!(f.title.starts_with("error: failed to get `shop`"));
+        assert!(f.detail.starts_with(git), "{}", f.detail);
+        assert_eq!(f.detail.lines().count(), 2, "{}", f.detail);
+
         // Without a line that starts with it, all of what cargo said.
         let f = cargo_failed(&lines("one\ntwo"));
         assert_eq!(

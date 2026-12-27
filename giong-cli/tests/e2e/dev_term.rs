@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -61,8 +62,14 @@ const GATE: &str = r#"fn main() {
 }
 "#;
 
+/// Where no git server is.
+const SECRET: &str = "http://127.0.0.1:1/secret";
+
 struct Project {
     dir: TempDir,
+    /// `GIONG_HOME`. In the project the build store is off, and with it what is
+    /// done for the store before a build.
+    home: PathBuf,
     gate: TempDir,
     port: u16,
 }
@@ -74,9 +81,47 @@ impl Project {
         dir.write("src/main.rs", SERVICE);
         let port = free_port();
         dir.write(".env.example", &format!("LISTEN=127.0.0.1:{port}\n"));
-        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let gate = TempDir::new("term-gate");
-        Project { dir, gate, port }
+        Project {
+            dir,
+            home,
+            gate,
+            port,
+        }
+    }
+
+    /// One that needs a package in git, whose server asks for a password: `git`
+    /// is the script `asks`. Like a person's, it has the build store on.
+    fn with_a_git_that_asks(tag: &str, asks: &str) -> Project {
+        let mut p = Project::new(tag);
+        p.home = p.gate.join("home");
+        let manifest = p.dir.read("Cargo.toml");
+        p.dir.write(
+            "Cargo.toml",
+            &format!("{manifest}\n[dependencies]\nsecret = {{ git = \"{SECRET}\" }}\n"),
+        );
+        p.git_is(asks);
+        p
+    }
+
+    /// Has cargo fetch with a `git` that is the script `asks`.
+    fn git_is(&self, asks: &str) {
+        fake_tool(
+            &self.gate.join("bin"),
+            "git",
+            &format!("case \"$*\" in *fetch*)\n{asks}\nesac\necho 'git version 2.40.0'"),
+            "",
+        );
+    }
+
+    /// `giong`, with the git of [`Project::git_is`].
+    fn with_its_git(&self, cmd: &mut Command) {
+        cmd.env("PATH", path_with(&self.gate.join("bin")))
+            .env("CARGO_HOME", self.gate.join("cargo"))
+            .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+            .env("CARGO_NET_RETRY", "0");
     }
 
     /// `program` in the project, as a person's shell would start it.
@@ -84,7 +129,7 @@ impl Project {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(self.dir.path())
-            .env("GIONG_HOME", self.dir.join("home"))
+            .env("GIONG_HOME", &self.home)
             .env("E2E_GATE", self.gate.path())
             .env("TERM", "xterm-256color");
         for name in NOT_IN_A_SHELL.iter().chain(&["NO_COLOR", "LISTEN"]) {
@@ -107,7 +152,7 @@ impl Project {
     fn runner_answers(&self) {
         let out = giong(["dev", "wait", "--json"])
             .dir(self.dir.path())
-            .env("GIONG_HOME", self.dir.join("home"))
+            .env("GIONG_HOME", &self.home)
             .timeout(Duration::from_secs(150))
             .run();
         out.expect_code(0);
@@ -124,7 +169,7 @@ impl Drop for Project {
         let _ = std::fs::remove_file(self.gate.join("closed"));
         let _ = giong(["dev", "stop"])
             .dir(self.dir.path())
-            .env("GIONG_HOME", self.dir.join("home"))
+            .env("GIONG_HOME", &self.home)
             .timeout(Duration::from_secs(90))
             .run();
     }
@@ -510,7 +555,7 @@ fn a_pipe_gets_what_it_always_got() {
     wait("out", "disk");
     let stopped = giong(["dev", "stop"])
         .dir(p.dir.path())
-        .env("GIONG_HOME", p.dir.join("home"))
+        .env("GIONG_HOME", &p.home)
         .run();
     stopped.expect_code(0);
     assert_eq!(child.wait().unwrap().code(), Some(0));
@@ -806,7 +851,7 @@ fn a_stop_ends_the_first_build_and_nothing_beside_it() {
     assert!(alive(pid("script")));
     let out = giong(["dev", "stop"])
         .dir(p.dir.path())
-        .env("GIONG_HOME", p.dir.join("home"))
+        .env("GIONG_HOME", &p.home)
         .run();
     out.expect_code(0);
     t.wait("ended: 0");
@@ -824,10 +869,12 @@ fn a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was() {
     }
     let p = Project::new("term-stop-password");
     // In place of git: a program that cargo started, which has the terminal.
+    // Its `kill` says nothing when the `sleep` has ended already: by then nobody
+    // may read what it says, and that would end it.
     p.dir.write(
         "build.rs",
         r#"fn main() {
-    let asks = "trap 'kill $!; stty echo </dev/tty; exit' TERM\nstty -echo </dev/tty\n\
+    let asks = "trap 'kill $! 2>/dev/null; stty echo </dev/tty; exit' TERM\nstty -echo </dev/tty\n\
                 sleep 300 &\n: > \"$E2E_GATE/asks\"\nwait";
     std::process::Command::new("sh").args(["-c", asks]).status().unwrap();
 }
@@ -842,7 +889,7 @@ fn a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was() {
     assert_ne!(t.settings(), before);
     let out = giong(["dev", "stop"])
         .dir(p.dir.path())
-        .env("GIONG_HOME", p.dir.join("home"))
+        .env("GIONG_HOME", &p.home)
         .run();
     out.expect_code(0);
     t.wait("ended: 0");
@@ -912,6 +959,90 @@ fn main() {
     assert_eq!(p.gate.read("found"), "nobody");
 }
 
+/// The same before the build: a project without a `Cargo.lock` gets one first,
+/// for the build store, and git may ask then too. What git says of it is told.
+#[test]
+fn a_lock_written_in_the_background_finds_no_terminal_to_ask_at() {
+    if !toolchain("a_lock_written_in_the_background_finds_no_terminal_to_ask_at") {
+        return;
+    }
+    let p = Project::with_a_git_that_asks(
+        "term-bg-lock",
+        "echo \"$PPID\" >>\"$E2E_GATE/asked\"\n\
+         { read -r answer </dev/tty; } 2>/dev/null && exit 0\n\
+         echo \"fatal: could not read Username for 'http://127.0.0.1:1': No such device\" >&2\n\
+         exit 128;;",
+    );
+    let script = "\"$1\" dev --background\necho \"ended: $?\"\nread -r _";
+    let mut cmd = p.command("sh", &["-c", script, "sh", GIONG]);
+    p.with_its_git(&mut cmd);
+    let mut t = Terminal::start(cmd);
+    t.wait("fatal: could not read Username");
+    t.wait("ended: ");
+    // Once for the lock, and once in the build that then had none.
+    assert_eq!(p.gate.read("asked").lines().count(), 2);
+}
+
+/// In the foreground git may ask then, and `giong dev stop` ends that at once,
+/// with the terminal as it was.
+#[test]
+fn a_stop_while_git_asks_before_the_build_leaves_the_terminal_as_it_was() {
+    if !toolchain("a_stop_while_git_asks_before_the_build_leaves_the_terminal_as_it_was") {
+        return;
+    }
+    let p = Project::with_a_git_that_asks(
+        "term-stop-lock",
+        "trap 'kill $! 2>/dev/null; stty echo </dev/tty; exit 1' TERM\nstty -echo </dev/tty\n\
+         sleep 300 &\n: > \"$E2E_GATE/asks\"\nwait;;",
+    );
+    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let mut cmd = p.command("sh", &["-c", script, "sh", GIONG]);
+    p.with_its_git(&mut cmd);
+    let mut t = Terminal::start(cmd);
+    let before = t.settings();
+    wait_for("the question", Duration::from_secs(120), || {
+        p.gate.join("asks").exists()
+    });
+    assert_ne!(t.settings(), before);
+    let out = giong(["dev", "stop"])
+        .dir(p.dir.path())
+        .env("GIONG_HOME", &p.home)
+        .run();
+    out.expect_code(0);
+    t.wait("ended: 0");
+    wait_for("the terminal", Duration::from_secs(10), || {
+        t.settings() == before
+    });
+}
+
+/// A build script says how far it is at the terminal, as cargo shows nothing of
+/// what it prints: after a save too, when it runs on a leash.
+#[test]
+fn a_build_script_writes_to_the_terminal_after_a_save_too() {
+    if !toolchain("a_build_script_writes_to_the_terminal_after_a_save_too") {
+        return;
+    }
+    let p = Project::new("term-script-says");
+    p.dir.write(
+        "build.rs",
+        r#"use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=what");
+    let what = std::fs::read_to_string("what").unwrap();
+    let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").unwrap();
+    writeln!(tty, "the script makes {what}").unwrap();
+}
+"#,
+    );
+    p.dir.write("what", "one");
+    let mut t = Terminal::start(p.command(GIONG, &["dev"]));
+    t.wait("the script makes one\n");
+    t.wait(HINT);
+    p.dir.write("what", "two");
+    t.wait("the script makes two\n");
+    t.wait("ready");
+}
+
 /// Started with `&`, giong dev draws no progress: the line it would draw on is
 /// the shell's prompt, with what the person types there.
 #[test]
@@ -954,38 +1085,26 @@ fn a_question_of_git_is_not_drawn_over() {
         return;
     }
     let p = Project::new("term-git");
-    let bin = p.gate.join("bin");
     // It asks when the test says so, and reads the answer after a while in
     // which a progress line would have been drawn again.
-    fake_tool(
-        &bin,
-        "git",
-        "case \"$*\" in *fetch*)\n\
-         until [ -e \"$E2E_GATE/ask\" ]; do sleep 0.05; done\n\
+    p.git_is(
+        "until [ -e \"$E2E_GATE/ask\" ]; do sleep 0.05; done\n\
          printf 'Password for e2e: ' >/dev/tty\n\
          sleep 3\n\
          read -r answer </dev/tty\n\
          echo \"git got $answer\" >/dev/tty\n\
-         exit 1;;\n\
-         esac\n\
-         echo 'git version 2.40.0'",
-        "",
+         exit 1;;",
     );
     let mut cmd = p.command(GIONG, &["dev"]);
-    cmd.env("PATH", path_with(&bin))
-        .env("CARGO_HOME", p.gate.join("cargo"))
-        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
-        .env("CARGO_NET_RETRY", "0");
+    p.with_its_git(&mut cmd);
     let mut t = Terminal::start(cmd);
     t.wait(HINT);
     let manifest = p.dir.read("Cargo.toml");
     p.dir.write(
         "Cargo.toml",
-        &format!(
-            "{manifest}\n[dependencies]\nsecret = {{ git = \"http://127.0.0.1:1/secret\" }}\n"
-        ),
+        &format!("{manifest}\n[dependencies]\nsecret = {{ git = \"{SECRET}\" }}\n"),
     );
-    t.wait("updating git repository `http://127.0.0.1:1/secret`");
+    t.wait(&format!("updating git repository `{SECRET}`"));
     p.gate.write("ask", "");
     t.wait("Password for e2e: ");
     t.types("hunter2\n");

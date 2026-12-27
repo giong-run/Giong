@@ -33,34 +33,21 @@ exec "$@"
 /// [`kill_tree`] stops all of it with one signal to the group and no signal
 /// reaches the runner's group.
 ///
-/// On Unix a group that is not the terminal's may not read there: git, asking
-/// for a password, would be stopped by the kernel, and the build wait without
-/// end. So the group has a session of its own, and with it no terminal: git
-/// says that it cannot ask. But not at [`Priority::Lowest`]: Linux can share
-/// the processor out by session first (`sched_autogroup_enabled`), and a
-/// priority counts only among those of one session. What builds there has been
-/// fetched.
-///
 /// On Unix the group is on a leash ([`LEASH`]): outside the runner's group,
 /// Ctrl-C in the terminal no longer reaches the command, so it ends when the
 /// runner's end of its standard input closes (the runner exits, or drops the
 /// [`Child`]).
+///
+/// The command may write to the terminal, but a group that is not the
+/// terminal's may not read there: the kernel stops it. So this is for what has
+/// nothing to ask a person. What git has to fetch for it was fetched by the
+/// build before.
 pub(crate) fn leashed(program: &OsStr, priority: Priority) -> Process {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let name = match priority {
-            Priority::Normal => "normal",
-            Priority::Lowest => "lowest",
-        };
-        let mut cmd = Process::new("sh");
-        cmd.args(["-c", LEASH, name])
-            .arg(program)
-            .stdin(Stdio::piped());
-        match priority {
-            Priority::Normal => crate::unixproc::in_own_session(&mut cmd),
-            Priority::Lowest => cmd.process_group(0),
-        };
+        let mut cmd = on_leash(program, priority);
+        cmd.process_group(0);
         cmd
     }
     #[cfg(not(unix))]
@@ -76,6 +63,38 @@ pub(crate) fn leashed(program: &OsStr, priority: Priority) -> Process {
         }
         cmd
     }
+}
+
+/// [`leashed`] for what may have to ask a person for something and must not:
+/// the group has a session of its own, and with it no terminal. git, which
+/// would wait there for a password, says that it cannot ask, and ends.
+///
+/// Only at the normal priority: Linux can share the processor out by session
+/// first (`sched_autogroup_enabled`), and a priority counts only among those of
+/// one session.
+pub(crate) fn leashed_apart(program: &OsStr) -> Process {
+    #[cfg(unix)]
+    {
+        let mut cmd = on_leash(program, Priority::Normal);
+        crate::unixproc::in_own_session(&mut cmd);
+        cmd
+    }
+    #[cfg(not(unix))]
+    leashed(program, Priority::Normal)
+}
+
+/// `program` on a leash ([`LEASH`]), for a group that the caller gives it.
+#[cfg(unix)]
+fn on_leash(program: &OsStr, priority: Priority) -> Process {
+    let name = match priority {
+        Priority::Normal => "normal",
+        Priority::Lowest => "lowest",
+    };
+    let mut cmd = Process::new("sh");
+    cmd.args(["-c", LEASH, name])
+        .arg(program)
+        .stdin(Stdio::piped());
+    cmd
 }
 
 /// The command that `child` leads has ended by itself: what it may have left
