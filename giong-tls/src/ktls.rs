@@ -26,7 +26,7 @@ use std::future::Future;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use giong::error::Code;
@@ -730,6 +730,14 @@ pub struct KtlsSupport {
 }
 
 impl KtlsSupport {
+    fn unavailable(why: String) -> Self {
+        KtlsSupport {
+            unavailable: Some(why),
+            ciphers: [[false; 3]; 2],
+            key_update: false,
+        }
+    }
+
     /// `true` if sockets take the kernel's `tls` protocol.
     pub fn is_available(&self) -> bool {
         self.unavailable.is_none()
@@ -798,83 +806,96 @@ impl fmt::Display for KtlsSupport {
 
 /// What the running kernel can do for kernel TLS. Probed the first time it
 /// is needed, on throwaway loopback sockets, and remembered for the process.
+/// While no such socket can be opened, as when the process is out of file
+/// descriptors, it is unavailable for that reason, and the next call probes
+/// again.
 pub fn ktls_support() -> &'static KtlsSupport {
     static SUPPORT: OnceLock<KtlsSupport> = OnceLock::new();
-    SUPPORT.get_or_init(probe)
+    if let Some(support) = SUPPORT.get() {
+        return support;
+    }
+    match probe() {
+        Ok(support) => SUPPORT.get_or_init(|| support),
+        Err(e) => not_probed(&e),
+    }
+}
+
+/// The answer while the kernel cannot be asked. It has to live as long as the
+/// process, as the kernel's own does, so there is one for each error, however
+/// often that comes.
+#[cold]
+fn not_probed(e: &io::Error) -> &'static KtlsSupport {
+    static ANSWERS: Mutex<Vec<(Option<i32>, &'static KtlsSupport)>> = Mutex::new(Vec::new());
+    let mut answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let code = e.raw_os_error();
+    if let Some((_, support)) = answers.iter().find(|(c, _)| *c == code) {
+        return support;
+    }
+    let support: &'static KtlsSupport = Box::leak(Box::new(KtlsSupport::unavailable(format!(
+        "cannot open a loopback socket to probe the kernel ({e})"
+    ))));
+    answers.push((code, support));
+    support
 }
 
 /// Windows has no kernel TLS.
 #[cfg(windows)]
-fn probe() -> KtlsSupport {
-    KtlsSupport {
-        unavailable: Some("Windows has no kernel TLS".to_string()),
-        ciphers: [[false; 3]; 2],
-        key_update: false,
-    }
+fn probe() -> io::Result<KtlsSupport> {
+    Ok(KtlsSupport::unavailable("Windows has no kernel TLS".into()))
 }
 
+/// Asks the kernel. An error is not its answer: there was no socket to ask it
+/// with.
 #[cfg(unix)]
-fn probe() -> KtlsSupport {
-    let mut support = KtlsSupport {
-        unavailable: None,
-        ciphers: [[false; 3]; 2],
-        key_update: false,
-    };
+fn probe() -> io::Result<KtlsSupport> {
     if let Some(why) = kernel_known_bad() {
-        support.unavailable = Some(why);
-        return support;
+        return Ok(KtlsSupport::unavailable(why));
     }
-    let listener = match std::net::TcpListener::bind("127.0.0.1:0")
-        .or_else(|_| std::net::TcpListener::bind("[::1]:0"))
-    {
-        Ok(l) => l,
-        Err(e) => {
-            support.unavailable = Some(format!(
-                "cannot open a loopback socket to probe the kernel ({e})"
-            ));
-            return support;
-        }
-    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .or_else(|e| std::net::TcpListener::bind("[::1]:0").map_err(|_| e))?;
     let pair = || -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
         let a = std::net::TcpStream::connect(listener.local_addr()?)?;
         let (b, _) = listener.accept()?;
         Ok((a, b))
     };
+    let (a, _b) = pair()?;
+    if let Err(e) = attach_ulp(a.as_raw_fd()) {
+        return Ok(KtlsSupport::unavailable(match e.raw_os_error() {
+            Some(libc::ENOENT) => "the kernel has no tls module and cannot load one here \
+                                   (ENOENT); load it on the host with `modprobe tls`"
+                .to_string(),
+            Some(libc::ENOPROTOOPT) => {
+                "this kernel has no TCP upper-layer protocols (ENOPROTOOPT)".to_string()
+            }
+            _ => format!("the socket refused the tls protocol ({e})"),
+        }));
+    }
     // One fresh connection per attempt: keys can be set once per socket
     // (before Linux 6.14), and a failure may leave the socket unusable.
-    let attempt = |version: Version, cipher: Cipher| -> io::Result<std::net::TcpStream> {
+    // `None`: the kernel does not take them.
+    let attempt = |version: Version, cipher: Cipher| -> io::Result<Option<std::net::TcpStream>> {
         let (a, _b) = pair()?;
         let fd = a.as_raw_fd();
-        attach_ulp(fd)?;
-        CryptoInfo::dummy(version, cipher, 1).install(fd, true)?;
-        CryptoInfo::dummy(version, cipher, 1).install(fd, false)?;
-        Ok(a)
+        let taken = attach_ulp(fd)
+            .and_then(|()| CryptoInfo::dummy(version, cipher, 1).install(fd, true))
+            .and_then(|()| CryptoInfo::dummy(version, cipher, 1).install(fd, false));
+        Ok(taken.is_ok().then_some(a))
     };
-    match pair().and_then(|(a, _b)| attach_ulp(a.as_raw_fd())) {
-        Ok(()) => {}
-        Err(e) => {
-            support.unavailable = Some(match e.raw_os_error() {
-                Some(libc::ENOENT) => "the kernel has no tls module and cannot load one here \
-                                       (ENOENT); load it on the host with `modprobe tls`"
-                    .to_string(),
-                Some(libc::ENOPROTOOPT) => {
-                    "this kernel has no TCP upper-layer protocols (ENOPROTOOPT)".to_string()
-                }
-                _ => format!("the socket refused the tls protocol ({e})"),
-            });
-            return support;
-        }
-    }
+    let mut support = KtlsSupport {
+        unavailable: None,
+        ciphers: [[false; 3]; 2],
+        key_update: false,
+    };
     for (v, version) in [Version::Tls12, Version::Tls13].into_iter().enumerate() {
         for cipher in CIPHERS {
-            support.ciphers[v][cipher.index()] = attempt(version, cipher).is_ok();
+            support.ciphers[v][cipher.index()] = attempt(version, cipher)?.is_some();
         }
     }
     // Linux 6.14 accepts a second TLS 1.3 key on a socket (a key update);
     // older kernels answer EBUSY.
     for cipher in CIPHERS {
         if support.has(Version::Tls13, cipher) {
-            if let Ok(a) = attempt(Version::Tls13, cipher) {
+            if let Some(a) = attempt(Version::Tls13, cipher)? {
                 let fd = a.as_raw_fd();
                 support.key_update = CryptoInfo::dummy(Version::Tls13, cipher, 2)
                     .install(fd, true)
@@ -884,7 +905,7 @@ fn probe() -> KtlsSupport {
             break;
         }
     }
-    support
+    Ok(support)
 }
 
 /// The release of the running kernel (`uname -r`).

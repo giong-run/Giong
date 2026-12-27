@@ -367,6 +367,45 @@ struct BuildState {
     first_errors: Vec<Value>,
 }
 
+/// A thread that copies one stream of the service's output ([`Dev::tee`]).
+struct Reader {
+    thread: std::thread::JoinHandle<()>,
+    /// Whether it is at work on what it read last, and not waiting for more.
+    busy: Arc<AtomicBool>,
+}
+
+impl Reader {
+    fn of<R: Read + Send + 'static>(
+        stream: R,
+        copy: impl FnOnce(BufReader<Told<R>>) + Send + 'static,
+    ) -> Reader {
+        let busy = Arc::new(AtomicBool::new(false));
+        let stream = BufReader::new(Told {
+            stream,
+            busy: Arc::clone(&busy),
+        });
+        Reader {
+            thread: std::thread::spawn(move || copy(stream)),
+            busy,
+        }
+    }
+}
+
+/// A stream that tells when its reader comes for more ([`Reader::busy`]).
+struct Told<R> {
+    stream: R,
+    busy: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for Told<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.busy.store(false, Ordering::Relaxed);
+        let read = self.stream.read(buf);
+        self.busy.store(true, Ordering::Relaxed);
+        read
+    }
+}
+
 /// A running build of the service.
 struct Service {
     child: Child,
@@ -376,7 +415,7 @@ struct Service {
     tail: Arc<Mutex<VecDeque<(String, bool)>>>,
     /// The threads copying its output ([`Dev::tee`]): they end when its
     /// output closes, so a report waits for them to have its last lines.
-    readers: Vec<std::thread::JoinHandle<()>>,
+    readers: Vec<Reader>,
     /// giong dev's end of the ready channel: `\n` comes for each bind of a
     /// handed-down socket, `s` asks to stop accepting, `d` answers it.
     #[cfg(unix)]
@@ -3191,7 +3230,7 @@ impl Dev {
                 self.ready_timeout.as_secs()
             ),
         )
-        .detail(tail_text(service))
+        .detail(tail_text(&tail_streams(service)))
         .fix(
             "check that the service binds exactly the LISTEN address (giong dev hands \
              that socket over), and that it starts within --ready-timeout",
@@ -3383,8 +3422,7 @@ impl Dev {
             let mut echo = Echo::new(&root, &service.mcp);
             let main_panicked = Arc::clone(&service.main_panicked);
             let spoke = Arc::clone(&service.spoke);
-            let reader = std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream);
+            let reader = Reader::of(stream, move |mut reader| {
                 let mut line = Vec::new();
                 let mut scan = PanicScan::default();
                 let show = |lines: Vec<u8>| {
@@ -3577,7 +3615,7 @@ impl Dev {
         let _ = fs::remove_file(&service.mcp);
         if self.once {
             // giong dev ends next, and its output threads with it.
-            read_to_the_end(service);
+            read_to_the_end(&service.readers);
             if status.is_some_and(|s| s.success()) {
                 self.say(
                     "exited",
@@ -3612,8 +3650,9 @@ impl Dev {
             Some(s) => describe_status(s),
             None => "for an unknown reason".to_string(),
         };
-        let tail = tail_text(service);
-        let lines = said_last(service);
+        let said = tail_streams(service);
+        let tail = tail_text(&said);
+        let lines = said_last(&said);
         let by_panic = status.map_or(true, |s| {
             ended_by_panic(s, &lines, || panics_abort(&self.project.root))
         });
@@ -4353,7 +4392,7 @@ fn exited_by_itself(service: &Service) -> Finding {
         Severity::Error,
         "the service exited by itself (status 0)",
     )
-    .detail(tail_text(service))
+    .detail(tail_text(&tail_streams(service)))
     .fix(
         "a service returns from main only when something ends it (a shutdown signal, a loop \
          that finishes): save a file to start it again",
@@ -4439,11 +4478,9 @@ fn watch_limit() -> Finding {
     .fix("move large data out of the project, or into a directory that .gitignore lists")
 }
 
-/// The last lines of a service that ended: once its output threads have
-/// read everything (half a second at most: a program it started may hold
-/// its output open).
-fn tail_text(service: &Service) -> String {
-    let lines = tail_lines(service);
+/// The last lines of a service that ended, of all that is kept of it.
+fn tail_text(all: &[(String, bool)]) -> String {
+    let lines: Vec<String> = all.iter().map(|(l, _)| l.clone()).collect();
     let trimmed = why::each_panic_once(&trim_backtraces(&lines, None));
     trimmed[trimmed.len().saturating_sub(TAIL)..]
         .join("\n")
@@ -4451,40 +4488,52 @@ fn tail_text(service: &Service) -> String {
         .to_string()
 }
 
-/// Every line kept of a service that ended ([`TAIL_RAW`]).
-fn tail_lines(service: &Service) -> Vec<String> {
-    tail_streams(service).into_iter().map(|(l, _)| l).collect()
-}
-
 /// The lines that say why a service ended: what it wrote to stderr, or all
 /// it wrote when no message is there (log lines do not count). stdout comes
 /// through a pipe of its own, so a line printed there before the last words
 /// can be read after them, or between a panic and its message.
-fn said_last(service: &Service) -> Vec<String> {
-    let all = tail_streams(service);
+fn said_last(all: &[(String, bool)]) -> Vec<String> {
     let message = |l: &str| !l.trim().is_empty() && !l.starts_with('{');
     let only_err = all.iter().any(|(l, is_err)| *is_err && message(l));
-    all.into_iter()
+    all.iter()
         .filter(|(_, is_err)| *is_err || !only_err)
-        .map(|(l, _)| l)
+        .map(|(l, _)| l.clone())
         .collect()
 }
 
-/// Waits until the output threads of a service that ended have read, shown
-/// and logged everything: half a second at most, since a program it started
-/// may hold its output open.
-fn read_to_the_end(service: &Service) {
-    let until = Instant::now() + Duration::from_millis(500);
-    while service.readers.iter().any(|r| !r.is_finished()) && Instant::now() < until {
+/// How long to wait for more of the output of a service that ended: a program
+/// that it started may hold it open for good.
+const HELD_OPEN: Duration = Duration::from_millis(500);
+/// And at most, while what it wrote is still being copied. A disk that others
+/// keep busy can hold up one line of the log for longer than [`HELD_OPEN`].
+const LAST_LINES: Duration = Duration::from_secs(5);
+
+/// Waits until `readers` have read, shown and logged all that a service that
+/// ended has written.
+fn read_to_the_end(readers: &[Reader]) {
+    let start = Instant::now();
+    let mut waits_since = start;
+    loop {
+        let mut open = readers.iter().filter(|r| !r.thread.is_finished());
+        let at_work = |r: &Reader| r.busy.load(Ordering::Relaxed);
+        match open.next() {
+            None => return,
+            Some(first) if at_work(first) || open.any(at_work) => waits_since = Instant::now(),
+            Some(_) => {}
+        }
+        if waits_since.elapsed() >= HELD_OPEN || start.elapsed() >= LAST_LINES {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// The lines kept of a service that ended, each with whether it came on
-/// stderr, once all of them were read ([`read_to_the_end`]). Without the
-/// colours a logger may print: they go into findings and JSON.
+/// The lines kept of a service that ended ([`TAIL_RAW`]), each with whether it
+/// came on stderr, once all of them were read ([`read_to_the_end`]). Asked once
+/// for all that is told of one end: where it gave up waiting, more may come.
+/// Without the colours a logger may print: they go into findings and JSON.
 fn tail_streams(service: &Service) -> Vec<(String, bool)> {
-    read_to_the_end(service);
+    read_to_the_end(&service.readers);
     service
         .tail
         .lock()
@@ -5931,6 +5980,50 @@ fn lock_version(lock: &str, crate_name: &str) -> Option<(crate::host::Version, b
 mod tests {
     use super::*;
     use crate::host::Version;
+
+    /// Why a service ended is in the last lines it wrote, and a busy disk may
+    /// take its time for the log (#1289).
+    #[test]
+    fn the_last_lines_are_waited_for_while_they_are_written() {
+        let copies = |slow: Duration| {
+            let (all, read) = std::sync::mpsc::channel();
+            let reader = Reader::of(&b"first\nlast\n"[..], move |lines| {
+                for line in lines.lines() {
+                    std::thread::sleep(slow);
+                    all.send(line.unwrap()).unwrap();
+                }
+            });
+            (reader, read)
+        };
+        let (quick, _read) = copies(Duration::ZERO);
+        let (slow, read) = copies(HELD_OPEN + HELD_OPEN / 2);
+        read_to_the_end(&[quick, slow]);
+        assert_eq!(read.try_iter().collect::<Vec<_>>(), ["first", "last"]);
+    }
+
+    /// A program that the service started may have its output open.
+    #[test]
+    fn an_output_that_is_held_open_is_not_waited_for() {
+        struct Open(std::sync::mpsc::Receiver<u8>);
+        impl Read for Open {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(self.0.recv().map_or(0, |byte| {
+                    buf[0] = byte;
+                    1
+                }))
+            }
+        }
+        let (holds, open) = std::sync::mpsc::channel();
+        let (all, read) = std::sync::mpsc::channel();
+        let reader = Reader::of(Open(open), move |lines| {
+            lines.lines().for_each(|l| drop(all.send(l.unwrap())));
+        });
+        b"said\n".iter().for_each(|b| holds.send(*b).unwrap());
+        let start = Instant::now();
+        read_to_the_end(&[reader]);
+        assert!(start.elapsed() < LAST_LINES);
+        assert_eq!(read.try_iter().collect::<Vec<_>>(), ["said"]);
+    }
 
     #[test]
     fn what_a_build_older_than_the_files_says_is_not_told() {

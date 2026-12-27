@@ -793,7 +793,7 @@ fn is_stale(path: &Path) -> bool {
 /// (Windows' standard library has no Unix sockets, so Winsock's own).
 #[cfg(windows)]
 fn is_stale(path: &Path) -> bool {
-    use std::sync::Once;
+    use std::sync::{Mutex, PoisonError};
     use windows_sys::Win32::Networking::WinSock::{
         closesocket, connect, WSAGetLastError, WSASocketW, WSAStartup, AF_UNIX, INVALID_SOCKET,
         SOCKADDR, SOCKADDR_UN, SOCKET_ERROR, SOCK_STREAM, WSADATA, WSAECONNREFUSED,
@@ -813,14 +813,16 @@ fn is_stale(path: &Path) -> bool {
         *to = from as _;
     }
     // Winsock counts its users; this one stays for the life of the process,
-    // as the standard library's does.
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
+    // as the standard library's does. A start that failed is tried again.
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*started {
         // SAFETY: `data` is written by the call.
         let mut data: WSADATA = unsafe { std::mem::zeroed() };
         // SAFETY: as above.
-        unsafe { WSAStartup(0x202, &mut data) };
-    });
+        *started = unsafe { WSAStartup(0x202, &mut data) } == 0;
+    }
+    drop(started);
     // SAFETY: no protocol info pointer.
     let sock = unsafe {
         WSASocketW(

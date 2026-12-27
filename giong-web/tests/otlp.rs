@@ -3,7 +3,10 @@
 //! handed to the handler; a collector that is down counted, not felt.
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use giong::budget::{Budget, Limits};
@@ -117,6 +120,10 @@ async fn user(req: Req) -> Result<Response, Error> {
     )))
 }
 
+async fn held(_: Req) -> Result<Response, Error> {
+    std::future::pending().await
+}
+
 async fn busy(_: Req) -> Result<Response, Error> {
     Err(Error::new(503, "db_down", "the database is down"))
 }
@@ -125,6 +132,7 @@ fn app(otlp: Otlp) -> App {
     Router::new()
         .get("/users/{id}", user)
         .get("/busy", busy)
+        .get("/held", held)
         .layer(otlp)
         .build(())
 }
@@ -327,4 +335,104 @@ fn the_exporter_is_outside_the_budget_of_the_first_request() {
         assert_eq!(response.status(), 200);
         assert_eq!(tenant.stats().tasks.peak, 0, "{:?}", tenant.stats());
     });
+}
+
+/// A collector with a thread and a runtime of its own, for the runtimes of a
+/// test that come one after the other.
+struct Collector {
+    addr: SocketAddr,
+    registry: Registry,
+}
+
+impl Collector {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            giong::block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                let collector = Router::new()
+                    .post("/v1/traces", collect)
+                    .build(Bodies::default());
+                Server::new().serve(listener, collector).await;
+            });
+        });
+        Collector {
+            addr: rx.recv().unwrap(),
+            registry: Registry::new(),
+        }
+    }
+
+    fn otlp(&self) -> Otlp {
+        Otlp::new(&format!("http://{}", self.addr), "svc")
+            .header("x-collector-key", "k1")
+            .metrics(&self.registry)
+    }
+
+    /// Sends the spans of 512 requests, a full batch, which goes at once, and
+    /// waits until `batches` are counted as exported.
+    async fn export(&self, app: &App, batches: usize) {
+        for _ in 0..512 {
+            assert_eq!(get(app, "/users/1", &[]).await.status(), 200);
+        }
+        let want = format!("giong_otlp_spans_exported_total {}\n", 512 * batches);
+        for _ in 0..400 {
+            if self.registry.encode().contains(&want) {
+                break;
+            }
+            giong::time::sleep(Duration::from_millis(50)).await;
+        }
+        let text = self.registry.encode();
+        assert!(text.contains(&want), "not {want}{text}");
+    }
+}
+
+/// The exporter ends with its runtime. The next runtime on the thread took it
+/// that one was running, also for a middleware made since, at the address of
+/// one that was gone.
+#[test]
+fn every_runtime_of_a_thread_exports() {
+    let collector = Collector::new();
+    let kept = collector.otlp();
+    for round in 1..=4 {
+        let otlp = match round {
+            1 | 2 => kept.clone(),
+            _ => collector.otlp(),
+        };
+        giong::block_on(collector.export(&app(otlp), round));
+    }
+}
+
+/// A request that its runtime's end cuts off has a span too, which comes when
+/// the exporter may be gone already, or the whole runtime.
+#[test]
+fn requests_cut_off_by_the_end_of_their_runtime() {
+    let collector = Collector::new();
+    let app = Rc::new(app(collector.otlp()));
+    // Dropped after the runtime.
+    let mut late = Box::pin(get(&app, "/held", &[]));
+    giong::block_on(async {
+        // Dropped with the runtime, before the exporter and after it.
+        let hold = || {
+            let app = app.clone();
+            giong::spawn(async move { get(&app, "/held", &[]).await })
+        };
+        let _before = hold();
+        giong::yield_now().await;
+        collector.export(&app, 1).await;
+        let _after = hold();
+        std::future::poll_fn(|cx| {
+            assert!(late.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        giong::yield_now().await;
+    });
+    drop(late);
+    let text = collector.registry.encode();
+    assert!(
+        text.contains("giong_otlp_spans_dropped_total 1\n"),
+        "{text}"
+    );
+    giong::block_on(collector.export(&app, 2));
 }

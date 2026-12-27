@@ -214,7 +214,7 @@ pub struct Config {
     pub(crate) params: Vec<(String, String)>,
     tls: Option<Tls>,
     #[cfg(feature = "tls")]
-    system_roots: Arc<OnceLock<Result<TlsConnector, String>>>,
+    system_roots: Arc<OnceLock<TlsConnector>>,
     /// The authentication methods the server may use; any when `None`.
     pub(crate) require_auth: Option<Vec<AuthMethod>>,
     /// SCRAM keys derived for this config's password, shared by its clones.
@@ -705,6 +705,18 @@ impl Config {
         }
     }
 
+    /// Trusts the machine's certificate authorities: loaded once for all clones
+    /// of this configuration. Only success is kept: what was in the way, such as
+    /// no free descriptor, may be gone at the next connection.
+    #[cfg(feature = "tls")]
+    fn system_tls(&self) -> std::io::Result<TlsConnector> {
+        if let Some(connector) = self.system_roots.get() {
+            return Ok(connector.clone());
+        }
+        let loaded = TlsConnector::with_system_roots()?;
+        Ok(self.system_roots.get_or_init(|| loaded).clone())
+    }
+
     /// The connector to use, or `None` for no TLS.
     #[cfg(feature = "tls")]
     pub(crate) fn tls_connector(&self) -> Result<Option<TlsConnector>, Error> {
@@ -713,12 +725,8 @@ impl Config {
             (Some(Tls::Verify(connector)), _) => Ok(Some(connector.clone())),
             (None, _) if self.is_local() => Ok(None),
             (None, Host::Tcp(host)) => {
-                let roots = self
-                    .system_roots
-                    .get_or_init(|| TlsConnector::with_system_roots().map_err(|e| e.to_string()));
-                match roots {
-                    Ok(connector) => Ok(Some(connector.clone())),
-                    Err(e) => Err(Error::new(
+                let connector = self.system_tls().map_err(|e| {
+                    Error::new(
                         ErrorKind::Config,
                         format!(
                             "a connection to {host} uses TLS checked against the machine's \
@@ -731,8 +739,9 @@ impl Config {
                                  Config::tls, or add sslmode=disable if the network is trusted"
                             }
                         ),
-                    )),
-                }
+                    )
+                })?;
+                Ok(Some(connector))
             }
         }
     }
@@ -1114,6 +1123,54 @@ mod tests {
         return c.tls_connector().unwrap().is_none();
         #[cfg(not(feature = "tls"))]
         return c.check_plain().is_ok();
+    }
+
+    /// The authorities may not load at the first connection: the process is
+    /// out of descriptors, say. That was the answer for every connection of a
+    /// pool from then on. In a child process of its own, for the variable that
+    /// says where they are.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn authorities_that_did_not_load_are_looked_for_again() {
+        const CHILD: &str = "GIONG_PG_ROOTS_CHILD";
+        let Some(file) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("giong-pg-roots-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("roots.pem");
+            let name = "config::tests::authorities_that_did_not_load_are_looked_for_again";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, &file)
+                .env("SSL_CERT_FILE", &file)
+                .env_remove("SSL_CERT_DIR")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{}\n{stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+        let config = Config::from_url("postgres://u@db.internal/shop").unwrap();
+        // As each connection of a pool has one.
+        let same = config.clone();
+        let e = config.tls_connector().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains("roots.pem"), "{e}");
+        let ca = rcgen::generate_simple_self_signed(vec!["db.internal".to_owned()]).unwrap();
+        std::fs::write(&file, ca.cert.pem()).unwrap();
+        for config in [&config, &same] {
+            assert!(config.tls_connector().unwrap().is_some());
+        }
+        // Loaded, they are kept.
+        std::fs::remove_file(&file).unwrap();
+        for config in [&config, &same, &config.clone()] {
+            assert!(config.tls_connector().unwrap().is_some());
+        }
     }
 
     #[test]

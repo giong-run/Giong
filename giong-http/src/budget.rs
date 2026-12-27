@@ -270,7 +270,9 @@ mod tests {
     }
 
     fn limit_in(root: &Path, own: &str) -> Option<u64> {
-        crate::memory::Limits::open(root, own).least()
+        let file = root.join("own");
+        fs::write(&file, own).unwrap();
+        crate::memory::Limits::open(root, &file).least()
     }
 
     #[test]

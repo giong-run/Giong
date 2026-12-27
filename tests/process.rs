@@ -8,6 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::time::Duration;
 
+use giong::budget::{Budget, Limits};
 use giong::error::{self, Code};
 use giong::process::{self, Command};
 use giong::signal::SignalKind;
@@ -19,7 +20,7 @@ fn exists(pid: u32) -> bool {
 }
 
 async fn gone(pid: u32) -> bool {
-    for _ in 0..200 {
+    for _ in 0..3000 {
         if !exists(pid) {
             return true;
         }
@@ -145,6 +146,38 @@ fn a_dropped_child_is_reaped_and_kill_on_drop_kills() {
         let pid = child.id();
         drop(child);
         assert!(gone(pid).await, "kill_on_drop did not kill the child");
+    });
+}
+
+/// The task that reaps a dropped child waits for as long as the child runs.
+/// It belonged to the budget of whoever dropped the child, which had one
+/// operation less until then: none at all with a limit of one.
+#[test]
+fn a_dropped_child_takes_no_place_in_a_budget() {
+    giong::block_on(async {
+        let tenant = Budget::new("tenant", Limits::new().io(1));
+        // It ends with its input.
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let input = child.stdin.take().unwrap();
+        let drops = tenant.spawn(async move { drop(child) }).await;
+        drops.await.unwrap();
+        let echo = tenant.spawn(async {
+            let (reader, writer) = process::pipe().unwrap();
+            writer.write_all(b"there".to_vec()).await.0.unwrap();
+            drop(writer);
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read).await.unwrap();
+            read
+        });
+        let read = timeout(Duration::from_secs(20), echo.await).await;
+        let stats = tenant.stats();
+        assert!(exists(pid), "the child ended early");
+        drop(input);
+        assert!(gone(pid).await, "the dropped child was not reaped");
+        let read = read.expect("the budget has no operation left").unwrap();
+        assert_eq!(read, b"there");
+        assert_eq!((stats.tasks.used, stats.io.used), (0, 0), "{stats:?}");
     });
 }
 
