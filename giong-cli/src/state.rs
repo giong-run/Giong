@@ -13,6 +13,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// `root/.giong`, unchecked.
 pub fn dir(root: &Path) -> PathBuf {
@@ -136,6 +137,43 @@ pub fn take(path: &Path) -> bool {
     asked(path) && fs::remove_file(path).is_ok()
 }
 
+/// How long the names are looked for after the time of `.giong` was seen to
+/// have changed: longer than the steps in which any file system keeps times
+/// (two seconds on FAT), so that a file made after that gives another time.
+const NEWS_FOR: Duration = Duration::from_secs(3);
+
+/// Tells from the time that the system keeps with `.giong` whether a file may
+/// have come into it. A `giong dev` that waits for a save looks for the
+/// requests of other commands 40 times a second: this is one question to the
+/// system instead of one for each of them. Not every file system keeps that
+/// time, or at once, so the names are also looked for without asking here,
+/// a few times a second.
+pub struct News {
+    dir: PathBuf,
+    modified: Option<SystemTime>,
+    since: Instant,
+}
+
+impl News {
+    pub fn of(root: &Path) -> News {
+        News {
+            dir: dir(root),
+            modified: None,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether something came lately, or may have.
+    pub fn any(&mut self) -> bool {
+        let modified = fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
+        if modified.is_none() || modified != self.modified {
+            self.modified = modified;
+            self.since = Instant::now();
+        }
+        self.since.elapsed() < NEWS_FOR
+    }
+}
+
 /// Opens `path` for reading.
 pub fn open_read(path: &Path) -> io::Result<File> {
     open(path, OpenOptions::new().read(true))
@@ -228,6 +266,33 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn a_file_that_came_is_news_and_a_quiet_folder_is_none() {
+        let root = scratch("news");
+        let dir = ensure(&root).unwrap();
+        let mut news = News::of(&root);
+        assert!(news.any());
+        let quiet = |news: &mut News| news.since = Instant::now() - NEWS_FOR;
+        quiet(&mut news);
+        assert!(!news.any());
+        for change in [
+            &(|| fs::write(dir.join("wait"), "").unwrap()) as &dyn Fn(),
+            &|| fs::remove_file(dir.join("wait")).unwrap(),
+            &|| replace(&dir.join("restart"), b"giong db").unwrap(),
+            &|| fs::remove_dir_all(&dir).unwrap(),
+            &|| fs::create_dir(&dir).unwrap(),
+        ] {
+            // The system's clock for files goes on in steps.
+            std::thread::sleep(Duration::from_millis(20));
+            change();
+            assert!(news.any());
+            assert!(news.any(), "whoever asks next is told as well");
+            quiet(&mut news);
+            assert_eq!(news.any(), !dir.exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
