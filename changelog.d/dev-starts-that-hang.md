@@ -7,6 +7,8 @@
 - **giong-cli**: `giong dev stop` during the first build of a project, or one of its dependencies,
   ends cargo and what it started too. They went on, and a build script that did not come to an end
   kept cargo's lock, so that the next `giong dev` waited without end.
+- **giong-cli**: what `giong dev --background` builds no longer waits for good for a password that
+  git asks for where nobody can answer: git says that it cannot ask, and the build fails with that.
 - **giong-cli**: a mistake in a macro that makes tens of thousands of compiler errors no longer
   keeps `giong check` and `giong dev` busy: 150,000 errors were read in 39 s and are in 2.3.
 - **giong-cli**: `giong dev` started right after Ctrl-C was at times refused its port

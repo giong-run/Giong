@@ -33,6 +33,14 @@ exec "$@"
 /// [`kill_tree`] stops all of it with one signal to the group and no signal
 /// reaches the runner's group.
 ///
+/// On Unix a group that is not the terminal's may not read there: git, asking
+/// for a password, would be stopped by the kernel, and the build wait without
+/// end. So the group has a session of its own, and with it no terminal: git
+/// says that it cannot ask. But not at [`Priority::Lowest`]: Linux can share
+/// the processor out by session first (`sched_autogroup_enabled`), and a
+/// priority counts only among those of one session. What builds there has been
+/// fetched.
+///
 /// On Unix the group is on a leash ([`LEASH`]): outside the runner's group,
 /// Ctrl-C in the terminal no longer reaches the command, so it ends when the
 /// runner's end of its standard input closes (the runner exits, or drops the
@@ -48,8 +56,11 @@ pub(crate) fn leashed(program: &OsStr, priority: Priority) -> Process {
         let mut cmd = Process::new("sh");
         cmd.args(["-c", LEASH, name])
             .arg(program)
-            .stdin(Stdio::piped())
-            .process_group(0);
+            .stdin(Stdio::piped());
+        match priority {
+            Priority::Normal => crate::unixproc::in_own_session(&mut cmd),
+            Priority::Lowest => cmd.process_group(0),
+        };
         cmd
     }
     #[cfg(not(unix))]
@@ -118,13 +129,29 @@ pub(crate) fn kill_tree(child: &mut Child) {
 /// [`kill_tree`] for a `child` in the runner's own group, where it can ask for
 /// a password at the terminal: the group may hold more than the runner, such
 /// as another program of the script that started it, so each process under
-/// `child` is killed by itself. One that is started between the look and the
-/// signal is missed; it ends when its work does.
+/// `child` is ended by itself. Missed are one that is started between the look
+/// and the signal, and one whose parent had ended before: they end when their
+/// work does.
+///
+/// They are asked to end first: who asks for a password has switched off what
+/// shows the letters typed, and switches it on again when asked.
 pub(crate) fn kill_family(child: &mut Child) {
     #[cfg(unix)]
     {
+        use std::time::{Duration, Instant};
         let family = descendants(child.id());
         // First the one that starts the others.
+        crate::unixproc::terminate(child.id());
+        for pid in &family {
+            crate::unixproc::terminate(*pid);
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until
+            && (matches!(child.try_wait(), Ok(None))
+                || family.iter().any(|pid| crate::unixproc::is_there(*pid)))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = child.kill();
         for pid in family {
             crate::unixproc::kill(pid);

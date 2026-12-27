@@ -1675,6 +1675,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     let mut last_doc = Value::Null;
     let mut warnings = Vec::new();
     let mut dashboard = None;
+    let mut why_stopped = None;
     while outcome.is_none() {
         std::thread::sleep(Duration::from_millis(100));
         let ended = matches!(child.try_wait(), Ok(Some(_)));
@@ -1745,6 +1746,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                     let message = v["message"].as_str().unwrap_or("building");
                     let _ = writeln!(std::io::stderr(), "giong dev: {message}");
                 }
+                Some("stopping") => why_stopped = v["message"].as_str().map(str::to_string),
                 // Another port than the project's files name.
                 Some("note") if v["wanted"].is_string() => {
                     report.line(v["message"].as_str().unwrap_or("").to_string());
@@ -1805,14 +1807,20 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                 }
             }
             if report.ok() {
-                report.push(
-                    Finding::new(
+                report.push(match why_stopped {
+                    Some(why) => Finding::new(
+                        Code::SERVICE_EXITED,
+                        Severity::Error,
+                        format!("giong dev stopped before its service ran: {why}"),
+                    )
+                    .fix("run giong dev --background again"),
+                    None => Finding::new(
                         Code::SERVICE_EXITED,
                         Severity::Error,
                         "giong dev stopped right after it started",
                     )
                     .fix(format!("read {}", log_path.display())),
-                );
+                });
             }
             return Ok(report);
         }

@@ -1155,6 +1155,9 @@ impl Dev {
         if self.once {
             return self.wait_once();
         }
+        if self.stop_asked() {
+            return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
+        }
         if !self.json && !self.background {
             self.keys = Keys::start(&self.screen, self.address_to_open());
         }
@@ -2160,8 +2163,8 @@ impl Dev {
         // asks for a password at the terminal, where nothing else may read.
         let asks = !may && !self.background && has_terminal();
         keys.filter(|_| !may).inspect(|k| k.pause(true));
-        // `giong dev stop` and the key `q` end any build, a save only one of
-        // the project's own code.
+        // `giong dev stop` ends any build, a save only one of the project's own
+        // code. So does the key `q`: no key is read during the others.
         let stop = state::dir(root).join(STOP_FILE);
         let mut watcher = watcher;
         let began = Instant::now();
