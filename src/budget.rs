@@ -84,6 +84,7 @@
 //!   the driver finishes at once without waiting.
 //! * Work spawned on another worker ([`Handle::spawn_on`](crate::Handle::spawn_on)),
 //!   and the blocking lane.
+//! * The wait for the end of a child process that was dropped while it ran.
 //! * What tasks of several budgets share: a DNS lookup that others wait for,
 //!   the handshakes of an `ipc::IpcListener`, which any of its `accept` calls
 //!   may return, and the connections in the pools of giong-postgres,

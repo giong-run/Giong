@@ -40,7 +40,7 @@ use crate::park::{AnyParking, Parkable, Parking, Reserved, LONGEST_IDLE};
 use crate::priority::{self, DEFAULT_URGENCY};
 use crate::request::BodyBytes;
 use crate::response::{Body, Response};
-use crate::server::{catching, drop_quietly, panicked, Config, Handler, Slot};
+use crate::server::{catching, drop_quietly, panicked, Handler, SharedConfig, Slot};
 use crate::trailers::Trailers;
 
 /// The largest SETTINGS frame read. The three settings HTTP/3 defines take
@@ -102,7 +102,7 @@ fn fatal(code: Code, what: &'static str) -> Stop {
 /// What the tasks of one connection share.
 struct Conn {
     quic: Connection,
-    cfg: Config,
+    cfg: Rc<SharedConfig>,
     /// A connection error was sent, or the connection was closed.
     closed: Cell<bool>,
     /// The largest MAX_PUSH_ID the client sent.
@@ -482,7 +482,7 @@ pub(crate) enum Start {
 /// made of them, 350 bytes more for each connection.
 pub(crate) fn serve<H: Handler>(
     start: Start,
-    cfg: Config,
+    cfg: Rc<SharedConfig>,
     handler: Rc<H>,
     slot: Slot,
 ) -> impl Future<Output = ()> {
@@ -495,7 +495,6 @@ pub(crate) fn serve<H: Handler>(
     };
     let conn = Conn {
         quic,
-        cfg,
         closed: Cell::new(false),
         max_push_id: Cell::new(None),
         goaway: Cell::new(None),
@@ -508,6 +507,7 @@ pub(crate) fn serve<H: Handler>(
         unsent_budget: crate::h2::budget(&cfg),
         parked: RefCell::new(VecDeque::new()),
         qpack: (cfg.qpack_table_size > 0).then(|| Rc::new(Decoder::new(cfg.qpack_table_size))),
+        cfg,
         priorities: RefCell::new(Vec::new()),
     };
     let (control, patient) = match kept {
@@ -516,7 +516,7 @@ pub(crate) fn serve<H: Handler>(
             conn.max_push_id.set(kept.max_push_id);
             conn.goaway.set(kept.goaway);
             conn.peer.replace(kept.peer);
-            let soon = cfg.park_after.saturating_mul(BACK_SOON);
+            let soon = conn.cfg.park_after.saturating_mul(BACK_SOON);
             (Some(kept.control), kept.parked_at.elapsed() < soon)
         }
         None => (None, false),
@@ -680,7 +680,7 @@ fn take<H: Handler>(
     conn.next_id.set(send.id() + 4);
     let delay = conn.cfg.max_queue_delay_us;
     if crate::memlimit::refusing(conn.cfg.memory_exempt)
-        || (delay != 0 && !crate::overload::admit(delay))
+        || (delay != 0 && !crate::overload::admit())
     {
         // Not processed: the client may send it again (RFC 9114,
         // section 4.1.1).

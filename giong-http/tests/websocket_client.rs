@@ -1,14 +1,19 @@
 //! `Client::websocket` against giong's own server, plain and over TLS, with
 //! and without permessage-deflate, and against a server that is not
-//! giong's (tokio-tungstenite, on Tokio in another thread).
+//! giong's (tokio-tungstenite, on Tokio in another thread); through an HTTP
+//! proxy; and a WebSocket that tasks of several budgets send on.
 
+use std::cell::RefCell;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use giong::net::TcpListener;
-use giong_http::client::{Client, ErrorKind};
-use giong_http::websocket::{self, CloseCode, Compression, Config, Message, WebSocket};
+use giong::budget::{Budget, Limits};
+use giong::net::{TcpListener, TcpStream, UnixStream};
+use giong::time::timeout;
+use giong_http::client::{Client, ErrorKind, Proxy};
+use giong_http::websocket::{self, CloseCode, Compression, Config, Frame, Message, WebSocket};
 use giong_http::{Request, Response, Server};
 use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 
@@ -223,5 +228,189 @@ fn giong_client_to_a_tungstenite_server() {
             .await
             .unwrap();
         assert_eq!(end.unwrap(), None);
+    });
+}
+
+/// Passes on what `from` sends to `to`, until it ends.
+async fn copy(from: Rc<TcpStream>, to: Rc<TcpStream>) {
+    while let Ok(chunk) = from.recv().await {
+        if chunk.is_empty() || to.write_all(chunk.to_vec()).await.0.is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
+
+/// A forward proxy that writes down the head of the first request on each
+/// connection. It opens tunnels to 127.0.0.1, except to port 1, and answers
+/// any other request itself, as proxies do one that names no host to go to.
+fn forward_proxy() -> (SocketAddr, Rc<RefCell<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Rc::new(RefCell::new(Vec::new()));
+    let log = heads.clone();
+    let serve = move |client: TcpStream| {
+        let log = log.clone();
+        async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let more = client.recv().await.unwrap();
+                assert!(!more.is_empty(), "the head is cut short");
+                head.extend_from_slice(&more);
+            }
+            let head = String::from_utf8(head).unwrap();
+            log.borrow_mut().push(head.clone());
+            let port = head
+                .strip_prefix("CONNECT 127.0.0.1:")
+                .and_then(|rest| rest.split(' ').next()?.parse::<u16>().ok());
+            let answer: &[u8] = match port {
+                Some(1) => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                Some(_) => b"HTTP/1.1 200 Connection established\r\n\r\n",
+                None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+            };
+            client.write_all(answer.to_vec()).await.0.unwrap();
+            if let Some(port) = port.filter(|&port| port != 1) {
+                let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let (client, server) = (Rc::new(client), Rc::new(server));
+                giong::spawn(copy(server.clone(), client.clone()));
+                copy(client, server).await;
+            }
+        }
+    };
+    giong::spawn(async move {
+        while let Ok(client) = listener.accept().await {
+            giong::spawn(serve(client));
+        }
+    });
+    (addr, heads)
+}
+
+/// `ws://` goes through a tunnel, as RFC 6455 has it (section 4.1): sent to
+/// the proxy, the upgrade would be a request to the proxy itself. The proxy's
+/// user name and password go no further than the proxy.
+#[test]
+fn a_websocket_goes_through_a_proxy_in_a_tunnel() {
+    giong::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = listener.local_addr().unwrap().port();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        giong::spawn(async move {
+            let handler = move |req: Request| {
+                let auth = req.header("proxy-authorization").is_some();
+                log.borrow_mut().push((req.path().to_owned(), auth));
+                handler(req)
+            };
+            Server::new().serve(listener, handler).await;
+        });
+        let (proxy, heads) = forward_proxy();
+        let client = Client::builder()
+            .proxy(Proxy::all(&format!("http://u:pw@{proxy}")).unwrap())
+            .build();
+        let url = format!("ws://127.0.0.1:{plain}/chat");
+        let ws = client.websocket(&url).connect().await;
+        assert_eq!(
+            *heads.borrow(),
+            [format!(
+                "CONNECT 127.0.0.1:{plain} HTTP/1.1\r\nHost: 127.0.0.1:{plain}\r\n\
+                 Proxy-Authorization: Basic dTpwdw==\r\n\r\n"
+            )]
+        );
+        let ws = ws.unwrap();
+        ws.send("hello").await.unwrap();
+        let echoed = ws.recv().await.unwrap();
+        assert_eq!(echoed, Some(Message::Text("hello".into())));
+        assert_eq!(*seen.borrow(), [("/chat".to_owned(), false)]);
+
+        // What the proxy says when it opens no tunnel.
+        let ws = client.websocket("ws://127.0.0.1:1/").connect().await;
+        let e = ws.unwrap_err();
+        assert_eq!((e.kind(), e.status()), (ErrorKind::Proxy, Some(403)), "{e}");
+        // A host that is not for the proxy is reached without it.
+        let direct = Client::builder()
+            .proxy(
+                Proxy::all("http://127.0.0.1:1")
+                    .unwrap()
+                    .no_proxy("127.0.0.1")
+                    .unwrap(),
+            )
+            .build();
+        let ws = direct
+            .websocket(&format!("ws://127.0.0.1:{plain}/"))
+            .connect()
+            .await;
+        ws.unwrap().send("hello").await.unwrap();
+    });
+}
+
+/// What only a hang reaches.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// A WebSocket of the server's side, which several tasks send on (a chat
+/// room), and its client.
+async fn room() -> (Rc<WebSocket>, WebSocket) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = giong::sync::oneshot::channel();
+    let tx = RefCell::new(Some(tx));
+    giong::spawn(async move {
+        let handler = move |req: Request| {
+            let tx = tx.borrow_mut().take();
+            std::future::ready(websocket::upgrade(&req, &Config::new(), |ws| async move {
+                let ws = Rc::new(ws);
+                let _ = tx.unwrap().send(ws.clone());
+                while let Ok(Some(_)) = ws.recv().await {}
+            }))
+        };
+        Server::new().serve(listener, handler).await;
+    });
+    let ws = Client::new().websocket(&format!("ws://{addr}/"));
+    let client = ws.connect().await.unwrap();
+    (rx.await.unwrap(), client)
+}
+
+/// A tenant that may have one operation in flight and has it: a read, until
+/// the stream given back is dropped.
+async fn waiting_tenant() -> (Budget, UnixStream) {
+    let (near, far) = UnixStream::pair().unwrap();
+    let tenant = Budget::new("tenant", Limits::new().io(1));
+    let read = async move { near.read(vec![0; 8]).await.0 };
+    drop(tenant.spawn(read).await);
+    while tenant.stats().io.used == 0 {
+        giong::yield_now().await;
+    }
+    (tenant, far)
+}
+
+/// What a WebSocket sends goes out for all who send on it: a tenant that has
+/// no operation left holds up nobody's messages by having queued the first.
+#[test]
+fn a_websocket_is_written_outside_the_budget_of_the_first_sender() {
+    giong::block_on(async {
+        for queued in [true, false] {
+            let (ws, client) = room().await;
+            let (tenant, _busy) = waiting_tenant().await;
+            let first = ws.clone();
+            let first = tenant.spawn(async move {
+                if queued {
+                    // A writer task sends it.
+                    first.queue(&Frame::text("first")).unwrap();
+                } else {
+                    // This task does, and what others queued before it.
+                    let _ = first.send("first").await;
+                }
+            });
+            let _first = first.await;
+            // It has begun.
+            giong::yield_now().await;
+            let sent = timeout(LIMIT, ws.send("second")).await;
+            assert!(sent.is_ok(), "the first sender holds it up: {queued}");
+            for text in ["first", "second"] {
+                let got = timeout(LIMIT, client.recv()).await.unwrap().unwrap();
+                assert_eq!(got, Some(Message::Text(text.into())), "queued: {queued}");
+            }
+            // The tenant pays for no part of it.
+            assert_eq!(tenant.stats().tasks.used, 1, "its read: {queued}");
+        }
     });
 }
