@@ -56,7 +56,7 @@ pub enum Outcome {
     Done(String),
     /// A job ran and failed; it will be retried, or was set aside.
     Failed(String),
-    /// Nothing was waiting.
+    /// No job was free to take.
     Idle,
 }
 
@@ -221,9 +221,10 @@ pub async fn enqueue(
 /// wants. A claim then holds back jobs it does not take (an idle worker locks
 /// the next queue's first job, or the end of the table where new jobs go),
 /// and claims deadlock with each other and with writes. At READ COMMITTED a
-/// claim keeps locked the one job it takes, and nothing when there is none. The
-/// row past the ones it wants it still locks for an instant: a claim beside it
-/// that finds its first job locked takes the one after it.
+/// claim keeps only the job it takes locked. One that finds nothing still
+/// locks the next row of the index for an instant, which may be the first job
+/// of another queue. A claim there passes over that job: it takes the one
+/// after it, or nothing, and the job is taken by the next claim.
 pub fn queue_config(db: giong_mysql::Config) -> giong_mysql::Config {
     db.session_variable("transaction_isolation", "'READ-COMMITTED'")
 }
