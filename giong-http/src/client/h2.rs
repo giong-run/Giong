@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -234,12 +234,13 @@ impl Connection {
         &self,
         request: &Request<'_>,
         source: &mut Option<StreamBody>,
+        whole: Option<&Rc<Vec<u8>>>,
     ) -> Option<Stream> {
         let mut st = self.inner.state.borrow_mut();
         if !st.has_room() {
             return None;
         }
-        let id = st.open(request, source.take());
+        let id = st.open(request, source.take(), whole);
         Some(Stream {
             inner: self.inner.clone(),
             id,
@@ -502,11 +503,36 @@ impl Drop for Stream {
     }
 }
 
+/// What a stream sends of a request body.
+enum Upload {
+    /// A small body, or a piece of a streamed one.
+    Piece(Piece),
+    /// A large one, lent by the request, which may have to send it again.
+    Whole(Rc<Vec<u8>>),
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Upload::Piece(Piece::default())
+    }
+}
+
+impl Deref for Upload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Upload::Piece(piece) => piece,
+            Upload::Whole(body) => body,
+        }
+    }
+}
+
 /// The state of one stream.
 struct StreamState {
     /// The request body (the current piece of a streamed one), and how
     /// much of it is sent.
-    body: Piece,
+    body: Upload,
     sent: usize,
     /// Where the next pieces of a streamed request body come from, until
     /// it ends.
@@ -763,7 +789,12 @@ impl State {
 
     /// Opens a stream for `req`, and wakes the connection's task to send
     /// it; returns its identifier.
-    fn open(&mut self, req: &Request<'_>, source: Option<StreamBody>) -> u32 {
+    fn open(
+        &mut self,
+        req: &Request<'_>,
+        source: Option<StreamBody>,
+        whole: Option<&Rc<Vec<u8>>>,
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 2;
         let mut block = Vec::with_capacity(64 + req.path.len());
@@ -799,7 +830,10 @@ impl State {
         self.streams.insert(
             id,
             StreamState {
-                body: Piece::Owned(body.to_vec()),
+                body: match whole {
+                    Some(whole) => Upload::Whole(whole.clone()),
+                    None => Upload::Piece(Piece::Owned(body.to_vec())),
+                },
                 sent: 0,
                 source,
                 pulled: false,
@@ -900,7 +934,7 @@ impl State {
             progress = true;
             match next {
                 Next::Piece(piece) => {
-                    s.body = piece;
+                    s.body = Upload::Piece(piece);
                     s.sent = 0;
                     self.enqueue(id);
                 }
@@ -1010,7 +1044,7 @@ impl State {
             }
         }
         s.reset = true;
-        s.body = Piece::default();
+        s.body = Upload::default();
         if s.pulled {
             // Dropped, which tells its sender. One nothing was taken from
             // stays until the stream is given up, to be sent again.
@@ -1031,6 +1065,13 @@ impl State {
     fn fill(&mut self) {
         if self.dead.is_some() {
             return;
+        }
+        if let Some(s) = self.sending.front().and_then(|id| self.streams.get(id)) {
+            // A large body fills the buffer: grown a frame at a time, it
+            // would be copied over and over.
+            let left = (s.body.len() - s.sent).min(OUT_HIGH);
+            let window = s.send_window.min(self.send_window).max(0) as usize;
+            self.out.reserve(left.min(window) + 8 * frame::HEAD_LEN);
         }
         while self.out.len() < OUT_HIGH && self.send_window > 0 {
             let Some(id) = self.sending.pop_front() else {
@@ -1060,13 +1101,13 @@ impl State {
             s.send_window -= n as i64;
             self.send_window -= n as i64;
             if end {
-                s.body = Piece::default();
+                s.body = Upload::default();
                 s.sent = 0;
                 s.request_done = true;
                 s.queued = false;
             } else if n == left {
                 // The piece is out: the next one comes from the source.
-                s.body = Piece::default();
+                s.body = Upload::default();
                 s.sent = 0;
                 s.queued = false;
                 if !s.waiting {
@@ -1090,6 +1131,34 @@ impl State {
     }
 
     // ------------------------------------------------------------- input
+
+    /// Handles what `chunk` brings after `input`, and leaves in `input`
+    /// what waits for more. Only a frame that came in two is joined there:
+    /// the others are read where they are.
+    fn take_in(&mut self, input: &mut Vec<u8>, mut chunk: &[u8]) {
+        loop {
+            let joined = !input.is_empty();
+            while joined && !chunk.is_empty() {
+                let n = frame::missing(input, MAX_FRAME).min(chunk.len());
+                if n == 0 {
+                    break;
+                }
+                let (more, rest) = chunk.split_at(n);
+                input.extend_from_slice(more);
+                chunk = rest;
+            }
+            let used = self.receive(if joined { input } else { chunk });
+            if !joined {
+                input.extend_from_slice(&chunk[used..]);
+                return;
+            }
+            input.drain(..used);
+            if !input.is_empty() || chunk.is_empty() {
+                input.extend_from_slice(chunk);
+                return;
+            }
+        }
+    }
 
     /// Handles every complete frame at the start of `input`; returns how
     /// many bytes that was.
@@ -1317,7 +1386,7 @@ impl State {
         if !s.request_done {
             // The server answered before the whole request was sent: stop
             // sending it (RFC 9113, section 8.1).
-            s.body = Piece::default();
+            s.body = Upload::default();
             s.source = None;
             s.request_done = true;
             s.reset = true;
@@ -1547,7 +1616,7 @@ impl State {
         s.reset = true;
         if s.ended && code == Reason::NoError as u32 {
             // The response is whole; the server only stops the request.
-            s.body = Piece::default();
+            s.body = Upload::default();
             s.request_done = true;
             if s.queued {
                 s.queued = false;
@@ -1857,6 +1926,7 @@ enum Wake<R, W> {
 /// it, and closes the connection when it is over or idle.
 async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
     let mut input: Vec<u8> = Vec::new();
+    let mut got = None;
     let mut recv = pin!(Some(socket.recv()));
     let mut write = pin!(None);
     let mut write_stall: Option<Stall> = None;
@@ -1871,9 +1941,9 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
     loop {
         let (out, over, reading, idle_since, more_streams) = {
             let mut st = inner.state.borrow_mut();
-            if !input.is_empty() && st.reading() {
-                let used = st.receive(&input);
-                input.drain(..used);
+            if got.is_some() || (!input.is_empty() && st.reading()) {
+                st.take_in(&mut input, got.as_deref().unwrap_or_default());
+                got = None;
             }
             st.fill();
             if st.dead.is_none() && st.streams.is_empty() {
@@ -1949,9 +2019,10 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             Wake::Wrote((Ok(()), mut buf)) => {
                 write.set(None);
                 write_stall = None;
-                if buf.capacity() <= KEEP_OUT {
+                let mut st = inner.state.borrow_mut();
+                if buf.capacity() <= KEEP_OUT || !st.sending.is_empty() {
                     buf.clear();
-                    inner.state.borrow_mut().spare = buf;
+                    st.spare = buf;
                 }
             }
             Wake::Wrote((Err(e), _)) => {
@@ -1963,8 +2034,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
                 break;
             }
             Wake::Read(Ok(chunk)) if !chunk.is_empty() => {
-                input.extend_from_slice(&chunk);
-                drop(chunk);
+                got = Some(chunk);
                 recv.set(Some(socket.recv()));
             }
             Wake::Read(Ok(_)) => {
@@ -2313,6 +2383,7 @@ pub(crate) mod fuzzing {
                     head_request: method == "HEAD",
                 },
                 None,
+                (body.len() >= 1000).then(|| Rc::new(body.clone())).as_ref(),
             )
         });
         bodies.insert(id, body.len());
@@ -2541,14 +2612,14 @@ pub(crate) mod fuzzing {
                 b => 1 + b as usize * 97,
             };
             let end = (at + step).min(input.len());
-            pending.extend_from_slice(&input[at..end]);
+            let waiting = pending.len() + (end - at);
+            st.take_in(&mut pending, &input[at..end]);
             at = end;
-            let mut used = 0;
-            if st.reading() {
-                used = st.receive(&pending);
-                assert!(used <= pending.len());
-                pending.drain(..used);
-            }
+            let used = waiting - pending.len();
+            assert!(
+                !st.reading() || pending.is_empty() || frame::missing(&pending, MAX_FRAME) > 0,
+                "a whole frame was left unread"
+            );
             check_state(&st);
             // The requests' owners act, in a deterministic order.
             let mut ids: Vec<u32> = st.streams.keys().copied().collect();

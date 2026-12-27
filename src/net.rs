@@ -801,6 +801,10 @@ pub(crate) struct StreamSocket {
     /// the data there is (io_uring).
     /// 0, or 1 plus the number of small messages received in a row since.
     bulk: Cell<u8>,
+    /// The last receive of `recv_into` brought [`RECV_AT_ONCE_MIN`] bytes or
+    /// more, and none is out: the next asks the socket at once.
+    #[cfg(target_os = "linux")]
+    flowing: Cell<bool>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -825,6 +829,16 @@ pub(crate) struct StreamSocket {
 /// from one buffer lose 4 to 7% sent at once, and on a real network
 /// interface they go out without a copy, which only the driver can do.
 const SEND_AT_ONCE_MIN: usize = 64 * 1024;
+
+/// After a receive of `recv_into` this large, the next one on io_uring asks
+/// the socket at once: a client sending a large body has usually sent more
+/// by then, and taken in the same turn, the pieces of one body stay in the
+/// CPU's cache, where one piece of each connection per turn pushes the
+/// others' out. Request bodies of 200 and 900 KB over HTTP/1.1: about 30%
+/// more a second on one core. A smaller receive says the socket is about
+/// empty, and asking again would be a system call for nothing.
+#[cfg(target_os = "linux")]
+const RECV_AT_ONCE_MIN: usize = 32 * 1024;
 
 /// Counts a send that waits in the driver, so that [`StreamSocket::send_now`]
 /// never sends ahead of it. Dropped before the send's result (a cancelled
@@ -889,6 +903,8 @@ impl StreamSocket {
             check_end: Cell::new(false),
             stops_short: Cell::new(false),
             bulk: Cell::new(0),
+            #[cfg(target_os = "linux")]
+            flowing: Cell::new(false),
             _not_send: PhantomData,
         }
     }
@@ -1141,29 +1157,13 @@ impl StreamSocket {
     #[cfg(target_os = "linux")]
     pub(crate) fn recv_now(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
         let fd = self.sock.as_raw_fd();
-        let free = buf.spare_capacity_mut();
-        let room = free.len();
-        let res = loop {
-            // SAFETY: `free` is writable for its length, and `fd` is this
-            // stream's open socket.
-            let n = unsafe { libc::recv(fd, free.as_mut_ptr().cast(), room, libc::MSG_DONTWAIT) };
-            if n >= 0 {
-                break Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(crate::sys::errno::EINTR) {
-                break Err(err);
-            }
-        };
+        let room = buf.capacity() - buf.len();
+        let res = self.recv_dontwait(buf);
         // Nothing, or less than asked for: the socket is empty, which the
         // epoll driver remembers so that `readable` need not ask. Not at
         // the end of the stream (`Ok(0)`), which no event follows.
         let short = match &res {
-            Ok(n) => {
-                // SAFETY: the kernel wrote `n` bytes into the free capacity.
-                unsafe { buf.set_len(buf.len() + *n) };
-                *n != 0 && *n < room
-            }
+            Ok(n) => *n != 0 && *n < room,
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
         };
         if short && !self.unix.get() && !self.stops_short.get() {
@@ -1174,6 +1174,29 @@ impl StreamSocket {
             });
         }
         res
+    }
+
+    /// `recv(2)` that does not wait, into the free capacity of `buf`, whose
+    /// length grows by the count returned.
+    #[cfg(target_os = "linux")]
+    fn recv_dontwait(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let fd = self.sock.as_raw_fd();
+        let free = buf.spare_capacity_mut();
+        let room = free.len();
+        loop {
+            // SAFETY: `free` is writable for its length, and `fd` is this
+            // stream's open socket.
+            let n = unsafe { libc::recv(fd, free.as_mut_ptr().cast(), room, libc::MSG_DONTWAIT) };
+            if n >= 0 {
+                // SAFETY: the kernel wrote `n` bytes into the free capacity.
+                unsafe { buf.set_len(buf.len() + n as usize) };
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(crate::sys::errno::EINTR) {
+                return Err(err);
+            }
+        }
     }
 
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<io::Result<RecvBuf>> {
@@ -1300,6 +1323,14 @@ impl StreamSocket {
         }
         let start = buf.len();
         let len = (buf.capacity() - start).min(u32::MAX as usize) as u32;
+        // Clear while an operation is out: one that is dropped before its
+        // result may still take bytes, which nothing must overtake.
+        #[cfg(target_os = "linux")]
+        if self.flowing.take() {
+            if let Some(res) = self.recv_large_now(&mut buf) {
+                return (res, buf);
+            }
+        }
         let io = Io::Recv {
             fd: self.sock.as_raw_fd(),
             // SAFETY: `start` is within the allocation (at most its capacity).
@@ -1315,7 +1346,45 @@ impl StreamSocket {
         }
         // SAFETY: the kernel wrote `res` bytes after the first `start`.
         unsafe { buf.set_len(start + res as usize) };
+        #[cfg(target_os = "linux")]
+        self.flowing.set(res as usize >= RECV_AT_ONCE_MIN);
         (Ok(res as usize), buf)
+    }
+
+    /// For [`recv_into`](Self::recv_into) after a large receive: takes what
+    /// the socket holds with a system call of its own on io_uring, where an
+    /// operation would bring it in the worker's next turn, after the other
+    /// connections' bodies went through the CPU's cache (see
+    /// [`RECV_AT_ONCE_MIN`]). `None` when the driver must take it: another
+    /// driver (epoll already receives within the operation's first poll), an
+    /// empty socket, the end of the stream, or the budget spent. Not used
+    /// while recording or replaying, which know receives as operations.
+    #[cfg(target_os = "linux")]
+    fn recv_large_now(&self, buf: &mut Vec<u8>) -> Option<io::Result<usize>> {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return None;
+        }
+        let uring = runtime::with_worker(
+            |w| matches!(w.driver.try_borrow(), Ok(d) if d.kind() == crate::DriverKind::IoUring),
+        );
+        if !uring || !crate::driver::spend_budget() {
+            return None;
+        }
+        match self.recv_dontwait(buf) {
+            Ok(0) => None,
+            Ok(n) => {
+                self.flowing.set(n >= RECV_AT_ONCE_MIN);
+                Some(Ok(n))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // The operation takes its own unit.
+                crate::driver::give_back_budget();
+                None
+            }
+            // Told once: the operation would find the end of the stream.
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// For [`recv_into`](Self::recv_into): what the pooled receive holds, in

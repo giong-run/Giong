@@ -53,6 +53,8 @@ use crate::buf::{BufPool, RecvBuf};
 use crate::error::Code;
 use crate::sys::{MsgHdr, PathChar, RawFile, RawSock, SockAddr, SockLen};
 
+#[cfg(target_os = "linux")]
+pub(crate) use budget::give_back_budget;
 #[cfg(feature = "unstable-record")]
 pub(crate) use budget::{budget_left, set_budget_left};
 pub(crate) use budget::{refill_budget, spend_budget, spend_or_yield, yield_to_others};
