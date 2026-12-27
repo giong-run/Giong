@@ -364,8 +364,12 @@ impl Own {
                 sorted.wait = sorted.wait.max(Some(wait));
             }
             if row == Count::Enough {
-                let also =
-                    |what| self.row_of(what, &name) > Count::Short || self.has_one(what, &name);
+                // For a directory, what one of its files was written at besides.
+                let files = || self.written.keys().filter(|p| p.parent() == Some(&*name));
+                let also = |what| {
+                    let one = |name: &Path| self.has_one(what, name);
+                    self.row_of(what, &name) > Count::Short || one(&name) || files().any(|p| one(p))
+                };
                 let (first, last) = (also(What::First), also(What::End));
                 for (also, own) in [(first, &mut self.first), (last, &mut self.last)] {
                     own.extend([&name, path].into_iter().filter(|_| also).cloned());
@@ -876,8 +880,8 @@ mod tests {
     }
 
     /// A log with a new name for each start, and with two more lines in it
-    /// that come later, each a change to start again for. The directory is
-    /// known for the first line by then.
+    /// that come later, each a change to start again for: known with the first
+    /// line, as one log for all the starts is.
     #[test]
     fn a_new_log_with_more_lines_as_the_build_serves_is_known_too() {
         let (mut row, mut since) = (Row::default(), 0);
@@ -893,7 +897,7 @@ mod tests {
                 _ => start + 1,
             };
         }
-        assert!((5..15).contains(&since), "{since}");
+        assert_eq!(since, 4);
     }
 
     /// A log that each start writes to, and each build as it ends: known for
@@ -915,6 +919,32 @@ mod tests {
                 row.end(from + 1.0, from + 1.2, Some(from + 1.2));
             }
         }
+    }
+
+    /// The same with a new log for each start: the directory is known for the
+    /// starts, and what each of its files was written at besides counts for it.
+    #[test]
+    fn a_new_log_for_each_start_is_known_for_its_last_line_too() {
+        let mut row = Row::default();
+        for start in 0..12 {
+            let from = f64::from(start) * 10.0;
+            let [old, new] = [start - 1, start].map(|n| format!("logs/{n}.log"));
+            row.start(from, from + 1.0);
+            let told = row.told(&[(&new, &[from + 0.5], Some("logs"))]);
+            assert_eq!(told.0.is_empty(), start >= 4, "start {start}");
+            if start > 0 {
+                row.own.answered = (start > 4).then(|| at(from + 1.05));
+                row.end(from + 1.0, from + 1.1, None);
+                let told = row.told(&[(&old, &[from + 1.1], None)]);
+                // The one before the start that made the directory known is
+                // not known itself.
+                assert_eq!(told.0.is_empty(), start > 4, "end {start}");
+                row.end(from + 1.0, from + 1.2, Some(from + 1.2));
+            }
+        }
+        // Somebody who saves another file there then is still heard.
+        let told = row.told(&[("logs/README", &[111.15], None)]);
+        assert_eq!(told, built(&["logs/README"]));
     }
 
     /// The same for one that the service writes to as it starts and once more
