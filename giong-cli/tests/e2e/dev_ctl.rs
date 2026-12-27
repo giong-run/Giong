@@ -1556,6 +1556,67 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
 }
 
+/// A giong dev that wants to know whether a port is free listens there for a
+/// moment, and so may any program. An answer that is gone again is no sign of
+/// the service, nor that the port is taken: the service counts as started
+/// once it binds, no sooner and no later.
+#[test]
+fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
+    if !has_command("dev")
+        || !toolchain("a_port_that_answers_for_a_moment_is_neither_taken_nor_served")
+    {
+        return;
+    }
+    let dir = project("devctl-answers-once");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    let waits = r#"
+    std::fs::write("target/up", "").unwrap();
+    while !std::path::Path::new("target/bind").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let l = "#;
+    let service = service_by_listen().replacen("\n    let l = ", waits, 1);
+    assert!(service.contains("target/bind"));
+    dir.write("src/main.rs", &service);
+    known_address(&dir, port);
+    // Gone as soon as giong dev has found it: no sleep that may last.
+    let answers_once = || {
+        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        moment.set_nonblocking(true).unwrap();
+        let since = Instant::now();
+        while moment.accept().is_err() {
+            assert!(since.elapsed().as_secs() < 200, "nobody looks");
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|s| {
+        let start = dev(&dir, &["--background", "--ready-timeout", "240"], port)
+            .env("GIONG_HOME", dir.join("target/home"));
+        let start = s.spawn(move || start.run());
+        // The look at the port before the service starts, while it is built.
+        let state = dir.join(".giong/dev.json");
+        wait_for("the build", Duration::from_secs(200), || {
+            std::fs::read_to_string(&state).is_ok_and(|s| s.contains("building"))
+        });
+        answers_once();
+        // Those after it, until the service binds.
+        wait_for("the service to start", Duration::from_secs(200), || {
+            dir.join("target/up").exists()
+        });
+        answers_once();
+        // Long enough for a start that took it for its service.
+        std::thread::sleep(Duration::from_secs(2));
+        let told = start.is_finished();
+        dir.write("target/bind", "");
+        let out = start.join().unwrap();
+        assert!(!told, "nothing listens yet: {}", out.dump());
+        out.expect_code(0);
+        assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+    });
+    assert!(answers(port));
+}
+
 /// A worktree's runner that was killed left its service behind: the next one
 /// waits for the port that service had, not for the one the files name, which
 /// the main checkout goes on holding.
