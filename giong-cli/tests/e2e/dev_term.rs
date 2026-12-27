@@ -251,9 +251,21 @@ impl Terminal {
 }
 
 impl Drop for Terminal {
+    /// `giong dev` ends its service when it is told to end. A service whose
+    /// `giong dev` was killed goes on, and nobody would end it.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let start = Instant::now();
+        if let Ok(None) = self.child.try_wait() {
+            let _ = Command::new("kill")
+                .arg(self.child.id().to_string())
+                .status();
+        }
+        while let Ok(None) = self.child.try_wait() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = self.child.kill();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
