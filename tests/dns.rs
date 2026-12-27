@@ -7,8 +7,9 @@ use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as S
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use giong::budget::{Budget, Limits};
 use giong::error::{code, Code};
-use giong::net::{lookup_host, Resolver, ResolverConfig, TcpListener, TcpStream};
+use giong::net::{lookup_host, Resolver, ResolverConfig, TcpListener, TcpStream, UnixStream};
 
 mod common;
 
@@ -1020,4 +1021,34 @@ fn lookup_and_connect_futures_stay_small() {
         "{}",
         std::mem::size_of_val(&host)
     );
+}
+
+/// The lookups that wait for the first one of their name do not wait for its
+/// budget: with that one's I/O slots taken, it could not connect to ask over
+/// TCP, and they failed when it gave up.
+#[test]
+fn a_shared_lookup_is_outside_the_budget_of_the_task_that_asked_first() {
+    let dns = FakeDns::start(vec![(
+        ("tenants.test", A),
+        Reply::Truncated(vec![a("tenants.test", [192, 0, 2, 9], 300)]),
+    )]);
+    giong::block_on(async {
+        let r = dns.resolver("");
+        let tenant = Budget::new("tenant", Limits::new().io(1));
+        // Its only I/O slot goes to a write that nobody reads.
+        let (stream, _unread) = UnixStream::pair().unwrap();
+        let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+        let stuck = stuck.await;
+        while tenant.stats().io.used == 0 {
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        let asks = |r: Resolver| async move { r.lookup_ip("tenants.test").await };
+        let first = tenant.spawn(asks(r.clone())).await;
+        let second = giong::spawn(asks(r));
+        assert_eq!(second.await.unwrap().unwrap(), ips(&["192.0.2.9"]));
+        assert_eq!(first.await.unwrap().unwrap(), ips(&["192.0.2.9"]));
+        // A and AAAA over UDP, and A again over TCP.
+        assert_eq!(dns.count("tenants.test"), 3);
+        stuck.abort();
+    });
 }

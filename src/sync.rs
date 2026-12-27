@@ -62,6 +62,7 @@ pub mod mpsc {
     use std::task::{Poll, Waker};
 
     use super::shim::{AtomicUsize, Mutex, MutexGuard, Ordering};
+    use crate::executor::store_waker;
     pub(super) use armed::Armed;
 
     struct State<T> {
@@ -177,10 +178,7 @@ pub mod mpsc {
         stored: &mut armed::Copied,
         waker: &Waker,
     ) -> Option<Waker> {
-        let old = match slot {
-            Some(w) if w.will_wake(waker) => None,
-            _ => slot.replace(waker.clone()),
-        };
+        let old = store_waker(slot, waker);
         if let Some(w) = slot {
             stored.note(w);
         }
@@ -299,7 +297,7 @@ pub mod mpsc {
             };
             // Woken outside the lock.
             if let Some(waker) = waker {
-                waker.wake();
+                crate::executor::wake(waker);
             }
             Ok(())
         }
@@ -326,7 +324,7 @@ pub mod mpsc {
                 }
             };
             if let Some(waker) = waker {
-                waker.wake();
+                crate::executor::wake(waker);
             }
         }
     }

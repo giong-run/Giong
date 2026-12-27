@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
+use giong::budget::{Budget, Limits};
+use giong::net::UnixStream;
 use giong::time::{sleep, timeout, Instant};
 use giong_mysql::{ErrorKind, Pool};
 
@@ -1150,4 +1152,36 @@ async fn futures_join<A: std::future::Future, B: std::future::Future>(
     })
     .await;
     (ra.unwrap(), rb.unwrap())
+}
+
+/// The connection that one task's statement opened is the pool's: the budget
+/// of that task pays for none of it, and holds up nobody when it is used up.
+#[test]
+fn a_connection_is_outside_the_budget_of_the_task_that_opened_it() {
+    run(|s| async move {
+        let pool = Pool::new(s.local(), 1);
+        let tenant = Budget::new("tenant", Limits::new().tasks(1).io(1));
+        let opens = pool.clone();
+        let first = tenant.spawn(async move { opens.query("SELECT 1", &[]).await });
+        timeout(Duration::from_secs(20), first.await)
+            .await
+            .expect("reading holds the only I/O slot, and writing waits for it")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
+
+        // The tenant's only I/O slot goes to a write that nobody reads.
+        let (stream, _unread) = UnixStream::pair().unwrap();
+        let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+        let stuck = stuck.await;
+        while tenant.stats().io.used == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let other = pool.query("SELECT 1", &[]);
+        timeout(Duration::from_secs(20), other)
+            .await
+            .expect("the connection waits for the tenant's I/O slot")
+            .unwrap();
+        stuck.abort();
+    });
 }

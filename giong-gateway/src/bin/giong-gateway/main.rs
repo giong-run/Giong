@@ -18,6 +18,7 @@
 
 mod serve;
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -149,9 +150,17 @@ fn gateway_command(args: &[String]) -> Result<Result<(), String>, Usage> {
         Ok(g) => g,
         Err(e) => return Ok(Err(e.to_string())),
     };
-    eprintln!("giong-gateway: serving {config} on http://{addr}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "giong-gateway: serving {config} on http://{addr}"
+    );
     for m in gateway.status().models() {
-        eprintln!("  model {:?}: {} engine(s)", m.name(), m.backends().len());
+        let _ = writeln!(
+            std::io::stderr(),
+            "  model {:?}: {} engine(s)",
+            m.name(),
+            m.backends().len()
+        );
     }
     Ok(run(gateway, addr))
 }
@@ -195,11 +204,15 @@ fn serve_command(args: &[String]) -> Result<Result<(), String>, Usage> {
         Err(e) => return Ok(Err(e.to_string())),
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "giong-gateway: serving {:?} with {} on http://{addr}\n  \
          OpenAI: POST /v1/chat/completions, Anthropic: POST /v1/messages, model {:?}\n  \
          {} starts on the first request; its output follows.",
-        plan.name, plan.engine_label, plan.name, plan.program
+        plan.name,
+        plan.engine_label,
+        plan.name,
+        plan.program
     );
     Ok(run(gateway, addr))
 }

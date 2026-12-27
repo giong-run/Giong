@@ -2,7 +2,8 @@
 //! Signals as streams. In a test binary of their own: handlers are
 //! process-wide.
 
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use giong::error::{self, Code};
 use giong::signal::{self, SignalKind};
@@ -45,6 +46,48 @@ fn deliveries_while_nobody_waits_are_kept_and_coalesce() {
         sleep(Duration::from_millis(50)).await;
         timeout(Duration::from_secs(5), s.recv()).await.unwrap();
         assert!(timeout(Duration::from_millis(50), s.recv()).await.is_err());
+    });
+}
+
+/// The thread that hands out the signals calls the waker of whoever waits for
+/// one. A waker of the application that panicked there ended it, and no signal
+/// woke anybody after that.
+#[test]
+fn a_waker_that_panics_does_not_end_the_signals() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    giong::block_on(async {
+        let mut first = signal::listen(SignalKind::PIPE).unwrap();
+        let mut second = signal::listen(SignalKind::PIPE).unwrap();
+        let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+        let mut recv = Box::pin(first.recv());
+        let polled = recv
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        for _ in 0..2 {
+            let waits = giong::spawn(async move {
+                timeout(Duration::from_secs(20), second.recv())
+                    .await
+                    .unwrap();
+                second
+            });
+            sleep(Duration::from_millis(10)).await;
+            raise(libc::SIGPIPE);
+            let start = Instant::now();
+            second = waits.await.unwrap();
+            // A look at the end of the timeout finds a signal nobody told of.
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "nobody was woken"
+            );
+        }
+        // The one it was to tell of is there.
+        recv.await;
     });
 }
 

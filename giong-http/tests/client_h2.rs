@@ -9,10 +9,11 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use giong::net::{TcpListener, TcpStream};
-use giong::time::sleep;
+use giong::budget::{Budget, Limits};
+use giong::net::{TcpListener, TcpStream, UnixStream};
+use giong::time::{sleep, timeout};
 use giong_http::client::{Client, ErrorKind};
-use giong_http::{Request, Response, Server, Version};
+use giong_http::{Body, Request, Response, Server, Version};
 use giong_tls::{ktls_stats, Certificates, Ktls, TlsAcceptor, TlsConnector};
 
 use refused::refused_addr;
@@ -2087,5 +2088,111 @@ fn a_goaway_read_with_the_acknowledgement_is_not_an_answer() {
             client.get(&base).send().await.unwrap().text().unwrap(),
             "ok"
         );
+    });
+}
+
+/// The requests of every task go over a connection, whoever opened it: the
+/// budget of that task pays for none of it, and holds up nobody when it is
+/// used up.
+#[test]
+fn a_connection_is_outside_the_budget_of_the_request_that_opened_it() {
+    giong::block_on(async {
+        let url = serve(Server::new(), |_| async { Response::text("hello") });
+        let client = h2c();
+        let tenant = Budget::new("tenant", Limits::new().tasks(1).io(1));
+        let (opens, to) = (client.clone(), url.clone());
+        let first = tenant.spawn(async move { opens.get(&to).send().await });
+        giong::time::timeout(Duration::from_secs(20), first.await)
+            .await
+            .expect("reading holds the only I/O slot, and writing waits for it")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
+
+        // The tenant's only I/O slot goes to a write that nobody reads.
+        let (stream, _unread) = UnixStream::pair().unwrap();
+        let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+        let stuck = stuck.await;
+        while tenant.stats().io.used == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let other = client.get(&url).timeout(Duration::from_secs(20)).send();
+        let response = other.await.expect("sent while the tenant's I/O waits");
+        assert_eq!(response.text().unwrap(), "hello");
+        stuck.abort();
+    });
+}
+
+/// A waker of the application that panics.
+struct Panics;
+impl std::task::Wake for Panics {
+    fn wake(self: std::sync::Arc<Self>) {
+        panic!("this waker panics");
+    }
+}
+
+/// Everybody's requests share a connection, and its task wakes whoever waits
+/// for an answer. A waker that an application wrote may panic: that ended the
+/// task, and every other request waited until it timed out, on the server's
+/// side as on the client's.
+#[test]
+fn a_waker_that_panics_costs_no_other_request() {
+    giong::block_on(async {
+        let (tx, rx) = giong::sync::oneshot::channel::<()>();
+        let held = Rc::new(RefCell::new(Some(rx)));
+        let url = serve(Server::new(), move |req: Request| {
+            let held = held.clone();
+            async move {
+                match req.path() {
+                    // Answered once the test says so.
+                    "/held" => {
+                        let held = held.borrow_mut().take().unwrap();
+                        let _ = held.await;
+                        Response::text("late")
+                    }
+                    // A sender that waits for room, with such a waker, and
+                    // the connection makes room.
+                    "/sends" => {
+                        let (tx, body) = Body::channel();
+                        giong::spawn(async move {
+                            let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+                            let mut cx = std::task::Context::from_waker(&waker);
+                            tx.send("one ").await.unwrap();
+                            let mut two = Box::pin(tx.send("two"));
+                            assert!(two.as_mut().poll(&mut cx).is_pending());
+                            // It is asked again all the same, later.
+                            sleep(Duration::from_millis(50)).await;
+                            two.await.unwrap();
+                        });
+                        Response::new(200).body(body)
+                    }
+                    _ => Response::text("hello"),
+                }
+            }
+        });
+        let client = h2c();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+        let limit = Duration::from_secs(20);
+
+        let waker = std::task::Waker::from(std::sync::Arc::new(Panics));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut broken = Box::pin(client.get(&url).timeout(limit * 3).send());
+        assert!(broken.as_mut().poll(&mut cx).is_pending());
+        let held = client.get(&format!("{url}/held")).timeout(limit * 3);
+        let held = giong::spawn(async move { held.send().await.map(|r| r.status()) });
+        // Answered after the first, on the same connection.
+        let next = timeout(limit, client.get(&url).send()).await;
+        assert_eq!(next.expect("nobody reads any more").unwrap().status(), 200);
+        tx.send(()).unwrap();
+        let held = timeout(limit, held).await.expect("nobody reads any more");
+        assert_eq!(held.unwrap().unwrap(), 200);
+        // What it was to tell of is there.
+        assert_eq!(broken.await.unwrap().status(), 200);
+
+        let sends = client.get(&format!("{url}/sends")).timeout(limit);
+        let sends = sends.send().await.unwrap();
+        assert_eq!(sends.text().unwrap(), "one two");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+        assert_eq!(client.connections(&url), (1, 1));
     });
 }

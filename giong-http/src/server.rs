@@ -1,5 +1,6 @@
 //! The accept loop and the per-connection state machine.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::{Entry, HashMap};
@@ -69,13 +70,21 @@ const IDLE_BLANK_LINES: usize = 2;
 /// Runs `f`; a panic comes back as `Err` instead of unwinding into the
 /// connection. The panic hook has reported it by then.
 pub(crate) fn catching<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(drop_quietly)
+    catch_unwind(AssertUnwindSafe(f)).map_err(drop_payload)
 }
 
 /// Drops `value`, and swallows a panic of its destructor: a handler's
 /// future that panicked once may panic again while it is dropped.
 pub(crate) fn drop_quietly<T>(value: T) {
-    let _ = catch_unwind(AssertUnwindSafe(move || drop(value)));
+    let _ = catching(move || drop(value));
+}
+
+/// Drops what a panic carried. It is the application's as well, and may panic
+/// when it is dropped; what that one carries is leaked.
+#[cold]
+#[inline(never)]
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    mem::forget(catch_unwind(AssertUnwindSafe(move || drop(payload))));
 }
 
 /// A handler's future whose panic becomes `Err`. A handler that panics
@@ -913,7 +922,11 @@ impl Server {
     ///   by default): only parked connections move;
     /// - the old process stopped (`SIGTERM`) once the new one has started;
     /// - `path` in a directory only the service's user can write, such as
-    ///   systemd's `$RUNTIME_DIRECTORY`.
+    ///   systemd's `$RUNTIME_DIRECTORY`;
+    /// - a `path` for each server of the process, where it has several (a
+    ///   public one and an internal one, HTTP beside HTTPS): those that share
+    ///   one share the connections that come in by it, so each would answer
+    ///   clients of the other.
     ///
     /// HTTP/2, kernel TLS and TLS 1.2 connections close as at any shutdown.
     /// A connection handed over cannot change its TLS keys later: a
@@ -2217,7 +2230,9 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
     let listener = match crate::handoff::listener(path) {
         Ok(listener) => listener,
         Err(e) => {
-            eprintln!(
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
                 "giong-http: cannot take connections over at {}: {e}",
                 path.display()
             );
@@ -2235,20 +2250,24 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
             Err(e) => crate::handoff::note_failure(&e),
         }
     };
-    // This loop's share of what any loop of the process receives.
+    // This loop's share of what any loop of the process receives. Whichever
+    // loop deals it out, its connections are this one's, in its budget.
     let take_up = {
         let (weak, parking) = (weak.clone(), parking.clone());
+        let budget = giong::budget::current();
         move |share: &crate::handoff::Share| {
-            let Some(slots) = weak.upgrade() else {
-                return;
-            };
-            // The slot first: a connection taken out of the share runs.
-            while let Some(slot) = slots.try_take() {
-                let Some(conn) = share.next() else {
+            giong::budget::within(budget.as_ref(), || {
+                let Some(slots) = weak.upgrade() else {
                     return;
                 };
-                attach(conn, slot, &parking);
-            }
+                // The slot first: a connection taken out of the share runs.
+                while let Some(slot) = slots.try_take() {
+                    let Some(conn) = share.next() else {
+                        return;
+                    };
+                    attach(conn, slot, &parking);
+                }
+            })
         }
     };
     let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
@@ -2272,7 +2291,11 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                 };
                 if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
                     crate::handoff::note_failure(&e);
-                    eprintln!("giong-http: a hand-over from an older process failed: {e}");
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "giong-http: a hand-over from an older process failed: {e}"
+                    );
                 }
             }));
         }
@@ -2347,7 +2370,7 @@ impl SlotWaiters {
             // Not under the borrow.
             let waker = self.0.borrow_mut().pop();
             if let Some(waker) = waker {
-                waker.wake();
+                crate::wake(waker);
             }
         }
     }
@@ -3016,7 +3039,9 @@ fn note_refused_connection(reserve: u64) {
             return;
         }
         refused.set((0, Some(now)));
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1121 refused {} connection(s) on this worker: less than {} MiB \
              of memory is left to the process, its min_free_memory; see docs/errors/E1121.md",
             count + 1,
@@ -3040,7 +3065,9 @@ fn note_refused_address(max: u32, ip: Option<IpAddr>) {
         let from = ip
             .map(|ip| format!(", the last from {ip}"))
             .unwrap_or_default();
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1124 refused {} connection(s) on this worker from addresses that \
              had {max} open, its max_connections_per_ip{from}; see docs/errors/E1124.md",
             count + 1,
@@ -3079,7 +3106,9 @@ fn note_out_of_files(e: &io::Error) {
         let limits = open_files_limits()
             .map(|(soft, hard)| format!(" (open files: {soft}, hard limit {hard})"))
             .unwrap_or_default();
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1123 could not accept {} connection(s) on this worker: {e}{limits}; \
              new clients wait in the listen queue until a connection closes. Raise the hard \
              limit on open files (docker run --ulimit nofile=, LimitNOFILE= in systemd) or \

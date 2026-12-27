@@ -1192,11 +1192,14 @@ fn a_panic_outside_a_workflows_steps_is_told() {
             Some(&self.0)
         }
     }
-    struct Bomb(Switch);
+    /// Goes off where it is dropped, unless its switch was taken out.
+    struct Bomb(Option<Switch>);
     impl Drop for Bomb {
         fn drop(&mut self) {
-            self.0.on();
-            assert!(std::thread::panicking(), "in a destructor");
+            if let Some(went_off) = self.0.take() {
+                went_off.on();
+                assert!(std::thread::panicking(), "in a destructor");
+            }
         }
     }
     let went_off = Switch::default();
@@ -1210,13 +1213,13 @@ fn a_panic_outside_a_workflows_steps_is_told() {
             .workflow("drops", async move |run: &mut FaultyRun, _: ()| {
                 // Dropped with the code, which cannot go on the first time:
                 // its start is not recorded.
-                let bomb = Bomb(dropped.clone());
+                let mut bomb = Bomb(Some(dropped.clone()));
                 let v = run.step("a", async |_| Ok(1u32)).await?;
-                std::mem::forget(bomb);
+                bomb.0 = None;
                 Ok(v)
             })
             .workflow("hangs", async move |_: &mut FaultyRun, _: ()| {
-                let _bomb = Bomb(hung.clone());
+                let _bomb = Bomb(Some(hung.clone()));
                 std::future::pending::<Result<(), Failure>>().await
             })
             .open()

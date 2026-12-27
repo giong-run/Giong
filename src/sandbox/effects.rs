@@ -122,11 +122,11 @@ pub(crate) fn install(grant: &Grant, sandbox: &mut Sandbox) -> io::Result<()> {
             )
             .into());
         } else {
-            eprintln!(
+            crate::error::say(format_args!(
                 "giong: the effect manifest's directories get only FileAccess::{baseline:?} \
                  (Sandbox::best_effort): this kernel's Landlock cannot keep FileAccess::{wanted:?} \
                  to them"
-            );
+            ));
         }
     }
     let _ = EFFECTS.set(Effects {
@@ -147,11 +147,11 @@ fn learn(
 ) -> io::Result<()> {
     sandbox.mode = Mode::Audit;
     if EFFECTS.get().is_none() {
-        eprintln!(
+        crate::error::say(format_args!(
             "giong: {LEARN_VAR} is set: this run refuses nothing (the sandbox is in audit mode) \
              and adds each effect it has to {} as a manifest line",
             path.display()
-        );
+        ));
     }
     let _ = EFFECTS.set(Effects {
         grant: grant.clone(),
@@ -298,16 +298,16 @@ pub(crate) fn runtime_ended() {
     if let Some(l) = &e.learn {
         let lines = std::mem::take(&mut l.seen.lock().unwrap_or_else(|e| e.into_inner()).lines);
         if let Err(err) = append(&l.path, &compact(lines)) {
-            eprintln!(
+            crate::error::say(format_args!(
                 "giong: could not add the effects of this run to {} ({LEARN_VAR}): {err}",
                 l.path.display()
-            );
+            ));
         }
         return;
     }
     static SAID: AtomicBool = AtomicBool::new(false);
     if e.widened && !super::is_sealed() && !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        crate::error::say(format_args!(
             "giong: this runtime's effect manifest let the start-up layers allow {:?} file \
              access beyond the sandbox's FileAccess::{:?}, and the process was never sealed: \
              only giong's own check of paths kept that to the manifest's directories, which a \
@@ -317,7 +317,7 @@ pub(crate) fn runtime_ended() {
                 _ => "read and write",
             },
             e.baseline
-        );
+        ));
     }
 }
 

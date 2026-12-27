@@ -332,7 +332,7 @@ impl CopyIn<'_> {
             };
             self.open = Some((start, st.out.len()));
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             data = rest;
         }
@@ -393,7 +393,7 @@ impl CopyIn<'_> {
             if st.broken.is_none() {
                 protocol::copy_done(&mut st.out);
                 if let Some(w) = st.writer.take() {
-                    w.wake();
+                    crate::wake(w);
                 }
             }
         }
@@ -422,7 +422,7 @@ impl Drop for CopyIn<'_> {
             let failed = protocol::copy_fail(&mut st.out, GIVEN_UP);
             debug_assert!(failed.is_ok(), "a constant reason encodes");
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -668,7 +668,7 @@ impl Conn {
     /// Wakes a `CopyIn` waiting for room when the connection fails.
     pub(super) fn wake_copy(&self) {
         if let Some(w) = self.copy_room.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

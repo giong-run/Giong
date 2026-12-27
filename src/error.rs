@@ -1144,6 +1144,14 @@ pub(crate) fn raise(
     Error::new(code, message, fix).into()
 }
 
+/// Writes a line to stderr, if somebody still reads that. `eprintln!` panics
+/// when nobody does (whatever read the pipe has ended), which would take the
+/// worker or the task down that had something to say.
+pub(crate) fn say(line: fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 /// The code of an error giong raised, or `None` for one it passed on (from
 /// the kernel, say) or that came from elsewhere.
 ///

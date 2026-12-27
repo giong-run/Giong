@@ -83,6 +83,7 @@ use crate::sys::socket::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::buf::{is_shared, sharing, IoBuf, IoBufMut, RecvBuf, Sharing};
 use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, RecvKind, ZeroCopyHold};
 use crate::error::{raise, Code};
+use crate::executor::KeptWaker;
 use crate::kbox::KernelBox;
 use crate::op::Op;
 use crate::runtime::{self, Worker};
@@ -490,7 +491,7 @@ impl<'a> Waiting<'a> {
 
     /// Nothing waits on the socket any more with the waker the driver has
     /// for it: the driver gives it back.
-    fn driver_leaves(&self) -> Option<Waker> {
+    fn driver_leaves(&self) -> Option<KeptWaker> {
         runtime::try_with_worker(|w| {
             let (key, uid) = self.slot.key.get()?;
             if uid != w.shared.uid {

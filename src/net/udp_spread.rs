@@ -39,6 +39,7 @@ use std::thread::JoinHandle;
 use crate::sys::socket::Socket;
 
 use super::{INBOX_CONTROL, NAME_LEN, OUT_HEADER, OVERHEAD};
+use crate::executor::wake;
 use crate::runtime::lock;
 use crate::sys::{recv_from_nowait, AcceptEvents, AcceptWake, RawSock, SockAddrStorage, SockLen};
 
@@ -128,6 +129,7 @@ pub(crate) fn bind<T>(
     sock.set_nonblocking(true)?;
     let inbox = Arc::new(Inbox::default());
     lock(&inbox.slot).open = true;
+    let mut waiting = Vec::new();
     {
         let mut state = lock(&group.state);
         if state.dispatcher.is_none() {
@@ -145,15 +147,16 @@ pub(crate) fn bind<T>(
             // to look again to see that the thread took over.
             for inbox in &state.inboxes {
                 let mut slot = lock(&inbox.slot);
-                let waiters = mem::take(&mut slot.waiters);
-                let takeover = mem::take(&mut slot.takeover);
-                drop(slot);
-                waiters.into_iter().chain(takeover).for_each(Waker::wake);
+                waiting.append(&mut slot.waiters);
+                waiting.append(&mut slot.takeover);
             }
         }
         state.inboxes.push(inbox.clone());
     }
     drop(groups);
+    // Without a lock: a waker may be the last to own the first socket, which
+    // takes all three when it goes.
+    waiting.into_iter().for_each(wake);
     let member = Member {
         group,
         inbox,
@@ -275,13 +278,14 @@ impl Takeover<'_> {
     /// the wakers are taken, so a `false` here is followed by a wake-up.
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
         if !self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let old = self.waker.take();
             let mut slot = lock(&self.member.inbox.slot);
-            if let Some(old) = self.waker.take() {
-                forget(&mut slot.takeover, &old);
-            }
+            let other = old.as_ref().map(|old| forget(&mut slot.takeover, old));
             slot.takeover.push(cx.waker().clone());
             drop(slot);
             self.waker = Some(cx.waker().clone());
+            // Without the lock.
+            drop((old, other));
         }
         self.member.dispatching()
     }
@@ -290,16 +294,17 @@ impl Takeover<'_> {
 impl Drop for Takeover<'_> {
     fn drop(&mut self) {
         if let Some(waker) = self.waker.take() {
-            forget(&mut lock(&self.member.inbox.slot).takeover, &waker);
+            let other = forget(&mut lock(&self.member.inbox.slot).takeover, &waker);
+            // Without the lock.
+            drop((waker, other));
         }
     }
 }
 
 /// Takes one entry for `waker` out of `wakers`, if the thread left one.
-fn forget(wakers: &mut Vec<Waker>, waker: &Waker) {
-    if let Some(at) = wakers.iter().position(|w| w.will_wake(waker)) {
-        wakers.swap_remove(at);
-    }
+fn forget(wakers: &mut Vec<Waker>, waker: &Waker) -> Option<Waker> {
+    let at = wakers.iter().position(|w| w.will_wake(waker))?;
+    Some(wakers.swap_remove(at))
 }
 
 impl Group {
@@ -455,7 +460,7 @@ fn deliver(inbox: &Inbox, name: &[u8], control: &[u8], payload: &[u8], truncated
     slot.datagrams.push_back(datagram);
     let waiters = mem::take(&mut slot.waiters);
     drop(slot);
-    waiters.into_iter().for_each(Waker::wake);
+    waiters.into_iter().for_each(wake);
 }
 
 /// One datagram off `sock` without waiting, with its control messages:
@@ -526,14 +531,15 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 impl Drop for Member {
     fn drop(&mut self) {
         let group = &self.group;
-        {
+        // The wakers go last, without a lock.
+        let _own = {
             let mut slot = lock(&self.inbox.slot);
             slot.open = false;
-            slot.waiters.clear();
-            slot.takeover.clear();
             slot.datagrams.clear();
             slot.bytes = 0;
-        }
+            let waiters = mem::take(&mut slot.waiters);
+            (waiters, mem::take(&mut slot.takeover))
+        };
         // The registry first, then the state: the order `bind` takes them.
         let mut groups = lock(&GROUPS);
         let dispatcher = {

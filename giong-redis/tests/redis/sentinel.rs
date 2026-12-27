@@ -631,24 +631,34 @@ fn a_failover_before_the_watch_has_subscribed_is_seen() {
 /// The watch goes from a sentinel that announced a failover to one that has
 /// not heard of it: that one names the old primary, which is still up, and
 /// must not take the pool back there. Whether the sentinels tell the epoch of
-/// their configuration or not; and what that sentinel announces is news, when
-/// it is the only one left to listen to.
+/// their configuration or not, and whether it is one failover behind or knows
+/// of some that the first one had not heard of either; and what that sentinel
+/// announces is news, when it is the only one left to listen to.
 #[test]
 fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
     if !crate::nodes::have_redis() {
         return;
     }
-    for epoch in [Some(1), None] {
+    for (epoch, behind_at) in [(Some(1), Some(1)), (Some(1), Some(5)), (None, None)] {
         giong::block_on(async {
             let setup = Setup::two_primaries().await;
             let (old, new) = (setup.primary, setup.replica);
             let first = scripted_sentinel(old, old, epoch);
-            let behind = scripted_sentinel(old, old, epoch);
+            let behind = scripted_sentinel(old, old, behind_at);
             let sentinels = [first.addr.as_str(), behind.addr.as_str()];
             let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 2);
             // Taken before the failover, and given back after it.
             let held = pool.take().await.unwrap();
             assert_eq!(port_of(&held).await, old);
+            if let (Some(epoch), Some(at)) = (&first.says.epoch, behind_at) {
+                until("the watch asks the first", || {
+                    first.says.asked.load(Ordering::SeqCst) == 1
+                })
+                .await;
+                // The failover it announces is the one after `at`, whatever
+                // the watch knows.
+                epoch.store(at, Ordering::SeqCst);
+            }
             fails_over(&first, old, new).await;
             assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
             assert_eq!(pool.stats().opened, 2);
@@ -663,9 +673,13 @@ fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
             giong::time::sleep(Duration::from_millis(100)).await;
             drop(held);
             for _ in 0..4 {
-                assert_eq!(port_of(&pool.take().await.unwrap()).await, new, "{epoch:?}");
+                assert_eq!(
+                    port_of(&pool.take().await.unwrap()).await,
+                    new,
+                    "{behind_at:?}"
+                );
             }
-            assert_eq!(pool.stats().opened, 2, "{epoch:?}");
+            assert_eq!(pool.stats().opened, 2, "{behind_at:?}");
 
             // A failover it announces is followed.
             first.says.gone.store(true, Ordering::SeqCst);

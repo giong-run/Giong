@@ -149,7 +149,7 @@ impl Drop for Inner {
             st.reaper_waker.take()
         };
         if let Some(w) = reaper {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1082,7 +1082,7 @@ impl Pool {
     fn flush_wakes(&self) {
         let wakers = std::mem::take(&mut self.inner.state.borrow_mut().to_wake);
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -1117,7 +1117,7 @@ impl Pool {
         let idle_timeout = self.inner.idle_timeout;
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
-        giong::spawn(reap(state, idle_timeout, period));
+        giong::budget::outside(|| giong::spawn(reap(state, idle_timeout, period)));
     }
 
     /// Runs `decide` until it hands out a connection (`Ok`), or a new one is
@@ -1181,7 +1181,10 @@ impl Pool {
                 Decision::Connect => {
                     drop(waiting);
                     let _connecting = Connecting(self);
-                    let result = Client::connect(&self.inner.config).await;
+                    // Outside the budget of the task that needs it first: every
+                    // task of the worker shares the connection.
+                    let connect = Client::connect(&self.inner.config);
+                    let result = giong::budget::run_outside(connect).await;
                     let mut st = self.inner.state.borrow_mut();
                     return match result {
                         Ok(client) => {
@@ -1296,7 +1299,7 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             std::mem::take(&mut st.to_wake)
         };
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

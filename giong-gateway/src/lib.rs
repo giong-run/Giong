@@ -113,6 +113,8 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod auth;
 mod cloud;

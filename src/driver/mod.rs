@@ -55,7 +55,7 @@ use crate::sys::{MsgHdr, PathChar, RawFile, RawSock, SockAddr, SockLen};
 
 #[cfg(feature = "unstable-record")]
 pub(crate) use budget::{budget_left, set_budget_left};
-pub(crate) use budget::{refill_budget, spend_budget, spend_or_yield};
+pub(crate) use budget::{refill_budget, spend_budget, spend_or_yield, yield_to_others};
 
 /// Which I/O driver a worker uses: io_uring, the default, or epoll where
 /// io_uring is not available (see [`Builder::driver`](crate::Builder::driver)).
@@ -1000,11 +1000,11 @@ fn io_uring_unusable(e: &io::Error) -> bool {
 fn report_fallback(e: &io::Error) {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if !REPORTED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        crate::error::say(format_args!(
             "giong: running on the epoll driver, because io_uring cannot be used here: {e} \
              (name a driver with Builder::driver or GIONG_DRIVER to choose one yourself; \
              giong::driver_choice() tells what a worker got)"
-        );
+        ));
     }
 }
 
@@ -1687,7 +1687,7 @@ impl Driver {
     /// The Unix drivers hold one waker for such an operation, the latest
     /// poll's. Windows gives nothing back and forgets nothing: there the
     /// socket's wait list is the only waker (`net::seats::Seats::of_a_socket`).
-    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<crate::executor::KeptWaker> {
         #[cfg(feature = "unstable-record")]
         if crate::record::replaying() {
             return None;

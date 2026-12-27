@@ -85,6 +85,8 @@
 //! went to the kernel.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod acme;
 mod certs;
@@ -195,6 +197,7 @@ use std::io;
 use std::mem;
 use std::net::Shutdown;
 use std::ops::Deref;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -1836,11 +1839,16 @@ impl TlsStream {
     }
 
     /// Wakes the tasks waiting for the send lock, or for their records to
-    /// be sent (see [`flush_tls`](Self::flush_tls)).
+    /// be sent (see [`flush_tls`](Self::flush_tls)). A waker may be one that
+    /// the application wrote, and panic: that costs its own wake-up, not
+    /// those of the others nor the task that sends. What it panicked with may
+    /// panic too, when it is dropped; what that one carries is leaked.
     fn wake_waiters(&self) {
         let waiters = mem::take(&mut *self.waiters.borrow_mut());
         for waker in waiters {
-            waker.wake();
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+                mem::forget(panic::catch_unwind(AssertUnwindSafe(|| drop(payload))));
+            }
         }
     }
 

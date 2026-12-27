@@ -264,9 +264,9 @@ impl Watcher {
                 thread: Some(thread),
             }),
             Err(e) => {
-                eprintln!(
+                crate::error::say(format_args!(
                     "giong: the memory limit could not start its thread ({e}); running without it"
-                );
+                ));
                 None
             }
         }
@@ -310,7 +310,7 @@ fn watch(rt: &RuntimeShared, state: &State, mut sources: Sources, stop: &(Mutex<
         let stage = ladder.step(&reading, now);
         state.publish(&reading, stage);
         if stage != before {
-            eprintln!("{}", stage_line(stage, before, &reading));
+            crate::error::say(format_args!("{}", stage_line(stage, before, &reading)));
         }
         if stage >= MemoryStage::GiveBack
             && gave_back.map_or(true, |t| t.elapsed() >= GIVE_BACK_EVERY)

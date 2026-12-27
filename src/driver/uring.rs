@@ -36,6 +36,7 @@ use super::{
 };
 use crate::buf::{BufPool, Received, RecvBuf, RingId};
 use crate::error::{Code, Error};
+use crate::executor::KeptWaker;
 use crate::sandbox::{self, LayerReport, Sandbox};
 use crate::slab::Slab;
 
@@ -260,11 +261,11 @@ impl Leftover for Box<dyn Any> {
 
 enum Lifecycle<D = Box<dyn Any>> {
     /// In flight; the waker of the task awaiting it.
-    Waiting(Waker),
+    Waiting(KeptWaker),
     /// A zero-copy send has its result, but the kernel may still read the
     /// buffer until its notification arrives. Its future gets the result
     /// now if it leaves a [`ZeroCopyHold`], else at the notification.
-    Sent(Waker, i32, u32),
+    Sent(KeptWaker, i32, u32),
     /// Finished; the result has not been collected yet.
     Done(i32, u32),
     /// The future was dropped while in flight. Holds the operation's resources
@@ -305,7 +306,7 @@ struct Multi {
     /// take its wake-up; a listener or a datagram socket that several
     /// tasks wait on is polled with the one waker of its wait list (see
     /// `net::Waiting`), which knows who waits and in what order.
-    waker: Option<Waker>,
+    waker: Option<KeptWaker>,
     /// A datagram socket's receive, not a stream's.
     datagrams: bool,
     /// An SQE is in flight and may still produce completions.
@@ -593,7 +594,7 @@ pub(crate) struct Uring {
     /// The wakers of the receives of this batch that found their data when
     /// they were submitted, kept back until the batch is through
     /// ([`KEPT_BACK`]).
-    inline_wakes: Vec<Waker>,
+    inline_wakes: Vec<KeptWaker>,
     /// Operations submitted with a linked timeout for the park of turn
     /// `links_turn`: what `drain_deferred` allows for.
     links_sent: u32,
@@ -1055,7 +1056,7 @@ fn poll_single<S: SingleSlot>(
         }
         Some(Lifecycle::Waiting(w) | Lifecycle::Sent(w, ..)) => {
             if !w.will_wake(waker) {
-                *w = waker.clone();
+                *w = KeptWaker::new(waker);
             }
             Poll::Pending
         }
@@ -1836,9 +1837,11 @@ impl Uring {
         // Room first, so that the push below is the next entry.
         self.make_room(1);
         let mark = self.ring.sq_pushed().wrapping_add(1);
-        let key = self
-            .ops
-            .insert(OpState::Single(Lifecycle::Waiting(waker.clone()), 0, mark));
+        let key = self.ops.insert(OpState::Single(
+            Lifecycle::Waiting(KeptWaker::new(waker)),
+            0,
+            mark,
+        ));
         let sqe = sqe_for(io, self.zero_copy_min.is_some());
         self.push(sqe.user_data(key as u64));
         key
@@ -1867,7 +1870,7 @@ impl Uring {
         let generation = self.link_gen;
         let mark = self.ring.sq_pushed().wrapping_add(1);
         let key = self.ops.insert(OpState::Single(
-            Lifecycle::Waiting(waker.clone()),
+            Lifecycle::Waiting(KeptWaker::new(waker)),
             generation,
             mark,
         ));
@@ -2600,7 +2603,7 @@ impl Uring {
         }
         match &mut m.waker {
             Some(w) if w.will_wake(waker) => {}
-            slot => *slot = Some(waker.clone()),
+            slot => *slot = Some(KeptWaker::new(waker)),
         }
         MultiPoll::Pending
     }
@@ -2659,7 +2662,7 @@ impl Uring {
     }
 
     /// See [`Driver::leave_multi`](super::Driver::leave_multi).
-    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<Waker> {
+    pub(crate) fn leave_multi(&mut self, key: usize) -> Option<KeptWaker> {
         match self.ops.get_mut(key) {
             Some(OpState::Multi(m)) => m.waker.take(),
             _ => None,
@@ -3745,10 +3748,11 @@ impl Uring {
             // the result here instead of at the notification, which comes
             // only once the peer has acknowledged every byte (up to a
             // delayed acknowledgement, 40 ms, later).
-            if let Lifecycle::Waiting(waker) = lc {
-                let waker = waker.clone();
-                waker.wake_by_ref();
-                *lc = Lifecycle::Sent(waker, res, flags & !F_MORE);
+            if matches!(lc, Lifecycle::Waiting(_)) {
+                if let Lifecycle::Waiting(waker) = mem::replace(lc, Lifecycle::Done(res, flags)) {
+                    waker.wake_by_ref();
+                    *lc = Lifecycle::Sent(waker, res, flags & !F_MORE);
+                }
             }
             return false;
         }
@@ -4878,7 +4882,7 @@ mod tests {
             }
         }
         let woken = Arc::new(Count(AtomicUsize::new(0)));
-        let mut lc = Lifecycle::Waiting(Waker::from(woken.clone()));
+        let mut lc = Lifecycle::Waiting(KeptWaker::new(&Waker::from(woken.clone())));
         let mut graveyard: Vec<Box<dyn Any>> = Vec::new();
 
         assert!(!Uring::complete(
@@ -7175,7 +7179,7 @@ mod proofs {
             let zero_copy: bool = kani::any();
             let with_hold = zero_copy && kani::any::<bool>();
             let mut ops = Slab::new();
-            let key = ops.insert(Lifecycle::Waiting(Waker::noop().clone()));
+            let key = ops.insert(Lifecycle::Waiting(KeptWaker::new(Waker::noop())));
             Self {
                 ops,
                 key,
