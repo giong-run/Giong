@@ -1336,7 +1336,7 @@ impl<'a> Session<'a> {
                     Built::Request(mut req) => {
                         let delay = self.cfg.max_queue_delay_us;
                         if crate::memlimit::refusing(self.cfg.memory_exempt)
-                            || (delay != 0 && !crate::overload::admit(delay))
+                            || (delay != 0 && !crate::overload::admit())
                         {
                             drop(req);
                             self.refuse_overloaded(id);

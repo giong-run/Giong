@@ -54,9 +54,9 @@ pub enum ErrorKind {
     /// The body could not be read as asked: text that is not UTF-8, or a
     /// compressed body that is damaged or cut short.
     Decode,
-    /// The proxy refused the tunnel to an `https` server (`407 Proxy
-    /// Authentication Required`, `403`...) or did not answer as a proxy
-    /// does. [`Error::status`] has its status, if it sent one.
+    /// The proxy refused the tunnel to an `https` server or a WebSocket's
+    /// (`407 Proxy Authentication Required`, `403`...) or did not answer as
+    /// a proxy does. [`Error::status`] has its status, if it sent one.
     Proxy,
     /// A WebSocket upgrade (`Client::websocket`) was refused: the server
     /// answered with another status than `101` ([`Error::status`] has it)

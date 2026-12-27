@@ -11,13 +11,18 @@
 //! counted, and a `log_dropped` line says how many. Once written, a buffer
 //! shrinks back to [`RETAIN`] bytes, and a thread's buffer is removed when
 //! the thread ends.
+//!
+//! While the writer thread cannot be started (a container at its limit of
+//! threads), each line is written by the thread that logs it, which then does
+//! wait for the reader, and the next line tries again to start the writer.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
 use std::io::Write as _;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::Rendered;
@@ -96,12 +101,32 @@ enum Stream {
     Err,
 }
 
+impl Stream {
+    /// Writes `lines` from this thread. Errors (a closed pipe, say) are not
+    /// worth more than the lines.
+    fn write(self, lines: &[u8]) {
+        match self {
+            Stream::Out => {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(lines);
+                let _ = stdout.flush();
+            }
+            Stream::Err => {
+                let _ = std::io::stderr().lock().write_all(lines);
+            }
+        }
+    }
+}
+
 /// Lines waiting on one worker.
 #[derive(Default)]
 struct Pending {
     out: Vec<u8>,
     err: Vec<u8>,
     dropped: u64,
+    /// The worker that dropped them. Not the one of the slot's first line,
+    /// which can come before the thread's runtime.
+    worker: Option<usize>,
     /// The thread that wrote here has ended: once drained, the slot goes.
     closed: bool,
 }
@@ -114,10 +139,8 @@ impl Pending {
 
 struct Slot {
     pending: Mutex<Pending>,
-    worker: Option<usize>,
 }
 
-#[derive(Default)]
 struct State {
     slots: Vec<Arc<Slot>>,
     /// A buffer went from empty to non-empty since the writer last looked.
@@ -129,6 +152,9 @@ struct State {
 }
 
 struct Writer {
+    /// The writer thread runs. Only then do lines wait in the slots. Set
+    /// with `state` locked.
+    running: AtomicBool,
     state: Mutex<State>,
     /// The writer thread waits on this.
     work: Condvar,
@@ -136,7 +162,38 @@ struct Writer {
     done: Condvar,
 }
 
-static WRITER: OnceLock<Writer> = OnceLock::new();
+static WRITER: Writer = Writer {
+    running: AtomicBool::new(false),
+    state: Mutex::new(State {
+        slots: Vec::new(),
+        signaled: false,
+        urgent: false,
+        flush_asked: 0,
+        flush_done: 0,
+    }),
+    work: Condvar::new(),
+    done: Condvar::new(),
+};
+
+impl Writer {
+    /// Starts the writer thread unless it runs, and returns whether it does.
+    /// Only success is kept: what stopped this try, such as a limit on
+    /// threads, may be over at the next line.
+    fn start(&self) -> bool {
+        if self.running.load(Ordering::Acquire) {
+            return true;
+        }
+        // One try at a time, so that there is one writer.
+        let _state = lock(&self.state);
+        if self.running.load(Ordering::Acquire) {
+            return true;
+        }
+        let thread = std::thread::Builder::new().name("giong-web-log".into());
+        let started = thread.spawn(write_loop).is_ok();
+        self.running.store(started, Ordering::Release);
+        started
+    }
+}
 
 /// This thread's slot. When the thread ends, the slot is marked closed and
 /// the writer removes it once its last lines are written, so threads that
@@ -146,10 +203,8 @@ struct Registered(Arc<Slot>);
 impl Drop for Registered {
     fn drop(&mut self) {
         lock(&self.0.pending).closed = true;
-        if let Some(w) = WRITER.get() {
-            lock(&w.state).signaled = true;
-            w.work.notify_one();
-        }
+        lock(&WRITER.state).signaled = true;
+        WRITER.work.notify_one();
     }
 }
 
@@ -163,32 +218,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn writer() -> &'static Writer {
-    WRITER.get_or_init(|| {
-        let spawned = std::thread::Builder::new()
-            .name("giong-web-log".into())
-            .spawn(write_loop);
-        if spawned.is_err() {
-            // Without a thread the lines stay buffered (and are dropped at
-            // the limit); a service is better off running without its log
-            // than not running.
-        }
-        Writer {
-            state: Mutex::new(State::default()),
-            work: Condvar::new(),
-            done: Condvar::new(),
-        }
-    })
-}
-
 fn append(stream: Stream, line: &[u8]) {
-    let w = writer();
+    let w = &WRITER;
+    if !w.start() {
+        return stream.write(line);
+    }
     let slot = SLOT.try_with(|slot| {
         let mut slot = slot.borrow_mut();
         let Registered(slot) = slot.get_or_insert_with(|| {
             let slot = Arc::new(Slot {
                 pending: Mutex::new(Pending::default()),
-                worker: worker(),
             });
             lock(&w.state).slots.push(slot.clone());
             Registered(slot)
@@ -198,11 +237,7 @@ fn append(stream: Stream, line: &[u8]) {
     let Ok(slot) = slot else {
         // Logged from another thread-local's destructor, after this
         // thread's slot is gone: written here, as the thread ends.
-        let _ = match stream {
-            Stream::Out => std::io::stdout().lock().write_all(line),
-            Stream::Err => std::io::stderr().lock().write_all(line),
-        };
-        return;
+        return stream.write(line);
     };
     let mut p = lock(&slot.pending);
     let was_empty = p.is_empty();
@@ -210,12 +245,14 @@ fn append(stream: Stream, line: &[u8]) {
         Stream::Out => &mut p.out,
         Stream::Err => &mut p.err,
     };
-    if buf.len() + line.len() > MAX_PENDING {
+    let big = if buf.len() + line.len() > MAX_PENDING {
         p.dropped += 1;
-        return;
-    }
-    buf.extend_from_slice(line);
-    let big = buf.len() >= SOON;
+        p.worker = worker();
+        false
+    } else {
+        buf.extend_from_slice(line);
+        buf.len() >= SOON
+    };
     drop(p);
     if was_empty || big {
         let mut st = lock(&w.state);
@@ -231,13 +268,7 @@ pub(crate) fn worker() -> Option<usize> {
 }
 
 fn write_loop() {
-    // `writer()` is still initialising the cell when this thread starts.
-    let w = loop {
-        match WRITER.get() {
-            Some(w) => break w,
-            None => std::thread::yield_now(),
-        }
-    };
+    let w = &WRITER;
     let mut out = Vec::new();
     let mut err = Vec::new();
     loop {
@@ -262,7 +293,7 @@ fn write_loop() {
             take_lines(&mut p.out, &mut out);
             take_lines(&mut p.err, &mut err);
             closed |= p.closed;
-            let dropped = std::mem::take(&mut p.dropped);
+            let (dropped, worker) = (std::mem::take(&mut p.dropped), p.worker);
             drop(p);
             if dropped > 0 {
                 let mut line = JsonWriter::object();
@@ -270,7 +301,7 @@ fn write_loop() {
                 line.str("level", "warn");
                 line.str("event", "log_dropped");
                 line.u64("lines", dropped);
-                match slot.worker {
+                match worker {
                     Some(n) => line.u64("worker", n as u64),
                     None => line.null("worker"),
                 }
@@ -278,15 +309,12 @@ fn write_loop() {
             }
         }
         drop(slots);
-        // Errors (a closed pipe, say) are not worth more than the line.
         if !out.is_empty() {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(&out);
-            let _ = stdout.flush();
+            Stream::Out.write(&out);
             trim(&mut out);
         }
         if !err.is_empty() {
-            let _ = std::io::stderr().lock().write_all(&err);
+            Stream::Err.write(&err);
             trim(&mut err);
         }
         let mut st = lock(&w.state);
@@ -326,9 +354,10 @@ fn trim(buf: &mut Vec<u8>) {
 /// it stops, so a service that returns from `run` loses no lines. Call it
 /// before exiting some other way, such as `std::process::exit`.
 pub fn flush() {
-    let Some(w) = WRITER.get() else {
-        return; // Nothing was ever logged.
-    };
+    let w = &WRITER;
+    if !w.running.load(Ordering::Acquire) {
+        return; // Nothing waits: no line yet, or each was written at once.
+    }
     let mut st = lock(&w.state);
     st.flush_asked += 1;
     let ticket = st.flush_asked;
@@ -449,6 +478,40 @@ mod tests {
         .unwrap();
         flush();
         assert_eq!(slot.strong_count(), 0, "the writer still holds the slot");
+    }
+
+    /// A thread that logs before it runs a worker, as `main` does when
+    /// `Otlp::from_env` warns.
+    #[test]
+    fn a_dropped_line_is_the_workers_that_dropped_it() {
+        std::thread::spawn(|| {
+            append(Stream::Err, b"");
+            let named = || SLOT.with_borrow(|s| lock(&s.as_ref().unwrap().0.pending).worker);
+            assert_eq!(named(), None);
+            // Too long for an empty buffer, so dropped whatever the writer does.
+            giong::block_on(async { append(Stream::Err, &vec![b'x'; MAX_PENDING + 1]) });
+            assert_eq!(named(), Some(0));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A dropped line left an empty buffer looking as if the writer had been
+    /// told of it, so the lines after it waited for somebody else's.
+    #[test]
+    fn a_line_too_long_does_not_hold_up_the_next_ones() {
+        std::thread::spawn(|| {
+            append(Stream::Err, &vec![b'x'; MAX_PENDING + 1]);
+            append(Stream::Err, b"{\"event\":\"after a line too long\"}\n");
+            let waits = || SLOT.with_borrow(|s| !lock(&s.as_ref().unwrap().0.pending).is_empty());
+            let start = std::time::Instant::now();
+            while waits() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(BATCH);
+            }
+            assert!(!waits(), "the writer was not told");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
