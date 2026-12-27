@@ -690,6 +690,11 @@ mod tests {
     /// The ticks of the clock in [`runs`] in a second.
     const TICKS: u32 = 10;
 
+    /// Which of the starts the tests below look at. All of them, but for
+    /// ThreadSanitizer: it has nothing to find in one thread that counts, and
+    /// takes 14 times as long for it.
+    const EVERY: usize = if cfg!(giong_tsan) { 5 } else { 1 };
+
     /// What `giong dev` does in so many minutes about a file that `writer`
     /// writes, while a start takes `start` ticks and a build `end` to end: a
     /// change gives up a start that has gone on for a second, and the next one
@@ -719,9 +724,8 @@ mod tests {
             };
             writes.extend(wrote.then(|| time(now)));
             let over = now >= since + takes;
-            let known = !row.own.named().is_empty();
             let long = starts && !over && now >= since + limit;
-            let given_up = long && !writes.is_empty() && !known;
+            let given_up = long && !writes.is_empty() && row.own.named().is_empty();
             if starts && !over && !given_up {
                 continue;
             }
@@ -792,7 +796,7 @@ mod tests {
         for (end, may) in [(1, 0), (15, 0), (100, 5)] {
             let mut mistaken = vec![];
             for pause in (5..95).step_by(5) {
-                for start in (5..150).step_by(5) {
+                for start in (5..150).step_by(5 * EVERY) {
                     let (_, waited, known) = runs(Writer::Person(pause), start, end, false, 5);
                     mistaken.extend(known.then_some((pause, start)));
                     waits += waited;
@@ -811,7 +815,7 @@ mod tests {
         let last_words: [fn(usize) -> bool; 3] = [|_| false, |_| true, |build| build == 3];
         for (says, last) in last_words.into_iter().enumerate() {
             for end in [1, 15, 40, 100] {
-                for start in (10..150).step_by(10) {
+                for start in (10..150).step_by(10 * EVERY) {
                     for (first, scripts) in [(true, false), (true, true), (false, true)] {
                         if !first && says != 1 {
                             continue;
