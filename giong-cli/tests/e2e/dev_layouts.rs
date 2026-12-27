@@ -1344,6 +1344,16 @@ fn a_front_end_with_new_names_at_each_build_does_not_build_without_end() {
     assert_eq!(count("built"), builds + 1, "{}", dev.log());
 }
 
+/// A statement that leaves one more file in `dir` each time it runs. The number
+/// of the process alone may be that of one before it, on Windows most of all.
+fn leaves_a_file_in(dir: &Path) -> String {
+    format!(
+        "let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();\n    \
+         let name = format!(\"{{}}-{{at}}\", std::process::id());\n    \
+         std::fs::write(std::path::Path::new({dir:?}).join(name), \"\").unwrap();"
+    )
+}
+
 /// Somebody who saves a page again and again while a slow service starts:
 /// each save falls into a start, as what the service writes itself does, and
 /// each is served all the same.
@@ -1361,10 +1371,9 @@ fn saves_that_all_fall_into_a_start_are_served() {
     // It says that it has read the page, outside of the project.
     let starts = format!(
         "fn main() {{\n    let page = std::fs::read_to_string(\"page.txt\").unwrap();\n    \
-         PAGE.set(page).unwrap();\n    \
-         std::fs::write(std::path::Path::new({:?}).join(std::process::id().to_string()), \"\")\
-         .unwrap();\n    std::thread::sleep(std::time::Duration::from_millis(700));\n",
-        dir.join("starts")
+         PAGE.set(page).unwrap();\n    {}\n    \
+         std::thread::sleep(std::time::Duration::from_millis(700));\n",
+        leaves_a_file_in(&dir.join("starts"))
     );
     let main = service("PAGE.get().unwrap().clone()").replacen("fn main() {\n", &starts, 1)
         + "static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n";
@@ -1490,11 +1499,11 @@ fn a_save_that_gives_up_a_build_is_no_work_of_the_service() {
     let starts = format!(
         "fn main() {{\n    let starts = std::path::Path::new({:?});\n    \
          let read = || std::fs::read_to_string(\"page.txt\").unwrap();\n    \
-         let page = PAGE.get_or_init(read);\n    \
-         std::fs::write(starts.join(std::process::id().to_string()), \"\").unwrap();\n    \
+         let page = PAGE.get_or_init(read);\n    {}\n    \
          while read() == *page && !starts.join(\"free\").exists() {{\n        \
          std::thread::sleep(std::time::Duration::from_millis(2));\n    }}\n",
-        dir.join("starts")
+        dir.join("starts"),
+        leaves_a_file_in(&dir.join("starts"))
     );
     let main = service("PAGE.get().unwrap().clone()").replacen("fn main() {\n", &starts, 1)
         + "static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();\n";

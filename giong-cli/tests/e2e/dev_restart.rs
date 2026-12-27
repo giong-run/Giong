@@ -76,10 +76,24 @@ impl Project {
     }
 
     /// The process that serves.
-    fn service(&self) -> u64 {
+    fn service(&self) -> Service {
         let v = self.json(&["status"], 0);
         assert_eq!(v["data"]["state"], "serving", "{v:#}");
-        v["data"]["service_pid"].as_u64().unwrap()
+        let service = Service::of(self.dir.path());
+        assert_eq!(
+            v["data"]["service_pid"].as_u64(),
+            Some(service.pid),
+            "{v:#}"
+        );
+        service
+    }
+
+    /// The process that serves, which `answer` of a command has to name.
+    fn named_by(&self, answer: &Value) -> Service {
+        let service = self.service();
+        let named = answer["data"]["service_pid"].as_u64();
+        assert_eq!(named, Some(service.pid), "{answer:#}");
+        service
     }
 
     fn body(&self) -> String {
@@ -135,9 +149,8 @@ fn restart_starts_a_new_process_of_the_same_build() {
 
     let v = p.json(&["restart"], 0);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
-    let second = v["data"]["service_pid"].as_u64().unwrap();
+    let second = p.named_by(&v);
     assert_ne!(second, first);
-    assert_eq!(p.service(), second);
     assert_eq!(p.body(), "one");
     assert_eq!(v["data"]["restarts"], 1, "{v:#}");
     // The same build, and no other one.
@@ -234,7 +247,7 @@ fn restart_during_a_build_is_answered_by_the_start_after_it() {
         });
         std::fs::remove_file(p.gate.join("closed")).unwrap();
         let v = asked.join().unwrap();
-        assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+        assert_ne!(p.named_by(&v), first);
     });
     assert_eq!(p.body(), "two");
     // The runner has seen every request once it answers this.
@@ -254,13 +267,15 @@ fn two_restarts_at_once_are_both_answered() {
     let pids: Vec<u64> = std::thread::scope(|s| {
         let ask = || {
             let v = p.json(&["restart"], 0);
+            assert_ne!(v["data"]["restarts"], 0, "{v:#}");
             v["data"]["service_pid"].as_u64().unwrap()
         };
         let both = [s.spawn(ask), s.spawn(ask)];
         both.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    assert!(!pids.contains(&first), "{pids:?} {first}");
-    assert!(pids.contains(&p.service()), "{pids:?}");
+    let last = p.service();
+    assert_ne!(last, first);
+    assert!(pids.contains(&last.pid), "{pids:?} {last:?}");
 }
 
 /// Whoever finds no request reads next that a start is under way, or what came
@@ -288,11 +303,11 @@ fn a_request_is_gone_only_when_the_state_says_so() {
             }
         }
         assert!(
-            state["starting"] == true || state["service_pid"].as_u64() != Some(serves),
+            state["starting"] == true || Service::in_state(&state).as_ref() != Some(&serves),
             "{state:#}"
         );
         let v = p.json(&["wait"], 0);
-        let next = v["data"]["service_pid"].as_u64().unwrap();
+        let next = p.named_by(&v);
         assert_ne!(next, serves);
         serves = next;
     }
@@ -317,7 +332,7 @@ fn restart_builds_when_the_binary_is_gone() {
     }
     let v = p.json(&["restart"], 0);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
-    assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert_ne!(p.named_by(&v), first);
     assert_eq!(p.builds(), 2);
 }
 
@@ -355,12 +370,12 @@ fn main() {
         wait_for("the restart to be under way", || {
             p.json(&["status"], 0)["data"]["state"] == "starting"
         });
-        p.gate.write(&format!("leave-{first}"), "");
+        p.gate.write(&format!("leave-{}", first.pid), "");
         let v = asked.join().unwrap();
-        assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+        assert_ne!(p.named_by(&v), first);
     });
     // The runner waits for this one too when it stops.
-    p.gate.write(&format!("leave-{}", p.service()), "");
+    p.gate.write(&format!("leave-{}", p.service().pid), "");
 }
 
 /// `giong dev --once` runs the service one time and looks at no request.
