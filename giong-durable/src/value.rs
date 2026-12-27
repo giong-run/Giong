@@ -106,7 +106,8 @@ fn too_big(len: usize) -> Error {
 
 /// `value`'s bytes, for the journal.
 pub(crate) fn encoded<T: Value>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
+    // Room for the type and a number, which are written apart.
+    let mut out = Vec::with_capacity(16);
     value.encode(&mut out)?;
     if out.len() > MAX_VALUE {
         return Err(too_big(out.len()));
@@ -353,6 +354,26 @@ mod tests {
         assert_eq!(bytes(&Json(vec![1, 2])), b"\x10[1,2]");
     }
 
+    /// One that takes as many bytes as it says, and nothing to make.
+    struct Long(usize);
+
+    impl Encoding for Long {
+        fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+            *out = vec![0; self.0];
+            Ok(())
+        }
+        fn decode(_: &[u8]) -> Result<Self, Error> {
+            unreachable!("it is not recorded")
+        }
+    }
+
+    #[test]
+    fn a_value_that_no_journal_takes_is_refused() {
+        assert_eq!(encoded(&Long(MAX_VALUE)).unwrap().len(), MAX_VALUE);
+        let e = encoded(&Long(MAX_VALUE + 1)).unwrap_err();
+        assert!(e.message().contains(&(MAX_VALUE + 1).to_string()), "{e}");
+    }
+
     /// Whatever was recorded is read as its type and as no other.
     #[test]
     fn a_value_reads_as_its_own_type_only() {
@@ -400,6 +421,7 @@ mod tests {
                 assert!(!read(&[b, &[0][..]].concat()) || open);
             }
         }
+        assert!(!reads::<String>(&[STRING, 0xff]));
         let e = u64::decode(&bytes(&"abc".to_owned())).unwrap_err();
         let says = "a String of 3 bytes, where the code asks for u64";
         assert_eq!(e.message(), says);

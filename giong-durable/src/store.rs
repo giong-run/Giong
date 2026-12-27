@@ -219,6 +219,15 @@ pub trait Store: 'static {
     /// `GIONG-E0706` if the journal holds a record at that place.
     fn append(&self, start: &Start, record: Record) -> impl Future<Output = Result<(), Error>>;
 
+    /// Records the start and the finish of a workflow that recorded nothing
+    /// between them, in one commit: both are there afterwards, or neither.
+    /// Fails with `GIONG-E0705` if the journal holds a start for the key.
+    fn start_and_finish(
+        &self,
+        start: Start,
+        finish: Record,
+    ) -> impl Future<Output = Result<(), Error>>;
+
     /// Listens for what other processes store, and tells the waiting
     /// workflows of this one at once. Ends when it cannot, or has nothing
     /// to listen to: then they are told when the engine looks.
@@ -415,5 +424,6 @@ mod tests {
         assert!(key("pay", &"x".repeat(508)).is_ok());
         assert!(key("pay", &"x".repeat(509)).is_err());
         assert!(valid_name("pay") && !valid_name("") && !valid_name("a/b"));
+        assert!(!valid_name("a\0b"));
     }
 }
