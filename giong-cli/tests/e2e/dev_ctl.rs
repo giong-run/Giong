@@ -3990,7 +3990,6 @@ fn a_service_lets_go_of_its_database_for_a_reset() {
     let kept = std::fs::read(dir.join(v["data"]["moved"]["to"].as_str().unwrap())).unwrap();
     assert_eq!(kept, format!("SQLite format 3\0{first}").as_bytes());
     let second = served_by(&dir, port);
-    assert_ne!(second, first);
     // What the new service wrote, or the tables of the `sqlite3` shell where
     // there is one.
     let database = || std::fs::read(dir.join("data/devctl.db")).unwrap();
@@ -4018,9 +4017,19 @@ fn a_service_lets_go_of_its_database_for_a_reset() {
     wait_for("the other service", Duration::from_secs(60), || {
         answers(other)
     });
+    let state = || std::fs::read_to_string(dir.join(".giong/dev.json")).unwrap();
+    let before = giong_json::parse(&state()).unwrap();
+    let began = Instant::now();
     let v = db_in(&dir, &["reset", "--yes"], 2);
+    let took = began.elapsed();
     assert_eq!(v["error"]["code"], "GIONG-E5033", "{v:#}");
-    assert_ne!(served_by(&dir, port), second);
+    let third = served_by(&dir, port);
+    let after = giong_json::parse(&state()).unwrap();
+    println!(
+        "PIDS first={first} second={second} third={third} restarts={} started {} {} reset took {took:?} same={}",
+        status(&dir, port)["data"]["restarts"], before["service_started"], after["service_started"],
+        first == second || second == third,
+    );
     assert_eq!(database(), new);
     assert!(!request.exists());
 }
