@@ -519,7 +519,11 @@ fn cargo_failed(stderr: &[String]) -> Finding {
     let error = |l: &String| l.starts_with("error");
     // git has lines that start so too.
     let of_fetch = tail.iter().rposition(|l| error(l) && is_of_a_fetch(l));
-    let from = of_fetch.or_else(|| tail.iter().position(error));
+    let first = tail.iter().position(|l| error(l) && !is_of_git(l));
+    // Cargo shows the mistake in a dependency's Cargo.toml, with its place, and
+    // then says that it could not get that one.
+    let placed = |a: &usize| of_fetch.is_some_and(|b| manifest_place(&tail[*a..b]).is_some());
+    let from = first.filter(placed).or(of_fetch).or(first);
     let (before, said) = tail.split_at(from.unwrap_or(0));
     // Once, however often cargo tried.
     let mut why: Vec<&String> = Vec::new();
@@ -1267,6 +1271,14 @@ mod tests {
             (place.file.as_str(), place.line, place.column),
             ("Cargo.toml", 12, 6)
         );
+        // The same of a dependency, which cargo cannot get then.
+        let mistake = "error: string values must be quoted, expected literal string";
+        let f = cargo_failed(&lines(&format!(
+            "{mistake}\n --> ../deeper/Cargo.toml:2:8\n  |\n2 | name = deeper\n  |        \
+             ^^^^^^\nerror: failed to get `deeper` as a dependency of package `shared v0.1.0`"
+        )));
+        assert_eq!(f.title, mistake);
+        assert_eq!(f.place.map(|p| (p.line, p.column)), Some((2, 8)));
         // What git said of it comes first.
         let git = "fatal: could not read Username for 'https://git.example': No such device or \
                    address";
