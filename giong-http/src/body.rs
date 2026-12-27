@@ -213,11 +213,9 @@ impl Pipe {
     /// Waits until the handler first asks for the body.
     pub(crate) async fn asked(&self) {
         poll_fn(|cx| {
-            let mut inlet = self.inlet.borrow_mut();
-            if inlet.asked {
+            if self.poll_asked(cx.waker()) {
                 Poll::Ready(())
             } else {
-                inlet.writer = Some(cx.waker().clone());
                 Poll::Pending
             }
         })
@@ -230,13 +228,17 @@ impl Pipe {
     pub(crate) async fn put(&self, piece: Vec<u8>) {
         let mut piece = Some(piece);
         poll_fn(|cx| {
+            // Declared first, so dropped after the borrow.
+            let _old;
             let mut inlet = self.inlet.borrow_mut();
             if inlet.piece.is_some() {
-                inlet.writer = Some(cx.waker().clone());
+                _old = set_waker(&mut inlet.writer, cx.waker());
                 return Poll::Pending;
             }
             inlet.piece = piece.take();
-            inlet.readers.wake();
+            let readers = inlet.readers.take();
+            drop(inlet);
+            readers.wake();
             Poll::Ready(())
         })
         .await
@@ -247,22 +249,26 @@ impl Pipe {
     /// HTTP/2, where one connection feeds many streams and cannot wait for
     /// one of them.
     pub(crate) fn offer(&self, piece: Vec<u8>, waker: &Waker) -> Result<(), Vec<u8>> {
+        let _old;
         let mut inlet = self.inlet.borrow_mut();
         if inlet.piece.is_some() {
-            set_waker(&mut inlet.writer, waker);
+            _old = set_waker(&mut inlet.writer, waker);
             return Err(piece);
         }
         inlet.piece = Some(piece);
-        inlet.readers.wake();
+        let readers = inlet.readers.take();
+        drop(inlet);
+        readers.wake();
         Ok(())
     }
 
     /// Whether the handler has asked for the body; if not, `waker` is woken
     /// when it does.
     pub(crate) fn poll_asked(&self, waker: &Waker) -> bool {
+        let _old;
         let mut inlet = self.inlet.borrow_mut();
         if !inlet.asked {
-            set_waker(&mut inlet.writer, waker);
+            _old = set_waker(&mut inlet.writer, waker);
         }
         inlet.asked
     }
@@ -270,9 +276,10 @@ impl Pipe {
     /// Bytes the handler has taken so far; `waker` is woken when it takes
     /// more.
     pub(crate) fn poll_taken(&self, waker: &Waker) -> u64 {
+        let _old;
         let mut inlet = self.inlet.borrow_mut();
         if inlet.piece.is_some() {
-            set_waker(&mut inlet.writer, waker);
+            _old = set_waker(&mut inlet.writer, waker);
         }
         inlet.taken
     }
@@ -292,7 +299,9 @@ impl Pipe {
             }
             inlet.end = Some(end);
         }
-        inlet.readers.wake();
+        let readers = inlet.readers.take();
+        drop(inlet);
+        readers.wake();
     }
 }
 
@@ -363,27 +372,30 @@ impl BodyStream {
     pub async fn chunk(&self) -> io::Result<Option<Vec<u8>>> {
         poll_fn(|cx| {
             let mut inlet = self.pipe.inlet.borrow_mut();
+            let mut writer = None;
             if !inlet.asked {
                 inlet.asked = true;
-                if let Some(writer) = inlet.writer.take() {
-                    writer.wake();
-                }
+                writer = inlet.writer.take();
             }
-            if let Some(piece) = inlet.piece.take() {
+            let poll = if let Some(piece) = inlet.piece.take() {
                 inlet.taken += piece.len() as u64;
-                if let Some(writer) = inlet.writer.take() {
-                    writer.wake();
+                writer = writer.or(inlet.writer.take());
+                Poll::Ready(Ok(Some(piece)))
+            } else {
+                match inlet.end {
+                    Some(Ok(())) => Poll::Ready(Ok(None)),
+                    Some(Err(failure)) => Poll::Ready(Err(failure.into_io())),
+                    None => {
+                        inlet.readers.add(cx.waker());
+                        Poll::Pending
+                    }
                 }
-                return Poll::Ready(Ok(Some(piece)));
+            };
+            drop(inlet);
+            if let Some(writer) = writer {
+                crate::wake(writer);
             }
-            match inlet.end {
-                Some(Ok(())) => Poll::Ready(Ok(None)),
-                Some(Err(failure)) => Poll::Ready(Err(failure.into_io())),
-                None => {
-                    inlet.readers.add(cx.waker());
-                    Poll::Pending
-                }
-            }
+            poll
         })
         .await
     }
@@ -519,16 +531,19 @@ impl StreamBody {
     /// The next piece the producer sent, if there is one yet; `waker` is
     /// woken when there is.
     pub(crate) fn poll_next(&self, waker: &Waker) -> Poll<Next> {
+        let _old;
         let mut outlet = self.outlet.borrow_mut();
         if let Some(piece) = outlet.piece.take() {
-            outlet.senders.wake();
+            let senders = outlet.senders.take();
+            drop(outlet);
+            senders.wake();
             return Poll::Ready(Next::Piece(piece));
         }
         match &mut outlet.end {
             Some(Ok(trailers)) => Poll::Ready(Next::End(trailers.take())),
             Some(Err(())) => Poll::Ready(Next::Aborted),
             None => {
-                set_waker(&mut outlet.receiver, waker);
+                _old = set_waker(&mut outlet.receiver, waker);
                 Poll::Pending
             }
         }
@@ -554,19 +569,27 @@ impl StreamBody {
             _ => return false,
         }
         outlet.piece = None;
-        outlet.senders.wake();
+        let senders = outlet.senders.take();
+        drop(outlet);
+        senders.wake();
         true
     }
 }
 
 impl Drop for StreamBody {
+    /// Out of line: every response drops its body, and few are streamed.
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         let mut outlet = self.outlet.borrow_mut();
         outlet.closed = true;
         outlet.piece = None;
-        outlet.senders.wake();
-        if let Some(watcher) = outlet.watcher.take() {
-            watcher.wake();
+        let senders = outlet.senders.take();
+        let watcher = outlet.watcher.take();
+        drop(outlet);
+        senders.wake();
+        if let Some(watcher) = watcher {
+            crate::wake(watcher);
         }
     }
 }
@@ -589,11 +612,12 @@ pub struct BodySender {
 }
 
 impl BodySender {
-    /// Sends one piece of the body, after waiting until the previous one
-    /// has been written to the connection: one piece in flight, so a slow
-    /// client slows the producer down instead of filling memory. Empty
-    /// pieces are skipped. Several tasks may send; which of them goes next
-    /// is not promised.
+    /// Sends one piece of the body, after waiting until the connection has
+    /// taken the previous one: a slow client slows the producer down instead
+    /// of filling memory. Small pieces that are ready one after the other
+    /// leave in one write of about 64 KiB; one with nothing ready behind it
+    /// is written at once. Empty pieces are skipped. Several tasks may send;
+    /// which of them goes next is not promised.
     ///
     /// Cancel safe: if the future is dropped before it returns, the piece
     /// was not sent.
@@ -677,8 +701,10 @@ impl BodySender {
             return Poll::Pending;
         }
         outlet.piece = Some(mem::take(piece));
-        if let Some(receiver) = outlet.receiver.take() {
-            receiver.wake();
+        let receiver = outlet.receiver.take();
+        drop(outlet);
+        if let Some(receiver) = receiver {
+            crate::wake(receiver);
         }
         Poll::Ready(Ok(()))
     }
@@ -737,11 +763,12 @@ impl BodySender {
     /// Cancel safe: a dropped future leaves nothing behind.
     pub async fn closed(&self) {
         poll_fn(|cx| {
+            let _old;
             let mut outlet = self.outlet.borrow_mut();
             if outlet.closed {
                 return Poll::Ready(());
             }
-            set_waker(&mut outlet.watcher, cx.waker());
+            _old = set_waker(&mut outlet.watcher, cx.waker());
             Poll::Pending
         })
         .await
@@ -752,8 +779,10 @@ impl BodySender {
         if outlet.end.is_none() {
             outlet.end = Some(end);
         }
-        if let Some(receiver) = outlet.receiver.take() {
-            receiver.wake();
+        let receiver = outlet.receiver.take();
+        drop(outlet);
+        if let Some(receiver) = receiver {
+            crate::wake(receiver);
         }
     }
 }
@@ -781,10 +810,15 @@ fn not_sent() -> io::Error {
     .into()
 }
 
-/// Stores `waker` unless the one stored already wakes the same task.
-fn set_waker(slot: &mut Option<Waker>, waker: &Waker) {
-    if !slot.as_ref().is_some_and(|w| w.will_wake(waker)) {
-        *slot = Some(waker.clone());
+/// Stores `waker` unless the one stored already wakes the same task, and
+/// returns the one it replaces, to be dropped once the borrow is over: it may
+/// be the last to own its task, and with it the other end of this very body.
+/// For the same reason nobody is woken here while the body is borrowed.
+#[must_use]
+fn set_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
+    match slot {
+        Some(old) if old.will_wake(waker) => None,
+        _ => slot.replace(waker.clone()),
     }
 }
 
@@ -811,12 +845,18 @@ impl Waiters {
         }
     }
 
-    fn wake(&mut self) {
-        if let Some(one) = self.one.take() {
-            one.wake();
+    /// Takes them all out, to be woken once the borrow is over.
+    #[must_use]
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn wake(self) {
+        if let Some(one) = self.one {
+            crate::wake(one);
         }
-        for waker in self.more.drain(..) {
-            waker.wake();
+        for waker in self.more {
+            crate::wake(waker);
         }
     }
 }
@@ -834,6 +874,11 @@ pub(crate) fn channel() -> (BodySender, StreamBody) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::{pin, Pin};
+    use std::sync::Arc;
+    use std::task::{Context, Wake};
+
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(20);
@@ -921,6 +966,186 @@ mod tests {
             );
             assert!(matches!(body.next().await, Next::Piece(p) if p[..] == *shared));
         });
+    }
+
+    type Task = Pin<Box<dyn Future<Output = ()>>>;
+
+    thread_local! {
+        /// The task of a [`Small`] executor.
+        static TASK: RefCell<Option<Task>> = const { RefCell::new(None) };
+    }
+
+    /// An executor of one task, as an application may write it: the waker
+    /// polls the task at once, or drops it when the executor has ended. Both
+    /// come back to the body whose other end called the waker.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Small {
+        Runs,
+        Ended,
+    }
+
+    impl Small {
+        fn start(self, task: impl Future<Output = ()> + 'static) {
+            TASK.set(Some(Box::pin(task)));
+            Self::Runs.go_on(self);
+        }
+
+        fn go_on(self, then: Self) {
+            // Not borrowed while the task runs, or is dropped.
+            let Some(mut task) = TASK.take() else {
+                return;
+            };
+            if self == Self::Runs {
+                let waker = Waker::from(Arc::new(then));
+                if task
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+                {
+                    TASK.set(Some(task));
+                }
+            }
+        }
+    }
+
+    impl Wake for Small {
+        fn wake(self: Arc<Self>) {
+            self.go_on(*self);
+        }
+    }
+
+    /// The pieces that `body` has without waiting for more, and whether it
+    /// ended well.
+    fn pieces(body: &StreamBody) -> (Vec<Vec<u8>>, bool) {
+        let mut pieces = Vec::new();
+        loop {
+            match body.poll_next(&Waker::from(Arc::new(NoWake))) {
+                Poll::Ready(Next::Piece(piece)) => pieces.push(piece.to_vec()),
+                next => return (pieces, matches!(next, Poll::Ready(Next::End(None)))),
+            }
+        }
+    }
+
+    struct NoWake;
+
+    impl Wake for NoWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    /// Whoever sends a body is woken with the body not borrowed: the panic
+    /// of the borrow cost the client the end of the response.
+    #[test]
+    fn a_sender_may_go_on_or_end_when_it_is_woken() {
+        let send = |sender: BodySender| async move {
+            for piece in [b"a", b"b", b"c"] {
+                if sender.send(*piece).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let (sender, body) = channel();
+        Small::Runs.start(send(sender));
+        assert_eq!(
+            pieces(&body),
+            (vec![vec![b'a'], vec![b'b'], vec![b'c']], true)
+        );
+
+        let (sender, body) = channel();
+        Small::Ended.start(send(sender));
+        assert_eq!(pieces(&body), (vec![vec![b'a']], true));
+
+        let (sender, body) = channel();
+        Small::Ended.start(send(sender));
+        let mut into = Vec::new();
+        assert!(body.take_small(&mut into, 10));
+        assert_eq!((into, pieces(&body)), (vec![b'a'], (vec![], true)));
+
+        for small in [Small::Runs, Small::Ended] {
+            let (sender, body) = channel();
+            let outlet = sender.outlet.clone();
+            small.start(send(sender));
+            drop(body);
+            assert!(TASK.take().is_none());
+            assert!(outlet.borrow().end.is_some());
+        }
+    }
+
+    /// The same for whoever waits for the client to go away, which may be the
+    /// task that sends.
+    #[test]
+    fn who_waits_for_the_end_of_a_body_may_drop_its_sender() {
+        for small in [Small::Runs, Small::Ended] {
+            let (sender, body) = channel();
+            let outlet = sender.outlet.clone();
+            small.start(async move { sender.closed().await });
+            drop(body);
+            assert!(outlet.borrow().end.is_some());
+        }
+    }
+
+    /// Whoever reads a request's body is woken in the same way, by each piece
+    /// and by the end, and so is whoever writes it.
+    #[test]
+    fn a_reader_may_go_on_when_it_is_woken() {
+        let pipe = Rc::new(Pipe::new(None));
+        let body = BodyStream::new(pipe.clone());
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let got = read.clone();
+        Small::Runs.start(async move {
+            while let Some(piece) = body.chunk().await.unwrap() {
+                got.borrow_mut().extend(piece);
+            }
+            got.borrow_mut().push(b'.');
+        });
+        let waker = Waker::from(Arc::new(NoWake));
+        assert!(pipe.poll_asked(&waker));
+        assert!(pipe.offer(vec![b'a'], &waker).is_ok());
+        assert!(pipe.offer(vec![b'b'], &waker).is_ok());
+        pipe.finish(Ok(()));
+        assert_eq!(*read.borrow(), b"ab.");
+
+        let pipe = Rc::new(Pipe::new(None));
+        let body = BodyStream::new(pipe.clone());
+        let write = pipe.clone();
+        Small::Runs.start(async move {
+            write.asked().await;
+            for piece in [b"a", b"b", b"c"] {
+                write.put(piece.to_vec()).await;
+            }
+            write.finish(Ok(()));
+        });
+        let mut cx = Context::from_waker(&waker);
+        let read = pin!(body.read_to_end(10)).poll(&mut cx);
+        assert!(read.is_pending(), "asked for, and not there yet");
+        let Poll::Ready(read) = pin!(body.read_to_end(10)).poll(&mut cx) else {
+            panic!("the writer was not woken");
+        };
+        assert_eq!(read.unwrap(), b"abc");
+    }
+
+    /// A waker that makes way for another is dropped with the body not
+    /// borrowed: it may be the last to own its task.
+    #[test]
+    fn a_waker_that_makes_way_may_own_the_other_end() {
+        struct Owns;
+        impl Wake for Owns {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Owns {
+            fn drop(&mut self) {
+                drop(TASK.take());
+            }
+        }
+        let owner = |task: Task| {
+            TASK.set(Some(task));
+            Waker::from(Arc::new(Owns))
+        };
+        let (sender, body) = channel();
+        let owns = owner(Box::pin(async move { drop(sender) }));
+        assert!(body.poll_next(&owns).is_pending());
+        drop(owns);
+        assert_eq!(pieces(&body), (vec![], false), "the first look replaces it");
+        assert_eq!(pieces(&body), (vec![], true));
     }
 
     /// The fix is a sentence: the message reads "... Fix: <fix>. See <url>".

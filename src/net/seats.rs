@@ -49,6 +49,7 @@ use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, PoisonError};
 use std::task::{Wake, Waker};
 
+use crate::executor::{drop_quietly, quietly, KeptWaker};
 use crate::runtime::{self, Inject, WorkerShared};
 
 #[cfg(all(loom, test))]
@@ -220,7 +221,9 @@ impl Shared {
             // Woken again before it looked: the wake-up it owes already is
             // the one that counts, with the turn that one is due in.
             let first = !std::mem::replace(&mut slot.owes, true);
-            let waker = slot.waker.clone();
+            // The clone is the application's as well. Without it, its task is
+            // not woken, and the wake-up goes on once the turn has ended.
+            let waker = quietly(|| slot.waker.clone()).flatten();
             if first {
                 list.told = wakes;
             }
@@ -228,7 +231,7 @@ impl Shared {
         };
         // Outside the lock: a waker is somebody else's code.
         if let Some(waker) = waker {
-            waker.wake();
+            crate::executor::wake(waker);
         }
         if let Some((wake, owner)) = owed {
             self.owe(wake, owner);
@@ -453,12 +456,12 @@ impl Seats {
     /// had none, the driver has woken its task: that future takes a seat
     /// when it polls, or leaves what it was woken for to the others when
     /// it is dropped.
-    pub(crate) fn seat_the_one_alone(&self, from_driver: Option<Waker>) {
+    pub(crate) fn seat_the_one_alone(&self, from_driver: Option<KeptWaker>) {
         debug_assert!(self.one_waits_alone());
         self.moved.set(match from_driver {
             Some(waker) => {
                 let mut list = self.shared().0.list();
-                let at = list.push(waker);
+                let at = list.push(waker.into_inner());
                 // Something else may have woken its task already (another
                 // thread that had its waker too), for what the newcomer's
                 // poll does not take: if it is dropped before it looks, the
@@ -564,7 +567,7 @@ impl Seats {
             if !slot.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
                 let old = slot.waker.replace(waker.clone());
                 drop(list);
-                drop(old);
+                drop_quietly(old);
             } else {
                 drop(list);
             }
@@ -585,9 +588,10 @@ impl Seats {
         };
         let woken = slot.woken;
         drop(list);
-        // Polled by another task than before, which the list woke for it
-        // in the meantime: this one looks in its place.
-        drop(old);
+        // Polled by another task than before, whose waker is not this one's to
+        // panic for. If the list woke that task in the meantime, this one
+        // looks in its place.
+        drop_quietly(old);
         if woken {
             waker.wake_by_ref();
         }
@@ -602,7 +606,9 @@ impl Seats {
         let at = std::mem::replace(&mut seat.0, NONE);
         let (waker, woken) = self.shared().0.list().remove(at);
         self.one_less();
-        drop(waker);
+        // Whoever calls this has a wake-up to pass on, or what it was served:
+        // neither may go with a panic of the waker.
+        drop_quietly(waker);
         woken
     }
 
@@ -1135,7 +1141,7 @@ mod tests {
         // back.
         assert!(!seats.may_wait_alone(&second));
         assert!(seats.one_waits_alone());
-        seats.seat_the_one_alone(Some(tasks[0].1.clone()));
+        seats.seat_the_one_alone(Some(KeptWaker::new(&tasks[0].1)));
         assert!(!seats.one_waits_alone());
         assert!(!seats.find(&mut second));
         seats.look();
@@ -1161,7 +1167,7 @@ mod tests {
         let mut first = Seat::none();
         let mut second = Seat::none();
         seats.wait_alone(&mut first);
-        seats.seat_the_one_alone(Some(tasks[0].1.clone()));
+        seats.seat_the_one_alone(Some(KeptWaker::new(&tasks[0].1)));
         seats.look();
         seats.sit(&mut second, &tasks[1].1);
         // Dropped without another poll. Its task may have been woken

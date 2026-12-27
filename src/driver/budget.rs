@@ -11,6 +11,7 @@
 //! there it is lifted for good.
 
 use std::cell::Cell;
+use std::task::{Context, Poll};
 
 /// Immediate operations a task may complete in one poll before it yields.
 pub(crate) const BUDGET: u32 = 128;
@@ -69,10 +70,19 @@ pub(crate) fn give_back_budget() {
 /// For a channel operation that can finish at once: takes one unit of the
 /// budget, or, with none left, wakes the task again and returns `false`, and
 /// the caller reports "pending" instead.
-pub(crate) fn spend_or_yield(cx: &std::task::Context<'_>) -> bool {
+pub(crate) fn spend_or_yield(cx: &Context<'_>) -> bool {
     if spend_budget() {
         return true;
     }
     cx.waker().wake_by_ref();
     false
+}
+
+/// The other half of [`spend_or_yield`], for a channel that asks
+/// [`spend_budget`] with its lock held, and lets go of it before this: what an
+/// application's waker does may lead back to the channel.
+#[cold]
+pub(crate) fn yield_to_others<T>(cx: &Context<'_>) -> Poll<T> {
+    cx.waker().wake_by_ref();
+    Poll::Pending
 }

@@ -6,11 +6,11 @@ use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use giong::sync::{broadcast, watch, Mutex, Notify, RwLock, Semaphore, TryAcquireError};
-use giong::time::{interval, interval_at, sleep, timeout, MissedTickBehavior};
+use giong::time::{interval, interval_at, sleep, timeout, Interval, MissedTickBehavior};
 
 /// Long enough that only a lost wake-up runs into it.
 const HANG: Duration = Duration::from_secs(20);
@@ -530,6 +530,179 @@ fn notify_waiters_wakes_more_than_one_batch() {
     });
 }
 
+/// One call may wake many, whose wakers are somebody else's code. The panic
+/// of one came out of the call, a second one aborted the process, and those
+/// behind it on a channel were never woken.
+#[test]
+fn wakers_that_panic_keep_nobody_else_waiting() {
+    struct Panics;
+    impl std::task::Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("this waker panics");
+        }
+    }
+    let waker = Waker::from(Arc::new(Panics));
+    let mut cx = Context::from_waker(&waker);
+    let limit = Duration::from_secs(20);
+    giong::block_on(async {
+        let notify = Arc::new(Notify::new());
+        let mut broken = [0, 1].map(|_| Box::pin(notify.notified()));
+        for waits in &mut broken {
+            assert!(waits.as_mut().poll(&mut cx).is_pending());
+        }
+        let last = notify.clone();
+        let last = giong::spawn(async move { last.notified().await });
+        giong::yield_now().await;
+        notify.notify_waiters();
+        let told = timeout(limit, last).await.expect("nobody woke it");
+        told.unwrap();
+
+        let (tx, rx) = giong::sync::mpsc::bounded(1);
+        tx.try_send(0).unwrap();
+        let mut broken = [0, 1].map(|_| Box::pin(tx.send(1)));
+        for waits in &mut broken {
+            assert!(waits.as_mut().poll(&mut cx).is_pending());
+        }
+        let last = tx.clone();
+        let last = giong::spawn(async move { last.send(2).await.is_err() });
+        giong::yield_now().await;
+        drop(rx);
+        let closed = timeout(limit, last).await.expect("nobody woke it");
+        assert!(closed.unwrap());
+    });
+}
+
+/// Whoever waits leaves a clone of its waker, and a waker made by hand may
+/// panic in that. It was counted among those that wait by then, and nobody else
+/// got a place any more. A receive that finds the last value leaves one too, for
+/// the next: it lost the value by that, and the sender that had been given the
+/// room never heard of it.
+#[test]
+fn a_waker_that_panics_when_cloned_keeps_nobody_else_waiting() {
+    use giong::sync::mpsc;
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::{RawWaker, RawWakerVTable};
+    thread_local! {
+        /// How many clones it lets anybody make before it panics.
+        static LEFT: Cell<usize> = const { Cell::new(0) };
+    }
+    fn clone(_: *const ()) -> RawWaker {
+        let left = LEFT.get().checked_sub(1);
+        LEFT.set(left.expect("this waker panics when it is cloned"));
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, |_| {}, |_| {}, |_| {});
+    // SAFETY: the functions use no data.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    giong::block_on(async {
+        let (tx, mut rx) = mpsc::bounded(1);
+        tx.try_send(0).unwrap();
+        let send = AssertUnwindSafe(|| pin!(tx.send(1)).poll(&mut cx).is_ready());
+        assert!(catch_unwind(send).is_err(), "it was not cloned");
+
+        assert_eq!(rx.try_recv(), Ok(0));
+        tx.try_send(2).unwrap();
+        let sender = giong::spawn(async move { tx.send(3).await.is_ok() });
+        giong::yield_now().await;
+        assert_eq!(pin!(rx.recv()).poll(&mut cx), Poll::Ready(Some(2)));
+        let next = timeout(HANG, rx.recv()).await;
+        assert_eq!(next.expect("nobody woke the sender"), Some(3));
+        assert!(sender.await.unwrap());
+
+        // It waits for more than there are: nobody will give any back.
+        let permits = Semaphore::new(1);
+        let mut acquire = || {
+            let poll = || pin!(permits.acquire_many(2)).poll(&mut cx).is_ready();
+            catch_unwind(AssertUnwindSafe(poll)).ok()
+        };
+        assert_eq!(acquire(), None, "it was not cloned");
+        assert!(permits.try_acquire().is_ok());
+        // One clone is made, and it is the one that is kept: a second, once
+        // the semaphore says that somebody waits, could panic too late.
+        LEFT.set(1);
+        assert_eq!(acquire(), Some(false));
+        assert!(permits.try_acquire().is_ok());
+    });
+}
+
+/// Whoever sends, or drops its end, calls the waker of the other end. What
+/// that one panics with was the loss of the caller, and aborted the process
+/// when the caller was a task that dropped its end because of a panic.
+#[test]
+fn a_waker_that_panics_is_no_loss_of_whoever_calls_it() {
+    use giong::sync::{mpsc, oneshot};
+    struct Panics(AtomicUsize);
+    impl std::task::Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("this waker panics");
+        }
+    }
+    /// Drops `end` in a task that panics.
+    async fn unwind(end: impl Sized + 'static) {
+        let task = giong::spawn(async move {
+            let _end = end;
+            panic!("on purpose");
+        });
+        let why = task.await.unwrap_err().try_into_panic().unwrap();
+        assert_eq!(why.downcast_ref::<&str>(), Some(&"on purpose"));
+    }
+    let panics = Arc::new(Panics(AtomicUsize::new(0)));
+    let waker = Waker::from(panics.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut calls = 0;
+    // One call of the waker since the last look.
+    let mut called = move || {
+        calls += 1;
+        assert_eq!(panics.0.load(Ordering::Relaxed), calls);
+    };
+    giong::block_on(async {
+        // A value sent, a sender dropped, a receiver dropped.
+        let (tx, mut rx) = oneshot::channel();
+        assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+        tx.send(1).unwrap();
+        called();
+        assert_eq!(rx.await, Ok(1));
+        let (tx, mut rx) = oneshot::channel::<()>();
+        assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+        unwind(tx).await;
+        called();
+        assert!(rx.await.is_err());
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut closed = Box::pin(tx.closed());
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+        unwind(rx).await;
+        called();
+        closed.await;
+
+        let (tx, mut rx) = mpsc::unbounded();
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        tx.send(2).unwrap();
+        called();
+        assert_eq!(rx.recv().await, Some(2));
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        unwind(tx).await;
+        called();
+        assert_eq!(rx.recv().await, None);
+
+        let (tx, mut rx) = mpsc::bounded(1);
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        tx.send(3).await.unwrap();
+        called();
+        assert_eq!(rx.recv().await, Some(3));
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        tx.try_send(4).unwrap();
+        called();
+        assert_eq!(rx.recv().await, Some(4));
+        assert!(pin!(rx.recv()).poll(&mut cx).is_pending());
+        unwind(tx).await;
+        called();
+        assert_eq!(rx.recv().await, None);
+    });
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "minutes long under Miri")]
 fn notify_ping_pong_between_threads_loses_no_wake_up() {
@@ -814,20 +987,33 @@ fn broadcast_fans_out_across_workers() {
 
 // ----------------------------------------------------------------- interval
 
+/// An interval and its first tick, taken within the period: the second one is
+/// due a period after it only then. Where the machine stalled in between,
+/// another interval is made.
+async fn started(period: Duration) -> (Interval, Instant) {
+    loop {
+        let mut every = interval(period);
+        let first = every.tick().await;
+        if first.elapsed() < period {
+            return (every, first);
+        }
+    }
+}
+
 #[test]
 fn interval_ticks_on_its_schedule() {
     giong::block_on(async {
-        let mut every = interval(Duration::from_millis(20));
-        let first = every.tick().await;
+        let period = Duration::from_millis(20);
+        let (mut every, first) = started(period).await;
         let second = every.tick().await;
-        let third = every.tick().await;
+        assert_eq!(second, first + period);
         // On the grid, whatever the load: a tick taken a period or more late
         // skips to the next deadline ahead.
-        assert_eq!(second - first, Duration::from_millis(20));
+        let third = every.tick().await;
         assert!(third > second);
-        assert_eq!((third - second).as_nanos() % 20_000_000, 0);
+        assert_eq!((third - second).as_nanos() % period.as_nanos(), 0);
         assert!(Instant::now() >= third);
-        assert_eq!(every.period(), Duration::from_millis(20));
+        assert_eq!(every.period(), period);
     });
 }
 
@@ -835,9 +1021,8 @@ fn interval_ticks_on_its_schedule() {
 fn interval_skips_missed_ticks_by_default() {
     giong::block_on(async {
         let period = Duration::from_millis(20);
-        let mut every = interval(period);
+        let (mut every, start) = started(period).await;
         assert_eq!(every.missed_tick_behavior(), MissedTickBehavior::Skip);
-        let start = every.tick().await;
         std::thread::sleep(period * 3 + period / 2); // the worker is stalled
         let late = every.tick().await;
         assert_eq!(late, start + period); // the missed tick fires once
@@ -973,4 +1158,69 @@ fn a_broadcast_send_wakes_each_waiting_receiver_once() {
         drop(tx);
         assert_eq!(wakes.load(Ordering::SeqCst), receivers * 5);
     }
+}
+
+/// Whichever end of a `oneshot` leaves last drops the waker that the receiver
+/// left there. A panic in its destructor was the loss of whoever sent.
+#[test]
+fn a_waker_that_panics_when_dropped_is_no_loss_of_who_sends() {
+    struct Bomb;
+    impl Wake for Bomb {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the destructor of this waker panics");
+        }
+    }
+    giong::block_on(async {
+        let (tx, mut rx) = giong::sync::oneshot::channel();
+        let waker = Waker::from(Arc::new(Bomb));
+        let polled = Pin::new(&mut rx).poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        // The channel's is the last reference.
+        drop(waker);
+        drop(rx);
+        assert_eq!(tx.send(1), Err(1));
+    });
+}
+
+// -------------------------------------------- values whose destructor panics
+
+/// Panics when dropped, if told to.
+struct Value(bool);
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        if self.0 && !std::thread::panicking() {
+            panic!("the destructor of this value panics");
+        }
+    }
+}
+
+/// The receiver goes with the values nobody took, and a new value replaces
+/// the old one. What one of them panics with is the loss of whoever dropped
+/// it: the tasks at the other end were not told, and waited for good.
+#[test]
+fn a_value_that_panics_when_dropped_keeps_nobody_waiting() {
+    giong::block_on(async {
+        let (tx, rx) = giong::sync::mpsc::bounded(1);
+        assert!(tx.try_send(Value(true)).is_ok());
+        let waits = giong::spawn(async move { tx.send(Value(false)).await.is_err() });
+        giong::yield_now().await;
+        let closes = giong::spawn(async move { drop(rx) });
+        assert!(closes.await.unwrap_err().is_panic());
+        let closed = timeout(HANG, waits).await.expect("nobody told the sender");
+        assert!(closed.unwrap());
+
+        let (tx, mut rx) = watch::channel(Value(true));
+        let waits = giong::spawn(async move { rx.changed().await.is_ok() });
+        giong::yield_now().await;
+        let tx = Arc::new(tx);
+        let sender = tx.clone();
+        let sends = giong::spawn(async move { sender.send(Value(false)) });
+        assert!(sends.await.unwrap_err().is_panic());
+        let changed = timeout(HANG, waits).await;
+        assert!(changed.expect("nobody told the receiver").unwrap());
+    });
 }

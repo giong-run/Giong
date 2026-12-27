@@ -534,8 +534,13 @@ impl Config {
         roots.clone().map_err(|e| {
             Error::config(format!(
                 "rediss:// uses TLS checked against the machine's certificate authorities, but \
-                 they could not be loaded ({e}); give the server's authority with \
-                 ?cacert=/path/ca.pem or Config::tls"
+                 they could not be loaded ({e}){}",
+                // A sealed process cannot open a file of its own either.
+                if giong::sandbox::cannot_open_files() {
+                    ""
+                } else {
+                    "; give the server's authority with ?cacert=/path/ca.pem or Config::tls"
+                }
             ))
         })
     }

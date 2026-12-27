@@ -1819,6 +1819,79 @@ fn a_send_dropped_before_the_end_of_the_turn_is_not_sent() {
     });
 }
 
+/// The waker of a queued datagram may be the last to own the task that sends
+/// another one. Where it goes, that one leaves the queue too, which must not
+/// point to its buffer any more. (On macOS a send does not wait in a queue.)
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_queued_send_may_take_another_one_out_of_the_queue_with_it() {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Wake, Waker};
+
+    type Send = Pin<Box<dyn Future<Output = ()>>>;
+    thread_local! {
+        /// What an `Owner` owns, since a waker has to be `Send`.
+        static OWNED: RefCell<Option<Send>> = const { RefCell::new(None) };
+    }
+    struct Owner;
+    impl Wake for Owner {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            drop(OWNED.take());
+        }
+    }
+    fn waits(send: &mut Send, waker: &Waker) -> bool {
+        let polled = send.as_mut().poll(&mut Context::from_waker(waker));
+        polled.is_pending()
+    }
+    fn owner_of(mut send: Send) -> Waker {
+        assert!(waits(&mut send, Waker::noop()));
+        OWNED.set(Some(send));
+        Waker::from(Arc::new(Owner))
+    }
+    giong::block_on(async {
+        let a = Rc::new(socket().0);
+        let (b, b_addr) = socket();
+        let send = |text: &'static str| -> Send {
+            let a = a.clone();
+            Box::pin(async move {
+                a.send_to(text.as_bytes().to_vec(), b_addr).await.0.unwrap();
+            })
+        };
+        let busy = giong::spawn(async {
+            for _ in 0..4 {
+                giong::yield_now().await;
+            }
+        });
+        // Another waker takes the place of the owner.
+        let mut kept = send("kept");
+        let owner = owner_of(send("owned"));
+        assert!(waits(&mut kept, &owner));
+        drop(owner);
+        assert!(waits(&mut kept, Waker::noop()));
+        assert!(OWNED.with_borrow(Option::is_none), "the waker is kept");
+        // The owner goes with the datagram that it was kept for.
+        let mut given_up = send("given up");
+        let owner = owner_of(send("owned"));
+        assert!(waits(&mut given_up, &owner));
+        drop(owner);
+        drop(given_up);
+        assert!(OWNED.with_borrow(Option::is_none), "the waker is kept");
+
+        busy.await.unwrap();
+        kept.await;
+        send("last").await;
+        for expected in ["kept", "last"] {
+            let got = timeout(Duration::from_secs(5), b.recv()).await;
+            assert_eq!(&got.unwrap().unwrap()[..], expected.as_bytes());
+        }
+    });
+}
+
 #[test]
 fn one_task_sends_in_order_while_others_run() {
     giong::block_on(async {

@@ -758,9 +758,7 @@ impl File {
         } else {
             Io::CloseFile { fd: handle }
         };
-        mem::forget(self);
-        // SAFETY: the operation has no pointers.
-        let (res, _, ()) = unsafe { Op::new(io, ()) }.await;
+        let res = crate::op::close(io, self).await;
         if res < 0 {
             Err(os_err(res))
         } else {

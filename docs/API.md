@@ -80,6 +80,7 @@ The main parts of giong, area by area, with the names to look up on [docs.rs](ht
 | JSON | [`giong-json`](../giong-json/README.md): `parse`, `json!`, `Value`, `Options` (the limits); with `serde`, `giong_json::serde::from_slice` / `to_vec` for typed values |
 | gzip, zlib, deflate | [`giong-flate`](../giong-flate/README.md): in one call or in steps, with a limit on the output |
 | AI models | [`giong-gateway`](../giong-gateway/README.md): one OpenAI- and Anthropic-compatible address in front of local engines and the providers' own APIs; a program (`giong gateway`, `giong serve`) or a library |
+| MCP servers | [`giong-mcp-server`](../giong-mcp-server/README.md): `Mcp`, `Tool`, `Prompt`, `Resource`, `Template`, `Updates`; `Call::ask` and `Call::once`; over HTTP and stdio, for MCP 2026-07-28 and the three versions before it |
 | Tokio-ecosystem crates | [`giong-compat`](../giong-compat/README.md): `Compat::new(stream)` implements `AsyncRead`, `AsyncWrite` and `AsyncBufRead` from `tokio::io` and `futures_io` for `TcpStream`, `UnixStream` and `TlsStream`, for crates that take a stream and are driven by you (h2, tokio-rustls, tokio-tungstenite, hyper's `conn`, tokio-util's codecs) |
 
 ## Small programs

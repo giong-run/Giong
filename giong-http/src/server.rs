@@ -1,5 +1,6 @@
 //! The accept loop and the per-connection state machine.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::{Entry, HashMap};
@@ -38,6 +39,13 @@ use crate::trailers::Trailers;
 
 /// Responses to pipelined requests are sent together, up to this many bytes.
 const FLUSH_AT: usize = 64 * 1024;
+/// How many times a write of a streamed body waits a turn of the worker for
+/// the producer's next small piece to join it, while the producer has one
+/// ready each time: 16 pieces of 4 KiB fill a write of `FLUSH_AT`, and tiny
+/// ones are not held back for longer than that. A producer that had nothing
+/// ready is not waited for again until it sends faster than the connection
+/// writes.
+pub(crate) const GATHER_ROUNDS: u8 = 16;
 /// A body at least this large is not copied after its head: the two go out
 /// in one vectored write instead (see `Transport::write_all_with_body`).
 const SEPARATE_BODY_AT: usize = 32 * 1024;
@@ -69,13 +77,21 @@ const IDLE_BLANK_LINES: usize = 2;
 /// Runs `f`; a panic comes back as `Err` instead of unwinding into the
 /// connection. The panic hook has reported it by then.
 pub(crate) fn catching<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(drop_quietly)
+    catch_unwind(AssertUnwindSafe(f)).map_err(drop_payload)
 }
 
 /// Drops `value`, and swallows a panic of its destructor: a handler's
 /// future that panicked once may panic again while it is dropped.
 pub(crate) fn drop_quietly<T>(value: T) {
-    let _ = catch_unwind(AssertUnwindSafe(move || drop(value)));
+    let _ = catching(move || drop(value));
+}
+
+/// Drops what a panic carried. It is the application's as well, and may panic
+/// when it is dropped; what that one carries is leaked.
+#[cold]
+#[inline(never)]
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    mem::forget(catch_unwind(AssertUnwindSafe(move || drop(payload))));
 }
 
 /// A handler's future whose panic becomes `Err`. A handler that panics
@@ -913,7 +929,11 @@ impl Server {
     ///   by default): only parked connections move;
     /// - the old process stopped (`SIGTERM`) once the new one has started;
     /// - `path` in a directory only the service's user can write, such as
-    ///   systemd's `$RUNTIME_DIRECTORY`.
+    ///   systemd's `$RUNTIME_DIRECTORY`;
+    /// - a `path` for each server of the process, where it has several (a
+    ///   public one and an internal one, HTTP beside HTTPS): those that share
+    ///   one share the connections that come in by it, so each would answer
+    ///   clients of the other.
     ///
     /// HTTP/2, kernel TLS and TLS 1.2 connections close as at any shutdown.
     /// A connection handed over cannot change its TLS keys later: a
@@ -2217,7 +2237,9 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
     let listener = match crate::handoff::listener(path) {
         Ok(listener) => listener,
         Err(e) => {
-            eprintln!(
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
                 "giong-http: cannot take connections over at {}: {e}",
                 path.display()
             );
@@ -2235,20 +2257,24 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
             Err(e) => crate::handoff::note_failure(&e),
         }
     };
-    // This loop's share of what any loop of the process receives.
+    // This loop's share of what any loop of the process receives. Whichever
+    // loop deals it out, its connections are this one's, in its budget.
     let take_up = {
         let (weak, parking) = (weak.clone(), parking.clone());
+        let budget = giong::budget::current();
         move |share: &crate::handoff::Share| {
-            let Some(slots) = weak.upgrade() else {
-                return;
-            };
-            // The slot first: a connection taken out of the share runs.
-            while let Some(slot) = slots.try_take() {
-                let Some(conn) = share.next() else {
+            giong::budget::within(budget.as_ref(), || {
+                let Some(slots) = weak.upgrade() else {
                     return;
                 };
-                attach(conn, slot, &parking);
-            }
+                // The slot first: a connection taken out of the share runs.
+                while let Some(slot) = slots.try_take() {
+                    let Some(conn) = share.next() else {
+                        return;
+                    };
+                    attach(conn, slot, &parking);
+                }
+            })
         }
     };
     let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
@@ -2272,7 +2298,11 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                 };
                 if let Err(e) = crate::handoff::receive(stream, P::KIND, adopt).await {
                     crate::handoff::note_failure(&e);
-                    eprintln!("giong-http: a hand-over from an older process failed: {e}");
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "giong-http: a hand-over from an older process failed: {e}"
+                    );
                 }
             }));
         }
@@ -2347,7 +2377,7 @@ impl SlotWaiters {
             // Not under the borrow.
             let waker = self.0.borrow_mut().pop();
             if let Some(waker) = waker {
-                waker.wake();
+                crate::wake(waker);
             }
         }
     }
@@ -3016,7 +3046,9 @@ fn note_refused_connection(reserve: u64) {
             return;
         }
         refused.set((0, Some(now)));
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1121 refused {} connection(s) on this worker: less than {} MiB \
              of memory is left to the process, its min_free_memory; see docs/errors/E1121.md",
             count + 1,
@@ -3040,7 +3072,9 @@ fn note_refused_address(max: u32, ip: Option<IpAddr>) {
         let from = ip
             .map(|ip| format!(", the last from {ip}"))
             .unwrap_or_default();
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1124 refused {} connection(s) on this worker from addresses that \
              had {max} open, its max_connections_per_ip{from}; see docs/errors/E1124.md",
             count + 1,
@@ -3079,7 +3113,9 @@ fn note_out_of_files(e: &io::Error) {
         let limits = open_files_limits()
             .map(|(soft, hard)| format!(" (open files: {soft}, hard limit {hard})"))
             .unwrap_or_default();
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "giong-http: GIONG-E1123 could not accept {} connection(s) on this worker: {e}{limits}; \
              new clients wait in the listen queue until a connection closes. Raise the hard \
              limit on open files (docker run --ulimit nofile=, LimitNOFILE= in systemd) or \
@@ -4464,15 +4500,38 @@ impl<T: Transport> Conn<T> {
         async move {
             // A large piece went out without the CRLF that ends its chunk.
             let mut open = false;
+            // How often more small pieces may still be waited for before the
+            // next write, plus one; 0 once the producer had none ready. A
+            // guess at first.
+            let mut gather = GATHER_ROUNDS + 1;
             loop {
-                let waiting = body.is_waiting();
+                let mut waiting = body.is_waiting();
+                if waiting
+                    && gather > 1
+                    && !self.out.is_empty()
+                    && self.out.len() < FLUSH_AT
+                    && matches!(self.body, Body::Empty)
+                {
+                    // Taking the last piece woke the producer: it runs before
+                    // what there is goes out, so that a producer that is
+                    // always ready costs a write per `FLUSH_AT`, not one per
+                    // piece.
+                    giong::yield_now().await;
+                    waiting = body.is_waiting();
+                    gather = if waiting { 0 } else { gather - 1 };
+                }
                 if waiting && self.buf.capacity() != 0 {
                     self.release_read_buffer();
                 }
                 // Nothing more yet: what there is goes out now. And nothing may
                 // be appended after a separate body.
-                if waiting || !matches!(self.body, Body::Empty) {
+                if waiting || self.out.len() >= FLUSH_AT || !matches!(self.body, Body::Empty) {
                     self.flush().await?;
+                    // A producer that kept up still does; one that did not
+                    // does now if it sent a piece during the write.
+                    if gather > 0 || !body.is_waiting() {
+                        gather = GATHER_ROUNDS + 1;
+                    }
                 }
                 // The next piece may be minutes away: neither buffer is kept.
                 if body.is_waiting() {
@@ -5526,7 +5585,6 @@ mod tests {
     fn a_shared_piece_of_4_kib_goes_to_the_transport_uncopied() {
         /// What reached the transport: plain bytes, or a piece with what goes
         /// before and after it.
-        #[derive(Debug, PartialEq)]
         enum Wrote {
             Plain(Vec<u8>),
             Shared(Vec<u8>, *const u8, &'static [u8]),
@@ -5588,15 +5646,23 @@ mod tests {
         let wrote = notes.take();
         let shared: Vec<_> = wrote
             .iter()
-            .filter(|w| matches!(w, Wrote::Shared(..)))
+            .filter_map(|w| match w {
+                Wrote::Shared(head, piece, end) => Some((head, *piece, *end)),
+                Wrote::Plain(_) => None,
+            })
             .collect();
-        let frame = Wrote::Shared(b"1000\r\n".to_vec(), large.as_ptr(), b"\r\n");
-        assert_eq!(shared, [&frame]);
+        let [(head, piece, b"\r\n")] = shared[..] else {
+            panic!("{} shared writes", shared.len());
+        };
+        assert_eq!(piece, large.as_ptr());
+        // What was sent before it may be in the same write.
+        assert!(head.ends_with(b"\r\n1000\r\n"));
         for piece in [&small, &large] {
             let chunk = [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat();
             let copied = |w: &Wrote| match w {
-                Wrote::Plain(bytes) => bytes.windows(chunk.len()).any(|w| w == chunk),
-                Wrote::Shared(..) => false,
+                Wrote::Plain(bytes) | Wrote::Shared(bytes, ..) => {
+                    bytes.windows(chunk.len()).any(|w| w == chunk)
+                }
             };
             assert!(wrote.iter().any(copied), "{} bytes", piece.len());
         }
@@ -5604,6 +5670,176 @@ mod tests {
             (Arc::strong_count(&small), Arc::strong_count(&large)),
             (1, 1)
         );
+    }
+
+    /// Serves `request` over a transport that keeps each write apart, with a
+    /// body of which `produce` sends the pieces from a task of its own; it
+    /// can see what was written so far.
+    fn writes_of_a_streamed_body<P, F>(request: Vec<u8>, produce: P) -> Vec<Vec<u8>>
+    where
+        P: Fn(crate::BodySender, Rc<RefCell<Vec<Vec<u8>>>>) -> F + 'static,
+        F: Future<Output = ()> + 'static,
+    {
+        struct Writes(RefCell<Vec<u8>>, Rc<RefCell<Vec<Vec<u8>>>>);
+
+        impl Transport for Writes {
+            type Chunk = Vec<u8>;
+
+            async fn recv(&self) -> io::Result<Vec<u8>> {
+                Ok(self.0.take())
+            }
+
+            // In flight for a few turns, as in the kernel.
+            async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+                self.1.borrow_mut().push(buf.clone());
+                turns(3).await;
+                (Ok(()), buf)
+            }
+
+            async fn close_write(&self) {}
+        }
+
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let finished = Rc::new(Cell::new(false));
+        giong::block_on(async {
+            let (seen, finished) = (writes.clone(), finished.clone());
+            let handler = move |_: Request| {
+                let (tx, body) = Body::channel();
+                let (producing, finished) = (produce(tx, seen.clone()), finished.clone());
+                drop(giong::spawn(async move {
+                    producing.await;
+                    finished.set(true);
+                }));
+                async { Response::new(200).body(body) }
+            };
+            let stream = Writes(RefCell::new(request), writes.clone());
+            let server = Server::new().http2_prior_knowledge(true);
+            server.serve_connection(stream, Rc::new(handler)).await;
+        });
+        assert!(finished.get(), "the producer panicked");
+        writes.take()
+    }
+
+    /// GET / over HTTP/1.1, and over HTTP/2 with windows of 16 MiB.
+    fn both_requests() -> [Vec<u8>; 2] {
+        let http1 = b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec();
+        let mut http2 = Scripted::start();
+        http2.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0]);
+        http2.extend_from_slice(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        [http1, http2]
+    }
+
+    /// A producer that always has its next piece ready paid for a write, and
+    /// a turn of the worker, with every piece.
+    #[test]
+    fn small_pieces_of_a_fast_producer_leave_together() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, _| async move {
+                for i in 0..60 {
+                    tx.send(vec![b'A' + i; 1024]).await.unwrap();
+                }
+            });
+            assert!(
+                writes.len() <= 10,
+                "{} writes for 60 pieces of 1 KiB",
+                writes.len()
+            );
+            let all = writes.concat();
+            for i in 0..60 {
+                let sent = all.iter().filter(|&&b| b == b'A' + i).count();
+                assert!(sent >= 1024, "piece {i}: {sent} bytes");
+            }
+            // In order.
+            let at = |i| all.windows(64).position(|w| w == [b'A' + i; 64]).unwrap();
+            assert!((1..60).all(|i| at(i - 1) < at(i)));
+        }
+    }
+
+    /// A download from a producer that is always ready goes out as it is
+    /// made: neither a write nor what waits for one grows with the body.
+    #[test]
+    fn a_long_body_leaves_in_writes_of_about_64_kib() {
+        const PIECE: usize = 16_000;
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                for i in 1..=64 {
+                    tx.send(vec![b'x'; PIECE]).await.unwrap();
+                    let written: usize = seen.borrow().iter().map(Vec::len).sum();
+                    let held = (i * PIECE).saturating_sub(written);
+                    assert!(held <= 2 * FLUSH_AT, "{held} bytes held at piece {i}");
+                }
+            });
+            let sent: usize = writes.iter().map(Vec::len).sum();
+            assert!(sent > 64 * PIECE);
+            let largest = writes.iter().map(Vec::len).max().unwrap();
+            assert!(largest <= FLUSH_AT + PIECE + 100, "a write of {largest}");
+            assert!(writes.len() <= 24, "{} writes", writes.len());
+        }
+    }
+
+    /// Lets the worker's other tasks run this many times.
+    async fn turns(count: u32) {
+        for _ in 0..count {
+            giong::yield_now().await;
+        }
+    }
+
+    /// The turns of the worker until `piece`, just sent, is written.
+    async fn turns_until_written(seen: &RefCell<Vec<Vec<u8>>>, piece: &[u8]) -> u32 {
+        let written = || {
+            seen.borrow()
+                .concat()
+                .windows(piece.len())
+                .any(|w| w == piece)
+        };
+        let mut took = 0;
+        while !written() {
+            took += 1;
+            assert!(took < 20, "a piece is held back");
+            turns(1).await;
+        }
+        took
+    }
+
+    /// Nothing is held back for a producer that pauses: each piece is written
+    /// before the next one is asked for.
+    #[test]
+    fn a_piece_leaves_at_once_when_no_other_is_ready() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                let mut first = None;
+                for i in 0..5 {
+                    let piece = [b'A' + i; 100];
+                    tx.send(piece).await.unwrap();
+                    let took = turns_until_written(&seen, &piece).await;
+                    turns(10).await;
+                    // The first was held for one more, which did not come.
+                    let first = *first.get_or_insert(took);
+                    assert!(i == 0 || took < first, "piece {i}: {took} turns");
+                }
+            });
+            assert!(writes.len() >= 5);
+        }
+    }
+
+    /// One that paused is waited for again once it sends faster than the
+    /// connection writes.
+    #[test]
+    fn pieces_leave_together_again_after_a_pause() {
+        for request in both_requests() {
+            let writes = writes_of_a_streamed_body(request, |tx, seen| async move {
+                for i in 0..3 {
+                    let piece = [b'A' + i; 100];
+                    tx.send(piece).await.unwrap();
+                    turns_until_written(&seen, &piece).await;
+                    turns(10).await;
+                }
+                for _ in 0..60 {
+                    tx.send(vec![b'x'; 1024]).await.unwrap();
+                }
+            });
+            assert!(writes.len() <= 16, "{} writes", writes.len());
+        }
     }
 
     /// A shared handler answers through the handler it shares, and keeps its

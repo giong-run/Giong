@@ -91,6 +91,7 @@ mod alarm;
 use super::budget::spend_budget;
 use super::{Io, MultiIo, MultiKind, MultiPoll, Park, Start, BUFFER_SHIFT, F_BUFFER, F_MORE};
 use crate::buf::{BufPool, RecvBuf};
+use crate::executor::KeptWaker;
 use crate::slab::Slab;
 
 /// A call that succeeds at once reports nothing to the port.
@@ -222,7 +223,7 @@ impl Drop for Accepting {
 
 enum State {
     /// In flight; its future waits.
-    Waiting(Waker),
+    Waiting(KeptWaker),
     /// Completed; the future has not collected the result yet.
     Done(i32),
     /// The future is gone. The resources the kernel may still touch wait
@@ -452,7 +453,7 @@ struct Multi {
     io: Option<MultiIo>,
     /// The tasks that wait for it: several may receive on one socket, and
     /// each of them is woken when something arrives.
-    wakers: Vec<Waker>,
+    wakers: Vec<KeptWaker>,
     /// The receive that waits or `AcceptEx` in flight; null if none.
     pending: *mut Record,
     /// What completed and was not collected yet.
@@ -470,7 +471,7 @@ impl Multi {
     /// Has `waker` woken when the operation in flight completes.
     fn wait(&mut self, waker: &Waker) {
         if !self.wakers.iter().any(|w| w.will_wake(waker)) {
-            self.wakers.push(waker.clone());
+            self.wakers.push(KeptWaker::new(waker));
         }
     }
 }
@@ -820,7 +821,12 @@ impl Iocp {
             }
             Io::CloseFile { fd } => {
                 self.registered.remove(&(fd as usize));
-                let record = Self::record(ptr::null_mut(), false, State::Waiting(waker.clone()), 0);
+                let record = Self::record(
+                    ptr::null_mut(),
+                    false,
+                    State::Waiting(KeptWaker::new(waker)),
+                    0,
+                );
                 self.inflight += 1;
                 let (port, fd, at) = (self.port.clone(), fd as usize, record as usize);
                 // No cancel: a close the caller gave up on still closes.
@@ -833,7 +839,12 @@ impl Iocp {
                 return Start::Submitted(self.ops.insert(Slot::Single(record)));
             }
             Io::Blocking { job } => {
-                let record = Self::record(ptr::null_mut(), false, State::Waiting(waker.clone()), 0);
+                let record = Self::record(
+                    ptr::null_mut(),
+                    false,
+                    State::Waiting(KeptWaker::new(waker)),
+                    0,
+                );
                 let cancel = super::blocking::Cancel::new();
                 // SAFETY: the record was just made and is ours.
                 unsafe { (*record).extra = Extra::Cancel(cancel.clone()) };
@@ -872,7 +883,12 @@ impl Iocp {
         if let Err(e) = self.register(handle, socket) {
             return Start::Done(e, 0);
         }
-        let record = Self::record(handle, socket, State::Waiting(waker.clone()), offset);
+        let record = Self::record(
+            handle,
+            socket,
+            State::Waiting(KeptWaker::new(waker)),
+            offset,
+        );
         let ov = record.cast::<OVERLAPPED>();
         let mut transferred = 0u32;
         // SAFETY: the record was just made; `Op` guarantees the header and
@@ -1211,7 +1227,7 @@ impl Iocp {
             }
             State::Waiting(current) => {
                 if !current.will_wake(waker) {
-                    *current = waker.clone();
+                    *current = KeptWaker::new(waker);
                 }
                 Poll::Pending
             }

@@ -2,8 +2,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use giong::time::sleep;
 
@@ -103,6 +107,476 @@ fn panic_in_main_future_propagates() {
     giong::block_on(async {
         giong::yield_now().await;
         panic!("main exploded");
+    });
+}
+
+/// A waker of the application that panics, and counts how often it was called.
+#[derive(Default)]
+struct Panics(AtomicUsize);
+
+impl std::task::Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        std::panic::panic_any(Payload);
+    }
+}
+
+/// What a panic carries, and panics once more when it is dropped.
+struct Payload;
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        panic!("the payload of this panic panics too");
+    }
+}
+
+/// Panics when it is dropped, with such a payload.
+struct PanicsTwice;
+
+impl Drop for PanicsTwice {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            std::panic::panic_any(Payload);
+        }
+    }
+}
+
+/// The wakers of tasks never panic. One that an application writes may, and
+/// the event loop calls it outside any task: when a timer or an operation is
+/// done, or a task that is awaited. Its panic ended the runtime. Now nothing
+/// is lost but the wake-up, not even what it was to tell of.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_waker_that_panics_ends_nothing_else() {
+    giong::block_on(async {
+        let panics = Arc::new(Panics::default());
+        let waker = std::task::Waker::from(panics.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let (reader, writer) = giong::net::UnixStream::pair().unwrap();
+        let (tx, rx) = giong::sync::oneshot::channel::<()>();
+        // On a slow machine it may be due before it is polled.
+        let timer = loop {
+            let mut timer = Box::pin(sleep(Duration::from_millis(5)));
+            if timer.as_mut().poll(&mut cx).is_pending() {
+                break timer;
+            }
+        };
+        let mut read = Box::pin(reader.recv());
+        let mut ends = Box::pin(giong::spawn(async move { rx.await.is_ok() }));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert!(ends.as_mut().poll(&mut cx).is_pending());
+
+        // Due in the same turn as the timer above, or the next.
+        let other = giong::spawn(sleep(Duration::from_millis(5)));
+        writer.write_all("for the reader").await.0.unwrap();
+        tx.send(()).unwrap();
+        other.await.unwrap();
+        let start = Instant::now();
+        while panics.0.load(Ordering::Relaxed) < 3 {
+            assert!(start.elapsed() < Duration::from_secs(20), "not all woken");
+            sleep(Duration::from_millis(1)).await;
+        }
+        timer.await;
+        assert_eq!(&read.await.unwrap()[..], b"for the reader");
+        assert!(ends.await.unwrap());
+    });
+}
+
+/// What an application hands to the runtime and its destructor panics: a
+/// buffer, or the last reference to a waker.
+struct Bomb(Vec<u8>);
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            panic!("this destructor panics");
+        }
+    }
+}
+
+// SAFETY: the bytes are those of the vector, which nothing changes or moves
+// while the value lives.
+unsafe impl giong::IoBuf for Bomb {
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Wakes nobody, and counts that.
+struct BombWaker(Arc<AtomicUsize>, #[allow(dead_code)] Bomb);
+
+impl std::task::Wake for BombWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Polls `fut` with a waker of which only the runtime keeps a reference;
+/// `woken` counts its calls.
+fn poll_with_a_bomb<F: Future>(fut: Pin<&mut F>, woken: &Arc<AtomicUsize>) -> Poll<F::Output> {
+    let waker = std::task::Waker::from(Arc::new(BombWaker(woken.clone(), Bomb(Vec::new()))));
+    let polled = fut.poll(&mut std::task::Context::from_waker(&waker));
+    let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(waker)));
+    assert!(last.is_ok(), "the runtime did not keep it");
+    polled
+}
+
+/// The event loop drops the buffer of a cancelled operation when the kernel
+/// has let go of it, and the wakers that it has called. A panic in either
+/// destructor ended the runtime with every task in it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_buffer_or_waker_that_panics_when_dropped_ends_nothing_else() {
+    giong::block_on(async {
+        let (full, _unread) = giong::net::UnixStream::pair().unwrap();
+        let write = full.write_all(Bomb(vec![1; 8 << 20]));
+        let cancelled = giong::time::timeout(Duration::from_millis(5), write).await;
+        assert!(cancelled.is_err());
+
+        // A write that waits for the reader, with a waker of its own.
+        let woken = Arc::new(AtomicUsize::new(0));
+        let (writer, reader) = giong::net::UnixStream::pair().unwrap();
+        let mut write = Box::pin(writer.write_all(vec![1; 8 << 20]));
+        assert!(poll_with_a_bomb(write.as_mut(), &woken).is_pending());
+        let start = Instant::now();
+        while woken.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "not woken");
+            let _ = giong::time::timeout(Duration::from_millis(1), reader.recv()).await;
+        }
+        drop(write);
+        sleep(Duration::from_millis(5)).await;
+    });
+}
+
+/// What the runtime still holds when it stops: a panic in one destructor came
+/// out of `block_on` and skipped the rest, so that no other runtime could
+/// start on the thread (`GIONG-E0012`).
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not write to a socket until it is full")]
+fn what_panics_when_dropped_does_not_disturb_the_end_of_the_runtime() {
+    let woken = Arc::new(AtomicUsize::new(0));
+    let ends = giong::block_on(async {
+        // Futures that outlive the runtime, so that it is what drops their
+        // wakers.
+        let mut timer = Box::pin(sleep(Duration::from_secs(1000)));
+        assert!(poll_with_a_bomb(timer.as_mut(), &woken).is_pending());
+        let mut stops = Box::pin(giong::shutdown_signal());
+        assert!(poll_with_a_bomb(stops.as_mut(), &woken).is_pending());
+        let (stream, _open) = giong::net::UnixStream::pair().unwrap();
+        let (single, _open2) = giong::net::UnixStream::pair().unwrap();
+        let mut recv = Box::pin(async move { stream.recv().await.is_ok() });
+        assert!(poll_with_a_bomb(recv.as_mut(), &woken).is_pending());
+        let mut read = Box::pin(async move { single.read(vec![0; 8]).await.0.is_ok() });
+        assert!(poll_with_a_bomb(read.as_mut(), &woken).is_pending());
+        // An operation in flight, with its buffer.
+        let (full, unread) = giong::net::UnixStream::pair().unwrap();
+        drop(giong::spawn(async move {
+            full.write_all(Bomb(vec![1; 8 << 20])).await.0
+        }));
+        giong::yield_now().await;
+        std::mem::forget((timer, stops, recv, read));
+        (unread, _open, _open2)
+    });
+    drop(ends);
+    assert_eq!(giong::block_on(async { 7 }), 7);
+}
+
+/// `peer` is that of a stream whose runtime has ended, and hears no end while
+/// the stream is still open.
+fn assert_closed(peer: giong::net::UnixStream) {
+    let end = giong::block_on(giong::time::timeout(Duration::from_secs(20), peer.recv()));
+    assert!(end.expect("the socket is still open").unwrap().is_empty());
+}
+
+/// The end of a runtime completes the operations of futures that outlive it.
+/// The waker of one may be the last to own a task, whose I/O was given up
+/// while the driver was at work and left for a next turn that never came: a
+/// socket stayed open for good, and a buffer that panics when it is dropped
+/// did so out of `block_on`.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not write to a socket until it is full")]
+fn what_a_waker_gives_up_while_the_runtime_stops_is_closed() {
+    type Task = Pin<Box<dyn Future<Output = ()>>>;
+    // Outside the waker, which has to be `Send`.
+    thread_local!(static TASK: RefCell<Option<Task>> = const { RefCell::new(None) });
+    struct OwnsTask;
+    impl std::task::Wake for OwnsTask {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for OwnsTask {
+        fn drop(&mut self) {
+            drop(TASK.take());
+        }
+    }
+
+    let (peer, _others) = giong::block_on(async {
+        let (stream, peer) = giong::net::UnixStream::pair().unwrap();
+        let (full, unread) = giong::net::UnixStream::pair().unwrap();
+        let mut task = Box::pin(async move {
+            let _stream = stream;
+            let _ = full.write_all(Bomb(vec![1; 8 << 20])).await;
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        TASK.set(Some(task));
+
+        let (silent, open) = giong::net::UnixStream::pair().unwrap();
+        let mut outlives = Box::pin(async move { silent.recv().await.is_ok() });
+        let waker = std::task::Waker::from(Arc::new(OwnsTask));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(outlives.as_mut().poll(&mut cx).is_pending());
+        (peer, (unread, open, outlives))
+    });
+    assert_closed(peer);
+}
+
+/// A buffer may own a stream too. The runtime drops that of an operation in
+/// flight once the kernel has let go of it, which was after it had told the
+/// kernel for the last time what to close.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not write to a socket until it is full")]
+fn what_a_buffer_owns_is_closed_when_the_runtime_stops() {
+    struct OwnsStream(Vec<u8>, #[allow(dead_code)] giong::net::UnixStream);
+    // SAFETY: as for `Bomb`.
+    unsafe impl giong::IoBuf for OwnsStream {
+        fn as_ptr(&self) -> *const u8 {
+            self.0.as_ptr()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    let (peer, _unread) = giong::block_on(async {
+        let (stream, peer) = giong::net::UnixStream::pair().unwrap();
+        let (full, unread) = giong::net::UnixStream::pair().unwrap();
+        drop(giong::spawn(async move {
+            let buffer = OwnsStream(vec![1; 8 << 20], stream);
+            full.write_all(buffer).await.0
+        }));
+        giong::yield_now().await;
+        (peer, unread)
+    });
+    assert_closed(peer);
+}
+
+/// The destructor of such a buffer, or of a waker, may spawn a task too. That
+/// one was dropped with the worker itself, after the last catch, and what it
+/// panicked with came out of `block_on`.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not write to a socket until it is full")]
+fn what_is_spawned_while_the_runtime_stops_is_dropped_as_quietly() {
+    struct Spawns(Vec<u8>);
+    // SAFETY: as for `Bomb`.
+    unsafe impl giong::IoBuf for Spawns {
+        fn as_ptr(&self) -> *const u8 {
+            self.0.as_ptr()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+    impl std::task::Wake for Spawns {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for Spawns {
+        fn drop(&mut self) {
+            let owned = PanicsTwice;
+            drop(giong::spawn(async move { drop(owned) }));
+        }
+    }
+
+    let buffer = giong::block_on(async {
+        let (full, unread) = giong::net::UnixStream::pair().unwrap();
+        drop(giong::spawn(async move {
+            full.write_all(Spawns(vec![1; 8 << 20])).await.0
+        }));
+        giong::yield_now().await;
+        unread
+    });
+    let waker = giong::block_on(async {
+        let (silent, open) = giong::net::UnixStream::pair().unwrap();
+        let mut outlives = Box::pin(async move { silent.recv().await.is_ok() });
+        let waker = std::task::Waker::from(Arc::new(Spawns(Vec::new())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(outlives.as_mut().poll(&mut cx).is_pending());
+        (open, outlives)
+    });
+    drop((buffer, waker));
+    assert_eq!(giong::block_on(async { 7 }), 7);
+}
+
+/// What a waker that the driver calls gives up is cancelled at the next turn
+/// of the event loop, which drops the wakers of those operations. A panic
+/// there ended the runtime, and the operations behind that one were never
+/// cancelled: their buffers were freed, and the kernel still wrote to them.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_waker_that_panics_when_dropped_stops_no_cancellation() {
+    type Reads = Vec<Pin<Box<dyn Future<Output = ()>>>>;
+    thread_local!(static READS: RefCell<Reads> = const { RefCell::new(Vec::new()) });
+    struct GivesUp;
+    impl std::task::Wake for GivesUp {
+        fn wake(self: Arc<Self>) {
+            drop(READS.take());
+        }
+    }
+    giong::block_on(async {
+        let (trigger, pull) = giong::net::UnixStream::pair().unwrap();
+        let mut pulled = Box::pin(trigger.recv());
+        let gives_up = std::task::Waker::from(Arc::new(GivesUp));
+        let mut cx = std::task::Context::from_waker(&gives_up);
+        assert!(pulled.as_mut().poll(&mut cx).is_pending());
+        let before = giong::observe::worker_stats().tracked_ops;
+        let woken = Arc::new(AtomicUsize::new(0));
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            let (silent, peer) = giong::net::UnixStream::pair().unwrap();
+            open.push(peer);
+            let mut read = Box::pin(async move { drop(silent.read(vec![0; 64]).await) });
+            assert!(poll_with_a_bomb(read.as_mut(), &woken).is_pending());
+            READS.with_borrow_mut(|reads| reads.push(read));
+        }
+        assert!(giong::observe::worker_stats().tracked_ops > before);
+        pull.write_all("now").await.0.unwrap();
+        let start = Instant::now();
+        while giong::observe::worker_stats().tracked_ops > before {
+            assert!(start.elapsed() < Duration::from_secs(20), "not cancelled");
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(READS.with_borrow(Vec::is_empty));
+        assert_eq!(&pulled.await.unwrap()[..], b"now");
+    });
+}
+
+/// A stream that is dropped takes the waker of its reader with it, and is
+/// closed whatever that one does: its peer waited for the end for good.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_waker_that_panics_when_dropped_keeps_no_socket_open() {
+    giong::block_on(async {
+        let (stream, peer) = giong::net::UnixStream::pair().unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        assert!(poll_with_a_bomb(std::pin::pin!(stream.recv()), &woken).is_pending());
+        drop(stream);
+        let end = giong::time::timeout(Duration::from_secs(20), peer.recv()).await;
+        assert!(end.expect("the socket is still open").unwrap().is_empty());
+    });
+}
+
+/// Of several tasks that wait on one socket the first is woken, and the next
+/// one when that has been served or has gone. A panic of the first one's waker,
+/// dropped at that moment, came before it: the next one slept on, with a
+/// connection or a datagram there for it, and one that the first had just taken
+/// was lost.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_waker_that_panics_when_dropped_keeps_no_arrival_from_the_next_task() {
+    /// `first` and `second` wait for the same socket, on which `arrive` makes
+    /// something arrive.
+    async fn check<F: Future>(first: F, second: F, arrive: impl FnOnce()) -> F::Output {
+        let woken = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+        let (mut first, mut second) = (Box::pin(first), Box::pin(second));
+        assert!(poll_with_a_bomb(first.as_mut(), &woken[0]).is_pending());
+        assert!(poll_with_a_bomb(second.as_mut(), &woken[1]).is_pending());
+        // By another task than before, whose waker goes then.
+        assert!(poll_with_a_bomb(second.as_mut(), &woken[1]).is_pending());
+        arrive();
+        let start = Instant::now();
+        while woken[0].load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "not woken");
+            // Every turn, so that this is the one the wake-up came in.
+            giong::yield_now().await;
+        }
+        drop(first);
+        assert_ne!(woken[1].load(Ordering::Relaxed), 0, "not woken either");
+        // Served with another waker than the one it left.
+        second.await
+    }
+    giong::block_on(async {
+        let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = None;
+        let connect = || client = Some(std::net::TcpStream::connect(addr).unwrap());
+        let accepted = check(listener.accept(), listener.accept(), connect).await;
+        accepted.unwrap();
+
+        let socket = giong::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = || assert_eq!(sender.send_to(b"now", addr).unwrap(), 3);
+        let received = check(socket.recv_from(), socket.recv_from(), send).await;
+        assert_eq!(&received.unwrap().0[..], b"now");
+    });
+}
+
+/// The task that is woken keeps its place, so it is a clone of its waker that
+/// is called, and one made by hand may panic when it is cloned. That ended the
+/// runtime when the wake-up came from a task that had not looked in its turn.
+/// It goes on from this one in the same way.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not report the socket while a timer runs")]
+fn a_waker_that_panics_when_cloned_holds_up_nobody_behind_it() {
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+    static CLONES: AtomicUsize = AtomicUsize::new(0);
+    // The first clone is the one that the place keeps.
+    fn clone(_: *const ()) -> RawWaker {
+        if CLONES.fetch_add(1, Ordering::Relaxed) > 0 {
+            panic!("this waker panics when it is cloned");
+        }
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, |_| {}, |_| {}, |_| {});
+    // SAFETY: the functions use no data.
+    let broken = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    giong::block_on(async {
+        let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let [mut idle, mut second, mut last] = [(); 3].map(|()| Box::pin(listener.accept()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+        let mut cx = Context::from_waker(&broken);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        let woken = Arc::new(AtomicUsize::new(0));
+        assert!(poll_with_a_bomb(last.as_mut(), &woken).is_pending());
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        while woken.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "not woken");
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(CLONES.load(Ordering::Relaxed) > 1, "it was not cloned");
+        last.await.unwrap();
+    });
+}
+
+/// What a task was to be built with is dropped by the worker if the task was
+/// aborted before. A panic there was caught, but what it carries panicked in
+/// its turn, which ended the worker.
+#[test]
+fn a_panic_that_carries_another_ends_no_worker() {
+    giong::block_on(async {
+        let build = || {
+            let value = PanicsTwice;
+            move || {
+                drop(value);
+                async {}
+            }
+        };
+        let handle = giong::handle();
+        for task in [handle.spawn_on(0, build()), handle.spawn_balanced(build())] {
+            task.abort();
+            drop(task);
+        }
+        // Behind them in the same queues.
+        assert_eq!(handle.spawn_on(0, || async { 7 }).await.unwrap(), 7);
+        assert_eq!(handle.spawn_balanced(|| async { 8 }).await.unwrap(), 8);
     });
 }
 

@@ -500,10 +500,10 @@ impl Wakers {
 
     fn wake_all(&mut self) {
         if let Some(w) = self.first.take() {
-            w.wake();
+            crate::wake(w);
         }
         for w in self.more.drain(..) {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1245,7 +1245,7 @@ impl Drop for Client {
             st.batch = None;
         }
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -1427,7 +1427,7 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         Ok(slot)
     }
@@ -1569,7 +1569,7 @@ impl Conn {
         }
         st.queue.push_back(slot.clone());
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
         slot
     }
@@ -1692,7 +1692,7 @@ impl Conn {
             st.out.clear();
             self.head_since.set(None);
             if let Some(w) = st.writer.take() {
-                w.wake();
+                crate::wake(w);
             }
             st.extra = 0;
             st.firsts = 0;
@@ -1717,7 +1717,7 @@ impl Conn {
         self.wake_copy();
         #[cfg(any(feature = "copy", feature = "stream"))]
         if let Some(w) = self.paused_reader.take() {
-            w.wake();
+            crate::wake(w);
         }
         self.stream.shutdown(Shutdown::Both);
     }
@@ -1761,7 +1761,7 @@ impl Conn {
     fn wake_idle(&self) {
         let wakers = std::mem::take(&mut *self.idle_wakers.borrow_mut());
         for w in wakers {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -2402,7 +2402,7 @@ impl Conn {
     fn resume_reader(&self) {
         if self.paused.get() {
             if let Some(w) = self.paused_reader.take() {
-                w.wake();
+                crate::wake(w);
             }
         }
     }
@@ -2504,7 +2504,7 @@ impl Conn {
             .as_mut()
             .and_then(|inbox| inbox.waker.take());
         if let Some(w) = waker {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -2651,7 +2651,7 @@ async fn write_loop(conn: Rc<Conn>) {
                 if let Some(w) = conn.copy_room.take() {
                     // `out` is empty again: a `CopyIn` fills it while this
                     // is written.
-                    w.wake();
+                    crate::wake(w);
                 }
                 return Poll::Ready(Some(std::mem::replace(
                     &mut st.out,

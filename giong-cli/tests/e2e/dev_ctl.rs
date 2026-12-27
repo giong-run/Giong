@@ -716,7 +716,6 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     let first = v["data"]["service_pid"].as_u64().expect("a service pid");
 
     dir.write("README.md", "# devctl\n\nNotes.\n");
-    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
     wait_built(&dir, port, 2);
     // A restart would follow the build at once.
     std::thread::sleep(Duration::from_millis(1500));
@@ -730,6 +729,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     wait_for("the kept build's ready", Duration::from_secs(10), || {
         events(&dir, "ready") == 2
     });
+    // Not in one go with the README: two saves are one build or two.
+    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    wait_built(&dir, port, 3);
+    wait_for(
+        "the other kept build's ready",
+        Duration::from_secs(10),
+        || events(&dir, "ready") == 3,
+    );
     let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
     let ready: Vec<giong_json::Value> = log
         .lines()
@@ -737,12 +744,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
         .filter(|v| v["event"] == "ready")
         .collect();
     assert_eq!(ready[0]["kept"], false, "{log}");
-    assert_eq!(ready[1]["kept"], true, "{log}");
-    assert_eq!(ready[1]["pid"].as_u64(), Some(first), "{log}");
+    for kept in &ready[1..] {
+        assert_eq!(kept["kept"], true, "{log}");
+        assert_eq!(kept["pid"].as_u64(), Some(first), "{log}");
+    }
 
     // A file outside the code that the service could read when it starts.
     dir.write("static/page.html", "<p>hello</p>\n");
-    wait_built(&dir, port, 3);
+    wait_built(&dir, port, 4);
     wait_for("the restart", Duration::from_secs(60), || {
         status(&dir, port)["data"]["restarts"] == 1
     });
@@ -1366,7 +1375,8 @@ fn port_notes(dir: &TempDir) -> Vec<String> {
 /// A service that binds once the services of three worktrees have started, so
 /// that each runner chose its port before any of them had one: by itself, or
 /// with the socket of giong dev as giong takes it. Where `target/late` is, it
-/// binds a second after another one answers at its address.
+/// binds a second after another one answers at its address, and still does: a
+/// giong dev that looks whether the port is free answers for a moment too.
 const MEETS: &str = r#"use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -1380,10 +1390,13 @@ fn main() {
     }
     if std::fs::remove_file("target/late").is_ok() {
         let (start, to) = (Instant::now(), address.parse().unwrap());
+        let answers = || TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok();
         while start.elapsed().as_secs() < 120 {
-            if TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok() {
+            if answers() {
                 std::thread::sleep(Duration::from_secs(1));
-                break;
+                if answers() {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1682,12 +1695,10 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     let main = of("devctl-answers-main", MEETS);
     let _stop_main = StopOnDrop(&main);
     main.write("target/late", "");
-    let out = std::thread::scope(|s| {
-        let first = run(&main, &start);
-        let first = s.spawn(move || first.run());
-        other_takes_the_port(&main);
-        first.join().unwrap()
-    });
+    let first = run(&main, &start);
+    let first = std::thread::spawn(move || first.run());
+    other_takes_the_port(&main);
+    let out = first.join().unwrap();
     assert_ne!(out.code(), 0, "{}", out.dump());
     assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
 
@@ -1703,6 +1714,98 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     let out = run(&six, &start).run();
     out.expect_code(0);
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+}
+
+/// A giong dev that wants to know whether a port is free listens there for a
+/// moment, and so may any program. An answer that is gone again is no sign of
+/// the service, nor that the port is taken: the service counts as started
+/// once it binds, no sooner and no later.
+#[test]
+fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
+    if !has_command("dev")
+        || !toolchain("a_port_that_answers_for_a_moment_is_neither_taken_nor_served")
+    {
+        return;
+    }
+    let dir = project("devctl-answers-once");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    // The build and the service each say that they are there and go on once
+    // the test says so: neither goes by unseen.
+    let waits = |here: &str, on: &str| {
+        format!(
+            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+             while !std::path::Path::new({on:?}).exists() {{\n        \
+             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+        )
+    };
+    let builds = waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    let listen = "\n    let l = ";
+    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let service = service_by_listen().replacen(listen, &waits, 1);
+    assert!(service.contains("target/bind"));
+    dir.write("src/main.rs", &service);
+    known_address(&dir, port);
+
+    let start = dev(&dir, &["--background", "--ready-timeout", "240"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let (say, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || say.send(start.run()));
+    // Nothing of this comes any more once giong dev has given up, or takes the
+    // service for started: said at once, with what it said.
+    let wait = |what: &str, pause: Duration, ok: &mut dyn FnMut() -> bool| {
+        let since = Instant::now();
+        while !ok() {
+            if let Ok(out) = started.try_recv() {
+                panic!("before {what}: {}", out.dump());
+            }
+            let log = || dir.read(".giong/runner.log");
+            assert!(
+                since.elapsed().as_secs() < 100,
+                "waited in vain for {what}: {}",
+                log()
+            );
+            std::thread::sleep(pause);
+        }
+    };
+    let comes = |file: &str| {
+        let pause = Duration::from_millis(10);
+        wait(file, pause, &mut || dir.join(file).exists());
+    };
+    let listens = || {
+        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        moment.set_nonblocking(true).unwrap();
+        moment
+    };
+    // Gone as soon as giong dev has found it: no sleep that may last. Whether
+    // it was found once more by then: this thread did not run for that long.
+    let found = |moment: TcpListener| {
+        let what = "a look at the port";
+        wait(what, Duration::ZERO, &mut || moment.accept().is_ok());
+        moment.accept().is_ok()
+    };
+
+    // At the look before the service starts the port is taken.
+    comes("target/builds");
+    let moment = listens();
+    dir.write("target/build", "");
+    found(moment);
+    // At a later one it is not any more, and then it is again.
+    comes("target/up");
+    std::thread::sleep(Duration::from_millis(500));
+    let again = found(listens());
+    // Long enough for a start that took that for its service.
+    std::thread::sleep(Duration::from_secs(2));
+    let told = started.try_recv().ok();
+    dir.write("target/bind", "");
+    if let Some(out) = &told {
+        assert!(again, "nothing listens yet: {}", out.dump());
+    }
+    let out = told.unwrap_or_else(|| started.recv().unwrap());
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+    wait_for("the service", Duration::from_secs(100), || answers(port));
 }
 
 /// A worktree's runner that was killed left its service behind: the next one
@@ -1939,8 +2042,8 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
 /// address (#908), and there is nothing here to check. macOS does that on
 /// some machines, for about 0.3 s and longer when busy, and at every start:
 /// cargo writes the program as a new file at each build there, also when
-/// nothing changed. The program prints when its main begins, which is set
-/// against the time of the runner's `ready` event to tell the two apart.
+/// nothing changed. The program prints when it has said its panic, which is
+/// set against the time of the runner's `ready` event to tell the two apart.
 #[test]
 fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     if !has_command("dev")
@@ -1952,11 +2055,11 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let now = std::time::SystemTime::now();\n    \
-         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
-         eprintln!(\"main began at {}\", at.as_millis());\n    \
-         let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         let now = std::time::SystemTime::now();\n        \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n        \
+         eprintln!(\"panicked at {}\", at.as_millis());\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
     );
@@ -1977,12 +2080,12 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
             .filter(|v| v["event"] == "ready")
             .filter_map(|v| v["time"].as_u64())
             .next_back();
-        let began = service
+        let panicked = service
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|l| l.trim().strip_prefix("panicked at "))
             .filter_map(|ms| ms.parse::<u64>().ok())
             .next_back();
-        let (Some(ready), Some(began)) = (ready, began) else {
+        let (Some(ready), Some(panicked)) = (ready, panicked) else {
             panic!(
                 "the start counted, and the logs do not say when:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
                 out.dump()
@@ -1991,16 +2094,16 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
         // A panic printed a tenth of a second before the start counted was
         // there to be read.
         assert!(
-            began + 100 > ready,
-            "giong dev counted the start {} ms after the program's main thread began and \
+            panicked + 100 > ready,
+            "giong dev counted the start {} ms after the program's main thread \
              panicked:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
-            ready - began,
+            ready - panicked,
             out.dump()
         );
         eprintln!(
-            "the system held the program back: its main began {} ms after the start counted \
+            "the system held the program back: its main panicked {} ms after the start counted \
              (#908); nothing to check",
-            began.saturating_sub(ready)
+            panicked.saturating_sub(ready)
         );
         return;
     }
