@@ -193,7 +193,7 @@ newest release. Every table, with its method, machine and raw output:
 
 ## Choosing crates
 
-Seventeen crates, released together under one version number:
+Eighteen crates, released together under one version number:
 
 | Crate | What it gives you | Instead of |
 |---|---|---|
@@ -210,6 +210,7 @@ Seventeen crates, released together under one version number:
 | [`giong-json`](giong-json/README.md) | Strict JSON with limits, with or without serde | serde_json |
 | [`giong-flate`](giong-flate/README.md) | deflate, zlib and gzip | flate2 |
 | [`giong-mcp`](giong-mcp/README.md) | A running service's workers, tasks and pools, for an AI agent | tokio-console |
+| [`giong-mcp-server`](giong-mcp-server/README.md) | MCP servers of your own: a tool for an AI agent is an `async fn` | rmcp |
 | [`giong-gateway`](giong-gateway/README.md) | One address in front of llama.cpp, Ollama, vLLM, OpenAI and Anthropic | LiteLLM |
 | [`giong-compat`](giong-compat/README.md) | Tokio's I/O traits on giong's streams, for crates such as h2 | |
 | [`giong-cli`](giong-cli/README.md) | The `giong` command: `new`, `dev`, `check`, `test`, `db`, `image` and the rest | |
