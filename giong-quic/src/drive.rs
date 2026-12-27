@@ -2104,6 +2104,9 @@ mod tests {
             let mtu = sh.st.borrow_mut().ep.conn(s).stats().mtu;
             assert!((2_400..2_550 + mtu).contains(&made), "{made}");
             let batch = sends.swap_remove(0);
+            // Each one behind it is too small to say anything, should it have
+            // to wait, too.
+            sh.st.borrow_mut().segments = 1;
             let counts = batch.data.len() + 1_280 * datagrams(batch.data.len(), batch.segment);
             for (waited, holds, empty) in [
                 (false, counts, false),

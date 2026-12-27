@@ -220,6 +220,12 @@ impl Space {
         self.next_pn += 1;
     }
 
+    /// Leaves out none from here on.
+    #[cfg(test)]
+    pub fn skip_none(&mut self) {
+        self.skip_at = u64::MAX;
+    }
+
     /// The number the next packet gets.
     pub fn next_pn(&self) -> u64 {
         self.next_pn

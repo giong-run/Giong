@@ -6253,10 +6253,15 @@ pub(crate) mod tests {
         p.run(|_, _| {});
         // The whole delay counts, also past what the server announced.
         p.client.peer_params.as_mut().unwrap().max_ack_delay = 1000;
-        p.client.rtt.smoothed = Duration::ZERO;
-        let id = p.client.open(Dir::Uni).unwrap();
-        assert!(p.client.write(id, Bytes::from_static(b"one packet")));
-        p.run(|_, _| {});
+        // A packet is acknowledged at once if a number is missing in front of
+        // it: that may be so for the first, not for the second.
+        p.client.spaces[2].skip_none();
+        for _ in 0..2 {
+            p.client.rtt.smoothed = Duration::ZERO;
+            let id = p.client.open(Dir::Uni).unwrap();
+            assert!(p.client.write(id, Bytes::from_static(b"one packet")));
+            p.run(|_, _| {});
+        }
         // The path itself takes no time here, and the ACK timer 25 ms.
         assert!(p.client.rtt.latest >= Duration::from_millis(25));
         assert!(
