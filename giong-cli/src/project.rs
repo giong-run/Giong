@@ -236,17 +236,17 @@ pub fn cargo_missing(e: std::io::Error) -> Failure {
     )
 }
 
-/// The first `error:` line of cargo's output, or its first line.
+/// The first line of the error in cargo's output, or its first line.
 pub fn first_error(stderr: &str) -> String {
     // CARGO_TERM_COLOR=always (as CI sets) colours the output even when it
     // is captured: `\x1b[1m\x1b[91merror`.
     let stderr = crate::build::strip_ansi(stderr);
-    stderr
-        .lines()
-        .find(|l| l.trim_start().starts_with("error"))
-        .or_else(|| stderr.lines().find(|l| !l.trim().is_empty()))
-        .unwrap_or("no output")
-        .trim()
+    let lines: Vec<String> = stderr.lines().map(String::from).collect();
+    let error = crate::build::start_of_error(&lines).map(|at| &lines[at]);
+    error
+        .or_else(|| lines.iter().find(|l| l.trim_start().starts_with("error")))
+        .or_else(|| lines.iter().find(|l| !l.trim().is_empty()))
+        .map_or("no output", |l| l.trim())
         .to_string()
 }
 
@@ -353,6 +353,15 @@ mod tests {
                 "\x1b[1m\x1b[92m   Compiling\x1b[0m x v0.1.0\n\x1b[1m\x1b[91merror\x1b[0m\x1b[1m: bad thing\x1b[0m\n"
             ),
             "error: bad thing"
+        );
+        // Cargo goes on without a package that it cannot read in a git
+        // repository.
+        assert_eq!(
+            first_error(
+                "error: unclosed table, expected `]`\n --> ../git/a/tests/bad/Cargo.toml:1:9\n\
+                 error: no matching package named `nope` found\n"
+            ),
+            "error: no matching package named `nope` found"
         );
     }
 }

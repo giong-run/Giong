@@ -511,23 +511,13 @@ fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant)
 /// script that stopped.
 fn cargo_failed(stderr: &[String]) -> Finding {
     let tail: Vec<String> = stderr.iter().map(|l| strip_ansi(l)).collect();
-    // From the error on: what cargo was doing before it (`Updating crates.io
-    // index`, `Compiling thiserror v2.0.17`) says nothing of it. But git, and
-    // the ssh it starts, say themselves why they could not fetch, before cargo
-    // says that they could not. When it says something else, git was answered
-    // the next time it asked.
-    let error = |l: &String| l.starts_with("error");
-    // git has lines that start so too.
-    let of_fetch = tail.iter().rposition(|l| error(l) && is_of_a_fetch(l));
-    let first = tail.iter().position(|l| error(l) && !is_of_git(l));
-    // Cargo shows the mistake in a dependency's Cargo.toml, with its place, and
-    // then says that it could not get that one.
-    let placed = |a: &usize| of_fetch.is_some_and(|b| manifest_place(&tail[*a..b]).is_some());
-    let from = first.filter(placed).or(of_fetch).or(first);
+    let from = start_of_error(&tail);
     let (before, said) = tail.split_at(from.unwrap_or(0));
-    // Once, however often cargo tried.
+    // git, and the ssh it starts, say themselves why they could not fetch,
+    // before cargo says that they could not. When it says something else, git
+    // was answered the next time it asked. Once, however often cargo tried.
+    let fetch = manifest_place(said).is_none() && said.iter().any(|l| is_of_a_fetch(l));
     let mut why: Vec<&String> = Vec::new();
-    let fetch = said.iter().any(|l| is_of_a_fetch(l));
     for line in before.iter().filter(|l| fetch && is_of_git(l)) {
         if !why.contains(&line) {
             why.push(line);
@@ -560,6 +550,41 @@ fn cargo_failed(stderr: &[String]) -> Finding {
         Some((file, line, column)) => finding.at(file, line, column),
         None => finding,
     }
+}
+
+/// Where the error begins that cargo ended with. What it was doing before
+/// (`Updating crates.io index`, `Compiling thiserror v2.0.17`) says nothing of
+/// it, and not each line that starts with `error` is that one:
+///
+/// - git has lines that start so too.
+/// - Cargo shows the mistake in each Cargo.toml that it finds in a git
+///   repository, in a test's of the package as well, and goes on without that
+///   one. It is the cause only when cargo says next that it could not get the
+///   package.
+pub(crate) fn start_of_error(said: &[String]) -> Option<usize> {
+    let errors = (0..said.len()).filter(|i| said[*i].starts_with("error") && !is_of_git(&said[*i]));
+    let errors: Vec<usize> = errors.collect();
+    let end = |n: usize| errors.get(n + 1).copied().unwrap_or(said.len());
+    let mistake = |n: usize| manifest_place(&said[errors[n]..end(n)]).is_some();
+    let fetch = (0..errors.len()).rfind(|n| is_of_a_fetch(&said[errors[*n]]));
+    let last = fetch
+        .or((0..errors.len()).find(|n| !mistake(*n)))
+        .or(errors.len().checked_sub(1))?;
+    // Nothing that cargo or git did stands between the mistake and the rest.
+    let next = |n: &usize| {
+        let mut lines = said[errors[*n]..errors[*n + 1]].iter();
+        mistake(*n) && !lines.any(|l| is_status(l) || is_of_git(l))
+    };
+    let first = match fetch.is_some() || mistake(last) {
+        true => (0..last).rev().take_while(next).last(),
+        false => None,
+    };
+    Some(errors[first.unwrap_or(last)])
+}
+
+/// Whether cargo says in `line` what it is doing: `   Compiling syn v2.0.1`.
+fn is_status(line: &str) -> bool {
+    line.starts_with("    ") && line.trim_start().starts_with(char::is_uppercase)
 }
 
 /// What to do when git could not fetch for want of a password or a key: what is
@@ -629,6 +654,8 @@ pub(crate) fn is_of_git(line: &str) -> bool {
     .iter()
     .any(|start| line.starts_with(start))
         || line.contains(": Permission denied (")
+        // `error: 1042 bytes of body are still expected`
+        || (line.starts_with("error: ") && line.ends_with(" are still expected"))
 }
 
 /// Cargo's warnings about a manifest, from its stderr: a block that starts
@@ -666,7 +693,7 @@ struct ManifestWarnings {
 impl ManifestWarnings {
     fn line(&mut self, line: &str) {
         let line = strip_ansi(line);
-        let status = line.starts_with("    ") && line.trim_start().starts_with(char::is_uppercase);
+        let status = is_status(&line);
         if line.starts_with("warning: ") || line.starts_with("error") || status {
             self.end();
         }
@@ -1317,6 +1344,31 @@ mod tests {
             "{got}\n\nCaused by:\n  failed to authenticate when downloading repository"
         )));
         assert_eq!(f.fix, HAVE_GIT_ASK);
+
+        // A mistake that cargo shows and goes on without: the Cargo.toml of a
+        // test in a git repository. It is not why something else failed.
+        let skipped = "error: unclosed table, expected `]`\n --> \
+                       ../home/git/checkouts/a/tests/bad/Cargo.toml:1:9\n  |\n1 | [package\n  |         ^\n";
+        let updating = "    Updating git repository `https://git.example/shop`\n";
+        let f = cargo_failed(&lines(&format!("{skipped}{updating}{git}\n{got}")));
+        assert_eq!(f.detail, format!("{git}\n{got}"));
+        assert_eq!((f.fix.as_str(), f.place), (ASK_GIT_YOURSELF, None));
+        let script = "error: failed to run custom build command for `web`\n  no openssl here";
+        for between in ["", "   Compiling web v0.1.0\n"] {
+            let f = cargo_failed(&lines(&format!("{skipped}{between}{script}")));
+            assert_eq!((f.detail.as_str(), f.place), (script, None));
+        }
+        // It is, with all that cargo shows, when that is the package's own.
+        let own = skipped.replace("/tests/bad", "");
+        let f = cargo_failed(&lines(&format!("{git}\n{own}{skipped}{got}")));
+        assert_eq!(f.detail, format!("{own}{skipped}{got}"));
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+        let place = f.place.unwrap().file;
+        assert_eq!(place, "../home/git/checkouts/a/Cargo.toml");
+        // git's, in a transfer that broke off once.
+        let broken = "error: 1042 bytes of body are still expected\n";
+        let f = cargo_failed(&lines(&format!("{broken}{script}")));
+        assert_eq!(f.detail, script);
 
         // Asked once more, git got the right password: that is not why.
         let f = cargo_failed(&lines(&format!(

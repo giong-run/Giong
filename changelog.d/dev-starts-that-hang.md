@@ -13,6 +13,11 @@
 - **giong-cli**: what git and ssh say of a fetch that fails (`Authentication failed`,
   `Repository not found`) is shown, before git asks again and with the error of cargo. For want of a
   password or a key `giong dev` says what to do about that, where it said to fix the code.
+- **giong-cli**: a build that fails names its error where cargo first showed the mistake in a
+  `Cargo.toml` of a git dependency that nobody needs, one of a test for example. Cargo goes on
+  without that one, and `giong dev`, `giong fix` and others named it as the cause.
+- **giong-cli**: `giong test` names the compile error when cargo is told to write in colour
+  (`CARGO_TERM_COLOR=always`, as CI sets it). It said `cargo test failed without a test failing`.
 - **giong-cli**: a build that has to ask for something while the shell has `giong dev` in the
   background (`bg`, `&`) waits for `fg`. The kernel stopped all of `giong dev` for it, and with it
   the service. A save that takes the question out of a build script needs no answer any more.
