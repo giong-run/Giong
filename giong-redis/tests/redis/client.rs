@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::future::{poll_fn, Future};
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use giong_redis::{cmd, ArgWriter, Client, ErrorKind, Pipeline, ToArg, Value};
@@ -663,6 +665,68 @@ fn the_response_timeout_fails_the_command_and_its_late_reply_is_dropped() {
         assert!(slow.is_err(), "the sleep was cut short");
         assert_eq!(c.get::<String>(&k).await.unwrap(), "value");
         assert_eq!(c.in_flight(), 0);
+    });
+}
+
+/// A transaction waits before it is sent when much is waiting to be written
+/// already. Given up there, it has not ended the watch.
+#[test]
+fn a_transaction_given_up_before_it_is_sent_ends_its_watch() {
+    run(|_server| async move {
+        // A server that reads nothing more once it has answered WATCH, until
+        // it is told to go on.
+        let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = fake.local_addr().unwrap().port();
+        let (go_on, told) = std::sync::mpsc::channel::<()>();
+        let script = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = fake.accept().unwrap();
+            let mut buf = vec![0u8; 1 << 20];
+            let mut seen = Vec::new();
+            let mut read_to = |s: &mut std::net::TcpStream, what: &[u8]| loop {
+                if let Some(at) = seen.windows(what.len()).position(|w| w == what) {
+                    seen.drain(..at + what.len());
+                    return true;
+                }
+                // What could be the start of it is kept.
+                seen.drain(..seen.len().saturating_sub(what.len()));
+                match s.read(&mut buf).unwrap_or(0) {
+                    0 => return false,
+                    n => seen.extend_from_slice(&buf[..n]),
+                }
+            };
+            assert!(read_to(&mut s, b"HELLO"));
+            s.write_all(b"%1\r\n$7\r\nversion\r\n$5\r\n7.0.0\r\n")
+                .unwrap();
+            assert!(read_to(&mut s, b"WATCH\r\n"));
+            s.write_all(b"+OK\r\n").unwrap();
+            told.recv().unwrap();
+            read_to(&mut s, b"UNWATCH\r\n")
+        });
+
+        let config = giong_redis::Config::new().host("127.0.0.1").port(port);
+        let mut c = Client::connect(&config).await.unwrap();
+        let watch = c.watch(&["stock"]).await.unwrap();
+        // The first of these fills the socket, and the others wait to be
+        // written.
+        let big = cmd("SET").arg("big").arg(vec![b'x'; 16 << 20]);
+        for _ in 0..3 {
+            let mut set = Box::pin(watch.query::<()>(&big));
+            assert!(poll_fn(|cx| Poll::Ready(set.as_mut().poll(cx).is_pending())).await);
+            drop(set);
+            giong::yield_now().await;
+        }
+        let pipe = Pipeline::new().add(cmd("SET").arg("stock").arg(1));
+        let mut exec = Box::pin(watch.exec::<()>(&pipe));
+        assert!(poll_fn(|cx| Poll::Ready(exec.as_mut().poll(cx).is_pending())).await);
+        drop(exec);
+        go_on.send(()).unwrap();
+        // Closed once everything is written.
+        drop(c);
+        while !script.is_finished() {
+            giong::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(script.join().unwrap(), "the keys are watched still");
     });
 }
 
