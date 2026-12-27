@@ -870,6 +870,45 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
     assert_eq!(t.ends(), Some(0));
 }
 
+/// `q` ends the wait for a toolchain that rustup installs, also for one that the
+/// project named while the one before it was installed. No key is read during
+/// the build after it.
+#[test]
+fn q_ends_an_install_after_another() {
+    if !toolchain("q_ends_an_install_after_another") {
+        return;
+    }
+    let p = Project::new("term-installs");
+    let fake = fake_tool(
+        &p.gate.join("tool"),
+        "cargo",
+        r#"[ "$1" = metadata ] && [ -e "$E2E_GATE/installs" ] || exec "$REAL_CARGO" "$@"
+echo . >> "$E2E_GATE/count"
+n=$(($(wc -l < "$E2E_GATE/count")))
+echo "info: syncing channel updates for number $n" >&2
+while [ ! -e "$E2E_GATE/installed-$n" ]; do sleep 0.05; done
+exec "$REAL_CARGO" "$@""#,
+        "",
+    );
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = p.command(GIONG, &["dev"]);
+    cmd.env("CARGO", &fake).env("REAL_CARGO", real);
+    let mut t = Terminal::start(cmd);
+    t.wait(HINT);
+    p.gate.write("installs", "");
+    let named = p
+        .dir
+        .write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n");
+    t.wait("syncing channel updates for number 1");
+    // (Another one by being gone: no cargo of the test's looks for it.)
+    std::fs::remove_file(named).unwrap();
+    p.gate.write("installed-1", "");
+    t.wait("syncing channel updates for number 2");
+    t.types("q\n");
+    t.wait("stopping");
+    assert_eq!(t.ends(), Some(0));
+}
+
 /// `giong dev stop` ends the first build in a terminal too, also one that asks
 /// there: its cargo is in the group of giong dev then. What else is in that
 /// group, as a second program of the script that started it, goes on.

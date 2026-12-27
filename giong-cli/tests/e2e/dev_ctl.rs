@@ -3696,8 +3696,9 @@ sleep 300"#,
 
 /// The toolchain may be named above the project, for all of a repository. An
 /// install that is ended leaves a part of it, which rustup does not go on with:
-/// a save does not end one. One that fails is told as it said, once, and tried
-/// again for the next build.
+/// a save does not end one, nor the build after it, which compiles every
+/// dependency again. One that fails is told as it said, once, and tried again
+/// for the next build.
 #[cfg(unix)]
 #[test]
 fn a_save_ends_no_install_of_a_toolchain() {
@@ -3716,9 +3717,10 @@ fn a_save_ends_no_install_of_a_toolchain() {
         "cargo",
         r#"[ -e "$HELD/installs" ] || exec "$REAL_CARGO" "$@"
 echo "$1" >> "$HELD/calls"
-echo $$ > "$HELD/now" && mv "$HELD/now" "$HELD/pid"
-while [ ! -e "$HELD/go" ]; do sleep 0.05; done
-[ -e "$HELD/fails" ] || exec "$REAL_CARGO" "$@"
+echo $$ > "$HELD/now" && mv "$HELD/now" "$HELD/$1"
+if [ "$1" = metadata ]; then ends=installed; else ends=built; fi
+while [ ! -e "$HELD/$ends" ]; do sleep 0.05; done
+[ "$1" = metadata ] && [ -e "$HELD/fails" ] || exec "$REAL_CARGO" "$@"
 echo "error: could not download file for channel 1.99.0" >&2
 exit 1"#,
         "",
@@ -3751,14 +3753,13 @@ exit 1"#,
     held.write("installs", "");
     named(true);
     save("v2");
-    wait_for("the toolchain", Duration::from_secs(60), || {
-        held.join("pid").exists()
-    });
-    let pid: u32 = std::fs::read_to_string(held.join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid_of = |subcommand: &str| -> u32 {
+        wait_for(subcommand, Duration::from_secs(60), || {
+            held.join(subcommand).exists()
+        });
+        held.read(subcommand).trim().parse().unwrap()
+    };
+    let pid = pid_of("metadata");
     save("v3");
     wait_for("the word about it", Duration::from_secs(60), || {
         log().contains(installs)
@@ -3766,15 +3767,22 @@ exit 1"#,
     assert!(alive(pid), "a save ended the install");
     assert_eq!(calls(), "metadata\n");
     named(false);
-    held.write("go", "");
+    held.write("installed", "");
+    let pid = pid_of("build");
+    save("v4");
+    wait_for("the word about it", Duration::from_secs(60), || {
+        log().contains("still building")
+    });
+    assert!(alive(pid), "a save ended the build of the dependencies");
+    held.write("built", "");
     dev(&dir, &["wait"], port).run().expect_code(0);
-    assert!(answer_of(port, "/").ends_with("dev-ctl-v3"));
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v4"));
 
     // (No name for its cargo from here on: it fails before it looks.)
     held.write("fails", "");
     held.write("calls", "");
     named(true);
-    save("v4");
+    save("v5");
     wait_failed(&dir, port, "build");
     let why = status(&dir, port)["data"]["failure"].to_string();
     assert!(
@@ -3784,9 +3792,9 @@ exit 1"#,
     assert_eq!(calls(), "metadata\n", "cargo was asked again for its words");
     named(false);
     std::fs::remove_file(held.join("fails")).unwrap();
-    save("v5");
+    save("v6");
     dev(&dir, &["wait"], port).run().expect_code(0);
-    assert!(answer_of(port, "/").ends_with("dev-ctl-v5"));
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v6"));
 }
 
 /// Whether a build is in the sandbox is said as it starts, by the status too.

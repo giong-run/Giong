@@ -2023,7 +2023,9 @@ impl Dev {
             .store_pass
             .as_ref()
             .is_some_and(|(handle, _)| !handle.is_finished());
-        if self.warm.as_mut().is_some_and(|w| w.tick(busy)) {
+        let another_toolchain = || self.toolchain.changed();
+        let warm = self.warm.as_mut();
+        if warm.is_some_and(|w| w.tick(busy, another_toolchain)) {
             self.write_state();
         }
         if self.warm.as_mut().is_some_and(warm::Warm::asked) {
@@ -2299,6 +2301,8 @@ impl Dev {
                 return Err(Ok(build::not_begun(&out.stderr)));
             }
             self.toolchain = toolchain;
+            // It compiles them again, though no file that is watched says so.
+            self.deps_built = false;
         }
         let asked = from.map(|from| (from, Project::said(&out)));
         let decided = self.sandbox.decide(&self.project, asked);
@@ -2363,6 +2367,7 @@ impl Dev {
             let watcher = watcher.as_deref_mut().filter(|_| may);
             watcher.is_some_and(|w| w.saved_since(false))
         });
+        may &= self.deps_built;
         if !matches!(&decided, Err(Ok(ran)) if ran.given_up) {
             self.say_building();
         }
@@ -2428,6 +2433,8 @@ impl Dev {
             // meanwhile, with the project's line of the sandbox, is not to be
             // built outside it.
             if no_lock.is_none() {
+                // (rustup asks nothing, and `q` ends it.)
+                self.keys_pause((may_ask || again) && !self.toolchain.changed());
                 let decided = self.decide_again(progress.as_ref(), &mut || {
                     let watcher = watcher.as_deref_mut().filter(|_| may);
                     watcher.is_some_and(|w| w.saved_since(false))
@@ -2435,6 +2442,8 @@ impl Dev {
                 if let Err(ran) = decided {
                     break ran;
                 }
+                self.keys_pause(may_ask || again);
+                may &= self.deps_built;
                 if self.sandbox.said.as_ref() != Some(&self.sandbox.switch) {
                     self.say_building();
                 }

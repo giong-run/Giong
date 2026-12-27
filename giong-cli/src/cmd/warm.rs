@@ -259,7 +259,12 @@ impl Warm {
 
     /// One turn of the runner's loop: the step that ended is reaped, the
     /// next one started. True when the state changed.
-    pub(crate) fn tick(&mut self, busy: bool) -> bool {
+    ///
+    /// None is started once the project names `another_toolchain` than for its
+    /// last build. rustup would install it then, and the save that ends the step
+    /// would leave a part of it. The next build has it installed, and what
+    /// warms after that build needs it.
+    pub(crate) fn tick(&mut self, busy: bool, another_toolchain: impl Fn() -> bool) -> bool {
         let now = Instant::now();
         let mut start = None;
         let mut changed = false;
@@ -288,6 +293,10 @@ impl Warm {
             changed = true;
         }
         if let Some(step) = start {
+            if another_toolchain() {
+                self.schedule.building(now);
+                return true;
+            }
             match self.spawn(step) {
                 Ok(child) => self.child = Some(child),
                 // No cargo to start: the cycle ends as failed.
@@ -376,6 +385,20 @@ mod tests {
 
     fn after(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
+    }
+
+    /// rustup would install it for that, and a save end it halfway.
+    #[test]
+    fn nothing_warms_for_a_toolchain_that_no_build_had_yet() {
+        let mut w = Warm::new(Path::new("nowhere"), Vec::new());
+        w.schedule.settled(Instant::now() - IDLE);
+        assert!(w.tick(false, || true), "the state is another one");
+        assert!(w.child.is_none());
+        assert_eq!(w.schedule.state(), State::Cancelled);
+        w.schedule.quiet_since = Instant::now() - IDLE;
+        assert!(!w.tick(false, || false), "before the next build");
+        w.schedule.settled(Instant::now() - IDLE);
+        assert_eq!(w.schedule.next(Instant::now(), false), Some(Step::Check));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use giong_json::{json, Value};
 
-use crate::build::{asks_for_a_secret, FETCH};
+use crate::build::{is_of_the_machine, FETCH};
 use crate::buildbox;
 use crate::code::Code;
 use crate::pages::PAGES;
@@ -100,7 +100,7 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
     .detail(detail)
     // What no change of the code mends.
     .fix(
-        match (errors.iter()).find(|e| e.fix == FETCH || asks_for_a_secret(&e.fix)) {
+        match (errors.iter()).find(|e| e.fix == FETCH || is_of_the_machine(&e.fix)) {
             Some(e) => format!(
                 "{}; then giong dev restart, or giong dev where it has ended",
                 e.fix
@@ -719,7 +719,9 @@ mod tests {
 
         // Nothing in the code is wrong when git wants a password, nor when a
         // crate is not here that the sandbox has cargo look for.
-        for what_helps in [crate::build::ASK_GIT_YOURSELF, FETCH] {
+        // Nor when a toolchain is there in part.
+        let half = crate::build::of_half_a_toolchain("missing manifest in toolchain '1.99.0'");
+        for what_helps in [crate::build::ASK_GIT_YOURSELF, FETCH, &half.unwrap()] {
             let title = "error: failed to get `x`";
             let git = Finding::new(Code::CARGO_FAILED, Severity::Error, title).fix(what_helps);
             let (f, _) = build_failure(&[git]);
