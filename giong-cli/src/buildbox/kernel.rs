@@ -722,10 +722,15 @@ pub fn keep(runner: i32) -> io::Result<Option<Exit>> {
         }
         return Ok(None);
     }
-    // Out of giong's group, which may be killed as a whole. No change where
-    // giong made a group for this build, to kill it if this process hangs.
-    // SAFETY: integer arguments.
-    unsafe { libc::setpgid(0, 0) };
+    // Out of giong's group, which may be killed as a whole. And out of its
+    // session: when a process ends whose parent is in another group of the same
+    // session, the kernel takes that parent for the shell that looks after the
+    // group. If nobody else does, as in a CI job or a service, and any process
+    // of the group is stopped just then, all of the group get SIGHUP, giong and
+    // whoever started it too. No change (EPERM) where giong made a group for
+    // this build, to kill it if this process hangs: cargo is in that one too.
+    // SAFETY: no arguments.
+    unsafe { libc::setsid() };
     // SAFETY: a system call with integer arguments that returns a descriptor.
     let cargo = owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32);
     let ended = cargo.is_ok_and(|cargo| {
@@ -1110,14 +1115,20 @@ fn stop_leftovers(most: u32) {
 }
 
 /// Ends a child of this process and what it started.
+///
+/// The child is not stopped first, so that it starts nothing more: it is in
+/// this process's group, which can get SIGHUP as a whole while one of its
+/// processes is stopped ([`keep`], `leash::kill_tree`). Nor does it get a group
+/// of its own, to be killed at once: git could not ask at the terminal for a
+/// password from there, and Ctrl-C would not reach it. What it starts between
+/// the second look and its end, a moment later, ends by itself.
 pub fn end_tree(child: u32) {
     let child = child as i32;
+    for _ in 0..2 {
+        kill_all_below(child);
+    }
     // SAFETY: signals a child that this process has not waited for.
-    let tell = |signal| unsafe { libc::kill(child, signal) };
-    // It starts nothing more while this looks.
-    tell(libc::SIGSTOP);
-    kill_all_below(child);
-    tell(libc::SIGKILL);
+    unsafe { libc::kill(child, libc::SIGKILL) };
 }
 
 /// Kills every process below `root`, the lowest first. Of those below this

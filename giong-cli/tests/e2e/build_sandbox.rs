@@ -2338,6 +2338,61 @@ fn a_build_in_the_sandbox_ends_with_its_giong() {
     }
 }
 
+/// The kernel sends SIGHUP to a group of processes that no shell looks after (a
+/// CI job, a service) when one of them ends that seemed to have such a shell for
+/// its parent, and any of them is stopped just then. A build in the sandbox
+/// brings neither about: whoever runs giong is not hung up on, and what was
+/// stopped beside it is there after it.
+#[test]
+fn a_group_without_a_shell_is_not_hung_up_on() {
+    if !sandbox_here("a_group_without_a_shell_is_not_hung_up_on") {
+        return;
+    }
+    let t = Target::new("group", "", "Default::default()");
+    t.app(&[], "fn main() {}\n");
+    // Some kernels send SIGHUP to the stopped ones alone, and SIGCONT to all.
+    let run = |before: &str, args: &str, after: &str| {
+        let script = format!(
+            "trap 'echo hung up' HUP CONT\n{before}\n'{GIONG}' {args} >&2\necho \"giong $?\"\n{after}"
+        );
+        let run = t.command(&["sh", "-c", &script], true).program("setsid");
+        let out = run.run();
+        (out.stdout.clone(), out.dump())
+    };
+    let stopped = "sleep 3600 >/dev/null 2>&1 & z=$!\nkill -STOP $z\n\
+        until grep -q ') T ' /proc/$z/stat; do :; done";
+    let there = "grep -o ') [A-Z] ' /proc/$z/stat\nkill -KILL $z";
+    let (said, all) = run(stopped, "check --no-clippy", there);
+    assert_eq!(said, "giong 0\n) T \n", "{all}");
+
+    // A cargo that is given up, and has started a program whose parent is in
+    // another group by then. It takes a while to end all the others too.
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: a part of a_group_without_a_shell_is_not_hung_up_on: no python3");
+        return;
+    }
+    let cargo = "#!/usr/bin/python3
+import os, sys, time
+if 'metadata' not in sys.argv or '--no-deps' in sys.argv:
+    os.environ['PATH'] = os.environ['PATH'].split(':', 1)[1]
+    os.execvp('cargo', sys.argv)
+for _ in range(100):
+    if os.fork() == 0:
+        time.sleep(3600)
+if os.fork() == 0:
+    if os.fork():
+        os.setpgid(0, 0)
+        open('ready', 'w')
+time.sleep(3600)
+";
+    t.dir.write("bin/cargo", cargo);
+    let path = t.dir.join("bin/cargo");
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+    let first = format!("PATH='{}':$PATH", t.dir.join("bin").display());
+    let (said, all) = run(&first, "test --quick --timeout 3", "ls ready");
+    assert_eq!(said, "giong 1\nready\n", "{all}");
+}
+
 /// A refusal is told although the build was given up for a newer save: the
 /// script knows by a file that it was there before, and is quiet from then on.
 /// The next build comes by itself, also when the file that was new is gone
