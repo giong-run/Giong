@@ -698,7 +698,7 @@ its own and later ones passed it, which looked like loss, and the windows of
 all connections went into that queue. The batches wait in order now, a
 connection builds nothing while there are any, and those that have more stand
 in line. First in it is the one that has sent least since the peer last had
-everything, in classes from 64 KiB to 16 MiB, each four times the one before;
+everything, in classes from 16 KiB to 16 MiB, each four times the one before;
 those of a class take turns, and every fourth place is for whoever has waited
 longest. In turn alone, an answer of 1 MB beside 20 downloads got a 21st of
 the link and took 4.6 s. The windows do not grow meanwhile, but for what was in
@@ -708,13 +708,89 @@ further than one burst each time there is room. quinn-proto knows none of
 that. It takes a connection that was not asked for all it has for limited by
 its window, so the controller around its CUBIC is told, and gives it a window
 too large to be paced for as many datagrams as the pacer would have let go.
-On an interface of 50 Mbit/s that lost nothing, 20 downloads had 1,700 to 2,100
-packets declared lost, a request of 100 bytes beside them took up to 3.3 s, and
-a new client up to 12 s to connect; none, 0.06 s and 0.05 s now. An answer of
-1 MB beside them, with 100 ms on the way, took 0.9 to 4.3 s and takes 1.1 s.
-Beside 3 downloads it took 0.8 s and takes 1.1 s, too: the false losses had
-kept those at 37 MB in 12 s, they get 62 MB now, and what the socket holds adds
-35 ms to each round trip (`bench/results/quic/native-engine-2026-12`).
+
+No order helps with what is in the socket already: 200 kB, which is 35 ms at
+50 Mbit/s on each round trip of every connection, and four times that with
+four workers. So while connections stand in line, the sockets of an address
+hold together what the interface takes in 4 ms, but at least 8 kB each
+(`src/depth.rs`); one with a short answer to send, of 16 KiB to 1 MiB so far, four
+times what the others do. How much that is they measure: the kernel says what is still
+in a socket (`TIOCOUTQ`), and the rest of what went in is out. A socket that has
+run empty when its worker comes back to it was given too little: all of them get
+twice as much then, and half of that again after a second without, or later if
+that was too soon. It may be more than the kernel's buffer, up to twice as much,
+where that is out in 16 ms: a worker that needs 3 ms for a pass cannot keep an
+interface of 200 Mbit/s busy with less. If less goes out than before, by a fifth or
+more, they hold four times as much for one look at the rate. If more goes out with that, twice in
+a row, another program's queue is in the way, and the sockets have the kernel's
+buffers back for a while; if not, the interface has become slower, and that is the
+rate from then on. They have those buffers, too, when nothing has waited for a
+second. Where the kernel does not say what is in a socket (macOS, Windows, gVisor),
+it is left alone.
+
+Datagrams for a neighbour that no longer answers stay in a socket for 3 s, and
+would soon fill a small buffer. So when a batch waits for longer than the interface
+can account for, all the sockets have the kernel's buffers for half a minute: not
+only the one that is full, because who has more in the interface's queue gets more
+of it. What the interface accounts for depends on its queue. If that is first in,
+first out, a batch waits for what is in the sockets, and for no more. If it takes
+turns by flow (`fq_codel`, which most distributions set, or `fq`), one batch of every
+other connection may go first. A socket counts as full of such datagrams
+
+- if, for 0.1 s or more, less than a 64th of its part left it while eight times what
+  is in all of them left the others;
+- if nothing left any of them for 0.1 s or more, and for longer than the interface
+  takes for twice what is in them and once what sockets nobody waits for put in. It
+  is 0.4 s while there may be batches of 64 kB, which sockets make that have the
+  kernel's buffers: one takes 0.1 s if the interface has just fallen to 5 Mbit/s;
+- or if for a second or more, and for longer than that, less left all of them than
+  was in them.
+
+Some things are better with the kernel's buffers all the time. The first two are by
+the model of an interface that the tests of `depth.rs` use, which is first in, first
+out:
+
+- Sockets that are full of datagrams for machines that died stand still until that
+  is seen. With one such machine beside random load, 0.04% of what the interface
+  takes was lost by it on average and 1.3% at most, in 60 runs of 30 s. In 496 with
+  more of them or slower interfaces, 0.5 Mbit/s to 1 Gbit/s for up to 64 sockets, it
+  was 3.4% at most.
+- When the interface itself stands still for 0.1 s or more, that looks the same, and
+  the queue is as long as before for half a minute. So does one that becomes some
+  forty times slower while nobody sends: with a rate that changes every 20 s, that
+  happened in 1 of 204 changes, from 200 to 5 Mbit/s.
+- An interface that takes turns by flow may make a batch wait for longer than these
+  limits when eight workers or more have about a hundred busy connections each, by
+  the same model with such a queue. The sockets have the kernel's buffers for part of
+  the time then, or for all of it. With 20 for each worker, that happened in one of
+  224 runs, on an interface of 1 Mbit/s for two of them.
+- Somebody in the server's own network can bring the kernel's buffers back whenever
+  they like, by having it answer to addresses that nobody has.
+- Another program that keeps its own socket full gets more of an interface that is
+  first in, first out: until the looks at the rate have found it, and for good if
+  that costs less than a fifth of what went out before (by calculation, 41% are left
+  instead of 50% for one worker at 600 Mbit/s, and 81% instead of 89% for eight at
+  2 Gbit/s).
+- While one worker always has a short answer to send and the others have none, its
+  connections get four times what those of another worker do: with four workers, the
+  downloads of the others get a seventh each instead of a quarter.
+- The sockets know one rate. If an address is that of several interfaces (`0.0.0.0`
+  with a slow uplink and a fast local network), who is behind the fast one gets
+  about as much as those that wait for the slow one, for as long as there are any.
+  With the kernel's buffers, too, but only when these have more than about 100 kB to
+  send. And when a socket for the fast one runs empty, all of them may hold twice
+  the kernel's buffer, which is twice the queue for the slow one. An endpoint for
+  each interface knows each rate.
+
+On an interface of 50 Mbit/s that lost nothing, 20 downloads from four workers
+had 1,170 to 1,420 packets declared lost, a request of 100 bytes beside them took
+0.12 s and up to 2.8 s; none, 10 ms and up to 40 ms now. An answer of 1 MB beside
+them, with 100 ms on the way, took 1.4 to 3.0 s and takes 0.94 s. Beside 3
+downloads it takes 0.80 to 0.83 s where it took 0.79 to 0.92 s, and those get 62 MB
+in 12 s instead of 37 to 53, which the false losses had kept them at. What that
+costs is an answer beside them from a worker that is away for 3 ms at a time: 1.02 s
+instead of 0.85 (`bench/results/quic/native-engine-2026-12`).
+
 `idle_timeout(0)` was a fault of each in its own way: the default engine's
 server answered nobody, the native one ended every connection at once.
 `SendStream::acknowledged` after a reset failed on the default engine with

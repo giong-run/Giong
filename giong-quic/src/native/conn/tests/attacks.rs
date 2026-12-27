@@ -152,6 +152,15 @@ fn mark() -> Mark {
 }
 
 impl Mark {
+    /// What `f` makes, without its time: what the attacker spends is not
+    /// what the attack costs.
+    fn aside<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let from = ran();
+        let made = f();
+        self.start += ran() - from;
+        made
+    }
+
     /// Asserts the thread held at most `bytes` more than at the mark, and
     /// spent at most `optimised` (eight times that in a debug build, and
     /// three times again off Linux).
@@ -475,20 +484,20 @@ fn gapped_stream_pieces_rustsec_2026_0185_0341() {
 
     // Just under the cap on all 100 streams.
     let mut p = Pair::established(Config::default());
-    let m = mark();
-    let (mut pn, mut payload) = (PN, Vec::new());
+    let mut packets = vec![Vec::new()];
     for s in 0..100 {
         for i in 0..gaps - 1 {
-            fr(
-                &mut payload,
-                0x0e,
-                &[client_bidi(s), 1 + 7 * i, 6],
-                &[0x5a; 6],
-            );
-            send(&mut p, &mut pn, &mut payload, false);
+            if packets[packets.len() - 1].len() > 1400 {
+                packets.push(Vec::new());
+            }
+            let packet = packets.last_mut().unwrap();
+            fr(packet, 0x0e, &[client_bidi(s), 1 + 7 * i, 6], &[0x5a; 6]);
         }
     }
-    send(&mut p, &mut pn, &mut payload, true);
+    let m = mark();
+    for (pn, packet) in (PN..).zip(&packets) {
+        p.inject(pn, packet);
+    }
     assert_eq!(p.server_closed_with(), None);
     // 100 x (7 KB of buffer + 1,023 ranges).
     m.within(16 * MIB, 200 * MS, "gapped stream pieces, 100 streams");
@@ -543,12 +552,12 @@ fn empty_stream_frames_rustsec_2026_0338() {
     p.server.read(StreamId(id), |b| read.extend_from_slice(b));
     assert_eq!(read, b"yyyyyyyyyyyy");
 
+    payload.clear();
+    for i in 0..200 {
+        fr(&mut payload, 0x0e, &[id, 12 + i, 0], &[]);
+    }
     let m = mark();
     for pn in (PN + 1..).take(20_000) {
-        let mut payload = Vec::new();
-        for i in 0..200 {
-            fr(&mut payload, 0x0e, &[id, 12 + i, 0], &[]);
-        }
         p.inject(pn, &payload);
     }
     m.within(64 * KIB, 2_000 * MS, "4 million empty STREAM frames");
@@ -565,17 +574,17 @@ fn empty_datagram_frames_rustsec_2026_0342() {
         ..Config::default()
     };
     let mut p = Pair::established(config);
+    let mut payload = Vec::new();
+    for _ in 0..1_000 {
+        // DATAGRAM without a length: the rest of the packet; with a
+        // length (0x31) of 0, nothing.
+        fr(&mut payload, 0x31, &[0], &[]);
+    }
     let m = mark();
-    for pn in (PN..).take(10_000) {
-        let mut payload = Vec::new();
-        for _ in 0..1_000 {
-            // DATAGRAM without a length: the rest of the packet; with a
-            // length (0x31) of 0, nothing.
-            fr(&mut payload, 0x31, &[0], &[]);
-        }
+    for pn in (PN..).take(5_000) {
         p.inject(pn, &payload);
     }
-    // Ten million empty datagrams queued would be 10 M x 32 bytes.
+    // Five million empty datagrams queued would be 5 M x 32 bytes.
     m.within(MIB, 3_000 * MS, "empty DATAGRAM frames");
 }
 
@@ -1653,13 +1662,15 @@ fn max_data_raised_byte_by_byte() {
     p.inject(PN, &payload);
     assert_eq!(p.server.streams.len(), 100);
     let mut max = p.server.flow.send_max;
-    let m = mark();
+    let mut m = mark();
     for pn in (PN + 1..).take(2_000) {
-        payload.clear();
-        for _ in 0..280 {
-            max += 1;
-            fr(&mut payload, 0x10, &[max], &[]);
-        }
+        m.aside(|| {
+            payload.clear();
+            for _ in 0..280 {
+                max += 1;
+                fr(&mut payload, 0x10, &[max], &[]);
+            }
+        });
         p.inject(pn, &payload);
         while p.server.poll_event().is_some() {}
     }

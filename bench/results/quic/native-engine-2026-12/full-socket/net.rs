@@ -4,8 +4,12 @@
 //!
 //! full_socket server CERT ADDR
 //! full_socket client CERT ADDR bulk|small|mid SECS
+//!
+//! WORKERS in the environment is how many workers the server has, 1 if unset;
+//! BUSY, for how many microseconds of each pass a worker does something else.
 use giong_quic::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const BULK: usize = 1 << 30;
@@ -61,24 +65,39 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (role, cert) = (args[0].as_str(), args[1].as_str());
     let addr: std::net::SocketAddr = args[2].parse().unwrap();
+    let workers = std::env::var("WORKERS").map_or(1, |n| n.parse().unwrap());
     let rt = giong::Builder::new()
-        .workers(1)
+        .workers(if role == "server" { workers } else { 1 })
         .recv_buffers(64, giong::net::GRO_RECV_BUFFER);
     if role == "server" {
         let k = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let (pem, key) = (k.cert.pem(), k.key_pair.serialize_pem());
         let cfg = ServerConfig::from_pem(pem.as_bytes(), key.as_bytes()).unwrap();
         let cfg = cfg.alpn(&[b"x"]);
-        rt.block_on(async move {
-            let ep = Endpoint::server(addr, cfg).unwrap();
-            std::fs::write(cert, pem).unwrap();
-            let mut no = 0;
-            while let Some(c) = ep.accept().await {
-                no += 1;
-                giong::spawn(serve(c, no));
-            }
-        })
-        .unwrap();
+        let cert = cert.to_string();
+        rt.build()
+            .unwrap()
+            .run(move |_| {
+                let (cfg, cert, pem) = (cfg.clone(), cert.clone(), pem.clone());
+                async move {
+                    if let Ok(us) = std::env::var("BUSY") {
+                        let busy = Duration::from_micros(us.parse().unwrap());
+                        giong::spawn(async move {
+                            loop {
+                                std::thread::sleep(busy);
+                                giong::yield_now().await;
+                            }
+                        });
+                    }
+                    let ep = Endpoint::server(addr, cfg).unwrap();
+                    std::fs::write(cert, pem).unwrap();
+                    while let Some(c) = ep.accept().await {
+                        static NO: AtomicUsize = AtomicUsize::new(1);
+                        giong::spawn(serve(c, NO.fetch_add(1, Ordering::Relaxed)));
+                    }
+                }
+            })
+            .unwrap();
         return;
     }
     let (kind, secs) = (

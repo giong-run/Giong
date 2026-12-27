@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """One run of a server behind an interface that is slower than it (see README.md).
 
-    sudo python3 run.py PROGRAM ENGINE SCENARIO
+    sudo python3 run.py PROGRAM ENGINE SCENARIO [MBIT]
 
-PROGRAM is net.rs, built; ENGINE is quinn or native. Two network namespaces are
-joined by a veth pair whose server end sends 50 Mbit/s (tbf, a queue of 1 MB,
-which nothing overflows). SCENARIO:
+PROGRAM is net.rs, built; ENGINE is quinn or native. WORKERS in the environment
+is how many workers, and so sockets, the server has, 1 if unset; BUSY, for how
+many microseconds of each pass a worker does something else. Two network
+namespaces are joined by a veth pair whose server end sends 50 Mbit/s, or MBIT
+(tbf, a queue of 1 MB for each two workers, which nothing overflows). SCENARIO:
 
     small    20 downloads for 12 s; from the 3rd to the 11th second a request of
              100 bytes on a connection of its own, again 100 ms after each answer
@@ -31,8 +33,9 @@ import sys
 import tempfile
 import time
 
-RATE = 50_000_000 // 8
-QUEUE = 1_000_000
+RATE = int(sys.argv[4] if len(sys.argv) > 4 else 50) * 1_000_000 // 8
+WORKERS = int(os.environ.get("WORKERS", 1))
+QUEUE = 1_000_000 * ((WORKERS + 1) // 2)
 SERVER, CLIENT = "10.9.0.1", "10.9.0.2"
 SCENARIOS = {"small": (20, 0), "mid3": (3, 100), "mid20": (20, 100)}
 libc = ctypes.CDLL(None, use_errno=True)
@@ -193,7 +196,7 @@ def run(program, engine, scenario):
 
 
 def main():
-    program, engine, scenario = sys.argv[1:]
+    program, engine, scenario = sys.argv[1:4]
     out = tempfile.TemporaryFile("w+")
     kept = os.dup(1)
     os.dup2(out.fileno(), 1)
@@ -210,7 +213,8 @@ def main():
     # None, if that client had no connection before its time was over.
     middle, most = (statistics.median(ms), max(ms)) if ms else (float("nan"),) * 2
     print(
-        f"run scenario={scenario} engine={engine} {asked}={len(ms)} failed={text.count('ok=false')}"
+        f"run scenario={scenario} engine={engine} workers={WORKERS} mbit={RATE * 8 // 1_000_000}"
+        f" {asked}={len(ms)} failed={text.count('ok=false')}"
         f" median_ms={middle:.0f} max_ms={most:.0f} max_connect_ms={max(connect):.0f}"
         f" lost_packets={sum(lost)} downloads_mb={sum(got) / 1e6:.1f}"
     )

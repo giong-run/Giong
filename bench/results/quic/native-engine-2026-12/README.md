@@ -319,45 +319,108 @@ acknowledgements it adds were not counted.
 ```sh
 cp bench/results/quic/native-engine-2026-12/full-socket/net.rs giong-quic/examples/full_socket.rs
 cargo build --release -p giong-quic --features unstable-native-quic --example full_socket
-sudo python3 bench/results/quic/native-engine-2026-12/full-socket/run.py \
-  target/release/examples/full_socket quinn small   # quinn or native; small, mid3 or mid20
+sudo WORKERS=4 python3 bench/results/quic/native-engine-2026-12/full-socket/run.py \
+  target/release/examples/full_socket quinn small 50   # quinn or native; small, mid3 or mid20; Mbit/s
 ```
 
-The server's interface, a veth into another network namespace, sends 50 Mbit/s and drops
-nothing, so that its socket is full most of the time. For 12 s there are
+The server's interface, a veth into another network namespace, sends 50 Mbit/s (or 10, or 200) and
+drops nothing, so that its sockets, one a worker, are full most of the time. For 12 s there are
 
 - `small`: 20 downloads, and from the third second on a client that asks for 100 bytes again and
   again;
 - `mid20` and `mid3`: 20 or 3 downloads with 100 ms on the way, and from the fourth second on six
   new clients, one a second, that ask for 1 MB each.
 
-`main` is the commit before (`44207009`), on which each batch waited for the socket in a task of
-its own. Median of 4 rounds, the lowest and the highest in brackets; the order of the versions,
-engines and scenarios was rotated and turned round from round to round
-([`raw.txt`](full-socket/raw.txt), [`env.txt`](full-socket/env.txt)):
+`main` is `83191752`, on which each batch waited for the socket in a task of its own. Medians, the
+lowest and the highest round in brackets; the order of the versions, engines and scenarios was
+rotated and turned round from round to round ([`raw.txt`](full-socket/raw.txt),
+[`env.txt`](full-socket/env.txt)). The times of an answer are counted from when its client is
+connected.
 
-| | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
-|---|---|---|---|---|---|---|---|
-| small | quinn-proto | main | 123 (32-125) | 1,163 (655-3,288) | 12,034 (6,215-12,039) | 1,896 (1,704-2,127) | 71.0 (70.8-71.0) |
-| small | quinn-proto | this | 41 (40-41) | 45 (45-59) | 42 (35-49) | 0 (0-0) | 71.2 (71.2-71.2) |
-| small | native | main | 31 (31-31) | 436 (206-517) | 7,146 (3,059-12,042) | 2,402 (2,030-2,570) | 71.0 (71.0-71.0) |
-| small | native | this | 30 (30-30) | 51 (51-51) | 41 (31-53) | 0 (0-0) | 71.1 (71.1-71.2) |
-| mid20 | quinn-proto | main | 1,074 (942-4,254) | 4,804 (1,252-6,898) | 132 (130-1,261) | 1,826 (1,319-1,975) | 58.5 (57.5-62.7) |
-| mid20 | quinn-proto | this | 1,096 (1,082-1,111) | 1,138 (1,114-1,144) | 164 (149-166) | 0 (0-0) | 63.4 (63.4-63.4) |
-| mid20 | native | main | 2,931 (2,193-3,714) | 5,865 (3,891-6,554) | 131 (129-1,129) | 1,171 (1,060-1,261) | 62.1 (61.7-62.4) |
-| mid20 | native | this | 1,102 (1,091-1,112) | 1,155 (1,143-1,171) | 148 (147-174) | 0 (0-0) | 63.4 (63.4-63.5) |
-| mid3 | quinn-proto | main | 808 (804-814) | 845 (817-876) | 105 (104-105) | 1,262 (1,195-1,306) | 37.5 (36.1-39.0) |
-| mid3 | quinn-proto | this | 1,090 (1,077-1,097) | 1,132 (1,123-1,158) | 160 (157-179) | 0 (0-0) | 62.0 (62.0-62.0) |
-| mid3 | native | main | 786 (786-792) | 866 (846-888) | 104 (104-105) | 1,343 (1,278-1,465) | 38.0 (36.8-41.1) |
-| mid3 | native | this | 1,090 (1,077-1,104) | 1,136 (1,115-1,174) | 161 (143-165) | 0 (0-0) | 61.9 (61.9-61.9) |
+Four workers, 5 rounds at 50 Mbit/s (10 of `mid3`) and 4 at 200 and at 10:
 
-The times of an answer are counted from when its client is connected. On `main` the small client
-of the default engine's third round was not connected before its 8 s were over, so its answers are
-of three rounds.
+| Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
+|---|---|---|---|---|---|---|---|---|
+| 50 | small | quinn-proto | main | 122 (122-124) | 764 (711-2,760) | 123 (116-127) | 1,318 (1,170-1,420) | 71.1 (71.0-71.1) |
+| 50 | small | quinn-proto | this | 8 (7-9) | 21 (17-40) | 35 (34-36) | 0 (0-0) | 71.1 (71.1-71.1) |
+| 50 | small | native | main | 115 (114-116) | 579 (318-1,147) | 114 (110-1,458) | 1,242 (1,224-1,297) | 71.1 (71.0-71.1) |
+| 50 | small | native | this | 11 (9-14) | 21 (15-36) | 33 (29-46) | 0 (0-0) | 71.1 (71.1-71.1) |
+| 50 | mid20 | quinn-proto | main | 1,573 (1,400-1,958) | 6,673 (1,641-7,412) | 184 (178-204) | 3,224 (3,008-3,775) | 59.1 (58.1-60.1) |
+| 50 | mid20 | quinn-proto | this | 935 (928-938) | 951 (942-968) | 117 (116-124) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid20 | native | main | 1,863 (1,502-3,019) | 6,145 (1,714-7,439) | 711 (184-2,652) | 2,627 (2,525-3,128) | 60.2 (59.0-60.6) |
+| 50 | mid20 | native | this | 947 (943-949) | 954 (946-957) | 113 (112-120) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid3 | quinn-proto | main | 916 (835-1,114) | 1,007 (928-1,379) | 146 (103-216) | 1,904 (1,582-2,467) | 53.3 (46.5-58.7) |
+| 50 | mid3 | quinn-proto | this | 824 (810-879) | 876 (828-1,044) | 109 (107-130) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 50 | mid3 | native | main | 846 (791-865) | 892 (865-961) | 104 (103-407) | 1,735 (1,235-2,109) | 49.2 (40.2-53.6) |
+| 50 | mid3 | native | this | 828 (809-886) | 866 (833-1,119) | 110 (107-138) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 200 | small | quinn-proto | main | 31 (30-31) | 253 (141-368) | 1,058 (32-1,061) | 1,801 (1,644-2,210) | 284.9 (284.8-285.0) |
+| 200 | small | quinn-proto | this | 7 (6-17) | 17 (14-50) | 21 (20-32) | 0 (0-8) | 284.9 (284.8-285.0) |
+| 200 | mid3 | quinn-proto | main | 784 (777-785) | 811 (789-1,036) | 108 (106-109) | 640 (342-1,063) | 239.2 (231.7-242.9) |
+| 200 | mid3 | quinn-proto | this | 796 (783-835) | 799 (788-849) | 110 (106-115) | 6 (0-20) | 261.0 (260.9-261.0) |
+| 10 | small | quinn-proto | main | 596 (585-612) | 2,363 (1,988-3,699) | 2,191 (657-6,147) | 1,372 (1,280-1,460) | 13.9 (13.7-14.0) |
+| 10 | small | quinn-proto | this | 86 (81-89) | 128 (121-131) | 122 (87-262) | 0 (0-0) | 14.1 (14.1-14.1) |
+| 10 | mid3 | quinn-proto | main | 4,496 (4,241-5,429) | 7,844 (6,865-8,104) | 740 (434-2,021) | 1,920 (1,499-2,153) | 7.4 (7.3-7.8) |
+| 10 | mid3 | quinn-proto | this | 3,396 (2,942-3,536) | 4,589 (4,156-4,938) | 492 (177-661) | 0 (0-0) | 8.1 (8.0-8.5) |
 
-What is slower is `mid3`: 0.28 s for the answer and 0.06 s to connect. On `main` the false losses
-kept the 3 downloads at half of the interface. They fill it now, and the 200 kB the socket holds
-are 35 ms on every round trip, of which the answer needs eight.
+One worker, 5 rounds at 50 Mbit/s and 4 at 200 and at 10:
+
+| Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
+|---|---|---|---|---|---|---|---|---|
+| 50 | small | quinn-proto | main | 144 (129-718) | 2,395 (2,336-2,585) | 9,254 (32-12,037) | 2,155 (2,033-2,265) | 70.9 (70.8-70.9) |
+| 50 | small | quinn-proto | this | 4 (3-4) | 8 (6-12) | 33 (31-44) | 0 (0-0) | 71.0 (71.0-71.0) |
+| 50 | small | native | main | 31 (30-88) | 681 (274-1,348) | 1,031 (1,030-12,041) | 2,492 (1,847-2,557) | 71.0 (71.0-71.0) |
+| 50 | small | native | this | 3 (3-3) | 6 (5-7) | 35 (32-65) | 0 (0-0) | 71.1 (71.1-71.2) |
+| 50 | mid20 | quinn-proto | main | 1,224 (1,066-3,103) | 2,829 (1,352-7,261) | 133 (130-1,249) | 1,656 (1,485-2,046) | 58.6 (58.4-60.9) |
+| 50 | mid20 | quinn-proto | this | 795 (793-798) | 800 (799-807) | 107 (107-107) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid20 | native | main | 2,408 (1,761-3,479) | 4,355 (2,632-5,421) | 130 (127-132) | 1,096 (1,023-1,421) | 61.9 (60.8-62.4) |
+| 50 | mid20 | native | this | 811 (810-811) | 813 (812-813) | 107 (106-107) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid3 | quinn-proto | main | 812 (799-822) | 873 (826-910) | 104 (104-104) | 1,227 (1,208-1,369) | 38.7 (36.3-41.6) |
+| 50 | mid3 | quinn-proto | this | 798 (795-798) | 799 (798-801) | 107 (106-107) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 50 | mid3 | native | main | 787 (778-790) | 856 (821-865) | 104 (104-105) | 1,340 (1,247-1,370) | 37.3 (34.6-38.0) |
+| 50 | mid3 | native | this | 810 (809-810) | 811 (811-813) | 106 (106-107) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 200 | small | quinn-proto | main | 50 (50-65) | 488 (424-1,148) | 3,048 (1,018-5,062) | 11,012 (10,563-11,786) | 283.6 (283.4-283.9) |
+| 200 | small | quinn-proto | this | 4 (3-4) | 6 (4-6) | 18 (17-26) | 0 (0-0) | 284.8 (284.3-284.9) |
+| 200 | mid3 | quinn-proto | main | 770 (768-772) | 824 (773-850) | 104 (104-109) | 712 (692-747) | 219.8 (203.0-223.8) |
+| 200 | mid3 | quinn-proto | this | 776 (776-777) | 780 (778-796) | 106 (105-108) | 0 (0-0) | 260.9 (260.9-260.9) |
+| 10 | small | quinn-proto | main | 640 (524-756) | 4,251 (3,479-5,023) | 5,853 (153-9,425) | 647 (551-687) | 14.1 (14.0-14.1) |
+| 10 | small | quinn-proto | this | 32 (29-34) | 40 (36-41) | 98 (80-115) | 0 (0-0) | 14.1 (14.1-14.1) |
+| 10 | mid3 | quinn-proto | main | 3,340 (2,795-7,511) | 8,593 (7,459-9,199) | 259 (254-262) | 1,022 (781-1,126) | 7.5 (7.1-9.1) |
+| 10 | mid3 | quinn-proto | this | 2,233 (2,198-2,277) | 2,844 (2,812-2,914) | 132 (129-136) | 0 (0-0) | 7.8 (7.8-7.8) |
+
+One worker that does something else for 3 ms of each pass (`BUSY=3000`), 5 rounds:
+
+| Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
+|---|---|---|---|---|---|---|---|---|
+| 50 | small | quinn-proto | main | 77 (47-142) | 548 (352-591) | 1,072 (38-1,229) | 5,588 (5,415-5,815) | 65.9 (63.8-69.8) |
+| 50 | small | quinn-proto | this | 33 (27-35) | 50 (43-53) | 38 (32-61) | 0 (0-0) | 70.9 (70.9-70.9) |
+| 50 | small | native | main | 57 (46-110) | 155 (130-1,951) | 814 (35-1,072) | 4,806 (4,722-4,917) | 65.6 (64.1-70.1) |
+| 50 | small | native | this | 21 (18-22) | 32 (29-32) | 36 (32-49) | 0 (0-0) | 70.9 (70.9-71.0) |
+| 50 | mid3 | quinn-proto | main | 876 (874-884) | 910 (896-958) | 110 (109-113) | 1,325 (1,286-1,436) | 41.5 (39.6-44.1) |
+| 50 | mid3 | quinn-proto | this | 946 (935-1,046) | 957 (946-1,080) | 127 (120-147) | 0 (0-0) | 61.7 (61.7-61.7) |
+| 50 | mid3 | native | main | 852 (834-869) | 906 (836-952) | 117 (109-125) | 1,299 (1,263-1,435) | 41.2 (37.6-45.0) |
+| 50 | mid3 | native | this | 1,015 (917-1,050) | 1,047 (924-1,086) | 137 (121-144) | 0 (0-0) | 61.7 (61.7-61.7) |
+| 200 | small | quinn-proto | main | 28 (27-28) | 30 (30-36) | 18 (11-28) | 18,585 (18,541-18,651) | 254.9 (254.5-257.0) |
+| 200 | small | quinn-proto | this | 26 (23-30) | 38 (34-40) | 33 (18-36) | 0 (0-0) | 272.6 (263.6-281.5) |
+| 200 | small | native | main | 26 (26-26) | 40 (39-41) | 28 (14-85) | 14,726 (14,375-15,109) | 207.1 (203.3-221.4) |
+| 200 | small | native | this | 26 (24-30) | 37 (32-38) | 32 (18-36) | 0 (0-0) | 272.1 (266.5-279.3) |
+| 200 | mid3 | quinn-proto | main | 1,012 (1,000-1,015) | 1,020 (1,003-1,028) | 128 (126-129) | 1,155 (835-1,542) | 158.3 (144.2-178.3) |
+| 200 | mid3 | quinn-proto | this | 912 (902-920) | 929 (923-978) | 130 (124-134) | 0 (0-0) | 242.3 (239.0-245.3) |
+| 200 | mid3 | native | main | 881 (880-890) | 900 (895-902) | 121 (115-126) | 282 (160-580) | 215.0 (208.7-221.8) |
+| 200 | mid3 | native | this | 885 (873-893) | 905 (883-907) | 124 (118-124) | 0 (0-0) | 245.7 (244.3-247.1) |
+
+What is slower: some of `mid3`, where an answer of 1 MB beside 3 downloads needs eight round trips.
+On `main` the false losses keep those downloads at 60 to 86% of the interface at 50 Mbit/s, so that
+its queue is often empty. They fill it now, and what the sockets hold is on each round trip. That
+costs 6 and 12 ms of about 780 at 200 Mbit/s and 23 ms with one worker of the native engine at 50;
+the other five pairs without `BUSY` are faster than on `main`. A worker that is away for 3 ms at a
+time needs more in its sockets: at 50 Mbit/s the answer takes 0.95 s instead of 0.88 on the default
+engine and 1.02 instead of 0.85 on the native one, and the longest connect 127 and 137 ms instead
+of 110 and 117, while the downloads get half as much again. At 200 Mbit/s that worker's longest
+small answer is 38 ms instead of 30 on the default engine, and the longest connect 33 instead of 18.
+
+With four workers at 200 Mbit/s up to 20 packets a run are still declared lost. The veth hands what
+different CPUs send to different queues, and they overtake each other there: with the server on one
+CPU there were none in 8 runs (not in `raw.txt`).
 
 ## Paths that reorder
 
@@ -484,20 +547,20 @@ round trip, X25519), 5,000 handshakes with a 1 KiB answer for each row, on virtu
 
 | lost | server | client | given up | p50 | p90 | p99 | mean |
 |---|---|---|---|---|---|---|---|
-| in threes | native | native | 5 | 157 ms | 3,062 ms | 7,212 ms | 706 ms |
-| | native | quinn-proto | 24 | 65 ms | 3,062 ms | 9,019 ms | 862 ms |
-| | quinn-proto | native | 26 | 160 ms | 5,090 ms | 21,079 ms | 1,413 ms |
+| in threes | native | native | 5 | 157 ms | 3,062 ms | 7,212 ms | 707 ms |
+| | native | quinn-proto | 25 | 65 ms | 3,062 ms | 9,019 ms | 861 ms |
+| | quinn-proto | native | 25 | 160 ms | 5,090 ms | 21,079 ms | 1,413 ms |
 | | quinn-proto | quinn-proto | 58 | 65 ms | 5,090 ms | 22,002 ms | 1,608 ms |
-| one at a time | native | native | 0 | 1,063 ms | 2,062 ms | 5,494 ms | 930 ms |
-| | native | quinn-proto | 32 | 1,063 ms | 2,374 ms | 14,587 ms | 1,352 ms |
-| | quinn-proto | native | 6 | 1,064 ms | 2,289 ms | 10,054 ms | 1,224 ms |
+| one at a time | native | native | 0 | 1,063 ms | 1,735 ms | 5,303 ms | 902 ms |
+| | native | quinn-proto | 24 | 1,063 ms | 2,168 ms | 13,683 ms | 1,250 ms |
+| | quinn-proto | native | 6 | 1,064 ms | 2,289 ms | 10,054 ms | 1,229 ms |
 | | quinn-proto | quinn-proto | 19 | 1,064 ms | 3,061 ms | 14,546 ms | 1,525 ms |
 
-Two rows are worse than quinn-proto on both ends. The median with the native client and losses in
-threes: a little under half of the handshakes lose nothing (65 ms), and the median falls just
-beyond them. And quinn-proto's client at the native server with single losses: 32 given up
-against 19, and over 20,000 more seeds 122 against 90
-([`interop/RESULTS.md`](../../../../giong-quic/interop/RESULTS.md) says why).
+One figure is worse than with quinn-proto on both ends: the median with the native client and
+losses in threes. A little under half of the handshakes lose nothing (65 ms), and the median falls
+just beyond them. quinn-proto's client at the native server with single losses is level: 24 given
+up against 19 here, and 95 against 109 over 25,000 seeds. Before the server asked for a lost
+Finished it was 154 ([`interop/RESULTS.md`](../../../../giong-quic/interop/RESULTS.md) says how).
 
 ## After a transfer
 

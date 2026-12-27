@@ -168,7 +168,7 @@ peer.
 | The same against quinn-proto: 5,000 challenges on the path, 5,000 from a second address | as above | `a_peer_that_never_acknowledges_quinn_proto` | at most 64 datagrams sent back; 64 KiB | 11 and 15 datagrams; 5.3 KB each |
 | ACK frames that acknowledge nothing new, 280 to a packet, 2,000 packets, against 5,967 packets in flight; then one ACK frame for each of those packets | found here | `ack_frames_that_acknowledge_nothing_new` | ten times what the same packets cost with nothing in flight, plus 100 ms; 64 KiB | 105 ms, 56 ms with nothing in flight (was 3.5 s); one frame for each packet: 112 ms for 5,967 |
 | Empty STREAM frames between overlapping pieces, then 4 million more | quinn-proto RUSTSEC-2026-0338 | `empty_stream_frames_rustsec_2026_0338` | 64 KiB, 2 s | 1 KB, 145 ms (was 168 MB) |
-| Empty DATAGRAM frames | quinn-proto RUSTSEC-2026-0342 | `empty_datagram_frames_rustsec_2026_0342` | 1 MiB, 3 s | 133 KB, 276 ms (was 537 MB) |
+| Empty DATAGRAM frames | quinn-proto RUSTSEC-2026-0342 | `empty_datagram_frames_rustsec_2026_0342` | 1 MiB, 3 s | 131 KB, 185 ms for 5 million (was 537 MB for 10 million) |
 | Connection IDs retired again and again | quinn-proto RUSTSEC-2026-0339 | `connection_ids_retired_again_and_again_rustsec_2026_0339` | 256 KiB, 1 s | 1.2 KB, 27 µs |
 | ACK frames full of ranges, optimistic ACKs of unsent packets | optimistic ACK attack (Savage et al., 1999) | `ack_frames_full_of_ranges_and_optimistic_acks` | PROTOCOL_VIOLATION for unsent; 256 KiB, 1 s | 2 KB, 11 µs |
 | Unknown and malformed frames | quinn-proto RUSTSEC-2023-0063 | `unknown_and_malformed_frames_rustsec_2023_0063` | a transport error, never a panic | pass |
@@ -224,7 +224,7 @@ Record layer after the handshake (Gióng's own, and rustls' for comparison):
 
 | Attack | Published | Test | Bound | Measured |
 |---|---|---|---|---|
-| Key update requests from a peer that never reads | CVE-2019-9512 pattern; RFC 8446 4.6.3; found here | `key_updates_asked_of_a_server_whose_peer_never_reads` | 160 KiB, 3 s for 310,000 | 66 KB (was 8.4 MB, growing); rustls 124 KB |
+| Key update requests from a peer that never reads | CVE-2019-9512 pattern; RFC 8446 4.6.3; found here | `key_updates_asked_of_a_server_whose_peer_never_reads` | 160 KiB, 3 s for 155,000 | 66 KB (was 8.4 MB, growing); rustls 124 KB |
 | A million records of no data | CVE-2019-9518 pattern on TLS | `records_of_no_data` | 160 KiB, 1 s | 90 KB (the input not yet read), 172 ms |
 | More than 32 key updates between records of data | rustls / BoringSSL limit | `key_updates_without_data_between` | the 33rd ends the connection | pass |
 | A post-handshake message a byte a record, never finished | RFC 8446 5.1 | `a_handshake_message_never_finished` | 256 KiB, 500 ms; longer than 64 KiB refused | 197 KB, 12 ms |
