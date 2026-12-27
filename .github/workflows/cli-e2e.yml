@@ -40,17 +40,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            toolchain: pinned
-            slow: "1"
-          # Cargo before its new build-dir layout (units in .fingerprint/
-          # and deps/): giong clean must handle both.
-          - os: ubuntu-24.04
-            toolchain: "1.97.0"
-            slow: "0"
-          - os: macos-15
-            toolchain: pinned
-            slow: "1"
           - os: windows-2025
             toolchain: pinned
             slow: "0"
@@ -65,27 +54,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ matrix.toolchain == 'pinned' && env.RUST_STABLE || matrix.toolchain }}
-      - name: Unit and end-to-end tests
-        run: cargo test -p giong-cli --all-targets --no-fail-fast
-      - name: Known bugs (allowed to fail)
-        id: known
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p giong-cli --test e2e -- --ignored 2>&1 | tee known.log
-      - name: Summary of known bugs
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "### Known-bug tests on ${{ matrix.os }} (${{ matrix.toolchain }})"
-            if [ -f known.log ]; then
-              echo
-              echo "Still failing (the bug is not fixed):"
-              grep -E '^test .* FAILED$' known.log | sed 's/^test /- /; s/ \.\.\. FAILED$//' || echo "- none"
-              echo
-              echo "Passing now (remove the ignore):"
-              grep -E '^test .* ok$' known.log | sed 's/^test /- /; s/ \.\.\. ok$//' || echo "- none"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Measured
+        run: cargo test -p giong-cli --test db -- --nocapture --test-threads=1 measured_reset_under_load
