@@ -536,11 +536,13 @@ fn a_pipe_gets_what_it_always_got() {
     .concat();
     assert_eq!(p.gate.read("out"), wanted);
     assert_eq!(p.dir.read(".giong/dev.log"), wanted);
-    // How long it took is the only thing that differs from run to run.
+    // How long it took is the only thing that differs from run to run, and
+    // that a build of more than 4 s is told of while it runs.
     let said: String = p
         .gate
         .read("err")
         .split_inclusive('\n')
+        .filter(|l| !l.starts_with("giong dev: still building"))
         .map(|l| match (l.find(" in "), l.find(" s")) {
             (Some(from), Some(to)) if l.contains("built") || l.contains("ready") => {
                 format!("{} in N{}", &l[..from], &l[to..])
@@ -751,9 +753,10 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
         "{start:?}"
     );
     assert_eq!(p.state()["build"]["state"], "building");
-    // Redrawn while cargo says nothing new: the seconds go on.
-    let more = t.wait(" s)\u{1b}[0m\r\u{1b}[K");
-    assert!(more.contains("seen(build)"), "{more:?}");
+    // build.rs is compiled, then it runs and waits. Redrawn while cargo says
+    // nothing new: the seconds go on.
+    t.wait("seen(build)");
+    t.wait(" s)\u{1b}[0m\r\u{1b}[K");
     std::fs::remove_file(p.gate.join("closed")).unwrap();
     let rest = t.wait("built in ");
     assert!(
@@ -768,11 +771,12 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
     // A line of the service that comes meanwhile stands above the progress.
     t.wait("compiling ");
     p.get("/ok");
-    let row = t.wait("compiling ");
+    let row = t.wait("GET /ok ");
     assert!(
-        row.contains("\r\u{1b}[K\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok "),
+        row.ends_with("\r\u{1b}[K\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok "),
         "{row:?}"
     );
+    t.wait("compiling ");
     t.types("q\n");
     t.wait("stopping");
     assert_eq!(t.ends(), Some(0));
