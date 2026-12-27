@@ -6087,7 +6087,7 @@ mod tests {
         // files for the first time.
         put(ON);
         let mut late = Sandbox::of(&args("dev"), &project).unwrap();
-        late.look_again(&project).unwrap();
+        look_again(&mut late).unwrap();
         assert_eq!(late.news().1, "building in the sandbox");
         put("");
 
