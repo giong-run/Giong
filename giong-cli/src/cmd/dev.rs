@@ -2723,13 +2723,13 @@ impl Dev {
         // Where to look for the new build once it runs without a ready
         // signal. Looked at before it starts: a port something else already
         // accepts on (a process left over, another service) answers whether
-        // or not the new build binds it, so it proves nothing.
+        // or not the new build binds it, so that proves nothing.
         let probes: Vec<SocketAddr> = if self.once || shared {
             Vec::new()
         } else {
             self.addresses.iter().map(|a| probe_address(*a)).collect()
         };
-        let held = accepts(&probes);
+        let mut others = accepts(&probes);
         #[cfg(unix)]
         let (child, ready) = if shared {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair()
@@ -2782,15 +2782,18 @@ impl Dev {
         // binds it. With an address, the build has started when it accepts
         // a connection there; without one, or with --once (a program that
         // may never listen), alive a moment after its code began counts
-        // ([`counts_from`]). With a port that something else held before
-        // the build started, the build cannot bind it (it fails with the
-        // port in use, which names the holder) unless it shares the port:
-        // alive at --ready-timeout counts.
+        // ([`counts_from`]). While the port is `others`', the build cannot
+        // bind it (it fails with the port in use, which names the holder)
+        // unless it shares the port: alive at --ready-timeout counts.
         let spawned = Instant::now();
         let floor = spawned + ALIVE_AFTER_MAIN;
         let deadline = spawned + self.ready_timeout;
-        let by_sign = !held && probes.is_empty();
-        let mut settle_until = held.then_some(deadline);
+        let by_sign = probes.is_empty();
+        let mut settle_until = others.then_some(deadline);
+        let mut pause = SETTLE_AFTER_READY;
+        let mut look_again = spawned + pause;
+        // Something answered of which nothing says that it is the service.
+        let mut unsure = false;
         loop {
             self.write_state_if_asked();
             if let Ok(Some(status)) = service.child.try_wait() {
@@ -2806,12 +2809,50 @@ impl Dev {
             // (the backtrace can take a while on Windows) instead of calling
             // a program that is still printing it started.
             let panicked = service.main_panicked.load(Ordering::Relaxed);
+            // What answers may be gone a moment later: another giong dev
+            // that only looks whether the port is free listens there
+            // ([`look_at`]). So it has to answer still when it is to count,
+            // and the port is not lost for good because others had it once.
+            let look = match settle_until {
+                None => !by_sign,
+                Some(_) if others => now >= look_again,
+                Some(t) => unsure && now >= t,
+            };
+            if look {
+                pause = if others {
+                    pause * 2
+                } else {
+                    SETTLE_AFTER_READY
+                };
+                look_again = now + pause;
+                match answer(&probes, service.pid) {
+                    None => (others, unsure, settle_until) = (false, false, None),
+                    // Until the service binds the port is free to the one of
+                    // another giong dev: this one is to find it in use then.
+                    Some(Answer::AnotherGiongDevs) => {
+                        (others, unsure, settle_until) = (true, false, Some(deadline));
+                    }
+                    Some(Answer::Unknown) if others => {}
+                    Some(_) if unsure => unsure = false,
+                    Some(whose) => {
+                        // A main-thread panic it printed before this was
+                        // caught (it would have ended the process, not let
+                        // it accept); one printed from here on still counts.
+                        service.main_panicked.store(false, Ordering::Relaxed);
+                        // A build that binds and then fails in its start-up
+                        // must not count as started either.
+                        let settled = floor.max(Instant::now() + SETTLE_AFTER_READY);
+                        let unknown = whose == Answer::Unknown;
+                        (others, unsure, settle_until) = (false, unknown, Some(settled));
+                    }
+                }
+            }
             let settled = settle_until.is_some_and(|t| now >= t);
             if settled && !panicked {
                 break;
             }
             // One that accepts is up in a moment, and may have requests.
-            let comes_up = settle_until.is_some() && !held && !panicked;
+            let comes_up = settle_until.is_some() && !others && !panicked;
             if !comes_up && self.not_worth_waiting(spawned, watcher.as_deref_mut()) {
                 end_start(&mut service);
                 return Err(NotStarted::GivenUp);
@@ -2831,30 +2872,10 @@ impl Dev {
                 let sign = service.spoke.load(Ordering::Relaxed)
                     || (!service.mcp.as_os_str().is_empty() && service.mcp.exists());
                 settle_until = counts_from(spawned, now, sign, MAIN_WAIT.min(self.ready_timeout));
-            } else if settle_until.is_none() {
-                if accepts(&probes) {
-                    // A main-thread panic it printed before this was caught
-                    // (it would have ended the process, not let it accept);
-                    // one printed from here on still counts.
-                    service.main_panicked.store(false, Ordering::Relaxed);
-                    // A build that binds and then fails in its start-up
-                    // must not count as started either.
-                    let settled = floor.max(Instant::now() + SETTLE_AFTER_READY);
-                    // Until the service binds the port is free to the one of
-                    // another giong dev, which may be what answered: this one
-                    // is to find the port in use then, as with `held`.
-                    settle_until = Some(if another_giong_devs(&probes, service.pid) {
-                        deadline
-                    } else {
-                        settled
-                    });
-                    continue;
-                }
-                if now > deadline {
-                    let _ = service.child.kill();
-                    let _ = service.child.wait();
-                    return Err(self.not_ready(&service, &self.addresses).into());
-                }
+            } else if settle_until.is_none() && now > deadline {
+                let _ = service.child.kill();
+                let _ = service.child.wait();
+                return Err(self.not_ready(&service, &self.addresses).into());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -4654,22 +4675,48 @@ fn look_at(addr: SocketAddr) -> std::io::Result<()> {
     std::net::TcpListener::bind(addr).map(drop)
 }
 
-/// Whether what listens on one of `addrs` is not `service` but the service of
-/// another giong dev, or a giong dev that hands its socket down. Another one
-/// may have the same port of the other IP version: the service listens then.
-fn another_giong_devs(addrs: &[SocketAddr], service: u32) -> bool {
+/// Whose answer it is where a start waits for its own service.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    /// The process that was started listens there.
+    Services,
+    /// The service of another giong dev, or a giong dev that hands its socket
+    /// down.
+    AnotherGiongDevs,
+    /// Nothing says: a process that the service started may listen, or one
+    /// that is gone again.
+    Unknown,
+}
+
+/// Looks whether something accepts connections on one of `addrs`, and whose
+/// it is when `service` was started to listen there.
+fn answer(addrs: &[SocketAddr], service: u32) -> Option<Answer> {
+    if !accepts(addrs) {
+        return None;
+    }
     let me = u64::from(std::process::id());
-    addrs
+    let of_giong = |pid: u32| {
+        [Some(pid.into()), parent(pid.into())]
+            .into_iter()
+            .flatten()
+            .any(|pid| {
+                let name = program_name(pid);
+                pid != me && name.is_some() && name == program_name(me)
+            })
+    };
+    // Another one may have the same port of the other IP version: the service
+    // listens then too.
+    let (own, others): (Vec<_>, Vec<_>) = addrs
         .iter()
         .map(|a| devctl::listeners(a.port()))
-        .filter(|pids| !pids.contains(&service))
-        .flatten()
-        .flat_map(|pid| [Some(pid.into()), parent(pid.into())])
-        .flatten()
-        .any(|pid| {
-            let name = program_name(pid);
-            pid != me && name.is_some() && name == program_name(me)
-        })
+        .partition(|pids| pids.contains(&service));
+    Some(if others.into_iter().flatten().any(of_giong) {
+        Answer::AnotherGiongDevs
+    } else if own.is_empty() {
+        Answer::Unknown
+    } else {
+        Answer::Services
+    })
 }
 
 /// Whether something listens on `addr`, or held it a moment ago.
