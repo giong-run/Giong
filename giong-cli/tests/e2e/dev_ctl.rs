@@ -3409,7 +3409,8 @@ fn a_stop_ends_the_first_build_with_all_it_started() {
 /// is linked and before cargo says so, each once, and `log` has a line for the
 /// start of each build and one for the end of each that was not given up
 /// before that. `after` comes last: the runner may see that save before this
-/// cargo has ended.
+/// cargo has ended. A save is one rename: the runner ends a build with all that
+/// it started, a `cp` too that has emptied the file and not yet written it.
 #[cfg(unix)]
 #[test]
 fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
@@ -3429,6 +3430,7 @@ fn what_is_saved_while_a_build_runs_is_in_the_one_that_serves() {
         "cargo",
         r#"[ "$1" = build ] || exec "$REAL_CARGO" "$@"
 step() { [ -e "$STEPS/$1" ] && mv "$STEPS/$1" "$STEPS/ran" && . "$STEPS/ran"; }
+save() { cp "$STEPS/next" "$STEPS/now" && mv "$STEPS/now" "$1"; }
 echo start >> "$STEPS/log"
 step during
 out=$("$REAL_CARGO" "$@")
@@ -3457,8 +3459,8 @@ exit $code"#,
     let built = events(&dir, "built");
 
     // The program is linked when the save comes, and never started.
-    steps.write("next.rs", &service_saying("dev-saved2"));
-    steps.write("after", "cp \"$STEPS/next.rs\" src/main.rs");
+    steps.write("next", &service_saying("dev-saved2"));
+    steps.write("after", "save src/main.rs");
     dir.write("src/main.rs", &service_saying("dev-saved1"));
     run(&["wait"]).expect_code(0);
     assert_eq!(body_of(port).as_deref(), Some("dev-saved2"));
@@ -3466,7 +3468,8 @@ exit $code"#,
     assert_eq!(events(&dir, "built"), built + 1, "the older save served");
 
     // `.env` alone needs no build, but this one was given up for it.
-    steps.write("during", "echo SAID=1 > .env; sleep 60");
+    steps.write("next", "SAID=1\n");
+    steps.write("during", "save .env; sleep 60");
     dir.write("src/main.rs", &service_saying("dev-saved3"));
     run(&["wait"]).expect_code(0);
     assert_eq!(body_of(port).as_deref(), Some("dev-saved3"));
@@ -3475,11 +3478,9 @@ exit $code"#,
     // A build that may be one of the dependencies' is left to end: given up,
     // it would start over.
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    steps.write("next.rs", &service_saying("dev-saved4"));
-    steps.write(
-        "during",
-        "cp \"$STEPS/next.rs\" src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"",
-    );
+    steps.write("next", &service_saying("dev-saved4"));
+    let during = "save src/main.rs; sleep 1; echo slept >> \"$STEPS/log\"";
+    steps.write("during", during);
     dir.write(
         "Cargo.toml",
         &format!("{manifest}\n[package.metadata.test]\nn = 1\n"),
