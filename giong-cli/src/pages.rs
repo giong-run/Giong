@@ -597,7 +597,7 @@ The runtime's sandbox allows operations by path only as far as its `FileAccess` 
 - `FileAccess::ReadOnly`: opening for reading and reading metadata; not opening for writing, creating or truncating, removing, renaming or creating directories.
 - `FileAccess::ReadWrite`: every operation by path.
 
-giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited.
+giong refused it before asking the kernel, so nothing was opened, created or changed. The message names the operation, the path and the `FileAccess` that would allow it. Operations on files that are already open (reading, writing, `sync_all`, `metadata` of an open `File`) are not limited, except that after `giong::sandbox::seal()` the kernel answers `EPERM` to a change of an open file's mode, owner, times or extended attributes without `FileAccess::ReadWrite`.
 
 Where the kernel has the sandbox's layers, it refuses the same operations submitted to io_uring by anything else in the process, with `EACCES` (see `giong::sandbox`).
 
@@ -1337,9 +1337,9 @@ Raised by `giong::sandbox::seal()` in a runtime started with `Builder::sandbox(S
 
 ## What happened
 
-`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open and a removal beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT`).
+`seal()` applied the sandbox's last layers to every thread of the process (Landlock, then seccomp), then tried operations the sandbox forbids, to check that this kernel refuses them: by system call (running a program, creating an io_uring ring, reading the process's memory, new namespaces, an open, a removal and a change of an open file's mode beyond the sandbox's `FileAccess`, a socket and a pair of sockets beyond its `Network`) and on every worker's ring, inline and on io_uring's kernel workers (`IOSQE_ASYNC`): an open, a new socket. Each must fail with `EPERM` or `EACCES`. At least one did not, so the kernel does not enforce here what the sandbox says. The message names each operation that got through and what it got (`succeeded`, or an error other than a refusal, such as `ENOENT` or `EBADF`).
 
-None of the attempts can do harm when it is not refused: they name paths that do not exist and `/dev/null`, and close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
+None of the attempts can do harm when it is not refused: they name a path that does not exist, a descriptor that is not open, `/dev/null`, and a directory such as `/dev`, which cannot be removed as a file; and they close any descriptor they get. The layers that were applied stay applied: a sealed process cannot be unsealed.
 
 The usual cause is a kernel that lacks a layer the sandbox's settings rely on. For example, `FileAccess::ReadOnly` relies on io_uring's open filters (Linux 7.0) or on a Landlock domain for every thread (Landlock ABI 8, `LANDLOCK_RESTRICT_SELF_TSYNC`) to refuse an open for writing submitted to a worker's ring; a kernel with neither lets it through. `giong::sandbox::report()` says what each layer got.
 

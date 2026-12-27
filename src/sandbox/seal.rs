@@ -129,8 +129,12 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
                         "every thread refuses execve, ptrace, new rings, mounts and namespaces, \
                          modules, bpf, {} and {} ({} instructions)",
                         match files {
-                            FileAccess::None => "every open and change by path",
-                            FileAccess::ReadOnly => "opens for writing and changes by path",
+                            FileAccess::None =>
+                                "every open and change by path, changes of an open file's mode, \
+                                 owner, times and extended attributes",
+                            FileAccess::ReadOnly =>
+                                "opens for writing and changes by path, changes of an open \
+                                 file's mode, owner, times and extended attributes",
                             FileAccess::ReadWrite => "no file operation",
                         },
                         match sandbox.network {
@@ -253,7 +257,12 @@ fn removal_target() -> Option<&'static CStr> {
 
 /// Tries, by system call on this thread, what a sealed process must not do.
 /// None of them can do harm when it is not refused: paths that do not exist,
-/// `/dev/null`, a no-op `unshare`, an empty read of the process's own memory.
+/// `/dev/null`, a directory that is not removed as a file, a no-op `unshare`,
+/// an empty read of the process's own memory, a descriptor that is not open.
+///
+/// None may be of systemd's `@privileged` group either (`fchown` is): a unit
+/// with `SystemCallFilter=~@privileged` kills a process that tries one,
+/// whatever giong's own filter answers.
 pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
     let mut out = Vec::new();
     let mut push = |what: &str, result: i32| {
@@ -332,6 +341,15 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
                 sys_result(r as libc::c_long),
             );
         }
+    }
+
+    // Not with a manifest's directory to write in: the filter goes by the
+    // widest access. The other changes of open files are refused with this
+    // one, from one list.
+    if sandbox.files != FileAccess::ReadWrite {
+        // SAFETY: there is no descriptor -1: past the filter it is `EBADF`.
+        let r = unsafe { libc::fchmod(-1, 0) };
+        push("fchmod (an open file's mode)", sys_result(r.into()));
     }
 
     let (family, ty, what) = match sandbox.network {
