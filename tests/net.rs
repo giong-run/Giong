@@ -2242,15 +2242,15 @@ mod large_receives {
     fn a_receive_after_a_large_one_waits_for_data_and_finds_the_end() {
         giong::block_on(async {
             let (s, mut client) = after_a_large_receive(LARGE).await;
-            let writer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(30));
+            let writer = giong::spawn(async move {
+                giong::time::sleep(Duration::from_millis(30)).await;
                 client.write_all(b"later").unwrap();
                 client
             });
             let (res, got) = s.recv_into(Vec::with_capacity(100)).await;
             assert_eq!(res.unwrap(), 5);
             assert_eq!(got, b"later");
-            drop(writer.join().unwrap());
+            drop(writer.await.unwrap());
             let (res, _) = s.recv_into(got).await;
             assert_eq!(res.unwrap(), 0);
 
