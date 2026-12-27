@@ -2,7 +2,7 @@
 //! sentinels are asked where the primary is, and the server found there is
 //! checked to be one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use crate::cmd::cmd;
+use crate::cmd::{cmd, Cmd};
 use crate::config::Config;
 use crate::connect::{self, connect_error, Startup};
 use crate::error::{Error, ErrorKind};
@@ -30,15 +30,17 @@ const FIRST_PAUSE: Duration = Duration::from_millis(25);
 const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// The longest pause between attempts to subscribe to a sentinel's
-/// failovers while none answers.
+/// failovers while none answers, and between questions to the others while
+/// the one that is listened to is behind.
 const WATCH_MAX_PAUSE: Duration = Duration::from_secs(5);
 
 /// The sentinels to ask, and the master they watch.
 pub(crate) struct Sentinels {
     master: String,
     addrs: Box<[String]>,
-    /// The sentinel that named the primary last time, asked first next time:
-    /// shared by every clone of the configuration.
+    /// The sentinel to ask first: the one that named the primary last time,
+    /// or that a pool's watch believed last. Shared by every clone of the
+    /// configuration.
     last: AtomicUsize,
 }
 
@@ -245,7 +247,10 @@ async fn search(
             tried.push(named);
             match open_primary(&primary).await {
                 Ok(mut startup) => {
-                    sentinels.last.store(i, Ordering::Relaxed);
+                    // Not over what a watch has set meanwhile: this search
+                    // may have begun before a failover.
+                    let relaxed = Ordering::Relaxed;
+                    let _ = sentinels.last.compare_exchange(first, i, relaxed, relaxed);
                     startup.at = Some(primary);
                     return Ok(startup);
                 }
@@ -287,19 +292,68 @@ async fn search(
 /// Asks one sentinel where the primary named `master` is: `None` when it
 /// does not monitor one by that name.
 async fn ask(at: &Config, master: &str) -> Result<Option<(String, u16)>, Error> {
+    let [answer] = answers(at, [address_of(master)]).await?;
+    address(at, answer)
+}
+
+/// The same, with the epoch of the sentinel's configuration: each failover
+/// gives the master a new one with a higher epoch, so of two sentinels that
+/// name different primaries the one with the higher epoch is right. `None`
+/// for the epoch when the sentinel does not tell it (its ACL may forbid
+/// `SENTINEL MASTER`), and `None` for all of it when there is no answer
+/// within the connect timeout.
+async fn ask_with_epoch(at: &Config, master: &str) -> Result<Option<Named>, Error> {
+    // In this order: were there a failover between the two, the new address
+    // would come with the old epoch, and not the old one with the new epoch.
+    let state = cmd("SENTINEL").arg("MASTER").arg(master);
+    let asked = answers(at, [state, address_of(master)]);
+    let Ok(answered) = giong::time::timeout(at.connect_timeout, asked).await else {
+        return Ok(None);
+    };
+    let [state, answer] = answered?;
+    let epoch = match state {
+        Value::Map(fields) => fields
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("config-epoch"))
+            .and_then(|(_, v)| v.as_str()?.parse().ok()),
+        _ => None,
+    };
+    Ok(address(at, answer)?.map(|primary| Named { primary, epoch }))
+}
+
+/// What a sentinel says of the master.
+struct Named {
+    primary: (String, u16),
+    epoch: Option<u64>,
+}
+
+impl Named {
+    /// Whether that sentinel has not heard of the configuration of `epoch`.
+    /// One that does not tell its own cannot be seen to be behind.
+    fn is_behind(&self, epoch: u64) -> bool {
+        self.epoch.is_some_and(|told| told < epoch)
+    }
+}
+
+fn address_of(master: &str) -> Cmd {
+    cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(master)
+}
+
+/// Logs in to a sentinel and has it answer the questions, on a connection of
+/// their own.
+async fn answers<const N: usize>(at: &Config, questions: [Cmd; N]) -> Result<[Value; N], Error> {
     let stream = connect::open_stream(at).await?;
-    // HELLO (with the sentinel's password) and the question, written one
+    // HELLO (with the sentinel's password) and the questions, written one
     // after the other and answered in one round trip.
     let hello = connect::hello(at, at.password.as_deref())?;
     let (written, mut hello) = stream.write_all(hello).await;
     hello.wipe();
     written.map_err(|e| connect_error(at, "writing to the sentinel failed", e))?;
-    let mut question = Vec::new();
-    cmd("SENTINEL")
-        .arg("GET-MASTER-ADDR-BY-NAME")
-        .arg(master)
-        .encode(&mut question);
-    let (written, _) = stream.write_all(question).await;
+    let mut out = Vec::new();
+    for question in &questions {
+        question.encode(&mut out);
+    }
+    let (written, _) = stream.write_all(out).await;
     written.map_err(|e| connect_error(at, "writing to the sentinel failed", e))?;
 
     let mut buf = crate::resp::ReadBuf::new();
@@ -340,7 +394,17 @@ async fn ask(at: &Config, master: &str) -> Result<Option<(String, u16)>, Error> 
             )))
         }
     }
-    match connect::read(at, &stream, &mut buf).await? {
+    let mut answers = [const { Value::Nil }; N];
+    for answer in &mut answers {
+        *answer = connect::read(at, &stream, &mut buf).await?;
+    }
+    Ok(answers)
+}
+
+/// The address in a sentinel's answer to `SENTINEL GET-MASTER-ADDR-BY-NAME`.
+fn address(at: &Config, answer: Value) -> Result<Option<(String, u16)>, Error> {
+    let target = at.target();
+    match answer {
         Value::Nil => Ok(None),
         Value::Array(parts) if parts.len() == 2 => {
             let host = parts[0].as_str().filter(|h| !h.is_empty());
@@ -428,71 +492,151 @@ async fn until_stopped<F: Future>(
     .await
 }
 
+/// Where a `+switch-master` event says that the primary named `master` is
+/// now; `None` when it is about another one. The event reads `<master> <old
+/// ip> <old port> <new ip> <new port>`, and only the name can have spaces.
+fn switched(event: &[u8], master: &str) -> Option<(String, u16)> {
+    let mut words = std::str::from_utf8(event).ok()?.rsplitn(5, ' ');
+    let port = words.next()?.parse().ok()?;
+    let host = words.next()?.to_ascii_lowercase();
+    (words.nth(2)? == master).then_some((host, port))
+}
+
 /// Watches the sentinels for failovers of the master, subscribed to
-/// `+switch-master` on one of them at a time, and calls `failed_over` on
-/// each, until `alive` says to stop. A pool runs it, so that it leaves its
-/// connections to the old primary at once rather than when the sentinels
-/// reconfigure it (seconds later, and only if it is still up).
+/// `+switch-master` on one of them at a time, and calls `primary_is` with
+/// where the primary is, until `alive` says to stop: on each failover, and
+/// once a subscription stands, with what that sentinel then answers. The
+/// failover may have been before it: after the connection that started the
+/// watch was opened, or while the watch went from one sentinel to the next.
+/// A pool runs it, so that it leaves its connections to the old primary at
+/// once rather than when the sentinels reconfigure it (seconds later, and
+/// only if it is still up).
 ///
-/// A failover while no sentinel can be reached is not seen here; the
-/// connections to the old primary are then left when they close or answer
-/// `READONLY`.
+/// While no sentinel can be reached a failover is not seen here; the
+/// connections to the old primary are then left when one can again, or when
+/// they close or answer `READONLY`.
 pub(crate) async fn watch(
     config: Config,
     mut alive: impl FnMut(&Waker) -> bool,
-    mut failed_over: impl FnMut(),
+    mut primary_is: impl FnMut((String, u16)),
 ) {
     let Some(sentinels) = config.sentinel.clone() else {
         return;
     };
-    let addrs: Vec<_> = sentinels
+    let all: Vec<Config> = sentinels
         .addrs
         .iter()
         .filter_map(|a| parse_addr(a).ok())
+        .map(|(host, port)| config.for_sentinel(&host, port))
         .collect();
-    if addrs.is_empty() {
+    if all.is_empty() {
         return;
     }
-    let mut next = sentinels.last.load(Ordering::Relaxed);
-    let mut pause = FIRST_PAUSE;
-    loop {
-        let (host, port) = &addrs[next % addrs.len()];
-        next = next.wrapping_add(1);
-        let at = config.for_sentinel(host, *port);
-        let subscribed = until_stopped(&mut alive, async {
-            let mut sub = PubSub::connect(&at).await?;
-            sub.subscribe("+switch-master").await?;
-            Ok::<_, Error>(sub)
-        })
-        .await;
-        let mut sub = match subscribed {
-            None => return,
-            Some(Ok(sub)) => sub,
-            Some(Err(_)) => {
-                // The next sentinel, after a pause that grows while none
-                // answers.
-                if until_stopped(&mut alive, giong::time::sleep(pause))
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
-                pause = (pause * 2).min(WATCH_MAX_PAUSE);
+    let mut next = sentinels.last.load(Ordering::Relaxed) % all.len();
+    let follows = async {
+        let epoch = Cell::new(0);
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let since = giong::time::Instant::now();
+            let ended = follow(&all, next, &sentinels, &epoch, &mut primary_is).await;
+            if let Ok(Some(better)) = ended {
+                next = better;
                 continue;
             }
-        };
-        pause = FIRST_PAUSE;
+            // Why else it ended is no matter: the next sentinel is asked,
+            // after a pause that grows while none stays. One that cannot be
+            // reached, or ends each subscription, is not asked in a loop.
+            if since.elapsed() >= WATCH_MAX_PAUSE {
+                pause = FIRST_PAUSE;
+            }
+            giong::time::sleep(pause).await;
+            pause = (pause * 2).min(WATCH_MAX_PAUSE);
+            next = (next + 1) % all.len();
+        }
+    };
+    until_stopped(&mut alive, follows).await;
+}
+
+/// Follows what the sentinel `all[next]` says of the master, until its
+/// subscription ends or it does not know the primary, or, with the place of
+/// a better one, until that is found.
+///
+/// `epoch` is that of the last configuration the watch was told of. A
+/// sentinel that has been cut off, or has not heard of a failover yet, goes
+/// on naming the old primary: its answer must not take the pool back there.
+/// Nor does it announce the next failover while it is cut off, so it is
+/// listened to only until one is found that is not behind. What it announces
+/// is news all the same, since a sentinel announces only what is newer than
+/// what it knew. So events are followed whatever the epoch, which starts again
+/// from 0 in sentinels that were set up anew.
+///
+/// Whenever it is believed, new connections ask this sentinel first: another
+/// one may be behind, and would lead them back to the old primary.
+async fn follow(
+    all: &[Config],
+    next: usize,
+    sentinels: &Sentinels,
+    epoch: &Cell<u64>,
+    primary_is: &mut impl FnMut((String, u16)),
+) -> Result<Option<usize>, Error> {
+    let (at, master) = (&all[next], &sentinels.master);
+    let mut primary_is = |primary| {
+        sentinels.last.store(next, Ordering::Relaxed);
+        primary_is(primary);
+    };
+    let mut sub = PubSub::connect(at).await?;
+    sub.subscribe("+switch-master").await?;
+    // Only now, with the subscription confirmed: a failover that this answer
+    // does not tell of is announced.
+    let Some(named) = ask_with_epoch(at, master).await? else {
+        return Ok(None);
+    };
+    let mut better = named
+        .is_behind(epoch.get())
+        .then(|| Box::pin(better_one(all, next, master, epoch)));
+    // Without its epoch an answer counts until there was a failover.
+    let told = named.epoch.unwrap_or(0);
+    if told >= epoch.get() {
+        epoch.set(told);
+        primary_is(named.primary);
+    }
+    let mut events = pin!(async {
         loop {
-            match until_stopped(&mut alive, sub.next_message()).await {
-                None => return,
-                // `<master> <old ip> <old port> <new ip> <new port>`
-                Some(Ok(event)) => {
-                    let name = event.payload().split(|&b| b == b' ').next();
-                    if name == Some(sentinels.master.as_bytes()) {
-                        failed_over();
-                    }
+            let event = sub.next_message().await?;
+            if let Some(primary) = switched(event.payload(), master) {
+                primary_is(primary);
+                // The event does not tell the new epoch, only that it is
+                // higher.
+                epoch.set(epoch.get() + 1);
+                if let Ok(Some(Named { epoch: Some(e), .. })) = ask_with_epoch(at, master).await {
+                    epoch.set(e);
                 }
-                Some(Err(_)) => break,
+            }
+        }
+    });
+    poll_fn(|cx| {
+        if let Some(Poll::Ready(found)) = better.as_mut().map(|b| b.as_mut().poll(cx)) {
+            return Poll::Ready(Ok(Some(found)));
+        }
+        events.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Asks the sentinels in turn, while the watch listens to `all[behind]`, and
+/// ends with the place of the first that is not behind. That may be the same
+/// one: when it has caught up it announces nothing if the primary is again the
+/// one that it named all along. The pauses grow as those of the watch do.
+async fn better_one(all: &[Config], behind: usize, master: &str, epoch: &Cell<u64>) -> usize {
+    let mut next = behind;
+    let mut pause = FIRST_PAUSE;
+    loop {
+        giong::time::sleep(pause).await;
+        pause = (pause * 2).min(WATCH_MAX_PAUSE);
+        next = (next + 1) % all.len();
+        if let Ok(Some(named)) = ask_with_epoch(&all[next], master).await {
+            if !named.is_behind(epoch.get()) {
+                return next;
             }
         }
     }
@@ -527,6 +671,28 @@ mod tests {
         ] {
             let e = parse_addr(bad).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Config, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_switch_is_read_with_the_masters_whole_name() {
+        let named = |event: &str| switched(event.as_bytes(), "my master");
+        assert_eq!(
+            named("my master 10.0.0.1 6379 Redis-2 6380"),
+            Some(("redis-2".to_owned(), 6380))
+        );
+        assert_eq!(
+            named("my master 10.0.0.1 6379 ::1 6380"),
+            Some(("::1".to_owned(), 6380))
+        );
+        for other in [
+            "my 10.0.0.1 6379 10.0.0.2 6379",
+            "not my master 10.0.0.1 6379 10.0.0.2 6379",
+            "my master 10.0.0.1 6379 10.0.0.2 port",
+            "my master",
+            "",
+        ] {
+            assert_eq!(named(other), None, "{other:?}");
         }
     }
 
