@@ -1,0 +1,20 @@
+[package]
+name = "request-bodies-axum"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", features = ["http2"] }
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]

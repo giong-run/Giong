@@ -638,6 +638,42 @@ pub(crate) struct Records {
     vaulted: bool,
 }
 
+/// How many bytes `input`, the start of a record, needs to hold its header,
+/// or the whole record once it holds that. 0 when [`Records::open`] has
+/// something to do: a whole record, or a header that it refuses.
+pub(crate) fn missing(input: &[u8]) -> usize {
+    let Some(&[typ, version, _, high, low]) = input.first_chunk::<5>() else {
+        return 5 - input.len();
+    };
+    let len = usize::from(u16::from_be_bytes([high, low]));
+    if typ != APPLICATION_DATA || version != 3 || len > MAX_CIPHERTEXT {
+        return 0;
+    }
+    (5 + len).saturating_sub(input.len())
+}
+
+/// What a record carries besides its data, if it is not padded: the content
+/// type and the tag. It needs room for them as well while it is opened.
+pub(crate) const SEALED_WITH: usize = 1 + TAG;
+
+/// How many bytes of whole records at the start of `input` can be opened onto
+/// a buffer with `free` bytes free, with [`SEALED_WITH`]
+/// of them left over.
+pub(crate) fn fitting(input: &[u8], free: usize) -> usize {
+    let mut room = free.saturating_sub(SEALED_WITH);
+    let mut fits = 0;
+    while let Some(rest) = input.get(fits..).filter(|rest| rest.len() > 5) {
+        let sealed = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        let data = sealed.saturating_sub(SEALED_WITH);
+        if missing(rest) > 0 || rest.len() < 5 + sealed || data > room {
+            break;
+        }
+        room -= data;
+        fits += 5 + sealed;
+    }
+    fits
+}
+
 impl Records {
     /// Takes over a server connection whose handshake is over. The caller
     /// has checked [`takes`] and that rustls holds no received bytes.

@@ -263,7 +263,11 @@ struct App;
 impl Handler for App {
     fn stream_body(&self, req: &Request) -> Option<u64> {
         assert!(req.body().is_empty() && req.body_stream().is_none());
-        (req.path() != "/whole").then_some(LIMIT)
+        match req.path() {
+            "/whole" | "/digest" => None,
+            "/count" => Some(64 << 20),
+            _ => Some(LIMIT),
+        }
     }
 
     async fn call(&self, req: Request) -> Response {
@@ -307,6 +311,31 @@ impl Handler for App {
                     .content_length()
                     .map_or("chunked".into(), |n| n.to_string());
                 Response::text(format!("{} {:016x} {length}", all.len(), fnv(&all)))
+            }
+            // Says how much has come after each piece.
+            "/count" => {
+                let body = req.body_stream().expect("a streamed body");
+                let (mut all, mut largest) = (Vec::new(), 0);
+                loop {
+                    match body.chunk().await {
+                        Ok(Some(piece)) => {
+                            largest = largest.max(piece.capacity());
+                            all.extend_from_slice(&piece);
+                            record(&tag, all.len().to_string());
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            record(&tag, e.to_string());
+                            return Response::new(400).body(e.to_string());
+                        }
+                    }
+                }
+                assert!(largest <= 256 * 1024, "a piece took {largest} bytes");
+                Response::text(format!("{} {:016x}", all.len(), fnv(&all)))
+            }
+            "/digest" => {
+                let all = req.body();
+                Response::text(format!("{} {:016x}", all.len(), fnv(all)))
             }
             "/refuse" => Response::new(401),
             "/half" => {
@@ -572,6 +601,166 @@ fn a_chunked_body_is_decoded_as_it_arrives() {
         format!("{} {:016x} chunked", expected.len(), fnv(&expected))
     );
     assert_eq!(c.reply().text(), "whole ");
+}
+
+/// Waits until the last thing recorded under `tag` is `what`.
+fn last_seen(tag: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen(tag).last().unwrap() != what {
+        assert!(Instant::now() < deadline, "{what}: {:?}", seen(tag).last());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// `body` in chunks of the sizes `sizes` gives in turn, without the last one.
+fn in_chunks(body: &[u8], sizes: &[usize]) -> Vec<u8> {
+    let (mut raw, mut rest) = (Vec::with_capacity(body.len() * 2), body);
+    for &size in sizes.iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (chunk, more) = rest.split_at(size.min(rest.len()));
+        raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        raw.extend_from_slice(chunk);
+        raw.extend_from_slice(b"\r\n");
+        rest = more;
+    }
+    raw
+}
+
+/// Sends `len` bytes to `path` in one go, announced or in chunks, each time
+/// with another request right behind, and checks both answers.
+fn sent_fast(c: &mut Client, path: &str, len: usize) {
+    const NEXT: &[u8] = b"POST /whole HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nabc";
+    let body = pattern(len);
+    let expected = format!("{len} {:016x}", fnv(&body));
+    let start = format!("POST {path} HTTP/1.1\r\nHost: t\r\nX-Tag: fast\r\n");
+
+    let mut raw = format!("{start}Content-Length: {len}\r\n\r\n").into_bytes();
+    raw.extend_from_slice(&body);
+    raw.extend_from_slice(NEXT);
+    c.send(&raw);
+    assert_eq!(c.reply().text(), expected, "{path}, {len} bytes");
+    assert_eq!(c.reply().text(), "whole abc");
+
+    for sizes in [&[16_384][..], &[1, 70_000, 9, 200_000], &[1_000], &[3]] {
+        // One size for the smallest chunks: six times the body on the wire.
+        if sizes == [3] && len > 200_000 {
+            continue;
+        }
+        let mut raw = format!("{start}Transfer-Encoding: chunked\r\n\r\n").into_bytes();
+        raw.extend_from_slice(&in_chunks(&body, sizes));
+        raw.extend_from_slice(b"0\r\nX-Trailer: 1\r\n\r\n");
+        raw.extend_from_slice(NEXT);
+        c.send(&raw);
+        let r = c.reply();
+        assert_eq!(r.text(), expected, "{path}, {len} bytes in {sizes:?}");
+        assert_eq!(c.reply().text(), "whole abc");
+    }
+}
+
+/// Around the sizes at which the server changes how it receives a body.
+const SIZES: [usize; 7] = [8_191, 65_535, 65_536, 65_537, 131_073, 200_000, 5_000_001];
+
+#[test]
+fn a_streamed_body_sent_fast_leaves_the_next_request_alone() {
+    let server = server();
+    let mut c = server.client();
+    for len in SIZES {
+        sent_fast(&mut c, "/count", len);
+    }
+}
+
+#[test]
+fn a_whole_body_sent_fast_leaves_the_next_request_alone() {
+    let server = TestServer::start(Server::new().max_body_size(5_000_001));
+    let mut c = server.client();
+    for len in SIZES {
+        sent_fast(&mut c, "/digest", len);
+    }
+
+    // One byte more than that, in chunks: refused once it has come.
+    c.send(b"POST /digest HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n");
+    c.send(in_chunks(&pattern(5_000_001), &[100_000]));
+    c.send(b"1\r\nx\r\n");
+    assert_eq!(c.reply().status, 413);
+    c.expect_closed();
+}
+
+#[test]
+fn a_client_that_slows_down_is_heard_at_once() {
+    const FAST: usize = 1_000_000;
+    let server = server();
+    for chunked in [false, true] {
+        let tag = if chunked { "slower-chunked" } else { "slower" };
+        let body = pattern(FAST + 300_000);
+        let framing = if chunked {
+            "Transfer-Encoding: chunked".to_string()
+        } else {
+            format!("Content-Length: {}", body.len())
+        };
+        let mut c = server.client();
+        c.send(format!(
+            "POST /count HTTP/1.1\r\nHost: t\r\nX-Tag: {tag}\r\n{framing}\r\n\r\n"
+        ));
+        let mut sent = 0;
+        // Fast, then a few bytes at a time, then fast again.
+        for piece in [FAST, 10, 1, 10_000, 1, 200_000] {
+            let bytes = &body[sent..sent + piece];
+            if chunked {
+                c.send(in_chunks(bytes, &[50_000]));
+            } else {
+                c.send(bytes);
+            }
+            sent += piece;
+            last_seen(tag, &sent.to_string());
+        }
+        let bytes = &body[sent..];
+        if chunked {
+            c.send(in_chunks(bytes, &[7]));
+            c.send(b"0\r\n\r\n");
+        } else {
+            c.send(bytes);
+        }
+        assert_eq!(
+            c.reply().text(),
+            format!("{} {:016x}", body.len(), fnv(&body))
+        );
+    }
+}
+
+#[test]
+fn a_body_sent_fast_and_cut_short_fails_the_stream() {
+    let server = server();
+    for chunked in [false, true] {
+        let tag = if chunked {
+            "cut-fast-chunked"
+        } else {
+            "cut-fast"
+        };
+        let framing = if chunked {
+            "Transfer-Encoding: chunked"
+        } else {
+            "Content-Length: 1000000"
+        };
+        let mut c = server.client();
+        c.send(format!(
+            "POST /count HTTP/1.1\r\nHost: t\r\nX-Tag: {tag}\r\n{framing}\r\n\r\n"
+        ));
+        let body = pattern(500_000);
+        if chunked {
+            c.send(in_chunks(&body, &[60_000]));
+        } else {
+            c.send(&body);
+        }
+        last_seen(tag, "500000");
+        drop(c);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !seen(tag).last().unwrap().starts_with("GIONG-E1112") {
+            assert!(Instant::now() < deadline, "{:?}", seen(tag).last());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 #[test]

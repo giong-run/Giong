@@ -23,6 +23,7 @@ use super::ClientBuilder;
 use crate::body::{Next, StreamBody};
 use crate::chunked::{Decoder, Progress};
 use crate::parse::find_head_end;
+use crate::server::{DIRECT_AT, DIRECT_PIECE};
 use crate::trailers::Trailers;
 use crate::Transport;
 
@@ -57,6 +58,15 @@ impl Stream {
         }
     }
 
+    /// The next bytes, at the end of `buf`, which has room; `Ok(0)` at the
+    /// end of the stream.
+    async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        match self {
+            Stream::Tcp(s) => s.recv_into(buf).await,
+            Stream::Tls(s) => s.recv_into(buf).await,
+        }
+    }
+
     pub(crate) async fn write_all(&self, buf: Vec<u8>) -> io::Result<()> {
         self.write_all_back(buf).await.0
     }
@@ -67,6 +77,17 @@ impl Stream {
             Stream::Tcp(s) => s.write_all(buf).await,
             Stream::Tls(s) => s.write_all(buf).await,
         }
+    }
+
+    /// Writes all of `head` and then `body`, and hands both back.
+    async fn write_both(&self, head: Vec<u8>, body: Vec<u8>) -> (io::Result<()>, Vec<u8>, Vec<u8>) {
+        let both = vec![head, body];
+        let (res, mut both) = match self {
+            Stream::Tcp(s) => s.write_all_vectored(both).await,
+            Stream::Tls(s) => s.write_all_vectored(both).await,
+        };
+        let body = both.pop().unwrap_or_default();
+        (res, both.pop().unwrap_or_default(), body)
     }
 
     /// How many bytes the server's side has taken so far (the low 32 bits),
@@ -136,6 +157,16 @@ pub(crate) trait Source {
     /// The next bytes; empty at the end of the stream.
     async fn recv(&self) -> io::Result<Chunk>;
 
+    /// The next bytes, at the end of `buf`, which has room; `Ok(0)` at the
+    /// end of the stream.
+    async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>);
+
+    /// How many bytes of a large buffer [`recv_into`](Self::recv_into)
+    /// leaves free.
+    fn spare(&self) -> usize {
+        0
+    }
+
     /// Whether an end of stream just received can be trusted to be the
     /// server's (see `Stream::ended_cleanly`).
     fn ended_cleanly(&self) -> bool;
@@ -144,6 +175,17 @@ pub(crate) trait Source {
 impl Source for Conn {
     async fn recv(&self) -> io::Result<Chunk> {
         self.stream.recv().await
+    }
+
+    async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        self.stream.recv_into(buf).await
+    }
+
+    fn spare(&self) -> usize {
+        match self.stream {
+            Stream::Tcp(_) => 0,
+            Stream::Tls(_) => TlsStream::RECV_INTO_SPARE,
+        }
     }
 
     fn ended_cleanly(&self) -> bool {
@@ -172,6 +214,9 @@ pub(crate) struct Body {
     /// The connection can carry another request, as far as known.
     reusable: bool,
     done: bool,
+    /// The server sends fast: the next bytes are received straight into the
+    /// reader's buffer, or into `buf` for a chunked body.
+    direct: bool,
     /// The trailer fields a chunked body ended with.
     trailers: Option<Box<Trailers>>,
 }
@@ -326,20 +371,35 @@ impl Conn {
     /// any 1xx (informational) responses. `reused` says the connection
     /// carried a request before.
     ///
-    /// `request` is lent, not copied: it holds the whole body, and is still
-    /// there, whole, to be sent again on another connection if this one
-    /// turns out to be closed. (Taken away only if the future is dropped
-    /// half way, which ends the request anyway.)
+    /// `request` and `body` are lent, not copied: `request` holds the head and
+    /// a small body, `body` a large one, and both are still there, whole, to
+    /// be sent again on another connection if this one turns out to be
+    /// closed. (Taken away only if the future is dropped half way, which ends
+    /// the request anyway.)
     pub(crate) async fn send(
         &mut self,
         request: &mut Vec<u8>,
+        body: Option<&mut Vec<u8>>,
         reused: bool,
         head_request: bool,
         max_head_size: usize,
         what: &str,
     ) -> Result<Answer, Failure> {
-        let (sent, buf) = self.stream.write_all_back(mem::take(request)).await;
-        *request = buf;
+        let sent = match body {
+            None => {
+                let (sent, buf) = self.stream.write_all_back(mem::take(request)).await;
+                *request = buf;
+                sent
+            }
+            Some(body) => {
+                let (head, whole) = (mem::take(request), mem::take(body));
+                // On the heap, like a receive straight into a body: in place
+                // they would make the futures of small requests larger.
+                let (sent, head, whole) = Box::pin(self.stream.write_both(head, whole)).await;
+                (*request, *body) = (head, whole);
+                sent
+            }
+        };
         if let Err(e) = sent {
             let error = Error::io(
                 ErrorKind::Closed,
@@ -515,6 +575,7 @@ pub(crate) async fn read_answer(
         pos,
         reusable: !head.close,
         done: false,
+        direct: false,
         trailers: None,
     };
     Ok(Answer { head, body })
@@ -540,15 +601,56 @@ async fn recv_part(
             ErrorKind::Closed,
             format!("{what}: the server closed the connection without answering"),
         ))),
-        Ok(_) => Err(fail(Error::new(
-            ErrorKind::Closed,
-            format!("{what}: the server closed the connection in the middle of {part}"),
-        ))),
+        Ok(_) => Err(fail(cut_short(what, part))),
         Err(e) => Err(fail(Error::io(
             ErrorKind::Closed,
             format!("{what}: reading {part} failed"),
             e,
         ))),
+    }
+}
+
+/// Gives `buf` room to receive `DIRECT_PIECE` bytes from `source`, and no
+/// more: a piece of a streamed body is not larger.
+fn make_room(buf: &mut Vec<u8>, source: &impl Source) {
+    let room = DIRECT_PIECE + source.spare();
+    buf.reserve_exact(room);
+    buf.shrink_to(buf.len() + room);
+}
+
+/// As [`recv_part`], at the end of `buf`; how many bytes came.
+async fn recv_part_into(
+    source: &impl Source,
+    buf: &mut Vec<u8>,
+    what: &str,
+    part: &str,
+) -> Result<usize, Error> {
+    let (received, back) = Box::pin(source.recv_into(mem::take(buf))).await;
+    *buf = back;
+    match received {
+        Ok(0) => Err(cut_short(what, part)),
+        Ok(n) => Ok(n),
+        Err(e) => Err(Error::io(
+            ErrorKind::Closed,
+            format!("{what}: reading {part} failed"),
+            e,
+        )),
+    }
+}
+
+fn cut_short(what: &str, part: &str) -> Error {
+    Error::new(
+        ErrorKind::Closed,
+        format!("{what}: the server closed the connection in the middle of {part}"),
+    )
+}
+
+/// Moves `body` to the end of `out`, without a copy if that is empty.
+fn give(body: &mut Vec<u8>, out: &mut Vec<u8>) {
+    if out.capacity() == 0 {
+        *out = mem::take(body);
+    } else {
+        out.append(body);
     }
 }
 
@@ -744,10 +846,29 @@ impl Body {
                     return Ok(false);
                 }
                 Kind::Length(left) => {
-                    if self.pos == self.buf.len() {
+                    if self.pos == self.buf.len() && self.direct && *left >= DIRECT_PIECE as u64 {
+                        let had = out.len();
+                        if out.capacity() - had <= conn.spare() {
+                            make_room(out, conn);
+                        }
+                        let n = recv_part_into(conn, out, what, "the response body").await?;
+                        self.direct = n >= DIRECT_AT;
+                        if had == 0 && n < out.capacity() / 2 {
+                            // A piece that the reader may keep.
+                            out.shrink_to_fit();
+                        }
+                        // The room may be more than the rest of the body.
+                        let ours = (*left).min(n as u64) as usize;
+                        self.buf.truncate(self.head);
+                        self.buf.extend_from_slice(&out[had + ours..]);
+                        self.pos = self.head;
+                        out.truncate(had + ours);
+                        *left -= ours as u64;
+                    } else if self.pos == self.buf.len() {
                         let chunk = recv_part(conn, what, true, "the response body")
                             .await
                             .map_err(Failure::into_error)?;
+                        self.direct = chunk.len() >= DIRECT_AT;
                         let n = (*left).min(chunk.len() as u64) as usize;
                         out.extend_from_slice(&chunk[..n]);
                         *left -= n as u64;
@@ -770,21 +891,35 @@ impl Body {
                         self.done = true;
                         self.trailers = decoder.trailers.take().filter(|t| !t.is_empty());
                         let any = !decoder.body.is_empty();
-                        out.append(&mut decoder.body);
+                        give(&mut decoder.body, out);
                         return Ok(any);
                     }
                     Ok(Progress::NeedMore) => {
                         self.pos += decoder.consume();
                         if !decoder.body.is_empty() {
-                            out.append(&mut decoder.body);
+                            give(&mut decoder.body, out);
                             return Ok(true);
                         }
                         self.buf.drain(self.head..self.pos);
                         self.pos = self.head;
-                        let chunk = recv_part(conn, what, true, "the chunked response body")
-                            .await
-                            .map_err(Failure::into_error)?;
-                        self.buf.extend_from_slice(&chunk);
+                        let part = "the chunked response body";
+                        let n = if self.direct {
+                            make_room(&mut self.buf, conn);
+                            recv_part_into(conn, &mut self.buf, what, part).await?
+                        } else {
+                            // Without a buffer while it waits for a slow
+                            // server.
+                            self.buf.shrink_to_fit();
+                            let chunk = recv_part(conn, what, true, part)
+                                .await
+                                .map_err(Failure::into_error)?;
+                            self.buf.extend_from_slice(&chunk);
+                            chunk.len()
+                        };
+                        self.direct = n >= DIRECT_AT;
+                        // As much as it can hold: growing it chunk by chunk
+                        // copies it.
+                        decoder.body.reserve_exact(self.buf.len() - self.pos);
                     }
                     Err(_) => {
                         return Err(protocol(
@@ -875,6 +1010,25 @@ pub(crate) mod fuzzing {
                 None if self.reset => Err(io::ErrorKind::ConnectionReset.into()),
                 None => Ok(Chunk::Owned(Vec::new())),
             }
+        }
+
+        async fn recv_into(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            let room = buf.capacity() - buf.len();
+            assert!(room > 0, "nowhere to receive to");
+            let Some(mut piece) = self.pieces.borrow_mut().pop_front() else {
+                let end = if self.reset {
+                    Err(io::ErrorKind::ConnectionReset.into())
+                } else {
+                    Ok(0)
+                };
+                return (end, buf);
+            };
+            if piece.len() > room {
+                self.pieces.borrow_mut().push_front(piece.split_off(room));
+            }
+            self.handed_out.set(self.handed_out.get() + piece.len());
+            buf.extend_from_slice(&piece);
+            (Ok(piece.len()), buf)
         }
 
         fn ended_cleanly(&self) -> bool {

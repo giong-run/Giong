@@ -844,6 +844,8 @@ impl Transport for Shared {
         }
     }
 
+    const RECEIVES_INTO: Option<usize> = Some(0);
+
     async fn recv_into(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         loop {
             if let Err(e) = self.stream.readable().await {

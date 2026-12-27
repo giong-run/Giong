@@ -263,6 +263,11 @@ impl Pipe {
         Ok(())
     }
 
+    /// Bytes the handler has taken so far.
+    pub(crate) fn taken(&self) -> u64 {
+        self.inlet.borrow().taken
+    }
+
     /// Whether the handler has asked for the body; if not, `waker` is woken
     /// when it does.
     pub(crate) fn poll_asked(&self, waker: &Waker) -> bool {
