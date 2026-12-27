@@ -507,8 +507,11 @@ fn requests_are_split_into_phases_and_grouped_by_route() {
         .iter()
         .find(|p| p.location.line() == blocker_line)
         .expect("the long poll is listed");
-    assert_eq!(lp.polls, 1);
-    assert!(lp.max >= Duration::from_millis(30));
+    // Its second poll. The first one only starts a sleep, and counts too
+    // where the machine takes the thread off its core in the middle of it
+    // for a millisecond (once in 286 runs on a Windows runner).
+    assert!((1..=2).contains(&lp.polls), "{lp:?}");
+    assert!(lp.max >= Duration::from_millis(30), "{lp:?}");
 }
 
 #[test]
