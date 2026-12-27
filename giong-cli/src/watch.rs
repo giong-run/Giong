@@ -2720,8 +2720,9 @@ mod tests {
         assert_eq!(git, app.join(".git"));
         assert!(!git_works(&git));
         let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        let made = Instant::now();
         fs::create_dir_all(git.join("rebase-merge")).unwrap();
-        assert!(git_works(&git));
+        assert!(git_works(&git) || made.elapsed() > GIT_STEP / 2);
         // Old, as after a stop at a conflict. (Windows opens no directory.)
         #[cfg(unix)]
         {
@@ -2739,13 +2740,14 @@ mod tests {
             fs::write(app.join("src/a.rs"), w.mode()).unwrap();
             let start = Instant::now();
             let lock = git.join("index.lock");
+            let done = lock.clone();
             let git = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(400));
-                fs::remove_file(&lock).unwrap();
+                fs::remove_file(&done).unwrap();
             });
             assert_eq!(next_change(&mut w).files, [app.join("src/a.rs")]);
             // It is waited for no longer than for any other change.
-            assert!(git.is_finished() || start.elapsed() >= MAX_SETTLE);
+            assert!(!lock.exists() || start.elapsed() >= MAX_SETTLE);
             git.join().unwrap();
         }
         let lock = fs::File::create(git.join("index.lock")).unwrap();

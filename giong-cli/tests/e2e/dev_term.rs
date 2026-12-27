@@ -891,7 +891,10 @@ fn a_stop_ends_the_first_build_and_nothing_beside_it() {
             .run();
         out.expect_code(0);
         t.wait("ended: 0");
-        assert!(!alive(pid("script")), "its build script still runs");
+        // giong dev waits for the cargo that started it.
+        wait_for("the build script to end", Duration::from_secs(30), || {
+            !alive(pid("script"))
+        });
         assert!(alive(pid("beside")), "what ran beside giong dev was ended");
         let _ = Command::new("kill").arg(pid("beside").to_string()).status();
     }
@@ -1078,7 +1081,8 @@ fn main() {
     println!("cargo:rerun-if-changed=what");
     let what = std::fs::read_to_string("what").unwrap();
     let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").unwrap();
-    writeln!(tty, "the script makes {what}").unwrap();
+    // In one piece: a line of the progress may come between two.
+    tty.write_all(format!("the script makes {what}\n").as_bytes()).unwrap();
 }
 "#,
     );
@@ -1219,8 +1223,12 @@ fn main() {
     t.wait(HINT);
     t.wait("what --warm builds ahead asks for something at the terminal, and was ended");
     assert_eq!(p.state()["warm"]["state"], "failed");
-    // Not once more for the tests.
-    assert!(!alive(p.gate.read("asks").trim().parse().unwrap()));
+    // Not once more for the tests: that is the pid of one script. Its cargo is
+    // waited for, and it has the lowest priority to die with.
+    let script = p.gate.read("asks").trim().parse().unwrap();
+    wait_for("the script to end", Duration::from_secs(30), || {
+        !alive(script)
+    });
     t.types("q\n");
     assert_eq!(t.ends(), Some(0));
 }
@@ -1235,7 +1243,8 @@ fn what_git_says_between_two_questions_is_shown() {
     for plain in [false, true] {
         let p = Project::with_a_git_that_asks(
             "term-git-says",
-            "printf 'Password for e2e: ' >/dev/tty\n\
+            "until rm \"$E2E_GATE/ask\" 2>/dev/null; do sleep 0.05; done\n\
+             printf 'Password for e2e: ' >/dev/tty\n\
              read -r answer </dev/tty\n\
              echo \"$answer\" >>\"$E2E_GATE/answers\"\n\
              echo \"error: unable to read askpass response from e2e\" >&2\n\
@@ -1251,14 +1260,18 @@ fn what_git_says_between_two_questions_is_shown() {
             cmd.env("CARGO_TERM_COLOR", "always");
         }
         let mut t = Terminal::start(cmd);
-        t.wait("again, so that it can be answered\n");
-        let first = t.wait("Password for e2e: ");
+        // It asks once the test has seen what stands before the question.
+        let asks_after = |t: &mut Terminal, text: &str| {
+            t.wait(text);
+            p.gate.write("ask", "");
+            t.wait("Password for e2e: ");
+        };
         let updates = format!("updating git repository `{SECRET}`");
-        assert!(first.contains(&updates), "{first:?}");
+        asks_after(&mut t, &updates);
+        t.wait("again, so that it can be answered\n");
+        asks_after(&mut t, &updates);
         t.types("one\n");
-        let why = t.wait("Password for e2e: ");
-        let one = "fatal: Authentication failed for e2e: one";
-        assert!(why.contains(one), "{why:?}");
+        asks_after(&mut t, "fatal: Authentication failed for e2e: one");
         t.types("two\n");
         let failed = t.wait("run cargo fetch once in a terminal");
         let two = "fatal: Authentication failed for e2e: two";
@@ -1310,10 +1323,10 @@ fn a_question_of_git_is_not_drawn_over() {
         return;
     }
     let p = Project::new("term-git");
-    // It asks when the test says so, and reads the answer after a while in
-    // which a progress line would have been drawn again.
+    // It asks when the test says so, each time, and reads the answer after a
+    // while in which a progress line would have been drawn again.
     p.git_is(
-        "until [ -e \"$E2E_GATE/ask\" ]; do sleep 0.05; done\n\
+        "until rm \"$E2E_GATE/ask\" 2>/dev/null; do sleep 0.05; done\n\
          printf 'Password for e2e: ' >/dev/tty\n\
          sleep 3\n\
          read -r answer </dev/tty\n\
@@ -1329,12 +1342,15 @@ fn a_question_of_git_is_not_drawn_over() {
         "Cargo.toml",
         &format!("{manifest}\n[dependencies]\nsecret = {{ git = \"{SECRET}\" }}\n"),
     );
-    t.wait(&format!("updating git repository `{SECRET}`"));
+    let updates = format!("updating git repository `{SECRET}`");
+    t.wait(&updates);
     p.gate.write("ask", "");
     // First where it cannot be answered.
     t.wait("Password for e2e: ");
     let again = t.wait(AGAIN);
     assert_eq!(again, format!("\r\u{1b}[K\u{1b}[2m{AGAIN}"));
+    t.wait(&updates);
+    p.gate.write("ask", "");
     t.wait("Password for e2e: ");
     t.types("hunter2\n");
     let asked = t.wait("git got hunter2\n");

@@ -1755,6 +1755,52 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
 }
 
+/// Code that makes the file `here` and goes on once there is one named `on`.
+fn says_and_waits(here: &str, on: &str) -> String {
+    format!(
+        "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+         while !std::path::Path::new({on:?}).exists() {{\n        \
+         std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+    )
+}
+
+/// While a port is another one's when the service starts, one that shares it
+/// may be up without a sign. Once it is free again the service has to bind it:
+/// one that never does has not started, however long it lives.
+#[test]
+fn a_port_that_is_free_again_is_no_sign_of_the_service() {
+    if !has_command("dev") || !toolchain("a_port_that_is_free_again_is_no_sign_of_the_service") {
+        return;
+    }
+    let dir = project("devctl-never-binds");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    let builds = says_and_waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    \
+         }\n}\n",
+    );
+    known_address(&dir, port);
+    let start = dev(&dir, &["--background", "--ready-timeout", "5"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let started = std::thread::spawn(move || start.run());
+    wait_for("the build", Duration::from_secs(100), || {
+        dir.join("target/builds").exists()
+    });
+    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    other.set_nonblocking(true).unwrap();
+    dir.write("target/build", "");
+    wait_for("a look at the port", Duration::from_secs(100), || {
+        other.accept().is_ok()
+    });
+    drop(other);
+    let out = started.join().unwrap();
+    out.expect_code(1);
+    assert!(out.stdout.contains("GIONG-E5018"), "{}", out.dump());
+}
+
 /// A giong dev that wants to know whether a port is free listens there for a
 /// moment, and so may any program. An answer that is gone again is no sign of
 /// the service, nor that the port is taken: the service counts as started
@@ -1771,17 +1817,10 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
     let port = free_ports(1);
     // The build and the service each say that they are there and go on once
     // the test says so: neither goes by unseen.
-    let waits = |here: &str, on: &str| {
-        format!(
-            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
-             while !std::path::Path::new({on:?}).exists() {{\n        \
-             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
-        )
-    };
-    let builds = waits("target/builds", "target/build");
+    let builds = says_and_waits("target/builds", "target/build");
     dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
     let listen = "\n    let l = ";
-    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let waits = says_and_waits("target/up", "target/bind") + &listen[1..];
     let service = service_by_listen().replacen(listen, &waits, 1);
     assert!(service.contains("target/bind"));
     dir.write("src/main.rs", &service);
@@ -3387,8 +3426,11 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
         1,
         "the runner had to be ended by a signal"
     );
+    // The runner waits for the cargo that started it. It sleeps for a minute.
     #[cfg(unix)]
-    assert!(!alive(last), "its build script still runs");
+    wait_for("the build script to end", Duration::from_secs(30), || {
+        !alive(last)
+    });
     let _ = (script, last); // Windows has no `alive` here
 }
 
@@ -3430,7 +3472,9 @@ fn a_stop_ends_the_first_build_with_all_it_started() {
             assert!(out.dump().contains(why), "{}", out.dump());
         }
         #[cfg(unix)]
-        assert!(!alive(script.unwrap()), "{words:?}: its script still runs");
+        wait_for("the build script to end", Duration::from_secs(30), || {
+            !alive(script.unwrap())
+        });
         let start = Instant::now();
         let next = Command::new("cargo")
             .args(["build", "--quiet"])
