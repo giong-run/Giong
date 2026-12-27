@@ -22,16 +22,19 @@ pub const GIONG: &str = env!("CARGO_BIN_EXE_giong");
 /// The version every JSON document must carry.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Cargo sets these for the test binary (and a sanitizer job sets
-/// RUSTFLAGS for it, CI and the burn-in RUST_BACKTRACE); a person's shell does
-/// not, so giong runs without them. Tests that want them set them again.
-pub const NOT_IN_A_SHELL: [&str; 6] = [
+/// Cargo sets these for the test binary (and a sanitizer job sets RUSTFLAGS
+/// and TSAN_OPTIONS for it, with a file of this repository that a giong in the
+/// build sandbox could not read; CI and the burn-in set RUST_BACKTRACE); a
+/// person's shell does not, so giong runs without them. Tests that want them
+/// set them again.
+pub const NOT_IN_A_SHELL: [&str; 7] = [
     "CARGO",
     "RUSTC",
     "RUSTC_WRAPPER",
     "CARGO_TARGET_DIR",
     "RUSTFLAGS",
     "RUST_BACKTRACE",
+    "TSAN_OPTIONS",
 ];
 
 /// Has `cmd` start without them: for a giong that a test starts by itself.
@@ -113,6 +116,7 @@ pub struct Run {
     env: Vec<(OsString, Option<OsString>)>,
     timeout: Duration,
     stdin: Option<Vec<u8>>,
+    program: PathBuf,
 }
 
 /// Starts setting up `giong <args>`.
@@ -127,10 +131,17 @@ where
         env: Vec::new(),
         timeout: DEFAULT_TIMEOUT,
         stdin: None,
+        program: GIONG.into(),
     }
 }
 
 impl Run {
+    /// Another copy of the command in place of the one under test.
+    pub fn program(mut self, p: impl Into<PathBuf>) -> Run {
+        self.program = p.into();
+        self
+    }
+
     pub fn arg(mut self, a: impl Into<OsString>) -> Run {
         self.args.push(a.into());
         self
@@ -163,7 +174,7 @@ impl Run {
 
     /// Runs it to the end (or the timeout) and gives what it printed.
     pub fn run(self) -> Out {
-        let mut cmd = Command::new(GIONG);
+        let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
         as_from_a_shell(&mut cmd);
         cmd.env("NO_COLOR", "1");
@@ -552,6 +563,19 @@ pub fn has_rustfmt(test: &str) -> bool {
         eprintln!("SKIP: {test} needs rustfmt");
     }
     has
+}
+
+/// Whether giong could use the build sandbox here, by what it said of a build
+/// in it: a kernel may have no Landlock. With `GIONG_E2E_SANDBOX=1` that is a
+/// failure and not a skip.
+pub fn sandbox_worked(test: &str, said: &str) -> bool {
+    let works = !said.contains("GIONG-E5052");
+    if !works {
+        let must = std::env::var_os("GIONG_E2E_SANDBOX").is_some_and(|v| v != "0");
+        assert!(!must, "{test}: GIONG_E2E_SANDBOX is set, and {said}");
+        eprintln!("SKIP: {test}: {said}");
+    }
+    works
 }
 
 /// A process that exits while another one still holds its stdout (here a

@@ -22,6 +22,7 @@ use giong_json::{json, Value};
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::build;
+use crate::buildbox::Switch;
 use crate::code::Code;
 use crate::host::{self, Version};
 use crate::manifest::{self, Change, Dep};
@@ -170,6 +171,7 @@ fn self_upgrade(args: &Args) -> Result<Report, Failure> {
         return Ok(r);
     }
     if dry {
+        selfupdate::allowed(&method, &Switch::of_the_machine)?;
         if let Method::Unknown { .. } = method {
             r.push(unknown_install(&method, target));
         } else {
@@ -177,7 +179,7 @@ fn self_upgrade(args: &Args) -> Result<Report, Failure> {
         }
         return Ok(r);
     }
-    selfupdate::install(&exe, &method, target)?;
+    selfupdate::install(&exe, &method, target, &Switch::of_the_machine)?;
     check_installed(&exe, target)?;
     r.line(format!(
         "Updated giong {cli} to {target} ({}).",
@@ -476,7 +478,9 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
         let mut cli_data = method.to_json();
         cli_data["from"] = json!(cli.to_string());
         cli_data["to"] = json!(target.to_string());
+        let sandbox = || Switch::without_flags(&project);
         if dry {
+            selfupdate::allowed(&method, &sandbox)?;
             r.data("cli", cli_data);
             if let Method::Unknown { .. } = method {
                 r.push(unknown_install(&method, target).fix(format!(
@@ -518,7 +522,7 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
                 ));
             }
             selfupdate::tidy(&exe);
-            selfupdate::install(&exe, &method, target)?;
+            selfupdate::install(&exe, &method, target, &sandbox)?;
             check_installed(&exe, target)?;
             eprintln!("giong: updated this command to {target}; it moves the project now");
             let status = std::process::Command::new(&exe)
@@ -796,12 +800,21 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
         return Err(undo(&saved, f));
     }
 
-    // It builds.
+    // It builds: in the sandbox when the machine or the project says so.
     let mut check_args = vec!["--workspace".to_string(), "--all-targets".to_string()];
     if offline {
         check_args.push("--offline".into());
     }
-    let outcome = match build::run(&root, "check", &check_args) {
+    // `after` was read before cargo update and all that it downloaded.
+    let sandbox = Switch::without_flags(&after)
+        .and_then(|s| s.look_again(&after, &[], Switch::without_flags));
+    let sandbox = match sandbox {
+        Ok(s) => s,
+        Err(f) => return Err(undo(&saved, f)),
+    };
+    sandbox.say();
+    r.data("build_sandbox", sandbox.to_json());
+    let outcome = match build::run(&root, "check", &check_args, &sandbox) {
         Ok(o) => o,
         Err(f) => return Err(undo(&saved, f)),
     };
@@ -833,8 +846,9 @@ fn project_upgrade(args: &Args) -> Result<Report, Failure> {
     r.data("lock", lock_json(&now));
     r.data("rolled_back", json!(false));
     r.line(format!(
-        "The project is on giong {target} (from {}); cargo check passes.",
-        from.map_or("no lock".to_string(), |f| f.to_string())
+        "The project is on giong {target} (from {}); cargo check{} passes.",
+        from.map_or("no lock".to_string(), |f| f.to_string()),
+        sandbox.words()
     ));
 
     // The agent files describe the release the project is on.

@@ -6,6 +6,7 @@
 
 use giong_json::{json, Value};
 
+use crate::buildbox;
 use crate::code::Code;
 use crate::pages::PAGES;
 use crate::report::{Finding, Severity};
@@ -17,6 +18,10 @@ const SHOWN: usize = 3;
 const TEXT: usize = 4096;
 /// How many of the errors after those are named, by place and title.
 const NAMED: usize = 5;
+/// How many calls that the sandbox refused are shown of the first program, and
+/// how much of each, in characters: all, unless it tried to hide some.
+const CALLS: usize = 45;
+const CALL: usize = 1000;
 /// The longest line that names one, in characters.
 const NAMED_LINE: usize = 160;
 /// The longest line of a text that is cut, in bytes: the linker's command
@@ -32,7 +37,34 @@ pub(crate) const MESSAGE: usize = 300;
 /// compiler's own text of the first ones), and the place, code and title of
 /// those errors one by one, for `failure.errors`: their text is in the finding
 /// already, which an agent gets twice (`findings` and `failure`).
+///
+/// What the build sandbox refused says why by itself, with its own way out,
+/// and errors of the compiler may only come from it: then it is that one. The
+/// first says what to do (what no build needs comes first,
+/// `Build::refused`), and of the others so much is shown that one sees what
+/// they are.
 pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
+    let of_sandbox = [Code::BUILD_REFUSED, Code::BUILD_SANDBOX];
+    let refused: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| of_sandbox.contains(&f.code))
+        .collect();
+    if let Some((first, others)) = refused.split_first() {
+        let mut why = (*first).clone();
+        why.detail = calls(&first.detail, CALLS, CALL);
+        for f in others.iter().take(SHOWN - 1) {
+            why.detail.push_str(&format!(
+                "\n\n{}\n{}",
+                f.title,
+                calls(&f.detail, NAMED, MESSAGE)
+            ));
+        }
+        let rest = others.get(SHOWN - 1..).unwrap_or_default();
+        why.detail.push_str(&in_a_line_each(rest, ""));
+        why.detail = why.detail.trim_start().to_string();
+        let shown = refused.iter().take(SHOWN).map(|f| in_short(f)).collect();
+        return (why, shown);
+    }
     let errors: Vec<&Finding> = findings
         .iter()
         .filter(|f| f.severity == Severity::Error)
@@ -46,39 +78,15 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
         .zip(&picked)
         .map(|((text, share), i)| cut(text, share, shown_by(errors[*i])))
         .collect();
-    let shown = picked
-        .iter()
-        .map(|i| {
-            let e = errors[*i];
-            json!({
-                "code": compiler_code(e),
-                "title": clip(&e.title, MESSAGE),
-                "file": e.place.as_ref().map(|p| p.file.clone()),
-                "line": e.place.as_ref().map(|p| p.line),
-                "column": e.place.as_ref().map(|p| p.column),
-            })
-        })
-        .collect();
+    let shown = picked.iter().map(|i| in_short(errors[*i])).collect();
     let mut detail = texts.join("\n\n");
-    let others: Vec<&&Finding> = errors
+    let others: Vec<&Finding> = errors
         .iter()
         .enumerate()
         .filter(|(i, _)| !picked.contains(i))
-        .map(|(_, e)| e)
+        .map(|(_, e)| *e)
         .collect();
-    if !others.is_empty() {
-        detail.push_str(&format!(
-            "\n\n{} more {} (giong check shows them all):",
-            others.len(),
-            if others.len() == 1 { "error" } else { "errors" }
-        ));
-        for e in others.iter().take(NAMED) {
-            detail.push_str(&format!("\n{}", clip(&named(e), NAMED_LINE)));
-        }
-        if others.len() > NAMED {
-            detail.push_str("\n...");
-        }
-    }
+    detail.push_str(&in_a_line_each(&others, " (giong check shows them all)"));
     let finding = Finding::new(
         Code::BUILD_FAILED,
         Severity::Error,
@@ -96,6 +104,72 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
         None => finding,
     };
     (finding, shown)
+}
+
+/// Whether [`build_failure`] shows all of a refusal that is its first.
+pub(crate) fn shows_all(refusal: &Finding) -> bool {
+    let detail = &refusal.detail;
+    detail.lines().count() <= CALLS && detail.lines().all(|l| l.chars().count() <= CALL)
+}
+
+/// `most` of the refused calls in `detail`, one a `line` of so many
+/// characters. The program chose their
+/// order: some of each kind (connecting, reading) come before more of one, so
+/// that a crowd of small ones does not hide what it was after.
+pub(crate) fn calls(detail: &str, most: usize, line: usize) -> String {
+    let lines: Vec<&str> = detail.lines().collect();
+    // By how many of its kind came before it.
+    let mut order: Vec<(usize, usize)> = (0..lines.len())
+        .map(|i| {
+            let alike = lines[..i]
+                .iter()
+                .filter(|l| buildbox::kind(l) == buildbox::kind(lines[i]));
+            (alike.count(), i)
+        })
+        .collect();
+    order.sort_unstable();
+    order.truncate(most);
+    order.sort_unstable_by_key(|(_, i)| *i);
+    let mut shown: Vec<String> = order.iter().map(|(_, i)| clip(lines[*i], line)).collect();
+    if lines.len() > most {
+        shown.push(format!(
+            "  ... and {} more, which giong dev has printed (in the background to \
+             .giong/runner.log)",
+            lines.len() - most
+        ));
+    }
+    shown.join("\n")
+}
+
+/// The errors that are not shown in full, for the end of a detail, and `how`
+/// to see more of them.
+fn in_a_line_each(others: &[&Finding], how: &str) -> String {
+    if others.is_empty() {
+        return String::new();
+    }
+    let mut text = format!(
+        "\n\n{} more {}{how}:",
+        others.len(),
+        if others.len() == 1 { "error" } else { "errors" }
+    );
+    for e in others.iter().take(NAMED) {
+        text.push_str(&format!("\n{}", clip(&named(e), NAMED_LINE)));
+    }
+    if others.len() > NAMED {
+        text.push_str("\n...");
+    }
+    text
+}
+
+/// The place, code and title of an error.
+fn in_short(e: &Finding) -> Value {
+    json!({
+        "code": compiler_code(e),
+        "title": clip(&e.title, MESSAGE),
+        "file": e.place.as_ref().map(|p| p.file.clone()),
+        "line": e.place.as_ref().map(|p| p.line),
+        "column": e.place.as_ref().map(|p| p.column),
+    })
 }
 
 /// Which errors to show in full: the first of each title, then the next ones
@@ -631,6 +705,51 @@ mod tests {
         assert!(f.place.is_none());
         assert_eq!(errors[0]["code"], "GIONG-E5002");
         assert_eq!(errors[0]["file"], Value::Null);
+    }
+
+    /// Not "fix the code": what the sandbox refused, and what to do then.
+    #[test]
+    fn what_the_sandbox_refused_says_why_by_itself() {
+        let refused = Finding::new(Code::BUILD_REFUSED, Severity::Error, "x asked")
+            .detail("refused: reading y")
+            .fix("do not");
+        let (f, errors) = build_failure(&[error(1, "e [E0308]", "text"), refused.clone()]);
+        assert_eq!(f, refused);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["code"], "GIONG-E5089");
+        assert_eq!(errors[0]["title"], "x asked");
+
+        // The one named second may be the hostile one, also when it is the
+        // same crate again.
+        let again = refused.clone().detail("refused: a\nb\nc\nd\ne\nf");
+        let more = [refused.clone(), again, refused.clone(), refused.clone()];
+        let (f, errors) = build_failure(&more);
+        assert_eq!((f.title, f.fix), (refused.title, refused.fix));
+        assert_eq!(
+            f.detail,
+            "refused: reading y\n\nx asked\nrefused: a\nb\nc\nd\ne\n  ... and 1 more, which \
+             giong dev has printed (in the background to .giong/runner.log)\n\n\
+             x asked\nrefused: reading y\n\n1 more error:\nx asked"
+        );
+        assert_eq!(errors.len(), 3);
+
+        // Five small ones first do not hide what the program was after.
+        let made: Vec<String> = (0..9).map(|i| format!("  refused: making {i}")).collect();
+        let all = format!(
+            "{}\n  refused: connecting to z\n  refused: reading k",
+            made.join("\n")
+        );
+        let shown = calls(&all, NAMED, MESSAGE);
+        let first: Vec<&str> = shown.lines().take(NAMED).map(str::trim).collect();
+        let want = [
+            "making 0",
+            "making 1",
+            "making 2",
+            "connecting to z",
+            "reading k",
+        ];
+        assert_eq!(first, want.map(|w| format!("refused: {w}")));
+        assert!(shown.contains("... and 6 more"), "{shown}");
     }
 
     /// The same mistake at many places does not hide the others.
