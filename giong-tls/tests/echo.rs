@@ -878,3 +878,170 @@ fn random_bytes_instead_of_a_handshake_never_hang_or_harm_the_server() {
         assert_eq!(&buf, b"still alive");
     });
 }
+
+/// Numbers that look random and are the same in every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+
+    fn one_of(&mut self, of: &[usize]) -> usize {
+        of[self.below(of.len())]
+    }
+}
+
+/// The digest of a stream, however it is cut.
+fn digest(so_far: u64, data: &[u8]) -> u64 {
+    data.iter().fold(so_far, |d, &b| {
+        (d ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Receives all of `tls`, now with `recv` and now with `recv_into`, into
+/// buffers with more and less room: how much came, its digest, and how it
+/// ended.
+async fn receive_in_any_way(tls: &TlsStream, seed: u64) -> (usize, u64, std::io::Result<()>) {
+    let mut rng = Rng(seed);
+    let (mut len, mut sum) = (0, 0);
+    loop {
+        if rng.below(4) == 0 {
+            match tls.recv().await {
+                Ok(data) if data.is_empty() => return (len, sum, Ok(())),
+                Ok(data) => {
+                    len += data.len();
+                    sum = digest(sum, &data);
+                }
+                Err(e) => return (len, sum, Err(e)),
+            }
+            continue;
+        }
+        let room = rng.one_of(&[1, 700, 20_000, 32 << 10, 40_000, 64 << 10, 200_000]);
+        let before = rng.one_of(&[0, 0, 13]);
+        let mut buf = Vec::with_capacity(before + room);
+        buf.resize(before, 7u8);
+        let room = buf.capacity() - before;
+        let (received, buf) = tls.recv_into(buf).await;
+        assert!(
+            buf[..before].iter().all(|&b| b == 7),
+            "what was there stays"
+        );
+        match received {
+            Ok(0) => {
+                assert_eq!(buf.len(), before);
+                return (len, sum, Ok(()));
+            }
+            Ok(n) => {
+                assert!(n <= room, "{n} bytes into a room of {room}");
+                assert_eq!(buf.len(), before + n);
+                len += n;
+                sum = digest(sum, &buf[before..]);
+            }
+            Err(e) => return (len, sum, Err(e)),
+        }
+    }
+}
+
+/// Bytes that a client seals into records of many sizes, with new keys now
+/// and then, and sends cut anywhere, are the ones received, whichever way
+/// the server receives them.
+#[test]
+fn data_is_received_into_buffers_as_it_was_sent() {
+    for (versions, key_updates) in [
+        (&[&rustls::version::TLS12][..], false),
+        (&[&rustls::version::TLS13][..], true),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let serve = move |tls: TlsStream| {
+            let tx = tx.clone();
+            async move {
+                // The client's first bytes say which run this is.
+                let (first, seed) = tls.recv_into(Vec::with_capacity(8)).await;
+                assert_eq!(first.unwrap(), 8);
+                let seed = u64::from_be_bytes(seed.try_into().unwrap());
+                let (len, sum, end) = receive_in_any_way(&tls, seed).await;
+                end.unwrap();
+                let _ = tx.send((len, sum, tls.received_close_notify()));
+                let _ = tls.shutdown().await;
+            }
+        };
+        let c = certs(versions);
+        let config = c.client.clone();
+        with_server(c.acceptor, serve, move |addr| {
+            for seed in 1..=12u64 {
+                let mut rng = Rng(seed);
+                let mut client = connect(addr, &config);
+                client.sock.set_nodelay(true).unwrap();
+                client.write_all(&seed.to_be_bytes()).unwrap();
+                client.flush().unwrap();
+                let (mut len, mut sum) = (0, 0);
+                let mut wire = Vec::new();
+                for i in 0..400u32 {
+                    let n = rng.one_of(&[1, 5, 900, 9_000, 16_383, 16_384]);
+                    let data: Vec<u8> = (0..n as u32).map(|j| (i * 31 + j * 7) as u8).collect();
+                    client.conn.writer().write_all(&data).unwrap();
+                    len += n;
+                    sum = digest(sum, &data);
+                    if key_updates && rng.below(40) == 0 {
+                        client.conn.refresh_traffic_keys().unwrap();
+                    }
+                    if i == 399 {
+                        client.conn.send_close_notify();
+                    }
+                    while client.conn.wants_write() {
+                        client.conn.write_tls(&mut wire).unwrap();
+                    }
+                    // Mostly many records at once; sometimes a piece of one,
+                    // and a rest, so that the server sees it alone.
+                    if wire.len() > 300_000 || i == 399 || rng.below(12) == 0 {
+                        let cut = rng.below(wire.len() + 1);
+                        client.sock.write_all(&wire[..cut]).unwrap();
+                        if rng.below(3) == 0 {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        wire.drain(..cut);
+                    }
+                }
+                client.sock.write_all(&wire).unwrap();
+                let got = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert_eq!(got, (len, sum, true), "seed {seed}");
+            }
+        });
+    }
+}
+
+/// The data in front of a forged record is received, and then the failure.
+#[test]
+fn data_before_a_forged_record_is_received_into_a_buffer() {
+    let (tx, rx) = mpsc::channel();
+    let serve = move |tls: TlsStream| {
+        let tx = tx.clone();
+        async move {
+            tls.write_all(b"ok".to_vec()).await.0.unwrap();
+            let (first, buf) = tls.recv_into(Vec::with_capacity(64 << 10)).await;
+            let (then, buf) = tls.recv_into(buf).await;
+            let _ = tx.send((first.ok(), then.map_err(|e| e.kind()), buf));
+        }
+    };
+    let c = certs(&[&rustls::version::TLS13]);
+    let config = c.client.clone();
+    with_server(c.acceptor, serve, move |addr| {
+        let mut client = connect(addr, &config);
+        let mut ok = [0u8; 2];
+        client.read_exact(&mut ok).unwrap();
+        client.conn.writer().write_all(b"real").unwrap();
+        let mut wire = Vec::new();
+        client.conn.write_tls(&mut wire).unwrap();
+        wire.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x40]);
+        wire.extend((0..0x40u8).map(|i| i.wrapping_mul(37)));
+        client.sock.write_all(&wire).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let failure = Err(std::io::ErrorKind::InvalidData);
+        assert_eq!(got, (Some(4), failure, b"real".to_vec()));
+    });
+}

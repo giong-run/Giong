@@ -229,6 +229,22 @@ async fn exchange(a: &TlsStream, b: &TlsStream) {
         assert!(back == pieces, "the pieces are handed back");
         assert!(got == whole, "vectored write");
     }
+    // Into a buffer with less room than a record has data, and with more.
+    for (from, to, most) in [(a, b, 10_000), (b, a, 100_000)] {
+        let into = async {
+            let mut got = Vec::new();
+            while got.len() < whole.len() {
+                got.reserve_exact(most);
+                let (received, back) = to.recv_into(got).await;
+                assert_ne!(received.unwrap(), 0, "closed early");
+                got = back;
+            }
+            got
+        };
+        let ((res, _), got) = both(from.write_all(whole.clone()), into).await;
+        res.unwrap();
+        assert!(got == whole, "received into a buffer");
+    }
     // A file: whole, a range across record boundaries, and past its end.
     let file_data: Vec<u8> = (0..1_000_003u32).map(|j| (j % 253) as u8).collect();
     let file = TempFile::new(&file_data);

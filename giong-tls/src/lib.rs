@@ -438,6 +438,9 @@ const SEND_AT: usize = 64 * 1024;
 /// Plaintext encrypted per call into rustls: what its buffered connection
 /// took per write.
 const ENCRYPT_AT: usize = 64 * 1024;
+/// With less room than this, `recv_into` copies what `recv` returns: a record
+/// can carry 16 KiB, and has to fit with its tag.
+const RECV_INTO_ROOM: usize = 32 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -2258,7 +2261,7 @@ impl TlsStream {
             self.eof.set(true);
             return Ok(());
         }
-        let result = self.decrypt(chunk);
+        let result = self.decrypt(chunk, User::read_tls);
         // Handshake messages, key updates, or the alert describing `result`.
         // Not being able to send them is no reason to withhold what was
         // received, if sending has failed before.
@@ -2269,9 +2272,14 @@ impl TlsStream {
         result.and(flushed)
     }
 
-    /// Decrypts a received `chunk` into `plain` (the end of the stream if it
-    /// is empty), and gives the chunk back.
-    fn decrypt(&self, chunk: impl Deref<Target = [u8]>) -> io::Result<()> {
+    /// Decrypts a received `chunk` (the end of the stream if it is empty) with
+    /// `read`, into `plain` or wherever that puts the data, and gives the
+    /// chunk back.
+    fn decrypt(
+        &self,
+        chunk: impl Deref<Target = [u8]>,
+        read: impl FnOnce(&mut User, &[u8], &mut Vec<u8>) -> Result<(), user::ReadError>,
+    ) -> io::Result<()> {
         if chunk.is_empty() {
             self.eof.set(true);
             return Ok(());
@@ -2279,7 +2287,7 @@ impl TlsStream {
         let mut conn = self.conn();
         let mut plain = self.plain.borrow_mut();
         // Data decrypted before a failure stays in `plain`.
-        let result = conn.read_tls(&chunk, &mut plain).map_err(read_error);
+        let result = read(&mut conn, &chunk, &mut plain).map_err(read_error);
         if conn.peer_closed() {
             self.close_notify.set(true);
             self.eof.set(true);
@@ -2288,12 +2296,15 @@ impl TlsStream {
     }
 
     /// [`pump`](Self::pump) on an established stream, for
-    /// [`recv`](Self::recv). Every record it may send goes out without
+    /// [`recv`](Self::recv), with what `decrypt` does with the chunk. Every record it may send goes out without
     /// waiting ([`flush_now`](Self::flush_now)), so its future holds no
     /// send: a receive that waits, as an idle connection's does for as long
     /// as the connection is idle, is the size of the socket's receive and
     /// not of the handshake's sending (over 500 bytes more).
-    async fn pump_established(&self) -> io::Result<()> {
+    async fn pump_established(
+        &self,
+        decrypt: impl FnOnce(giong::RecvBuf) -> io::Result<()>,
+    ) -> io::Result<()> {
         debug_assert!(self.established.get());
         // Records held back for the next send (see `hold_output`) go out
         // now if the receive has to wait: the peer may be waiting for them.
@@ -2313,7 +2324,7 @@ impl TlsStream {
                 self.tcp.recv().await?
             }
         };
-        let result = self.decrypt(chunk);
+        let result = decrypt(chunk);
         // Once established, key updates wait for the next send (see
         // `hold_output`); the alert describing a failure goes out now,
         // unless sending has failed before.
@@ -2362,6 +2373,72 @@ impl TlsStream {
         self.user_recv().await.map(Received)
     }
 
+    /// How much of a large buffer [`recv_into`](Self::recv_into) leaves free.
+    #[doc(hidden)]
+    pub const RECV_INTO_SPARE: usize = records::SEALED_WITH;
+
+    /// Receives decrypted data at the end of `buf`, at most as much as its
+    /// free capacity, and returns how much came; `Ok(0)` at the end of the
+    /// stream, or if `buf` has no room. For a large body: TLS 1.3 records that
+    /// this process decrypts are decrypted in `buf`, where [`recv`](Self::recv)
+    /// returns a buffer that the caller copies. A record needs room for its tag
+    /// there, so the last [`RECV_INTO_SPARE`](Self::RECV_INTO_SPARE) bytes of a
+    /// large `buf` are not filled. It mixes with `recv` in any order.
+    ///
+    /// Not cancel safe: if the future is dropped, `buf` goes with it, but the
+    /// stream loses nothing.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it exists
+    /// for giong-http.
+    #[doc(hidden)]
+    pub async fn recv_into(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        let had = buf.len();
+        let room = buf.capacity() - had;
+        if self.is_ktls() || room < RECV_INTO_ROOM + Self::RECV_INTO_SPARE {
+            return self.recv_onto(buf, room).await;
+        }
+        loop {
+            // What `recv` would return without waiting comes first.
+            if !self.plain.borrow().is_empty() || self.eof.get() {
+                return self.recv_onto(buf, room).await;
+            }
+            if let Some(e) = self.failed.take() {
+                return (Err(e), buf);
+            }
+            let onto = |chunk| {
+                self.decrypt(chunk, |conn, input, plain| {
+                    conn.read_tls_into(input, &mut buf, plain)
+                })
+            };
+            let result = self.pump_established(onto).await;
+            if buf.len() > had {
+                // Data that arrived intact before a failure comes first.
+                self.failed.set(result.err());
+                return (Ok(buf.len() - had), buf);
+            }
+            if let Err(e) = result {
+                return (Err(e), buf);
+            }
+        }
+    }
+
+    /// [`recv`](Self::recv), copied to the end of `buf`: `room` bytes at most.
+    async fn recv_onto(&self, mut buf: Vec<u8>, room: usize) -> (io::Result<usize>, Vec<u8>) {
+        if room == 0 {
+            return (Ok(0), buf);
+        }
+        match self.recv().await {
+            Ok(Received(mut data)) => {
+                if data.len() > room {
+                    self.plain.replace(data.split_off(room));
+                }
+                buf.extend_from_slice(&data);
+                (Ok(data.len()), buf)
+            }
+            Err(e) => (Err(e), buf),
+        }
+    }
+
     async fn user_recv(&self) -> io::Result<Vec<u8>> {
         loop {
             {
@@ -2376,7 +2453,8 @@ impl TlsStream {
             if self.eof.get() {
                 return Ok(Vec::new());
             }
-            if let Err(e) = self.pump_established().await {
+            let pump = self.pump_established(|chunk| self.decrypt(chunk, User::read_tls));
+            if let Err(e) = pump.await {
                 // Data that arrived intact before the failure comes first.
                 if self.plain.borrow().is_empty() {
                     return Err(e);
