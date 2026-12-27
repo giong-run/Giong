@@ -10,8 +10,10 @@
 //! [`FileAccess`], not by path. When the manifest grants a directory more
 //! than the sandbox's `FileAccess` (writing beneath `/srv/data` in a
 //! read-only sandbox), those layers take the wider access and Landlock
-//! keeps it to the directory at the seal. That needs a Landlock that covers
-//! every thread (ABI 8): without it, [`Sandbox::require`] fails here and
+//! keeps it to the directory at the seal. Landlock has no rule for a file's
+//! mode, owner, times and extended attributes, so these can then be set
+//! anywhere. Taking the wider access needs a Landlock that covers every
+//! thread (ABI 8): without it, [`Sandbox::require`] fails here and
 //! [`Sandbox::best_effort`] keeps the sandbox's `FileAccess`, so the
 //! directory gets only what the sandbox allows everywhere.
 //!

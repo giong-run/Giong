@@ -69,7 +69,9 @@
 //!   past its rings are refused ("the ring is the only door"): running a
 //!   program, reading another process, new rings, mounts, namespaces,
 //!   modules and the rest of the kernel's administrative surface, operations
-//!   by path beyond [`FileAccess`], and new sockets beyond [`Network`];
+//!   by path beyond [`FileAccess`], changes of the mode, owner, times and
+//!   extended attributes of a file that is open (without
+//!   [`FileAccess::ReadWrite`]), and new sockets beyond [`Network`];
 //! - [`Layer::SelfProof`]: [`seal`] then tries forbidden operations, by
 //!   system call and on every worker's ring, inline and on io_uring's
 //!   kernel workers, and fails with [`Code::SandboxProofFailed`] if any of
@@ -162,7 +164,9 @@ pub enum Mode {
 /// Which operations by path a [`Sandbox`] allows through giong.
 ///
 /// Operations on descriptors the process already has (reading and writing an
-/// open file) are not limited by it.
+/// open file) are not limited by it, with one exception: once [`seal`]ed, a
+/// process sets the mode, owner, times and extended attributes of an open
+/// file only with [`FileAccess::ReadWrite`] (see [`seal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[non_exhaustive]
 pub enum FileAccess {
@@ -236,6 +240,9 @@ impl Sandbox {
     /// (`{"giong":"sandbox-audit",...}`), with the rule and the path. Use it to
     /// find the [`FileAccess`] a service needs, then switch to
     /// [`require`](Self::require) or [`best_effort`](Self::best_effort).
+    /// Those are the operations by path made through giong. System calls that
+    /// a [`seal`] would refuse, such as a change of an open file's mode, go to
+    /// the kernel's audit log instead.
     pub fn audit() -> Self {
         Self {
             mode: Mode::Audit,
@@ -494,6 +501,14 @@ fn keep_files(sandbox: &Sandbox) {
 ///   its own later. A service that makes its first one after the seal is told
 ///   so by the error.
 ///
+/// With less than [`FileAccess::ReadWrite`], nothing sets the mode, owner,
+/// times and extended attributes of a file any more, also of one that is
+/// open: `File::set_permissions`, `File::set_times` and `fchown` fail with
+/// `EPERM`, so call them before. An open file can still be read and written
+/// as it was opened. An effect manifest with a directory to write in changes
+/// this where Landlock is applied: Landlock has no rule for these changes, so
+/// they are then allowed for every file, inside that directory or not.
+///
 /// Files of the service's own are its to read before: a database URL that
 /// names a CA file (`sslrootcert`, `ssl-ca`, `cacert`) reads it when it is
 /// parsed, so parse it once and clone the `Config` for each worker.
@@ -504,11 +519,14 @@ fn keep_files(sandbox: &Sandbox) {
 /// [module documentation](self); like the others, they cannot be lifted.
 /// Then the self-proof ([`Layer::SelfProof`]) tries what they forbid: by
 /// system call (running a program, a new ring, reading the process's
-/// memory, new namespaces, an open and a removal beyond [`FileAccess`], a
-/// socket and a pair of sockets beyond [`Network`]) and on every worker's ring, inline and with
-/// `IOSQE_ASYNC` on io_uring's kernel workers (an open, a new socket). Each
-/// must fail with `EPERM` or `EACCES`. None of them can do harm when it is
-/// not refused: they name paths that do not exist and `/dev/null`.
+/// memory, new namespaces, an open, a removal and a change of an open file's
+/// mode beyond [`FileAccess`], a socket and a pair of sockets beyond
+/// [`Network`]) and on every worker's ring, inline and with `IOSQE_ASYNC` on
+/// io_uring's kernel workers (an open, a new socket). Each must fail with
+/// `EPERM` or `EACCES`. None of them can do harm when it is not refused: they
+/// name a path that does not exist, a descriptor that is not open,
+/// `/dev/null`, and a directory such as `/dev`, which cannot be removed as a
+/// file.
 ///
 /// With [`Sandbox::require`] it fails with [`Code::SandboxUnavailable`] when
 /// the kernel lacks a layer, and with [`Code::SandboxProofFailed`] when a
@@ -730,6 +748,7 @@ fn outcome(result: i32) -> String {
         libc::EPERM => "EPERM".into(),
         libc::EACCES => "EACCES".into(),
         libc::ENOENT => "ENOENT: no layer refused it".into(),
+        libc::EBADF => "EBADF: no layer refused it".into(),
         e => format!("error {e}"),
     }
 }

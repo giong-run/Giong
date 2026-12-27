@@ -3126,7 +3126,9 @@ impl Builder {
     /// listen on and connect to), and [`sandbox::seal`](crate::sandbox::seal)
     /// turns it into kernel rules for every thread. Landlock refuses
     /// operations beneath any other path, and binding or connecting TCP
-    /// sockets to any other port. Before the seal, giong checks its own
+    /// sockets to any other port. It has no rule for a file's mode, owner,
+    /// times and extended attributes: with a directory to write in, they can
+    /// be set anywhere. Before the seal, giong checks its own
     /// operations by path against it. `unstable-grants`: not part of the 1.x
     /// API until it is stabilised.
     ///
