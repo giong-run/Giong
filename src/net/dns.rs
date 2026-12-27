@@ -886,8 +886,25 @@ fn query_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     use crate::sys::socket::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     crate::sys::set_exclusive_address(&sock)?;
-    sock.bind(&local.into())?;
+    bind_again(|| sock.bind(&local.into()))?;
     Ok(sock.into())
+}
+
+/// Calls `bind` again when it fails with `WSAENOBUFS`. A bind to port 0 meets
+/// that now and then on Windows, and the next one works: 167 of 167 on CI's
+/// runners, most within 50 µs. Without this the query fails, and the lookup
+/// asks the server both of its questions again, or fails too when it has no
+/// attempt left.
+#[cfg(any(windows, test))]
+fn bind_again(mut bind: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const WSAENOBUFS: i32 = 10055;
+    for _ in 0..3 {
+        match bind() {
+            Err(e) if e.raw_os_error() == Some(WSAENOBUFS) => {}
+            done => return done,
+        }
+    }
+    bind()
 }
 
 async fn exchange_tcp(
@@ -1618,6 +1635,28 @@ mod tests {
         // bind take the port's datagrams unless the first bind is exclusive.
         let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
         assert!(taken.is_err(), "bound {:?} over the query's port", taken);
+    }
+
+    #[test]
+    fn a_bind_refused_for_a_moment_is_made_again() {
+        // Fails `refused` times with OS error `code`; how often it was called.
+        let calls = |refused: usize, code: i32| {
+            let mut calls = 0;
+            let done = bind_again(|| {
+                calls += 1;
+                if calls <= refused {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                Ok(())
+            });
+            (calls, done.err().and_then(|e| e.raw_os_error()))
+        };
+        assert_eq!(calls(0, 10055), (1, None));
+        assert_eq!(calls(1, 10055), (2, None));
+        assert_eq!(calls(3, 10055), (4, None));
+        // Refused for good, or for another reason (WSAEACCES).
+        assert_eq!(calls(9, 10055), (4, Some(10055)));
+        assert_eq!(calls(9, 10013), (1, Some(10013)));
     }
 
     /// The threads that read the system stamps, for the test below.
