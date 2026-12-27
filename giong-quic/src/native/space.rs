@@ -287,6 +287,7 @@ impl Space {
     pub fn received_packed(&self) -> usize {
         let refused = self.refused.as_ref().map_or(0, |r| r.len());
         (self.received.len() + refused) * 2 * Pack::NUMBER
+    }
 
     /// Leaves out none from here on.
     #[cfg(test)]
