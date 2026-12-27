@@ -6,12 +6,13 @@ use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use giong_json::Value;
 
 use crate::buildbox::{self, Build, Switch, Unready};
+use crate::cmd::test::LEFT_OPEN;
 use crate::code::Code;
 use crate::leash::{
     kill_family, kill_tree, leashed, leashed_apart, let_go, stopped_to_ask, Priority,
@@ -75,6 +76,14 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Of a build that was ended before it began.
+    pub fn ended() -> Outcome {
+        Outcome {
+            given_up: true,
+            ..Outcome::default()
+        }
+    }
+
     /// The build is over: a script that failed, or was ended with it, is not
     /// named again.
     fn over(&mut self) {
@@ -198,6 +207,56 @@ pub fn run_showing(
     run.complete(show, start)
 }
 
+/// What a cargo writes to its standard error, up to [`LEFT_OPEN`] after `ended`
+/// says that it has exited: what it started and left behind (a helper of git's
+/// or of ssh's) may have it open for as long as that runs.
+fn up_to_its_end(child: &mut Child, ended: &Arc<OnceLock<Instant>>) -> impl std::io::Read + Send {
+    let mut stderr = child.stderr.take().expect("piped");
+    let (some, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 8 << 10];
+        loop {
+            match std::io::Read::read(&mut stderr, &mut buf) {
+                Ok(0) => return,
+                // Also once nobody listens: what runs on may still write.
+                Ok(n) => drop(some.send(buf[..n].to_vec())),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
+    UpToItsEnd {
+        read,
+        ended: Arc::clone(ended),
+        left: std::io::Cursor::default(),
+    }
+}
+
+/// See [`up_to_its_end`].
+struct UpToItsEnd {
+    read: Receiver<Vec<u8>>,
+    ended: Arc<OnceLock<Instant>>,
+    left: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for UpToItsEnd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.left.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let ended = self.ended.get();
+            let wait = ended.map_or(LEFT_OPEN, |at| LEFT_OPEN.saturating_sub(at.elapsed()));
+            match self.read.recv_timeout(wait.min(ASK_EVERY)) {
+                Ok(some) => self.left = std::io::Cursor::new(some),
+                Err(RecvTimeoutError::Timeout) if !wait.is_zero() => {}
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
 /// The lines cargo writes to stdout, through a channel that ends when they
 /// do: whoever reads them can do something else between two.
 fn stdout_lines(child: &mut Child) -> Receiver<String> {
@@ -283,7 +342,7 @@ fn attend<T>(
     cmd: Command,
     boxed: bool,
     terminal: Terminal,
-    errors: impl FnOnce(&mut Child) -> std::thread::JoinHandle<T>,
+    errors: impl FnOnce(&mut Child, &Arc<OnceLock<Instant>>) -> std::thread::JoinHandle<T>,
     step: &mut dyn FnMut(Option<&str>) -> bool,
 ) -> Result<Ended<T>, Failure> {
     if step(None) {
@@ -294,10 +353,12 @@ fn attend<T>(
         end,
         with_us: _with_us,
     } = begin(cmd, boxed, terminal).map_err(cargo_missing)?;
-    let err_thread = errors(&mut child);
+    let ended = Arc::default();
+    let err_thread = errors(&mut child, &ended);
     let read = stdout_lines(&mut child);
     let mut heard = false;
     let mut asked = Instant::now();
+    let mut exited = None;
     loop {
         match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
             Ok(line) => {
@@ -311,16 +372,35 @@ fn attend<T>(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if asked.elapsed() >= ASK_EVERY {
-            let asks = !boxed && terminal == Terminal::Written && stopped_to_ask(&child);
+            if exited.is_none() {
+                exited = child.try_wait().map_err(cargo_missing)?;
+                if exited.is_some() {
+                    ended.get_or_init(Instant::now);
+                }
+            }
+            // What it wrote is here by then: something it left behind has its
+            // standard output open.
+            if ended.get().is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
+                break;
+            }
+            let runs = exited.is_none();
+            let asks = runs && !boxed && terminal == Terminal::Written && stopped_to_ask(&child);
             if asks || step(None) {
-                end(&mut child);
+                // (Its number may be another's once it has exited.)
+                if runs {
+                    end(&mut child);
+                }
                 return Ok(Ended::Over(Over { asks }));
             }
             asked = Instant::now();
         }
     }
     let_go(&mut child);
-    let status = child.wait().map_err(cargo_missing)?;
+    let status = match exited {
+        Some(status) => status,
+        None => child.wait().map_err(cargo_missing)?,
+    };
+    ended.get_or_init(Instant::now);
     // What `sh` says when there is no such program.
     if status.code() == Some(127) && !heard && !boxed {
         return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
@@ -347,8 +427,8 @@ fn output(
         }
         all
     };
-    let errors = |child: &mut Child| {
-        let stderr = child.stderr.take().expect("piped");
+    let errors = |child: &mut Child, ended: &Arc<OnceLock<Instant>>| {
+        let stderr = up_to_its_end(child, ended);
         std::thread::spawn(move || match said {
             Some(said) => whole(&mut lines_without_bars(stderr, said)),
             None => whole(&mut lossy_lines(stderr)),
@@ -372,6 +452,17 @@ fn output(
         Ended::Told(_) => Err(Over { asks: false }),
         Ended::Over(over) => Err(over),
     })
+}
+
+/// All that `cmd` says, a cargo that has nobody to ask and may take minutes all
+/// the same: rustup installs the toolchain of the project before it starts it.
+/// `None` when `give_up` said to end it.
+pub fn ask(
+    cmd: Command,
+    said: Option<Said>,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Option<Output>, Failure> {
+    Ok(output(cmd, said, Terminal::None, give_up)?.ok())
 }
 
 /// What a cargo that `giong dev` starts has of the terminal that `giong dev`
@@ -642,7 +733,9 @@ impl<'a> Running<'a> {
     /// Up to cargo's exit, or up to the message that says all ([`Running::told`]).
     fn complete(mut self, show: fn(&str), start: Instant) -> Result<Outcome, Failure> {
         let mut child = self.command().spawn().map_err(cargo_missing)?;
-        let err_thread = read_stderr(&mut child, show, None, self.sandbox.is_boxed());
+        let ended = Arc::default();
+        let boxed = self.sandbox.is_boxed();
+        let err_thread = read_stderr(&mut child, &ended, show, None, boxed);
         let lines = stdout_lines(&mut child);
         loop {
             match lines.recv_timeout(ASK_EVERY) {
@@ -660,6 +753,7 @@ impl<'a> Running<'a> {
             }
         }
         let status = child.wait().map_err(cargo_missing)?;
+        ended.get_or_init(Instant::now);
         self.finish(status, err_thread, start)
     }
 
@@ -674,7 +768,9 @@ impl<'a> Running<'a> {
     ) -> Result<Outcome, Failure> {
         let boxed = self.sandbox.is_boxed();
         let said = self.said.take();
-        let errors = |child: &mut Child| read_stderr(child, |_| {}, said, boxed);
+        let errors = |child: &mut Child, ended: &Arc<OnceLock<Instant>>| {
+            read_stderr(child, ended, |_| {}, said, boxed)
+        };
         let ended = attend(cmd, boxed, terminal, errors, &mut |line| match line {
             Some(line) => {
                 self.message(line);
@@ -822,7 +918,7 @@ const IN_THE_SANDBOX: &str =
     "fix what cargo reports (cargo run by hand builds outside the sandbox)";
 
 /// What to do about a crate that cargo does not get there.
-const FETCH: &str =
+pub const FETCH: &str =
     "run cargo fetch while there is a network: in the sandbox giong asks cargo about all that the \
      project names, also crates that this build does not use; or, if you trust the crates that it \
      uses, build with --no-sandbox";
@@ -837,10 +933,7 @@ fn no_build(why: Unready) -> Result<Outcome, Failure> {
             let fix = if lacks { FETCH } else { IN_THE_SANDBOX };
             Ok(ended_early(&said, Some(fix)))
         }
-        Unready::Late => Ok(Outcome {
-            given_up: true,
-            ..Outcome::default()
-        }),
+        Unready::Late => Ok(Outcome::ended()),
         Unready::Failure(f) => Err(f),
     }
 }
@@ -869,8 +962,14 @@ type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 /// Reads it to its end, with each line given to `show` as it comes. The build
 /// script that failed, or one with a warning, is in there word for word, and
 /// one in the sandbox (`boxed`) shall not steer the terminal.
-fn read_stderr(child: &mut Child, show: fn(&str), said: Option<Said>, boxed: bool) -> Stderr {
-    let stderr = child.stderr.take().expect("piped");
+fn read_stderr(
+    child: &mut Child,
+    ended: &Arc<OnceLock<Instant>>,
+    show: fn(&str),
+    said: Option<Said>,
+    boxed: bool,
+) -> Stderr {
+    let stderr = up_to_its_end(child, ended);
     std::thread::spawn(move || read_lines(stderr, show, said, boxed))
 }
 
@@ -1983,6 +2082,45 @@ mod tests {
     }
 
     /// The next build begins when this one is gone, not when it was told to go.
+    /// git, or the ssh it starts, may leave a helper behind that has cargo's
+    /// output open and runs for as long as it likes. All that was said is here
+    /// by then.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_cargo_leaves_behind_is_not_waited_for() {
+        let runs = |holds: &'static str| {
+            std::thread::spawn(move || {
+                let mut cmd = Command::new("sh");
+                let script = format!("sleep 60 {holds} & echo said; echo warned >&2");
+                cmd.args(["-c", &script]);
+                let start = Instant::now();
+                let out = output(cmd, None, Terminal::None, &mut || false);
+                let Ok(Ok(out)) = out else {
+                    panic!("{holds}: it was ended");
+                };
+                assert!(out.status.success(), "{holds}");
+                assert_eq!(out.stdout, b"said", "{holds}");
+                assert_eq!(out.stderr, b"warned\n", "{holds}");
+                start.elapsed()
+            })
+        };
+        let all = ["", ">/dev/null", "2>/dev/null", ">/dev/null 2>&1"];
+        let took = all.map(runs).map(|t| t.join().unwrap());
+        assert!(took.iter().all(|t| t.as_secs() < 30), "{took:?}");
+        // Nobody waits where nothing is open.
+        assert!(took[3] < took[0], "{took:?}");
+
+        // Nor is a stop in that time one for what has ended.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 & exit 0"]);
+        let mut asked = 0;
+        let out = output(cmd, None, Terminal::None, &mut || {
+            asked += 1;
+            asked > 20
+        });
+        assert!(matches!(out, Ok(Err(Over { asks: false }))));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_build_that_is_given_up_is_waited_for() {

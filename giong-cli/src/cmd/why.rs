@@ -6,7 +6,7 @@
 
 use giong_json::{json, Value};
 
-use crate::build::asks_for_a_secret;
+use crate::build::{asks_for_a_secret, FETCH};
 use crate::buildbox;
 use crate::code::Code;
 use crate::pages::PAGES;
@@ -98,13 +98,16 @@ pub(crate) fn build_failure(findings: &[Finding]) -> (Finding, Vec<Value>) {
         ),
     )
     .detail(detail)
-    .fix(match errors.iter().find(|e| asks_for_a_secret(&e.fix)) {
-        Some(e) => format!(
-            "{}; then giong dev restart, or giong dev where it has ended",
-            e.fix
-        ),
-        None => "fix the code and save: giong dev builds and starts it again".to_string(),
-    });
+    // What no change of the code mends.
+    .fix(
+        match (errors.iter()).find(|e| e.fix == FETCH || asks_for_a_secret(&e.fix)) {
+            Some(e) => format!(
+                "{}; then giong dev restart, or giong dev where it has ended",
+                e.fix
+            ),
+            None => "fix the code and save: giong dev builds and starts it again".to_string(),
+        },
+    );
     // The first error's place, where giong check gives one.
     let finding = match errors.iter().find_map(|f| f.place.as_ref()) {
         Some(p) => finding.at(p.file.clone(), p.line, p.column),
@@ -714,20 +717,15 @@ mod tests {
         assert_eq!(errors[0]["file"], Value::Null);
         assert!(f.fix.starts_with("fix the code and save"), "{}", f.fix);
 
-        // Nothing in the code is wrong when git wants a password.
-        let git = Finding::new(
-            Code::CARGO_FAILED,
-            Severity::Error,
-            "error: failed to get `x`",
-        )
-        .fix(crate::build::ASK_GIT_YOURSELF);
-        let (f, _) = build_failure(&[git]);
-        assert!(
-            f.fix.starts_with(crate::build::ASK_GIT_YOURSELF),
-            "{}",
-            f.fix
-        );
-        assert!(f.fix.contains("; then giong dev restart"), "{}", f.fix);
+        // Nothing in the code is wrong when git wants a password, nor when a
+        // crate is not here that the sandbox has cargo look for.
+        for what_helps in [crate::build::ASK_GIT_YOURSELF, FETCH] {
+            let title = "error: failed to get `x`";
+            let git = Finding::new(Code::CARGO_FAILED, Severity::Error, title).fix(what_helps);
+            let (f, _) = build_failure(&[git]);
+            assert!(f.fix.starts_with(what_helps), "{}", f.fix);
+            assert!(f.fix.contains("; then giong dev restart"), "{}", f.fix);
+        }
     }
 
     /// Not "fix the code": what the sandbox refused, and what to do then.
