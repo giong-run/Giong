@@ -376,6 +376,7 @@ fn attend<T>(
     let mut asked = Instant::now();
     let mut exited = None;
     loop {
+        let mut all_read = false;
         match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
             Ok(line) => {
                 heard = true;
@@ -383,7 +384,7 @@ fn attend<T>(
                     return Ok(Ended::Told(child));
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => all_read = true,
             // What it says there ends when it does.
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -396,9 +397,9 @@ fn attend<T>(
                     with_us = None;
                 }
             }
-            // What it wrote is here by then: something it left behind has its
-            // standard output open.
-            if (ended.0.get()).is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
+            // Something it left behind has its standard output open. (What it
+            // wrote may take longer to read: tens of thousands of warnings.)
+            if all_read && (ended.0.get()).is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
                 break;
             }
             let runs = exited.is_none();
@@ -901,11 +902,12 @@ impl<'a> Running<'a> {
         if !out.ok && !said_why && !out.given_up {
             let failed = cargo_failed(&out.stderr_tail);
             // Nothing is fetched in the sandbox.
-            out.findings.push(if sandbox.is_boxed() {
-                failed.fix(IN_THE_SANDBOX)
-            } else {
-                failed
-            });
+            out.findings
+                .push(if sandbox.is_boxed() && !is_of_the_machine(&failed.fix) {
+                    failed.fix(IN_THE_SANDBOX)
+                } else {
+                    failed
+                });
         }
         Ok(out)
     }
@@ -952,7 +954,7 @@ fn ended_early(said: &[u8], fix: Option<&str>) -> Outcome {
     let failed = cargo_failed(&stderr_tail);
     Outcome {
         findings: vec![match fix {
-            Some(fix) if !asks_for_a_secret(&failed.fix) => failed.fix(fix),
+            Some(fix) if !is_of_the_machine(&failed.fix) => failed.fix(fix),
             _ => failed,
         }],
         stderr_tail,
@@ -1054,11 +1056,8 @@ fn cargo_failed(stderr: &[String]) -> Finding {
         .any(|l| l.contains("failed to authenticate when "))
     {
         HAVE_GIT_ASK.to_string()
-    } else if let Some(toolchain) = said.iter().find_map(|l| half_installed(l)) {
-        format!(
-            "run rustup toolchain install {toolchain}: its last install was ended before it was done, \
-             and rustup does not go on with it by itself"
-        )
+    } else if let Some(fix) = said.iter().find_map(|l| of_half_a_toolchain(l)) {
+        fix
     } else {
         "fix what cargo reports (run the same cargo command by hand to see all of it)".into()
     };
@@ -1081,12 +1080,25 @@ fn cargo_failed(stderr: &[String]) -> Finding {
     }
 }
 
-/// The toolchain of which rustup has only a part, by what it then says in place
-/// of rustc: `error: missing manifest in toolchain '1.99.0-x86_64-...'`.
-fn half_installed(line: &str) -> Option<&str> {
+/// What to do about a toolchain of which rustup has only a part, by the `line`
+/// that it then has in place of rustc's or cargo's words: `error: missing
+/// manifest in toolchain '1.99.0-x86_64-...'`. (A build script could write one,
+/// so its name is looked at.)
+pub fn of_half_a_toolchain(line: &str) -> Option<String> {
     let (_, name) = line.split_once("missing manifest in toolchain '")?;
-    Some(name.split_once('\'')?.0)
+    let (name, _) = name.split_once('\'')?;
+    let of_a_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    (name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(of_a_name)).then(
+        || {
+            format!(
+                "{INSTALL}{name}: an install of it was ended before it was done; but when another \
+                 cargo or rustup installs it just now (an editor's), only wait for that"
+            )
+        },
+    )
 }
+
+const INSTALL: &str = "run rustup toolchain install ";
 
 /// Where the error begins that cargo ended with. What it was doing before
 /// (`Updating crates.io index`, `Compiling thiserror v2.0.17`) says nothing of
@@ -1134,10 +1146,10 @@ const HAVE_GIT_ASK: &str =
     "give git a credential helper, or ssh-agent a key; or set net.git-fetch-with-cli = true in \
      cargo's configuration: the git command then asks for the password";
 
-/// Whether `fix` is what to do for want of a password or a key: no change of the
-/// code mends that.
-pub fn asks_for_a_secret(fix: &str) -> bool {
-    [ASK_GIT_YOURSELF, HAVE_GIT_ASK].contains(&fix)
+/// Whether `fix` is what to do for want of a password, a key or a toolchain: no
+/// change of the code mends that.
+pub fn is_of_the_machine(fix: &str) -> bool {
+    [ASK_GIT_YOURSELF, HAVE_GIT_ASK].contains(&fix) || fix.starts_with(INSTALL)
 }
 
 /// Whether `line` is cargo saying that it could not get a package, or an index
@@ -1936,6 +1948,40 @@ mod tests {
         assert_eq!(f.title, error);
         let run = "run rustup toolchain install 1.99.0-x86_64-unknown-linux-gnu: ";
         assert!(f.fix.starts_with(run), "{}", f.fix);
+        // In the sandbox too, where the rest of the advice is another.
+        let boxed = no_build(Unready::Cargo(said.into_bytes())).unwrap();
+        assert_eq!(boxed.findings[0].fix, f.fix);
+        // What a build script makes of it is no command to run.
+        for name in ["x; rm -r y", "--help", "", "a b", "1.99.0$(z)"] {
+            let line = format!("error: missing manifest in toolchain '{name}'");
+            assert_eq!(of_half_a_toolchain(&line), None, "{name}");
+        }
+    }
+
+    /// Cargo writes the warnings of the last build faster than they are read,
+    /// and after them that the build is done.
+    #[cfg(unix)]
+    #[test]
+    fn all_that_a_cargo_said_is_read_however_long_that_takes() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo $i; done",
+        ]);
+        let errors = |child: &mut Child, end: &End| {
+            let stderr = up_to_its_end(child, end);
+            std::thread::spawn(move || drop(stderr))
+        };
+        let mut last = String::new();
+        let ended = attend(cmd, false, Terminal::None, errors, &mut |line| {
+            if let Some(line) = line {
+                std::thread::sleep(LEFT_OPEN / 200);
+                last = line.to_string();
+            }
+            false
+        });
+        assert!(matches!(ended, Ok(Ended::Exited(..))));
+        assert_eq!(last, "300");
     }
 
     #[test]

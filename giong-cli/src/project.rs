@@ -98,10 +98,12 @@ impl Project {
             // The line of a mistake in the file: ` --> Cargo.toml:4:2`.
             let place = err.lines().find_map(|l| l.trim().strip_prefix("--> "));
             let place = place.map_or(String::new(), |p| format!(" ({p})"));
+            let toolchain = err.lines().find_map(crate::build::of_half_a_toolchain);
             return Err(Failure::new(
                 Code::CARGO_FAILED,
                 format!("cargo metadata failed: {}{place}", first_error(&err)),
-                "fix Cargo.toml (cargo metadata says what is wrong)",
+                toolchain
+                    .unwrap_or_else(|| "fix Cargo.toml (cargo metadata says what is wrong)".into()),
             ));
         }
         let metadata: Value = giong_json::parse_bytes(&out.stdout).map_err(|e| {
@@ -298,6 +300,25 @@ pub fn first_error(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing in Cargo.toml is wrong when rustup has only a part of the
+    /// toolchain.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_that_is_not_there_is_no_mistake_of_the_manifest() {
+        let failed = |stderr: &str| {
+            let out = Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            };
+            Project::said(&out).unwrap_err().fix
+        };
+        let fix = failed("error: missing manifest in toolchain '1.99.0-x86_64-pc-windows-gnu'\n");
+        let run = "run rustup toolchain install 1.99.0-x86_64-pc-windows-gnu: ";
+        assert!(fix.starts_with(run), "{fix}");
+        assert!(failed("error: no targets\n").starts_with("fix Cargo.toml"));
+    }
 
     #[test]
     fn manifest_dir_is_found_above() {
