@@ -3703,6 +3703,111 @@ exit $code"#,
     assert!(log.starts_with("start slept end"), "given up: {log}");
 }
 
+/// What rustup does when the first cargo of a toolchain is started that is not
+/// installed: it installs it, for minutes. The first cargo after a change is the
+/// one that says what the project's line of the sandbox is, and `giong dev stop`
+/// ends that one like a build. (A stand-in for both: `$HELD/toolchain` has the
+/// pid of the cargo that is waited for.)
+#[cfg(unix)]
+#[test]
+fn a_toolchain_that_takes_long_to_install_holds_up_no_stop() {
+    if !has_command("dev") || !toolchain("a_toolchain_that_takes_long_to_install_holds_up_no_stop")
+    {
+        return;
+    }
+    let dir = project("devctl-toolchain");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-toolchain-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"[ -e "$HELD/installs" ] || exec "$REAL_CARGO" "$@"
+echo "info: syncing channel updates for '1.99.0'" >&2
+echo "$1 $$" > "$HELD/now" && mv "$HELD/now" "$HELD/toolchain"
+sleep 300"#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    // As a `git switch` changes both.
+    let manifest = dir.read("Cargo.toml");
+    held.write("installs", "");
+    dir.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n");
+    dir.write("Cargo.toml", &format!("{manifest}\n[features]\nn = []\n"));
+    let mut waits = String::new();
+    wait_for("the toolchain", Duration::from_secs(60), || {
+        waits = std::fs::read_to_string(held.join("toolchain")).unwrap_or_default();
+        !waits.is_empty()
+    });
+    let (subcommand, pid) = waits.trim().split_once(' ').unwrap();
+    assert_eq!(subcommand, "metadata");
+    assert!(answers(port), "the service ended for it");
+    let _ = std::fs::remove_file(dir.join("rust-toolchain.toml"));
+    assert_eq!(status(&dir, port)["data"]["state"], "building");
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(
+        events(&dir, "stopping"),
+        1,
+        "a signal had to end the runner"
+    );
+    assert!(!alive(pid.parse().unwrap()), "rustup still runs");
+}
+
+/// Whether a build is in the sandbox is said as it starts, by the status too.
+#[cfg(unix)]
+#[test]
+fn status_names_the_sandbox_of_the_build_that_runs() {
+    if !has_command("dev") || !toolchain("status_names_the_sandbox_of_the_build_that_runs") {
+        return;
+    }
+    let dir = project("devctl-sandbox-now");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-sandbox-now-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"if [ "$1" = build ] && [ -e "$HELD/hold" ]; then
+  : > "$HELD/builds"
+  while [ -e "$HELD/hold" ]; do sleep 0.05; done
+fi
+exec "$REAL_CARGO" "$@""#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    let by = || status(&dir, port)["data"]["build"]["build_sandbox"]["by"].clone();
+    assert_eq!(by(), giong_json::Value::Null);
+    held.write("hold", "");
+    let manifest = dir.read("Cargo.toml");
+    let line = "[package.metadata.giong]\nbuild-sandbox = false\n";
+    dir.write("Cargo.toml", &format!("{manifest}\n{line}"));
+    wait_for("the build", Duration::from_secs(60), || {
+        held.join("builds").exists()
+    });
+    assert_eq!(by(), "project");
+    std::fs::remove_file(held.join("hold")).unwrap();
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(by(), "project");
+}
+
 /// Cargo exits a moment after it said that the build is done. The service
 /// starts, and an error is told, without that moment: the stand-in for cargo
 /// here stays until the test lets it go.

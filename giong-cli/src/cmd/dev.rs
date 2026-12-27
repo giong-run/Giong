@@ -470,6 +470,9 @@ struct Dev {
     /// One of the two, or a Cargo.toml, changed, and the watcher was not
     /// told yet.
     local_changed: bool,
+    /// The files by which rustup chose the toolchain of the last build
+    /// ([`Dev::decide_again`]).
+    toolchain: Stamps,
     /// The `.env` files of `settings` that are links, as the service and the
     /// watcher know them ([`Dev::follow_links`]).
     links: Vec<PathBuf>,
@@ -654,26 +657,41 @@ impl Sandbox {
         Ok(())
     }
 
-    /// Before a build: reads the project's line again when a `Cargo.toml`
-    /// changed. One that cargo cannot read is an error here, and not left to
+    /// Before a build: every `Cargo.toml` that has a say, as they are before
+    /// cargo reads them, when it has to be asked again for the project's line.
+    fn asks_again(&self, project: &Project) -> Option<Stamps> {
+        (self.switch.is_the_projects() && self.from.changed())
+            .then(|| Stamps::of(Sandbox::places(project, project)))
+    }
+
+    /// Decides by what cargo said of the project after [`Sandbox::asks_again`].
+    /// A `Cargo.toml` that it cannot read is an error here, and not left to
     /// the build: by then somebody may have saved a whole one, with a line.
     /// But where nobody ever spoke of the sandbox it is the build's failure,
     /// as without one.
-    fn look_again(&mut self, project: &Project) -> Result<(), Failure> {
-        if self.switch.is_the_projects() && self.from.changed() {
-            // As they were before cargo read them.
-            let mut from = Stamps::of(Sandbox::places(project, project));
-            match Project::at(&project.root) {
-                Ok(now) => {
-                    from.add(Sandbox::places(project, &now));
-                    self.switch = Switch::of(&self.args, &now, &[])?;
-                    self.from = from;
-                }
-                Err(_) if !self.switch.is_said(from.paths()) => {}
-                Err(f) => return Err(f),
+    fn decide(
+        &mut self,
+        project: &Project,
+        mut from: Stamps,
+        said: Result<Project, Failure>,
+    ) -> Result<(), Failure> {
+        match said {
+            Ok(now) => {
+                from.add(Sandbox::places(project, &now));
+                self.switch = Switch::of(&self.args, &now, &[])?;
+                self.from = from;
             }
+            Err(_) if !self.switch.is_said(from.paths()) => {}
+            Err(f) => return Err(f),
         }
         self.goes_with_warm()
+    }
+
+    /// The files by which rustup chooses the toolchain of `project`.
+    fn toolchains(project: &Project) -> Vec<PathBuf> {
+        let names = ["rust-toolchain.toml", "rust-toolchain"];
+        let above = project.root.ancestors();
+        above.flat_map(|d| names.map(|name| d.join(name))).collect()
     }
 
     /// What to say as a build starts: notes, and the word for the build. It
@@ -701,6 +719,20 @@ enum Built {
     /// Files were saved while it ran: what it made is older than they are. Or
     /// `giong dev stop` or the key `q` ended it, or came before it.
     GivenUp,
+}
+
+/// What became of a build after which files were saved: it is one that was given
+/// up, and what it says of the files before is not told, also not that cargo
+/// could not read a manifest. But what the sandbox refused is.
+fn of_older_files(ran: Result<build::Outcome, Failure>) -> Result<build::Outcome, Failure> {
+    match ran {
+        Ok(mut o) if o.alarms.is_empty() => {
+            o.given_up = true;
+            Ok(o)
+        }
+        Err(f) if f.code != Code::BUILD_REFUSED => Ok(build::Outcome::ended()),
+        told => told,
+    }
 }
 
 /// Why no service came of a start ([`Dev::start`]).
@@ -928,6 +960,7 @@ impl Dev {
             own: Own::default(),
             pause: None,
             local_changed: true,
+            toolchain: Stamps::of(Sandbox::toolchains(&project)),
             links: Vec::new(),
             build_began: SystemTime::now(),
             found: false,
@@ -2231,14 +2264,55 @@ impl Dev {
         Ok(std::mem::replace(&mut self.report, Report::new("dev")))
     }
 
+    /// Finds out again whether the next cargo builds in the sandbox, as
+    /// [`Sandbox::decide`] does, and has rustup install a toolchain that the
+    /// project names since the last build. That can take minutes. It is ended
+    /// like a build, and what is saved meanwhile counts for the build that
+    /// comes after it. False when it was ended.
+    fn decide_again(
+        &mut self,
+        said: Option<build::Said>,
+        saved: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, Failure> {
+        let from = self.sandbox.asks_again(&self.project);
+        let toolchain =
+            (self.toolchain.changed()).then(|| Stamps::of(Sandbox::toolchains(&self.project)));
+        if from.is_none() && toolchain.is_none() {
+            return Ok(true);
+        }
+        let stop = state::dir(&self.project.root).join(STOP_FILE);
+        let asks = Project::asks(&self.project.root, &[]);
+        let out = build::ask(asks, said, &mut || {
+            self.write_state_if_asked();
+            saved() || self.quits() || state::asked(&stop)
+        })?;
+        let Some(out) = out else {
+            return Ok(false);
+        };
+        // One that cannot be had is for the build's own cargo to say.
+        if let Some(toolchain) = toolchain {
+            self.toolchain = toolchain;
+        }
+        if let Some(from) = from {
+            let now = Project::said(&out);
+            self.sandbox.decide(&self.project, from, now)?;
+        }
+        Ok(true)
+    }
+
     /// Says that a build starts, and what is new about its sandbox.
     fn say_building(&mut self) {
+        let new = self.sandbox.said.as_ref() != Some(&self.sandbox.switch);
         let (notes, building) = self.sandbox.news();
         for note in notes {
             self.say("note", note, json!({}));
         }
         let fields = json!({"build_sandbox": self.sandbox.switch.to_json()});
         self.say("build", building.into(), fields);
+        // `giong dev status` says it as well while the build runs.
+        if new {
+            self.write_state();
+        }
     }
 
     /// Builds; on failure the diagnostics are shown and the build that
@@ -2274,7 +2348,17 @@ impl Dev {
             .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
-        let decided = self.sandbox.look_again(&self.project);
+        let mut progress = Progress::start(&self.screen);
+        let mut may = may;
+        let mut watcher = watcher;
+        let decided = {
+            let said = progress.as_ref().map(Progress::listener);
+            let mut saved = || {
+                let watcher = watcher.as_deref_mut().filter(|_| may);
+                watcher.is_some_and(|w| w.saved_since(false))
+            };
+            self.decide_again(said, &mut saved)
+        };
         self.say_building();
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -2313,7 +2397,6 @@ impl Dev {
             build::incremental_in_ci(&root, build::FOR_DEV)
         };
         let env = env.as_slice();
-        let mut progress = Progress::start(&self.screen);
         let mut terminal = match (self.background || !has_terminal(), may) {
             (true, _) => Terminal::None,
             // A build of the dependencies may have to fetch them, and cargo
@@ -2322,16 +2405,16 @@ impl Dev {
             (false, false) if cfg!(windows) => Terminal::Asks,
             (false, _) => Terminal::Written,
         };
-        let mut may = may;
-        let mut watcher = watcher;
         let began = Instant::now();
         let mut told = 0;
         let mut again = false;
         // What is typed before it can be answered is not for the keys.
         let may_ask = !may;
         let mut ran = loop {
-            if let Err(why) = decided {
-                break build::not_begun(&root, why);
+            match decided {
+                Ok(true) => {}
+                Ok(false) => break Ok(build::Outcome::ended()),
+                Err(why) => break build::not_begun(&root, why),
             }
             self.keys_pause(may_ask || again);
             let said = || progress.as_ref().map(Progress::listener);
@@ -2341,8 +2424,14 @@ impl Dev {
             // meanwhile, with the project's line of the sandbox, is not to be
             // built outside it.
             if no_lock.is_none() {
-                if let Err(why) = self.sandbox.look_again(&self.project) {
-                    break build::not_begun(&root, why);
+                let mut saved = || {
+                    let watcher = watcher.as_deref_mut().filter(|_| may);
+                    watcher.is_some_and(|w| w.saved_since(false))
+                };
+                match self.decide_again(said(), &mut saved) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(build::Outcome::ended()),
+                    Err(why) => break build::not_begun(&root, why),
                 }
                 if self.sandbox.said.as_ref() != Some(&self.sandbox.switch) {
                     self.say_building();
@@ -2427,9 +2516,8 @@ impl Dev {
         // The last writes of its scripts too, before what the files held is
         // forgotten ([`Watcher::build_over`]).
         let saved = watcher.is_some_and(|w| w.saved_since(true));
-        if let Ok(o) = &mut ran {
-            // What the sandbox refused is told whatever was saved since.
-            o.given_up |= may && saved && o.alarms.is_empty();
+        if may && saved {
+            ran = of_older_files(ran);
         }
         drop(progress);
         let outcome = match ran {
@@ -5808,6 +5896,22 @@ mod tests {
     use super::*;
     use crate::host::Version;
 
+    #[test]
+    fn what_a_build_older_than_the_files_says_is_not_told() {
+        let failed = |code| Err(Failure::new(code, "it failed", "mend it"));
+        for code in [Code::CARGO_FAILED, Code::NOT_A_PROJECT, Code::BUILD_SANDBOX] {
+            assert!(of_older_files(failed(code)).unwrap().given_up, "{code:?}");
+        }
+        let refused = of_older_files(failed(Code::BUILD_REFUSED)).unwrap_err();
+        assert_eq!(refused.code, Code::BUILD_REFUSED);
+        let mut built = build::Outcome::default();
+        built.ok = true;
+        assert!(of_older_files(Ok(built)).unwrap().given_up);
+        let mut refused = build::Outcome::default();
+        refused.alarms = vec![Finding::new(Code::BUILD_REFUSED, Severity::Error, "no")];
+        assert!(!of_older_files(Ok(refused)).unwrap().given_up);
+    }
+
     /// The project's line may come and go while giong dev runs; it is said
     /// when it does, and not with each save.
     #[test]
@@ -5833,11 +5937,13 @@ mod tests {
         put("");
         let project = Project::at(&dir).unwrap();
         let mut s = Sandbox::of(&args("dev"), &project).unwrap();
+        let look_again = |s: &mut Sandbox| match s.asks_again(&project) {
+            Some(from) => s.decide(&project, from, Project::at(&dir)),
+            None => s.goes_with_warm(),
+        };
         let mut save = |more: &str| {
             put(more);
-            s.look_again(&project)
-                .map(|()| s.news().1)
-                .map_err(|f| f.code)
+            look_again(&mut s).map(|()| s.news().1).map_err(|f| f.code)
         };
         assert_eq!(save(""), Ok("building"));
         assert_eq!(save(ON), Ok("building in the sandbox"));
@@ -5869,7 +5975,7 @@ mod tests {
         // The builds of --warm are not in it.
         let mut warm = Sandbox::of(&args("dev --warm"), &project).unwrap();
         put(ON);
-        let f = warm.look_again(&project).unwrap_err();
+        let f = look_again(&mut warm).unwrap_err();
         assert!(
             f.fix.starts_with("leave out --warm, or build "),
             "{}",

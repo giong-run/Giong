@@ -394,6 +394,12 @@ fn cargo_says(text: &str) -> Option<String> {
         let (_, of) = text.split_once("] ")?;
         return Some(format!("compiling {}", of.trim()));
     }
+    // What rustup does before it starts the cargo of a toolchain that is not
+    // there yet.
+    if let Some(does) = text.strip_prefix("info: ") {
+        let long = ["syncing ", "downloading ", "installing "];
+        return (long.iter().any(|w| does.starts_with(w))).then(|| does.to_string());
+    }
     // What a first build does before it compiles, or waits for.
     let waits = ["Updating ", "Downloading ", "Downloaded ", "Blocking "];
     if waits.iter().any(|w| text.starts_with(w)) && !text.contains(" [") {
@@ -841,7 +847,18 @@ mod tests {
         // Where git may ask for a password, nothing is drawn.
         let git = cargo_says("    Updating git repository `ssh://git@host/a`").unwrap();
         assert!(may_ask(&git) && !may_ask("updating crates.io index") && !may_ask(&says));
-        for nothing_new in ["   Compiling syn v2.0.1", "warning: Building [x", ""] {
+        // rustup, before the first cargo of a toolchain.
+        assert_eq!(
+            cargo_says("info: downloading component 'rustc'").unwrap(),
+            "downloading component 'rustc'"
+        );
+        let nothing_new = [
+            "   Compiling syn v2.0.1",
+            "warning: Building [x",
+            "info: latest update on 2025-08-07",
+            "",
+        ];
+        for nothing_new in nothing_new {
             assert_eq!(cargo_says(nothing_new), None);
         }
         let took = Duration::from_secs(12);

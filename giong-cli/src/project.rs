@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use giong_json::Value;
 
@@ -78,11 +78,21 @@ impl Project {
     }
 
     fn read(dir: &Path, args: &[String]) -> Result<Project, Failure> {
+        let out = Project::asks(dir, args).output().map_err(cargo_missing)?;
+        Project::said(&out)
+    }
+
+    /// The cargo that says what the project around `dir` is.
+    pub fn asks(dir: &Path, args: &[String]) -> Command {
         let mut cmd = cargo();
         cmd.args(["metadata", "--format-version", "1", "--no-deps"])
             .args(args)
             .current_dir(dir);
-        let out = cmd.output().map_err(cargo_missing)?;
+        cmd
+    }
+
+    /// The project, by what the cargo of [`Project::asks`] said.
+    pub fn said(out: &Output) -> Result<Project, Failure> {
         if !out.status.success() {
             let err = crate::build::plain(&String::from_utf8_lossy(&out.stderr));
             // The line of a mistake in the file: ` --> Cargo.toml:4:2`.
