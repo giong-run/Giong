@@ -3461,13 +3461,12 @@ fn a_person_sees_that_it_builds_and_short_backtraces() {
 
     // Whoever read these lines may be gone (`2>&1 | head -1`): the start goes
     // on, and stdout still says where it serves.
-    let mut child = Command::new(GIONG)
+    let mut child = as_from_a_shell(&mut Command::new(GIONG))
         .args(["dev", "--background"])
         .current_dir(dir.path())
         .env("GIONG_HOME", dir.join("home"))
         .env("E2E_PORT", port.to_string())
         .env_remove("LISTEN")
-        .env_remove("CARGO_TARGET_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
