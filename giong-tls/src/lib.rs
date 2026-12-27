@@ -85,6 +85,8 @@
 //! went to the kernel.
 
 #![warn(missing_docs)]
+// `eprintln!` panics when nobody reads stderr any more.
+#![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 mod acme;
 mod certs;
@@ -195,8 +197,9 @@ use std::io;
 use std::mem;
 use std::net::Shutdown;
 use std::ops::Deref;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Once, OnceLock};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -436,11 +439,21 @@ const SEND_AT: usize = 64 * 1024;
 /// took per write.
 const ENCRYPT_AT: usize = 64 * 1024;
 
+/// When no more than this is left after [`ENCRYPT_AT`] bytes, it is encrypted
+/// and sent with them. HTTP/2 writes 64 KiB of DATA and the frames' heads: the
+/// few bytes over used to leave in a record and a send of their own, and on
+/// io_uring that small send waits for the end of the worker's turn, which
+/// keeps every large send after it from going out at once.
+const SHORT_REST: usize = 16 * 1024;
+
 #[cfg(test)]
 thread_local! {
     /// How many bytes one [`TlsStream::flush_now`] may hand to the socket,
     /// for tests of a socket that takes a record in pieces.
     static FLUSH_ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
+
+    /// The sends of records that writes on this thread made.
+    static WIRES_SENT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How many bytes one `flush_now` may hand to the socket: no limit outside
@@ -1112,6 +1125,11 @@ impl TlsConnector {
     /// them, so a fresh machine may lack a root a server uses; set
     /// `SSL_CERT_FILE` or use `TlsConnector::with_webpki_roots` there.
     ///
+    /// After `giong::sandbox::seal` has taken away the right to open files
+    /// they are those the seal read just before, if something in the process
+    /// had loaded them by then or may need them later: a connector from
+    /// here, a giong HTTP client, a pool for a database on another machine.
+    ///
     /// Fails with [`io::ErrorKind::NotFound`] if there are none, as in a
     /// container image built `FROM scratch` or without the `ca-certificates`
     /// package. Install that package, or enable the `webpki-roots` feature and
@@ -1398,10 +1416,6 @@ const SYSTEM_CA_BUNDLES: &[&str] = &[
 /// Where they are kept one per file, when there is no bundle.
 const SYSTEM_CA_DIR: &str = "/etc/ssl/certs";
 
-/// Reads trusted certificates the way OpenSSL finds them: `file` and `dirs`
-/// (the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables) if either is set,
-/// otherwise the first of `bundles` that exists, otherwise the files in
-/// `dir`. Certificates rustls cannot use are skipped.
 /// The certificate authorities installed on this machine, read once, now,
 /// as [`TlsConnector::with_system_roots`] reads them (see there for where
 /// they come from on each system): for another TLS client of this
@@ -1410,27 +1424,82 @@ const SYSTEM_CA_DIR: &str = "/etc/ssl/certs";
 /// Fails as `with_system_roots` does, with [`io::ErrorKind::NotFound`] if
 /// there are none.
 pub fn system_roots() -> io::Result<Vec<CertificateDer<'static>>> {
+    keep_system_roots();
+    let found = read_system_roots().unwrap_or_else(|| match KEPT_ROOTS.get() {
+        Some(Ok(roots)) => Ok(roots.clone()),
+        Some(Err((kind, e))) => {
+            let message = format!("{} when giong::sandbox::seal looked", e.message());
+            let fix = e.fix().to_string();
+            Err((*kind, giong::error::Error::new(e.code(), message, fix)))
+        }
+        None => {
+            let code = Code::NoTrustedRoots;
+            let late = giong::error::Error::new(
+                code,
+                "the machine's CA certificates cannot be read any more: giong::sandbox::seal has \
+                 taken away the right to open files",
+                "make the first HTTP client, database pool or TlsConnector::with_system_roots \
+                 before the seal, which then reads them for all that come later, or give this \
+                 one a TlsConnector made before the seal.",
+            );
+            Err((code.kind(), late))
+        }
+    });
+    found.map_err(|(kind, e)| io::Error::new(kind, e))
+}
+
+/// What [`system_roots`] found just before the process was sealed, or why
+/// nothing.
+static KEPT_ROOTS: OnceLock<Result<Vec<CertificateDer<'static>>, NoRoots>> = OnceLock::new();
+
+/// Why there are no certificate authorities, and the kind of [`io::Error`]
+/// that is.
+type NoRoots = (io::ErrorKind, giong::error::Error);
+
+/// Has `giong::sandbox::seal` read the certificate authorities installed on
+/// this machine before it takes away the right to, for a TLS client that
+/// loads them when it first needs them: [`TlsConnector::with_system_roots`]
+/// and [`system_roots`], which ask for this themselves, then work after the
+/// seal. Costs nothing in a process that is never sealed. For this
+/// workspace's clients; not part of the API.
+#[doc(hidden)]
+pub fn keep_system_roots() {
+    static ASKED: Once = Once::new();
+    ASKED.call_once(|| {
+        giong::sandbox::before_seal(|| {
+            // None when this was asked for too late.
+            if let Some(found) = read_system_roots() {
+                KEPT_ROOTS.get_or_init(|| found);
+            }
+        })
+    });
+}
+
+/// The certificate authorities installed on this machine, by its files now.
+/// `None` when a seal kept a file from being read, so that they may not be all
+/// or the reason for none not the machine's.
+fn read_system_roots() -> Option<Result<Vec<CertificateDer<'static>>, NoRoots>> {
     let file = std::env::var_os("SSL_CERT_FILE");
     let dirs = std::env::var_os("SSL_CERT_DIR");
+    let mut roots = Roots::new();
     #[cfg(any(target_os = "macos", windows))]
     if file.is_none() && dirs.is_none() {
         #[cfg(target_os = "macos")]
-        let system = keychain::trusted_roots();
+        roots.add(keychain::trusted_roots());
         #[cfg(windows)]
-        let system = winstore::trusted_roots();
-        let mut roots = Roots::new();
-        roots.add(system);
+        roots.add(winstore::trusted_roots());
         if !roots.certs.is_empty() {
-            return Ok(roots.certs);
+            return Some(Ok(roots.certs));
         }
     }
-    Ok(read_roots(
+    let read = roots.read(
         file.as_deref(),
         dirs.as_deref(),
         SYSTEM_CA_BUNDLES,
         SYSTEM_CA_DIR,
-    )?
-    .certs)
+    );
+    let sealed = roots.refused && giong::sandbox::cannot_open_files();
+    (!sealed).then(|| read.map(|()| roots.certs))
 }
 
 #[cfg(test)]
@@ -1440,48 +1509,10 @@ fn load_roots(
     bundles: &[&str],
     dir: &str,
 ) -> io::Result<RootCertStore> {
-    Ok(read_roots(file, dirs, bundles, dir)?.store)
-}
-
-fn read_roots(
-    file: Option<&OsStr>,
-    dirs: Option<&OsStr>,
-    bundles: &[&str],
-    dir: &str,
-) -> io::Result<Roots> {
     let mut roots = Roots::new();
-    if file.is_some() || dirs.is_some() {
-        if let Some(file) = file {
-            roots.add_file(Path::new(file)).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    giong::error::Error::new(
-                        Code::BadCertificateData,
-                        format!("cannot read SSL_CERT_FILE {file:?}: {e}"),
-                        "point SSL_CERT_FILE at a readable PEM file of certificates, or unset \
-                         it to use the system's.",
-                    )
-                    .with_source(e),
-                )
-            })?;
-        }
-        for dir in dirs.map(std::env::split_paths).into_iter().flatten() {
-            roots.add_dir(&dir);
-        }
-    } else if let Some(bundle) = bundles.iter().map(Path::new).find(|p| p.is_file()) {
-        roots.add_file(bundle)?;
-    } else {
-        roots.add_dir(Path::new(dir));
-    }
-    if roots.store.is_empty() {
-        return Err(coded(
-            Code::NoTrustedRoots,
-            "no trusted CA certificates found on this machine",
-            "install the ca-certificates package, set SSL_CERT_FILE, or use \
-             TlsConnector::with_webpki_roots (the webpki-roots feature of giong-tls).",
-        ));
-    }
-    Ok(roots)
+    let read = roots.read(file, dirs, bundles, dir);
+    read.map_err(|(kind, e)| io::Error::new(kind, e))?;
+    Ok(roots.store)
 }
 
 struct Roots {
@@ -1491,6 +1522,8 @@ struct Roots {
     /// Files already read. The hashed names in certificate directories are
     /// links to other files there.
     seen: HashSet<PathBuf>,
+    /// The system refused to open a file or a directory.
+    refused: bool,
 }
 
 impl Roots {
@@ -1499,7 +1532,63 @@ impl Roots {
             store: RootCertStore::empty(),
             certs: Vec::new(),
             seen: HashSet::new(),
+            refused: false,
         }
+    }
+
+    /// Reads trusted certificates the way OpenSSL finds them: `file` and
+    /// `dirs` (the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables) if either is
+    /// set, otherwise the first of `bundles` that exists, otherwise the files
+    /// in `dir`. Certificates rustls cannot use are skipped.
+    fn read(
+        &mut self,
+        file: Option<&OsStr>,
+        dirs: Option<&OsStr>,
+        bundles: &[&str],
+        dir: &str,
+    ) -> Result<(), NoRoots> {
+        let unreadable = |what: String, fix: &'static str, e: io::Error| {
+            let message = format!("cannot read {what}: {e}");
+            let error = giong::error::Error::new(Code::BadCertificateData, message, fix);
+            (e.kind(), error.with_source(e))
+        };
+        if file.is_some() || dirs.is_some() {
+            if let Some(file) = file {
+                self.add_file(Path::new(file)).map_err(|e| {
+                    unreadable(
+                        format!("SSL_CERT_FILE {file:?}"),
+                        "point SSL_CERT_FILE at a readable PEM file of certificates, or unset \
+                         it to use the system's.",
+                        e,
+                    )
+                })?;
+            }
+            for dir in dirs.map(std::env::split_paths).into_iter().flatten() {
+                self.add_dir(&dir);
+            }
+        } else if let Some(bundle) = bundles.iter().map(Path::new).find(|p| p.is_file()) {
+            self.add_file(bundle).map_err(|e| {
+                unreadable(
+                    format!("the machine's CA certificates in {bundle:?}"),
+                    "make the file readable for the user the program runs as, or set \
+                     SSL_CERT_FILE to one that is.",
+                    e,
+                )
+            })?;
+        } else {
+            self.add_dir(Path::new(dir));
+        }
+        if self.store.is_empty() {
+            let code = Code::NoTrustedRoots;
+            let none = giong::error::Error::new(
+                code,
+                "no trusted CA certificates found on this machine",
+                "install the ca-certificates package, set SSL_CERT_FILE, or use \
+                 TlsConnector::with_webpki_roots (the webpki-roots feature of giong-tls).",
+            );
+            return Err((code.kind(), none));
+        }
+        Ok(())
     }
 
     /// Keeps the certificates that can serve as trust anchors.
@@ -1516,13 +1605,13 @@ impl Roots {
         if !self.seen.insert(real) {
             return Ok(());
         }
-        let pem = std::fs::read(path)?;
+        let pem = self.opened(std::fs::read(path))?;
         self.add(CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok));
         Ok(())
     }
 
     fn add_dir(&mut self, dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(entries) = self.opened(std::fs::read_dir(dir)) else {
             return;
         };
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
@@ -1531,6 +1620,15 @@ impl Roots {
             // One unreadable file does not spoil the others.
             let _ = self.add_file(path);
         }
+    }
+
+    /// `result` of opening a file or a directory, after taking note of a
+    /// refusal.
+    fn opened<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if matches!(&result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+            self.refused = true;
+        }
+        result
     }
 }
 
@@ -1836,11 +1934,16 @@ impl TlsStream {
     }
 
     /// Wakes the tasks waiting for the send lock, or for their records to
-    /// be sent (see [`flush_tls`](Self::flush_tls)).
+    /// be sent (see [`flush_tls`](Self::flush_tls)). A waker may be one that
+    /// the application wrote, and panic: that costs its own wake-up, not
+    /// those of the others nor the task that sends. What it panicked with may
+    /// panic too, when it is dropped; what that one carries is leaked.
     fn wake_waiters(&self) {
         let waiters = mem::take(&mut *self.waiters.borrow_mut());
         for waker in waiters {
-            waker.wake();
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+                mem::forget(panic::catch_unwind(AssertUnwindSafe(|| drop(payload))));
+            }
         }
     }
 
@@ -2018,6 +2121,8 @@ impl TlsStream {
     #[allow(clippy::manual_async_fn)]
     fn send_wire<'a>(&'a self, wire: &'a mut Vec<u8>) -> impl Future<Output = io::Result<()>> + 'a {
         async move {
+            #[cfg(test)]
+            WIRES_SENT.set(WIRES_SENT.get() + 1);
             let (res, mut sent) = self.tcp.write_all(mem::take(wire)).await;
             sent.clear();
             *wire = sent;
@@ -2049,7 +2154,15 @@ impl TlsStream {
         async move {
             let mut sent = 0;
             while sent < data.len() {
-                let piece = &data[sent..data.len().min(sent + ENCRYPT_AT)];
+                let left = data.len() - sent;
+                // A short rest goes with the records before it, not into a
+                // send of its own (see `SHORT_REST`).
+                let take = if left <= ENCRYPT_AT + SHORT_REST {
+                    left
+                } else {
+                    ENCRYPT_AT
+                };
+                let piece = &data[sent..sent + take];
                 let (carried, refused) = {
                     let mut conn = self.conn();
                     conn.write_tls(wire);
@@ -2796,10 +2909,20 @@ mod tests {
         let roots = load_roots(None, None, &bundles, "/nonexistent").unwrap();
         assert_eq!(roots.len(), 2);
         // system_roots hands out the same certificates, as read.
-        let read = read_roots(None, None, &bundles, "/nonexistent").unwrap();
+        let mut read = Roots::new();
+        read.read(None, None, &bundles, "/nonexistent").unwrap();
         assert_eq!(read.certs.len(), 2);
         assert_eq!(read.certs[0], pem_certs(one.as_bytes()).unwrap()[0]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_bundle_that_cannot_be_read_is_named() {
+        // Nothing is mapped where this file begins.
+        let err = load_roots(None, None, &["/proc/self/mem"], "").unwrap_err();
+        assert_eq!(giong::error::code(&err), Some(Code::BadCertificateData));
+        assert!(err.to_string().contains("/proc/self/mem"), "{err}");
     }
 
     #[test]
@@ -2829,6 +2952,7 @@ mod tests {
 
         let err = load_roots(Some(os(&dir.join("gone.pem"))), None, &bundles, "").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(giong::error::code(&err), Some(Code::BadCertificateData));
         assert!(err.to_string().contains("SSL_CERT_FILE"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2939,6 +3063,61 @@ mod tests {
             }
             assert_eq!(got, b"after the tickets");
             assert!(tls.received_close_notify());
+            server.await.unwrap();
+        });
+    }
+
+    /// What HTTP/2 writes for a large answer, 64 KiB of DATA in four frames,
+    /// was two sends: the second, of the 36 bytes of the frames' heads, cost
+    /// as much as the first.
+    #[test]
+    fn the_short_rest_of_a_write_goes_out_with_what_comes_before_it() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = key.cert.pem();
+        let acceptor = TlsAcceptor::with_certificates(
+            &Certificates::from_pem(cert.as_bytes(), key.key_pair.serialize_pem().as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        let connector = TlsConnector::with_root_pem(cert.as_bytes()).unwrap();
+        const SIZES: [(usize, usize); 6] = [
+            (1, 1),
+            (ENCRYPT_AT, 1),
+            (ENCRYPT_AT + 36, 1),
+            (ENCRYPT_AT + SHORT_REST, 1),
+            (ENCRYPT_AT + SHORT_REST + 1, 2),
+            (3 * ENCRYPT_AT + 36, 3),
+        ];
+        giong::block_on(async move {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = giong::spawn(async move {
+                let tcp = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                // The session tickets leave with the first write.
+                tls.write_all(vec![0]).await.0.unwrap();
+                for (byte, (len, sends)) in (1..).zip(SIZES) {
+                    let before = WIRES_SENT.get();
+                    tls.write_all(vec![byte; len]).await.0.unwrap();
+                    assert_eq!(WIRES_SENT.get() - before, sends, "{len} bytes");
+                }
+                tls.shutdown().await.unwrap();
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector.connect("localhost", tcp).await.unwrap();
+            let mut got = Vec::new();
+            loop {
+                let data = tls.recv().await.unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                got.extend_from_slice(&data);
+            }
+            let mut want = vec![0];
+            for (byte, (len, _)) in (1..).zip(SIZES) {
+                want.resize(want.len() + len, byte);
+            }
+            assert!(got == want, "{} bytes of {}", got.len(), want.len());
             server.await.unwrap();
         });
     }

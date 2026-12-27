@@ -359,7 +359,8 @@ impl Book {
     /// and numbers may repeat after the next start.
     fn save_or_say(&self, next_id: u64) {
         if let Err(e) = self.save(next_id) {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "{{\"giong_gateway\":\"receipts\",\"error\":\"cannot write {}: {}\"}}",
                 self.numbers.display(),
                 e.to_string().replace('"', "'")
@@ -604,7 +605,8 @@ async fn seal_every_second(sealer: Sealer) {
             let written = (&worker.log_file).write_all(line.as_bytes());
             if let Err(e) = written {
                 // Served from memory still; the log misses this batch.
-                eprintln!(
+                let _ = writeln!(
+std::io::stderr(),
                     "{{\"giong_gateway\":\"receipts\",\"batch\":{number},\"error\":\"cannot write to {}: {}\"}}",
                     worker.log.display(),
                     e.to_string().replace('"', "'")
@@ -614,7 +616,8 @@ async fn seal_every_second(sealer: Sealer) {
         })
         .await;
         let Ok(Some(batch)) = sealed else {
-            eprintln!(
+            let _ = writeln!(
+std::io::stderr(),
                 "{{\"giong_gateway\":\"receipts\",\"batch\":{number},\"error\":\"the batch could not be signed (no random bytes)\"}}"
             );
             continue;

@@ -200,6 +200,7 @@ const TAKEN: &[&str] = &[
     "giong-mysql",
     "giong-redis",
     "giong-mcp",
+    "giong-mcp-server",
     "giong-grpc",
     "giong-proto",
     "giong-grpc-build",
@@ -889,6 +890,12 @@ mod tests {
             assert_eq!(f.code, Code::BAD_NAME);
             assert!(f.what.contains(says), "{bad:?}: {}", f.what);
             assert!(!f.fix.is_empty());
+        }
+        for released in crate::versions::CRATES {
+            assert!(
+                TAKEN.contains(released),
+                "{released} is released: add it to TAKEN"
+            );
         }
         check_name("com0").unwrap();
         check_name("console").unwrap();

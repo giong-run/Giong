@@ -136,7 +136,7 @@ impl Drop for Inner {
             st.reaper_waker.take()
         };
         if let Some(w) = reaper {
-            w.wake();
+            crate::wake(w);
         }
     }
 }
@@ -519,6 +519,7 @@ impl Pool {
             max_size > 0,
             "a pool needs room for at least one connection"
         );
+        config.keep_system_roots();
         let state: Rc<RefCell<State>> = Rc::new(RefCell::default());
         let observed = Rc::new(Observed {
             name: config.describe(),
@@ -804,7 +805,7 @@ impl Pool {
         let idle_timeout = self.inner.idle_timeout;
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
-        giong::spawn(reap(state, idle_timeout, period));
+        giong::budget::outside(|| giong::spawn(reap(state, idle_timeout, period)));
     }
 
     /// The least busy shared connection, or a new one if every open one is
@@ -885,7 +886,7 @@ impl Pool {
             (st.statements.call(), std::mem::take(&mut st.waiters))
         };
         for w in statements.into_iter().chain(tasks) {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -947,7 +948,10 @@ impl Pool {
                 Decision::Ready(c) => return Ok(Ok(c)),
                 Decision::Connect => {
                     let _connecting = Connecting(self);
-                    let result = Client::connect(&self.inner.config).await;
+                    // Outside the budget of the task that needs it first: every
+                    // task of the worker shares the connection.
+                    let connect = Client::connect(&self.inner.config);
+                    let result = giong::budget::run_outside(connect).await;
                     let mut st = self.inner.state.borrow_mut();
                     return match result {
                         Ok(client) => {
@@ -1059,7 +1063,7 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             }
         };
         for w in waiters {
-            w.wake();
+            crate::wake(w);
         }
     }
 }

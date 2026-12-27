@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use super::shim::{const_unless_loom, lock, AtomicUsize, Mutex, MutexGuard, Ordering};
 use super::wait::{self, List, Waiter, WakeList};
+use crate::executor::KeptWaker;
 use crate::observe::waits;
 
 // The state word: the number of free permits, shifted left by two, and two
@@ -389,6 +390,9 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
                 Err(TryAcquireError::NoPermits) => {}
             }
         }
+        // Cloned before `QUEUED` is set: the clone may panic, and nobody
+        // would be in the list then.
+        let waker = KeptWaker::new(cx.waker());
         let mut list = lock(&sem.waiters);
         let need = this.need << SHIFT;
         let mut state = sem.state.load(Ordering::Acquire);
@@ -415,7 +419,7 @@ impl<const TRIED: bool> Future for Acquire<'_, TRIED> {
         unsafe {
             let links = this.node.links();
             links.tag = this.need;
-            links.waker = Some(cx.waker().clone());
+            links.waker = Some(waker.into_inner());
             list.push_back(this.node_ptr());
         }
         this.queued = true;

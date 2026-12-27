@@ -880,7 +880,8 @@ pub(crate) fn left_until(until: u64) -> Option<Duration> {
 
 /// Tells whoever reads this process's standard error.
 fn say(what: fmt::Arguments<'_>) {
-    eprintln!("giong-durable: {what}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "giong-durable: {what}");
     #[cfg(test)]
     SAID.with_borrow_mut(|said| said.push(what.to_string()));
 }
@@ -1803,7 +1804,9 @@ impl Future for Execution<'_> {
                     .copied()
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
                 let message = message.unwrap_or("no message");
-                Poll::Ready(Err(Error::panicked(&live.key, message)))
+                let error = Error::panicked(&live.key, message);
+                crate::drop_quietly(panic);
+                Poll::Ready(Err(error))
             }
         }
     }
@@ -1813,8 +1816,7 @@ impl Drop for Execution<'_> {
     /// The code's own destructors run here, and a panic of theirs must not
     /// end the engine's task that drops it.
     fn drop(&mut self) {
-        let code = self.code.take();
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(code)));
+        crate::drop_quietly(self.code.take());
     }
 }
 

@@ -46,7 +46,12 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 pub use super::mpsc::{SendError, TryRecvError, TrySendError};
+use crate::executor::store_waker;
 
+/// Wakes the other end from a send or a receive. A panic of an application's
+/// own waker comes out of the call: caught, as by [`crate::executor::wake`],
+/// it would cost a send up to a tenth more instructions. What a drop calls is
+/// caught, since the drop may be part of a panic already.
 #[inline]
 fn wake(waker: Option<Waker>) {
     if let Some(waker) = waker {
@@ -54,13 +59,10 @@ fn wake(waker: Option<Waker>) {
     }
 }
 
-/// Registers `cx`'s waker in `slot`, cloning it only when it changed.
-/// Returns the one it replaces, to be dropped after the borrow.
-#[inline]
-fn register(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
-    match slot {
-        Some(w) if w.will_wake(waker) => None,
-        _ => slot.replace(waker.clone()),
+/// [`wake`] from a drop.
+fn wake_in_drop(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        crate::executor::wake(waker);
     }
 }
 
@@ -154,7 +156,7 @@ impl<T> Drop for UnboundedSender<T> {
         self.shared.senders.set(senders);
         if senders == 0 {
             let waker = self.shared.state().rx_waker.take();
-            wake(waker);
+            wake_in_drop(waker);
         }
     }
 }
@@ -179,11 +181,12 @@ impl<T> UnboundedReceiver<T> {
                 if self.shared.senders.get() == 0 {
                     return Poll::Ready(None);
                 }
-                _old = register(&mut state.rx_waker, cx.waker());
+                _old = store_waker(&mut state.rx_waker, cx.waker());
                 return Poll::Pending;
             }
-            if !crate::driver::spend_or_yield(cx) {
-                return Poll::Pending;
+            if !crate::driver::spend_budget() {
+                drop(state);
+                return crate::driver::yield_to_others(cx);
             }
             Poll::Ready(state.queue.pop_front())
         })
@@ -450,7 +453,7 @@ impl<T> Drop for InLine<'_, T> {
         };
         // The waker the place held, if any, is dropped after the borrow.
         drop(place);
-        wake(waker);
+        wake_in_drop(waker);
     }
 }
 
@@ -482,8 +485,9 @@ impl<T> Sender<T> {
                 None => {
                     // First poll: go ahead only if nobody is waiting already.
                     if state.waiting == 0 && state.room() {
-                        if !crate::driver::spend_or_yield(cx) {
-                            return Poll::Pending;
+                        if !crate::driver::spend_budget() {
+                            drop(state);
+                            return crate::driver::yield_to_others(cx);
                         }
                         state
                             .queue
@@ -564,7 +568,7 @@ impl<T> Drop for Sender<T> {
         self.shared.senders.set(senders);
         if senders == 0 {
             let waker = self.shared.state().rx_waker.take();
-            wake(waker);
+            wake_in_drop(waker);
         }
     }
 }
@@ -586,8 +590,9 @@ impl<T> Receiver<T> {
             let _old;
             let mut state = self.shared.state();
             if !state.queue.is_empty() {
-                if !crate::driver::spend_or_yield(cx) {
-                    return Poll::Pending;
+                if !crate::driver::spend_budget() {
+                    drop(state);
+                    return crate::driver::yield_to_others(cx);
                 }
                 let value = state.queue.pop_front();
                 granted = state.grant();
@@ -596,7 +601,7 @@ impl<T> Receiver<T> {
             if self.shared.senders.get() == 0 {
                 return Poll::Ready(None);
             }
-            _old = register(&mut state.rx_waker, cx.waker());
+            _old = store_waker(&mut state.rx_waker, cx.waker());
             Poll::Pending
         })
         .await;
@@ -651,14 +656,15 @@ impl<T> Drop for Receiver<T> {
             )
         };
         // After the borrow: destructors may use this channel, and the waiting
-        // senders find it closed and get their values back.
-        drop(rx_waker);
-        drop(leftover);
+        // senders find it closed and get their values back. They are woken
+        // first: a destructor may panic.
         for (_, place) in places {
             if let Place::Waiting(waker) = place {
-                waker.wake();
+                crate::executor::wake(waker);
             }
         }
+        drop(rx_waker);
+        drop(leftover);
     }
 }
 

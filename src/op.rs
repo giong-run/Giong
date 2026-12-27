@@ -1,7 +1,7 @@
 //! A single-shot I/O operation as a future, on either driver.
 
 use std::any::Any;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
@@ -245,7 +245,9 @@ impl<T: 'static> Drop for Op<T> {
                         // before the worker next sleeps.
                         let graveyard = driver.take_graveyard();
                         drop(driver);
-                        drop(graveyard);
+                        graveyard
+                            .into_iter()
+                            .for_each(crate::executor::drop_quietly);
                     }
                 }
                 // Dropped by code the driver runs (a waker's `wake` or
@@ -262,6 +264,24 @@ impl<T: 'static> Drop for Op<T> {
             mem::forget(data);
         }
     }
+}
+
+/// Closes the descriptor that `owner` closes when it is dropped, with `io`,
+/// and returns the result. `owner` keeps it until the driver has the
+/// operation: one that waits for an I/O slot of a budget may be given up, and
+/// one that starts clones the waker, which may panic.
+pub(crate) async fn close<T>(io: Io, owner: T) -> i32 {
+    let mut owner = Some(owner);
+    // SAFETY: a close has no pointers.
+    let mut op = unsafe { Op::new(io, ()) };
+    poll_fn(|cx| {
+        let polled = Pin::new(&mut op).poll(cx);
+        if polled.is_ready() || op.key.is_some() {
+            mem::forget(owner.take());
+        }
+        polled.map(|(res, _, ())| res)
+    })
+    .await
 }
 
 /// How [`start_charged`] went.
@@ -288,13 +308,21 @@ fn start_charged(
     if !budget::take_io(budget, waker) {
         return Charged::Waiting;
     }
-    match driver.start(io, waker) {
-        Start::Done(res, flags) => {
-            budget::give_io(budget);
-            Charged::Done(res, flags)
+    // Given back unless the operation takes it over: also when the start
+    // unwinds, as it does when it wakes a waker of the application's (the
+    // task's share of this turn is used up) and that panics.
+    struct Slot(*const budget::Inner);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            budget::give_io(self.0);
         }
+    }
+    let slot = Slot(budget);
+    match driver.start(io, waker) {
+        Start::Done(res, flags) => Charged::Done(res, flags),
         Start::Submitted(key) => {
             let key = op_key(key);
+            mem::forget(slot);
             budget::hold_io(w, key, budget);
             Charged::Submitted(key | CHARGED)
         }

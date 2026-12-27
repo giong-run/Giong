@@ -2299,3 +2299,34 @@ fn a_dead_first_address_does_not_hide_the_next_one_with_a_ticket() {
         assert!(conn.is_open());
     });
 }
+
+/// As over HTTP/2: the endpoint and the connection serve every task, so the
+/// budget of the request that needed them first pays for none of them, and
+/// holds up nobody when it is used up.
+#[test]
+fn a_connection_is_outside_the_budget_of_the_request_that_opened_it() {
+    use giong::budget::{Budget, Limits};
+    run(|| async {
+        let (url, client) = served();
+        let tenant = Budget::new("tenant", Limits::new().tasks(1).io(1));
+        let (opens, to) = (client.clone(), format!("{url}/"));
+        let first = tenant.spawn(async move { opens.get(&to).send().await });
+        giong::time::timeout(Duration::from_secs(20), first.await)
+            .await
+            .expect("reading holds the only I/O slot, and writing waits for it")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.stats().tasks.used, 0, "{:?}", tenant.stats());
+
+        // The tenant's only I/O slot goes to a write that nobody reads.
+        let (stream, _unread) = giong::net::UnixStream::pair().unwrap();
+        let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+        let stuck = stuck.await;
+        while tenant.stats().io.used == 0 {
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        let response = client.get(&format!("{url}/slow")).send().await.unwrap();
+        assert_eq!(response.text().unwrap(), "slow");
+        stuck.abort();
+    });
+}

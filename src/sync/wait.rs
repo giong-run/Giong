@@ -20,6 +20,7 @@ use std::ptr::NonNull;
 use std::task::Waker;
 
 use super::shim::{AtomicUsize, Cell, Ordering};
+use crate::executor::store_waker;
 
 /// The node is waiting, or not yet queued.
 pub(crate) const WAITING: usize = 0;
@@ -119,10 +120,7 @@ impl Waiter {
     pub(crate) unsafe fn set_waker(&self, waker: &Waker) -> Option<Waker> {
         // SAFETY: the caller's promise.
         let links = unsafe { self.links() };
-        match &links.waker {
-            Some(w) if w.will_wake(waker) => None,
-            _ => links.waker.replace(waker.clone()),
-        }
+        store_waker(&mut links.waker, waker)
     }
 }
 
@@ -259,7 +257,7 @@ impl WakeList {
     pub(crate) fn wake_all(&mut self) {
         for slot in &mut self.wakers[..self.len] {
             if let Some(waker) = slot.take() {
-                waker.wake();
+                crate::executor::wake(waker);
             }
         }
         self.len = 0;

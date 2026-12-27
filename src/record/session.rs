@@ -232,10 +232,10 @@ impl Recorder {
             if let Err(e) = result {
                 // Recording is a diagnostic: its failure must not take the
                 // service down. Said once, with its code.
-                eprintln!(
+                crate::error::say(format_args!(
                     "{}",
                     record_failed(format_args!("cannot write {}", self.path.display()), &e)
-                );
+                ));
             }
         }
     }

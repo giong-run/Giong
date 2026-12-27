@@ -377,7 +377,7 @@ fn listen_for_stop(fd: RawFd) {
                 STOPPING.store(true, Ordering::Release);
                 let waiting = WAITING.lock().map(|mut w| std::mem::take(&mut *w));
                 for w in waiting.into_iter().flatten() {
-                    w.wake();
+                    crate::executor::wake(w);
                 }
             } else if n == 0
                 || (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted)

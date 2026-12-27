@@ -290,8 +290,8 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   of a model is set aside for a refused key, its requests get `GIONG-E4419` at once and
   not `GIONG-E4402`. A key file is read
   again after a refusal, so a key written anew into the same file is used without a
-  restart. A local engine's `401` goes to the client as before. Not with `seal`: a
-  sealed gateway reads no root certificates and no host names (`GIONG-E4400`).
+  restart. A local engine's `401` goes to the client as before. Not with `seal`,
+  which takes engines by their address over `http://` only (`GIONG-E4400`).
 - **Marks for the provider's prompt cache** (off by default). `Backend::cache_hints(true)`
   (`"cache_hints": true`), for `Engine::Anthropic` and `Engine::OpenAi` only, is the one
   case where the gateway changes a request's body beyond its `model`. A Messages request
@@ -366,13 +366,15 @@ real engine's load (seconds to minutes) dwarfs both; the numbers say what the fr
   are started by a small launch helper, the gateway's own program started again before
   the seal: it takes orders only on the socket its parent made for it, and starts and
   stops only the engines of the configuration, with their own command, arguments and
-  environment. A gateway program that gets rights from its file (`setcap`, a
-  set-user-ID bit) gets no helper, and fails with `GIONG-E4418` when it is built. Linux only; engine URLs then give their host as an address over `http://`
-  (a sealed process reads no `/etc/hosts` and no root certificates). The limit: a sealed
-  gateway can still open connections, as it must to reach its engines, so the seal does
-  not keep what a compromised gateway already holds from leaving over the network. The `giong-gateway` command builds
-  its runtime with a sandbox when the file says `"seal": true`; serving fails with
-  `GIONG-E4418` when the process cannot be sealed.
+  environment. A gateway program that gets rights from its file (`setcap`, a set-user-ID
+  bit) gets no helper, and fails with `GIONG-E4418` when it is built. Linux only; engine
+  URLs then give their host as an address over `http://` (`GIONG-E4400` otherwise: this
+  seal does not count on host names or certificate authorities, whose files it closes).
+  The limit: a sealed gateway can still open connections, as it must to reach its
+  engines, so the seal does not keep what a compromised gateway already holds from
+  leaving over the network. The `giong-gateway` command builds its runtime with a
+  sandbox when the file says `"seal": true`; serving fails with `GIONG-E4418` when the
+  process cannot be sealed.
 
 ## Jobs in bulk
 

@@ -15,11 +15,11 @@
 //! more than about one of its jobs per thread. Other pools are plain FIFOs.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::executor::quietly;
 use crate::runtime::lock;
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -352,7 +352,7 @@ impl Pool {
                 // is gone, a panic payload) or of a waker it wakes. A thread
                 // unwound by one would stay counted as busy here, and once
                 // `max_threads` had, no job would ever run again.
-                let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                quietly(job);
                 state = lock(&self.state);
                 if let Some(start) = start {
                     state.jobs.charge(class, start.elapsed());

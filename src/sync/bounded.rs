@@ -10,6 +10,7 @@ use std::task::{Poll, Waker};
 
 use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
 use super::shim::{Mutex, MutexGuard};
+use crate::executor::quietly;
 use crate::observe::waits;
 
 struct State<T> {
@@ -114,7 +115,7 @@ fn wake_all(wakers: Vec<Waker>) {
 
 fn wake_each(wakers: Vec<Waker>) {
     for waker in wakers {
-        waker.wake();
+        crate::executor::wake(waker);
     }
 }
 
@@ -309,8 +310,9 @@ impl<T> Sender<T> {
                 // against the task's budget, so that a sender whose receiver
                 // on another thread keeps up still yields. A sender that
                 // waited for its slot has yielded already.
-                if waiting.id.is_none() && !crate::driver::spend_or_yield(cx) {
-                    return Poll::Pending;
+                if waiting.id.is_none() && !crate::driver::spend_budget() {
+                    drop(state);
+                    return crate::driver::yield_to_others(cx);
                 }
                 waiting.id = None;
                 state
@@ -336,15 +338,17 @@ impl<T> Sender<T> {
                     }
                 }
                 None => {
+                    // Counted after the clone, which may panic.
+                    let place = Place::Waiting(cx.waker().clone());
+                    state.places.insert(id, place);
                     state.waiting += 1;
-                    state.places.insert(id, Place::Waiting(cx.waker().clone()));
                 }
             }
             Poll::Pending
         })
         .await?;
         if let Some(waker) = waker {
-            waker.wake();
+            crate::executor::wake(waker);
         }
         Ok(())
     }
@@ -364,7 +368,7 @@ impl<T> Sender<T> {
             take_waker(&mut state.rx_waker, &self.shared.armed)
         };
         if let Some(waker) = waker {
-            waker.wake();
+            crate::executor::wake(waker);
         }
         Ok(())
     }
@@ -401,7 +405,7 @@ impl<T> Drop for Sender<T> {
             }
         };
         if let Some(waker) = waker {
-            waker.wake();
+            crate::executor::wake(waker);
         }
     }
 }
@@ -434,20 +438,26 @@ impl<T> Receiver<T> {
             if !state.queue.is_empty() {
                 // A value that is ready at once counts against the task's
                 // budget, as in the unbounded channel.
-                if !crate::driver::spend_or_yield(cx) {
-                    return Poll::Pending;
+                if !crate::driver::spend_budget() {
+                    drop(state);
+                    return crate::driver::yield_to_others(cx);
                 }
                 let value = state.queue.pop_front();
                 state.grant(&mut wake, self.shared.address());
                 // The last value: store the waker already, so that the next
-                // receive can wait without the lock.
+                // receive can wait without the lock. Its clone may panic,
+                // which is no reason to lose the value and the wake-ups: the
+                // next receive that has to wait stores it then.
                 if state.queue.is_empty() && state.senders > 0 {
-                    _old = arm(
-                        &mut state.rx_waker,
-                        &self.shared.armed,
-                        &mut self.stored,
-                        cx.waker(),
-                    );
+                    _old = quietly(|| {
+                        arm(
+                            &mut state.rx_waker,
+                            &self.shared.armed,
+                            &mut self.stored,
+                            cx.waker(),
+                        )
+                    })
+                    .flatten();
                 }
                 return Poll::Ready(value);
             }
@@ -526,9 +536,10 @@ impl<T> Drop for Receiver<T> {
         };
         // Outside the lock: destructors may send on this channel, and the
         // waiting senders find the channel closed and get their values back.
+        // They are woken first: a destructor may panic.
+        wake_all(wake);
         drop(rx_waker);
         drop(leftover);
-        wake_all(wake);
     }
 }
 

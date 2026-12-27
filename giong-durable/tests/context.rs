@@ -81,6 +81,52 @@ fn a_caller_in_a_full_budget_holds_up_no_other_and_pays_for_none() {
     });
 }
 
+/// A journal that was opened before the runtime has its commits made by a task
+/// that whoever writes first starts. A message is written in the task of
+/// whoever sends it.
+#[test]
+fn a_sender_in_a_full_budget_holds_up_nobody_elses_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = FileJournal::open(dir.path().join("j")).unwrap();
+    giong::block_on(async {
+        let d = Durable::builder(journal)
+            .workflow("w", async |run: &mut Run<_>, (): ()| {
+                Ok(run.recv::<u32>("topic", Duration::from_secs(60)).await?)
+            })
+            .open()
+            .await
+            .unwrap();
+        // One I/O operation at once, taken by a read that nobody answers.
+        let tenant = Budget::new("tenant", Limits::new().io(1));
+        let (stream, _peer) = pair().await;
+        let read = tenant
+            .spawn(async move { stream.read(vec![0u8; 16]).await.0.map(|_| ()) })
+            .await;
+        for id in 1..=2 {
+            d.start("w", id, &()).await.unwrap();
+        }
+        // Both wait for their message, and nothing is left to write.
+        giong::time::sleep(Duration::from_millis(100)).await;
+        let send = |id: u32| {
+            let d = d.clone();
+            async move { d.send("w", id, "topic", &(10 * id)).await.unwrap() }
+        };
+        let theirs = tenant.spawn(send(1)).await;
+        giong::time::timeout(Duration::from_secs(30), async {
+            giong::spawn(send(2)).await.unwrap();
+            let got = d.call::<_, Option<u32>>("w", 2, &()).await.unwrap();
+            assert_eq!(got, Some(20));
+            theirs.await.unwrap();
+            let got = d.call::<_, Option<u32>>("w", 1, &()).await.unwrap();
+            assert_eq!(got, Some(10));
+        })
+        .await
+        .expect("the journal waits for the tenant's I/O slot");
+        assert_eq!(tenant.stats().io.waited, 0, "I/O of the journal");
+        read.abort();
+    });
+}
+
 /// Runs `work` in a task that may only read an empty directory.
 #[cfg(unix)]
 async fn narrowly<T: 'static>(work: impl std::future::Future<Output = T> + 'static) -> T {

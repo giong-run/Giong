@@ -70,6 +70,15 @@ pub struct Otlp {
     config: Arc<Config>,
 }
 
+/// Has `giong::sandbox::seal` read the machine's certificate authorities, as
+/// for any HTTP client there before it: each worker makes its own for an
+/// `https` collector with the first span, when files may be closed to it.
+fn keep_system_roots(endpoint: &str) {
+    if endpoint.starts_with("https:") {
+        drop(giong_http::client::Client::new());
+    }
+}
+
 impl Otlp {
     /// Sends spans to `endpoint`, as the service `service_name`.
     /// `endpoint` is the collector's base URL, such as
@@ -88,14 +97,16 @@ impl Otlp {
                 "give the name the service has in your traces, such as \"users\".",
             );
         }
+        let endpoint = traces_url(endpoint, true).unwrap_or_else(|| {
+            super::invalid_config(
+                format!("Otlp::new: {endpoint:?} is not an http or https URL"),
+                "give the collector's address, such as \"http://localhost:4318\".",
+            )
+        });
+        keep_system_roots(&endpoint);
         Self {
             config: Arc::new(Config {
-                endpoint: traces_url(endpoint, true).unwrap_or_else(|| {
-                    super::invalid_config(
-                        format!("Otlp::new: {endpoint:?} is not an http or https URL"),
-                        "give the collector's address, such as \"http://localhost:4318\".",
-                    )
-                }),
+                endpoint,
                 headers: Vec::new(),
                 service_name: service_name.into(),
                 resource: Vec::new(),
@@ -230,6 +241,7 @@ impl Otlp {
             .unwrap_or_else(|| number("OTEL_EXPORTER_OTLP_TIMEOUT", 10_000));
         let max_queue = number("OTEL_BSP_MAX_QUEUE_SIZE", 2048) as usize;
         let batch = (number("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512) as usize).min(max_queue);
+        keep_system_roots(&endpoint);
         Some(Self {
             config: Arc::new(Config {
                 endpoint,

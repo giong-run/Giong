@@ -34,6 +34,7 @@ pub const CRATES: &[&str] = &[
     "giong-http",
     "giong-json",
     "giong-mcp",
+    "giong-mcp-server",
     "giong-mysql",
     "giong-postgres",
     "giong-proto",

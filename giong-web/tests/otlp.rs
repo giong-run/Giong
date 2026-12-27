@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use giong::budget::{Budget, Limits};
 use giong::metrics::Registry;
 use giong::net::TcpListener;
 use giong_proto::wire::{Reader, WireType};
@@ -312,5 +313,18 @@ fn a_collector_that_is_down_costs_requests_nothing() {
             "{text}"
         );
         assert!(text.contains("giong_otlp_spans_exported_total 0"), "{text}");
+    });
+}
+
+/// The exporter sends the spans of every request: it is not charged to the
+/// budget of the one whose span came first.
+#[test]
+fn the_exporter_is_outside_the_budget_of_the_first_request() {
+    giong::block_on(async {
+        let app = app(Otlp::new("http://127.0.0.1:1", "svc"));
+        let tenant = Budget::new("tenant", Limits::new());
+        let response = tenant.enter(get(&app, "/users/1", &[])).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(tenant.stats().tasks.peak, 0, "{:?}", tenant.stats());
     });
 }

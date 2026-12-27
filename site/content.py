@@ -160,6 +160,18 @@ CRATES = {
                "guard's reports and the memory limit's stage in `overview`",
                "Loopback or a Unix socket only; `Host` and `Origin` checked; a token required on TCP"],
         fact="about 9 instructions per task poll"),
+    "giong-mcp-server": dict(
+        layer="tooling", what="write MCP servers for AI agents",
+        short="Write MCP servers: a tool is an `async fn`, its JSON Schema comes from serde, over HTTP and stdio.",
+        lede="A library for MCP servers of your own: a tool that an AI agent calls is one `async fn`, and "
+             "so is a prompt or a resource. No macros, and no session to keep.",
+        items=["The JSON Schema of the arguments is asked of the type's own `Deserialize`",
+               "Arguments read strictly, with a hint for the model when a name is misspelt",
+               "`call.ask(...)?` puts a question to the user in the middle of a call; what the client holds "
+               "meanwhile is signed",
+               "MCP 2026-07-28 and the three versions before it, on one address",
+               "Coded errors `GIONG-E4500` to `GIONG-E4505`"],
+        fact="6.1 times the calls a second of rmcp 3.17.0 for a tool that only adds two numbers, on 2 CPUs"),
     "giong-cli": dict(
         layer="tooling", what="the giong command", binary=True,
         short="The `giong` command: start, run, check, test and ship a service; text for people, JSON for agents.",

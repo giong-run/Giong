@@ -19,3 +19,8 @@ giong-http = { path = "../giong-http", features = ["tls", "client"] }
 giong-tls = { path = "../giong-tls" }
 rcgen = "0.13"
 giong-postgres = { path = "../giong-postgres" }
+
+[lints.rust]
+# scripts/check.sh sets these, and giong's own tests, which this crate
+# includes, ask for them.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(giong_tsan)', 'cfg(giong_asan)'] }
