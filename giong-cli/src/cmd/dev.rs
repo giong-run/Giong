@@ -66,7 +66,7 @@ use super::echo::Echo;
 use super::own::{self, Own};
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
-use crate::build;
+use crate::build::{self, Terminal};
 use crate::code::Code;
 use crate::dotenv;
 use crate::keys::Keys;
@@ -1896,6 +1896,13 @@ impl Dev {
         }
     }
 
+    /// Reads no key while `on` ([`Keys::pause`]).
+    fn keys_pause(&self, on: bool) {
+        if let Some(keys) = &self.keys {
+            keys.pause(on);
+        }
+    }
+
     /// Whether the key `q` was typed.
     fn quits(&self) -> bool {
         self.keys.as_ref().is_some_and(Keys::quit)
@@ -2134,7 +2141,16 @@ impl Dev {
             .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
-        self.fill_from_store();
+        let terminal = match (self.background || !has_terminal(), may) {
+            (true, _) => Terminal::None,
+            (false, true) => Terminal::Written,
+            // A build of the dependencies may have to fetch them, and cargo
+            // then asks for a password at the terminal, where nothing else may
+            // read.
+            (false, false) => Terminal::Asks,
+        };
+        self.keys_pause(!may);
+        self.fill_from_store(terminal);
         self.say("build", "building".into(), json!({}));
         let mut cargo_args = vec![
             "--package".to_string(),
@@ -2176,10 +2192,6 @@ impl Dev {
         let progress = Progress::start(&self.screen);
         let said = progress.as_ref().map(Progress::listener);
         let keys = self.keys.as_ref();
-        // A build of the dependencies may have to fetch them, and cargo then
-        // asks for a password at the terminal, where nothing else may read.
-        let asks = !may && !self.background && has_terminal();
-        keys.filter(|_| !may).inspect(|k| k.pause(true));
         // `giong dev stop` ends any build, a save only one of the project's own
         // code. So does the key `q`: no key is read during the others.
         let stop = state::dir(root).join(STOP_FILE);
@@ -2200,9 +2212,16 @@ impl Dev {
             }
             (may && saved) || keys.is_some_and(Keys::quit) || state::asked(&stop)
         };
-        let mut ran =
-            build::run_for_service(root, "build", &cargo_args, env, said, asks, &mut give_up);
-        keys.filter(|_| !may).inspect(|k| k.pause(false));
+        let mut ran = build::run_for_service(
+            root,
+            "build",
+            &cargo_args,
+            env,
+            said,
+            terminal,
+            &mut give_up,
+        );
+        self.keys_pause(false);
         // The last writes of its scripts too, before what the files held is
         // forgotten ([`Watcher::build_over`]).
         let saved = watcher.is_some_and(|w| w.saved_since(true));
@@ -3509,7 +3528,7 @@ impl Dev {
     /// takes the dependency builds another project already made, so cargo
     /// compiles only what is left (src/store.rs, `fill`). Release builds
     /// are always cargo's own.
-    fn fill_from_store(&mut self) {
+    fn fill_from_store(&mut self, terminal: Terminal) {
         if self.release || self.store_unwanted() {
             return;
         }
@@ -3522,6 +3541,17 @@ impl Dev {
             return;
         };
         let started = Instant::now();
+        if lock.is_none() {
+            let stop = state::dir(&self.project.root).join(STOP_FILE);
+            let mut give_up = || {
+                self.write_state_if_asked();
+                self.quits() || state::asked(&stop)
+            };
+            // The build writes it, or says why it cannot be written.
+            if !build::write_lock(&workspace, terminal, &mut give_up) {
+                return;
+            }
+        }
         let never = AtomicBool::new(false);
         let filled = store::fill_project(&store, &self.project.build_dir, &workspace, &never);
         self.filled_for = fs::read(workspace.join("Cargo.lock")).ok();

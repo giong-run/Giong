@@ -1058,7 +1058,7 @@ pub fn fill_project(
 }
 
 /// How long `cargo generate-lockfile` may take (it may fetch the index).
-const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Adds the units of `shared` (another project's profile directory) that
 /// `fill` may take to the build directory `build`.
