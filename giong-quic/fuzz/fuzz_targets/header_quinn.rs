@@ -11,6 +11,8 @@
 //! too, with the same destination connection ID and the same packet length.
 //! Version negotiation is left out: RFC 8999 lets its connection IDs run
 //! to 255 bytes, which the native parser takes and quinn-proto does not.
+//! Both take a clear fixed bit, as both engines tell their peers (RFC
+//! 9287).
 #![no_main]
 
 use giong_quic::native::packet::{self, Kind};
@@ -31,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
         {
             return;
         }
-        let theirs = PartialDecode::new(BytesMut::from(rest), &cids, &[packet::V1], false);
+        let theirs = PartialDecode::new(BytesMut::from(rest), &cids, &[packet::V1], true);
         let (theirs, _) = match theirs {
             Ok(t) => t,
             Err(e) => panic!(

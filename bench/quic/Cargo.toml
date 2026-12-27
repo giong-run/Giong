@@ -14,6 +14,8 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 quinn-udp = { version = "0.5", default-features = false, features = ["tracing"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# For giong-quic's post-quantum key exchange, which `handshake` includes.
+ring = { version = "0.17", default-features = false }
 rcgen = "0.13"
 bytes = "1"
 libc = "0.2"

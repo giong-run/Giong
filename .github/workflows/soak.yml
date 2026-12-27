@@ -4,8 +4,10 @@ name: Soak
 # (tests/soak.rs), and two hours of TLS handshakes, traffic and interrupted
 # operations, in the process and with kernel TLS (giong-tls/tests/soak.rs),
 # each followed by checks that no descriptor, memory or driver state was left
-# behind. Run it by hand with another duration from the Actions tab.
-# Each twice on Linux: on the runner's kernel, and on Linux 6.18 booted in
+# behind; and an hour of HTTP/3 on each QUIC engine (giong-http/tests/h3_soak.rs),
+# on the runner's kernel only. Run it by hand with another duration from the
+# Actions tab.
+# The first two twice on Linux: on the runner's kernel, and on Linux 6.18 booted in
 # QEMU, where streams receive through packed buffer rings (6.12 and newer),
 # which cut a receive wherever a shared buffer fills up, and where kernel TLS
 # takes new keys on a live connection (6.14 and newer). The runtime's soak
@@ -53,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: [runtime, tls]
+        workload: [runtime, tls, h3]
     env:
       # The TLS soak must reach the kernel: the module is loaded below.
       GIONG_KTLS_REQUIRED: 1

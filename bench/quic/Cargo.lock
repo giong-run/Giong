@@ -20,6 +20,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rcgen",
+ "ring",
  "rustls",
  "socket2",
  "tokio",

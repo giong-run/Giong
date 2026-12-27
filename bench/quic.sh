@@ -25,6 +25,10 @@
 #       quinn-copy    quinn writing with write_all from a slice too, so the
 #                     copy into quinn-proto matches giong-quic's (quinn's
 #                     default here is the zero-copy write_chunk).
+#       giong-quic-chunk, giong-native-chunk
+#                     the two with write_chunk instead, as quinn's default.
+#                     What the copy costs depends on what else goes on in the
+#                     machine's memory: compare like with like.
 #     proto-tokio against giong is the I/O layer alone; quinn against
 #     proto-tokio is quinn's own architecture.
 #   * Client: quinn on a multi-threaded Tokio runtime on CLIENT_CPUS, one
@@ -32,6 +36,9 @@
 #     answers with that many bytes.
 #       rr     8 connections x 16 streams in flight, 100-byte answers.
 #       bulk   4 connections x 1 stream, 16 MiB answers.
+#       bulk3  the same with 3 (not run by default): one for each client
+#              thread. With 4, two share a thread, and the times of a fast
+#              server's answers spread by that.
 #   * WARMUP s of warm-up, then SECS measured. srv_cpu_pct is the server's
 #     user+system CPU over the window (100 = one core); srv_us_per_req and
 #     srv_ns_per_kib divide it by the work done. On a 4-vCPU VM the client
@@ -70,12 +77,15 @@ server_cmd() {
     giong-quic) echo "$BIN/server-giong-quic" ;;
     giong-native) echo "env GIONG_QUIC_ENGINE=native $BIN/server-giong-quic" ;;
     quinn-copy) echo "$BIN/server-quinn --copy 1" ;;
+    giong-quic-chunk) echo "$BIN/server-giong-quic --chunk 1" ;;
+    giong-native-chunk) echo "env GIONG_QUIC_ENGINE=native $BIN/server-giong-quic --chunk 1" ;;
   esac
 }
 workload_args() {
   case $1 in
     rr) echo "--conns 8 --streams 16 --size 100" ;;
     bulk) echo "--conns 4 --streams 1 --size 16777216" ;;
+    bulk3) echo "--conns 3 --streams 1 --size 16777216" ;;
   esac
 }
 
@@ -85,9 +95,13 @@ workload_args() {
 } > "$OUT/env.txt"
 [ -f "$CSV" ] || echo "round,workload,server,req_s,gbit_s,p50_us,p99_us,p999_us,max_us,mean_us,srv_cpu_pct,srv_us_per_req,srv_ns_per_kib,cli_cpu_pct,errors,cli_lost_packets,cli_congestion_events,cli_max_rtt_us,srv_dgrams_per_req,srv_acks_per_req" > "$CSV"
 
+read -r -a order <<< "$SERVERS"
 for round in $(seq 1 "$ROUNDS"); do
+  # The next one goes first in each round: a machine that others share, and
+  # the measurement before, favour a place in the order.
+  first=$(((round - 1) % ${#order[@]}))
   for w in $WORKLOADS; do
-    for s in $SERVERS; do
+    for s in "${order[@]:first}" "${order[@]:0:first}"; do
       # shellcheck disable=SC2046
       taskset -c "$SERVER_CPU" $(server_cmd "$s") --addr "127.0.0.1:$PORT" 2>"$OUT/server-$s.log" &
       pid=$!

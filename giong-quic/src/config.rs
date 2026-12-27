@@ -9,6 +9,7 @@ use std::time::Duration;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
+use crate::common::Tokens;
 use crate::error;
 use crate::sessions::Sessions;
 
@@ -129,14 +130,22 @@ impl TransportConfig {
         }
     }
 
-    pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::TransportConfig> {
+    /// Refuses, with `GIONG-E3601`, what QUIC cannot tell the peer: the idle
+    /// timeout goes to it in milliseconds, as an integer of 62 bits.
+    fn check(&self) -> io::Result<()> {
+        if self.idle_timeout.as_millis() < 1 << 62 {
+            return Ok(());
+        }
+        Err(error::config(
+            format!("idle timeout {:?} is out of range", self.idle_timeout),
+            "use an idle timeout under 2^62 milliseconds, such as 30 seconds.",
+        ))
+    }
+
+    /// quinn-proto's settings, of a configuration that was checked.
+    pub(crate) fn to_proto(&self) -> quinn_proto::TransportConfig {
         let mut t = quinn_proto::TransportConfig::default();
-        let idle = quinn_proto::IdleTimeout::try_from(self.idle()).map_err(|_| {
-            error::config(
-                format!("idle timeout {:?} is out of range", self.idle_timeout),
-                "use an idle timeout under 2^62 milliseconds, such as 30 seconds.",
-            )
-        })?;
+        let idle = quinn_proto::IdleTimeout::try_from(self.idle()).ok();
         t.max_concurrent_bidi_streams(self.max_bidi_streams.into())
             .max_concurrent_uni_streams(self.max_uni_streams.into())
             .stream_receive_window(self.stream_window.into())
@@ -144,7 +153,7 @@ impl TransportConfig {
             .send_window(u64::from(self.connection_window))
             // Zero is `None` there: with `Some(0)` a server takes every
             // client's first packet for a stale one and answers nobody.
-            .max_idle_timeout((!self.idle_timeout.is_zero()).then_some(idle))
+            .max_idle_timeout(idle.filter(|_| !self.idle_timeout.is_zero()))
             .keep_alive_interval(self.keep_alive_interval())
             // No DATAGRAM frames (RFC 9221): giong-quic has no API to read
             // them, and the engine's default would let a peer park 1.25 MB
@@ -154,7 +163,7 @@ impl TransportConfig {
             // DATAGRAM frame now closes the connection.
             .datagram_receive_buffer_size(None)
             .congestion_controller_factory(crate::proto::Closable::factory());
-        Ok(t)
+        t
     }
 }
 
@@ -172,7 +181,8 @@ impl TransportConfig {
             // As much in flight unacknowledged as the peer may have
             // unread, as with quinn-proto's `send_window`.
             send_buffer: self.connection_window.into(),
-            key_update_after: crate::drive::env_number("GIONG_QUIC_KEY_UPDATE_AFTER"),
+            #[cfg(giong_quic_interop)]
+            key_update_after: crate::drive::interop::key_update_after(),
             ..crate::native::conn::Config::default()
         }
     }
@@ -302,12 +312,12 @@ impl ServerConfig {
             return Err(no_alpn_server());
         }
         let cfg = Self::build(tls)?;
-        cfg.to_proto()?;
+        cfg.check()?;
         // Which versions a configuration allows it does not say; that TLS
         // for QUIC starts with it does, before a client is there to see it
         // fail (quinn-proto panics then).
         rustls::quic::ServerConnection::new(cfg.tls.clone(), rustls::quic::Version::V1, Vec::new())
-            .map_err(|e| no_tls13("server", e))?;
+            .map_err(|_| no_tls13("server"))?;
         Ok(cfg)
     }
 
@@ -401,6 +411,17 @@ impl ServerConfig {
         self
     }
 
+    /// Refuses, with `GIONG-E3601`, a configuration that cannot carry QUIC.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.tls.alpn_protocols.is_empty() {
+            return Err(no_alpn_server());
+        }
+        if initial_suite(self.tls.crypto_provider()).is_none() {
+            return Err(no_tls13("server"));
+        }
+        self.transport.check()
+    }
+
     /// The TLS configuration of an endpoint. With early data its session
     /// store goes by the transport settings, which are settled only now.
     pub(crate) fn endpoint_tls(&self) -> Arc<rustls::ServerConfig> {
@@ -413,25 +434,17 @@ impl ServerConfig {
     }
 
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ServerConfig> {
-        if self.tls.alpn_protocols.is_empty() {
-            return Err(no_alpn_server());
-        }
         use quinn_proto::crypto::rustls::QuicServerConfig;
-        let tls = self.endpoint_tls();
-        let crypto = QuicServerConfig::try_from(tls.clone())
-            .or_else(|e| match initial_apart(tls.crypto_provider()) {
-                // Only other suites (such as ChaCha20 alone): Initial
-                // packets still take AES-128-GCM (RFC 9001, 5.2).
-                Some(suite) => QuicServerConfig::with_initial(tls.clone(), suite),
-                None => Err(e),
-            })
-            .map_err(|e| no_tls13("server", e))?;
+        self.check()?;
+        let crypto = initial_suite(self.tls.crypto_provider())
+            .and_then(|suite| QuicServerConfig::with_initial(self.endpoint_tls(), suite).ok())
+            .ok_or_else(|| no_tls13("server"))?;
         // With the check of the ClientHello that rustls leaves open.
         let crypto = crate::crypto::ServerCrypto(Arc::new(crypto));
         let token_key =
             ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&*self.token_key);
         let mut cfg = quinn_proto::ServerConfig::new(Arc::new(crypto), Arc::new(token_key));
-        cfg.transport_config(Arc::new(self.transport.to_proto()?));
+        cfg.transport_config(Arc::new(self.transport.to_proto()));
         Ok(cfg)
     }
 }
@@ -446,25 +459,6 @@ pub struct ClientConfig {
     /// connections made with this configuration and its clones, so that a
     /// returning client skips a Retry round trip.
     pub(crate) tokens: Arc<Tokens>,
-}
-
-/// quinn-proto's store of address validation tokens, but for the long ones.
-#[derive(Default)]
-pub(crate) struct Tokens(quinn_proto::TokenMemoryCache);
-
-impl quinn_proto::TokenStore for Tokens {
-    /// A token of more than 512 bytes is not kept. Every Initial packet of
-    /// the next connection carries it, in 1,200 bytes with the ClientHello,
-    /// and one that leaves no room ends that connection before it starts.
-    fn insert(&self, server_name: &str, token: bytes::Bytes) {
-        if token.len() <= 512 {
-            self.0.insert(server_name, token);
-        }
-    }
-
-    fn take(&self, server_name: &str) -> Option<bytes::Bytes> {
-        self.0.take(server_name)
-    }
 }
 
 impl ClientConfig {
@@ -514,7 +508,7 @@ impl ClientConfig {
             return Err(no_alpn_client());
         }
         let cfg = Self::build(tls);
-        cfg.to_proto()?;
+        cfg.check()?;
         // As for the server. A name no server has, so that no ticket kept
         // for one is spent.
         let name = "giong.invalid".try_into().expect("a name");
@@ -524,7 +518,7 @@ impl ClientConfig {
             name,
             Vec::new(),
         )
-        .map_err(|e| no_tls13("client", e))?;
+        .map_err(|_| no_tls13("client"))?;
         Ok(cfg)
     }
 
@@ -564,47 +558,53 @@ impl ClientConfig {
         self
     }
 
-    pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ClientConfig> {
+    /// Refuses, with `GIONG-E3601`, a configuration that cannot carry QUIC.
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.tls.alpn_protocols.is_empty() {
             return Err(no_alpn_client());
         }
+        if initial_suite(self.tls.crypto_provider()).is_none() {
+            return Err(no_tls13("client"));
+        }
+        self.transport.check()
+    }
+
+    pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ClientConfig> {
         use quinn_proto::crypto::rustls::QuicClientConfig;
-        let crypto = QuicClientConfig::try_from(self.tls.clone())
-            .or_else(|e| match initial_apart(self.tls.crypto_provider()) {
-                Some(suite) => QuicClientConfig::with_initial(self.tls.clone(), suite),
-                None => Err(e),
-            })
-            .map_err(|e| no_tls13("client", e))?;
+        self.check()?;
+        let crypto = initial_suite(self.tls.crypto_provider())
+            .and_then(|suite| QuicClientConfig::with_initial(self.tls.clone(), suite).ok())
+            .ok_or_else(|| no_tls13("client"))?;
         let mut cfg = quinn_proto::ClientConfig::new(Arc::new(crypto));
-        cfg.transport_config(Arc::new(self.transport.to_proto()?));
+        cfg.transport_config(Arc::new(self.transport.to_proto()));
         cfg.token_store(self.tokens.clone());
         Ok(cfg)
     }
 }
 
-/// The suite of Initial packets, AES-128-GCM, for a provider that has TLS
-/// 1.3 suites but not that one: QUIC protects Initial packets with it
-/// whatever the handshake then picks (RFC 9001, 5.2). None where the
-/// provider has it (nothing to add) or has no TLS 1.3 suite at all.
-/// It is ring's suite even under another provider (giong-tls's aws-lc-rs
-/// `post-quantum` one): Initial keys come from public values, so which
-/// library seals those few packets does not matter, and ring is always
-/// there.
-fn initial_apart(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
-    let tls13 = || provider.cipher_suites.iter().filter_map(|s| s.tls13());
-    if tls13().next().is_none()
-        || tls13().any(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
-    {
-        return None;
-    }
-    rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()?
+/// The suite of Initial packets, AES-128-GCM: QUIC protects them with it
+/// whatever the handshake then picks (RFC 9001, 5.2). None for a provider
+/// without any TLS 1.3 suite. One that has others but not this (ChaCha20
+/// alone) gets ring's, and so does giong-tls's aws-lc-rs `post-quantum`
+/// one: Initial keys come from public values, so which library seals those
+/// few packets does not matter, and ring is always there.
+fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
+    let mut tls13 = provider.cipher_suites.iter().filter_map(|s| s.tls13());
+    let first = tls13.next()?;
+    let ring = &rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    std::iter::once(first)
+        .chain(tls13)
+        .find(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        .or_else(|| ring.tls13())?
         .quic_suite()
 }
 
-fn no_tls13(side: &str, why: impl std::fmt::Display) -> io::Error {
+fn no_tls13(side: &str) -> io::Error {
     error::config(
-        format!("the {side}'s TLS configuration cannot carry QUIC: {why}"),
+        format!(
+            "the {side}'s TLS configuration cannot carry QUIC: it allows no TLS 1.3, or no cipher \
+             suite of it"
+        ),
         "enable TLS 1.3 (with_protocol_versions(&[&rustls::version::TLS13])) and a TLS 1.3 \
          cipher suite that QUIC allows.",
     )
@@ -617,7 +617,7 @@ fn no_alpn_server() -> io::Error {
     )
 }
 
-pub(crate) fn no_alpn_client() -> io::Error {
+fn no_alpn_client() -> io::Error {
     error::config(
         "the client's TLS configuration names no ALPN protocol, which QUIC requires",
         "name the protocol the server speaks with ClientConfig::alpn, for example \

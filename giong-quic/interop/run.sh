@@ -30,7 +30,9 @@ trap 'rm -rf "$runner" 2>/dev/null || true' EXIT
 cp -R "$1/." "$runner"
 
 cd "$(dirname "$0")/../.."
-cargo build --release -p giong-http --example qns \
+# The cfg builds in the settings run_endpoint.sh gives by the environment.
+RUSTFLAGS="${RUSTFLAGS:-} --cfg giong_quic_interop" \
+    cargo build --release -p giong-http --example qns \
     --features http3,client,giong-quic/unstable-native-quic
 cp "${CARGO_TARGET_DIR:-target}/release/examples/qns" giong-quic/interop/qns
 
