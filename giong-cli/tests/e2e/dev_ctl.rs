@@ -1570,51 +1570,82 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
     let dir = project("devctl-answers-once");
     let _stop = StopOnDrop(&dir);
     let port = free_ports(1);
-    let waits = r#"
-    std::fs::write("target/up", "").unwrap();
-    while !std::path::Path::new("target/bind").exists() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let l = "#;
-    let service = service_by_listen().replacen("\n    let l = ", waits, 1);
+    // The build and the service each say that they are there and go on once
+    // the test says so: neither goes by unseen.
+    let waits = |here: &str, on: &str| {
+        format!(
+            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+             while !std::path::Path::new({on:?}).exists() {{\n        \
+             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+        )
+    };
+    let builds = waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    let listen = "\n    let l = ";
+    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let service = service_by_listen().replacen(listen, &waits, 1);
     assert!(service.contains("target/bind"));
     dir.write("src/main.rs", &service);
     known_address(&dir, port);
-    // Gone as soon as giong dev has found it: no sleep that may last.
-    let answers_once = || {
-        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        moment.set_nonblocking(true).unwrap();
+
+    let start = dev(&dir, &["--background", "--ready-timeout", "240"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let (say, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || say.send(start.run()));
+    // Nothing of this comes any more once giong dev has given up, or takes the
+    // service for started: said at once, with what it said.
+    let wait = |what: &str, pause: Duration, ok: &mut dyn FnMut() -> bool| {
         let since = Instant::now();
-        while moment.accept().is_err() {
-            assert!(since.elapsed().as_secs() < 200, "nobody looks");
-            std::hint::spin_loop();
+        while !ok() {
+            if let Ok(out) = started.try_recv() {
+                panic!("before {what}: {}", out.dump());
+            }
+            let log = || dir.read(".giong/runner.log");
+            assert!(
+                since.elapsed().as_secs() < 100,
+                "waited in vain for {what}: {}",
+                log()
+            );
+            std::thread::sleep(pause);
         }
     };
-    std::thread::scope(|s| {
-        let start = dev(&dir, &["--background", "--ready-timeout", "240"], port)
-            .env("GIONG_HOME", dir.join("target/home"));
-        let start = s.spawn(move || start.run());
-        // The look at the port before the service starts, while it is built.
-        let state = dir.join(".giong/dev.json");
-        wait_for("the build", Duration::from_secs(200), || {
-            std::fs::read_to_string(&state).is_ok_and(|s| s.contains("building"))
-        });
-        answers_once();
-        // Those after it, until the service binds.
-        wait_for("the service to start", Duration::from_secs(200), || {
-            dir.join("target/up").exists()
-        });
-        answers_once();
-        // Long enough for a start that took it for its service.
-        std::thread::sleep(Duration::from_secs(2));
-        let told = start.is_finished();
-        dir.write("target/bind", "");
-        let out = start.join().unwrap();
-        assert!(!told, "nothing listens yet: {}", out.dump());
-        out.expect_code(0);
-        assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
-    });
-    assert!(answers(port));
+    let comes = |file: &str| {
+        let pause = Duration::from_millis(10);
+        wait(file, pause, &mut || dir.join(file).exists());
+    };
+    let listens = || {
+        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        moment.set_nonblocking(true).unwrap();
+        moment
+    };
+    // Gone as soon as giong dev has found it: no sleep that may last. Whether
+    // it was found once more by then: this thread did not run for that long.
+    let found = |moment: TcpListener| {
+        let what = "a look at the port";
+        wait(what, Duration::ZERO, &mut || moment.accept().is_ok());
+        moment.accept().is_ok()
+    };
+
+    // At the look before the service starts the port is taken.
+    comes("target/builds");
+    let moment = listens();
+    dir.write("target/build", "");
+    found(moment);
+    // At a later one it is not any more, and then it is again.
+    comes("target/up");
+    std::thread::sleep(Duration::from_millis(500));
+    let again = found(listens());
+    // Long enough for a start that took that for its service.
+    std::thread::sleep(Duration::from_secs(2));
+    let told = started.try_recv().ok();
+    dir.write("target/bind", "");
+    if let Some(out) = &told {
+        assert!(again, "nothing listens yet: {}", out.dump());
+    }
+    let out = told.unwrap_or_else(|| started.recv().unwrap());
+    out.expect_code(0);
+    assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+    wait_for("the service", Duration::from_secs(100), || answers(port));
 }
 
 /// A worktree's runner that was killed left its service behind: the next one
