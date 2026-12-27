@@ -713,6 +713,14 @@ impl Alone {
         files.iter().any(moved)
     }
 
+    /// Keeps of `before` that git ignores what is in those of `roots` that stay
+    /// though nothing is there now: a script that makes one takes it away first,
+    /// and the build may fail between the two.
+    pub fn still_made(&mut self, before: &Alone, roots: &[PathBuf]) {
+        let made = roots.iter().filter(|r| before.made.contains(*r));
+        self.made.extend(made.cloned());
+    }
+
     fn new(files: BTreeMap<PathBuf, PathBuf>) -> Alone {
         let ways = files.values().flat_map(|real| real.ancestors());
         let ways = ways.map(Path::to_path_buf).collect();
@@ -3093,6 +3101,41 @@ mod tests {
                     assert_eq!(next_change(&mut w).files, [d.join(file)], "{mode}: {asked}");
                 }
             }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// The script takes the directory away first, and the build may fail there.
+    /// What the next one makes ends no build either.
+    #[test]
+    fn what_a_build_makes_again_after_a_failed_one_ends_no_build() {
+        for (rules, new) in [
+            ("web/dist\n", Watcher::new as fn(_) -> Watcher),
+            ("web/dist/*\n!web/dist/.gitkeep\n", Watcher::polling),
+        ] {
+            let d = tree("again", &["src/main.rs", "web/dist/a.js"]);
+            fs::write(d.join(".gitignore"), rules).unwrap();
+            let read = BTreeSet::from([d.join("web/dist"), d.join("web/dist/a.js")]);
+            let later = SystemTime::now() + Duration::from_secs(3600);
+            let mut w = new(vec![d.clone()]);
+            let mode = w.mode();
+            let (roots, alone) = watched(&d, [&d], &read);
+            let had = roots.clone();
+            w.set_roots(roots, alone, later);
+            fs::remove_dir_all(d.join("web/dist")).unwrap();
+            next_change(&mut w);
+            let (_, mut alone) = watched(&d, [&d], &read);
+            alone.still_made(w.alone(), &had);
+            w.set_roots(had, alone, later);
+            fs::create_dir(d.join("web/dist")).unwrap();
+            fs::write(d.join("web/dist/a.js"), "again").unwrap();
+            fs::write(d.join("web/dist/b.js"), "new").unwrap();
+            assert!(!w.saved_since(true), "{mode}: {rules}");
+            let files = next_change(&mut w).files;
+            assert!(
+                files.contains(&d.join("web/dist/b.js")),
+                "{mode}: {files:?}"
+            );
             fs::remove_dir_all(&d).unwrap();
         }
     }

@@ -308,6 +308,7 @@ esac
 exec "$REAL_CARGO" "$@""#,
         "",
     );
+    w.write("ran", "");
     in_project(&dir, "dev", &["--background", "--warm"], port)
         .env("CARGO", &fake)
         .env("REAL_CARGO", &real)
@@ -318,7 +319,6 @@ exec "$REAL_CARGO" "$@""#,
         let limit = Duration::from_secs(120);
         wait_for(ran, &dir, limit, || w.read("ran").ends_with(ran));
     };
-    w.write("ran", "");
     warms("check\ntest\n");
     w.write("clippy", "");
     dir.write("src/lib.rs", &LIB.replace("warm-ok", "warm-ok-2"));

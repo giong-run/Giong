@@ -1656,11 +1656,12 @@ impl Dev {
         // The settings may be a link to a file that several checkouts share.
         let mut read = self.read.clone();
         read.extend(self.env_links());
-        let (mut roots, alone) = watch::watched(&self.project.root, &self.local, &read);
+        let (mut roots, mut alone) = watch::watched(&self.project.root, &self.local, &read);
         if self.build.state == "failed" {
             // What was read before may be what broke the build, by being gone.
             let had = watcher.roots().iter().filter(|r| !roots.contains(r));
             let had: Vec<PathBuf> = had.cloned().collect();
+            alone.still_made(watcher.alone(), &had);
             roots.extend(had);
         }
         watcher.know(&self.read, self.own.files());
