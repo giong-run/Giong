@@ -117,6 +117,40 @@ impl Drop for TempDir {
     }
 }
 
+/// The process that `giong dev` serves with. Its number alone does not tell it
+/// from one before it: a system gives the number of a process that has ended to
+/// a new one, and Windows may do so within seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Service {
+    pub pid: u64,
+    started: String,
+}
+
+impl Service {
+    /// The one that the runner of the project at `root` names now.
+    pub fn of(root: &Path) -> Service {
+        let since = Instant::now();
+        loop {
+            // Windows may refuse a file at the moment it is replaced.
+            let text = std::fs::read_to_string(root.join(".giong/dev.json")).unwrap_or_default();
+            let state = giong_json::parse(&text).unwrap_or(Value::Null);
+            if let Some(service) = Service::in_state(&state) {
+                return service;
+            }
+            assert!(since.elapsed() < Duration::from_secs(10), "{state:#}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The one in `state`, the content of a `dev.json`, if any serves.
+    pub fn in_state(state: &Value) -> Option<Service> {
+        Some(Service {
+            pid: state["service_pid"].as_u64()?,
+            started: state["service_started"].as_str()?.to_string(),
+        })
+    }
+}
+
 /// A `giong` invocation being set up.
 pub struct Run {
     args: Vec<OsString>,
