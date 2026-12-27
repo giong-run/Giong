@@ -1487,6 +1487,36 @@ impl Driver {
         }
     }
 
+    /// The caller itself sent something on stream `fd` that found no room
+    /// before (see `Readiness::sent_late`).
+    #[cfg(unix)]
+    pub(crate) fn count_sent_late(&mut self, fd: i32) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Uring(_) => {}
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.count_sent_late(fd),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.count_sent_late(fd),
+        }
+    }
+
+    /// See `Readiness::sent_late`. `None` where the kernel does the sending
+    /// (io_uring, IOCP): polling a send again tells nothing there.
+    pub(crate) fn sent_late(&self, fd: RawSock) -> Option<u8> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Driver::Epoll(d) => d.sent_late(fd),
+            #[cfg(any(target_os = "macos", giong_libkqueue))]
+            Driver::Kqueue(d) => d.sent_late(fd),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = fd;
+                None
+            }
+        }
+    }
+
     /// Stream receive `key` on `fd` is about to wait a long time (see
     /// `Uring::rest_multi`). The other drivers hold nothing for it that
     /// they could give back.

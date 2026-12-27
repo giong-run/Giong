@@ -245,6 +245,12 @@ impl Store for MemoryJournal {
         Ok(())
     }
 
+    async fn start_and_finish(&self, start: Start, finish: Record) -> Result<(), Error> {
+        // In one poll: nobody sees it between the two.
+        self.start(start.clone()).await?;
+        self.append(&start, finish).await
+    }
+
     async fn input(&self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         let world = self.world.borrow();
         Ok(world.workflows.get(key).map(|w| w.start.input.to_vec()))
@@ -260,7 +266,7 @@ impl Store for MemoryJournal {
 
     async fn stuck(&self, key: &Key, run: u128, error: &str) -> Result<(), Error> {
         if let Some(w) = self.world.borrow_mut().workflows.get_mut(key) {
-            if w.start.run == run && w.owner == self.owner() && w.finished.is_none() {
+            if w.start.run == run && w.owner == self.owner() {
                 w.stuck = Some(error.to_owned());
             }
         }
@@ -348,10 +354,8 @@ impl Store for MemoryJournal {
             if w.finished.is_some() || split(&w.start.key).0 != workflow {
                 continue;
             }
-            let found = w
-                .records
-                .iter()
-                .find(|r| r.kind == Kind::Step && *r.name == *name);
+            // All of them steps: it has not finished.
+            let found = w.records.iter().find(|r| *r.name == *name);
             tally.count(found.map(|r| r.data.as_slice()));
         }
         Ok(tally)

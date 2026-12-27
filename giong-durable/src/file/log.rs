@@ -107,7 +107,7 @@ pub(crate) struct Log {
     /// Where the next record goes: the end of the valid log.
     end: Cell<u64>,
     /// The file's length: the log is followed by zeros up to here.
-    allocated: Cell<u64>,
+    pub(super) allocated: Cell<u64>,
     /// The bytes of the log that are not records of the index and stay when
     /// it is written anew.
     overhead: Cell<u64>,
@@ -598,10 +598,6 @@ impl Log {
         while at < end {
             let head = source.at(at, HEAD).await.map_err(io)?;
             let (len, _) = record_head(head).ok_or_else(|| damaged(at))?;
-            let size = (LEN + len + CHECK) as u64;
-            if size > end - at {
-                return Err(damaged(at));
-            }
             if let Some(mut live) = self.live(head, at) {
                 let off = out.begin(len);
                 live.moved_to(off);
@@ -615,7 +611,7 @@ impl Log {
                 }
             }
             pace.spend(0).await;
-            at += size;
+            at += (LEN + len + CHECK) as u64;
         }
         if index.live != self.index.borrow().live {
             return Err(Error::journal(
@@ -937,7 +933,7 @@ fn successor(path: &Path, tmp: &Path) -> io::Result<std::fs::File> {
 
 /// Gives `file` the owner, group and mode in `old`.
 #[cfg(unix)]
-fn like(old: &std::fs::Metadata, file: &std::fs::File) -> io::Result<()> {
+pub(super) fn like(old: &std::fs::Metadata, file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
     let new = file.metadata()?;
     let mut mode = old.mode() & 0o7777;

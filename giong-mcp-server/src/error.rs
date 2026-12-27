@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use giong_json::Value;
+
 /// Why a handler failed, and who is told.
 ///
 /// [`Error::new`] is for the model: it reads the code and the detail, and
@@ -38,6 +40,20 @@ pub(crate) enum Kind {
     NotFound(String),
     /// Only the log has it.
     Hidden(String),
+    /// No failure: the result that asks the client for an answer
+    /// ([`Call::ask`](crate::Call::ask)).
+    Asks(Question),
+    /// The client cannot be asked.
+    NoForms,
+}
+
+pub(crate) struct Question(pub(crate) Value);
+
+impl fmt::Debug for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // It holds the answers so far, and a handler may log its errors.
+        f.write_str("..")
+    }
 }
 
 impl Error {
@@ -95,6 +111,8 @@ impl fmt::Display for Kind {
             Kind::Shown { code, detail } => write!(f, "{code}: {detail}"),
             Kind::NotFound(what) => write!(f, "not_found: {what}"),
             Kind::Hidden(why) => f.write_str(why),
+            Kind::Asks(_) => f.write_str("the user has to answer first"),
+            Kind::NoForms => f.write_str("the client cannot ask its user"),
         }
     }
 }
@@ -102,6 +120,12 @@ impl fmt::Display for Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_in_a_log_has_no_answers() {
+        let error = Error(Kind::Asks(Question("the state".into())));
+        assert_eq!(format!("{error:?}"), "Error(Asks(..))");
+    }
 
     #[test]
     fn the_whole_chain_of_causes_once() {

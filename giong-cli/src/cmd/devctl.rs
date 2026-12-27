@@ -16,18 +16,20 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use super::dev::{is_process, is_runner, is_service, unix_ms};
+use super::dev::{is_process, is_runner, is_service, listen_by_flag, pick_binary, unix_ms};
 use crate::args::Args;
 use crate::code::Code;
 use crate::procs;
 use crate::project::Project;
 use crate::report::{Failure, Finding, Report, Severity};
+use crate::service::served_above;
 use crate::state;
 
 /// Set in the environment of a runner that `--background` started.
@@ -118,45 +120,176 @@ pub fn registered() -> Vec<PathBuf> {
     roots
 }
 
+/// A word `giong dev` does not have: the command that does what the word
+/// says in npm, docker compose and Rails, else the closest of its own.
+pub fn unknown_word(word: &str) -> Failure {
+    let words = "the words are status, wait, logs and stop; arguments for the service go after --";
+    let fix = match word {
+        "start" | "run" | "up" | "server" | "watch" => {
+            "giong dev alone runs the service (giong dev --background returns once it serves)"
+                .to_string()
+        }
+        "restart" | "reload" => {
+            "giong dev restarts the service on every save; to start it over, giong dev stop, then \
+             giong dev --background"
+                .to_string()
+        }
+        "ps" | "ls" | "list" => {
+            "giong dev status says what runs here (--all: in every project of this machine)"
+                .to_string()
+        }
+        "tail" => {
+            "giong dev logs --follow prints what the service writes, as it writes it".to_string()
+        }
+        "down" | "kill" | "quit" => {
+            "giong dev stop stops the service and what giong started for it".to_string()
+        }
+        _ => crate::args::guess("dev", word, &["status", "wait", "logs", "stop"], words),
+    };
+    Failure::new(Code::USAGE, format!("giong dev has no word {word:?}"), fix)
+}
+
+/// The project whose running `giong dev` serves `addr` on this machine, and
+/// the binary it runs.
+pub fn served_at(addr: SocketAddr) -> Option<(PathBuf, PathBuf)> {
+    let here = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    here.into_iter().chain(registered()).find_map(|root| {
+        let state = read_state(&root)?;
+        let same = state["addresses"]
+            .as_array()
+            .into_iter()
+            .chain(state["listen"].as_array())
+            .flatten()
+            .filter_map(|a| a.as_str()?.parse::<SocketAddr>().ok())
+            .any(|a| {
+                a.port() == addr.port()
+                    && (a.ip() == addr.ip()
+                        || (addr.ip().is_loopback()
+                            && (a.ip().is_loopback() || a.ip().is_unspecified())))
+            });
+        let exe = state["exe"].as_str().map(PathBuf::from)?;
+        (same && is_runner(state["pid"].as_u64(), &state["pid_started"])).then_some((root, exe))
+    })
+}
+
+/// Asks the `giong dev` that runs for `root` to start the service again on
+/// the database `giong db` changed, and says whether one was asked. With
+/// `only_failed`, only one whose service may have missed the database
+/// ([`may_miss_a_database`]).
+pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
+    let Some(root) = served_above(root) else {
+        return false;
+    };
+    let state = read_state(&root).unwrap_or(Value::Null);
+    // A runner of an older giong does not know the request, nor the field, and
+    // one with `--once` leaves it out.
+    is_runner(state["pid"].as_u64(), &state["pid_started"])
+        && state.get("restart_taken_at").is_some()
+        && (!only_failed || may_miss_a_database(&state))
+        && state::create(&state::dir(&root).join(super::dev::RESTART_FILE)).is_ok()
+}
+
+/// Asks the `giong dev` that runs for `root` to stop its service, which may
+/// have the project's SQLite file open, until the answer is dropped. None when
+/// no runner is there that takes the request.
+pub fn ask_let_go(root: &Path) -> Option<LetGo> {
+    let root = served_above(root)?;
+    let state = read_state(&root)?;
+    // As for [`ask_restart`]: a runner that knows the one request knows both.
+    let takes = is_runner(state["pid"].as_u64(), &state["pid_started"])
+        && state.get("restart_taken_at").is_some();
+    let request = state::dir(&root).join(super::dev::LET_GO_FILE);
+    let asked =
+        takes && state::replace(&request, std::process::id().to_string().as_bytes()).is_ok();
+    asked.then_some(LetGo(root))
+}
+
+/// The service of the runner in this project stays stopped while this lives.
+pub struct LetGo(PathBuf);
+
+impl LetGo {
+    /// Whether the runner has no service left that could have a file open.
+    pub fn done(&self) -> bool {
+        let state = read_state(&self.0).unwrap_or(Value::Null);
+        state["services"].as_array().is_some_and(|s| s.is_empty())
+    }
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        // Not the request of another command, which came after this one.
+        if let_go_asked(&self.0) == Some(std::process::id().into()) {
+            let _ = fs::remove_file(state::dir(&self.0).join(super::dev::LET_GO_FILE));
+        }
+    }
+}
+
+/// The process that asks the runner of `root` to let go of the database.
+pub fn let_go_asked(root: &Path) -> Option<u64> {
+    let request = state::dir(root).join(super::dev::LET_GO_FILE);
+    state::read_to_string(&request).ok()?.parse().ok()
+}
+
+/// Whether the service of the runner that wrote `state` did not start, or has
+/// exited, perhaps for want of a database that is there now: the runner waits
+/// for a save. Also while it builds or starts one and nothing serves yet,
+/// since that start may have looked for the database before it was there.
+/// (After a failed build it is the code that is missing.)
+fn may_miss_a_database(state: &Value) -> bool {
+    match state["failure"]["stage"].as_str() {
+        Some(stage) => stage != "build",
+        None => state["service_pid"].is_null(),
+    }
+}
+
 /// `.giong/dev.json` of `root`.
 pub fn read_state(root: &Path) -> Option<Value> {
     let text = state::read_to_string(&state::dir(root).join("dev.json")).ok()?;
     giong_json::parse(&text).ok()
 }
 
+/// [`read_state`] for the root that cargo names for the current directory;
+/// `None` when it is not [`crate::service::ours`].
+pub(crate) fn state_here(root: &Path) -> Option<Value> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::service::ours(root, &cwd)
+        .then(|| read_state(root))
+        .flatten()
+}
+
+/// The Cargo project around the current directory, for `giong dev` and its
+/// words, which stop the processes and the containers that its `.giong`
+/// names: refused when it is not [`crate::service::ours`].
+pub(crate) fn project_here() -> Result<Project, Failure> {
+    let project = Project::here()?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if crate::service::ours(&project.root, &cwd) {
+        return Ok(project);
+    }
+    let root = project.root.display();
+    Err(Failure::new(
+        Code::NOT_A_PROJECT,
+        format!("the project here is {root}, as cargo says, and its .giong is another user's"),
+        format!(
+            "in a project that you share with that user, run giong in {root} itself, where not \
+             everyone may write (chmod o-w {root}); else move yours out of {root}, or give it a \
+             [workspace] table in a Cargo.toml of its own"
+        ),
+    ))
+}
+
 /// The project root for the control words: the nearest directory with a
 /// `.giong` folder (a workspace keeps it at its root, above the member the
 /// command may run in), else the Cargo project around the current directory.
-/// Not above the checkout's own top: a git worktree is often kept inside the
-/// main checkout (`.claude/worktrees/<name>`), and `giong dev stop` in it must
-/// not stop the main one's runner, nor `giong dev wait` answer for it.
+/// Not above the checkout's own top ([`served_above`]): `giong dev stop` in a
+/// git worktree kept inside the main checkout must not stop the main one's
+/// runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Code::NOT_A_PROJECT,
-            format!("the current directory cannot be read: {e}"),
-            "run giong from inside a project",
-        )
-    })?;
-    if let Some(dir) = served_above(&cwd) {
-        return Ok(dir);
+    let served = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    match served {
+        Some(dir) => Ok(dir),
+        None => Ok(project_here()?.root),
     }
-    Ok(Project::at(&cwd)?.root)
-}
-
-/// The nearest directory at or above `start`, in the same checkout, where
-/// `giong dev` runs or ran.
-fn served_above(start: &Path) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        let state = dir.join(".giong");
-        if state.join("dev.json").is_file() || state.join("dev.log").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if crate::watch::checkout_top(dir) {
-            return None;
-        }
-    }
-    None
 }
 
 /// How long after its answer a request that failed is in `dev.json`:
@@ -303,6 +436,11 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
         "running": running,
         "pid": pid.filter(|_| running),
         "service_pid": service_pid,
+        // Which of the project's binaries it serves (null from the runner
+        // of a giong that did not say).
+        "package": if running { state["package"].clone() } else { Value::Null },
+        "bin": if running { state["bin"].clone() } else { Value::Null },
+        "release": if running { state["release"].clone() } else { Value::Null },
         "state": word,
         "urls": if running { json!(urls) } else { json!([]) },
         "addresses": if running { json!(addresses) } else { json!([]) },
@@ -917,9 +1055,12 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let runs = |pid: u64| is_runner(Some(pid), started);
     if let Some(pid) = pid.filter(|p| runs(*p)) {
         let request = state_dir.join("stop");
-        let _ = state::create(&request);
-        // A runner in a build looks for the request only once cargo ends.
-        let wait = if state["build"]["state"] == "building" {
+        // One that cannot be asked, for a folder of that name, is not waited
+        // for. One in a build looks for the request only once cargo ends.
+        let asked = state::create(&request);
+        let wait = if asked.is_err() {
+            Duration::ZERO
+        } else if state["build"]["state"] == "building" {
             Duration::from_secs(5)
         } else {
             STOP_WAIT
@@ -938,13 +1079,24 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
         }
         report.line(format!(
             "Stopped giong dev (pid {pid}){} in {}",
-            if forced {
-                " with a signal: it did not stop by itself"
-            } else {
-                ""
+            match (forced, &asked) {
+                (false, _) => "",
+                (true, Ok(_)) => " with a signal: it did not stop by itself",
+                (true, Err(_)) => " with a signal",
             },
             root.display()
         ));
+        if let (true, Err(e)) = (forced, &asked) {
+            report.push(
+                Finding::new(
+                    Code::USAGE,
+                    Severity::Warning,
+                    format!("{} cannot be written: {e}", request.display()),
+                )
+                .detail("giong dev is asked to stop by that file, and got a signal instead")
+                .fix(format!("remove {}", request.display())),
+            );
+        }
         stopped.push(json!({"kind": "dev", "pid": pid, "root": root.display().to_string()}));
     } else if state.is_object() {
         // A runner that was killed: its service, if it still runs, holds
@@ -1113,12 +1265,30 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
              to keep it running and rebuilding",
         ));
     }
-    let project = Project::here()?;
+    let project = project_here()?;
     let root = project.root.clone();
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);
     if now["running"] == true {
+        let state = read_state(&root).unwrap_or(Value::Null);
+        let missing = not_served(args, &project, &state)?;
+        if !missing.is_empty() {
+            report.push(serves_another(&state, &missing, argv));
+            return Ok(fill(report, &root));
+        }
         report.line("giong dev already runs for this project:".to_string());
+        // What only a start can turn on, and nothing it serves.
+        let later: Vec<&str> = ["warm", "ui", "ui-port", "grace", "ready-timeout"]
+            .into_iter()
+            .filter(|f| args.has(f) || args.value(f).is_some())
+            .filter(|f| *f != "warm" || !state["warm"].is_object())
+            .collect();
+        if !later.is_empty() {
+            report.line(format!(
+                "--{}: applied only at a start (giong dev stop, then start it again)",
+                later.join(", --")
+            ));
+        }
         return Ok(fill(report, &root));
     }
     let log_path = state::dir(&root).join("runner.log");
@@ -1222,6 +1392,10 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                         .fix(v["fix"].as_str().unwrap_or("")),
                     );
                 }
+                // Another port than the project's files name.
+                Some("note") if v["wanted"].is_string() => {
+                    report.line(v["message"].as_str().unwrap_or("").to_string());
+                }
                 Some(_) => {}
                 None if v.get("command").is_some() => last_doc = v,
                 None => {}
@@ -1293,6 +1467,108 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     Ok(fill(report, &root))
 }
 
+/// What `giong dev --background` was asked to serve and the running one,
+/// whose `dev.json` is `state`, does not. Only what was asked for counts: a
+/// flag, or the package of the directory the command was run in. A plain
+/// `giong dev --background` in the project is met by whatever runs there.
+fn not_served(args: &Args, project: &Project, state: &Value) -> Result<Vec<String>, Failure> {
+    let mut missing = Vec::new();
+    // A runner of a giong that did not write what it serves.
+    if state["bin"].is_null() {
+        return Ok(missing);
+    }
+    match args.value("bin") {
+        Some(name) => {
+            let (package, bin, _) = pick_binary(project, Some(name))?;
+            if state["package"] != package || state["bin"] != bin {
+                missing.push(format!("the binary {bin}"));
+            }
+        }
+        // Several binaries and none named: nothing was asked for.
+        None => {
+            if let Ok((package, _, _)) = pick_binary(project, None) {
+                if state["package"] != package {
+                    missing.push(format!("{package}, the package of this directory"));
+                }
+            }
+        }
+    }
+    if args.has("release") && state["release"] != true {
+        missing.push("a release build (--release)".to_string());
+    }
+    if let Some(listen) = args.value("listen") {
+        let asked = listen_by_flag(listen, args.has("lan"))?;
+        let mut serves: Vec<&str> = state["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut wanted: Vec<&str> = asked.iter().map(String::as_str).collect();
+        crate::order::sort(&mut serves);
+        crate::order::sort(&mut wanted);
+        if serves != wanted {
+            missing.push(format!("the address {}", asked.join(", ")));
+        }
+    }
+    let asked = &state["asked"];
+    if let Some(n) = args.number::<u32>("workers")? {
+        let n = n.to_string();
+        if state["workers"] != n {
+            missing.push(format!("{n} workers"));
+        }
+    }
+    for flag in ["lan", "prod-like"] {
+        if args.has(flag) && asked[flag.replace('-', "_").as_str()] != true {
+            missing.push(format!("--{flag}"));
+        }
+    }
+    if !args.rest.is_empty() && asked["args"] != json!(args.rest) {
+        missing.push(format!("the service arguments {}", words(&args.rest)));
+    }
+    Ok(missing)
+}
+
+fn words(argv: &[String]) -> String {
+    let words: Vec<String> = argv.iter().map(|w| super::routes::shell_word(w)).collect();
+    words.join(" ")
+}
+
+/// A second start that asks for something else than what runs: one `giong
+/// dev` serves one binary of a project, so this one started nothing.
+fn serves_another(state: &Value, missing: &[String], argv: &[String]) -> Finding {
+    let (package, bin) = (&state["package"], &state["bin"]);
+    let mut runs = format!("the binary {}", bin.as_str().unwrap_or(""));
+    if let Some(package) = package.as_str().filter(|_| package != bin) {
+        runs = format!("{runs} of {package}");
+    }
+    if state["release"] == true {
+        runs = format!("{runs} (a release build)");
+    }
+    let addresses: Vec<String> = state["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(|a| format!("http://{a}")))
+        .collect();
+    if !addresses.is_empty() {
+        runs = format!("{runs} on {}", addresses.join(", "));
+    }
+    Finding::new(
+        Code::DEV_RUNNING,
+        Severity::Error,
+        format!(
+            "giong dev already runs here with {runs}, not with {}",
+            missing.join(", ")
+        ),
+    )
+    .detail("one giong dev runs for a project, or for a whole workspace: nothing new was started")
+    .fix(format!(
+        "to serve this instead: giong dev stop, then giong {}",
+        words(argv)
+    ))
+}
+
 /// The status of `root` into `report`, with how to follow and stop it.
 fn fill(mut report: Report, root: &Path) -> Report {
     let (p, findings) = project_status(root);
@@ -1330,6 +1606,52 @@ fn detach(cmd: &mut Process) {
     }
 }
 
+/// The processes that listen on `port` at any address, as far as this machine
+/// says.
+pub fn listeners(port: u16) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_listeners(port)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let text = lsof(port).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.strip_prefix('p')?.parse().ok())
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        // Both families: `-p TCP` would leave IPv6 out.
+        let out = Process::new("netstat")
+            .arg("-ano")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        out.map_or(Vec::new(), |out| {
+            netstat_listeners(&String::from_utf8_lossy(&out.stdout), port)
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = port;
+        Vec::new()
+    }
+}
+
+/// What `lsof` says of the processes that listen on `port`: `pPID`, then
+/// `cCOMMAND`, for each.
+#[cfg(target_os = "macos")]
+fn lsof(port: u16) -> Option<String> {
+    let out = Process::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// The process that listens on `port`, when this machine says: its pid and
 /// command line (Windows: its image name).
 pub fn port_owner(port: u16) -> Option<(u32, String)> {
@@ -1339,13 +1661,7 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Process::new("lsof")
-            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = lsof(port)?;
         let pid = text
             .lines()
             .find_map(|l| l.strip_prefix('p')?.parse().ok())?;
@@ -1358,13 +1674,7 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
     }
     #[cfg(windows)]
     {
-        let out = Process::new("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let pid = netstat_listener(&String::from_utf8_lossy(&out.stdout), port)?;
+        let pid = *listeners(port).first()?;
         let name = crate::winproc::program_name(u64::from(pid)).unwrap_or_default();
         Some((pid, name))
     }
@@ -1375,13 +1685,13 @@ pub fn port_owner(port: u16) -> Option<(u32, String)> {
     }
 }
 
-/// The pid that listens on `port` in the output of `netstat -ano -p TCP`
-/// (Windows): `  TCP    127.0.0.1:8080    0.0.0.0:0    LISTENING    1234`.
+/// The pids that listen on `port` in the output of `netstat -ano` (Windows):
+/// `  TCP    127.0.0.1:8080    0.0.0.0:0    LISTENING    1234`.
 /// The state column is translated on a localized system, so a listener is
 /// told by its remote address, which only a listener has as port 0.
 #[cfg_attr(not(windows), allow(dead_code))] // tested everywhere
-fn netstat_listener(text: &str, port: u16) -> Option<u32> {
-    text.lines().find_map(|line| {
+fn netstat_listeners(text: &str, port: u16) -> Vec<u32> {
+    let listener = |line: &str| {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() != 5 || !cols[0].eq_ignore_ascii_case("TCP") {
             return None;
@@ -1391,11 +1701,27 @@ fn netstat_listener(text: &str, port: u16) -> Option<u32> {
         (local_port == port && remote_port == "0")
             .then(|| cols[4].parse().ok())
             .flatten()
-    })
+    };
+    text.lines().filter_map(listener).collect()
 }
 
 #[cfg(target_os = "linux")]
 fn linux_port_owner(port: u16) -> Option<(u32, String)> {
+    let pid = *linux_listeners(port).first()?;
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let mut text = String::from_utf8_lossy(&cmdline)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.chars().count() > 100 {
+        text = text.chars().take(100).collect::<String>() + "...";
+    }
+    Some((pid, text))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_listeners(port: u16) -> Vec<u32> {
     let mut inodes = Vec::new();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(text) = fs::read_to_string(table) else {
@@ -1416,37 +1742,37 @@ fn linux_port_owner(port: u16) -> Option<(u32, String)> {
         }
     }
     if inodes.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let holds = |pid: &u32| {
+        let fds = fs::read_dir(format!("/proc/{pid}/fd"));
+        fds.into_iter().flatten().flatten().any(|fd| {
+            fs::read_link(fd.path())
+                .is_ok_and(|to| inodes.iter().any(|i| to.as_os_str() == i.as_str()))
+        })
+    };
     let mut pids: Vec<u32> = fs::read_dir("/proc")
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(holds)
         .collect();
     crate::order::sort(&mut pids);
-    for pid in pids {
-        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            let Ok(target) = fs::read_link(fd.path()) else {
-                continue;
-            };
-            if inodes.iter().any(|i| target.as_os_str() == i.as_str()) {
-                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                let mut text = String::from_utf8_lossy(&cmdline)
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if text.chars().count() > 100 {
-                    text = text.chars().take(100).collect::<String>() + "...";
-                }
-                return Some((pid, text));
-            }
-        }
-    }
-    None
+    pids
+}
+
+/// The project whose `giong dev`, or its service, is process `pid`.
+fn project_of(pid: u32) -> Option<PathBuf> {
+    registered().into_iter().find(|root| {
+        let state = read_state(root).unwrap_or(Value::Null);
+        [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)))
+    })
+}
+
+/// The project whose `giong dev` serves on `port`.
+pub fn port_project(port: u16) -> Option<PathBuf> {
+    project_of(*listeners(port).first()?)
 }
 
 /// What to say about the process that holds `port`: who it is and how to
@@ -1458,18 +1784,13 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
     } else {
         format!("pid {pid}, {command}")
     };
-    for root in registered() {
-        let state = read_state(&root).unwrap_or(Value::Null);
-        let ours =
-            [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)));
-        if ours {
-            return Some(format!(
-                "giong dev of {} listens there ({shown}): serve this one on another port, with \
-                 --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
-                 done with it, run giong dev stop in that project",
-                root.display()
-            ));
-        }
+    if let Some(root) = project_of(pid) {
+        return Some(format!(
+            "giong dev of {} listens there ({shown}): serve this one on another port, with \
+             --listen 127.0.0.1:PORT or LISTEN in .env, or, if you started that one and are \
+             done with it, run giong dev stop in that project",
+            root.display()
+        ));
     }
     let kill = if cfg!(windows) {
         format!("taskkill /PID {pid} /F")
@@ -1484,6 +1805,22 @@ pub fn port_owner_fix(port: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `giong db up` writes `.gitignore`, for which the runner builds: a start
+    /// that failed for want of the database was then no failure any more, and
+    /// the one under way could miss the database too.
+    #[test]
+    fn a_service_that_does_not_serve_yet_may_miss_the_database() {
+        for (state, may) in [
+            (json!({"failure": {"stage": "start"}}), true),
+            (json!({"failure": {"stage": "exited"}}), true),
+            (json!({"failure": {"stage": "build"}}), false),
+            (json!({"failure": null, "service_pid": null}), true),
+            (json!({"failure": null, "service_pid": 7}), false),
+        ] {
+            assert_eq!(may_miss_a_database(&state), may, "{state}");
+        }
+    }
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -1533,6 +1870,25 @@ mod tests {
             runner_argv(&v("dev --json --background -- --background x")),
             v("dev --json -- --background x")
         );
+    }
+
+    /// `giong dev log` got no hint at all, and neither did the words of
+    /// docker compose.
+    #[test]
+    fn a_word_giong_dev_does_not_have_names_the_command_for_it() {
+        for (word, names) in [
+            ("log", "did you mean giong dev logs?"),
+            ("stauts", "did you mean giong dev status?"),
+            ("restart", "giong dev stop, then giong dev --background"),
+            ("start", "giong dev --background"),
+            ("ps", "giong dev status"),
+            ("down", "giong dev stop"),
+        ] {
+            let f = unknown_word(word);
+            assert_eq!(f.code, Code::USAGE);
+            assert!(f.fix.contains(names), "{word}: {}", f.fix);
+        }
+        assert!(unknown_word("banana").fix.starts_with("the words are "));
     }
 
     #[test]
@@ -1856,12 +2212,14 @@ mod tests {
                     \x20 TCP    127.0.0.1:8080         127.0.0.1:50000        ESTABLISHED     77\r\n\
                     \x20 TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900\r\n\
                     \x20 TCP    127.0.0.1:8080         0.0.0.0:0              ABHÖREN         4242\r\n\
-                    \x20 TCP    [::1]:9000             [::]:0                 LISTENING       31\r\n";
-        assert_eq!(netstat_listener(text, 8080), Some(4242));
-        assert_eq!(netstat_listener(text, 9000), Some(31));
-        assert_eq!(netstat_listener(text, 135), Some(900));
-        assert_eq!(netstat_listener(text, 50000), None);
-        assert_eq!(netstat_listener(text, 1), None);
+                    \x20 TCP    [::1]:9000             [::]:0                 LISTENING       31\r\n\
+                    \x20 TCP    [::1]:8080             [::]:0                 LISTENING       32\r\n\
+                    \x20 UDP    0.0.0.0:135            *:*                                    33\r\n";
+        assert_eq!(netstat_listeners(text, 8080), [4242, 32]);
+        assert_eq!(netstat_listeners(text, 9000), [31]);
+        assert_eq!(netstat_listeners(text, 135), [900]);
+        assert!(netstat_listeners(text, 50000).is_empty());
+        assert!(netstat_listeners(text, 1).is_empty());
     }
 
     #[test]

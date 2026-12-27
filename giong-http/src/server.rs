@@ -254,9 +254,10 @@ pub trait Transport: 'static {
     #[doc(hidden)]
     fn idle(&self) {}
 
-    /// How many bytes the peer's side has taken so far (the low 32 bits), if
-    /// the transport can tell: how `write_timeout` tells a slow client from
-    /// one that takes nothing (see `crate::stall`). Not part of the API.
+    /// How many bytes the peer's side has taken so far (the low 32 bits), or
+    /// any count that moves when it takes some, if the transport can tell:
+    /// how `write_timeout` tells a slow client from one that takes nothing
+    /// (see `crate::stall`). Not part of the API.
     #[doc(hidden)]
     fn taken(&self) -> Option<u32> {
         None
@@ -435,9 +436,12 @@ impl Transport for TcpStream {
         TcpStream::recv(self)
     }
 
-    #[cfg(target_os = "linux")]
     fn taken(&self) -> Option<u32> {
-        stall::taken(fd_of(self))
+        #[cfg(target_os = "linux")]
+        if let Some(taken) = stall::taken(fd_of(self)) {
+            return Some(taken);
+        }
+        self.sent_late().map(u32::from)
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {

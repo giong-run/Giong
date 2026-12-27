@@ -161,6 +161,27 @@ pub fn run(plan: &Plan) -> Outcome {
     }
 }
 
+/// One request by itself, outside any load: the status of its answer, or why
+/// there was none.
+pub fn once(addr: SocketAddr, req: &Request, timeout: Duration) -> Result<u16, String> {
+    let plan = Plan {
+        addr,
+        requests: Vec::new(),
+        conns: 1,
+        rate: None,
+        warmup: Duration::ZERO,
+        duration: Duration::ZERO,
+        timeout,
+    };
+    exchange(
+        &plan,
+        &mut None,
+        &mut Outcome::default(),
+        req,
+        Instant::now() + timeout,
+    )
+}
+
 fn connection(plan: &Plan, conns: usize, i: usize, start: Instant) -> Outcome {
     let mut out = Outcome::default();
     let window = start + plan.warmup;

@@ -21,8 +21,17 @@
 //!
 //! The addresses come from `--listen`, or `LISTEN` in the environment or in
 //! `.env`, or else in `.env.example` (a project fresh from `giong new` has
-//! no `.env`). Without one, or on a giong older than 1.5, or on Windows, the
-//! old build is stopped before the new one starts.
+//! no `.env`). They are read again at each start, so a `LISTEN` changed in
+//! `.env` moves the service. Without one, or on a giong older than 1.5, or on
+//! Windows, the old build is stopped before the new one starts.
+//!
+//! In a workspace the service gets the `.env` of the workspace's root and of
+//! its own package, whose values win.
+//!
+//! The files it watches are the project's and those of every package the
+//! service is built from that is read from disk (a path dependency outside
+//! the project, a `[patch]` with a path): cargo names them in each build
+//! ([`Dev::watch_packages`]).
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -39,7 +48,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -56,7 +65,7 @@ use crate::args::{Args, Flag, Kind};
 use crate::build;
 use crate::code::Code;
 use crate::dotenv;
-use crate::project::Project;
+use crate::project::{self, Project};
 use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
@@ -86,9 +95,10 @@ pub const COMMAND: Command = Command {
             than the files: a build that fails, or a new build that stops before it serves, stops \
             the running one too and closes the port, and giong dev status and the dashboard say \
             why; the next save builds and starts again. A change to .env alone restarts without \
-            building. The service \
-            gets the variables of .env, WORKERS=2 (unless set, or --prod-like), RUST_BACKTRACE=1 \
-            and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
+            building, on the new address when LISTEN changed. It watches the project and the \
+            path dependencies outside it. The service gets the variables of .env (in a \
+            workspace the root's, then its own package's), WORKERS=2 (unless set, or \
+            --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. --once builds, runs the service until it exits, and stops. \
             The listening addresses come from --listen or LISTEN (environment, then .env, then \
             .env.example); \
             0.0.0.0 or [::] is served on loopback (127.0.0.1, ::1) unless --lan is given. \
@@ -204,6 +214,9 @@ const DELETED_AFTER: Duration = Duration::from_secs(3);
 /// itself before the next one tells it to: past the 250 ms in which giong
 /// counts a second signal as the first.
 const LEFT_OVER_LEAVES: Duration = Duration::from_secs(1);
+/// How many ports after the project's own a linked git worktree looks at for
+/// a free one: more worktrees than that are hardly served at once.
+const OTHER_PORTS: u16 = 50;
 /// How long a new build must stay up after it binds before it counts as
 /// started and the running one is retired: a build that binds and then
 /// fails in its start-up is a failed start (#431). The running one stops
@@ -231,6 +244,16 @@ const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
+/// The file in `.giong/` by which `giong db` asks the runner to start the
+/// service again on the database it changed ([`devctl::ask_restart`]).
+pub(crate) const RESTART_FILE: &str = "restart";
+/// The file in `.giong/` by which `giong db reset` has the runner stop the
+/// service, which holds the SQLite file, for as long as the file is there
+/// ([`devctl::ask_let_go`]). It names the process that asks.
+pub(crate) const LET_GO_FILE: &str = "let-go";
+/// How long the service stays stopped for a `giong db reset` that does not end:
+/// one that Ctrl-Z stopped, say.
+const LET_GO_AT_MOST: Duration = Duration::from_secs(120);
 /// The last lines of a service's output kept for a report, once its
 /// backtraces are cut to the project's own frames ([`trim_backtraces`]).
 const TAIL: usize = 40;
@@ -244,13 +267,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         Some("wait") => return devctl::wait(args),
         Some("logs") => return devctl::logs(args),
         Some("stop") => return devctl::stop(args),
-        Some(word) => {
-            return Err(Failure::new(
-                Code::USAGE,
-                format!("giong dev has no word {word:?}"),
-                "the words are status, wait, logs and stop; arguments for the service go after --",
-            ))
-        }
+        Some(word) => return Err(devctl::unknown_word(word)),
         None => {}
     }
     if args.has("all")
@@ -269,7 +286,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         return devctl::background(args, &argv);
     }
-    let project = Project::here()?;
+    let project = devctl::project_here()?;
     let mut dev = Dev::new(project, args)?;
     let result = dev.serve();
     dev.shutdown();
@@ -371,9 +388,23 @@ struct Dev {
     json: bool,
     package: String,
     bin: String,
+    /// The directory of the package that has the binary.
+    package_dir: PathBuf,
+    /// Whose `.env` and `.env.example` the service gets ([`dotenv::folders`]).
+    settings: Vec<PathBuf>,
+    /// The packages the service is built from that are read from disk, by
+    /// directory, as the last build named them ([`Dev::note_packages`]).
+    local: BTreeSet<PathBuf>,
+    /// They, or a Cargo.toml, changed, and the watcher was not told yet.
+    local_changed: bool,
+    /// When the last build began, by the clock of the file system.
+    build_began: SystemTime,
     release: bool,
     service_args: Vec<String>,
     workers: Option<String>,
+    /// The `WORKERS` the service gets, as of the last start; `None`: its own
+    /// choice.
+    given_workers: Option<String>,
     prod_like: bool,
     once: bool,
     grace: Duration,
@@ -381,10 +412,25 @@ struct Dev {
     ready_timeout: Duration,
     /// The dashboard's port, with --ui or --ui-port.
     ui: Option<u16>,
+    /// `--listen` as given, and `--lan`: what [`address`] reads besides the
+    /// environment and the settings.
+    listen_flag: Option<String>,
+    lan: bool,
+    /// The addresses whose sockets the service is handed; empty when it
+    /// binds by itself.
     listen: Vec<SocketAddr>,
     /// The addresses the service is told to listen on (`LISTEN`), after
     /// [`loopback_unless_lan`]; empty: the service's own choice.
     addresses: Vec<SocketAddr>,
+    /// The ones the settings name ([`address`]).
+    wanted: Vec<SocketAddr>,
+    /// The addresses last told: the project's files name them, or a note did
+    /// ([`Dev::say_other_ports`]).
+    told: Vec<SocketAddr>,
+    /// How many ports after one in use may be taken instead of it:
+    /// [`OTHER_PORTS`] in a linked git worktree whose address comes from the
+    /// files, which name the same one in every worktree; else none.
+    other_ports: u16,
     #[cfg(unix)]
     listeners: Vec<std::os::fd::OwnedFd>,
     /// The listening sockets while nothing serves, where the port cannot be
@@ -423,6 +469,9 @@ struct Dev {
     /// began (Unix ms), written once what it found was built and served or
     /// failed: a waiter that asked before then has its answer.
     synced_at: Option<u64>,
+    /// When a request of `giong db` to start the service again was last
+    /// taken ([`Dev::restart_asked`]).
+    restart_taken_at: Option<u64>,
     report: Report,
     /// `--background` started this runner (its events go to
     /// `.giong/runner.log`, and it has a process group of its own).
@@ -618,7 +667,7 @@ impl Dev {
             )
         })?;
         let left_over = refuse_if_running(&state_dir, &project.target_dir)?;
-        let (package, bin) = pick_binary(&project, args.value("bin"))?;
+        let (package, bin, package_dir) = pick_binary(&project, args.value("bin"))?;
         let workers = match args.number::<u32>("workers")? {
             Some(0) => {
                 return Err(Failure::new(
@@ -629,34 +678,9 @@ impl Dev {
             }
             n => n.map(|n| n.to_string()),
         };
-        let env_file = dotenv::read(&project.root.join(".env"))
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-        let mut listen = listen_addresses(args.value("listen"), &env_file)?;
-        // A project fresh from `giong new` has .env.example and no .env:
-        // its LISTEN is the address the service binds by default, and
-        // knowing it lets giong dev hand the socket down. Not with --once,
-        // for a program that may never listen.
-        let mut notes = Vec::new();
-        if listen.is_empty() && !args.has("once") {
-            let example = dotenv::read(&project.root.join(".env.example"))
-                .map(|(v, _)| v)
-                .unwrap_or_default();
-            match example_listen(&example) {
-                Ok(addrs) if !addrs.is_empty() => {
-                    let text: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-                    notes.push(format!(
-                        "no LISTEN in --listen, the environment or .env: serving on \
-                         .env.example's, {}",
-                        text.join(", ")
-                    ));
-                    listen = addrs;
-                }
-                Ok(_) => {}
-                Err(f) => notes.push(format!("{} (ignored)", f.what)),
-            }
-        }
-        let (listen, network) = loopback_unless_lan(listen, args.has("lan"));
+        let settings = dotenv::folders(&project.root, &package_dir);
+        let (listen_flag, lan) = (args.value("listen").map(String::from), args.has("lan"));
+        let address = address(listen_flag.as_deref(), lan, args.has("once"), &settings)?;
         let log_path = state_dir.join("dev.log");
         let log = DevLog::create(&log_path, LOG_CAP).map_err(|e| {
             Failure::new(
@@ -670,8 +694,14 @@ impl Dev {
             json: args.json(),
             package,
             bin,
+            package_dir,
+            settings,
+            local: BTreeSet::new(),
+            local_changed: false,
+            build_began: SystemTime::now(),
             release: args.has("release"),
             service_args: args.rest.clone(),
+            given_workers: workers.clone(),
             workers,
             prod_like: args.has("prod-like"),
             once: args.has("once"),
@@ -681,8 +711,13 @@ impl Dev {
                 Some(port) => Some(port),
                 None => args.has("ui").then_some(crate::dashboard::PORT),
             },
+            listen_flag,
+            lan,
             listen: Vec::new(),
-            addresses: listen.clone(),
+            addresses: Vec::new(),
+            wanted: Vec::new(),
+            told: Vec::new(),
+            other_ports: 0,
             #[cfg(unix)]
             listeners: Vec::new(),
             #[cfg(unix)]
@@ -700,6 +735,7 @@ impl Dev {
             failure: None,
             starting: false,
             synced_at: None,
+            restart_taken_at: None,
             recent_errors: Arc::new(Mutex::new(RecentErrors::default())),
             newest: None,
             warnings: Vec::new(),
@@ -707,7 +743,8 @@ impl Dev {
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
             filled_for: None,
-            warm: (args.has("warm") && !args.has("once")).then(|| warm::Warm::new(&project.root)),
+            warm: (args.has("warm") && !args.has("once"))
+                .then(|| warm::Warm::new(&project.root, project.settings_here())),
             missing_since: None,
             unbuilt: Vec::new(),
             given_up: 0,
@@ -716,26 +753,154 @@ impl Dev {
             containers_read: Instant::now(),
             project,
         };
-        // A stop asked of a runner that had already gone, and a warm build
-        // asked to make way.
+        // A stop or a restart asked of a runner that had already gone, and a
+        // warm build asked to make way.
         let _ = fs::remove_file(state_dir.join("stop"));
+        let _ = fs::remove_file(state_dir.join(RESTART_FILE));
+        let _ = fs::remove_file(state_dir.join(LET_GO_FILE));
         let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
-        for note in notes {
-            dev.say("note", note, json!({}));
+        if !left_over.is_empty() {
+            dev.finish_left_over(&left_over);
         }
-        for finding in network {
-            dev.say(
+        dev.set_address(address);
+        #[cfg(unix)]
+        dev.bind()?;
+        Ok(dev)
+    }
+
+    /// Takes `address` as where the service listens, and says what there is
+    /// to say about it. The sockets of the one before are closed; the new
+    /// ones are bound by [`Dev::bind`].
+    fn set_address(&mut self, address: Address) {
+        #[cfg(unix)]
+        {
+            self.listeners.clear();
+            self.closing.clear();
+        }
+        self.listen.clear();
+        // Said once, not again when the address moves.
+        let first = self.addresses.is_empty();
+        if let Some(note) = address.note {
+            self.say("note", note, json!({}));
+        }
+        let from_files = self.listen_flag.is_none() && !address.listen.is_empty();
+        self.other_ports = if from_files && may_take_another_port(&self.project.root) {
+            OTHER_PORTS
+        } else {
+            0
+        };
+        self.addresses.clone_from(&address.listen);
+        self.told.clone_from(&address.listen);
+        self.wanted = address.listen;
+        for finding in address.network {
+            self.say(
                 "warning",
                 finding.title.clone(),
                 json!({"code": finding.code.to_string(), "detail": finding.detail, "fix": finding.fix}),
             );
-            dev.report.push(finding);
+            self.report.push(finding);
         }
-        if !left_over.is_empty() {
-            dev.finish_left_over(&left_over, &listen);
+        if self.addresses.is_empty() {
+            if !self.once {
+                self.say(
+                    "note",
+                    "no LISTEN address (in --listen, the environment, .env or .env.example): each \
+                     restart stops the old build first, so connections are refused for a moment"
+                        .into(),
+                    json!({}),
+                );
+            }
+            return;
         }
-        dev.bind(listen)?;
-        Ok(dev)
+        #[cfg(unix)]
+        if giong_takes_sockets(&self.project) {
+            self.listen = self.addresses.clone();
+            return;
+        }
+        if first {
+            let why = if cfg!(unix) {
+                "this project's giong is older than 1.5, which cannot share giong dev's sockets: \
+                 each restart stops the old build first"
+            } else {
+                "on Windows each restart stops the old build first"
+            };
+            self.say("note", why.into(), json!({}));
+        }
+        self.look_for_ports(&self.addresses.clone(), &[]);
+    }
+
+    /// Where the service binds by itself: serves `wanted`, each on the next
+    /// free port when its own is in use, as the `refused` ones are whatever a
+    /// look finds. False when there is none it may take. The ports are only
+    /// looked at, so another program may still be first
+    /// ([`Dev::start_where_free`]).
+    fn look_for_ports(&mut self, wanted: &[SocketAddr], refused: &[SocketAddr]) -> bool {
+        if self.other_ports == 0 {
+            return false;
+        }
+        let free = on_free_ports(wanted, self.other_ports, |a| {
+            if refused.contains(&a) {
+                return Err(std::io::ErrorKind::AddrInUse.into());
+            }
+            look_at(a)
+        });
+        if let Ok(free) = &free {
+            self.addresses = free.iter().map(|(a, ())| *a).collect();
+        }
+        free.is_ok()
+    }
+
+    /// Starts a service that binds by itself, and again on the next free port
+    /// when its own bind is refused, if it may have another. The refusal
+    /// counts, not a look afterwards: the program that had the port may have
+    /// ended since. But a service refused twice in a row where nobody is
+    /// found wants a port that is not among its addresses: they stay, and the
+    /// next start is on them.
+    fn start_where_free(&mut self, exe: &Path) -> Result<Service, Finding> {
+        let wanted = self.addresses.clone();
+        let mut refused = Vec::new();
+        let mut nobody_there = false;
+        loop {
+            let started = self.start(exe, false);
+            if !matches!(&started, Err(f) if f.code == Code::PORT_IN_USE) {
+                return started;
+            }
+            let mut used = self.addresses.clone();
+            used.retain(|a| look_at(*a).is_err());
+            let nobody_twice = nobody_there && used.is_empty();
+            nobody_there = used.is_empty();
+            if nobody_there {
+                used.clone_from(&self.addresses);
+            }
+            refused.extend(used);
+            if nobody_twice || !self.look_for_ports(&wanted, &refused) {
+                self.addresses = wanted;
+                return started;
+            }
+        }
+    }
+
+    /// Says which other ports are served than those told so far, once they
+    /// are held: by this runner's sockets, or by the service that binds them.
+    fn say_other_ports(&mut self) {
+        let told = std::mem::replace(&mut self.told, self.addresses.clone());
+        for (addr, other) in told
+            .iter()
+            .zip(&self.addresses)
+            .filter(|(told, now)| told != now)
+        {
+            let holder = devctl::port_project(addr.port())
+                .map(|root| format!(" (giong dev of {})", root.display()))
+                .unwrap_or_default();
+            self.say(
+                "note",
+                format!(
+                    "{addr} is in use{holder}: this git worktree is served on {other} \
+                     (--listen or LISTEN names another)"
+                ),
+                json!({"wanted": addr.to_string(), "listen": other.to_string()}),
+            );
+        }
     }
 
     /// Waits for the services of the runner before this one: the build that
@@ -743,7 +908,7 @@ impl Dev {
     /// runner ends at once at Ctrl-C, a service after the requests it has:
     /// started again right away, giong dev found the port in use, by the very
     /// service it had just stopped.
-    fn finish_left_over(&mut self, services: &[LeftOver], listen: &[SocketAddr]) {
+    fn finish_left_over(&mut self, services: &[LeftOver]) {
         for service in services {
             self.say(
                 "note",
@@ -772,79 +937,75 @@ impl Dev {
             }
         }
         // A process that ends is gone, as macOS tells it, a moment before the
-        // port it held is free.
+        // port it held is free. Only that one is waited for: in a git worktree
+        // the port that the files name may be another giong dev's for good.
         let until = Instant::now() + LEFT_OVER_LEAVES;
-        while listen.iter().any(|a| in_use(*a)) && Instant::now() < until {
+        let held = || services.iter().flat_map(|s| &s.addresses);
+        while held().any(|a| in_use(*a)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Binds the listening sockets the service will share (Unix, and a giong
-    /// that takes them).
-    fn bind(&mut self, listen: Vec<SocketAddr>) -> Result<(), Failure> {
-        if listen.is_empty() {
-            if self.once {
-                return Ok(());
-            }
-            self.say(
-                "note",
-                "no LISTEN address (in --listen, the environment, .env or .env.example): each \
-                 restart stops the old build first, so connections are refused for a moment"
-                    .into(),
-                json!({}),
-            );
-            return Ok(());
+    /// Binds the listening sockets the service will share, unless they are
+    /// open: they are closed while nothing can serve, or could not be
+    /// ([`Dev::stop_serving`]). The one that finds a port free is the one that
+    /// serves: a port let go again could be another giong dev's a moment later.
+    #[cfg(unix)]
+    fn bind(&mut self) -> Result<(), Failure> {
+        if self.listeners.is_empty() {
+            self.listeners = std::mem::take(&mut self.closing);
         }
-        #[cfg(unix)]
-        {
-            if !giong_takes_sockets(&self.project) {
-                self.say(
-                    "note",
-                    "this project's giong is older than 1.5, which cannot share giong dev's \
-                     sockets: each restart stops the old build first"
-                        .into(),
-                    json!({}),
-                );
-                return Ok(());
-            }
-            for addr in &listen {
-                let sock = listen_on(*addr)?;
-                self.listeners.push(sock);
-            }
-            self.listen = listen;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = listen;
-            self.say(
-                "note",
-                "on Windows each restart stops the old build first".into(),
-                json!({}),
-            );
+        if self.listeners.is_empty() && !self.listen.is_empty() {
+            let bound = on_free_ports(&self.listen, self.other_ports, crate::devsock::listen_on)
+                .map_err(|(addr, e)| cannot_bind(addr, &e))?;
+            (self.listen, self.listeners) = bound.into_iter().unzip();
+            self.addresses.clone_from(&self.listen);
+            self.say_other_ports();
         }
         Ok(())
+    }
+
+    /// Where the service listens by the settings as they are now.
+    fn address_now(&self) -> Result<Address, Failure> {
+        address(
+            self.listen_flag.as_deref(),
+            self.lan,
+            self.once,
+            &self.settings,
+        )
+    }
+
+    /// Reads the settings again before a start: with another address in
+    /// them, what served is stopped and its sockets are closed, so that
+    /// nothing answers where the service no longer is. Gives the pid of the
+    /// build stopped for it.
+    fn follow_address(&mut self) -> Result<Option<u32>, Failure> {
+        let address = self.address_now()?;
+        if address.listen == self.wanted {
+            return Ok(None);
+        }
+        let stopped = self.current.as_ref().map(|old| old.pid);
+        self.stop_serving();
+        let (was, now) = (shown(&self.wanted), shown(&address.listen));
+        self.say(
+            "note",
+            match (was.is_empty(), now.is_empty()) {
+                (true, _) => format!("LISTEN is {now} now"),
+                (_, true) => format!("LISTEN is not set any more (it was {was})"),
+                _ => format!("LISTEN is {now} now (it was {was})"),
+            },
+            json!({"was": texts(&self.wanted), "listen": texts(&address.listen)}),
+        );
+        self.set_address(address);
+        Ok(stopped)
     }
 
     fn serve(&mut self) -> Result<Report, Failure> {
         devctl::register(&self.project.root);
         // Before the files are first looked at: giong db up writes .env.
         self.start_stopped_databases();
-        let roots = vec![self.project.root.clone()];
-        let mut watcher = Watcher::new(roots.clone());
-        for note in watcher.take_notes() {
-            self.say("note", note, json!({}));
-        }
-        if watcher.seen().truncated {
-            self.report.push(watch_limit());
-            self.say(
-                "warning",
-                format!(
-                    "more than {} files under the project: only the first are watched",
-                    watch::MAX_FILES
-                ),
-                json!({}),
-            );
-        }
+        let mut watcher = Watcher::new(vec![self.project.root.clone()]);
+        self.say_of_watcher(&mut watcher, false);
         if let Some(port) = self.ui {
             self.start_dashboard(port);
         }
@@ -856,22 +1017,32 @@ impl Dev {
         // The first build may have written Cargo.lock: not a change to build
         // again for, nor one of dependencies when it comes with a save made
         // during that build.
-        watcher.set_lock_seen(&Snapshot::take(&roots));
+        let now = Snapshot::take(watcher.roots());
+        watcher.set_lock_seen(&now);
+        // Something under a directory not watched before is newer than the
+        // build that read it: looked at without waiting for an event.
+        let mut look = self.watch_packages(&mut watcher);
         self.say(
             "watching",
             format!(
                 "watching {} for changes (Ctrl-C stops)",
-                self.project.root.display()
+                self.shown_roots(watcher.roots()).join(", ")
             ),
-            json!({"watch": watcher.mode()}),
+            json!({"watch": watcher.mode(),
+                   "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
         );
-        let mut asked = None;
+        let (mut asked, mut again) = (None, false);
         loop {
+            // `giong db reset` asked for the database: a start follows.
+            again |= self.let_go_asked();
             // `giong dev wait` asked: the files are looked at now, and once
             // what changed is built and served (or failed), the time of the
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
             asked = self.wait_asked().or(asked);
+            // `giong db` asked for a start on the database it changed. What
+            // it wrote (.env) is looked at now too, so one start does both.
+            again |= self.restart_asked();
             // The build starts right after a save, and is given up when
             // another one follows; the files settle before the next.
             watcher.hurry(self.deps_built && self.given_up == 0);
@@ -880,15 +1051,21 @@ impl Dev {
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
             let before = self.build.state;
-            let changes = if asked.is_some() || !self.unbuilt.is_empty() {
+            let look_again = std::mem::take(&mut look);
+            let changes = if asked.is_some() || again || look_again || !self.unbuilt.is_empty() {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
                 // waits for a look at the files rather than for this wait,
-                // or `giong check` or `giong test` asks the warm build to
-                // make way.
-                let request = state::dir(&self.project.root).join(WAIT_FILE);
-                let make_way = state::dir(&self.project.root).join(warm::YIELD_FILE);
+                // `giong db` asks for a start or for the database, or `giong
+                // check` or `giong test` asks the warm build to make way. What
+                // has the name of a request already was not taken as one
+                // ([`state::take`]): it would end every wait.
+                let root = self.project.root.clone();
+                let dir = state::dir(&root);
+                let mut requests = vec![dir.join(WAIT_FILE), dir.join(RESTART_FILE)];
+                requests.extend(self_warms.then(|| dir.join(warm::YIELD_FILE)));
+                requests.retain(|r| !state::exists(r));
                 // Both closures need the runner, and never run at once.
                 let runner = RefCell::new(&mut *self);
                 let mut asked = || {
@@ -896,7 +1073,8 @@ impl Dev {
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
-                    state::exists(&request) || (self_warms && state::exists(&make_way))
+                    requests.iter().any(|r| state::exists(r))
+                        || devctl::let_go_asked(&root).is_some()
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
                 watcher.next_until(POLL, &mut seen, &mut asked)
@@ -917,10 +1095,27 @@ impl Dev {
             self.make_way_if_asked();
             self.tick_warm();
             self.write_state_on_errors();
+            let (starts, looked) = (self.starts, changes.is_some());
             if let Some(changes) = self.with_unbuilt(changes) {
                 self.changed(changes, before, &mut watcher);
             }
             if self.unbuilt.is_empty() {
+                // Not when the changes started it already.
+                if std::mem::take(&mut again) && self.starts == starts {
+                    if self.exe.is_some() {
+                        self.restart(Instant::now());
+                    } else if !looked {
+                        self.rebuild(Instant::now(), &[], None);
+                    }
+                }
+            }
+            if self.local_changed {
+                let had = watcher.roots().to_vec();
+                look = self.watch_packages(&mut watcher);
+                self.say_new_roots(&had, watcher.roots());
+            }
+            // Not while a change waits for its build, or for a look.
+            if self.unbuilt.is_empty() && !look {
                 if let Some(at) = asked.take() {
                     self.synced_at = Some(at);
                     self.write_state();
@@ -946,6 +1141,121 @@ impl Dev {
         Some(watch::Changes { files, seen_at })
     }
 
+    /// Says what the watcher has to say: why it polls, and that there are
+    /// more files than it watches unless `said` already.
+    fn say_of_watcher(&mut self, watcher: &mut Watcher, said: bool) {
+        for note in watcher.take_notes() {
+            self.say("note", note, json!({}));
+        }
+        if watcher.seen().truncated && !said {
+            self.report.push(watch_limit());
+            self.say(
+                "warning",
+                format!(
+                    "more than {} files under the project and its path dependencies: only the \
+                     first are watched",
+                    watch::MAX_FILES
+                ),
+                json!({}),
+            );
+        }
+    }
+
+    /// Has the watcher follow the packages of the last build, when they are
+    /// not those of the build before it. This comes after the build, from
+    /// cargo's own messages: it costs a save nothing, and nothing has to be
+    /// asked of cargo first. A file saved in a new directory while the build
+    /// ran is a change ([`Watcher::set_roots`]): true when there is one.
+    fn watch_packages(&mut self, watcher: &mut Watcher) -> bool {
+        if !std::mem::take(&mut self.local_changed) {
+            return false;
+        }
+        let mut roots = watch::roots(&self.project.root, &self.local);
+        if self.build.state == "failed" {
+            // What was read before may be what broke the build, by being gone.
+            let had = watcher.roots().iter().filter(|r| !roots.contains(r));
+            let had: Vec<PathBuf> = had.cloned().collect();
+            roots.extend(had);
+        }
+        if roots == watcher.roots() {
+            return false;
+        }
+        let said = watcher.seen().truncated;
+        let newer = watcher.set_roots(roots, self.build_began);
+        self.say_of_watcher(watcher, said);
+        newer
+    }
+
+    /// The directories watched, as people read them: the project's whole
+    /// path, then the others as seen from it.
+    fn shown_roots(&self, roots: &[PathBuf]) -> Vec<String> {
+        roots
+            .iter()
+            .map(|r| {
+                if *r == self.project.root {
+                    r.display().to_string()
+                } else {
+                    watch::relative(&self.project.root, r)
+                }
+            })
+            .collect()
+    }
+
+    /// Says which directories are watched since the last build, and which
+    /// no longer are.
+    fn say_new_roots(&self, had: &[PathBuf], has: &[PathBuf]) {
+        let only = |a: &[PathBuf], b: &[PathBuf]| -> Vec<PathBuf> {
+            a.iter().filter(|r| !b.contains(r)).cloned().collect()
+        };
+        for (word, roots) in [
+            ("watching", only(has, had)),
+            ("no longer watching", only(had, has)),
+        ] {
+            if !roots.is_empty() {
+                self.say(
+                    "note",
+                    format!("{word} {}", self.shown_roots(&roots).join(", ")),
+                    json!({"roots": has.iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
+                );
+            }
+        }
+    }
+
+    /// Keeps the packages that cargo named in a build ([`build::Outcome`]).
+    /// After a build that failed they may not be all of them: those of the
+    /// last build stay. Cargo names none when it cannot read a manifest, and
+    /// the package whose fix would mend that may be a new one: then what the
+    /// manifests name by path is added.
+    fn note_packages(&mut self, outcome: &mut build::Outcome) {
+        let mut local = std::mem::take(&mut outcome.local);
+        if !outcome.ok {
+            if local.is_empty() {
+                let from = [self.project.root.clone(), self.package_dir.clone()];
+                local = project::declared_packages(from);
+            }
+            local.extend(self.local.iter().cloned());
+        }
+        // As the watcher names the files in them.
+        let local = local.iter().map(|p| watch::resolved(p)).collect();
+        if local != self.local {
+            self.local = local;
+            self.local_changed = true;
+        }
+    }
+
+    /// Whether a changed file can matter to the service only through its
+    /// build ([`watch::build_only`]), by its place in its own package: a
+    /// path dependency's tests and documentation are like the project's.
+    fn build_only(&self, path: &Path) -> bool {
+        let packages = self.local.iter().chain(std::iter::once(&self.project.root));
+        // Outside of all of them there is the Cargo.toml of a dependency's
+        // workspace ([`watch::roots`]).
+        let package = watch::deepest(packages, path)
+            .map(PathBuf::as_path)
+            .or(path.parent());
+        package.is_some_and(|dir| watch::build_only(dir, path))
+    }
+
     /// Builds or restarts for what changed, as the change asks.
     fn changed(&mut self, changes: watch::Changes, before: &'static str, watcher: &mut Watcher) {
         let changed_at = changes.seen_at;
@@ -953,12 +1263,7 @@ impl Dev {
         let shown: Vec<String> = changed
             .iter()
             .take(3)
-            .map(|p| {
-                p.strip_prefix(&self.project.root)
-                    .unwrap_or(p)
-                    .display()
-                    .to_string()
-            })
+            .map(|p| watch::relative(&self.project.root, p))
             .collect();
         let more = changed.len().saturating_sub(3);
         self.say(
@@ -974,6 +1279,8 @@ impl Dev {
             ),
             json!({"files": changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
         );
+        // It may name another workspace to read settings from.
+        self.local_changed |= changed.iter().any(|p| p.ends_with("Cargo.toml"));
         match watch::classify(&changed) {
             // Without a binary of the code as it is (the last build
             // failed), a change to .env builds: the binary before the
@@ -996,11 +1303,72 @@ impl Dev {
     /// asked is on disk by then, so the look that follows sees it.
     fn wait_asked(&self) -> Option<u64> {
         let request = state::dir(&self.project.root).join(WAIT_FILE);
-        if !state::exists(&request) {
-            return None;
+        state::take(&request).then(unix_ms)
+    }
+
+    /// `giong db` asked for the service to start again (`.giong/restart`).
+    fn restart_asked(&mut self) -> bool {
+        let request = state::dir(&self.project.root).join(RESTART_FILE);
+        if !state::take(&request) {
+            return false;
         }
-        let _ = fs::remove_file(&request);
-        Some(unix_ms())
+        self.restart_taken_at = Some(unix_ms());
+        self.say(
+            "note",
+            "giong db changed the database: the service starts again on it".into(),
+            json!({}),
+        );
+        true
+    }
+
+    /// `giong db reset` asked for the SQLite file (`.giong/let-go`), which
+    /// SQLite gives to nobody while a service has it open: stops the service,
+    /// waits until the request is gone, and says that a start is due. Whoever
+    /// asked may be killed or hang: it is not waited for then. Connections wait
+    /// in the queue of the shared sockets meanwhile.
+    fn let_go_asked(&mut self) -> bool {
+        let root = self.project.root.clone();
+        let request = state::dir(&root).join(LET_GO_FILE);
+        match devctl::let_go_asked(&root) {
+            None => return false,
+            Some(pid) if started(pid).is_none() => {
+                let _ = fs::remove_file(&request);
+                return false;
+            }
+            Some(_) => {}
+        }
+        self.say(
+            "note",
+            "giong db reset needs the database: the service stops until it is done".into(),
+            json!({}),
+        );
+        self.starting = true;
+        if let Some(old) = self.current.take() {
+            self.retire(old);
+            if let Some(r) = self.retiring.last_mut() {
+                r.stopped = true;
+            }
+        }
+        let stop = state::dir(&root).join("stop");
+        let until = Instant::now() + LET_GO_AT_MOST;
+        let (mut told, mut looked) = (None, Instant::now());
+        while let Some(pid) = devctl::let_go_asked(&root).filter(|_| !state::exists(&stop)) {
+            self.reap();
+            // Whoever asked reads there which services still run.
+            if told != Some(self.retiring.len()) {
+                told = Some(self.retiring.len());
+                self.write_state();
+            }
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                if looked >= until || started(pid).is_none() {
+                    let _ = fs::remove_file(&request);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.starting = false;
+        true
     }
 
     /// Starts again the database containers the last `giong dev stop`
@@ -1103,10 +1471,9 @@ impl Dev {
     fn make_way_if_asked(&mut self) {
         let Some(w) = self.warm.as_mut() else { return };
         let request = state::dir(&self.project.root).join(warm::YIELD_FILE);
-        if !state::exists(&request) {
+        if !state::take(&request) {
             return;
         }
-        let _ = fs::remove_file(&request);
         if w.interrupt() {
             self.write_state();
         }
@@ -1128,10 +1495,9 @@ impl Dev {
     /// `giong dev stop` asked this runner to stop (`.giong/stop`).
     fn stop_asked(&self) -> bool {
         let request = state::dir(&self.project.root).join("stop");
-        if !state::exists(&request) {
+        if !state::take(&request) {
             return false;
         }
-        let _ = fs::remove_file(&request);
         self.say("stopping", "giong dev stop asked to stop".into(), json!({}));
         true
     }
@@ -1230,16 +1596,17 @@ impl Dev {
             self.write_state();
         }
         let took = changed_at.elapsed();
-        let addrs: Vec<String> = self.listen.iter().map(|a| a.to_string()).collect();
+        let addrs = texts(&self.listen);
+        let on = texts(&self.addresses);
         self.say(
             "ready",
             format!(
                 "ready in {:.1} s{}{}",
                 took.as_secs_f64(),
-                if addrs.is_empty() {
+                if on.is_empty() {
                     String::new()
                 } else {
-                    format!(", on http://{}", addrs.join(", http://"))
+                    format!(", on http://{}", on.join(", http://"))
                 },
                 if kept {
                     " (the build that served is kept)"
@@ -1248,7 +1615,7 @@ impl Dev {
                 }
             ),
             json!({"pid": pid, "took_ms": took.as_millis() as u64, "listen": addrs,
-                   "restarts": self.restarts, "kept": kept}),
+                   "addresses": on, "restarts": self.restarts, "kept": kept}),
         );
     }
 
@@ -1256,15 +1623,15 @@ impl Dev {
     /// service cannot read while it runs ([`watch::build_only`]) and the
     /// binary cargo just made has the same bytes as the one it runs: a
     /// restart would start the same program with the same environment. In
-    /// any doubt (no fingerprint, a file it cannot read) it restarts.
+    /// any doubt (no fingerprint, a file it cannot read) it restarts, and
+    /// when `.env.example` now names another address.
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
         let serving = current.fingerprint?;
-        if changed.is_empty()
-            || !changed
-                .iter()
-                .all(|p| watch::build_only(&self.project.root, p))
-        {
+        if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
+            return None;
+        }
+        if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
             return None;
         }
         let built = fingerprint(self.exe.as_deref()?)?;
@@ -1317,6 +1684,11 @@ impl Dev {
             w.building();
         }
         self.write_state();
+        // The time of the file just written is the file system's own clock,
+        // which runs a few milliseconds behind the system's.
+        self.build_began = fs::metadata(state::dir(&self.project.root).join("dev.json"))
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
         self.fill_from_store();
@@ -1352,19 +1724,27 @@ impl Dev {
             }
         }
         let root = &self.project.root;
+        let env = if self.release {
+            None
+        } else {
+            build::incremental_in_ci(root, build::FOR_DEV)
+        };
+        let env = env.as_slice();
         let ran = match watcher {
-            None => build::run(root, "build", &cargo_args).map(Some),
+            None => build::run_with(root, "build", &cargo_args, env).map(Some),
             Some(w) => {
-                let ran =
-                    build::run_unless(root, "build", &cargo_args, &mut || w.saved_since(false));
-                match ran {
+                let mut saved = || w.saved_since(false);
+                match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
                     Ok(Some(_)) if w.saved_since(true) => Ok(None),
                     ran => ran,
                 }
             }
         };
         let outcome = match ran {
-            Ok(Some(o)) => o,
+            Ok(Some(mut o)) => {
+                self.note_packages(&mut o);
+                o
+            }
             Ok(None) => return Built::GivenUp,
             Err(f) => {
                 self.build.state = "failed";
@@ -1491,8 +1871,11 @@ impl Dev {
         let Some(exe) = self.exe.clone() else {
             return;
         };
+        let mut stopped_first = match self.follow_address() {
+            Ok(stopped) => stopped,
+            Err(f) => return self.cannot_start(f, None),
+        };
         let shared = self.shares_sockets();
-        let mut stopped_first = None;
         if !shared {
             if let Some(old) = self.current.take() {
                 stopped_first = Some(old.pid);
@@ -1500,30 +1883,18 @@ impl Dev {
             }
             self.wait_for_stopped();
         }
-        // The sockets were closed when nothing could serve: bound again,
-        // unless they could not be.
         #[cfg(unix)]
-        if shared && self.listeners.is_empty() {
-            self.listeners = std::mem::take(&mut self.closing);
+        if let Err(f) = self.bind() {
+            return self.cannot_start(f, stopped_first);
         }
-        #[cfg(unix)]
-        if shared && self.listeners.is_empty() {
-            let bound: Result<Vec<_>, Failure> =
-                self.listen.iter().map(|a| listen_on(*a)).collect();
-            match bound {
-                Ok(listeners) => self.listeners = listeners,
-                Err(f) => {
-                    let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
-                    self.report.push(finding.clone());
-                    let fields = json!({"finding": finding.to_json()});
-                    self.fail("start_failed", "start", finding, fields, None);
-                    return;
-                }
-            }
-        }
+        let again = self.starts > 0;
         self.starting = true;
         self.write_state();
-        let started = self.start(&exe, shared);
+        let started = if shared {
+            self.start(&exe, shared)
+        } else {
+            self.start_where_free(&exe)
+        };
         self.starting = false;
         match started {
             Ok(service) => {
@@ -1531,13 +1902,14 @@ impl Dev {
                 if let Some(old) = self.current.replace(service) {
                     self.retire(old);
                 }
-                if self.served || self.starts > 1 {
+                if again {
                     self.restarts += 1;
                 }
                 self.served = true;
                 self.failure = None;
                 self.write_state();
                 ends_with_us(Role::Starting, None);
+                self.say_other_ports();
                 self.say_ready(changed_at, pid, false);
                 // After "ready", so clients do not wait for it; before any
                 // next build, which runs on this thread.
@@ -1553,6 +1925,15 @@ impl Dev {
                 self.fail("start_failed", "start", finding, fields, stopped_first);
             }
         }
+    }
+
+    /// A start that failed before the service was started: `LISTEN` is no
+    /// address, or it cannot be bound. The next save tries again.
+    fn cannot_start(&mut self, f: Failure, stopped: Option<u32>) {
+        let finding = Finding::new(f.code, Severity::Error, f.what).fix(f.fix);
+        self.report.push(finding.clone());
+        let fields = json!({"finding": finding.to_json()});
+        self.fail("start_failed", "start", finding, fields, stopped);
     }
 
     /// The change did not serve, or the service stopped: the build that
@@ -1710,9 +2091,7 @@ impl Dev {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // .env, read again at each start: a change to it alone restarts.
-        let env_file = dotenv::read(&self.project.root.join(".env"))
-            .map(|(v, _)| v)
-            .unwrap_or_default();
+        let env_file = dotenv::of_service(&self.settings, ".env");
         let set =
             |key: &str| std::env::var_os(key).is_some() || env_file.iter().any(|v| v.key == key);
         for v in &env_file {
@@ -1725,14 +2104,18 @@ impl Dev {
         } else if !self.prod_like && !set("WORKERS") {
             cmd.env("WORKERS", "2");
         }
+        self.given_workers = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "WORKERS")
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            .or_else(|| std::env::var("WORKERS").ok());
         if !set("RUST_BACKTRACE") {
             cmd.env("RUST_BACKTRACE", "1");
         }
         // The addresses giong dev listens on, which may differ from .env's
         // (--listen, or loopback for 0.0.0.0): the service must bind these.
         if !self.addresses.is_empty() {
-            let text: Vec<String> = self.addresses.iter().map(|a| a.to_string()).collect();
-            cmd.env("LISTEN", text.join(","));
+            cmd.env("LISTEN", texts(&self.addresses).join(","));
         }
         let mcp_on = !set("GIONG_MCP");
         if mcp_on {
@@ -1850,7 +2233,15 @@ impl Dev {
                     service.main_panicked.store(false, Ordering::Relaxed);
                     // A build that binds and then fails in its start-up
                     // must not count as started either.
-                    settle_until = Some(floor.max(Instant::now() + SETTLE_AFTER_READY));
+                    let settled = floor.max(Instant::now() + SETTLE_AFTER_READY);
+                    // Until the service binds the port is free to the one of
+                    // another giong dev, which may be what answered: this one
+                    // is to find the port in use then, as with `held`.
+                    settle_until = Some(if another_giong_devs(&probes, service.pid) {
+                        deadline
+                    } else {
+                        settled
+                    });
                     continue;
                 }
                 if now > deadline {
@@ -2380,7 +2771,7 @@ impl Dev {
                 json!({"pid": pid, "started": started, "program": program.display().to_string()})
             })
             .collect();
-        let doc = json!({
+        let mut doc = json!({
             "pid": std::process::id(),
             "pid_started": own_start(),
             "service_pid": current.map(|s| s.pid),
@@ -2393,8 +2784,15 @@ impl Dev {
                 .filter(|s| !s.mcp.as_os_str().is_empty())
                 .map(|s| s.mcp.display().to_string()),
             "mcp_token": Value::Null,
-            "listen": self.listen.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            "addresses": self.addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "listen": texts(&self.listen),
+            "addresses": texts(&self.addresses),
+            // What it was asked to serve, for a second `giong dev
+            // --background` that asks for something else.
+            "package": self.package,
+            "bin": self.bin,
+            "release": self.release,
+            "workers": self.given_workers,
+            "asked": {"args": self.service_args, "prod_like": self.prod_like, "lan": self.lan},
             "background": self.background,
             "log": self.log_path.display().to_string(),
             "restarts": self.restarts,
@@ -2407,6 +2805,11 @@ impl Dev {
             // `--warm` (null without): state, step, took_ms.
             "warm": self.warm.as_ref().map(warm::Warm::to_json),
         });
+        // That it is there tells `giong db` that its requests are taken. With
+        // `--once` none is: the service runs one time.
+        if !self.once {
+            doc["restart_taken_at"] = json!(self.restart_taken_at);
+        }
         let _ = state::replace(&dir.join("dev.json"), format!("{doc:#}\n").as_bytes());
     }
 
@@ -2712,7 +3115,7 @@ fn is_copy_of(stem: &str, name: &str) -> bool {
 /// project, unless that path is longer than a Unix socket address holds
 /// (104 bytes on macOS, 108 on Linux, counting the final NUL); then a folder
 /// of this process's own under /tmp, readable by this user only.
-fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
+pub(crate) fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
     let local = state_dir.join(format!("mcp-{}-{n}.sock", std::process::id()));
     #[cfg(unix)]
     if local.as_os_str().len() > MAX_SOCKET_PATH {
@@ -2818,6 +3221,11 @@ fn says_port_in_use(tail: &str) -> bool {
         || t.contains("addrinuse")
         || t.contains("os error 10048")
         || t.contains("only one usage of each socket address")
+        // WSAEACCES, for a port that another program has on every address
+        // or that Windows keeps, as an error is shown and as unwrap prints it.
+        // A firewall that refuses a connection gives it too.
+        || ((t.contains("os error 10013") || t.contains("code: 10013,"))
+            && !t.contains("cannot connect to"))
 }
 
 fn watch_limit() -> Finding {
@@ -3341,6 +3749,36 @@ fn accepts(addrs: &[SocketAddr]) -> bool {
         .any(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(100)).is_ok())
 }
 
+/// Looks whether `addr` is free for a service that binds it by itself. A bind
+/// alone does not tell on every system: Windows lets one of every address
+/// succeed beside a service on loopback, and the other way round. So the look
+/// is at loopback, where the clients go, and a service that answers counts.
+fn look_at(addr: SocketAddr) -> std::io::Result<()> {
+    let addr = probe_address(addr);
+    if accepts(&[addr]) {
+        return Err(std::io::ErrorKind::AddrInUse.into());
+    }
+    std::net::TcpListener::bind(addr).map(drop)
+}
+
+/// Whether what listens on one of `addrs` is not `service` but the service of
+/// another giong dev, or a giong dev that hands its socket down. Another one
+/// may have the same port of the other IP version: the service listens then.
+fn another_giong_devs(addrs: &[SocketAddr], service: u32) -> bool {
+    let me = u64::from(std::process::id());
+    addrs
+        .iter()
+        .map(|a| devctl::listeners(a.port()))
+        .filter(|pids| !pids.contains(&service))
+        .flatten()
+        .flat_map(|pid| [Some(pid.into()), parent(pid.into())])
+        .flatten()
+        .any(|pid| {
+            let name = program_name(pid);
+            pid != me && name.is_some() && name == program_name(me)
+        })
+}
+
 /// Whether something listens on `addr`, or held it a moment ago.
 fn in_use(addr: SocketAddr) -> bool {
     std::net::TcpListener::bind(addr).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
@@ -3585,6 +4023,8 @@ struct LeftOver {
     when: Value,
     /// Its program, a build of this project, for the same reason.
     exe: PathBuf,
+    /// Where its runner served.
+    addresses: Vec<SocketAddr>,
 }
 
 impl LeftOver {
@@ -3594,6 +4034,12 @@ impl LeftOver {
         let Ok(target) = fs::canonicalize(target) else {
             return Vec::new();
         };
+        let addresses: Vec<SocketAddr> = state["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str()?.parse().ok())
+            .collect();
         let one = |pid: &Value, when: &Value, exe: &Value| {
             // The file may be gone; its folder tells whether a link is on the
             // way.
@@ -3602,6 +4048,7 @@ impl LeftOver {
                 pid: pid.as_u64().filter(|p| *p > 1)?,
                 when: when.clone(),
                 exe: fs::canonicalize(exe.parent()?).ok()?.join(exe.file_name()?),
+                addresses: addresses.clone(),
             };
             (service.exe.starts_with(&target) && service.runs()).then_some(service)
         };
@@ -3676,10 +4123,13 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
     Ok(left_over)
 }
 
-/// The package and binary to run: `--bin`, else the package of the current
-/// directory (or the only one with a binary), its `default-run` or its only
-/// binary.
-fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String), Failure> {
+/// The package and binary to run, and the package's directory: `--bin`, else
+/// the package of the current directory (or the only one with a binary), its
+/// `default-run` or its only binary.
+pub(crate) fn pick_binary(
+    project: &Project,
+    bin: Option<&str>,
+) -> Result<(String, String, PathBuf), Failure> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| project.root.clone());
     let mut candidates: Vec<(String, String, Option<String>, PathBuf)> = Vec::new();
     for p in project.packages() {
@@ -3713,7 +4163,7 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
         return candidates
             .iter()
             .find(|c| c.1 == bin)
-            .map(|c| (c.0.clone(), c.1.clone()))
+            .map(|c| (c.0.clone(), c.1.clone(), c.3.clone()))
             .ok_or_else(|| {
                 Failure::new(
                     Code::USAGE,
@@ -3748,11 +4198,11 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
     }
     if packages.len() == 1 {
         if pool.len() == 1 {
-            return Ok((pool[0].0.clone(), pool[0].1.clone()));
+            return Ok((pool[0].0.clone(), pool[0].1.clone(), pool[0].3.clone()));
         }
         if let Some(d) = &pool[0].2 {
             if let Some(c) = pool.iter().find(|c| &c.1 == d) {
-                return Ok((c.0.clone(), c.1.clone()));
+                return Ok((c.0.clone(), c.1.clone(), c.3.clone()));
             }
         }
     }
@@ -3764,6 +4214,67 @@ fn pick_binary(project: &Project, bin: Option<&str>) -> Result<(String, String),
             names(&pool)
         ),
     ))
+}
+
+/// Where the service listens, and what there is to say about it.
+struct Address {
+    /// Empty: no `LISTEN` anywhere, the service's own choice.
+    listen: Vec<SocketAddr>,
+    /// `.env.example` named it, or names one that cannot be used.
+    note: Option<String>,
+    /// The addresses that other machines could reach
+    /// ([`loopback_unless_lan`]).
+    network: Vec<Finding>,
+}
+
+/// The addresses of the service: `--listen`, else `LISTEN` in the
+/// environment, in the `.env` of `settings`, or in their `.env.example`. A
+/// project fresh from `giong new` has .env.example and no .env: its LISTEN
+/// is the address the service binds by default, and knowing it lets giong
+/// dev hand the socket down. Not with `--once`, for a program that may never
+/// listen.
+fn address(
+    flag: Option<&str>,
+    lan: bool,
+    once: bool,
+    settings: &[PathBuf],
+) -> Result<Address, Failure> {
+    let mut listen = listen_addresses(flag, &dotenv::of_service(settings, ".env"))?;
+    let mut note = None;
+    if listen.is_empty() && !once {
+        match example_listen(&dotenv::of_service(settings, ".env.example")) {
+            Ok(addrs) if !addrs.is_empty() => {
+                note = Some(format!(
+                    "no LISTEN in --listen, the environment or .env: serving on \
+                     .env.example's, {}",
+                    shown(&addrs)
+                ));
+                listen = addrs;
+            }
+            Ok(_) => {}
+            Err(f) => note = Some(format!("{} (ignored)", f.what)),
+        }
+    }
+    let (listen, network) = loopback_unless_lan(listen, lan);
+    Ok(Address {
+        listen,
+        note,
+        network,
+    })
+}
+
+/// The addresses a `giong dev --listen <flag>` serves on.
+pub(crate) fn listen_by_flag(flag: &str, lan: bool) -> Result<Vec<String>, Failure> {
+    let listen = listen_addresses(Some(flag), &[])?;
+    Ok(texts(&loopback_unless_lan(listen, lan).0))
+}
+
+fn texts(addrs: &[SocketAddr]) -> Vec<String> {
+    addrs.iter().map(|a| a.to_string()).collect()
+}
+
+fn shown(addrs: &[SocketAddr]) -> String {
+    texts(addrs).join(", ")
 }
 
 /// `--listen`, else `LISTEN` from the environment, else from `.env`.
@@ -3866,24 +4377,74 @@ fn loopback_unless_lan(listen: Vec<SocketAddr>, lan: bool) -> (Vec<SocketAddr>, 
     (listen, findings)
 }
 
-/// A listening socket for `addr`, as the runtime makes one.
+/// Whether `giong dev` may serve `root` on another port than the one that its
+/// files name: they are the same in every worktree of the repository. An
+/// address of the environment is meant for this one.
+pub(super) fn may_take_another_port(root: &Path) -> bool {
+    std::env::var_os("LISTEN").map_or(true, |v| v.is_empty()) && watch::in_linked_worktree(root)
+}
+
+/// What `bind` gives for each of `wanted`; when its port is in use, for the
+/// first of the `other_ports` after it that is free and that `wanted` does not
+/// name too. Fails with the address wanted and why it is not to be had: for
+/// one refused for another reason (a port below 1024 without the right to it,
+/// an address of another machine) the next port is no answer.
+fn on_free_ports<T>(
+    wanted: &[SocketAddr],
+    other_ports: u16,
+    mut bind: impl FnMut(SocketAddr) -> std::io::Result<T>,
+) -> Result<Vec<(SocketAddr, T)>, (SocketAddr, std::io::Error)> {
+    let mut bound = Vec::new();
+    for addr in wanted {
+        let why = match bind(*addr) {
+            Ok(it) => {
+                bound.push((*addr, it));
+                continue;
+            }
+            Err(e) => e,
+        };
+        let others = match why.kind() {
+            std::io::ErrorKind::AddrInUse => other_ports,
+            // Windows has no ports that take a right, and says this of one
+            // that another program has on every address, or that it keeps.
+            std::io::ErrorKind::PermissionDenied if cfg!(windows) => other_ports,
+            _ => 0,
+        };
+        let other = (addr.port()..=addr.port().saturating_add(others))
+            .map(|port| {
+                let mut other = *addr;
+                other.set_port(port);
+                other
+            })
+            .filter(|other| !wanted.contains(other))
+            .find_map(|other| Some((other, bind(other).ok()?)));
+        bound.push(other.ok_or((*addr, why))?);
+    }
+    Ok(bound)
+}
+
+/// Why `addr` could not be bound, and what to do about it.
 #[cfg(unix)]
-fn listen_on(addr: SocketAddr) -> Result<std::os::fd::OwnedFd, Failure> {
-    crate::devsock::listen_on(addr).map_err(|e: std::io::Error| {
-        Failure::new(
-            Code::PORT_IN_USE,
-            format!("{addr} cannot be bound: {e}"),
-            if e.kind() == std::io::ErrorKind::AddrInUse {
+fn cannot_bind(addr: SocketAddr, e: &std::io::Error) -> Failure {
+    Failure::new(
+        Code::PORT_IN_USE,
+        format!("{addr} cannot be bound: {e}"),
+        match e.kind() {
+            std::io::ErrorKind::AddrInUse => {
                 devctl::port_owner_fix(addr.port()).unwrap_or_else(|| {
                     "another program listens there (a service started by hand?): stop it, or \
                      set another LISTEN in .env"
                         .to_string()
                 })
-            } else {
-                "check the address: it must be one of this machine's".to_string()
-            },
-        )
-    })
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "this user may not listen on that port (those below 1024 are the system's): set \
+                 another LISTEN in .env, such as 127.0.0.1:8080"
+                    .to_string()
+            }
+            _ => "check the address: it must be one of this machine's".to_string(),
+        },
+    )
 }
 
 /// The `dev` features to turn on for `package`'s build: `giong/dev` when it
@@ -4180,6 +4741,125 @@ mod tests {
         assert!(example_listen(&[var("127.0.0.1:0")]).is_err());
     }
 
+    /// The next port is taken only for one that is in use, and never one that
+    /// the files name for another address.
+    #[test]
+    fn a_port_in_use_gives_the_next_free_one() {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        let addrs = |ports: &[u16]| -> Vec<SocketAddr> {
+            let at = |port| SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port);
+            ports.iter().map(|port| at(*port)).collect()
+        };
+        let ports = |wanted: &[u16], others: u16, used: &[u16]| {
+            let bind = |a: SocketAddr| match a.port() {
+                ..=1023 => Err(PermissionDenied.into()),
+                port if used.contains(&port) => Err(AddrInUse.into()),
+                port => Ok(port),
+            };
+            on_free_ports(&addrs(wanted), others, bind)
+                .map(|bound| {
+                    assert!(bound.iter().all(|(a, port)| a.port() == *port));
+                    bound.into_iter().map(|(_, port)| port).collect::<Vec<_>>()
+                })
+                .map_err(|(a, e)| (a.port(), e.kind()))
+        };
+        assert_eq!(ports(&[8080], 50, &[]), Ok(vec![8080]));
+        assert_eq!(ports(&[8080], 50, &[8080, 8081]), Ok(vec![8082]));
+        assert_eq!(ports(&[8080, 8081], 50, &[8080]), Ok(vec![8082, 8081]));
+        // Not a worktree, or none free: the error is about the port wanted.
+        assert_eq!(ports(&[8080], 0, &[8080]), Err((8080, AddrInUse)));
+        assert_eq!(ports(&[8080], 1, &[8080, 8081]), Err((8080, AddrInUse)));
+        assert_eq!(ports(&[65535], 50, &[65535]), Err((65535, AddrInUse)));
+        // Refused for want of a right, though 1024 is free. Windows asks for
+        // none: the port is another's.
+        let denied = if cfg!(windows) {
+            Ok(vec![1024])
+        } else {
+            Err((1000, PermissionDenied))
+        };
+        assert_eq!(ports(&[1000], 50, &[]), denied);
+    }
+
+    /// A service on loopback has the port for one that wants every address,
+    /// and the other way round: a bind alone does not tell on every system.
+    #[test]
+    fn a_look_at_a_port_finds_who_answers_on_loopback() {
+        for (has, wants) in [("127.0.0.1", "0.0.0.0"), ("0.0.0.0", "127.0.0.1")] {
+            let held = std::net::TcpListener::bind((has, 0)).unwrap();
+            let port = held.local_addr().unwrap().port();
+            let look = || look_at(SocketAddr::new(wants.parse().unwrap(), port));
+            assert_eq!(
+                look().unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse,
+                "{has}"
+            );
+        }
+    }
+
+    /// Several that look for a port at once hold what they found.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_found_free_is_held() {
+        // One with a thousand after it.
+        let first = std::iter::repeat_with(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .find(|l| l.local_addr().unwrap().port() < 60_000)
+            .unwrap();
+        let wanted = [first.local_addr().unwrap()];
+        let bind = || on_free_ports(&wanted, 1000, crate::devsock::listen_on).unwrap();
+        let found: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(bind)).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let mut ports: Vec<u16> = found.iter().map(|(a, _)| a.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 8, "{found:?}");
+        assert!(!ports.contains(&wanted[0].port()));
+        for (addr, _) in &found {
+            assert!(accepts(&[*addr]), "{addr} is not the socket's");
+        }
+    }
+
+    /// In a workspace the member's `.env` wins over the root's, and any
+    /// `.env` over every `.env.example`. `--listen` wins over all: a change to
+    /// a file then moves nothing.
+    #[test]
+    fn a_members_address_wins_and_listen_wins_over_every_file() {
+        if std::env::var_os("LISTEN").is_some() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("giong-dev-address-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let member = root.join("crates/api");
+        fs::create_dir_all(&member).unwrap();
+        let settings = dotenv::folders(&root, &member);
+        let set = |file: &Path, listen: &str| {
+            fs::write(file, format!("LISTEN={listen}\n")).unwrap();
+        };
+        let at = |flag: Option<&str>, lan: bool, once: bool| {
+            let a = address(flag, lan, once, &settings).unwrap();
+            (shown(&a.listen), a.note.is_some(), a.network.len())
+        };
+        let is = |listen: &str, note: bool| (listen.to_string(), note, 0);
+        assert_eq!(at(None, false, false), is("", false));
+        set(&root.join(".env.example"), "127.0.0.1:1");
+        assert_eq!(at(None, false, false), is("127.0.0.1:1", true));
+        assert_eq!(at(None, false, true), is("", false), "--once");
+        set(&member.join(".env.example"), "127.0.0.1:2");
+        assert_eq!(at(None, false, false), is("127.0.0.1:2", true));
+        set(&root.join(".env"), "127.0.0.1:3");
+        assert_eq!(at(None, false, false), is("127.0.0.1:3", false));
+        set(&member.join(".env"), "0.0.0.0:4");
+        assert_eq!(at(None, false, false).0, "127.0.0.1:4");
+        assert_eq!(at(None, true, false).0, "0.0.0.0:4", "--lan");
+        let flag = Some("127.0.0.1:5");
+        assert_eq!(at(flag, false, false), is("127.0.0.1:5", false));
+        set(&member.join(".env"), "nowhere");
+        assert!(address(None, false, false, &settings).is_err());
+        assert_eq!(at(flag, false, false), is("127.0.0.1:5", false));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn only_copies_of_the_same_binary_are_removed() {
         assert!(is_copy_of("app", "app-1234-1.exe"));
@@ -4435,12 +5115,18 @@ mod tests {
             "called `Result::unwrap()` on an `Err` value: Os { code: 98, kind: AddrInUse, message: \"Address already in use\" }",
             "Error: Address already in use (os error 48)",
             "bind: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)",
+            "An attempt was made to access a socket in a way forbidden by its access permissions. (os error 10013)",
+            "called `Result::unwrap()` on an `Err` value: Os { code: 10013, kind: PermissionDenied, message: \"verboten\" }",
         ] {
             assert!(says_port_in_use(tail), "{tail}");
         }
-        assert!(!says_port_in_use(
-            "thread 'main' panicked at src/main.rs:3:5:\nboom"
-        ));
+        for tail in [
+            "thread 'main' panicked at src/main.rs:3:5:\nboom",
+            // A firewall between the service and its database.
+            "GIONG-E3002: cannot connect to db.lan:5432: verboten (os error 10013)",
+        ] {
+            assert!(!says_port_in_use(tail), "{tail}");
+        }
     }
 
     #[test]

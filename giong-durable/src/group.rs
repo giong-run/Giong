@@ -202,11 +202,11 @@ impl<B: Backend> GroupCommit<B> {
     /// ends the flusher task: it would hold up the end of a runtime that
     /// waits for its tasks.
     pub(crate) async fn close(&self) {
-        self.idle().await;
         self.flusher.closed.set(true);
         self.flusher.wake();
-        // It holds the journal while it looks for more: whoever drops the
-        // journal next has let its file go.
+        // It ends when nothing is left to commit. It holds the journal while
+        // it looks for more: whoever drops the journal next has let its file
+        // go.
         loop {
             let done = self.done.notified();
             if !self.flusher.running.get() {
@@ -217,6 +217,7 @@ impl<B: Backend> GroupCommit<B> {
     }
 
     /// Waits until what was appended so far is committed, or failed.
+    #[cfg(any(test, feature = "postgres"))]
     pub(crate) async fn idle(&self) {
         loop {
             let done = self.done.notified();
@@ -235,8 +236,10 @@ impl<B: Backend> GroupCommit<B> {
     async fn commit(&self) {
         let (batch, mut slots) = {
             let mut st = self.state.borrow_mut();
-            let batch = std::mem::take(&mut st.pending);
-            let slots = std::mem::take(&mut st.slots);
+            // The next batch is mostly as large as this one.
+            let next = st.pending.len().min(64);
+            let batch = std::mem::replace(&mut st.pending, Vec::with_capacity(next));
+            let slots = std::mem::replace(&mut st.slots, Slots(Vec::with_capacity(next)));
             (batch, slots)
         };
         self.committing.set(true);
@@ -354,7 +357,10 @@ mod tests {
     enum Next {
         #[default]
         Write,
+        /// All but the last, of which it says nothing.
+        Lose,
         Panic,
+        PanicAfter,
         Hang,
     }
 
@@ -363,18 +369,37 @@ mod tests {
 
         async fn commit(&self, batch: &[u32]) -> Result<Vec<bool>, Error> {
             giong::yield_now().await;
+            let mut kept = batch.len();
             match self.next.take() {
                 Next::Write => {}
+                Next::Lose => kept -= 1,
                 Next::Panic => panic!("the disk is on fire"),
+                Next::PanicAfter => self.next.set(Next::PanicAfter),
                 Next::Hang => std::future::pending().await,
             }
-            self.written.borrow_mut().extend(batch);
-            Ok(vec![true; batch.len()])
+            self.written.borrow_mut().extend(&batch[..kept]);
+            Ok(vec![true; kept])
         }
 
-        fn refused(_: &u32) -> Error {
-            unreachable!("nothing is refused")
+        fn refused(n: &u32) -> Error {
+            Error::journal(format_args!("{n} was refused"))
         }
+
+        async fn tidy(&self) {
+            if let Next::PanicAfter = self.next.get() {
+                self.next.set(Next::Write);
+                panic!("nothing is tidy")
+            }
+        }
+    }
+
+    /// Lets the flusher go to sleep, which has nothing to do.
+    async fn asleep(gc: &Rc<GroupCommit<Numbers>>) {
+        while gc.flusher.waker.replace(None).map(Waker::wake).is_none() {
+            giong::yield_now().await;
+        }
+        giong::yield_now().await;
+        giong::yield_now().await;
     }
 
     /// `append`, with a limit that only a hang reaches.
@@ -404,6 +429,21 @@ mod tests {
             }
             append(&gc, 4).await.unwrap();
             assert_eq!(*gc.backend().written.borrow(), [1, 4]);
+            // Nor does one after the commit do harm.
+            gc.backend().next.set(Next::PanicAfter);
+            append(&gc, 5).await.unwrap();
+            append(&gc, 6).await.unwrap();
+            assert_eq!(*gc.backend().written.borrow(), [1, 4, 5, 6]);
+        });
+    }
+
+    #[test]
+    fn what_a_commit_says_nothing_of_was_not_written() {
+        giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            gc.backend().next.set(Next::Lose);
+            let e = append(&gc, 1).await.unwrap_err();
+            assert!(e.message().contains("1 was refused"), "{e}");
         });
     }
 
@@ -463,6 +503,33 @@ mod tests {
     }
 
     #[test]
+    fn a_flusher_that_sleeps_ends_with_the_journal_or_when_it_is_closed() {
+        giong::block_on(async {
+            let tasks = || giong::observe::worker_stats().tasks;
+            let before = tasks();
+            let gc = GroupCommit::new(Numbers::default());
+            asleep(&gc).await;
+            drop(gc);
+            let soon = Duration::from_secs(30);
+            let ended = async || {
+                let left = async {
+                    while tasks() > before {
+                        giong::yield_now().await;
+                    }
+                };
+                let left = giong::time::timeout(soon, left).await;
+                left.expect("a task is left");
+            };
+            ended().await;
+            let gc = GroupCommit::new(Numbers::default());
+            asleep(&gc).await;
+            let closed = giong::time::timeout(soon, gc.close());
+            closed.await.expect("it sleeps on");
+            ended().await;
+        });
+    }
+
+    #[test]
     fn the_flusher_ends_with_the_journal_or_when_it_is_closed() {
         giong::block_on(async {
             let tasks = || giong::observe::worker_stats().tasks;
@@ -502,7 +569,19 @@ mod tests {
     fn a_journal_opened_outside_a_runtime_works_in_one() {
         let gc = GroupCommit::new(Numbers::default());
         for n in 0..3 {
-            giong::block_on(append(&gc, n)).unwrap();
+            giong::block_on(async {
+                let tasks = || giong::observe::worker_stats().tasks;
+                let before = tasks();
+                append(&gc, n).await.unwrap();
+                // The flusher ends with its work: nobody will close it.
+                let ended = async {
+                    while tasks() > before {
+                        giong::yield_now().await;
+                    }
+                };
+                let ended = giong::time::timeout(Duration::from_secs(30), ended);
+                ended.await.expect("a task is left");
+            });
         }
         assert_eq!(*gc.backend().written.borrow(), [0, 1, 2]);
     }

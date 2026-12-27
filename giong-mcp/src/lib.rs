@@ -65,6 +65,10 @@
 //! of at most 16 messages (and none from clients of MCP 2025-06-18 and
 //! later, which removed batches), an answer of at most 4 MiB, and 16
 //! connections, each answered one request at a time.
+//!
+//! In a service that seals its process (`giong::sandbox::seal`), start the
+//! server before the seal: what the seal closes to it, the figures and limits
+//! of the process in `/proc` and the cgroups, it then keeps open.
 
 #![warn(missing_docs)]
 
@@ -264,6 +268,11 @@ impl Config {
                 ),
             )
             .into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            static ASKED: std::sync::Once = std::sync::Once::new();
+            ASKED.call_once(|| giong::sandbox::before_seal(tools::keep_files));
         }
         let (tx, rx) = mpsc::channel::<io::Result<(Handle, Bound)>>();
         let settings = http::Settings {

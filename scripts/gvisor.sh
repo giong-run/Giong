@@ -68,7 +68,7 @@ cargo build --release --workspace --all-features --example defaults
 # the runtime's own tests, and giong-http's servers. Any directory: CI's shared
 # release build keeps its test binaries outside target/release/deps.
 pick() { grep -E "/($1)-[0-9a-f]+$" "$list" || { echo "no test binary $1 in $list" >&2; exit 2; }; }
-tests="$(pick 'giong|balance|multi|proc_readers|udp|unix|shutdown|server|streaming')"
+tests="$(pick 'giong|balance|multi|proc_readers|udp|unix|shutdown|server|streaming|tls')"
 
 docker run --rm --runtime=runsc -v "$PWD:$PWD" -w "$PWD" \
     -e GIONG_TEST_EXPECT_DRIVER=epoll -e GIONG_TEST_GVISOR=1 "$image" sh -ec "
