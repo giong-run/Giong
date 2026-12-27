@@ -1,7 +1,7 @@
 //! `giong dev` hands its listening sockets down (`GIONG_DEV_LISTEN`): every
 //! worker's `TcpListener::bind` of such an address shares the one socket, a
-//! byte goes to `GIONG_DEV_READY` for each, and the socket outlives the
-//! process. The test starts a copy of itself with an inherited socket.
+//! byte goes to `GIONG_DEV_READY` for each, another when its accept is first
+//! asked for, and the socket outlives the process. The test starts a copy of itself with an inherited socket.
 //!
 //! The hand-off is in debug builds and with the `dev` feature; a release
 //! build without it refuses to start under giong dev (the last test).
@@ -90,6 +90,34 @@ fn output(cmd: &mut Command, fds: &[i32]) -> std::process::Output {
     spawn(cmd, fds).wait_with_output().unwrap()
 }
 
+/// Reads what a build says on its ready socket until it has said `binds`
+/// times that it bound and `accepting` times that a listener is asked for
+/// connections, which come in any order between the workers; what it said
+/// when it ends or stops talking before that.
+#[cfg(any(debug_assertions, feature = "dev"))]
+fn signs(ours: &mut UnixStream, binds: usize, accepting: usize) -> Result<(), String> {
+    let mut got = Vec::new();
+    let mut byte = [0u8];
+    while got.len() < binds + accepting {
+        match ours.read(&mut byte) {
+            Ok(0) => {
+                return Err(format!(
+                    "{:?}, then it ended",
+                    String::from_utf8_lossy(&got)
+                ))
+            }
+            Ok(_) => got.push(byte[0]),
+            Err(e) => return Err(format!("{:?}, then {e}", String::from_utf8_lossy(&got))),
+        }
+    }
+    let count = |sign: u8| got.iter().filter(|b| **b == sign).count();
+    if (count(b'\n'), count(b'a')) == (binds, accepting) {
+        Ok(())
+    } else {
+        Err(format!("{:?}", String::from_utf8_lossy(&got)))
+    }
+}
+
 /// The service: two workers bind the inherited address and answer every
 /// connection with their worker number until SIGTERM.
 #[test]
@@ -157,31 +185,17 @@ fn restarts_share_the_socket_and_refuse_nothing() {
         drop(theirs);
         ours.set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        // Two workers, each binding twice: four bytes.
-        let mut got = [0u8; 4];
-        let mut have = 0;
-        let read = loop {
-            if have == got.len() {
-                break Ok(());
-            }
-            match ours.read(&mut got[have..]) {
-                Ok(0) => break Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => have += n,
-                Err(e) => break Err(e),
-            }
-        };
-        if let Err(e) = read {
+        // Two workers, each binding twice and accepting on one of the two.
+        if let Err(said) = signs(&mut ours, 4, 2) {
             let status = service.0.try_wait();
             let _ = service.0.kill();
             let mut err = String::new();
             let _ = service.0.stderr.take().unwrap().read_to_string(&mut err);
             panic!(
-                "round {round}: the build reported {have} of 4 binds ({:?}), then {e}; \
-                 it had {status:?}; its standard error:\n{err}",
-                &got[..have]
+                "round {round}: the build said {said} instead of 4 binds and 2 listeners \
+                 accepting; it had {status:?}; its standard error:\n{err}"
             );
         }
-        assert_eq!(&got, b"\n\n\n\n", "round {round}");
         // Every connection is answered: those that waited between the
         // builds, and new ones.
         let mut conns = std::mem::take(&mut waiting);
@@ -199,7 +213,8 @@ fn restarts_share_the_socket_and_refuse_nothing() {
             );
         }
         // Stop accepting: each worker's listener (the dropped duplicates
-        // never accepted) answers that it holds nothing.
+        // never accepted) answers that it holds nothing. That it accepts,
+        // it said once, however many connections it took.
         ours.write_all(b"s").unwrap();
         let mut done = [0u8; 2];
         ours.read_exact(&mut done)
@@ -430,8 +445,7 @@ fn a_blocked_worker_leaves_new_connections_to_the_others() {
     drop(theirs);
     ours.set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
-    let mut got = [0u8; 2];
-    ours.read_exact(&mut got).unwrap();
+    signs(&mut ours, 2, 2).unwrap();
     // Worker 1 is blocked by now.
     std::thread::sleep(Duration::from_millis(500));
     let started = std::time::Instant::now();
@@ -478,8 +492,7 @@ fn a_blocked_old_build_leaves_new_connections_to_the_next() {
         drop(theirs);
         ours.set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        let mut got = vec![0u8; binds];
-        ours.read_exact(&mut got).unwrap();
+        signs(&mut ours, binds, 2).unwrap();
         (service, ours)
     };
     let (mut old, mut old_ready) = start("stuck_child", "GIONG_DEV_STUCK_ADDR", 2);
