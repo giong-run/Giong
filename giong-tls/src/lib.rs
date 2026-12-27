@@ -2403,7 +2403,8 @@ impl TlsStream {
     /// this process decrypts are decrypted in `buf`, where [`recv`](Self::recv)
     /// returns a buffer that the caller copies. A record needs room for its tag
     /// there, so the last [`RECV_INTO_SPARE`](Self::RECV_INTO_SPARE) bytes of a
-    /// large `buf` are not filled. It mixes with `recv` in any order.
+    /// large `buf` are never filled, whoever decrypts and wherever the data
+    /// waited. It mixes with `recv` in any order.
     ///
     /// Not cancel safe: if the future is dropped, `buf` goes with it, but the
     /// stream loses nothing.
@@ -2413,8 +2414,14 @@ impl TlsStream {
     #[doc(hidden)]
     pub async fn recv_into(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         let had = buf.len();
-        let room = buf.capacity() - had;
-        if self.is_ktls() || room < RECV_INTO_ROOM + Self::RECV_INTO_SPARE {
+        let mut room = buf.capacity() - had;
+        let large = room >= RECV_INTO_ROOM + Self::RECV_INTO_SPARE;
+        if large {
+            // However the data comes: a caller that adds the spare bytes to
+            // what it wants must not get more than it wants.
+            room -= Self::RECV_INTO_SPARE;
+        }
+        if self.is_ktls() || !large {
             return self.recv_onto(buf, room).await;
         }
         loop {

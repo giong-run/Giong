@@ -1330,6 +1330,11 @@ fn streamed_bodies_arrive_piece_by_piece_with_no_limit_on_their_size() {
                             }
                             write(&stream, b"0\r\n\r\n").await;
                         }
+                        "/long" => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Length: 41943040\r\n\r\n";
+                            write(&stream, head.as_bytes()).await;
+                            write(&stream, &vec![b'x'; 40 << 20]).await;
+                        }
                         "/gz" => {
                             let body = gz_body.to_vec();
                             let head = format!(
@@ -1371,12 +1376,14 @@ fn streamed_bodies_arrive_piece_by_piece_with_no_limit_on_their_size() {
             .max_response_size(1 << 20)
             .timeout(Duration::from_secs(10))
             .build();
-        for _ in 0..2 {
-            let mut r = client.get(&big).send_streaming().await.unwrap();
+        for path in ["/big", "/big", "/long"] {
+            let url = format!("{base}{path}");
+            let mut r = client.get(&url).send_streaming().await.unwrap();
             assert_eq!(r.status(), 200);
             let (mut total, mut pieces) = (0, 0);
             while let Some(piece) = r.chunk().await.unwrap() {
                 assert!(piece.iter().all(|&b| b == b'x'));
+                assert!(piece.len() <= 64 << 10, "{path}: {}", piece.len());
                 total += piece.len();
                 pieces += 1;
             }

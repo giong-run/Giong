@@ -161,6 +161,12 @@ pub(crate) trait Source {
     /// end of the stream.
     async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>);
 
+    /// How many bytes of a large buffer [`recv_into`](Self::recv_into)
+    /// leaves free.
+    fn spare(&self) -> usize {
+        0
+    }
+
     /// Whether an end of stream just received can be trusted to be the
     /// server's (see `Stream::ended_cleanly`).
     fn ended_cleanly(&self) -> bool;
@@ -173,6 +179,13 @@ impl Source for Conn {
 
     async fn recv_into(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         self.stream.recv_into(buf).await
+    }
+
+    fn spare(&self) -> usize {
+        match self.stream {
+            Stream::Tcp(_) => 0,
+            Stream::Tls(_) => TlsStream::RECV_INTO_SPARE,
+        }
     }
 
     fn ended_cleanly(&self) -> bool {
@@ -596,8 +609,13 @@ async fn recv_part(
     }
 }
 
-/// The bytes of a large buffer that a receive over TLS leaves free.
-const SPARE: usize = TlsStream::RECV_INTO_SPARE;
+/// Gives `buf` room to receive `DIRECT_PIECE` bytes from `source`, and no
+/// more: a piece of a streamed body is not larger.
+fn make_room(buf: &mut Vec<u8>, source: &impl Source) {
+    let room = DIRECT_PIECE + source.spare();
+    buf.reserve_exact(room);
+    buf.shrink_to(buf.len() + room);
+}
 
 /// As [`recv_part`], at the end of `buf`; how many bytes came.
 async fn recv_part_into(
@@ -828,8 +846,8 @@ impl Body {
                 Kind::Length(left) => {
                     if self.pos == self.buf.len() && self.direct && *left >= DIRECT_PIECE as u64 {
                         let had = out.len();
-                        if out.capacity() - had <= SPARE {
-                            out.reserve_exact(DIRECT_PIECE + SPARE);
+                        if out.capacity() - had <= conn.spare() {
+                            make_room(out, conn);
                         }
                         let n = recv_part_into(conn, out, what, "the response body").await?;
                         self.direct = n >= DIRECT_AT;
@@ -884,7 +902,7 @@ impl Body {
                         self.pos = self.head;
                         let part = "the chunked response body";
                         let n = if self.direct {
-                            self.buf.reserve_exact(DIRECT_PIECE + SPARE);
+                            make_room(&mut self.buf, conn);
                             recv_part_into(conn, &mut self.buf, what, part).await?
                         } else {
                             // Without a buffer while it waits for a slow

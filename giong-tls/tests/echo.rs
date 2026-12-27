@@ -938,6 +938,10 @@ async fn receive_in_any_way(tls: &TlsStream, seed: u64) -> (usize, u64, std::io:
             }
             Ok(n) => {
                 assert!(n <= room, "{n} bytes into a room of {room}");
+                if room >= 40_000 {
+                    let spare = TlsStream::RECV_INTO_SPARE;
+                    assert!(n <= room - spare, "{n} bytes into a room of {room}");
+                }
                 assert_eq!(buf.len(), before + n);
                 len += n;
                 sum = digest(sum, &buf[before..]);

@@ -4446,11 +4446,18 @@ impl<T: Transport> Conn<T> {
                     .recv_body_onto(Vec::with_capacity(room + spare), &mut clock)
                     .await?;
                 direct = piece.len() >= DIRECT_AT;
-                if piece.len() < room / 2 {
+                let n = usize::try_from(left).map_or(piece.len(), |left| left.min(piece.len()));
+                if n < piece.len() {
+                    // The start of the next request: a buffer may have more
+                    // room than was asked for, and the transport fill it.
+                    self.append(&piece[n..]);
+                    piece.truncate(n);
+                }
+                if n < room / 2 {
                     // The handler may keep it.
                     piece.shrink_to_fit();
                 }
-                left -= piece.len() as u64;
+                left -= n as u64;
                 body.pipe.put(piece).await;
                 continue;
             }
@@ -5720,6 +5727,8 @@ mod tests {
         random: Cell<u64>,
         written: Rc<RefCell<Vec<u8>>>,
         filled: Rc<Cell<usize>>,
+        /// Hands out all that there is room for, whatever `random` says.
+        fast: bool,
     }
 
     fn next(random: &Cell<u64>) -> usize {
@@ -5737,6 +5746,7 @@ mod tests {
             let rest = &self.bytes[self.at.get()..];
             // Fast for a while, then slow for a while.
             let n = match next(&self.random) % 8 {
+                _ if self.fast => usize::MAX,
                 0 => 1 + next(&self.random) % 40,
                 1 | 2 => 1 + next(&self.random) % 9_000,
                 _ => 60_000,
@@ -5750,7 +5760,9 @@ mod tests {
     impl Transport for Uploads {
         type Chunk = Vec<u8>;
 
-        const RECEIVES_INTO: Option<usize> = Some(0);
+        // Not true, `recv_into` leaves nothing free: what it receives past a
+        // body must still not be the handler's.
+        const RECEIVES_INTO: Option<usize> = Some(17);
 
         async fn recv(&self) -> io::Result<Vec<u8>> {
             Ok(self.take(16 * 1024).to_vec())
@@ -5841,18 +5853,54 @@ mod tests {
                 random,
                 written: Rc::default(),
                 filled: Rc::default(),
+                fast: false,
             };
-            let (written, into) = (stream.written.clone(), stream.filled.clone());
-            giong::block_on(Server::new().serve_connection(stream, Rc::new(Sums)));
-            let written = String::from_utf8(written.take()).unwrap();
-            let answers: Vec<&str> = written
-                .split_inclusive(']')
-                .filter_map(|part| part.rfind('[').map(|at| &part[at..]))
-                .collect();
-            assert_eq!(answers, expected, "seed {seed}");
+            let into = stream.filled.clone();
+            assert_eq!(answers(stream), expected, "seed {seed}");
             filled += into.get();
         }
         assert!(filled > 500, "{filled} times straight into the buffer");
+    }
+
+    /// What `Sums` answered to each request.
+    fn answers(stream: Uploads) -> Vec<String> {
+        let written = stream.written.clone();
+        giong::block_on(Server::new().serve_connection(stream, Rc::new(Sums)));
+        let written = String::from_utf8(written.take()).unwrap();
+        written
+            .split_inclusive(']')
+            .filter_map(|part| part.rfind('[').map(|at| part[at..].to_owned()))
+            .collect()
+    }
+
+    /// A streamed body whose rest just fits the buffer it is received into,
+    /// when that has some bytes more room and the transport fills those too:
+    /// they are the next request's, not the handler's.
+    #[test]
+    fn a_streamed_body_ends_where_it_was_announced_to() {
+        // What the first receive brings: the head and the start of the body.
+        const FIRST: usize = 16 * 1024;
+        for rest in DIRECT_PIECE - 2..DIRECT_PIECE + 20 {
+            let head = |len| {
+                format!("POST /stream HTTP/1.1\r\nHost: t\r\nContent-Length: {len:07}\r\n\r\n")
+            };
+            let len = FIRST - head(0).len() + rest;
+            let body = vec![b'x'; len];
+            let mut bytes = head(len).into_bytes();
+            bytes.extend_from_slice(&body);
+            bytes.extend_from_slice(head(6).as_bytes());
+            bytes.extend_from_slice(b"second");
+            let stream = Uploads {
+                bytes,
+                at: Cell::new(0),
+                random: Cell::new(1),
+                written: Rc::default(),
+                filled: Rc::default(),
+                fast: true,
+            };
+            let expected = [sum(&body), sum(b"second")];
+            assert_eq!(answers(stream), expected, "{rest} bytes after the first");
+        }
     }
 
     /// From `SHARED_PIECE_AT` on, the transport gets a shared piece itself,
