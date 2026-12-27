@@ -34,7 +34,8 @@ pub const NOT_IN_A_SHELL: [&str; 6] = [
     "RUST_BACKTRACE",
 ];
 
-/// Has `cmd` start without them: for a giong that a test starts by itself.
+/// Has `cmd` start without them: for a giong or a cargo that a test starts by
+/// itself.
 pub fn as_from_a_shell(cmd: &mut Command) -> &mut Command {
     for k in NOT_IN_A_SHELL {
         cmd.env_remove(k);

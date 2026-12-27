@@ -3547,10 +3547,9 @@ fn a_stop_ends_the_first_build_with_all_it_started() {
             !alive(script.unwrap())
         });
         let start = Instant::now();
-        let next = Command::new("cargo")
+        let next = as_from_a_shell(&mut Command::new("cargo"))
             .args(["build", "--quiet"])
             .current_dir(dir.path())
-            .env_remove("CARGO_TARGET_DIR")
             .status();
         assert!(next.unwrap().success());
         assert!(start.elapsed() < Duration::from_secs(45), "{words:?}");
