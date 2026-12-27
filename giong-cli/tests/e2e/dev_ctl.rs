@@ -743,7 +743,6 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     let first = v["data"]["service_pid"].as_u64().expect("a service pid");
 
     dir.write("README.md", "# devctl\n\nNotes.\n");
-    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
     wait_built(&dir, port, 2);
     // A restart would follow the build at once.
     std::thread::sleep(Duration::from_millis(1500));
@@ -757,6 +756,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     wait_for("the kept build's ready", Duration::from_secs(10), || {
         events(&dir, "ready") == 2
     });
+    // Not in one go with the README: two saves are one build or two.
+    dir.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    wait_built(&dir, port, 3);
+    wait_for(
+        "the other kept build's ready",
+        Duration::from_secs(10),
+        || events(&dir, "ready") == 3,
+    );
     let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
     let ready: Vec<giong_json::Value> = log
         .lines()
@@ -764,12 +771,14 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
         .filter(|v| v["event"] == "ready")
         .collect();
     assert_eq!(ready[0]["kept"], false, "{log}");
-    assert_eq!(ready[1]["kept"], true, "{log}");
-    assert_eq!(ready[1]["pid"].as_u64(), Some(first), "{log}");
+    for kept in &ready[1..] {
+        assert_eq!(kept["kept"], true, "{log}");
+        assert_eq!(kept["pid"].as_u64(), Some(first), "{log}");
+    }
 
     // A file outside the code that the service could read when it starts.
     dir.write("static/page.html", "<p>hello</p>\n");
-    wait_built(&dir, port, 3);
+    wait_built(&dir, port, 4);
     wait_for("the restart", Duration::from_secs(60), || {
         status(&dir, port)["data"]["restarts"] == 1
     });
@@ -1127,7 +1136,13 @@ fn another_users_giong_dev_runs_and_is_left_alone() {
         std::fs::set_permissions(dir.join(shared), mode).unwrap();
     }
     let exe = dir.join("giong");
-    std::fs::copy(GIONG, &exe).unwrap();
+    // By a program of its own: what another test starts while this one has the
+    // copy open to write it holds it open too, and nobody can run it then.
+    let copied = std::process::Command::new("cp")
+        .arg(GIONG)
+        .arg(&exe)
+        .status();
+    assert!(copied.unwrap().success());
     let run = |words: &[&str]| {
         std::process::Command::new(&exe)
             .args(words)
@@ -1399,7 +1414,8 @@ fn port_notes(dir: &TempDir) -> Vec<String> {
 /// A service that binds once the services of three worktrees have started, so
 /// that each runner chose its port before any of them had one: by itself, or
 /// with the socket of giong dev as giong takes it. Where `target/late` is, it
-/// binds a second after another one answers at its address.
+/// binds a second after another one answers at its address, and still does: a
+/// giong dev that looks whether the port is free answers for a moment too.
 const MEETS: &str = r#"use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -1413,10 +1429,13 @@ fn main() {
     }
     if std::fs::remove_file("target/late").is_ok() {
         let (start, to) = (Instant::now(), address.parse().unwrap());
+        let answers = || TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok();
         while start.elapsed().as_secs() < 120 {
-            if TcpStream::connect_timeout(&to, Duration::from_millis(100)).is_ok() {
+            if answers() {
                 std::thread::sleep(Duration::from_secs(1));
-                break;
+                if answers() {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1715,12 +1734,10 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     let main = of("devctl-answers-main", MEETS);
     let _stop_main = StopOnDrop(&main);
     main.write("target/late", "");
-    let out = std::thread::scope(|s| {
-        let first = run(&main, &start);
-        let first = s.spawn(move || first.run());
-        other_takes_the_port(&main);
-        first.join().unwrap()
-    });
+    let first = run(&main, &start);
+    let first = std::thread::spawn(move || first.run());
+    other_takes_the_port(&main);
+    let out = first.join().unwrap();
     assert_ne!(out.code(), 0, "{}", out.dump());
     assert!(out.stdout.contains("GIONG-E5014"), "{}", out.dump());
 
@@ -1736,6 +1753,52 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     let out = run(&six, &start).run();
     out.expect_code(0);
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
+}
+
+/// Code that makes the file `here` and goes on once there is one named `on`.
+fn says_and_waits(here: &str, on: &str) -> String {
+    format!(
+        "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+         while !std::path::Path::new({on:?}).exists() {{\n        \
+         std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+    )
+}
+
+/// While a port is another one's when the service starts, one that shares it
+/// may be up without a sign. Once it is free again the service has to bind it:
+/// one that never does has not started, however long it lives.
+#[test]
+fn a_port_that_is_free_again_is_no_sign_of_the_service() {
+    if !has_command("dev") || !toolchain("a_port_that_is_free_again_is_no_sign_of_the_service") {
+        return;
+    }
+    let dir = project("devctl-never-binds");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    let builds = says_and_waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    \
+         }\n}\n",
+    );
+    known_address(&dir, port);
+    let start = dev(&dir, &["--background", "--ready-timeout", "5"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let started = std::thread::spawn(move || start.run());
+    wait_for("the build", Duration::from_secs(100), || {
+        dir.join("target/builds").exists()
+    });
+    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    other.set_nonblocking(true).unwrap();
+    dir.write("target/build", "");
+    wait_for("a look at the port", Duration::from_secs(100), || {
+        other.accept().is_ok()
+    });
+    drop(other);
+    let out = started.join().unwrap();
+    out.expect_code(1);
+    assert!(out.stdout.contains("GIONG-E5018"), "{}", out.dump());
 }
 
 /// A giong dev that wants to know whether a port is free listens there for a
@@ -1754,17 +1817,10 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
     let port = free_ports(1);
     // The build and the service each say that they are there and go on once
     // the test says so: neither goes by unseen.
-    let waits = |here: &str, on: &str| {
-        format!(
-            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
-             while !std::path::Path::new({on:?}).exists() {{\n        \
-             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
-        )
-    };
-    let builds = waits("target/builds", "target/build");
+    let builds = says_and_waits("target/builds", "target/build");
     dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
     let listen = "\n    let l = ";
-    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let waits = says_and_waits("target/up", "target/bind") + &listen[1..];
     let service = service_by_listen().replacen(listen, &waits, 1);
     assert!(service.contains("target/bind"));
     dir.write("src/main.rs", &service);
@@ -2385,8 +2441,8 @@ fn a_start_after_a_failed_one_counts_as_a_restart() {
 /// address (#908), and there is nothing here to check. macOS does that on
 /// some machines, for about 0.3 s and longer when busy, and at every start:
 /// cargo writes the program as a new file at each build there, also when
-/// nothing changed. The program prints when its main begins, which is set
-/// against the time of the runner's `ready` event to tell the two apart.
+/// nothing changed. The program prints when it has said its panic, which is
+/// set against the time of the runner's `ready` event to tell the two apart.
 #[test]
 fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     if !has_command("dev")
@@ -2398,11 +2454,11 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
     let _stop = StopOnDrop(&dir);
     dir.write(
         "src/main.rs",
-        "fn main() {\n    let now = std::time::SystemTime::now();\n    \
-         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
-         eprintln!(\"main began at {}\", at.as_millis());\n    \
-         let hook = std::panic::take_hook();\n    \
+        "fn main() {\n    let hook = std::panic::take_hook();\n    \
          std::panic::set_hook(Box::new(move |info| {\n        hook(info);\n        \
+         let now = std::time::SystemTime::now();\n        \
+         let at = now.duration_since(std::time::UNIX_EPOCH).unwrap();\n        \
+         eprintln!(\"panicked at {}\", at.as_millis());\n        \
          std::thread::sleep(std::time::Duration::from_secs(2));\n    }));\n    \
          std::env::var(\"E2E_NEEDED\").expect(\"E2E_NEEDED is not set\");\n}\n",
     );
@@ -2423,12 +2479,12 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
             .filter(|v| v["event"] == "ready")
             .filter_map(|v| v["time"].as_u64())
             .next_back();
-        let began = service
+        let panicked = service
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("main began at "))
+            .filter_map(|l| l.trim().strip_prefix("panicked at "))
             .filter_map(|ms| ms.parse::<u64>().ok())
             .next_back();
-        let (Some(ready), Some(began)) = (ready, began) else {
+        let (Some(ready), Some(panicked)) = (ready, panicked) else {
             panic!(
                 "the start counted, and the logs do not say when:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
                 out.dump()
@@ -2437,16 +2493,16 @@ fn a_main_panic_without_an_address_is_no_start_however_long_it_takes() {
         // A panic printed a tenth of a second before the start counted was
         // there to be read.
         assert!(
-            began + 100 > ready,
-            "giong dev counted the start {} ms after the program's main thread began and \
+            panicked + 100 > ready,
+            "giong dev counted the start {} ms after the program's main thread \
              panicked:\n{}\nthe runner's log:\n{runner}\nthe service's output:\n{service}",
-            ready - began,
+            ready - panicked,
             out.dump()
         );
         eprintln!(
-            "the system held the program back: its main began {} ms after the start counted \
+            "the system held the program back: its main panicked {} ms after the start counted \
              (#908); nothing to check",
-            began.saturating_sub(ready)
+            panicked.saturating_sub(ready)
         );
         return;
     }
@@ -3441,8 +3497,11 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
         1,
         "the runner had to be ended by a signal"
     );
+    // The runner waits for the cargo that started it. It sleeps for a minute.
     #[cfg(unix)]
-    assert!(!alive(last), "its build script still runs");
+    wait_for("the build script to end", Duration::from_secs(30), || {
+        !alive(last)
+    });
     let _ = (script, last); // Windows has no `alive` here
 }
 
@@ -3484,7 +3543,9 @@ fn a_stop_ends_the_first_build_with_all_it_started() {
             assert!(out.dump().contains(why), "{}", out.dump());
         }
         #[cfg(unix)]
-        assert!(!alive(script.unwrap()), "{words:?}: its script still runs");
+        wait_for("the build script to end", Duration::from_secs(30), || {
+            !alive(script.unwrap())
+        });
         let start = Instant::now();
         let next = Command::new("cargo")
             .args(["build", "--quiet"])

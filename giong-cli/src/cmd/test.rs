@@ -555,7 +555,9 @@ fn run_once(
         Some((_, status)) => status,
         None => child.wait().map_err(cargo_missing)?,
     };
-    let mut result = parse_output(&all);
+    // cargo and nextest colour what a program reads too, when they are told to.
+    let plain = crate::build::strip_ansi(&all);
+    let mut result = parse_output(&plain);
     if timed_out {
         result.timed_out = timeout.map(|t| t.as_secs());
         return Ok((result, all, started.elapsed().as_secs_f64()));
@@ -566,7 +568,8 @@ fn run_once(
         && result.build_error.is_none()
     {
         result.build_error = Some(
-            all.lines()
+            plain
+                .lines()
                 .rev()
                 .find(|l| l.trim_start().starts_with("error"))
                 .unwrap_or("cargo test failed without a test failing")
@@ -940,8 +943,15 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(second.failures[0].0, "not_on_epoll");
         assert!(second.failures[0].1.contains("epoll!"));
         std::fs::write(dir.join("src/lib.rs"), "fn broken( {}\n").unwrap();
+        // In colour, as CI has cargo write it.
+        let mut env = env;
+        env.push(("CARGO_TERM_COLOR".into(), "always".into()));
         let (broken, _, _) = run_once(&dir, None, false, &[], &env, Echo::Nothing, None).unwrap();
-        assert!(broken.build_error.is_some(), "{broken:?}");
+        let error = broken.build_error.unwrap();
+        assert!(
+            error.starts_with("error: could not compile `suite`"),
+            "{error:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

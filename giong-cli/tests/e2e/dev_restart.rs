@@ -225,9 +225,13 @@ fn restart_during_a_build_is_answered_by_the_start_after_it() {
     // One that does not wait for so long: its request stands.
     let v = p.json(&["restart", "--timeout", "0"], 2);
     assert_eq!(v["error"]["code"], "GIONG-E5029", "{v:#}");
+    let written = || std::fs::metadata(p.request()).and_then(|m| m.modified());
+    let stands = written().unwrap();
     std::thread::scope(|s| {
         let asked = s.spawn(|| p.json(&["restart"], 0));
-        wait_for("the request", || p.request().exists());
+        wait_for("the second request", || {
+            written().is_ok_and(|at| at != stands)
+        });
         std::fs::remove_file(p.gate.join("closed")).unwrap();
         let v = asked.join().unwrap();
         assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
@@ -366,17 +370,15 @@ fn restart_does_not_wait_for_a_service_that_runs_once() {
         return;
     }
     let p = Project::new("restart-once");
-    let (asked, once) = std::thread::scope(|s| {
-        let listen = format!("127.0.0.1:{}", p.port);
-        let run = p.dev(&["--once", "--listen", &listen]);
-        let once = s.spawn(move || run.run());
-        wait_for("the service", || {
-            TcpStream::connect(("127.0.0.1", p.port)).is_ok()
-        });
-        let asked = p.json(&["restart", "--timeout", "0"], 2);
-        p.json(&["stop"], 0);
-        (asked, once.join().unwrap())
+    let listen = format!("127.0.0.1:{}", p.port);
+    let run = p.dev(&["--once", "--listen", &listen]);
+    let once = std::thread::spawn(move || run.run());
+    wait_for("the service", || {
+        TcpStream::connect(("127.0.0.1", p.port)).is_ok()
     });
+    let asked = p.json(&["restart", "--timeout", "0"], 2);
+    p.json(&["stop"], 0);
+    let once = once.join().unwrap();
     assert_eq!(asked["error"]["code"], "GIONG-E5000", "{asked:#}");
     let what = asked["error"]["message"].as_str().unwrap();
     assert!(what.contains("--once"), "{what}");

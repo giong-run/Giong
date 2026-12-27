@@ -153,7 +153,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn listen_alone() -> OwnedFd {
         let port = crate::cmd::bench::free_port().unwrap();
-        listen_on(([127, 0, 0, 1], port).into()).unwrap()
+        listen_again(([127, 0, 0, 1], port).into())
+    }
+
+    /// Takes a port that is free, but for a program that another test starts at
+    /// this moment: it has a copy of each socket until it runs.
+    #[cfg(target_os = "linux")]
+    fn listen_again(addr: SocketAddr) -> OwnedFd {
+        let start = std::time::Instant::now();
+        loop {
+            match listen_on(addr) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse && start.elapsed().as_secs() < 10 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                sock => return sock.unwrap(),
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -171,7 +188,7 @@ mod tests {
         drop(sock);
         let refused = std::net::TcpStream::connect(addr).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-        let again = std::net::TcpListener::from(listen_on(addr).unwrap());
+        let again = std::net::TcpListener::from(listen_again(addr));
         let _client = std::net::TcpStream::connect(addr).unwrap();
         again.accept().unwrap();
         drop(held);
@@ -221,12 +238,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let held = in_a_message(listener.into());
         assert!(listen_on(addr).is_err(), "the port is taken");
+        let (start, held_for) = (
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(50),
+        );
         let let_go = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(held_for);
             drop(held);
         });
         crate::cmd::dev::wait_for_ports(&[addr], std::time::Duration::from_secs(60));
-        listen_on(addr).expect("the port is free");
+        assert!(start.elapsed() >= held_for, "the port was not free yet");
+        listen_again(addr);
         let_go.join().unwrap();
     }
 }

@@ -612,11 +612,13 @@ fn a_pipe_gets_what_it_always_got() {
     .concat();
     assert_eq!(p.gate.read("out"), wanted);
     assert_eq!(p.dir.read(".giong/dev.log"), wanted);
-    // How long it took is the only thing that differs from run to run.
+    // How long it took is the only thing that differs from run to run, and
+    // that a build of more than 4 s is told of while it runs.
     let said: String = p
         .gate
         .read("err")
         .split_inclusive('\n')
+        .filter(|l| !l.starts_with("giong dev: still building"))
         .map(|l| match (l.find(" in "), l.find(" s")) {
             (Some(from), Some(to)) if l.contains("built") || l.contains("ready") => {
                 format!("{} in N{}", &l[..from], &l[to..])
@@ -827,9 +829,10 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
         "{start:?}"
     );
     assert_eq!(p.state()["build"]["state"], "building");
-    // Redrawn while cargo says nothing new: the seconds go on.
-    let more = t.wait(" s)\u{1b}[0m\r\u{1b}[K");
-    assert!(more.contains("seen(build)"), "{more:?}");
+    // build.rs is compiled, then it runs and waits. Redrawn while cargo says
+    // nothing new: the seconds go on.
+    t.wait("seen(build)");
+    t.wait(" s)\u{1b}[0m\r\u{1b}[K");
     std::fs::remove_file(p.gate.join("closed")).unwrap();
     let rest = t.wait("built in ");
     assert!(
@@ -844,11 +847,12 @@ fn a_long_build_shows_its_progress_and_q_ends_it() {
     // A line of the service that comes meanwhile stands above the progress.
     t.wait("compiling ");
     p.get("/ok");
-    let row = t.wait("compiling ");
+    let row = t.wait("GET /ok ");
     assert!(
-        row.contains("\r\u{1b}[K\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok "),
+        row.ends_with("\r\u{1b}[K\u{1b}[2m08:40:01Z\u{1b}[0m GET /ok "),
         "{row:?}"
     );
+    t.wait("compiling ");
     t.types("q\n");
     t.wait("stopping");
     assert_eq!(t.ends(), Some(0));
@@ -887,7 +891,10 @@ fn a_stop_ends_the_first_build_and_nothing_beside_it() {
             .run();
         out.expect_code(0);
         t.wait("ended: 0");
-        assert!(!alive(pid("script")), "its build script still runs");
+        // giong dev waits for the cargo that started it.
+        wait_for("the build script to end", Duration::from_secs(30), || {
+            !alive(pid("script"))
+        });
         assert!(alive(pid("beside")), "what ran beside giong dev was ended");
         let _ = Command::new("kill").arg(pid("beside").to_string()).status();
     }
@@ -1074,7 +1081,8 @@ fn main() {
     println!("cargo:rerun-if-changed=what");
     let what = std::fs::read_to_string("what").unwrap();
     let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").unwrap();
-    writeln!(tty, "the script makes {what}").unwrap();
+    // In one piece: a line of the progress may come between two.
+    tty.write_all(format!("the script makes {what}\n").as_bytes()).unwrap();
 }
 "#,
     );
@@ -1215,8 +1223,12 @@ fn main() {
     t.wait(HINT);
     t.wait("what --warm builds ahead asks for something at the terminal, and was ended");
     assert_eq!(p.state()["warm"]["state"], "failed");
-    // Not once more for the tests.
-    assert!(!alive(p.gate.read("asks").trim().parse().unwrap()));
+    // Not once more for the tests: that is the pid of one script. Its cargo is
+    // waited for, and it has the lowest priority to die with.
+    let script = p.gate.read("asks").trim().parse().unwrap();
+    wait_for("the script to end", Duration::from_secs(30), || {
+        !alive(script)
+    });
     t.types("q\n");
     assert_eq!(t.ends(), Some(0));
 }
@@ -1231,7 +1243,8 @@ fn what_git_says_between_two_questions_is_shown() {
     for plain in [false, true] {
         let p = Project::with_a_git_that_asks(
             "term-git-says",
-            "printf 'Password for e2e: ' >/dev/tty\n\
+            "until rm \"$E2E_GATE/ask\" 2>/dev/null; do sleep 0.05; done\n\
+             printf 'Password for e2e: ' >/dev/tty\n\
              read -r answer </dev/tty\n\
              echo \"$answer\" >>\"$E2E_GATE/answers\"\n\
              echo \"error: unable to read askpass response from e2e\" >&2\n\
@@ -1247,14 +1260,18 @@ fn what_git_says_between_two_questions_is_shown() {
             cmd.env("CARGO_TERM_COLOR", "always");
         }
         let mut t = Terminal::start(cmd);
-        t.wait("again, so that it can be answered\n");
-        let first = t.wait("Password for e2e: ");
+        // It asks once the test has seen what stands before the question.
+        let asks_after = |t: &mut Terminal, text: &str| {
+            t.wait(text);
+            p.gate.write("ask", "");
+            t.wait("Password for e2e: ");
+        };
         let updates = format!("updating git repository `{SECRET}`");
-        assert!(first.contains(&updates), "{first:?}");
+        asks_after(&mut t, &updates);
+        t.wait("again, so that it can be answered\n");
+        asks_after(&mut t, &updates);
         t.types("one\n");
-        let why = t.wait("Password for e2e: ");
-        let one = "fatal: Authentication failed for e2e: one";
-        assert!(why.contains(one), "{why:?}");
+        asks_after(&mut t, "fatal: Authentication failed for e2e: one");
         t.types("two\n");
         let failed = t.wait("run cargo fetch once in a terminal");
         let two = "fatal: Authentication failed for e2e: two";
@@ -1306,10 +1323,10 @@ fn a_question_of_git_is_not_drawn_over() {
         return;
     }
     let p = Project::new("term-git");
-    // It asks when the test says so, and reads the answer after a while in
-    // which a progress line would have been drawn again.
+    // It asks when the test says so, each time, and reads the answer after a
+    // while in which a progress line would have been drawn again.
     p.git_is(
-        "until [ -e \"$E2E_GATE/ask\" ]; do sleep 0.05; done\n\
+        "until rm \"$E2E_GATE/ask\" 2>/dev/null; do sleep 0.05; done\n\
          printf 'Password for e2e: ' >/dev/tty\n\
          sleep 3\n\
          read -r answer </dev/tty\n\
@@ -1325,12 +1342,15 @@ fn a_question_of_git_is_not_drawn_over() {
         "Cargo.toml",
         &format!("{manifest}\n[dependencies]\nsecret = {{ git = \"{SECRET}\" }}\n"),
     );
-    t.wait(&format!("updating git repository `{SECRET}`"));
+    let updates = format!("updating git repository `{SECRET}`");
+    t.wait(&updates);
     p.gate.write("ask", "");
     // First where it cannot be answered.
     t.wait("Password for e2e: ");
     let again = t.wait(AGAIN);
     assert_eq!(again, format!("\r\u{1b}[K\u{1b}[2m{AGAIN}"));
+    t.wait(&updates);
+    p.gate.write("ask", "");
     t.wait("Password for e2e: ");
     t.types("hunter2\n");
     let asked = t.wait("git got hunter2\n");

@@ -1392,8 +1392,8 @@ fn saves_that_all_fall_into_a_start_are_served() {
         return;
     }
     // The last one right after a service has read the page.
-    dir.write("app/page.txt", "nearly the last");
     let last = starts();
+    dir.write("app/page.txt", "nearly the last");
     while starts() == last {
         assert!(begun.elapsed() < Duration::from_secs(120), "{}", dev.log());
         std::thread::sleep(Duration::from_millis(5));
