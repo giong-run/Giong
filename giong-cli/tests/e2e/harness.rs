@@ -34,6 +34,14 @@ pub const NOT_IN_A_SHELL: [&str; 6] = [
     "RUST_BACKTRACE",
 ];
 
+/// Has `cmd` start without them: for a giong that a test starts by itself.
+pub fn as_from_a_shell(cmd: &mut Command) -> &mut Command {
+    for k in NOT_IN_A_SHELL {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 /// How long a command may run before the test calls it hung. Commands that
 /// are expected to be quick (everything but a build) must finish well inside.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -157,9 +165,7 @@ impl Run {
     pub fn run(self) -> Out {
         let mut cmd = Command::new(GIONG);
         cmd.args(&self.args);
-        for k in NOT_IN_A_SHELL {
-            cmd.env_remove(k);
-        }
+        as_from_a_shell(&mut cmd);
         cmd.env("NO_COLOR", "1");
         for (k, v) in &self.env {
             match v {
