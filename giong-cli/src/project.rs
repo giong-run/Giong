@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use giong_json::Value;
 
@@ -11,6 +11,7 @@ use crate::code::Code;
 use crate::dotenv;
 use crate::manifest;
 use crate::report::Failure;
+use crate::watch::plain;
 
 /// A Cargo project: the package or workspace that contains the current
 /// directory.
@@ -77,20 +78,32 @@ impl Project {
     }
 
     fn read(dir: &Path, args: &[String]) -> Result<Project, Failure> {
+        let out = Project::asks(dir, args).output().map_err(cargo_missing)?;
+        Project::said(&out)
+    }
+
+    /// The cargo that says what the project around `dir` is.
+    pub fn asks(dir: &Path, args: &[String]) -> Command {
         let mut cmd = cargo();
         cmd.args(["metadata", "--format-version", "1", "--no-deps"])
             .args(args)
             .current_dir(dir);
-        let out = cmd.output().map_err(cargo_missing)?;
+        cmd
+    }
+
+    /// The project, by what the cargo of [`Project::asks`] said.
+    pub fn said(out: &Output) -> Result<Project, Failure> {
         if !out.status.success() {
             let err = crate::build::plain(&String::from_utf8_lossy(&out.stderr));
             // The line of a mistake in the file: ` --> Cargo.toml:4:2`.
             let place = err.lines().find_map(|l| l.trim().strip_prefix("--> "));
             let place = place.map_or(String::new(), |p| format!(" ({p})"));
+            let toolchain = err.lines().find_map(crate::build::of_the_toolchain);
             return Err(Failure::new(
                 Code::CARGO_FAILED,
                 format!("cargo metadata failed: {}{place}", first_error(&err)),
-                "fix Cargo.toml (cargo metadata says what is wrong)",
+                toolchain
+                    .unwrap_or_else(|| "fix Cargo.toml (cargo metadata says what is wrong)".into()),
             ));
         }
         let metadata: Value = giong_json::parse_bytes(&out.stdout).map_err(|e| {
@@ -242,22 +255,6 @@ pub fn declared_packages(from: impl IntoIterator<Item = PathBuf>) -> BTreeSet<Pa
     found
 }
 
-/// A path without its `.` and `..` parts, as cargo writes it: `/p/app/../shared`
-/// is `/p/shared`.
-fn plain(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            part => out.push(part),
-        }
-    }
-    out
-}
-
 /// `cargo`, as the environment names it (`CARGO` when run through cargo).
 pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
@@ -286,23 +283,42 @@ pub fn cargo_missing(e: std::io::Error) -> Failure {
     )
 }
 
-/// The first `error:` line of cargo's output, or its first line.
+/// The first line of the error in cargo's output, or its first line.
 pub fn first_error(stderr: &str) -> String {
     // CARGO_TERM_COLOR=always (as CI sets) colours the output even when it
     // is captured: `\x1b[1m\x1b[91merror`.
     let stderr = crate::build::plain(stderr);
-    stderr
-        .lines()
-        .find(|l| l.trim_start().starts_with("error"))
-        .or_else(|| stderr.lines().find(|l| !l.trim().is_empty()))
-        .unwrap_or("no output")
-        .trim()
+    let lines: Vec<String> = stderr.lines().map(String::from).collect();
+    let error = crate::build::start_of_error(&lines).map(|at| &lines[at]);
+    error
+        .or_else(|| lines.iter().find(|l| l.trim_start().starts_with("error")))
+        .or_else(|| lines.iter().find(|l| !l.trim().is_empty()))
+        .map_or("no output", |l| l.trim())
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing in Cargo.toml is wrong when rustup has only a part of the
+    /// toolchain.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_that_is_not_there_is_no_mistake_of_the_manifest() {
+        let failed = |stderr: &str| {
+            let out = Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            };
+            Project::said(&out).unwrap_err().fix
+        };
+        let fix = failed("error: missing manifest in toolchain '1.99.0-x86_64-pc-windows-gnu'\n");
+        let run = "run rustup toolchain install 1.99.0-x86_64-pc-windows-gnu: ";
+        assert!(fix.starts_with(run), "{fix}");
+        assert!(failed("error: no targets\n").starts_with("fix Cargo.toml"));
+    }
 
     #[test]
     fn manifest_dir_is_found_above() {
@@ -403,6 +419,15 @@ mod tests {
                 "\x1b[1m\x1b[92m   Compiling\x1b[0m x v0.1.0\n\x1b[1m\x1b[91merror\x1b[0m\x1b[1m: bad thing\x1b[0m\n"
             ),
             "error: bad thing"
+        );
+        // Cargo goes on without a package that it cannot read in a git
+        // repository.
+        assert_eq!(
+            first_error(
+                "error: unclosed table, expected `]`\n --> ../git/a/tests/bad/Cargo.toml:1:9\n\
+                 error: no matching package named `nope` found\n"
+            ),
+            "error: no matching package named `nope` found"
         );
     }
 }

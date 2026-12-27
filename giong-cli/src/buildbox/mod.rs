@@ -48,7 +48,7 @@ pub use switch::{Switch, NO_SANDBOX, SANDBOX};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Instant, SystemTime};
 
 use giong_json::Value;
@@ -469,13 +469,28 @@ pub fn works(_dir: Option<&Path>) -> Result<(), String> {
     Err("giong has a build sandbox on Linux only".into())
 }
 
+/// How [`Build::prepare_with`] runs the cargo that it asks about the project,
+/// which fetches what is missing and may ask for a password to it. There is no
+/// output when that one was ended before it was done.
+pub type Ask<'a> = &'a mut dyn FnMut(Command) -> Result<Option<Output>, Failure>;
+
 #[cfg(not(target_os = "linux"))]
 impl Build {
     pub fn prepare(
+        dir: &Path,
+        subcommand: &str,
+        args: &[String],
+        switch: &Switch,
+    ) -> Result<Build, Unready> {
+        Build::prepare_with(dir, subcommand, args, switch, &mut |_| Ok(None))
+    }
+
+    pub fn prepare_with(
         _dir: &Path,
         _subcommand: &str,
         _args: &[String],
         switch: &Switch,
+        _ask: Ask<'_>,
     ) -> Result<Build, Unready> {
         if switch.is_on() {
             return Err(Unready::Failure(Failure::new(
@@ -683,7 +698,7 @@ mod linux {
     use std::ffi::OsStr;
     use std::fs;
     use std::io::{Read, Write};
-    use std::process::{Output, Stdio};
+    use std::process::Stdio;
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
@@ -725,13 +740,24 @@ mod linux {
             until: Option<Instant>,
             show: &mut dyn FnMut(&str),
         ) -> Result<Build, Unready> {
+            let mut ask = |mut cmd| output(&mut cmd, until, show);
+            Build::prepare_with(dir, subcommand, args, switch, &mut ask)
+        }
+
+        /// [`Build::prepare`], with its cargo run by `ask`.
+        pub fn prepare_with(
+            dir: &Path,
+            subcommand: &str,
+            args: &[String],
+            switch: &Switch,
+            ask: Ask<'_>,
+        ) -> Result<Build, Unready> {
             if !switch.is_on() {
                 return Ok(Build::default());
             }
             available().map_err(|why| unusable(switch, why, switch.off()))?;
             let giong = this_giong(switch)?;
-            let mut cmd = asks_cargo(dir, subcommand, args, &giong);
-            let mut out = output(&mut cmd, until, show)?.ok_or(Unready::Late)?;
+            let mut out = ask(asks_cargo(dir, subcommand, args, &giong))?.ok_or(Unready::Late)?;
             // It wants the crates of all platforms, and a build only those of
             // its own: one that is built offline has no others.
             let lacks_a_crate = |o: &Output| {
@@ -746,8 +772,9 @@ mod linux {
                 let own = own.unwrap_or_default();
                 let own = own.lines().find_map(|l| l.strip_prefix("host: "));
                 platforms.extend(own.map(String::from));
+                let mut cmd = asks_cargo(dir, subcommand, args, &giong);
                 cmd.args(platforms.iter().flat_map(|p| ["--filter-platform", p]));
-                out = output(&mut cmd, until, show)?.ok_or(Unready::Late)?;
+                out = ask(cmd)?.ok_or(Unready::Late)?;
             }
             if !out.status.success() {
                 return Err(Unready::Cargo(out.stderr));

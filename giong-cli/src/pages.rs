@@ -5486,6 +5486,7 @@ The command could not reach the giong-mcp server inside the service: the service
 
 - Keep `let _mcp = giong_mcp::start_from_env(&rt.handle());` in `main` (projects from `giong new` have it).
 - Check `GIONG_MCP` and `GIONG_MCP_TOKEN`; under `giong dev` they are set for you.
+- When `.giong` was deleted while `giong dev` runs, as `git clean -fdx` does, the socket went with it: `giong dev restart` starts the service again with a new one.
 
 [All error codes](README.md)
 "#),
@@ -5495,12 +5496,11 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 
 ## What happened
 
-The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and ignores the rest.
+The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and every file that the last build read, and ignores the rest: a save of a template or a static file may not be seen.
 
 ## How to fix it
 
 - Keep build output out of the source tree, or list the directories to skip in `.gitignore`: `giong dev` skips what git ignores.
-- Watch only some directories: `giong dev --watch src --watch migrations`.
 
 [All error codes](README.md)
 "#),

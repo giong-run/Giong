@@ -50,6 +50,7 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(args: &Args) -> Result<Report, Failure> {
+    super::devctl::ask_here();
     let target = Target {
         root: service::project_root(),
         mcp: args.value("mcp").map(str::to_string),

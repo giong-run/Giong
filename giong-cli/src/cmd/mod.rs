@@ -30,6 +30,7 @@ pub mod image;
 pub mod mcp;
 pub mod new;
 pub mod openapi;
+mod own;
 pub mod record;
 pub mod routes;
 pub mod sandbox;
