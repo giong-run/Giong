@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use giong_json::Value;
 
-use crate::harness::{giong, toolchain, Run, TempDir, VERSION};
+use crate::harness::{giong, sandbox_worked, toolchain, Run, TempDir, VERSION};
 
 /// A crate version in the fake registry: `giong` (with `src` as its lib.rs)
 /// or `giong-web` (which depends on giong of its own version).
@@ -257,6 +257,96 @@ fn a_build_that_breaks_puts_every_file_back() {
     assert_eq!(f.read("Cargo.toml"), manifest);
     assert_eq!(f.read("Cargo.lock"), lock);
     assert!(!f.root.join(".giong").exists());
+}
+
+/// `giong upgrade` has no flag for the build sandbox: the project's line
+/// decides for its cargo check, and one that is wrong leaves all as it was.
+#[test]
+fn the_check_follows_the_projects_line_of_the_sandbox() {
+    let test = "the_check_follows_the_projects_line_of_the_sandbox";
+    if !toolchain(test) {
+        return;
+    }
+    let line = |v: &str| format!("{DEPS}\n[package.metadata.giong]\nbuild-sandbox = {v}\n");
+    let upgrade = |f: &Fixture| {
+        release(&f.reg, VERSION, "pub const V: &str = \"new\";\n", "1.70");
+        f.giong(&["upgrade", "--json"])
+            .env("GIONG_LATEST", VERSION)
+            .env_remove("GIONG_BUILD_SANDBOX")
+            .run()
+    };
+    let f = Fixture::new("line-wrong", &line("\"yes\""), MAIN);
+    let manifest = f.read("Cargo.toml");
+    let v = upgrade(&f).report("upgrade");
+    assert_eq!(v["error"]["code"], "GIONG-E5052", "{v:#}");
+    assert_eq!(f.read("Cargo.toml"), manifest);
+
+    let f = Fixture::new("line", &line("true"), MAIN);
+    let v = upgrade(&f).report("upgrade");
+    if v["error"]["code"] == "GIONG-E5052" {
+        let fix = v["error"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("--no-sandbox"), "{v:#}");
+    }
+    if !sandbox_worked(test, &v.to_string()) {
+        return;
+    }
+    let sandbox = &v["data"]["build_sandbox"];
+    assert_eq!(sandbox["by"], "project", "{v:#}");
+    assert_eq!(sandbox["on"], cfg!(target_os = "linux"), "{v:#}");
+    assert_eq!(v["data"]["rolled_back"], false, "{v:#}");
+}
+
+/// What the build scripts of the check get to do is what the sandbox lets
+/// them, whoever asks for it, and a refusal puts the files back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_script_of_the_check_runs_in_the_sandbox() {
+    let test = "a_build_script_of_the_check_runs_in_the_sandbox";
+    if !toolchain(test) {
+        return;
+    }
+    let line = format!("{DEPS}\n[package.metadata.giong]\nbuild-sandbox = true\n");
+    let misplaced = line.replace("package.", "");
+    for (tag, deps, variable) in [
+        ("script-line", &*line, None),
+        ("script-variable", DEPS, Some("1")),
+        ("script-free", &line, Some("0")),
+        ("script-misplaced", &misplaced, None),
+    ] {
+        let f = Fixture::new(tag, deps, MAIN);
+        let planted = f.home.join("planted");
+        std::fs::write(
+            f.root.join("build.rs"),
+            format!("fn main() {{\n    std::fs::write({planted:?}, \"\").unwrap();\n}}\n"),
+        )
+        .unwrap();
+        release(&f.reg, VERSION, "pub const V: &str = \"new\";\n", "1.70");
+        let manifest = f.read("Cargo.toml");
+        let run = f
+            .giong(&["upgrade", "--json"])
+            .env("GIONG_LATEST", VERSION)
+            .env_remove("GIONG_BUILD_SANDBOX");
+        let out = match variable {
+            Some(v) => run.env("GIONG_BUILD_SANDBOX", v),
+            None => run,
+        }
+        .run();
+        let v = out.report("upgrade");
+        if !sandbox_worked(test, &v.to_string()) {
+            continue;
+        }
+        let free = variable == Some("0") || tag == "script-misplaced";
+        assert_eq!(
+            out.stderr.contains("this build runs without the sandbox"),
+            tag == "script-misplaced",
+            "{tag}: {}",
+            out.stderr
+        );
+        assert_eq!(planted.exists(), free, "{tag}: {v:#}");
+        assert_eq!(v["data"]["rolled_back"], !free, "{tag}: {v:#}");
+        assert_eq!(codes(&v).contains(&"GIONG-E5089".into()), !free, "{v:#}");
+        assert_eq!(f.read("Cargo.toml") == manifest, !free, "{tag}");
+    }
 }
 
 #[test]
@@ -610,4 +700,75 @@ fn the_install_scripts_command_is_replaced_by_the_release_archive() {
     let (_, version, _) = run(&["--version"]);
     assert_eq!(version.trim(), format!("giong {next}"));
     assert!(!bin.join("giong.new").exists());
+}
+
+/// `cargo install` builds a few hundred crates' worth of build scripts and
+/// macros, outside the sandbox: not when the machine asks for one, and with a
+/// word when the project does. The release archive has nothing to build.
+#[cfg(unix)]
+#[test]
+fn the_command_itself_is_not_built_past_the_sandbox_of_the_machine() {
+    use std::os::unix::fs::PermissionsExt;
+    if !toolchain("the_command_itself_is_not_built_past_the_sandbox_of_the_machine") {
+        return;
+    }
+    let line = format!("{DEPS}\n[package.metadata.giong]\nbuild-sandbox = true\n");
+    let f = Fixture::new("self-cargo", &line, MAIN);
+    // The command where cargo install puts it, and a cargo that only says
+    // that it was asked to install.
+    let cargo_home = f.home.join("cargo");
+    std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    let exe = cargo_home.join("bin/giong");
+    std::fs::copy(crate::harness::GIONG, &exe).unwrap();
+    let asked = f.home.join("asked");
+    let cargo = f.home.join("cargo.sh");
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    std::fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = install ] || exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 1\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str], variable: Option<&str>| {
+        let _ = std::fs::remove_file(&asked);
+        let run = f
+            .giong(&[args, &["--to", "1.99.0", "--json"]].concat())
+            .program(&exe)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO", &cargo)
+            .env_remove("CARGO_INSTALL_ROOT")
+            .env_remove("GIONG_INSTALL")
+            .env_remove("GIONG_BUILD_SANDBOX");
+        let out = match variable {
+            Some(v) => run.env("GIONG_BUILD_SANDBOX", v),
+            None => run,
+        }
+        .run();
+        (out.report("upgrade"), out.stderr, asked.exists())
+    };
+    for args in [
+        &["upgrade", "--self"][..],
+        &["upgrade"],
+        &["upgrade", "--dry-run"],
+    ] {
+        let (v, _, asked) = run(args, Some("1"));
+        assert_eq!(v["error"]["code"], "GIONG-E5052", "{args:?}: {v:#}");
+        let fix = v["error"]["fix"].as_str().unwrap();
+        assert!(fix.ends_with("GIONG_BUILD_SANDBOX=0"), "{args:?}: {fix}");
+        assert!(!asked, "{args:?}");
+    }
+    for variable in [None, Some("0")] {
+        let (v, stderr, asked) = run(&["upgrade"], variable);
+        assert_eq!(v["error"]["code"], "GIONG-E5096", "{v:#}");
+        assert!(asked, "{v:#}");
+        let said = stderr.contains("is not built in the sandbox: build-sandbox in ");
+        let line = variable.is_none() && cfg!(target_os = "linux");
+        assert_eq!(said, line, "{stderr}");
+    }
+    // Which project it is started in has no part in this.
+    let (_, stderr, asked) = run(&["upgrade", "--self"], None);
+    assert!(asked && !stderr.contains("sandbox"), "{stderr}");
 }

@@ -64,16 +64,32 @@ impl Project {
                 "run giong inside a project, or start one with giong new <name>",
             ));
         }
-        let out = cargo()
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .current_dir(dir)
-            .output()
-            .map_err(cargo_missing)?;
+        Project::read(dir, &[])
+    }
+
+    /// The project that cargo, started in `dir`, builds with `args`, which
+    /// have a `--manifest-path`, and what else a manifest may need to be read
+    /// (`-Z`). Only cargo can say: it goes by the path as it is written, so by
+    /// way of a link that may be another project than the one around the place
+    /// where the link leads.
+    pub fn of_manifest(dir: &Path, args: &[String]) -> Result<Project, Failure> {
+        Project::read(dir, args)
+    }
+
+    fn read(dir: &Path, args: &[String]) -> Result<Project, Failure> {
+        let mut cmd = cargo();
+        cmd.args(["metadata", "--format-version", "1", "--no-deps"])
+            .args(args)
+            .current_dir(dir);
+        let out = cmd.output().map_err(cargo_missing)?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
+            let err = crate::build::plain(&String::from_utf8_lossy(&out.stderr));
+            // The line of a mistake in the file: ` --> Cargo.toml:4:2`.
+            let place = err.lines().find_map(|l| l.trim().strip_prefix("--> "));
+            let place = place.map_or(String::new(), |p| format!(" ({p})"));
             return Err(Failure::new(
                 Code::CARGO_FAILED,
-                format!("cargo metadata failed: {}", first_error(&err)),
+                format!("cargo metadata failed: {}{place}", first_error(&err)),
                 "fix Cargo.toml (cargo metadata says what is wrong)",
             ));
         }
@@ -152,10 +168,29 @@ pub fn settings_folders(dir: &Path) -> Vec<PathBuf> {
     dotenv::folders(root.as_deref().unwrap_or(dir), dir)
 }
 
+/// Every Cargo.toml that can have a say in what cargo builds with
+/// `--manifest-path <manifest>`, as far as the texts tell: that one, the one
+/// that it names as its workspace, and all above.
+pub fn manifests_around(manifest: &Path) -> Vec<PathBuf> {
+    // cargo goes by the path as it is written. Where a link in it leads is one
+    // more place to look at.
+    let real = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
+    let mut all = Vec::new();
+    for m in [manifest.to_path_buf(), plain(manifest), real] {
+        let Some(dir) = m.parent() else { continue };
+        all.extend(workspace_named(dir).map(|d| d.join("Cargo.toml")));
+        all.extend(dir.ancestors().map(|d| d.join("Cargo.toml")));
+        all.push(m);
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
 /// The workspace that the Cargo.toml of the package in `dir` names
 /// (`package.workspace`), as one does that does not lie below it. `None` when
 /// there is none: what `giong db up` makes would take the place it is to have.
-fn workspace_named(dir: &Path) -> Option<PathBuf> {
+pub fn workspace_named(dir: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     let named = manifest::strings_of(&text, "package.workspace").pop()?;
     Some(plain(&dir.join(named))).filter(|d| d.join("Cargo.toml").is_file())
@@ -255,7 +290,7 @@ pub fn cargo_missing(e: std::io::Error) -> Failure {
 pub fn first_error(stderr: &str) -> String {
     // CARGO_TERM_COLOR=always (as CI sets) colours the output even when it
     // is captured: `\x1b[1m\x1b[91merror`.
-    let stderr = crate::build::strip_ansi(stderr);
+    let stderr = crate::build::plain(stderr);
     stderr
         .lines()
         .find(|l| l.trim_start().starts_with("error"))

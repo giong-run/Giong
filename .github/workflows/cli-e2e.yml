@@ -60,6 +60,8 @@ jobs:
       # The slow scenarios build generated projects: not on draft pull
       # requests (docs/DEVELOPMENT.md, CI tiers), always once ready.
       GIONG_E2E_SLOW: ${{ (matrix.slow == '1' && !github.event.pull_request.draft) && '1' || '0' }}
+      # The build sandbox works on these runners: without it, fail.
+      GIONG_E2E_SANDBOX: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

@@ -21,6 +21,7 @@ use std::process::{Command, Stdio};
 
 use giong_json::{json, Value};
 
+use crate::buildbox::Switch;
 use crate::code::Code;
 use crate::host::{self, Version};
 use crate::report::Failure;
@@ -150,9 +151,35 @@ pub fn by_hand(target: Version) -> String {
     )
 }
 
+/// Whether the build sandbox is asked for around a build of giong itself, by
+/// whom, and so whether [`install`] may make one. Asked only for a build.
+pub type Sandbox<'a> = &'a dyn Fn() -> Result<Switch, Failure>;
+
+/// Fails when `install` would be a build that may not be made.
+pub fn allowed(method: &Method, sandbox: Sandbox) -> Result<(), Failure> {
+    let instead = match (method, triple()) {
+        (Method::Unknown { .. }, _) | (Method::Script { .. }, Some(_)) => return Ok(()),
+        (Method::Cargo { .. }, Some(_)) => {
+            "take the published binary: curl -fsSL https://giong.run/install.sh | sh"
+        }
+        (_, None) => NO_BINARY,
+    };
+    sandbox()?.not_the_projects(ITSELF, instead)
+}
+
+/// What `cargo install` builds, in a message about the build sandbox.
+const ITSELF: &str = "the giong command from cargo install";
+const NO_BINARY: &str = "keep this release, as there is no published binary for this machine";
+
 /// Replaces the command at `exe` with release `target`. Progress goes to
 /// standard error, so standard output stays one JSON document.
-pub fn install(exe: &Path, method: &Method, target: Version) -> Result<(), Failure> {
+pub fn install(
+    exe: &Path,
+    method: &Method,
+    target: Version,
+    sandbox: Sandbox,
+) -> Result<(), Failure> {
+    allowed(method, sandbox)?;
     match method {
         Method::Unknown { dir } => Err(failed(
             format!(
@@ -167,6 +194,7 @@ pub fn install(exe: &Path, method: &Method, target: Version) -> Result<(), Failu
                 Ok(()) => Ok(()),
                 Err(Download::NotPublished(why)) => {
                     eprintln!("giong: {why}: building it with cargo install");
+                    sandbox()?.not_the_projects(ITSELF, NO_BINARY)?;
                     cargo_install(exe, target, dir.parent())
                 }
                 Err(Download::Failed(f)) => Err(f),

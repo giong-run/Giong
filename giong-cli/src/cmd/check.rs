@@ -14,6 +14,7 @@ use giong_json::{json, Value};
 use super::Command;
 use crate::args::{Args, Flag, Kind};
 use crate::build;
+use crate::buildbox::{Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::format;
 use crate::host;
@@ -24,7 +25,7 @@ use crate::report::{Failure, Finding, Report, Severity};
 pub const COMMAND: Command = Command {
     name: "check",
     summary: "compiler errors, clippy lints and giong's own checks, in one report",
-    usage: "giong check [--no-clippy] [-- cargo arguments]\n\n\
+    usage: "giong check [--no-clippy] [--sandbox | --no-sandbox] [-- cargo arguments]\n\n\
             Runs cargo clippy (or cargo check without clippy, or with --no-clippy) on every \
             target of the project, and giong's checks of the source: blocking calls in async \
             code (GIONG-E5006), listeners bound to a host name (GIONG-E5007), RefCell borrows \
@@ -32,17 +33,23 @@ pub const COMMAND: Command = Command {
             (GIONG-E5004). It also says when cargo fmt --check would fail (GIONG-E5078), once \
             for the whole project. Fixes that can be applied as they are come as edits (giong \
             fix applies them). Arguments after -- go to cargo, such as -- --features x.",
-    flags: &[Flag {
-        name: "no-clippy",
-        kind: Kind::Switch,
-        help: "run cargo check even when clippy is installed",
-    }],
+    flags: &[
+        Flag {
+            name: "no-clippy",
+            kind: Kind::Switch,
+            help: "run cargo check even when clippy is installed",
+        },
+        SANDBOX,
+        NO_SANDBOX,
+    ],
     max_words: 0,
     run,
 };
 
 fn run(args: &Args) -> Result<Report, Failure> {
     let project = Project::here()?;
+    let sandbox = Switch::of(args, &project, &args.rest)?;
+    sandbox.say();
     let wanted = !args.has("no-clippy");
     // `giong dev --warm` runs the same command ahead (src/cmd/warm.rs); a
     // warm build that runs now makes way rather than hold cargo's lock.
@@ -54,7 +61,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
         // In the packages that cargo is given, or a file of another one would
         // pass here and fail in CI.
         let fmt = s.spawn(|| format::check(&project, &cargo_args_with(&args.rest)));
-        let built = compile(&project, wanted, &args.rest);
+        let built = compile(&project, wanted, &args.rest, &sandbox);
         (built, fmt.join().ok().flatten())
     });
     let (cargo_findings, took) = built?;
@@ -81,6 +88,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             "cargo check"
         }),
     );
+    r.data("build_sandbox", sandbox.to_json());
     r.data("took_ms", json!(took.as_millis() as u64));
     r.data("compiler_findings", json!(compiler));
     r.data("giong_findings", json!(source.len()));
@@ -100,12 +108,13 @@ fn run(args: &Args) -> Result<Report, Failure> {
     let others = r.findings().len() - errors;
     r.line(if r.findings().is_empty() {
         format!(
-            "No problems found ({}, {}giong's checks).",
+            "No problems found ({}{}, {}giong's checks).",
             if clippy {
                 "cargo clippy"
             } else {
                 "cargo check"
             },
+            sandbox.words(),
             if unformatted.is_some() {
                 "cargo fmt, "
             } else {
@@ -114,9 +123,14 @@ fn run(args: &Args) -> Result<Report, Failure> {
         )
     } else {
         format!(
-            "{errors} {}, {others} other {}:",
+            "{errors} {}, {others} other {}{}:",
             if errors == 1 { "error" } else { "errors" },
-            if others == 1 { "finding" } else { "findings" }
+            if others == 1 { "finding" } else { "findings" },
+            if sandbox.is_on() {
+                " (built in the sandbox)"
+            } else {
+                ""
+            }
         )
     });
     if !clippy && !args.has("no-clippy") {
@@ -134,9 +148,10 @@ fn compile(
     project: &Project,
     wanted: bool,
     cargo_args: &[String],
+    sandbox: &Switch,
 ) -> (bool, Result<Checked, Failure>) {
     if wanted {
-        let built = cargo_findings(project, "clippy", cargo_args);
+        let built = cargo_findings(project, "clippy", cargo_args, sandbox);
         let refused = built
             .as_ref()
             .is_ok_and(|(findings, _)| findings.iter().any(|f| f.code == Code::CARGO_FAILED));
@@ -144,7 +159,7 @@ fn compile(
             return (true, built);
         }
     }
-    (false, cargo_findings(project, "check", cargo_args))
+    (false, cargo_findings(project, "check", cargo_args, sandbox))
 }
 
 /// The findings of a cargo run, and how long it took.
@@ -154,8 +169,14 @@ fn cargo_findings(
     project: &Project,
     subcommand: &str,
     cargo_args: &[String],
+    sandbox: &Switch,
 ) -> Result<Checked, Failure> {
-    let outcome = build::run(&project.root, subcommand, &cargo_args_with(cargo_args))?;
+    let outcome = build::run(
+        &project.root,
+        subcommand,
+        &cargo_args_with(cargo_args),
+        sandbox,
+    )?;
     // The same warning comes once per target that compiles the file (lib and
     // test builds): keep one.
     let mut seen = std::collections::HashSet::new();
@@ -282,7 +303,7 @@ mod tests {
         let plain = cmd.output().unwrap();
         let has_lint = String::from_utf8_lossy(&plain.stderr).contains("unused dependency");
         let project = Project::at(&dir).unwrap();
-        let (found, _) = cargo_findings(&project, "check", &[]).unwrap();
+        let (found, _) = cargo_findings(&project, "check", &[], &Switch::off_for_test()).unwrap();
         let unused: Vec<&Finding> = found
             .iter()
             .filter(|f| f.title.contains("unused dependency `dep`"))
