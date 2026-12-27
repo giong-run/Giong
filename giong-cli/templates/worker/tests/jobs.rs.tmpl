@@ -72,10 +72,10 @@ async fn delete(db: &giong_mysql::Pool, ids: &[i64]) {
     }
 }
 
-/// What `claim` gives, asked again for a second while it gives nothing. A
-/// claim that looks in another queue, of a test beside this one or of a
-/// worker that runs meanwhile, locks the row after it for a moment too, and
-/// a job that is locked is passed over.
+/// Calls `claim` until it gives something, for up to a second. A claim that
+/// finds its queue empty (of a test beside this one, or of a running worker)
+/// locks the first job of the next queue for an instant, and a claim there
+/// passes over it.
 async fn soon<T, F, Fut>(claim: F) -> T
 where
     F: Fn() -> Fut,
@@ -272,9 +272,10 @@ fn two_claimers_never_take_the_same_job() {
         for c in claimers {
             all.extend(c.await.unwrap());
         }
+        assert_eq!(all.len(), 20, "no job ran twice");
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 20, "every job ran exactly once");
+        assert_eq!(all.len(), 20, "every job ran");
         db.execute("DELETE FROM jobs WHERE queue = $1", &[&queue])
             .await
             .unwrap();
@@ -387,9 +388,39 @@ fn two_claimers_never_take_the_same_job() {
                 other => panic!("{other:?}"),
             }
         }
+        assert_eq!(all.len(), 20, "no job ran twice");
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 20, "every job ran exactly once");
+        assert_eq!(all.len(), 20, "every job ran");
+        delete(&db, &ids).await;
+    });
+}
+
+#[test]
+fn the_job_that_waited_longest_is_taken_first() {
+    let Some(url) = setting("DATABASE_URL") else {
+        eprintln!("SKIPPED: DATABASE_URL is not set (run giong db up, or set it)");
+        return;
+    };
+    let queue = queue_name();
+    create_tables(&url);
+    giong::block_on(async {
+        let db = pool(&url, 2);
+        let mut ids = Vec::new();
+        for name in ["one", "two"] {
+            let job = format!(r#"{{"kind":"greet","name":"{name}"}}"#);
+            ids.push({{crate}}::enqueue(&db, &queue, &job).await.unwrap());
+        }
+        // A claim takes the second job while the first is locked. That lasts
+        // an instant, so one of the next claims takes the first.
+        soon(|| async {
+            let mut conn = db.get().await.unwrap();
+            let tx = conn.transaction().await.unwrap();
+            let job = {{crate}}::claim(&tx, &queue).await.unwrap();
+            tx.rollback().await.unwrap();
+            job.filter(|job| job.0 == ids[0])
+        })
+        .await;
         delete(&db, &ids).await;
     });
 }
