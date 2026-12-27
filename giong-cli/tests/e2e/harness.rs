@@ -77,6 +77,13 @@ impl TempDir {
         TempDir { path }
     }
 
+    /// A directory `rel` in this one, as a project below the files of others.
+    pub fn inside(&self, rel: &str) -> TempDir {
+        let path = self.path.join(rel);
+        std::fs::create_dir_all(&path).expect("create a directory");
+        TempDir { path }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

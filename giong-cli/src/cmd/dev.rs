@@ -664,7 +664,8 @@ impl Sandbox {
             .then(|| Stamps::of(Sandbox::places(project, project)))
     }
 
-    /// Decides by what cargo said of the project after [`Sandbox::asks_again`].
+    /// Decides before each build, by what cargo said of the project after
+    /// [`Sandbox::asks_again`] when that has it `asked`.
     /// A `Cargo.toml` that it cannot read is an error here, and not left to
     /// the build: by then somebody may have saved a whole one, with a line.
     /// But where nobody ever spoke of the sandbox it is the build's failure,
@@ -672,17 +673,17 @@ impl Sandbox {
     fn decide(
         &mut self,
         project: &Project,
-        mut from: Stamps,
-        said: Result<Project, Failure>,
+        asked: Option<(Stamps, Result<Project, Failure>)>,
     ) -> Result<(), Failure> {
-        match said {
-            Ok(now) => {
+        match asked {
+            None => {}
+            Some((mut from, Ok(now))) => {
                 from.add(Sandbox::places(project, &now));
                 self.switch = Switch::of(&self.args, &now, &[])?;
                 self.from = from;
             }
-            Err(_) if !self.switch.is_said(from.paths()) => {}
-            Err(f) => return Err(f),
+            Some((from, Err(_))) if !self.switch.is_said(from.paths()) => {}
+            Some((_, Err(f))) => return Err(f),
         }
         self.goes_with_warm()
     }
@@ -721,10 +722,13 @@ enum Built {
     GivenUp,
 }
 
+/// What a cargo that ran for a build, or in its place, came to.
+type Ran = Result<build::Outcome, Failure>;
+
 /// What became of a build after which files were saved: it is one that was given
 /// up, and what it says of the files before is not told, also not that cargo
 /// could not read a manifest. But what the sandbox refused is.
-fn of_older_files(ran: Result<build::Outcome, Failure>) -> Result<build::Outcome, Failure> {
+fn of_older_files(ran: Ran) -> Ran {
     match ran {
         Ok(mut o) if o.alarms.is_empty() => {
             o.given_up = true;
@@ -1673,13 +1677,12 @@ impl Dev {
     /// Says which directories, and which files outside of them, are watched
     /// since the last build, and which no longer are.
     fn say_new_roots(&self, had: &[PathBuf], watcher: &Watcher) {
-        let has = &watcher.watched();
-        let only = |a: &[PathBuf], b: &[PathBuf]| -> Vec<PathBuf> {
-            a.iter().filter(|r| !b.contains(r)).cloned().collect()
-        };
+        let mut new = watcher.watched();
+        new.retain(|r| !had.contains(r));
         for (word, roots) in [
-            ("watching", only(has, had)),
-            ("no longer watching", only(had, has)),
+            ("watching", new),
+            // Not a file that has come, and that a root shows since.
+            ("no longer watching", watcher.without(had)),
         ] {
             if !roots.is_empty() {
                 self.say(
@@ -1791,7 +1794,7 @@ impl Dev {
         );
         // It may name another workspace to read settings from.
         self.local_changed |= changed.iter().any(|p| p.ends_with("Cargo.toml"));
-        self.local_changed |= watcher.alone().moved(&changed);
+        self.local_changed |= watcher.moved(&changed);
         let while_built = |at| self.build_began <= at && at <= self.start_began;
         let written = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified());
         let found = |p: &PathBuf| watcher.made(p) && written(p).is_ok_and(while_built);
@@ -2266,38 +2269,60 @@ impl Dev {
 
     /// Finds out again whether the next cargo builds in the sandbox, as
     /// [`Sandbox::decide`] does, and has rustup install a toolchain that the
-    /// project names since the last build. That can take minutes. It is ended
-    /// like a build, and what is saved meanwhile counts for the build that
-    /// comes after it. False when it was ended.
+    /// project names since the last build. That can take minutes, and is ended
+    /// for `giong dev stop` and the key `q`. A save does not end it: rustup goes
+    /// on with no install that was ended ([`build::not_begun`] says what to do
+    /// then), and the next build needs that toolchain too.
+    ///
+    /// An error is what became of the build, when that is known by now.
     fn decide_again(
         &mut self,
-        said: Option<build::Said>,
+        progress: Option<&Progress>,
         saved: &mut dyn FnMut() -> bool,
-    ) -> Result<bool, Failure> {
+    ) -> Result<(), Ran> {
         let from = self.sandbox.asks_again(&self.project);
         let toolchain =
             (self.toolchain.changed()).then(|| Stamps::of(Sandbox::toolchains(&self.project)));
         if from.is_none() && toolchain.is_none() {
-            return Ok(true);
+            return self.sandbox.decide(&self.project, None).map_err(Err);
         }
         let stop = state::dir(&self.project.root).join(STOP_FILE);
+        let quiet = toolchain.is_none() || progress.is_some_and(Progress::draws);
+        let (began, mut told) = (Instant::now(), 0);
         let asks = Project::asks(&self.project.root, &[]);
-        let out = build::ask(asks, said, &mut || {
+        let out = build::ask(asks, progress.map(Progress::listener), &mut || {
             self.write_state_if_asked();
-            saved() || self.quits() || state::asked(&stop)
-        })?;
-        let Some(out) = out else {
-            return Ok(false);
+            let waits = began.elapsed();
+            if !quiet && tell_again(waits, &mut told) {
+                let message = format!(
+                    "cargo has not started after {} s: rustup installs the toolchain that the \
+                     project now names",
+                    waits.as_secs()
+                );
+                self.say("building", message, json!({"compiled": 0}));
+            }
+            (toolchain.is_none() && saved()) || self.quits() || state::asked(&stop)
+        });
+        let out = match out {
+            Ok(Some(out)) => out,
+            Ok(None) => return Err(Ok(build::Outcome::ended())),
+            Err(why) => return Err(Err(why)),
         };
-        // One that cannot be had is for the build's own cargo to say.
+        let failed = !out.status.success();
         if let Some(toolchain) = toolchain {
+            // Nor would the build's own cargo start without it. And that one a
+            // save may end, so this one tries again before the next build.
+            if failed {
+                return Err(Ok(build::not_begun(&out.stderr)));
+            }
             self.toolchain = toolchain;
         }
-        if let Some(from) = from {
-            let now = Project::said(&out);
-            self.sandbox.decide(&self.project, from, now)?;
-        }
-        Ok(true)
+        let asked = from.map(|from| (from, Project::said(&out)));
+        let decided = self.sandbox.decide(&self.project, asked);
+        decided.map_err(|why| match why.code {
+            Code::CARGO_FAILED if failed => Ok(build::not_begun(&out.stderr)),
+            _ => Err(why),
+        })
     }
 
     /// Says that a build starts, and what is new about its sandbox.
@@ -2351,15 +2376,13 @@ impl Dev {
         let mut progress = Progress::start(&self.screen);
         let mut may = may;
         let mut watcher = watcher;
-        let decided = {
-            let said = progress.as_ref().map(Progress::listener);
-            let mut saved = || {
-                let watcher = watcher.as_deref_mut().filter(|_| may);
-                watcher.is_some_and(|w| w.saved_since(false))
-            };
-            self.decide_again(said, &mut saved)
-        };
-        self.say_building();
+        let decided = self.decide_again(progress.as_ref(), &mut || {
+            let watcher = watcher.as_deref_mut().filter(|_| may);
+            watcher.is_some_and(|w| w.saved_since(false))
+        });
+        if !matches!(&decided, Err(Ok(ran)) if ran.given_up) {
+            self.say_building();
+        }
         let mut cargo_args = vec![
             "--package".to_string(),
             self.package.clone(),
@@ -2411,10 +2434,8 @@ impl Dev {
         // What is typed before it can be answered is not for the keys.
         let may_ask = !may;
         let mut ran = loop {
-            match decided {
-                Ok(true) => {}
-                Ok(false) => break Ok(build::Outcome::ended()),
-                Err(why) => break build::not_begun(&root, why),
+            if let Err(ran) = decided {
+                break ran;
             }
             self.keys_pause(may_ask || again);
             let said = || progress.as_ref().map(Progress::listener);
@@ -2424,14 +2445,12 @@ impl Dev {
             // meanwhile, with the project's line of the sandbox, is not to be
             // built outside it.
             if no_lock.is_none() {
-                let mut saved = || {
+                let decided = self.decide_again(progress.as_ref(), &mut || {
                     let watcher = watcher.as_deref_mut().filter(|_| may);
                     watcher.is_some_and(|w| w.saved_since(false))
-                };
-                match self.decide_again(said(), &mut saved) {
-                    Ok(true) => {}
-                    Ok(false) => break Ok(build::Outcome::ended()),
-                    Err(why) => break build::not_begun(&root, why),
+                });
+                if let Err(ran) = decided {
+                    break ran;
                 }
                 if self.sandbox.said.as_ref() != Some(&self.sandbox.switch) {
                     self.say_building();
@@ -4290,11 +4309,9 @@ const TELL_EVERY: Duration = Duration::from_secs(10);
 /// without a word it looks as if nothing happened. `told` counts what was said.
 fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<String> {
     let first = *told == 0;
-    if elapsed < TELL_AFTER + TELL_EVERY * *told {
+    if !tell_again(elapsed, told) {
         return None;
     }
-    // One line, however late it is asked.
-    *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
     let crates = match compiled {
         0 => "no crate compiled yet".to_string(),
         1 => "1 crate compiled so far".to_string(),
@@ -4308,6 +4325,16 @@ fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<
     } else {
         format!("still building after {} s ({crates})", elapsed.as_secs())
     })
+}
+
+/// Whether it is time to say something again of what has run for `elapsed`, of
+/// which `told` things were said: one line, however late it is asked.
+fn tell_again(elapsed: Duration, told: &mut u32) -> bool {
+    let due = elapsed >= TELL_AFTER + TELL_EVERY * *told;
+    if due {
+        *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
+    }
+    due
 }
 
 /// A service that returned from `main` (status 0) while giong dev watched.
@@ -5937,9 +5964,9 @@ mod tests {
         put("");
         let project = Project::at(&dir).unwrap();
         let mut s = Sandbox::of(&args("dev"), &project).unwrap();
-        let look_again = |s: &mut Sandbox| match s.asks_again(&project) {
-            Some(from) => s.decide(&project, from, Project::at(&dir)),
-            None => s.goes_with_warm(),
+        let look_again = |s: &mut Sandbox| {
+            let asked = s.asks_again(&project);
+            s.decide(&project, asked.map(|from| (from, Project::at(&dir))))
         };
         let mut save = |more: &str| {
             put(more);
@@ -5981,6 +6008,9 @@ mod tests {
             "{}",
             f.fix
         );
+        // Nor is the next one, for which no Cargo.toml changed.
+        assert!(warm.asks_again(&project).is_none());
+        assert_eq!(look_again(&mut warm).unwrap_err().code, f.code);
         let now = Project::at(&dir).unwrap();
         assert!(Sandbox::of(&args("dev --warm"), &now).is_err());
         assert!(Sandbox::of(&args("dev --warm --once"), &now).is_ok());
