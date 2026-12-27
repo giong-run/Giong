@@ -21,7 +21,9 @@
 #   always                    merge into the base, scripts/release.py check
 #   any Rust or Cargo file    fmt, clippy -D warnings, docs -D warnings, scripts/msrv.sh,
 #                             the tests on io_uring and on epoll: of the crates that
-#                             changed, or of the whole workspace when the runtime did
+#                             changed, or of the whole workspace when the runtime did;
+#                             every test binary runs, whichever fails, and the end of the
+#                             gate names each test that failed
 #   a published crate's src   scripts/semver.sh (no breaking change since the release)
 #   a Rust test, on Linux     scripts/burn-in.py: the tests added or edited, for six
 #                             minutes on a machine made slow, crowded and paused
@@ -114,7 +116,7 @@ while [ $# -gt 0 ]; do
         --base) BASE="$2"; shift ;;
         --against) AGAINST="$2"; shift ;;
         --install) install_tools; exit $? ;;
-        -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) awk 'NR > 1 { if (!sub(/^# ?/, "")) exit; print }' "$0"; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
     shift
@@ -271,15 +273,39 @@ echo
 # ------------------------------------------------------------------ run
 FAILED=()
 PASSED=()
+WHY=()   # what failed within the step that runs, for the end of the gate
 step() {
     local name="$1"; shift
     echo "== $name"
     local start=$SECONDS
+    WHY=()
     if "$@"; then
         PASSED+=("$name ($((SECONDS - start))s)")
     else
-        FAILED+=("$name"); echo "!! $name failed"
+        FAILED+=("$name$([ ${#WHY[@]} -gt 0 ] && printf '\n           %s' "${WHY[@]}")")
+        echo "!! $name failed"
     fi
+}
+# all_tests <cargo test ... --quiet>: runs every test binary, also after one that failed
+# (cargo stops there otherwise, and the next run of the gate finds the next failure).
+# WHY gets each target that failed, with its tests under it, as the command that runs it
+# again: the compiler, the features and the driver of this run, without which a feature does
+# not build, and cargo refuses a target with `required-features` or runs it and leaves the
+# test out. A target without any test died in the middle of one.
+all_tests() {
+    local log status again="cargo test"
+    [ "$1" = env ] && again="$2 $again"
+    again="${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN }$again"
+    log=$(mktemp) || return 1
+    "$@" --no-fail-fast 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    mapfile -t WHY < <(awk -v again="$again" '
+        / --- FAILED$/ { sub(/ --- FAILED$/, ""); names = names "\n    " $0 }
+        /^error: (doc)?test failed, to rerun pass `/ {
+            split($0, part, "`"); print again " " part[2] " --all-features" names; names = ""
+        }' "$log")
+    rm -f "$log"
+    return "$status"
 }
 need() {   # need <command to test> <what> : fail the gate with the install hint
     if ! eval "$1" > /dev/null 2>&1; then
@@ -322,7 +348,7 @@ if [ "$RUST" = 1 ]; then
         TEST_ARGS=()
         for c in "${!CRATES[@]}"; do TEST_ARGS+=(-p "$c"); done
     fi
-    step "tests (io_uring)" cargo test "${TEST_ARGS[@]}" --all-features --quiet
+    step "tests (io_uring)" all_tests cargo test "${TEST_ARGS[@]}" --all-features --quiet
     # giong's documentation checks read every crate's sources, so a change to
     # any crate can fail them (an async fn without "Cancel safe" in giong-quic
     # failed CI on #551 after a gate that tested only giong-quic and giong-http).
@@ -330,7 +356,7 @@ if [ "$RUST" = 1 ]; then
         step "workspace doc checks" cargo test -p giong --test cancel_docs --quiet
     fi
     [ "$MODE" = gate ] && \
-        step "tests (epoll)" env GIONG_DRIVER=epoll cargo test "${TEST_ARGS[@]}" --all-features --quiet
+        step "tests (epoll)" all_tests env GIONG_DRIVER=epoll cargo test "${TEST_ARGS[@]}" --all-features --quiet
     [ "$MODE" = gate ] && [ "$BURN" = 1 ] && \
         step "burn-in of the new and edited tests" python3 scripts/burn-in.py --base "$BASE"
 fi

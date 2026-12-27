@@ -211,7 +211,7 @@ run_tsan() {
             --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
             --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
             --target "$target" --tests --quiet "${packages[@]}" --all-features \
-            -- "${skip[@]}"
+            --no-fail-fast -- "${skip[@]}"
     done
 }
 
@@ -331,16 +331,18 @@ miri_tests() {
 }
 
 # The unsafe code of the other crates that Miri can reach without vector
-# code: giong-http's pooled allocator for connection futures (heap.rs) and
-# the parsers on the request path, and the database clients' read buffers,
-# which lend their spare capacity to the kernel (IoBufMut), and their rows in
-# giong's arena (allocator-api). Only the unit tests of those modules: the
-# others open sockets or call ring's assembly, which Miri cannot run (an
-# unsupported call aborts the whole test binary).
+# code: giong-http's pooled allocator for connection futures (heap.rs), the
+# parsers on the request path and an HTTP/2 connection in memory, and the
+# database clients' read buffers, which lend their spare capacity to the
+# kernel (IoBufMut), and their rows in giong's arena (allocator-api). Only the
+# unit tests of those modules: the others open sockets or call ring's
+# assembly, which Miri cannot run (an unsupported call aborts the whole test
+# binary).
 miri_crates() {
     echo "== Miri: giong-http (allocator, parsers)"
     cargo +nightly miri test --quiet -p giong-http --lib -- \
-        heap:: chunked:: parse:: trailers:: h2::hpack h2::frame h3::qpack h3::frame client::decode
+        heap:: chunked:: parse:: trailers:: h2::hpack h2::frame h3::qpack h3::frame client::decode \
+        a_write_under_way_is_not_borrowed
     echo "== Miri: giong-postgres, giong-mysql (read buffers)"
     cargo +nightly miri test --quiet -p giong-postgres --lib -- connect::
     cargo +nightly miri test --quiet -p giong-mysql --lib -- connect::

@@ -1881,7 +1881,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
                     st.end("the server closed the connection (GOAWAY)".into(), false);
                 }
             }
-            let out = (write.is_none() && !st.out.is_empty()).then(|| {
+            let out = (write.as_mut().as_pin_mut().is_none() && !st.out.is_empty()).then(|| {
                 let spare = mem::take(&mut st.spare);
                 mem::replace(&mut st.out, spare)
             });
@@ -1904,7 +1904,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
             write.set(Some(socket.write_all_back(out)));
             write_stall = Some(Stall::new(turn_clock(), settings.write_timeout));
         }
-        if over && write.is_none() {
+        if over && write.as_mut().as_pin_mut().is_none() {
             break;
         }
 
