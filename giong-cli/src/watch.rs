@@ -294,6 +294,30 @@ impl Snapshot {
         }
     }
 
+    /// Whether the next look at `roots` shows the file at `path`, which this one
+    /// did not, once it is there: an editor may write a file by taking it away
+    /// first. Not one that git ignores.
+    fn will_have(&self, roots: &[PathBuf], path: &Path) -> bool {
+        let Some(root) = deepest(roots, path).filter(|_| !self.truncated) else {
+            return false;
+        };
+        let around = path.ancestors().skip(1);
+        let dirs: Vec<&Path> = around.take_while(|d| d != root).collect();
+        // What is there and was not looked into will not be, nor is a link.
+        let nearest = dirs.iter().copied().find(|d| d.exists()).unwrap_or(root);
+        if !self.dirs.contains(nearest) || fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+            return false;
+        }
+        let mut rules = Rules::of(root);
+        for dir in dirs.into_iter().rev() {
+            if skips_dir(dir, false, &rules) {
+                return false;
+            }
+            rules.enter(dir);
+        }
+        !skips_file(path, false, &rules)
+    }
+
     fn add(&mut self, root: &Path, whole: bool) {
         if !self.truncated {
             self.walk(root, whole, true, &mut Rules::of(root));
@@ -709,7 +733,9 @@ pub fn watched<'a>(
         }
         if !real.is_dir() {
             // One behind a link is known by the path the code has for it.
-            files.insert(path.clone(), real);
+            if !snap.will_have(&roots, path) {
+                files.insert(path.clone(), real);
+            }
         } else if !project.starts_with(&real) {
             // (One around the project may be all of a large repository.)
             snap.add(&real, false);
@@ -2579,29 +2605,42 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A build script may ask to run again for a file that is not there yet.
-    /// Once it is, a root shows it, and a save of it ends a build like any
-    /// other: nothing says that the build makes it.
+    /// A build script may ask to run again for a file that is not there yet, and
+    /// an editor may take one away as it saves it. Once it is there the root
+    /// shows it, and a save of it ends a build like any other: nothing says
+    /// that the build makes it.
     #[test]
-    fn a_file_that_has_come_is_one_like_the_others() {
+    fn a_file_that_comes_is_one_like_the_others() {
         let d = tree("come", &["src/main.rs"]);
-        let late = d.join("override.css");
-        let read = BTreeSet::from([late.clone()]);
+        let main = d.join("src/main.rs");
+        let late = d.join("web/new/override.css");
+        fs::write(d.join(".gitignore"), "dist\n").unwrap();
+        let ignored = [d.join("dist/a.js"), d.join("web/new/dist/b.js")];
+        let read = [main.clone(), late.clone()]
+            .into_iter()
+            .chain(ignored.clone());
+        let read: BTreeSet<PathBuf> = read.collect();
         let later = SystemTime::now() + Duration::from_secs(3600);
         for new in [Watcher::new, Watcher::polling] {
             let mut w = new(vec![d.clone()]);
             let mode = w.mode();
+            fs::remove_file(&main).unwrap();
             let (roots, alone) = watched(&d, [&d], &read);
+            assert!(alone.files.keys().eq(ignored.iter()), "{alone:?}");
             w.set_roots(roots, alone, later);
-            fs::write(&late, "one").unwrap();
-            let told = next_change(&mut w).files;
-            assert_eq!(told, [&*late], "{mode}");
-            assert!(w.alone().moved(&told), "{mode}");
-            let (roots, alone) = watched(&d, [&d], &read);
-            w.set_roots(roots, alone, later);
-            fs::write(&late, "another").unwrap();
-            assert!(w.saved_since(true), "{mode}");
-            fs::remove_file(&late).unwrap();
+            assert_eq!(next_change(&mut w).files, [&*main], "{mode}");
+            fs::create_dir_all(late.parent().unwrap()).unwrap();
+            for (file, text) in [(&main, "fn main() {}"), (&late, "one"), (&late, "another")] {
+                fs::write(file, text).unwrap();
+                assert!(w.saved_since(true), "{mode}: {}", file.display());
+                assert_eq!(next_change(&mut w).files, [&**file], "{mode}");
+            }
+            fs::create_dir_all(d.join("dist")).unwrap();
+            fs::write(&ignored[0], "made").unwrap();
+            assert!(!w.saved_since(true), "{mode}");
+            assert_eq!(next_change(&mut w).files, [&*ignored[0]], "{mode}");
+            fs::remove_dir_all(d.join("web")).unwrap();
+            fs::remove_dir_all(d.join("dist")).unwrap();
         }
         fs::remove_dir_all(&d).unwrap();
     }
