@@ -1013,6 +1013,103 @@ fn refused_requests_are_sent_again_whatever_their_method() {
 }
 
 #[test]
+fn a_large_body_is_sent_whole_again_after_a_refusal_or_a_redirect() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            let mut requests = 0;
+            let mut body = Vec::new();
+            while let Some(f) = h2.frame().await {
+                match f.kind {
+                    SETTINGS if f.flags & 1 == 0 => h2.send(frame(SETTINGS, 1, 0, &[])).await,
+                    HEADERS => {
+                        requests += 1;
+                        body.clear();
+                    }
+                    // Refused with a part of the body here, and more on its
+                    // way.
+                    DATA if requests == 1 => {
+                        if body.is_empty() {
+                            h2.reset(f.stream, 0x7).await;
+                        }
+                        body.push(0);
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                    }
+                    DATA => {
+                        body.extend_from_slice(&f.payload);
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                        }
+                        if f.flags & END_STREAM != 0 {
+                            let right = body == text_of(300_000);
+                            let to = [(":status", "307"), ("location", "/there")];
+                            match requests {
+                                2 if right => h2.respond(f.stream, &to, b"").await,
+                                _ if right => h2.respond(f.stream, OK, b"right").await,
+                                _ => h2.respond(f.stream, OK, b"wrong").await,
+                            }
+                        } else if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, f.stream, &more)).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let client = h2c();
+        let request = client.post(&base).body(text_of(300_000));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.text().unwrap(), "right");
+        assert!(response.url().ends_with("/there"), "{}", response.url());
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+#[test]
+fn frames_cut_anywhere_are_put_back_together() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            h2.tcp.set_nodelay(true).unwrap();
+            let mut seed = 1u64;
+            let mut below = move |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 33) as usize % n
+            };
+            while let Some(stream) = h2.request().await {
+                // Under the window of a stream, in frames of every size.
+                let body = text_of(500_000);
+                let mut wire = frame(HEADERS, END_HEADERS, stream, &block(OK));
+                let mut rest = &body[..];
+                while !rest.is_empty() {
+                    let n = [0, 1, 300, 5_000, 16_384][below(5)].min(rest.len());
+                    wire.extend(frame(DATA, 0, stream, &rest[..n]));
+                    rest = &rest[n..];
+                }
+                wire.extend(frame(DATA, END_STREAM, stream, b""));
+                let mut rest = &wire[..];
+                while !rest.is_empty() {
+                    let n = [1, 9, 12, 2_000, 16_000, 100_000][below(6)].min(rest.len());
+                    h2.send(rest[..n].to_vec()).await;
+                    rest = &rest[n..];
+                    if below(4) == 0 {
+                        // Long enough for the client to read what it has.
+                        giong::yield_now().await;
+                        giong::yield_now().await;
+                    }
+                }
+            }
+        });
+        let client = h2c();
+        for _ in 0..10 {
+            let response = client.get(&base).send().await.unwrap();
+            assert!(response.body() == text_of(500_000));
+        }
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+#[test]
 fn a_reset_stream_fails_its_request_alone() {
     giong::block_on(async {
         let connections = Rc::new(Cell::new(0));

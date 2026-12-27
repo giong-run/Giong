@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use giong::net::{TcpListener, TcpStream};
 use giong::time::sleep;
 use giong_http::client::{Client, ErrorKind, Proxy};
-use giong_http::{Request, Response, Server};
+use giong_http::{Body, Request, Response, Server};
 use giong_tls::{Certificates, TlsAcceptor, TlsConnector};
 
 use refused::refused_addr;
@@ -422,6 +422,89 @@ fn a_kept_alive_connection_closing_as_the_request_goes_is_retried_only_when_safe
         assert_eq!(text.matches(" See https://").count(), 1, "{e}");
         assert!(e.is_transient());
         let _ = base;
+    });
+}
+
+/// `len` bytes that tell where in the body they were.
+fn bytes_of(len: usize) -> Vec<u8> {
+    (0..len as u32)
+        .map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8)
+        .collect()
+}
+
+#[test]
+fn bodies_of_every_size_go_both_ways_on_one_connection() {
+    giong::block_on(async {
+        // The body back, whole or in chunks of that many bytes, sent as fast
+        // as they are taken.
+        async fn back(req: Request) -> Response {
+            let body = req.body().to_vec();
+            match req.query().and_then(|q| q.parse::<usize>().ok()) {
+                None => Response::new(200).body(body),
+                Some(piece) => {
+                    let (sender, stream) = Body::channel();
+                    giong::spawn(async move {
+                        for piece in body.chunks(piece) {
+                            sender.send(piece.to_vec()).await.unwrap();
+                        }
+                    });
+                    Response::new(200).body(stream)
+                }
+            }
+        }
+        let plain = serve(back);
+        let (port, cert) = serve_tls(back);
+        let tls = TlsConnector::with_root_pem(cert.as_bytes()).unwrap();
+        for base in [plain, format!("https://localhost:{port}")] {
+            let client = Client::builder().tls(tls.clone()).build();
+            for len in [0, 1, 5_000, 32_767, 32_768, 65_536, 300_000, 1_000_000] {
+                let body = bytes_of(len);
+                for target in ["/", "/?700", "/?9000", "/?100000"] {
+                    let url = format!("{base}{target}");
+                    let whole = client.post(&url).body(body.clone()).send().await.unwrap();
+                    assert!(whole.body() == body, "{len} bytes, {url}, whole");
+                    let request = client.put(&url).body(body.clone());
+                    let mut pieces = request.send_streaming().await.unwrap();
+                    let mut got = Vec::new();
+                    while let Some(piece) = pieces.chunk().await.unwrap() {
+                        assert!(!piece.is_empty());
+                        got.extend_from_slice(&piece);
+                    }
+                    assert!(got == body, "{len} bytes, {url}, in pieces");
+                }
+            }
+            assert_eq!(client.connections(&base), (1, 1));
+        }
+    });
+}
+
+#[test]
+fn a_large_body_is_sent_whole_again_after_a_redirect_or_on_a_new_connection() {
+    giong::block_on(async {
+        let base = scripted(|n, stream| async move {
+            let mut buf = Vec::new();
+            while let Some(request) = read_request(&stream, &mut buf).await {
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                if n == 0 && head.starts_with("PUT /closes") {
+                    return;
+                }
+                let answer = if head.starts_with("PUT /moved") {
+                    "HTTP/1.1 307 Moved\r\nLocation: /here\r\nContent-Length: 0\r\n\r\n".into()
+                } else {
+                    let right = body.bytes().eq((0..200_000).map(|i| b'a' + (i % 23) as u8));
+                    let text = format!("{n} {right}");
+                    let len = text.len();
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{text}")
+                };
+                write(&stream, answer.as_bytes()).await;
+            }
+        });
+        let client = Client::new();
+        let body: Vec<u8> = (0..200_000).map(|i| b'a' + (i % 23) as u8).collect();
+        for (path, answer) in [("moved", "0 true"), ("closes", "1 true")] {
+            let request = client.put(&format!("{base}/{path}")).body(body.clone());
+            assert_eq!(request.send().await.unwrap().text().unwrap(), answer);
+        }
     });
 }
 
