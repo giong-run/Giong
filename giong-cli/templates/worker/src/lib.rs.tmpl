@@ -221,7 +221,9 @@ pub async fn enqueue(
 /// wants. A claim then holds back jobs it does not take (an idle worker locks
 /// the next queue's first job, or the end of the table where new jobs go),
 /// and claims deadlock with each other and with writes. At READ COMMITTED a
-/// claim locks the one job it takes, and nothing when there is none.
+/// claim keeps locked the one job it takes, and nothing when there is none. The
+/// row past the ones it wants it still locks for an instant: a claim beside it
+/// that finds its first job locked takes the one after it.
 pub fn queue_config(db: giong_mysql::Config) -> giong_mysql::Config {
     db.session_variable("transaction_isolation", "'READ-COMMITTED'")
 }

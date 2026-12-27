@@ -3382,8 +3382,14 @@ fn a_stop_ends_the_first_build_with_all_it_started() {
         // Not by a signal.
         if words.is_empty() {
             out.expect_code(0);
+            assert!(!out.dump().contains("watching "), "{}", out.dump());
         } else {
             assert_eq!(events(&dir, "stopping"), 1, "{}", out.dump());
+            assert_eq!(events(&dir, "watching"), 0, "{}", out.dump());
+            // It did not come to run, and the cause is said.
+            out.expect_code(1);
+            let why = "stopped before its service ran: giong dev stop asked to stop";
+            assert!(out.dump().contains(why), "{}", out.dump());
         }
         #[cfg(unix)]
         assert!(!alive(script.unwrap()), "{words:?}: its script still runs");

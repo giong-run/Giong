@@ -51,6 +51,8 @@ fn main() {
 /// process it is.
 const GATE: &str = r#"fn main() {
     let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
+    let cargo = std::os::unix::process::parent_id();
+    std::fs::write(gate.join("cargo"), cargo.to_string()).unwrap();
     std::fs::write(gate.join("script"), std::process::id().to_string()).unwrap();
     let closed = gate.join("closed");
     while closed.exists() {
@@ -811,6 +813,103 @@ fn a_stop_ends_the_first_build_and_nothing_beside_it() {
     assert!(!alive(pid("script")), "its build script still runs");
     assert!(alive(pid("beside")), "what ran beside giong dev was ended");
     let _ = Command::new("kill").arg(pid("beside").to_string()).status();
+}
+
+/// A stop while git asks for a password: git has switched off what shows the
+/// letters typed, and is given the time to switch it on again.
+#[test]
+fn a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was() {
+    if !toolchain("a_stop_while_a_password_is_asked_leaves_the_terminal_as_it_was") {
+        return;
+    }
+    let p = Project::new("term-stop-password");
+    // In place of git: a program that cargo started, which has the terminal.
+    p.dir.write(
+        "build.rs",
+        r#"fn main() {
+    let asks = "trap 'kill $!; stty echo </dev/tty; exit' TERM\nstty -echo </dev/tty\n\
+                sleep 300 &\n: > \"$E2E_GATE/asks\"\nwait";
+    std::process::Command::new("sh").args(["-c", asks]).status().unwrap();
+}
+"#,
+    );
+    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+    let before = t.settings();
+    wait_for("the question", Duration::from_secs(120), || {
+        p.gate.join("asks").exists()
+    });
+    assert_ne!(t.settings(), before);
+    let out = giong(["dev", "stop"])
+        .dir(p.dir.path())
+        .env("GIONG_HOME", p.dir.join("home"))
+        .run();
+    out.expect_code(0);
+    t.wait("ended: 0");
+    wait_for("the terminal", Duration::from_secs(10), || {
+        t.settings() == before
+    });
+}
+
+/// A `SIGTERM` to the runner alone, as an editor sends, ends the cargo of the
+/// first build with it: its lock on the build directory would keep the next
+/// one waiting.
+#[test]
+fn a_runner_that_is_told_to_end_takes_its_first_build_with_it() {
+    if !toolchain("a_runner_that_is_told_to_end_takes_its_first_build_with_it") {
+        return;
+    }
+    let p = Project::new("term-first-build");
+    p.dir.write("build.rs", GATE);
+    p.gate.write("closed", "");
+    let script = "\"$1\" dev\necho \"ended: $?\"\nread -r _";
+    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+    wait_for("the build script", Duration::from_secs(120), || {
+        std::fs::read_to_string(p.gate.join("script")).is_ok_and(|s| !s.is_empty())
+    });
+    let cargo = p.gate.read("cargo").trim().parse::<u32>().unwrap();
+    assert!(alive(cargo));
+    let runner = p.state()["pid"].as_u64().unwrap();
+    let told = Command::new("kill").arg(runner.to_string()).status();
+    assert!(told.unwrap().success());
+    // 128 and the number of the signal.
+    t.wait("ended: 143");
+    wait_for("the end of cargo", Duration::from_secs(10), || {
+        !alive(cargo)
+    });
+}
+
+/// What `giong dev --background` builds has no terminal, though the command
+/// was typed at one: git finds nobody to ask for a password and says so. Asking
+/// from a group that is not the terminal's, it was stopped by the kernel, and
+/// the build with it, without end.
+#[test]
+fn a_build_in_the_background_finds_no_terminal_to_ask_at() {
+    if !toolchain("a_build_in_the_background_finds_no_terminal_to_ask_at") {
+        return;
+    }
+    let p = Project::new("term-bg-asks");
+    p.dir.write(
+        "build.rs",
+        r#"use std::io::Read;
+fn main() {
+    let gate = std::path::PathBuf::from(std::env::var("E2E_GATE").unwrap());
+    let found = match std::fs::File::open("/dev/tty") {
+        Ok(mut tty) => {
+            std::fs::write(gate.join("asks"), "").unwrap();
+            format!("{:?}", tty.read(&mut [0]))
+        }
+        Err(_) => "nobody".to_string(),
+    };
+    std::fs::write(gate.join("found"), found).unwrap();
+}
+"#,
+    );
+    let script = "\"$1\" dev --background\necho \"ended: $?\"\nread -r _";
+    let mut t = Terminal::start(p.command("sh", &["-c", script, "sh", GIONG]));
+    t.wait("giong dev runs in the background");
+    t.wait("ended: 0");
+    assert_eq!(p.gate.read("found"), "nobody");
 }
 
 /// Started with `&`, giong dev draws no progress: the line it would draw on is

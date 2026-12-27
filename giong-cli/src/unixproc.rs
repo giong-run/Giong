@@ -2,8 +2,9 @@
 //! person types at and, on macOS, when a process started, asked of the system
 //! itself (Unix).
 //!
-//! Also passes the signal that ends `giong dev` on to its service, and takes
-//! the lock by which SQLite keeps programs apart ([`lock_sqlite`]).
+//! Also passes the signal that ends `giong dev` on to its service, starts a
+//! program apart from the terminal ([`in_own_session`]), and takes the lock by
+//! which SQLite keeps programs apart ([`lock_sqlite`]).
 //!
 //! The standard library has none of them. A `kill` or a `ps` started for each
 //! question costs some milliseconds, and `giong dev` asks them at every
@@ -36,8 +37,35 @@ pub(crate) fn kill_group(group: u32) -> bool {
     signal(group, true, libc::SIGKILL)
 }
 
+/// Whether process `pid` is there, if only as one that ended and that its
+/// parent has not looked at.
+pub(crate) fn is_there(pid: u32) -> bool {
+    signal(pid, false, 0) || is_anothers(pid)
+}
+
+/// Has the program that `cmd` starts lead a session of its own, and with it a
+/// group of its own. It has no terminal then, nor has what it starts: a
+/// program that would ask a person for something there (git, ssh) finds none,
+/// and says so.
+pub(crate) fn in_own_session(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let lead = || {
+        // SAFETY: setsid(2) takes nothing.
+        match unsafe { libc::setsid() } {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    // SAFETY: between the fork and the exec it makes one system call and reads
+    // `errno`: no lock is taken and nothing allocated.
+    unsafe { cmd.pre_exec(lead) }
+}
+
+/// The slot of a build in [`WITH_US`]. The ones before it are the service's.
+pub(crate) const A_BUILD: usize = 2;
+
 /// The processes that get the `SIGTERM` that ends this one; 0: none.
-static WITH_US: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+static WITH_US: [AtomicI32; A_BUILD + 1] = [const { AtomicI32::new(0) }; A_BUILD + 1];
 
 /// Passes a `SIGTERM` that ends this process on to `pid`, which takes `slot`
 /// of [`WITH_US`]; `None` when it ended. Only Linux can tell a process that

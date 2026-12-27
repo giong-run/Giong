@@ -189,8 +189,8 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
 /// for its progress bar there.
 ///
 /// `asks`: cargo may have to ask for something at the terminal, such as the
-/// password of a git server. It is then not on a leash ([`leashed`]), whose
-/// group may not read there.
+/// password of a git server. It is then not on a leash ([`leashed`]), which
+/// has no terminal, and a `SIGTERM` that ends the runner is passed on to it.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
@@ -215,6 +215,7 @@ pub fn run_for_service(
         Some(child) => (child, kill_tree),
         None => (begin(cargo()).map_err(cargo_missing)?, kill_family),
     };
+    let _with_us = asks.then(|| EndsWithUs::new(&child));
     let err_thread = read_stderr(&mut child, said);
     let read = stdout_lines(&mut child);
     let mut out = Outcome::default();
@@ -248,6 +249,28 @@ pub fn run_for_service(
     }
     finish(&mut out, status, err_thread, start);
     Ok(out)
+}
+
+/// While it is held, a `SIGTERM` that ends the runner ends this cargo too
+/// (Unix). Its compilers come to their end; the lock on the build directory is
+/// cargo's own, and free at once.
+struct EndsWithUs;
+
+impl EndsWithUs {
+    fn new(cargo: &Child) -> EndsWithUs {
+        #[cfg(unix)]
+        crate::unixproc::ends_with_us(crate::unixproc::A_BUILD, Some(cargo.id()));
+        #[cfg(not(unix))]
+        let _ = cargo;
+        EndsWithUs
+    }
+}
+
+impl Drop for EndsWithUs {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        crate::unixproc::ends_with_us(crate::unixproc::A_BUILD, None);
+    }
 }
 
 /// The files and directories in `list`, which cargo writes beside a program
