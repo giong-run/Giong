@@ -1769,7 +1769,7 @@ Raised by giong-http's client, through a proxy. In code: `giong::error::Code::Ht
 
 ## What happened
 
-The proxy given with `ClientBuilder::proxy` (or read by `Proxy::from_env`) would not open a tunnel to an `https` server: it asked for credentials (407), its rules do not allow the host or port (403), it could not reach the server (502, 504), or it answered with something that is not HTTP. `Error::status` has the proxy's status, if it sent one. A proxy that cannot be reached at all is `GIONG-E1102` instead. For an `http` URL the proxy's answer, 407 included, is the response.
+The proxy given with `ClientBuilder::proxy` (or read by `Proxy::from_env`) would not open a tunnel to an `https` server, or to the server of a WebSocket (`ws://` or `wss://`): it asked for credentials (407), its rules do not allow the host or port (403), it could not reach the server (502, 504), or it answered with something that is not HTTP. `Error::status` has the proxy's status, if it sent one. A proxy that cannot be reached at all is `GIONG-E1102` instead. For an `http` URL the proxy's answer, 407 included, is the response.
 
 ## How to fix it
 
@@ -2566,11 +2566,14 @@ A worker's exporter could not deliver a batch of spans to the OpenTelemetry coll
 
 The batch is dropped, not retried: the exporter never holds memory or slows requests for a collector that is away. With `Otlp::metrics`, `giong_otlp_export_failures_total` and `giong_otlp_spans_dropped_total` count what was lost.
 
+The message can also be that a request ended outside a giong runtime, such as one that was dropped after `giong::block_on` had returned. No worker is there to send its span, which is dropped and counted too.
+
 ## How to fix it
 
 - Check that the collector runs and listens for OTLP over HTTP at the URL in the message (port 4318 by default; 4317 is OTLP over gRPC, which giong-web does not speak).
 - A `401` or `403`: set the header the collector or vendor wants, with `Otlp::header("authorization", ..)` or `OTEL_EXPORTER_OTLP_HEADERS`.
 - A `413`: lower the batch size, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`.
+- A request that ended outside a runtime: call `App::handle` inside it, and drop a request that is not finished there too, not after it.
 - If traces are not wanted, unset `OTEL_EXPORTER_OTLP_ENDPOINT` so that `Otlp::from_env` returns `None`.
 
 [All error codes](README.md)
