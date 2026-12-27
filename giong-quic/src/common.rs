@@ -685,7 +685,9 @@ mod tests {
             take(&ours, 1_500_000).await;
             let holds = slow::holds();
             slow::socket(None);
-            (holds > 60_000).then_some(()).ok_or(format!("{holds}"))
+            // What goes out in 4 ms is 16,000 bytes, and 48,000 while the
+            // worker is away. The rate it measures may be a little less.
+            (holds > 40_000).then_some(()).ok_or(format!("{holds}"))
         });
     }
 
