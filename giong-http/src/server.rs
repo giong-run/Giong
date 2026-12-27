@@ -731,28 +731,47 @@ pub(crate) struct Config {
     pub(crate) spread: bool,
 }
 
+/// A server's configuration as its connections on this worker have it, and
+/// with it the server's place among those whose `max_queue_delay` counts
+/// there.
+#[derive(Debug)]
+pub(crate) struct SharedConfig {
+    cfg: Config,
+    _target: Option<crate::overload::Target>,
+}
+
+impl std::ops::Deref for SharedConfig {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        &self.cfg
+    }
+}
+
 thread_local! {
     /// The configuration the connections of this thread share (see
-    /// [`shared_config`]).
-    static SHARED_CONFIG: std::cell::RefCell<Option<Rc<Config>>> = const { std::cell::RefCell::new(None) };
+    /// [`shared_config`]), while there are any: kept for good, a server that
+    /// has ended would go on counting.
+    static SHARED_CONFIG: std::cell::RefCell<std::rc::Weak<SharedConfig>> =
+        const { std::cell::RefCell::new(std::rc::Weak::new()) };
 }
 
 /// One copy of `cfg` for every connection of this thread that has the same
 /// configuration: a connection holds a pointer instead of the 120 bytes of
 /// a copy of its own. A server is usually one per thread; one with other
-/// settings replaces the copy kept here, and its connections share the new
+/// settings replaces the copy known here, and its connections share the new
 /// one.
-pub(crate) fn shared_config(cfg: &Config) -> Rc<Config> {
+pub(crate) fn shared_config(cfg: &Config) -> Rc<SharedConfig> {
     SHARED_CONFIG.with(|shared| {
         let mut shared = shared.borrow_mut();
-        match &*shared {
-            Some(kept) if **kept == *cfg => kept.clone(),
-            _ => {
-                let kept = Rc::new(*cfg);
-                *shared = Some(kept.clone());
-                kept
-            }
+        if let Some(kept) = shared.upgrade().filter(|kept| kept.cfg == *cfg) {
+            return kept;
         }
+        let new = Rc::new(SharedConfig {
+            cfg: *cfg,
+            _target: crate::overload::Target::new(cfg.max_queue_delay_us),
+        });
+        *shared = Rc::downgrade(&new);
+        new
     })
 }
 
@@ -1524,7 +1543,8 @@ impl Server {
     /// longest a worker normally takes over one turn of its ready tasks:
     /// 10 to 50 ms suits most APIs. The state is per worker; with several
     /// servers on one worker, the shortest `delay` of those that set one
-    /// applies.
+    /// applies, for as long as that server accepts connections or has one
+    /// open.
     ///
     /// ```no_run
     /// # async fn run(listener: giong::net::TcpListener) {
@@ -2048,11 +2068,17 @@ impl Server {
         if parks {
             cfg.park_after = self.park_idle_after;
         }
+        let cfg = shared_config(&cfg);
         let revive: Option<Revive<Away>> = parks.then(|| {
-            let handler = handler.clone();
+            let (cfg, handler) = (cfg.clone(), handler.clone());
             Box::new(move |away: Away, slot: Slot, _peer, _was: Was| {
                 let start = Start::Again(away);
-                drop(giong::spawn(serve(start, cfg, handler.clone(), slot)));
+                drop(giong::spawn(serve(
+                    start,
+                    cfg.clone(),
+                    handler.clone(),
+                    slot,
+                )));
             }) as Revive<Away>
         });
         let accept = || async {
@@ -2068,7 +2094,12 @@ impl Server {
             |_| None,
             |conn: giong_quic::Connection, slot| {
                 let start = Start::New(conn);
-                drop(giong::spawn(serve(start, cfg, handler.clone(), slot)));
+                drop(giong::spawn(serve(
+                    start,
+                    cfg.clone(),
+                    handler.clone(),
+                    slot,
+                )));
             },
             // Memory is low: H3_EXCESSIVE_LOAD (RFC 9114, section 8.1).
             |conn: giong_quic::Connection, _| conn.close(0x107, b""),
@@ -2119,7 +2150,7 @@ impl Server {
             } else if crate::memlimit::refusing(memory_exempt) {
                 drop(slot);
                 refuse(stream, MEMORY_REFUSED);
-            } else if queue_delay != 0 && !crate::overload::admit(queue_delay) {
+            } else if queue_delay != 0 && !crate::overload::admit() {
                 drop(slot);
                 refuse(stream, OVERLOADED);
             } else if !slot.count_ip(ip) {
@@ -2156,9 +2187,10 @@ impl Server {
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
         let handing_over = handoff.as_ref().and(parking.clone());
         #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-        if let (Some(cfg), Some(parking)) = (&handoff, parking) {
-            take_over(&cfg.path, &slots, parking);
-        }
+        let _taking_over = match (&handoff, parking) {
+            (Some(cfg), Some(parking)) => take_over(&cfg.path, &slots, parking),
+            _ => None,
+        };
         // The client's address, only for `max_connections_per_ip`.
         let ip_of = |stream: &S| {
             if max_per_ip == 0 {
@@ -2249,11 +2281,27 @@ impl Server {
     }
 }
 
-/// Takes up, until a shutdown, the connections older processes hand over at
-/// `path` (see `crate::handoff`): each gets a slot of this accept loop and
-/// is served as a connection revived from parking.
+/// The task of [`take_over`], which ends with its accept loop.
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
-fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc<Parking<P>>) {
+struct TakingOver(giong::JoinHandle<()>);
+
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+impl Drop for TakingOver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Takes up, until a shutdown or the end of the accept loop, the connections
+/// older processes hand over at `path` (see `crate::handoff`): each gets a
+/// slot of this accept loop and is served as a connection revived from
+/// parking.
+#[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+fn take_over<P: Parkable>(
+    path: &std::path::Path,
+    slots: &Rc<Slots>,
+    parking: Rc<Parking<P>>,
+) -> Option<TakingOver> {
     let listener = match crate::handoff::listener(path) {
         Ok(listener) => listener,
         Err(e) => {
@@ -2263,7 +2311,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                 "giong-http: cannot take connections over at {}: {e}",
                 path.display()
             );
-            return;
+            return None;
         }
     };
     // The task holds the slots only while a hand-over runs: otherwise the
@@ -2299,8 +2347,8 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
     };
     let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
     let path: Rc<std::path::Path> = path.into();
-    drop(giong::spawn(async move {
-        // Until the shutdown: the round holds the `Parking`, too.
+    Some(TakingOver(giong::spawn(async move {
+        // No longer than that: the round holds the `Parking`, too.
         let _round = round;
         while let Some(Ok(stream)) = giong::until_shutdown(listener.accept()).await {
             let (weak, parking, path) = (weak.clone(), parking.clone(), path.clone());
@@ -2326,7 +2374,7 @@ fn take_over<P: Parkable>(path: &std::path::Path, slots: &Rc<Slots>, parking: Rc
                 }
             }));
         }
-    }));
+    })))
 }
 
 /// The open connections of one accept loop, against its limit. Only the
@@ -3145,19 +3193,18 @@ fn note_out_of_files(e: &io::Error) {
     });
 }
 
-/// The soft and hard limits on open files, from `/proc/self/limits`, read
-/// once when the first accept loop starts: reading them needs a descriptor,
-/// which is what is missing when they are wanted.
-fn open_files_limits() -> Option<&'static (String, String)> {
-    static LIMITS: OnceLock<Option<(String, String)>> = OnceLock::new();
-    LIMITS
-        .get_or_init(|| {
-            let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
-            let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
-            let mut fields = line.split_whitespace().skip(3);
-            Some((fields.next()?.to_owned(), fields.next()?.to_owned()))
-        })
-        .as_ref()
+/// The soft and hard limits on open files, from `/proc/self/limits`, read by
+/// each accept loop as it starts until one could: reading them needs a
+/// descriptor, which is what is missing when they are wanted.
+pub(crate) fn open_files_limits() -> Option<&'static (String, String)> {
+    static LIMITS: OnceLock<(String, String)> = OnceLock::new();
+    if LIMITS.get().is_none() {
+        let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+        let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+        let mut fields = line.split_whitespace().skip(3);
+        let _ = LIMITS.set((fields.next()?.to_owned(), fields.next()?.to_owned()));
+    }
+    LIMITS.get()
 }
 
 /// An HTTP/2 connection of an accept loop, chosen through ALPN or by its
@@ -3169,7 +3216,7 @@ fn open_files_limits() -> Option<&'static (String, String)> {
 #[allow(clippy::manual_async_fn)]
 fn serve_h2<T: Transport, H: Handler>(
     stream: T,
-    cfg: Rc<Config>,
+    cfg: Rc<SharedConfig>,
     peer: Option<SocketAddr>,
     handler: Rc<H>,
     slot: Slot,
@@ -3197,7 +3244,7 @@ fn revive_conn<T: Transport, H: Handler>(
     slot: Slot,
     peer: Option<SocketAddr>,
     was: Was,
-    cfg: &Rc<Config>,
+    cfg: &Rc<SharedConfig>,
     handler: &Rc<H>,
 ) {
     let (cfg, handler) = (cfg.clone(), handler.clone());
@@ -3541,7 +3588,7 @@ fn around(head: &[u8], piece: Arc<[u8]>, end: &'static [u8]) -> Vec<Arc<[u8]>> {
 struct Conn<T> {
     stream: T,
     /// Shared by the connections of the thread (see [`shared_config`]).
-    cfg: Rc<Config>,
+    cfg: Rc<SharedConfig>,
     /// The client's address, looked up once per connection.
     peer: Option<SocketAddr>,
     /// Received bytes. Shared with the requests handed to the handler, so it
@@ -3699,13 +3746,18 @@ impl<T: Transport> Conn<T> {
     #[cfg(not(all(feature = "rescue", target_os = "linux")))]
     const RESCUED: bool = false;
 
-    fn new(stream: T, cfg: Rc<Config>, slot: Option<Slot>) -> Self {
+    fn new(stream: T, cfg: Rc<SharedConfig>, slot: Option<Slot>) -> Self {
         Self::with_peer(stream, cfg, slot, None)
     }
 
     /// [`new`](Self::new) for a stream whose client's address is known;
     /// `None` asks the stream.
-    fn with_peer(stream: T, cfg: Rc<Config>, slot: Option<Slot>, peer: Option<SocketAddr>) -> Self {
+    fn with_peer(
+        stream: T,
+        cfg: Rc<SharedConfig>,
+        slot: Option<Slot>,
+        peer: Option<SocketAddr>,
+    ) -> Self {
         Self {
             peer: peer.or_else(|| stream.peer_addr()),
             stream,
@@ -4045,7 +4097,7 @@ impl<T: Transport> Conn<T> {
                 // Refused without running the handler, as below.
                 drop(req);
                 (memory_refused(), streamed.is_none(), Duration::ZERO)
-            } else if delay != 0 && !crate::overload::admit(delay) {
+            } else if delay != 0 && !crate::overload::admit() {
                 // Refused without running the handler. A body read in full
                 // leaves the connection usable; one still to be read
                 // closes it.
@@ -5534,7 +5586,7 @@ mod tests {
     }
 
     /// The place of a connection in a loop that parks those idle for 5 ms.
-    async fn parking_place() -> (Slot, Rc<Config>) {
+    async fn parking_place() -> (Slot, Rc<SharedConfig>) {
         let mut slots = Slots::new(1, 0);
         let revive: Revive<Scripted> = Box::new(|_, _, _, _| panic!("never parked"));
         slots.parking = Some(Parking::start(
@@ -5545,7 +5597,7 @@ mod tests {
         ));
         let mut cfg = Server::new().cfg;
         cfg.park_after = Duration::from_millis(5);
-        (Rc::new(slots).take(false).await, Rc::new(cfg))
+        (Rc::new(slots).take(false).await, shared_config(&cfg))
     }
 
     #[test]
@@ -5995,7 +6047,7 @@ mod tests {
             assert!(!asked(&ours));
             let stream = Scripted::new(vec![Step::Sends(Scripted::start()), Step::Waits]);
             let handler = Rc::new(|_: Request| std::future::pending::<Response>());
-            let cfg = Rc::new(Server::new().cfg);
+            let cfg = shared_config(&Server::new().cfg);
             let was = Was::Http1(Vec::new());
             let _conn = giong::spawn(serve_h2(stream, cfg, None, handler, slot, was));
             let asks = async {
@@ -6387,7 +6439,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("address");
             let stream = TcpStream::connect(addr).await.expect("connect");
-            let mut conn = Conn::new(stream, Rc::new(Server::new().cfg), None);
+            let mut conn = Conn::new(stream, shared_config(&Server::new().cfg), None);
             let handler = |_: Request| async { Response::new(200) };
             let waits = mem::size_of_val(&conn.next_request(&handler));
             let (_tx, body) = crate::body::channel();
@@ -6418,8 +6470,8 @@ mod tests {
                     giong::time::sleep(Duration::from_millis(1)).await;
                     Response::new(200 + u16::from(std::hint::black_box(&state)[0] - 7))
                 };
-                let conn =
-                    Conn::new(stream, Rc::new(Server::new().cfg), None).serve(Rc::new(handler));
+                let conn = Conn::new(stream, shared_config(&Server::new().cfg), None)
+                    .serve(Rc::new(handler));
                 let size = mem::size_of_val(&conn);
                 assert!(size <= 2048, "a connection's future takes {size} bytes");
             })

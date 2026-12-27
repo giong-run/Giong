@@ -62,9 +62,10 @@ use crate::{Error, Middleware, Next, Req, Response};
 /// waiting on a worker, new ones are dropped. A batch the collector refuses
 /// or cannot be sent is dropped, not retried, and logged on standard error
 /// with `GIONG-E1219`, at most once a minute. Spans still queued when the
-/// worker stops are lost. With [`metrics`](Self::metrics), the counts go to
-/// a [`Registry`]: `giong_otlp_spans_exported_total`,
-/// `giong_otlp_spans_dropped_total`, `giong_otlp_export_failures_total`.
+/// worker stops are lost, and so is that of a request dropped after it.
+/// With [`metrics`](Self::metrics), the counts go to a [`Registry`]:
+/// `giong_otlp_spans_exported_total`, `giong_otlp_spans_dropped_total`,
+/// `giong_otlp_export_failures_total`.
 #[derive(Clone, Debug)]
 pub struct Otlp {
     config: Arc<Config>,
