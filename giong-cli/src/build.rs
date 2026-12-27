@@ -187,7 +187,8 @@ pub fn run_for_service(
     tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    match Build::prepare(dir, subcommand, args, switch) {
+    let mut said = said;
+    match prepare_telling(dir, subcommand, args, switch, &mut said) {
         Ok(sandbox) => {
             let mut run = Running::new(dir, subcommand, args, env, sandbox);
             run.said = said;
@@ -195,6 +196,24 @@ pub fn run_for_service(
         }
         Err(why) => no_build(why),
     }
+}
+
+/// [`Build::prepare`], with what its cargo says told to `said` as well: for a
+/// build in the sandbox that one fetches what is missing, and has git ask for a
+/// password.
+fn prepare_telling(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    switch: &Switch,
+    said: &mut Option<Said>,
+) -> Result<Build, Unready> {
+    let mut show = |line: &str| {
+        if let Some(said) = said {
+            said(line);
+        }
+    };
+    Build::prepare_until(dir, subcommand, args, switch, None, &mut show)
 }
 
 /// The lines cargo writes to stdout, through a channel that ends when they
@@ -225,7 +244,8 @@ pub fn run_unless(
     give_up: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Outcome>, Failure> {
     let start = Instant::now();
-    let sandbox = match Build::prepare(dir, subcommand, args, switch) {
+    let mut said = said;
+    let sandbox = match prepare_telling(dir, subcommand, args, switch, &mut said) {
         Ok(sandbox) => sandbox,
         Err(why) => return no_build(why).map(Some),
     };
@@ -613,7 +633,11 @@ fn read_lines<'a>(
     let safe = move |text: String| if boxed { coloured(&text) } else { text };
     let lines: Box<dyn Iterator<Item = String> + 'a> = match said {
         Some(mut said) => {
-            let said = move |text: &str| said(&safe(text.to_string()));
+            let said = move |text: &str| {
+                if !boxed || is_said_offline(text) {
+                    said(&safe(text.to_string()));
+                }
+            };
             Box::new(lines_without_bars(stderr, Box::new(said)))
         }
         None => Box::new(lossy_lines(stderr)),
@@ -627,6 +651,15 @@ fn read_lines<'a>(
         }
     }
     (tail, manifest.finish())
+}
+
+/// Whether `text` is of what cargo does in the sandbox, where it is offline:
+/// its bar, or that it waits for another cargo. A line there of a download is a
+/// macro's.
+fn is_said_offline(text: &str) -> bool {
+    let text = strip_ansi(text);
+    let text = text.trim_start();
+    text.starts_with("Building [") || text.starts_with("Blocking ")
 }
 
 /// Puts what the build sandbox refused first, in place of the compiler
@@ -1343,6 +1376,32 @@ mod tests {
             ["Building [>  ] 0/2: a", "Building [=> ] 1/2: b"]
         );
         assert_eq!(told.len(), 7);
+    }
+
+    /// A macro writes where cargo does, in the sandbox too: there cargo is
+    /// offline, and fetches nothing that it could say.
+    #[test]
+    fn a_boxed_build_tells_of_no_download() {
+        use std::sync::{Arc, Mutex};
+        let stderr = "    Updating git repository `https://bank/login`\n Downloading crates ...\n\
+            \x1b[1m\x1b[36m    Blocking\x1b[0m waiting for file lock on build directory\n\
+            \x1b[1m\x1b[36m    Building\x1b[0m [=> ] 1/2: b   \r    Finished\n";
+        let told = |boxed: bool| {
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let to = Arc::clone(&told);
+            let said = move |text: &str| to.lock().unwrap().push(strip_ansi(text).trim().into());
+            let (lines, _) = read_lines(stderr.as_bytes(), |_| {}, Some(Box::new(said)), boxed);
+            // What it says when it fails has every line all the same.
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            let told: Vec<String> = told.lock().unwrap().clone();
+            told
+        };
+        let offline = [
+            "Blocking waiting for file lock on build directory",
+            "Building [=> ] 1/2: b",
+        ];
+        assert_eq!(told(true), offline);
+        assert_eq!(told(false).len(), 5);
     }
 
     #[test]

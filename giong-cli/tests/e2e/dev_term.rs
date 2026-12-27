@@ -832,10 +832,23 @@ fn in_the_background_no_progress_is_drawn() {
 /// the question stays there to be read, and the answer is git's.
 #[test]
 fn a_question_of_git_is_not_drawn_over() {
-    if !toolchain("a_question_of_git_is_not_drawn_over") {
-        return;
+    if toolchain("a_question_of_git_is_not_drawn_over") {
+        answers_git("term-git", "--no-sandbox");
     }
-    let p = Project::new("term-git");
+}
+
+/// So it does with the build sandbox on, where another cargo fetches first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_of_git_before_a_boxed_build_is_not_drawn_over() {
+    let test = "a_question_of_git_before_a_boxed_build_is_not_drawn_over";
+    if crate::build_sandbox::sandbox_here(test) {
+        answers_git("term-git-boxed", "--sandbox");
+    }
+}
+
+fn answers_git(name: &str, sandbox: &str) {
+    let p = Project::new(name);
     let bin = p.gate.join("bin");
     // It asks when the test says so, and reads the answer after a while in
     // which a progress line would have been drawn again.
@@ -853,7 +866,7 @@ fn a_question_of_git_is_not_drawn_over() {
          echo 'git version 2.40.0'",
         "",
     );
-    let mut cmd = p.command(GIONG, &["dev"]);
+    let mut cmd = p.command(GIONG, &["dev", sandbox]);
     cmd.env("PATH", path_with(&bin))
         .env("CARGO_HOME", p.gate.join("cargo"))
         .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
