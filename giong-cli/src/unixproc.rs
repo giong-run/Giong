@@ -140,6 +140,10 @@ extern "C" fn pass_on(signal: libc::c_int) {
         if pid > 1 {
             // SAFETY: kill(2) takes two numbers, and may be called here.
             unsafe { libc::kill(pid, signal) };
+            // One that is stopped, as while its family is looked at, has the
+            // signal only when it goes on.
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
         }
     }
     // SAFETY: raise(3) takes a number, and may be called here.

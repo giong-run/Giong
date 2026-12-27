@@ -11,7 +11,11 @@
   git asks for where nobody can answer: git says that it cannot ask, and the build fails with that
   and what to do. What `--warm` builds ahead waited too, with cargo's locks, and ends there now.
 - **giong-cli**: what git and ssh say of a fetch that fails (`Authentication failed`,
-  `Repository not found`) is shown, before git asks again and with the error of cargo.
+  `Repository not found`) is shown, before git asks again and with the error of cargo. For want of a
+  password or a key `giong dev` says what to do about that, where it said to fix the code.
+- **giong-cli**: a build that has to ask for something while the shell has `giong dev` in the
+  background (`bg`, `&`) waits for `fg`. The kernel stopped all of `giong dev` for it, and with it
+  the service. A save that takes the question out of a build script needs no answer any more.
 - **giong-cli**: `giong dev` and `giong cache fill` no longer raise every dependency to its newest
   version in a project whose lock cargo keeps elsewhere (`resolver.lockfile-path`): they found no
   `Cargo.lock` at the root, and had cargo write one.

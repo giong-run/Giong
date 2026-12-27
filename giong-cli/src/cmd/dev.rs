@@ -1899,6 +1899,16 @@ impl Dev {
         if self.warm.as_mut().is_some_and(|w| w.tick(busy)) {
             self.write_state();
         }
+        if self.warm.as_mut().is_some_and(warm::Warm::asked) {
+            self.screen.over_a_question();
+            self.say(
+                "note",
+                "what --warm builds ahead asks for something at the terminal, and was ended: \
+                 giong check and giong test ask for it when they run"
+                    .into(),
+                json!({}),
+            );
+        }
     }
 
     /// Reads no key while `on` ([`Keys::pause`]).
@@ -2184,35 +2194,41 @@ impl Dev {
             build::incremental_in_ci(&root, build::FOR_DEV)
         };
         let env = env.as_slice();
-        let progress = Progress::start(&self.screen);
-        let said = || progress.as_ref().map(Progress::listener);
+        let mut progress = Progress::start(&self.screen);
         let mut terminal = match (self.background || !has_terminal(), may) {
             (true, _) => Terminal::None,
-            (false, true) => Terminal::Written,
             // A build of the dependencies may have to fetch them, and cargo
-            // then asks for a password at the terminal, where nothing else may
-            // read.
-            (false, false) => Terminal::Asks,
+            // then asks for a password at the terminal. Windows does not tell
+            // when it does.
+            (false, false) if cfg!(windows) => Terminal::Asks,
+            (false, _) => Terminal::Written,
         };
         let mut may = may;
         let mut watcher = watcher;
         let began = Instant::now();
         let mut told = 0;
+        let mut again = false;
+        // What is typed before it can be answered is not for the keys.
+        let may_ask = !may;
         let mut ran = loop {
-            self.keys_pause(terminal == Terminal::Asks);
+            self.keys_pause(may_ask || again);
+            let said = || progress.as_ref().map(Progress::listener);
             let no_lock = self.fill_from_store(said(), terminal);
             // `giong dev stop` ends any build, a save only one of the project's
             // own code. So does the key `q`: no key is read during the others.
             let stop = state::dir(&self.project.root).join(STOP_FILE);
             let keys = self.keys.as_ref();
             // The progress line says as much already.
-            let quiet = may || progress.is_some();
+            let quiet = may || progress.as_ref().is_some_and(Progress::draws);
+            let mut seen = 0;
             let mut give_up = |compiled: usize| {
                 self.write_state_if_asked();
                 // Also when the build goes on: a save that is taken back before
                 // it ends is one that it may have read.
                 let saved = watcher.as_deref_mut().is_some_and(|w| w.saved_since(false));
-                if !quiet {
+                // Nothing is said below a question that waits for its answer.
+                let waits = again && compiled == std::mem::replace(&mut seen, compiled);
+                if !quiet && !waits {
                     if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
                         self.say("building", message, json!({"compiled": compiled}));
                     }
@@ -2239,14 +2255,35 @@ impl Dev {
                         self.own.scripts_ran(self.build_began, until, true);
                     }
                     self.screen.over_a_question();
+                    let front = in_front();
+                    let when = if front {
+                        "again, so that it can be answered"
+                    } else {
+                        "again when giong dev is brought back to it (fg)"
+                    };
                     self.say(
                         "note",
-                        "the build asks for something at the terminal: again, so that it can be \
-                         answered"
-                            .into(),
+                        format!("the build asks for something at the terminal: {when}"),
                         json!({}),
                     );
-                    (terminal, may) = (Terminal::Asks, false);
+                    // A save ends the build again, which may have mended the
+                    // build script that asks, but no git: what is typed of a
+                    // password then would be shown.
+                    may &= progress.as_ref().is_some_and(|p| !p.may_ask());
+                    if let Some(progress) = &mut progress {
+                        progress.makes_way();
+                    }
+                    (terminal, again) = (Terminal::Asks, true);
+                    // For what asks from the background the kernel stops all of
+                    // giong dev, and the service with it.
+                    while !in_front() && !self.quits() && !state::asked(&stop) {
+                        self.write_state_if_asked();
+                        let saved = watcher.as_deref_mut().map(|w| w.saved_since(false));
+                        if may && saved == Some(true) {
+                            break;
+                        }
+                        std::thread::sleep(POLL);
+                    }
                 }
                 ran => break ran,
             }
@@ -2265,6 +2302,9 @@ impl Dev {
                     self.own.scripts_ran(self.build_began, until, o.given_up);
                 }
                 if o.given_up {
+                    if again {
+                        self.screen.over_a_question();
+                    }
                     return Built::GivenUp;
                 }
                 self.note_packages(&mut o);
@@ -4641,6 +4681,18 @@ fn in_use(addr: SocketAddr) -> bool {
 /// process was started from. Not known on Windows.
 fn has_terminal() -> bool {
     cfg!(not(unix)) || File::open("/dev/tty").is_ok()
+}
+
+/// Whether the terminal that `giong dev` was started from takes what a person
+/// types for it, and not for a shell that has it in the background.
+fn in_front() -> bool {
+    #[cfg(unix)]
+    {
+        use crate::unixproc::{draws_in_foreground, in_foreground};
+        ![in_foreground(), draws_in_foreground()].contains(&Some(false))
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 /// Names the process of the service that is told to end when `giong dev` is

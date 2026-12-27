@@ -164,7 +164,8 @@ pub(crate) fn kill_tree(child: &mut Child) {
 /// as another program of the script that started it, so each process under
 /// `child` is ended by itself. Missed are one whose parent had ended before
 /// and, off Linux, one that is started between the look and the signal: a git
-/// among them goes on asking at the terminal.
+/// among them goes on asking at the terminal. A SIGKILL that ends the runner
+/// just then leaves them stopped, on Linux.
 ///
 /// They are asked to end first: who asks for a password has switched off what
 /// shows the letters typed, and switches it on again when asked.
@@ -191,6 +192,15 @@ pub(crate) fn kill_family(child: &mut Child) {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Who did not end when asked may have started others meanwhile.
+        #[cfg(target_os = "linux")]
+        let family = {
+            let root = matches!(child.try_wait(), Ok(None)).then_some(child.id());
+            let left = family.into_iter().filter(|pid| runs(*pid));
+            let left: Vec<u32> = root.into_iter().chain(left).collect();
+            let under: Vec<u32> = left.iter().flat_map(|pid| stopped_family(*pid)).collect();
+            [left, under].concat()
+        };
         let _ = child.kill();
         for pid in family {
             crate::unixproc::kill(pid);
@@ -351,14 +361,17 @@ mod tests {
     }
 
     /// A build is asked to end while it starts something, as cargo its git:
-    /// that ends too, though it was not there yet at a first look. Each `sleep`
-    /// keeps the pipe open.
+    /// that ends too, though it was not there yet at a first look, nor when it
+    /// was asked and does not end. Each `sleep` keeps the pipe open.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_family_that_grows_is_ended_whole() {
-        for _ in 0..20 {
+        let grows = "while :; do sleep 30 & done";
+        let does_not_end =
+            "(trap '' TERM; while :; do sleep 0.02; sleep 30 & done) & sleep 30; wait";
+        for n in 0..24 {
             let mut child = Process::new("sh")
-                .args(["-c", "while :; do sleep 30 & done"])
+                .args(["-c", if n < 20 { grows } else { does_not_end }])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();

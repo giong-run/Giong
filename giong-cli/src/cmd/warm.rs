@@ -215,6 +215,8 @@ pub(crate) struct Warm {
     child: Option<Child>,
     /// Whether `giong check` runs clippy here, asked once.
     clippy: Option<bool>,
+    /// The builds were ended because one asked for something at the terminal.
+    asked: bool,
 }
 
 impl Warm {
@@ -225,7 +227,14 @@ impl Warm {
             schedule: Schedule::new(Instant::now()),
             child: None,
             clippy: None,
+            asked: false,
         }
+    }
+
+    /// Whether the builds were ended because one asked for something at the
+    /// terminal. Told once.
+    pub(crate) fn asked(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 
     /// See [`Schedule::settled`].
@@ -256,10 +265,12 @@ impl Warm {
         let mut changed = false;
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
-                // It would wait for good, with cargo's locks.
+                // It would wait for good, with cargo's locks, and the next
+                // step would ask the same.
                 Ok(None) if stopped_to_ask(child) => {
+                    self.asked = true;
                     self.kill();
-                    start = self.schedule.ended(now, false);
+                    while self.schedule.ended(now, false).is_some() {}
                 }
                 Ok(None) => return false,
                 Ok(Some(status)) => {
@@ -280,12 +291,7 @@ impl Warm {
             match self.spawn(step) {
                 Ok(child) => self.child = Some(child),
                 // No cargo to start: the cycle ends as failed.
-                Err(_) => {
-                    let mut next = self.schedule.ended(now, false);
-                    while next.is_some() {
-                        next = self.schedule.ended(now, false);
-                    }
-                }
+                Err(_) => while self.schedule.ended(now, false).is_some() {},
             }
         }
         changed
