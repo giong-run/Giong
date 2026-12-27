@@ -9,6 +9,10 @@
 //! never both applied, and a file that changed meanwhile is left alone.
 //! Last, `cargo fmt` formats what differs from it ([`crate::format`]): the
 //! fixes above may have left a line too long.
+//!
+//! In the build sandbox ([`crate::buildbox`]) a suggestion of a compiler
+//! that ran a procedural macro of someone else is shown and not applied: the
+//! macro could have written it, and what it writes into a source stays.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,15 +23,18 @@ use giong_json::json;
 
 use super::Command;
 use crate::args::{Args, Flag, Kind};
+use crate::build;
+use crate::buildbox::{Build, Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::format;
-use crate::project::{cargo, cargo_missing, first_error, Project};
+use crate::project::{cargo_missing, first_error, Project};
 use crate::report::{Edit, Failure, Finding, Report, Severity};
 
 pub const COMMAND: Command = Command {
     name: "fix",
     summary: "apply the fixes that need no judgement (compiler, clippy, giong check, cargo fmt)",
-    usage: "giong fix [--dry-run] [--allow-dirty] [-- <cargo flags>]\n\n\
+    usage: "giong fix [--dry-run] [--allow-dirty] [--sandbox | --no-sandbox] \
+            [-- <cargo flags>]\n\n\
             Applies the compiler's and clippy's machine-applicable suggestions and the edits \
             giong check attaches to its findings, then looks again (fixes can reveal more), up \
             to three rounds, and then formats the code with cargo fmt (unless most files of the \
@@ -35,7 +42,8 @@ pub const COMMAND: Command = Command {
             that touch the same code are never both applied, and nothing is written while the \
             code does not compile. --dry-run shows the changes without writing. It refuses to edit a git \
             repository with changes that are not committed (untracked files, or no commit \
-            yet), unless --allow-dirty. Flags after -- go to cargo (--features x, -p name).",
+            yet), unless --allow-dirty. In the sandbox, a suggestion that a macro of another \
+            crate could have written is shown and not applied. Flags after -- go to cargo (--features x, -p name).",
     flags: &[
         Flag {
             name: "dry-run",
@@ -47,6 +55,8 @@ pub const COMMAND: Command = Command {
             kind: Kind::Switch,
             help: "edit even with changes that are not committed",
         },
+        SANDBOX,
+        NO_SANDBOX,
     ],
     max_words: 0,
     run,
@@ -209,7 +219,7 @@ pub fn apply(root: &Path, fixes: Vec<Fix>) -> Applied {
 /// the project (never the registry's or the standard library's). Also returns
 /// the first compiler error, if any: suggestions are only taken from code that
 /// compiles.
-pub fn suggestions(cargo_json: &str, root: &Path) -> (Vec<Fix>, Option<String>) {
+pub fn suggestions(cargo_json: &str, root: &Path, sandbox: &Build) -> (Vec<Fix>, Option<String>) {
     let mut fixes = Vec::new();
     let mut first_err = None;
     for line in cargo_json.lines() {
@@ -225,12 +235,12 @@ pub fn suggestions(cargo_json: &str, root: &Path) -> (Vec<Fix>, Option<String>) 
                 first_err = m["rendered"]
                     .as_str()
                     .or(m["message"].as_str())
-                    .map(|s| s.lines().next().unwrap_or("").to_string());
+                    .map(|s| build::plain(s.lines().next().unwrap_or("")));
             }
             continue;
         }
-        let what = m["code"]["code"].as_str().unwrap_or("").to_string();
-        let title = m["message"].as_str().unwrap_or("").to_string();
+        let what = build::plain(m["code"]["code"].as_str().unwrap_or(""));
+        let title = build::plain(m["message"].as_str().unwrap_or(""));
         // The message's own spans, then each child's, are one suggestion each.
         let groups = std::iter::once(m).chain(m["children"].as_array().into_iter().flatten());
         for g in groups {
@@ -262,6 +272,7 @@ pub fn suggestions(cargo_json: &str, root: &Path) -> (Vec<Fix>, Option<String>) 
                     replacement: replacement.to_string(),
                 });
             }
+            whole = whole && edits.iter().all(|e| sandbox.may_edit(&msg, root, e));
             if whole && !edits.is_empty() {
                 fixes.push(Fix {
                     what: what.clone(),
@@ -343,11 +354,23 @@ fn dirty(root: &Path) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// Runs clippy (or, without it, `cargo check`) with JSON messages. Returns
-/// the messages, whether clippy ran, and whether the build succeeded.
-fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool, bool), Failure> {
+/// What one run of the compiler said.
+struct Messages {
+    json: String,
+    clippy: bool,
+    built: bool,
+    sandbox: Build,
+}
+
+/// Runs clippy (or, without it, `cargo check`) with JSON messages.
+fn compiler_messages(
+    root: &Path,
+    cargo_args: &[String],
+    switch: &Switch,
+) -> Result<Messages, Failure> {
+    let sandbox = Build::prepare(root, "clippy", cargo_args, switch)?;
     let run = |sub: &str| {
-        let mut cmd = cargo();
+        let mut cmd = sandbox.cargo();
         cmd.arg(sub)
             .args(["--all-targets", "--message-format=json", "--quiet"])
             .args(cargo_args)
@@ -357,6 +380,7 @@ fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool
         cmd.output()
     };
     let out = run("clippy").map_err(cargo_missing)?;
+    sandbox.refusal()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     // No clippy: cargo says "no such command", or rustup says the component
     // "is not installed" for this toolchain. The compiler's own fixes remain.
@@ -364,18 +388,73 @@ fn compiler_messages(root: &Path, cargo_args: &[String]) -> Result<(String, bool
         && (stderr.contains("no such command") || stderr.contains("is not installed"))
     {
         let out = run("check").map_err(cargo_missing)?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        return Ok((stdout, false, out.status.success()));
+        sandbox.refusal()?;
+        return Ok(Messages {
+            json: String::from_utf8_lossy(&out.stdout).into_owned(),
+            clippy: false,
+            built: out.status.success(),
+            sandbox,
+        });
     }
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() && !stdout.contains("\"reason\":\"compiler-message\"") {
         return Err(Failure::new(
             Code::FIX_FAILED,
             format!("cargo clippy failed: {}", first_error(&stderr)),
-            "run cargo clippy to see why, fix that, then giong fix again",
+            // By hand it would be outside the sandbox.
+            if sandbox.is_boxed() {
+                "run giong check to see why, fix that, then giong fix again"
+            } else {
+                "run cargo clippy to see why, fix that, then giong fix again"
+            },
         ));
     }
-    Ok((stdout, true, out.status.success()))
+    Ok(Messages {
+        json: stdout,
+        clippy: true,
+        built: out.status.success(),
+        sandbox,
+    })
+}
+
+/// A finding for a suggestion that is not applied since a macro of one of
+/// `strangers` may have written it: the change, for a person to read.
+fn held_back(root: &Path, fix: &Fix, strangers: &[String], switch: &Switch) -> Finding {
+    // The words may be the macro's: they must not steer a terminal.
+    let clean = |s: &str| s.replace(|c| build::steers(c) && c != '\n' && c != '\t', "?");
+    let mut detail = format!(
+        "The compiler that suggests it ran procedural macros of others ({}), and any of them \
+         could have written the suggestion. The change:",
+        strangers.join(", ")
+    );
+    let mut place = None;
+    for e in &fix.edits {
+        let text = fs::read_to_string(root.join(&e.file)).unwrap_or_default();
+        let line = line_of(&text, e.start);
+        place.get_or_insert((e.file.clone(), line));
+        detail.push_str(&format!("\n{}:{line}", e.file));
+        for l in text.get(e.start..e.end).unwrap_or("").lines() {
+            detail.push_str(&format!("\n  - {l}"));
+        }
+        for l in clean(&e.replacement).lines() {
+            detail.push_str(&format!("\n  + {l}"));
+        }
+    }
+    let finding = Finding::new(
+        Code::FIX_CONFLICT,
+        Severity::Warning,
+        format!("not applied: {}", fix.title.replace('\n', " ")),
+    )
+    .detail(detail)
+    .fix(format!(
+        "read the change, and make it by hand if it is right; to have giong fix apply all of \
+         them, with those macros outside the sandbox, {}",
+        switch.off()
+    ));
+    match place {
+        Some((file, line)) => finding.at(&file, line as u32, 1),
+        None => finding,
+    }
 }
 
 /// Puts back the files a round wrote, each only while it still holds what
@@ -391,9 +470,10 @@ fn restore(root: &Path, written: &BTreeMap<String, (String, String)>) -> Vec<Str
     kept
 }
 
-/// The line (1-based) of a byte offset.
+/// The line (1-based) of a byte offset, which may be any number.
 fn line_of(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].matches('\n').count() + 1
+    let before = &text.as_bytes()[..byte.min(text.len())];
+    before.iter().filter(|b| **b == b'\n').count() + 1
 }
 
 fn run(args: &Args) -> Result<Report, Failure> {
@@ -402,6 +482,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
 
 fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     let root = project.root.clone();
+    let switch = |p: &Project| Switch::of(args, p, &args.rest);
+    let mut sandbox = switch(project)?;
+    sandbox.say();
     let dry_run = args.has("dry-run");
     if !dry_run && !args.has("allow-dirty") {
         if let Some(mut changed) = dirty(&root).filter(|c| !c.is_empty()) {
@@ -435,6 +518,8 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     let mut r = Report::new("fix");
     let mut done: Vec<(Fix, usize)> = Vec::new();
     let mut skipped: Vec<(Fix, String)> = Vec::new();
+    // What the last round's compiler suggested and a macro may have written.
+    let mut held: Vec<Finding> = Vec::new();
     let mut clippy = true;
     let mut broken = false;
     // The files the last round wrote: (what each held before, what it got).
@@ -446,10 +531,13 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     // cannot see past its first round.
     let rounds = if dry_run { 1 } else { 3 };
     for round in 0..=rounds {
-        let (json, with_clippy, built) = compiler_messages(&root, &args.rest)?;
-        clippy = with_clippy;
-        let (mut fixes, error) = suggestions(&json, &root);
-        let error = error.or_else(|| (!built).then(|| "cargo could not build it".to_string()));
+        if round > 0 {
+            sandbox = sandbox.look_again(project, &args.rest, switch)?;
+        }
+        let said = compiler_messages(&root, &args.rest, &sandbox)?;
+        clippy = said.clippy;
+        let (mut fixes, error) = suggestions(&said.json, &root, &said.sandbox);
+        let error = error.or_else(|| (!said.built).then(|| "cargo could not build it".to_string()));
         // Nothing is written unless the code compiles: the suggestions of a
         // build that fails are guesses (an error's are, and a lint's can be
         // wrong on code that does not parse), and neither the compiler nor
@@ -495,6 +583,21 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
             break;
         }
         written.clear();
+        let mut strangers = Vec::new();
+        if said.sandbox.is_boxed() {
+            let messages: Vec<_> = said.json.lines().flat_map(giong_json::parse).collect();
+            strangers = said.sandbox.strangers(messages.iter());
+        }
+        if !strangers.is_empty() {
+            held.clear();
+            for fix in fixes.drain(..) {
+                let finding = held_back(&root, &fix, &strangers, &sandbox);
+                // The library and its tests say the same thing twice.
+                if !held.contains(&finding) {
+                    held.push(finding);
+                }
+            }
+        }
         if round == rounds {
             break;
         }
@@ -583,6 +686,10 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
             .at(&e.file, line as u32, col as u32),
         );
     }
+    let held_back = held.len();
+    for finding in held {
+        r.push(finding);
+    }
     // Not with code that does not compile, which nothing is written to.
     let formatted = if broken {
         Vec::new()
@@ -603,6 +710,7 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     let fixed_files = files.len();
     files.extend(formatted.iter().map(String::as_str));
     r.data("dry_run", json!(dry_run));
+    r.data("build_sandbox", sandbox.to_json());
     r.data(
         "fixes",
         json!(done
@@ -618,6 +726,11 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
     let verb = if dry_run { "Would fix" } else { "Fixed" };
     if done.is_empty() && broken {
         r.line("Nothing was changed.");
+    } else if done.is_empty() && formatted.is_empty() && held_back > 0 {
+        r.line(format!(
+            "Nothing was changed: {held_back} suggestion(s) of the compiler were not applied, \
+             since macros of others ran in it."
+        ));
     } else if done.is_empty() && formatted.is_empty() {
         r.line("Nothing to fix by itself. giong check lists what needs a decision.");
     } else if !done.is_empty() {
@@ -639,6 +752,9 @@ fn fix_project(project: &Project, args: &Args) -> Result<Report, Failure> {
             formatted.len(),
             format::named(&formatted)
         ));
+    }
+    if sandbox.is_on() {
+        r.line("(the code was built in the sandbox)");
     }
     Ok(r)
 }
@@ -823,6 +939,7 @@ mod tests {
         let dir = scratch("json");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("src/part.inc"), "fn f() {}\n").unwrap();
         let span = |file: &str, app: &str, repl: &str| {
             json!({"file_name": file, "byte_start": 0, "byte_end": 2, "suggested_replacement": repl,
                    "suggestion_applicability": app})
@@ -852,18 +969,24 @@ mod tests {
                 "warning",
                 json!([{"spans": [span("/rustc/library/core/src/x.rs", "MachineApplicable", "no")]}]),
             ),
+            // A file that is included is source, whatever it is called.
+            msg(
+                "warning",
+                json!([{"spans": [span("src/part.inc", "MachineApplicable", "pub fn")]}]),
+            ),
             "not json".to_string(),
             json!({"reason": "build-finished", "success": true}).to_string(),
         ];
-        let (fixes, err) = suggestions(&lines.join("\n"), &dir);
-        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        let (fixes, err) = suggestions(&lines.join("\n"), &dir, &Build::default());
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        assert_eq!(fixes[1].edits[0].file, "src/part.inc");
         assert_eq!(fixes[0].edits[0].file, "src/main.rs");
         assert_eq!(fixes[0].edits[0].replacement, "fx");
         assert_eq!(fixes[0].what, "clippy::x");
         assert!(err.is_none());
 
         let with_error = format!("{}\n{}", lines[0], msg("error", json!([])));
-        let (_, err) = suggestions(&with_error, &dir);
+        let (_, err) = suggestions(&with_error, &dir, &Build::default());
         assert_eq!(err.as_deref(), Some("error[E0425]: cannot find value"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -898,19 +1021,19 @@ mod tests {
         .unwrap();
         let before = "use std::collections::HashMap;\n\nfn main() {\n    let v = vec![1];\n    if v.len() == 0 {\n        println!(\"empty\");\n    }\n}\n";
         fs::write(dir.join("src/main.rs"), before).unwrap();
-        let (json, has_clippy, _) = compiler_messages(&dir, &[]).unwrap();
-        let (fixes, err) = suggestions(&json, &dir);
+        let said = compiler_messages(&dir, &[], &Switch::off_for_test()).unwrap();
+        let (fixes, err) = suggestions(&said.json, &dir, &said.sandbox);
         assert!(err.is_none(), "{err:?}");
         let applied = apply(&dir, fixes);
         let after = &applied.files["src/main.rs"];
         assert!(!after.contains("HashMap"), "{after}");
-        if has_clippy {
+        if said.clippy {
             assert!(after.contains("v.is_empty()"), "{after}");
         }
         fs::write(dir.join("src/main.rs"), after).unwrap();
-        let (json, _, built) = compiler_messages(&dir, &[]).unwrap();
-        assert!(built);
-        let (fixes, err) = suggestions(&json, &dir);
+        let said = compiler_messages(&dir, &[], &Switch::off_for_test()).unwrap();
+        assert!(said.built);
+        let (fixes, err) = suggestions(&said.json, &dir, &said.sandbox);
         assert!(err.is_none() && fixes.is_empty(), "{err:?} {fixes:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1040,6 +1163,7 @@ mod tests {
         assert_eq!(line_of("a\nb\nc", 0), 1);
         assert_eq!(line_of("a\nb\nc", 2), 2);
         assert_eq!(line_of("a\nb\nc", 99), 3);
+        assert_eq!(line_of("é\n", 1), 1);
     }
 
     /// Paths and ranges are checked before anything is applied.

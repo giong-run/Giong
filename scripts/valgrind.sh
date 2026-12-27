@@ -44,6 +44,8 @@
 #   * net::a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap and
 #     net::readers_that_stopped_get_their_data_once_they_read_again_from_a_small_pool:
 #     std threads write to the readers
+#   * net::large_receives::large_receives_in_a_row_leave_other_tasks_their_turns:
+#     a std thread writes to the reader
 #   * udp::a_shared_port_keeps_each_sender_on_one_socket and its _with_read_from
 #     twin, which run four workers with a std client on the main thread
 #   * fs::a_named_pipe_is_read_and_written_whole and
@@ -83,6 +85,7 @@ EPOLL+=" a_write_to_a_peer_that_stopped_reading_waits_for_it"
 EPOLL+=" recv_into_follows_recv_and_keeps_the_order"
 EPOLL+=" a_new_reader_gets_its_data_while_stopped_readers_hold_the_heap"
 EPOLL+=" readers_that_stopped_get_their_data_once_they_read_again_from_a_small_pool"
+EPOLL+=" large_receives::large_receives_in_a_row_leave_other_tasks_their_turns"
 EPOLL+=" the_end_of_the_stream_is_seen_after_data_that_was_waiting"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket"
 EPOLL+=" a_shared_port_keeps_each_sender_on_one_socket_with_read_from"

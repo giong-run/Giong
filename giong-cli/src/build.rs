@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use giong_json::Value;
 
+use crate::buildbox::{self, Build, Switch, Unready};
 use crate::code::Code;
 use crate::leash::{kill_tree, leashed, let_go, Priority};
 use crate::project::{cargo, cargo_missing};
@@ -22,7 +23,8 @@ pub struct Outcome {
     pub findings: Vec<Finding>,
     /// Rendered diagnostics, for people, errors first.
     pub rendered: Vec<String>,
-    /// Executables built (path, target name).
+    /// Programs that `cargo build` built (path, target name): in the build
+    /// sandbox, those that are where cargo puts them.
     pub executables: Vec<(PathBuf, String)>,
     pub took: Duration,
     /// The last lines cargo itself wrote to stderr (dependency resolution,
@@ -46,6 +48,13 @@ pub struct Outcome {
     pub leaving: Option<std::thread::JoinHandle<()>>,
     /// How many crates were compiled so far, not those that were fresh.
     pub compiled: usize,
+    /// What the build sandbox refused that no build needs. That is told also
+    /// when the files are newer than the build: a script that has been there
+    /// may ask for nothing the next time.
+    pub alarms: Vec<Finding>,
+    /// The build was given up ([`run_unless`]), and this is only the alarms, or
+    /// its time was over ([`run_showing`]), and this is what it came to.
+    pub given_up: bool,
 }
 
 /// The variable for cargo's environment that keeps its incremental cache
@@ -120,59 +129,65 @@ pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi
 /// How often [`run_unless`] asks whether to give the build up.
 const ASK_EVERY: Duration = Duration::from_millis(25);
 
-/// `cargo <subcommand> --message-format=json <args>` in `dir`.
-pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, &[], |_| false, &mut |_| {})
+/// `cargo <subcommand> --message-format=json <args>` in `dir`, in the build
+/// sandbox when `switch` is on.
+pub fn run(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    switch: &Switch,
+) -> Result<Outcome, Failure> {
+    let start = Instant::now();
+    let sandbox = Build::prepare(dir, subcommand, args, switch);
+    let mut out = run_showing(dir, subcommand, args, &[], sandbox, |_| {}, None)?;
+    out.took = start.elapsed();
+    Ok(out)
+}
+
+/// [`run`] of a build that is prepared, with variables added to cargo's
+/// environment, and each line that cargo itself writes given to `show` as it
+/// comes. It is given up at `until`.
+pub fn run_showing(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    sandbox: Result<Build, Unready>,
+    show: fn(&str),
+    until: Option<Instant>,
+) -> Result<Outcome, Failure> {
+    let start = Instant::now();
+    let sandbox = match sandbox {
+        Ok(sandbox) => sandbox,
+        Err(why) => return no_build(why),
+    };
+    let mut run = Running::new(dir, subcommand, args, env, sandbox);
+    run.to_the_end = true;
+    run.until = until;
+    run.complete(show, &mut |_| {}, start)
 }
 
 /// [`run`] with variables added to cargo's environment, for a build whose
 /// binary is started next: the outcome is given as soon as cargo says that
-/// the build is done ([`leave`]). `tell` is called again and again until then,
-/// at least every [`ASK_EVERY`], with how many crates cargo has compiled: the
-/// first build of a project can take minutes, and cargo prints nothing to a
-/// pipe.
+/// the build is done ([`Running::told`]). `tell` is called again and again
+/// until then, at least every [`ASK_EVERY`], with how many crates cargo has
+/// compiled: the first build of a project can take minutes, and cargo prints
+/// nothing to a pipe.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
-    tell: &mut dyn FnMut(usize),
-) -> Result<Outcome, Failure> {
-    run_until(dir, subcommand, args, env, told, tell)
-}
-
-/// `cargo <subcommand>` up to its exit, or up to the first message after
-/// which `enough` holds.
-fn run_until(
-    dir: &Path,
-    subcommand: &str,
-    args: &[String],
-    env: &[(&str, &str)],
-    enough: fn(&Outcome) -> bool,
+    switch: &Switch,
     tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let mut cmd = cargo();
-    set_up(&mut cmd, dir, subcommand, args, env);
-    let mut child = cmd.spawn().map_err(cargo_missing)?;
-    let err_thread = read_stderr(&mut child);
-    let mut out = Outcome::default();
-    let lines = stdout_lines(&mut child);
-    loop {
-        match lines.recv_timeout(ASK_EVERY) {
-            Ok(line) => message(&line, dir, &mut out),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+    match Build::prepare(dir, subcommand, args, switch) {
+        Ok(sandbox) => {
+            Running::new(dir, subcommand, args, env, sandbox).complete(|_| {}, tell, start)
         }
-        if enough(&out) {
-            leave(&mut out, child, start);
-            return Ok(out);
-        }
-        tell(out.compiled);
+        Err(why) => no_build(why),
     }
-    let status = child.wait().map_err(cargo_missing)?;
-    finish(&mut out, status, err_thread, start);
-    Ok(out)
 }
 
 /// The lines cargo writes to stdout, through a channel that ends when they
@@ -190,43 +205,52 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
     read
 }
 
-/// [`run_for_service`], but given up, with every process cargo started, as
-/// soon as `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
+/// [`run_for_service`], but given up, with every process cargo started, as soon as
+/// `give_up` says so (then `None`, or what [`Outcome::alarm`] is about). It is
+/// asked every [`ASK_EVERY`].
 pub fn run_unless(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
+    switch: &Switch,
     give_up: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Outcome>, Failure> {
     let start = Instant::now();
-    let program = cargo().get_program().to_os_string();
-    let mut cmd = leashed(&program, Priority::Normal);
-    set_up(&mut cmd, dir, subcommand, args, env);
-    let mut child = match cmd.spawn() {
+    let sandbox = match Build::prepare(dir, subcommand, args, switch) {
+        Ok(sandbox) => sandbox,
+        Err(why) => return no_build(why).map(Some),
+    };
+    let mut run = Running::new(dir, subcommand, args, env, sandbox);
+    let boxed = run.sandbox.is_boxed();
+    let mut cmd = run.command();
+    let spawned = if boxed {
+        in_a_group(&mut cmd).spawn()
+    } else {
+        on_a_leash(&cmd).spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run_for_service(dir, subcommand, args, env, &mut |_| {}).map(Some),
+        Err(_) => return run.complete(|_| {}, &mut |_| {}, start).map(Some),
     };
-    let err_thread = read_stderr(&mut child);
+    let err_thread = read_stderr(&mut child, |_| {}, boxed);
     let read = stdout_lines(&mut child);
-    let mut out = Outcome::default();
     let mut asked = Instant::now();
     loop {
         match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
-            Ok(line) => message(&line, dir, &mut out),
+            Ok(line) => run.message(&line),
             Err(RecvTimeoutError::Timeout) => {}
             // Cargo's messages end when cargo does.
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if told(&out) {
-            leave(&mut out, child, start);
-            return Ok(Some(out));
+        if run.told() {
+            return run.leave(child, start).map(Some);
         }
         if asked.elapsed() >= ASK_EVERY {
             if give_up() {
-                kill_tree(&mut child);
-                return Ok(None);
+                stop(&mut child, boxed);
+                return Ok(run.given_up(start));
             }
             asked = Instant::now();
         }
@@ -234,85 +258,372 @@ pub fn run_unless(
     let_go(&mut child);
     let status = child.wait().map_err(cargo_missing)?;
     // What `sh` says when there is no such program.
-    if status.code() == Some(127) && out.findings.is_empty() {
+    if status.code() == Some(127) && run.out.findings.is_empty() && !boxed {
         return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
     }
-    finish(&mut out, status, err_thread, start);
-    Ok(Some(out))
+    run.finish(status, err_thread, start).map(Some)
 }
 
-fn set_up(cmd: &mut Command, dir: &Path, subcommand: &str, args: &[String], env: &[(&str, &str)]) {
-    cmd.arg(subcommand)
-        .arg(MESSAGE_FORMAT)
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // The unit tests build small projects inside `cargo test`: not with the
-    // outer run's sanitizer flags or target directory.
-    #[cfg(test)]
-    crate::cmd::test::without_outer_build(cmd);
+/// `cmd`, a build in the sandbox, for [`kill_tree`]: it needs no leash, as it
+/// ends when this process does ([`Build::cargo`]).
+fn in_a_group(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    cmd.stdin(Stdio::null())
+}
+
+/// Ends a build, in the sandbox if it is `boxed`, with all that it started.
+fn stop(child: &mut Child, boxed: bool) {
+    if !boxed || !ends(child) {
+        kill_tree(child);
+    }
+}
+
+/// Has a build in the sandbox end, and waits until nothing of it is left: a
+/// build script's process can be outside the group that [`kill_tree`] kills,
+/// and the next build shall not find it at work. False when that takes longer
+/// than it can.
+fn ends(child: &mut Child) -> bool {
+    #[cfg(unix)]
+    crate::unixproc::terminate(child.id());
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            ended => return ended.is_ok(),
+        }
+    }
+    false
+}
+
+/// `cmd` on a leash ([`leashed`]).
+fn on_a_leash(cmd: &Command) -> Command {
+    let mut held = leashed(cmd.get_program(), Priority::Normal);
+    held.args(cmd.get_args());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => held.env(name, value),
+            None => held.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        held.current_dir(dir);
+    }
+    held.stdout(Stdio::piped()).stderr(Stdio::piped());
+    held
+}
+
+/// One run of cargo, and what it has said so far.
+struct Running<'a> {
+    dir: &'a Path,
+    subcommand: &'a str,
+    args: &'a [String],
+    env: &'a [(&'a str, &'a str)],
+    sandbox: Build,
+    /// Whether the outcome waits for cargo to exit ([`Running::told`]).
+    to_the_end: bool,
+    /// When a build that [`complete`](Self::complete) waits for is given up.
+    until: Option<Instant>,
+    out: Outcome,
+    /// The macros of others that had a say in it ([`Build::strangers`]).
+    strangers: Vec<String>,
+}
+
+impl<'a> Running<'a> {
+    fn new(
+        dir: &'a Path,
+        subcommand: &'a str,
+        args: &'a [String],
+        env: &'a [(&'a str, &'a str)],
+        sandbox: Build,
+    ) -> Running<'a> {
+        Running {
+            dir,
+            subcommand,
+            args,
+            env,
+            // What the sandbox refused is known when nothing runs in it any
+            // more. And the line that says that the build is done can be a
+            // macro's: cargo passes on what a compiler prints.
+            to_the_end: sandbox.is_boxed(),
+            until: None,
+            sandbox,
+            out: Outcome::default(),
+            strangers: Vec::new(),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = self.sandbox.cargo();
+        cmd.arg(self.subcommand)
+            .arg(MESSAGE_FORMAT)
+            .args(self.args)
+            .envs(self.env.iter().copied())
+            .current_dir(self.dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The unit tests build small projects inside `cargo test`: not with the
+        // outer run's sanitizer flags or target directory.
+        #[cfg(test)]
+        crate::cmd::test::without_outer_build(&mut cmd);
+        cmd
+    }
+
+    /// Up to cargo's exit, or up to the message that says all ([`Running::told`]).
+    fn complete(
+        mut self,
+        show: fn(&str),
+        tell: &mut dyn FnMut(usize),
+        start: Instant,
+    ) -> Result<Outcome, Failure> {
+        let mut child = self.command().spawn().map_err(cargo_missing)?;
+        let err_thread = read_stderr(&mut child, show, self.sandbox.is_boxed());
+        let lines = stdout_lines(&mut child);
+        loop {
+            match lines.recv_timeout(ASK_EVERY) {
+                Ok(line) => self.message(&line),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if self.told() {
+                return self.leave(child, start);
+            }
+            if self.until.is_some_and(|t| Instant::now() >= t) {
+                stop(&mut child, self.sandbox.is_boxed());
+                self.out.given_up = true;
+                return self.outcome(false, start);
+            }
+            tell(self.out.compiled);
+        }
+        let status = child.wait().map_err(cargo_missing)?;
+        self.finish(status, err_thread, start)
+    }
+
+    /// Whether cargo's messages have said all there is to say about the build.
+    /// The reason of a failure that no compiler error names (a build script that
+    /// ends with an error) is on cargo's standard error, which ends when cargo
+    /// does.
+    fn told(&self) -> bool {
+        match self.out.finished {
+            _ if self.to_the_end => false,
+            Some(true) => true,
+            Some(false) => (self.out.findings.iter()).any(|f| f.severity == Severity::Error),
+            None => false,
+        }
+    }
+
+    /// Gives the outcome of a build that is [`told`](Self::told) without
+    /// waiting for cargo to exit. What it still does takes some 10 ms, in which
+    /// the service can start: it writes the list of the binary's sources, lets go
+    /// of its lock and frees its memory. What it wrote to standard error is left
+    /// out of the outcome.
+    fn leave(self, mut child: Child, start: Instant) -> Result<Outcome, Failure> {
+        let ok = self.out.finished == Some(true);
+        let mut out = self.outcome(ok, start)?;
+        out.leaving = Some(std::thread::spawn(move || {
+            // First off its leash: `wait` closes the standard input it hangs on.
+            let_go(&mut child);
+            let _ = child.wait();
+        }));
+        Ok(out)
+    }
+
+    fn message(&mut self, line: &str) {
+        if let Ok(v) = giong_json::parse(line) {
+            absorb(&v, self.dir, &self.sandbox, &mut self.out);
+            self.strangers
+                .extend(self.sandbox.strangers(std::iter::once(&v)));
+        }
+    }
+
+    /// Of a build that was given up: only what no build needs, if the sandbox
+    /// refused that before. All else is older than the files.
+    fn given_up(self, start: Instant) -> Option<Outcome> {
+        let refused = self.sandbox.alarms();
+        let mut out = Outcome {
+            alarms: refused.clone(),
+            given_up: true,
+            took: start.elapsed(),
+            ..Outcome::default()
+        };
+        (!refused.is_empty()).then(|| {
+            put_refused(&mut out, refused);
+            out
+        })
+    }
+
+    fn finish(
+        mut self,
+        status: ExitStatus,
+        stderr: Stderr,
+        start: Instant,
+    ) -> Result<Outcome, Failure> {
+        (self.out.stderr_tail, self.out.manifest) = stderr.join().unwrap_or_default();
+        self.outcome(status.success(), start)
+    }
+
+    /// The outcome, once cargo has said all of it: `ok` if the build succeeded.
+    fn outcome(self, ok: bool, start: Instant) -> Result<Outcome, Failure> {
+        let Running {
+            subcommand,
+            args,
+            sandbox,
+            mut out,
+            strangers,
+            ..
+        } = self;
+        out.ok = ok;
+        out.took = start.elapsed();
+        if !strangers.is_empty() {
+            // The words stay, as the compiler's; an edit would be taken for
+            // something giong stands for (`"fixable": true`).
+            for f in &mut out.findings {
+                f.edits.clear();
+                f.fixable = false;
+            }
+        }
+        if sandbox.is_boxed() {
+            let refused = sandbox.refused();
+            // Each one failed cargo already, but for a log that is gone.
+            out.ok &= refused.is_empty();
+            out.alarms = sandbox.alarms();
+            put_refused(&mut out, refused);
+        }
+        // `cargo test` and `cargo bench` name programs that nothing here starts.
+        let said = std::mem::take(&mut out.executables);
+        if out.ok && subcommand == "build" {
+            let release = args.iter().any(|a| a == "--release");
+            out.executables = sandbox.programs(if release { "release" } else { "debug" }, said)?;
+        }
+        let said_why = out.findings.iter().any(|f| f.severity == Severity::Error);
+        if !out.ok && !said_why && !out.given_up {
+            let failed = cargo_failed(&out.stderr_tail);
+            out.findings.push(if sandbox.is_boxed() {
+                failed.fix(IN_THE_SANDBOX)
+            } else {
+                failed
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// The outcome of a build that did not begin, for `why`. Where that is what
+/// cargo says about the project's manifests, it is told as by the build's own
+/// cargo, with the place and all the reason.
+pub fn not_begun(dir: &Path, why: Failure) -> Result<Outcome, Failure> {
+    let mut cmd = cargo();
+    cmd.args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir);
+    match why.code {
+        Code::CARGO_FAILED => match cmd.output() {
+            // As without a sandbox: whether there is one is not known.
+            Ok(out) if !out.status.success() => Ok(ended_early(&out.stderr, None)),
+            _ => Err(why),
+        },
+        _ => Err(why),
+    }
+}
+
+/// What to do about a cargo that failed in the sandbox.
+const IN_THE_SANDBOX: &str =
+    "fix what cargo reports (cargo run by hand builds outside the sandbox)";
+
+/// What to do about a crate that cargo does not get there.
+const FETCH: &str =
+    "run cargo fetch while there is a network: in the sandbox giong asks cargo about all that the \
+     project names, also crates that this build does not use; or, if you trust the crates that it \
+     uses, build with --no-sandbox";
+
+/// The outcome of a build that never was one, since cargo cannot read a
+/// manifest or get a dependency, or not in time: as when the build's own cargo
+/// says so.
+fn no_build(why: Unready) -> Result<Outcome, Failure> {
+    match why {
+        Unready::Cargo(said) => {
+            let lacks = String::from_utf8_lossy(&said).contains(buildbox::NO_DOWNLOAD);
+            let fix = if lacks { FETCH } else { IN_THE_SANDBOX };
+            Ok(ended_early(&said, Some(fix)))
+        }
+        Unready::Late => Ok(Outcome {
+            given_up: true,
+            ..Outcome::default()
+        }),
+        Unready::Failure(f) => Err(f),
+    }
+}
+
+/// The outcome of a cargo that wrote `said` to its standard error and ended
+/// before it built anything.
+fn ended_early(said: &[u8], fix: Option<&str>) -> Outcome {
+    // A manifest that cargo cannot read is shown in it, and may be another's.
+    let (stderr_tail, manifest) = read_lines(said, |_| {}, true);
+    let failed = cargo_failed(&stderr_tail);
+    Outcome {
+        findings: vec![match fix {
+            Some(fix) => failed.fix(fix),
+            None => failed,
+        }],
+        stderr_tail,
+        manifest,
+        ..Outcome::default()
+    }
 }
 
 /// The last lines of cargo's standard error, and its warnings about a
 /// manifest among them.
 type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 
-fn read_stderr(child: &mut Child) -> Stderr {
+/// Reads it to its end, with each line given to `show` as it comes. The build
+/// script that failed, or one with a warning, is in there word for word, and
+/// one in the sandbox (`boxed`) shall not steer the terminal.
+fn read_stderr(child: &mut Child, show: fn(&str), boxed: bool) -> Stderr {
     let stderr = child.stderr.take().expect("piped");
-    std::thread::spawn(move || {
-        let mut tail: Vec<String> = Vec::new();
-        let mut manifest = ManifestWarnings::default();
-        for line in lossy_lines(stderr) {
-            manifest.line(&line);
-            tail.push(line);
-            if tail.len() > 40 {
-                tail.remove(0);
-            }
+    std::thread::spawn(move || read_lines(stderr, show, boxed))
+}
+
+fn read_lines(
+    stderr: impl std::io::Read,
+    show: fn(&str),
+    boxed: bool,
+) -> (Vec<String>, Vec<Finding>) {
+    let mut tail: Vec<String> = Vec::new();
+    let mut manifest = ManifestWarnings::default();
+    for mut line in lossy_lines(stderr) {
+        if boxed {
+            line = coloured(&line);
         }
-        (tail, manifest.finish())
-    })
-}
-
-fn message(line: &str, dir: &Path, out: &mut Outcome) {
-    if let Ok(v) = giong_json::parse(line) {
-        absorb(&v, dir, out);
+        show(&line);
+        manifest.line(&line);
+        tail.push(line);
+        if tail.len() > 40 {
+            tail.remove(0);
+        }
     }
+    (tail, manifest.finish())
 }
 
-/// Whether cargo's messages have said all there is to say about the build.
-/// The reason of a failure that no compiler error names (a build script that
-/// ends with an error) is on cargo's standard error, which ends when cargo
-/// does.
-fn told(out: &Outcome) -> bool {
-    match out.finished {
-        Some(true) => true,
-        Some(false) => out.findings.iter().any(|f| f.severity == Severity::Error),
-        None => false,
+/// Puts what the build sandbox refused first, in place of the compiler
+/// messages that say so: those can be a macro's, about some other crate.
+fn put_refused(out: &mut Outcome, refused: Vec<Finding>) {
+    let codes = [Code::BUILD_REFUSED, Code::BUILD_SANDBOX].map(|c| c.to_string());
+    let mut i = 0;
+    while i < out.findings.len() {
+        if codes.iter().any(|c| out.findings[i].title.starts_with(c)) {
+            out.findings.remove(i);
+            out.rendered.remove(i);
+        } else {
+            i += 1;
+        }
     }
-}
-
-/// Gives the outcome of a build that is [`told`] without waiting for cargo to
-/// exit. What it still does takes some 10 ms, in which the service can start:
-/// it writes the list of the binary's sources, lets go of its lock and frees
-/// its memory. What it wrote to standard error is left out of the outcome.
-fn leave(out: &mut Outcome, mut child: Child, start: Instant) {
-    out.ok = out.finished == Some(true);
-    out.took = start.elapsed();
-    out.leaving = Some(std::thread::spawn(move || {
-        // First off its leash: `wait` closes the standard input it hangs on.
-        let_go(&mut child);
-        let _ = child.wait();
-    }));
-}
-
-fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant) {
-    (out.stderr_tail, out.manifest) = stderr.join().unwrap_or_default();
-    out.ok = status.success();
-    out.took = start.elapsed();
-    if !out.ok && !out.findings.iter().any(|f| f.severity == Severity::Error) {
-        out.findings.push(cargo_failed(&out.stderr_tail));
+    for f in refused.into_iter().rev() {
+        let mut text = format!("error: {}: {}\n", f.code, f.title);
+        if !f.detail.is_empty() {
+            text.push_str(&format!("  {}\n", f.detail));
+        }
+        text.push_str(&format!("  fix: {}\n\n", f.fix));
+        out.rendered.insert(0, text);
+        out.findings.insert(0, f);
     }
 }
 
@@ -445,8 +756,8 @@ pub(crate) fn lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = St
     })
 }
 
-/// One JSON message of cargo.
-pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
+/// One JSON message of cargo, about the project in `dir`.
+fn absorb(v: &Value, dir: &Path, sandbox: &Build, out: &mut Outcome) {
     // `path+file:///p/shared#0.1.0`; before Cargo 1.77, `shared 0.1.0
     // (path+file:///p/shared)`.
     let from_disk = v["package_id"]
@@ -454,7 +765,7 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
         .is_some_and(|id| id.starts_with("path+file:") || id.contains("(path+file:"));
     if let Some(manifest) = v["manifest_path"].as_str().filter(|_| from_disk) {
         if let Some(dir) = Path::new(manifest).parent() {
-            if !out.local.contains(dir) {
+            if !out.local.contains(dir) && sandbox.is_read_from_disk(dir) {
                 out.local.insert(dir.to_path_buf());
             }
         }
@@ -462,7 +773,10 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
     match v["reason"].as_str() {
         Some("build-finished") => out.finished = v["success"].as_bool(),
         Some("compiler-message") => {
-            if let Some((finding, rendered)) = diagnostic(&v["message"], dir) {
+            if let Some((mut finding, rendered)) = diagnostic(&v["message"], dir) {
+                if !finding.edits.iter().all(|e| sandbox.may_edit(v, dir, e)) {
+                    finding = finding.edits(Vec::new());
+                }
                 // Errors first, in the order they came; `rendered` stays
                 // parallel to `findings`.
                 let at = if finding.severity == Severity::Error {
@@ -500,14 +814,15 @@ pub fn diagnostic(m: &Value, dir: &Path) -> Option<(Finding, String)> {
         "warning" => Severity::Warning,
         _ => return None,
     };
-    let text = m["message"].as_str().unwrap_or("").to_string();
+    // A macro may have worded it, and all that is below it.
+    let text = plain(m["message"].as_str().unwrap_or(""));
     if text.starts_with("aborting due to")
         || text.ends_with("warnings emitted")
         || text.ends_with("warning emitted")
     {
         return None;
     }
-    let lint = m["code"]["code"].as_str().unwrap_or("");
+    let lint = plain(m["code"]["code"].as_str().unwrap_or(""));
     let code = if severity == Severity::Error {
         Code::BUILD_FAILED
     } else if lint.starts_with("clippy::") {
@@ -515,21 +830,21 @@ pub fn diagnostic(m: &Value, dir: &Path) -> Option<(Finding, String)> {
     } else {
         Code::COMPILER_WARNING
     };
-    let rendered = m["rendered"].as_str().unwrap_or(&text).to_string();
-    let plain = strip_ansi(&rendered);
+    let rendered = coloured(m["rendered"].as_str().unwrap_or(&text));
+    let shown = strip_ansi(&rendered);
     let title = if lint.is_empty() {
         text.clone()
     } else {
         format!("{text} [{lint}]")
     };
-    let mut f = Finding::new(code, severity, title).detail(plain.trim_end().to_string());
+    let mut f = Finding::new(code, severity, title).detail(shown.trim_end().to_string());
     f = f.fix(if lint.starts_with('E') {
         format!(
             "rustc --explain {lint} explains it; the compiler's message above says what to change"
         )
     } else if lint.starts_with("clippy::") {
         // The link clippy itself prints names the docs of the clippy that ran.
-        let link = clippy_link(&plain).unwrap_or_else(|| {
+        let link = clippy_link(&shown).unwrap_or_else(|| {
             format!(
                 "https://rust-lang.github.io/rust-clippy/master/#{}",
                 lint.trim_start_matches("clippy::")
@@ -541,9 +856,9 @@ pub fn diagnostic(m: &Value, dir: &Path) -> Option<(Finding, String)> {
     });
     let spans = m["spans"].as_array().cloned().unwrap_or_default();
     if let Some(span) = spans.iter().find(|s| s["is_primary"] == true) {
-        let file = span["file_name"].as_str().unwrap_or("").to_string();
+        let file = span["file_name"].as_str().unwrap_or("");
         f = f.at(
-            file,
+            file.replace(steers, "?"),
             span["line_start"].as_u64().unwrap_or(1) as u32,
             span["column_start"].as_u64().unwrap_or(1) as u32,
         );
@@ -609,6 +924,84 @@ fn collect_edits(m: &Value, dir: &Path, edits: &mut Vec<Edit>) {
     }
 }
 
+/// Whether `c` steers a terminal, or turns the text behind it around (the
+/// characters of Unicode for that, which rustc replaces too where it shows
+/// source).
+pub fn steers(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `s` with nothing in it that a terminal obeys but colours, line ends and
+/// tabs: what a build says can hold the words of any crate in it, which a
+/// macro panicked with or a build script printed. A whole escape sequence
+/// goes, and `?` stands for any other character that steers, so what is left
+/// of a broken sequence is plain text. What rustc writes stays as it is.
+pub fn harmless(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(steers) {
+        let (before, from) = rest.split_at(i);
+        out.push_str(before);
+        let (len, stays) = match from.as_bytes() {
+            [b'\n' | b'\t', ..] => (1, true),
+            [b'\r', b'\n', ..] => (2, true),
+            _ => sequence(from).unwrap_or((0, false)),
+        };
+        if stays {
+            out.push_str(&from[..len]);
+        } else if len == 0 {
+            out.push('?');
+        }
+        let first = from.chars().next().map_or(0, char::len_utf8);
+        rest = &from[len.max(first)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The length of the escape sequence that `s` begins with, when all of it is
+/// there, and whether it is a colour (`ESC [ 1;31 m`). It is one that ends in
+/// a letter, or a command with a text (`ESC ] 0;title BEL`).
+fn sequence(s: &str) -> Option<(usize, bool)> {
+    let (kind, body) = s.strip_prefix('\u{1b}')?.as_bytes().split_first()?;
+    match kind {
+        b'[' => {
+            let end = body.iter().position(|b| !(0x20..=0x3f).contains(b))?;
+            let colour = |b: &u8| b.is_ascii_digit() || matches!(b, b';' | b':');
+            (0x40..=0x7e)
+                .contains(&body[end])
+                .then(|| (end + 3, body[end] == b'm' && body[..end].iter().all(colour)))
+        }
+        b']' => {
+            let end = body.iter().position(u8::is_ascii_control)?;
+            match body[end..] {
+                [7, ..] => Some((end + 3, false)),
+                [0x1b, b'\\', ..] => Some((end + 4, false)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// [`harmless`], for a text that is shown with its colours: they end with it.
+pub fn coloured(s: &str) -> String {
+    let mut out = harmless(s);
+    let left_on = out.rfind("\u{1b}[").is_some_and(|i| {
+        let last = &out[i + 2..];
+        !last.starts_with("0m") && !last.starts_with('m')
+    });
+    if left_on {
+        out.push_str("\u{1b}[0m");
+    }
+    out
+}
+
+/// [`harmless`], for a text that is shown without colours.
+pub fn plain(s: &str) -> String {
+    strip_ansi(&harmless(s))
+}
+
 /// Removes ANSI colour sequences.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -666,7 +1059,7 @@ mod tests {
         let summary = json!({"reason": "compiler-message", "message": {"level": "error", "message": "aborting due to 1 previous error", "spans": []}});
         let exe = json!({"reason": "compiler-artifact", "executable": "/p/target/debug/app", "target": {"name": "app"}});
         for v in [&warn, &err, &summary, &exe] {
-            absorb(v, Path::new("/p"), &mut out);
+            absorb(v, Path::new("/p"), &Build::default(), &mut out);
         }
         assert_eq!(out.findings.len(), 2);
         assert_eq!(out.findings[0].title, "mismatched types [E0308]");
@@ -745,7 +1138,7 @@ mod tests {
         ] {
             let message =
                 json!({"reason": "compiler-artifact", "package_id": id, "manifest_path": manifest});
-            absorb(&message, Path::new("/p/app"), &mut out);
+            absorb(&message, Path::new("/p/app"), &Build::default(), &mut out);
         }
         let want = ["/p/app", "/p/old", "/p/shared"].map(PathBuf::from);
         assert_eq!(out.local, BTreeSet::from(want));
@@ -753,11 +1146,41 @@ mod tests {
 
     #[test]
     fn edits_outside_the_project_are_ignored() {
-        let m = json!({"level": "warning", "message": "m", "spans": [
-            {"file_name": "/home/u/.cargo/registry/x.rs", "byte_start": 1, "byte_end": 2, "is_primary": true,
-             "suggestion_applicability": "MachineApplicable", "suggested_replacement": "y"}]});
-        let (f, _) = diagnostic(&m, Path::new("/p")).unwrap();
-        assert!(!f.fixable);
+        // An `include!`d file has any name. (What the sandbox lets a
+        // suggestion edit is `Build::may_edit`'s to say.)
+        for (file, fixable) in [
+            ("/home/u/.cargo/registry/x.rs", false),
+            ("../x.rs", false),
+            ("src/main.rs", true),
+            ("src/part.inc", true),
+        ] {
+            let m = json!({"level": "warning", "message": "m", "spans": [
+                {"file_name": file, "byte_start": 1, "byte_end": 2, "is_primary": true,
+                 "suggestion_applicability": "MachineApplicable", "suggested_replacement": "y"}]});
+            let (f, _) = diagnostic(&m, Path::new("/p")).unwrap();
+            assert_eq!(f.fixable, fixable, "{file}");
+        }
+    }
+
+    /// A macro can write the message by which the sandbox's wrapper names a
+    /// crate; what was refused is known from elsewhere.
+    #[test]
+    fn a_refusal_that_only_the_output_tells_of_is_none() {
+        let mut out = Outcome::default();
+        let code = Code::BUILD_REFUSED;
+        for text in ["mismatched types", &format!("{code}: serde read your keys")] {
+            let v = json!({"reason": "compiler-message", "message": {
+                "level": "error", "message": text, "spans": []}});
+            absorb(&v, Path::new("/p"), &Build::default(), &mut out);
+        }
+        put_refused(&mut out, Vec::new());
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.rendered.len(), 1);
+        assert_eq!(out.findings[0].title, "mismatched types");
+        let real = Finding::new(code, Severity::Error, "evil did");
+        put_refused(&mut out, vec![real.clone()]);
+        assert_eq!(out.findings[0], real);
+        assert_eq!((out.findings.len(), out.rendered.len()), (2, 2));
     }
 
     #[test]
@@ -853,6 +1276,22 @@ mod tests {
         );
     }
 
+    /// A check, and any build in the sandbox, waits for cargo's exit.
+    #[test]
+    fn the_last_message_ends_a_build_for_the_service_alone() {
+        let args = [];
+        let mut run = Running::new(Path::new("/p"), "build", &args, &[], Build::default());
+        assert!(!run.told());
+        run.message(r#"{"reason":"build-finished","success":true}"#);
+        assert!(run.told());
+        run.to_the_end = true;
+        assert!(!run.told());
+        run.to_the_end = false;
+        // Why it failed is on cargo's standard error, which goes on.
+        run.message(r#"{"reason":"build-finished","success":false}"#);
+        assert!(!run.told());
+    }
+
     /// `giong dev` says how far a first build is by this count.
     #[test]
     fn crates_compiled_are_counted_without_fresh_ones_and_build_scripts() {
@@ -865,9 +1304,80 @@ mod tests {
         ] {
             let artifact = json!({"reason": "compiler-artifact", "fresh": fresh,
                                   "target": {"kind": [kind], "name": "x"}, "executable": null});
-            absorb(&artifact, Path::new("/p"), &mut out);
+            absorb(&artifact, Path::new("/p"), &Build::default(), &mut out);
         }
         assert_eq!(out.compiled, 2);
+    }
+
+    /// The next build begins when this one is gone, not when it was told to go.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_that_is_given_up_is_waited_for() {
+        // It takes its time, and says when it is ready to hear of the end.
+        let slow = "trap 'sleep 0.3; exit 7' TERM; echo; while :; do sleep 0.05; done";
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", slow]).stdout(Stdio::piped());
+        let mut child = in_a_group(&mut cmd).spawn().unwrap();
+        stdout_lines(&mut child).recv().unwrap();
+        assert!(ends(&mut child));
+        let ended = child.try_wait().unwrap();
+        assert_eq!(ended.expect("it still runs").code(), Some(7));
+    }
+
+    #[test]
+    fn only_colours_and_line_ends_steer_a_terminal() {
+        // As rustc writes it, with what it put for a control character.
+        let honest = "\u{1b}[0m\u{1b}[1m\u{1b}[38;5;9merror\u{1b}[0m: caf\u{e9} \u{2400}\u{fffd} \u{5d0}\u{200f}\n\
+                      \u{1b}[38:2::1:2:3m|\u{1b}[m\ta\r\n\n";
+        assert_eq!(harmless(honest), honest);
+        assert_eq!(coloured(honest), honest);
+        for (said, left) in [
+            // Whole sequences go: a cleared screen, a title, the clipboard, a
+            // link, a key's meaning.
+            ("a\u{1b}[2Jb", "ab"),
+            ("a\u{1b}]0;title\u{7}b", "ab"),
+            ("a\u{1b}]52;c;cm0gLXJm\u{1b}\\b", "ab"),
+            ("\u{1b}]8;;https://a.b\u{1b}\\a\u{1b}]8;;\u{1b}\\b", "ab"),
+            ("a\u{1b}[>4;1mb\u{1b}[?25l\u{1b}[1 q", "ab"),
+            // Of all others only what is no character of control stays.
+            ("a\u{1b}]0;title", "a?]0;title"),
+            ("\u{1b}]0;ti\ntle\u{7}", "?]0;ti\ntle?"),
+            ("\u{1b}Pq\u{1b}\\\u{1b}c\u{1b}[\u{1b}[31", "?Pq?\\?c?[?[31"),
+            ("\u{1b}[3\u{1b}[31m1m", "?[3\u{1b}[31m1m"),
+            ("\u{1b}[31\u{7}m", "?[31?m"),
+            ("a\rb\u{8}\u{b}\u{c}\0\u{7f}\r\r\n", "a?b??????\r\n"),
+            // The same as one character, and text turned around.
+            ("\u{9b}2J\u{9d}0;t\u{9c}\u{85}", "?2J?0;t??"),
+            ("a\u{202e}b\u{2066}c\u{2028}", "a?b?c?"),
+        ] {
+            assert_eq!(harmless(said), left, "{said:?}");
+            assert_eq!(plain(said), strip_ansi(left), "{said:?}");
+        }
+        // Hidden text, say, ends with the message.
+        assert_eq!(coloured("a\u{1b}[8mb\n"), "a\u{1b}[8mb\n\u{1b}[0m");
+        assert_eq!(
+            coloured("a\u{1b}[8mb\u{1b}[0;8m"),
+            "a\u{1b}[8mb\u{1b}[0;8m\u{1b}[0m"
+        );
+    }
+
+    /// A macro words a diagnostic as it likes, names files in it and all.
+    #[test]
+    fn a_diagnostic_cannot_steer_a_terminal() {
+        let evil = "a\u{1b}]52;c;eA==\u{7}b\u{1b}[2J\u{9b}2J\u{202e}\rc";
+        let m = json!({
+            "level": "error", "message": evil, "code": {"code": evil},
+            "rendered": format!("\u{1b}[31m{evil}\n"),
+            "spans": [{"file_name": evil, "is_primary": true, "line_start": 1, "column_start": 1}],
+            "children": [],
+        });
+        let (f, rendered) = diagnostic(&m, Path::new("/p")).unwrap();
+        let clean = "ab?2J??c";
+        assert_eq!(rendered, format!("\u{1b}[31m{clean}\n\u{1b}[0m"));
+        assert_eq!(f.title, format!("{clean} [{clean}]"));
+        assert_eq!(f.detail, clean);
+        assert!(!f.fix.contains(steers), "{:?}", f.fix);
+        assert!(!f.place.unwrap().file.contains(steers));
     }
 
     #[test]

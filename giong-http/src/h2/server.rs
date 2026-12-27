@@ -13,20 +13,18 @@
 //!
 //! * streams at once: `max_concurrent_streams` (beyond it, `REFUSED_STREAM`);
 //! * request bodies: by the flow-control windows the server grants. Each
-//!   stream starts with a share of a budget (the larger of `max_body_size`
-//!   and 1 MiB): half of it divided among `max_concurrent_streams`, the
-//!   other half kept for streams that need more. A stream whose
-//!   handler reads its body as it arrives gets more only as the handler
-//!   takes it, the others up to `max_body_size`; and together the bodies a
-//!   connection holds stay within the budget, beyond which only the oldest
-//!   stream still receiving gets more than its share, so that bodies are
-//!   served in turn instead of piling up `max_concurrent_streams` times
-//!   over. A stream whose handler has taken what it sent gets its share
-//!   back whatever the others hold, so every stream that is read goes on
-//!   (many long-lived streams on one connection, as with gRPC). Until the
-//!   client has acknowledged our SETTINGS, its streams have the protocol's
-//!   64 KiB windows, so only as many of them as the budget holds may carry
-//!   a body (the others are refused);
+//!   stream starts with 256 KiB, so that an ordinary body needs no round
+//!   trip for more, and the connection's window (1 MiB) bounds them all: it
+//!   comes back only while the bodies held stay within a budget (the larger
+//!   of `max_body_size` and 1 MiB). If bodies side by side use it up, the
+//!   connection turns tight (see `FirstWindow`): streams start without a
+//!   window and get one as the budget allows, beyond which only the oldest
+//!   stream still receiving gets more, so that bodies are served in turn
+//!   instead of piling up `max_concurrent_streams` times over. A stream whose
+//!   handler reads its body as it arrives gets more only as the handler takes
+//!   it, and keeps a small share of its own whatever the others hold, so
+//!   every stream that is read goes on (many long-lived streams on one
+//!   connection, as with gRPC);
 //! * response bodies: handlers run while the response bytes the
 //!   connection holds (answered, not sent yet) are within the same budget.
 //!   Past it, a client that does not take what it asked for keeps the
@@ -101,15 +99,21 @@ const SETTINGS_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 pub(crate) static WINDOW_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The smallest window a stream starts with (`SETTINGS_INITIAL_WINDOW_SIZE`
-/// is half the body budget divided among the streams, within this and the
-/// protocol's default).
-const MIN_INITIAL_WINDOW: u32 = 4 * 1024;
-/// The window a stream receiving a body is topped up to, while the
-/// connection's body budget allows.
+/// The window a stream starts with, and is topped up to while it receives a
+/// body and the connection's body budget allows (see also `FirstWindow`).
 const STREAM_WINDOW: u32 = 256 * 1024;
+/// The same for a body that arrives alone on its connection, and that its
+/// handler, if it reads it as a stream, takes as it comes: a client sends at
+/// most a window per round trip, and 256 KiB over 50 ms is 5 MB/s.
+const WIDE_WINDOW: u32 = CONN_WINDOW;
 /// The connection's receive window.
 const CONN_WINDOW: u32 = 1024 * 1024;
+/// How long a connection stays tight at least, so that one whose client
+/// sends burst after burst of large bodies does not change its SETTINGS for
+/// each of them.
+const TIGHT_FOR: Duration = Duration::from_secs(1);
+/// The least window kept for each body its handler reads as a stream.
+const MIN_SHARE: u32 = 4 * 1024;
 /// Largest frame we accept (`SETTINGS_MAX_FRAME_SIZE`, left at its default).
 const MAX_FRAME: usize = frame::DEFAULT_FRAME_SIZE;
 /// Largest DATA frame we send.
@@ -175,16 +179,16 @@ pub(crate) fn budget(cfg: &Config) -> u64 {
     }
 }
 
-/// The window each stream starts with, once the client has our SETTINGS:
-/// half the body budget shared among `max_concurrent_streams`, so that
-/// streams opening at once cannot hold more than that half, and the other
-/// half is left for streams to receive more than their first window.
-pub(crate) fn initial_window(cfg: &Config) -> u32 {
+/// Most room a connection's buffers have for bodies announced and not here
+/// yet.
+const ROOM_AHEAD: usize = 4 * 1024 * 1024;
+
+/// The window the budget keeps, on a tight connection, for each body that its
+/// handler reads as a stream: half the budget shared among
+/// `max_concurrent_streams`, within `MIN_SHARE` and the protocol's 64 KiB.
+fn share(cfg: &Config) -> u32 {
     let share = budget(cfg) / 2 / u64::from(cfg.max_concurrent_streams.max(1));
-    share.clamp(
-        u64::from(MIN_INITIAL_WINDOW),
-        u64::from(frame::DEFAULT_WINDOW),
-    ) as u32
+    share.clamp(u64::from(MIN_SHARE), u64::from(frame::DEFAULT_WINDOW)) as u32
 }
 
 /// An error that ends the connection: answered with GOAWAY.
@@ -334,6 +338,44 @@ impl Send {
 /// A read of a file body's next piece.
 type FileRead = Pin<Box<dyn Future<Output = (std::io::Result<usize>, Vec<u8>)>>>;
 
+/// The window that streams start with.
+///
+/// They start with `STREAM_WINDOW`, so that the body of an ordinary request
+/// arrives without a round trip for more window; what bounds the bodies held
+/// is then the connection's window, which comes back only while they stay
+/// within the budget. Bodies that arrive side by side can use that window up
+/// with none of them complete. The connection turns tight then: new SETTINGS
+/// take the first window back from every stream, each gets more only as the
+/// budget allows, and the connection's window comes back at once, so that the
+/// oldest body always goes on.
+///
+/// One change waits for the client's acknowledgement before the next is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstWindow {
+    /// `STREAM_WINDOW`.
+    Open,
+    /// Still that: the SETTINGS that take it away are not acknowledged yet.
+    Closing,
+    /// None: the connection is tight.
+    Closed,
+    /// `STREAM_WINDOW` again, with the SETTINGS that say so not acknowledged
+    /// yet: until then the client's streams send less than they may.
+    Opening,
+}
+
+impl FirstWindow {
+    fn size(self) -> u32 {
+        match self {
+            FirstWindow::Closed => 0,
+            _ => STREAM_WINDOW,
+        }
+    }
+
+    fn acknowledged(self) -> bool {
+        matches!(self, FirstWindow::Open | FirstWindow::Closed)
+    }
+}
+
 struct Stream {
     id: u32,
     /// END_STREAM received.
@@ -342,6 +384,8 @@ struct Stream {
     recv_window: i64,
     /// Bytes received and dealt with, not granted back yet.
     unacked: u32,
+    /// The window it is topped up to: `STREAM_WINDOW` or `WIDE_WINDOW`.
+    full: u32,
     content_length: Option<u64>,
     /// The trailer fields that ended a body its handler reads as a stream,
     /// until they are handed over with the end of the body.
@@ -368,6 +412,31 @@ struct Stream {
 }
 
 impl Stream {
+    /// Makes room for a wide window while the stream's body is `alone` on
+    /// its connection, and takes back what of it has not been granted yet
+    /// when it no longer is. A body received in full first says that it is
+    /// that long. One its handler reads as a stream shows that the handler
+    /// takes it as it comes: a handler that takes nothing holds no more than
+    /// `STREAM_WINDOW`.
+    fn widen(&mut self, alone: bool) {
+        let wide = alone
+            && match &self.recv {
+                Recv::Buffer(_) => self
+                    .content_length
+                    .is_some_and(|len| len > u64::from(STREAM_WINDOW)),
+                Recv::Pipe { taken, .. } => *taken >= u64::from(STREAM_WINDOW),
+                Recv::Done => false,
+            };
+        if wide {
+            self.unacked += WIDE_WINDOW - self.full;
+            self.full = WIDE_WINDOW;
+        } else {
+            let back = (self.full - STREAM_WINDOW).min(self.unacked);
+            self.unacked -= back;
+            self.full -= back;
+        }
+    }
+
     /// Data to send and a window to send it in (or only the end).
     fn sendable(&self) -> bool {
         match &self.send {
@@ -463,10 +532,8 @@ pub(crate) struct Session<'a> {
     /// How many bytes of bodies the streams may hold, and how many of
     /// responses.
     budget: u64,
-    /// The window streams start with once the client has our SETTINGS.
-    initial_window: u32,
-    /// The client has acknowledged our SETTINGS: streams it opens from now
-    /// on start with `initial_window` instead of the protocol's default.
+    first_window: FirstWindow,
+    /// The client has acknowledged our first SETTINGS.
     settings_acked: bool,
     /// Response bytes the streams hold, not sent yet, and how many they may
     /// before handlers wait. Bytes copied into the output count until the
@@ -557,7 +624,7 @@ impl<'a> Session<'a> {
             conn_unacked: 0,
             held: 0,
             budget: budget(cfg),
-            initial_window: initial_window(cfg),
+            first_window: FirstWindow::Open,
             settings_acked: false,
             unsent: 0,
             out_unsent: 0,
@@ -593,6 +660,10 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// In a [`Rested`], with the client's frame size (at most 2^24 - 1): the
+    /// connection is tight.
+    const RESTS_TIGHT: u32 = 1 << 31;
+
     /// The session of a connection that parked, as it was. `bytes`: those of
     /// its [`Rested`]. `epoch`: as given to [`rest`](Self::rest).
     fn resumed(cfg: &'a Config, peer: Option<SocketAddr>, epoch: Instant, bytes: Vec<u8>) -> Self {
@@ -607,6 +678,10 @@ impl<'a> Session<'a> {
         let mut number = || u32::from_le_bytes(take(from));
         let (peer_frame, conn_unacked) = (number(), number());
         let (last_id, window_credit) = (number(), number());
+        let first_window = match peer_frame & Self::RESTS_TIGHT {
+            0 => FirstWindow::Open,
+            _ => FirstWindow::Closed,
+        };
         let mut time = || epoch + Duration::from_nanos(u64::from_le_bytes(take(from)));
         let (idle_since, parked_at) = (time(), time());
         let session = Self {
@@ -618,10 +693,11 @@ impl<'a> Session<'a> {
                 .map(|id| (u32::from_le_bytes([id[0], id[1], id[2], id[3]]), true))
                 .collect(),
             peer_window: i64::from(peer_window),
-            peer_frame: peer_frame as usize,
+            peer_frame: (peer_frame & !Self::RESTS_TIGHT) as usize,
             conn_send: i64::from(conn_send),
             conn_recv: i64::from(conn_recv),
             conn_unacked,
+            first_window,
             settings_acked: true,
             settings_seen: true,
             last_id,
@@ -644,6 +720,7 @@ impl<'a> Session<'a> {
     fn rest(&self, epoch: Instant) -> Option<Rested> {
         let quiet = self.settings_seen
             && self.settings_acked
+            && self.first_window.acknowledged()
             && self.ids.is_empty()
             && self.out.is_empty()
             && self.block.is_none()
@@ -669,8 +746,9 @@ impl<'a> Session<'a> {
             window(self.conn_send)?,
             window(self.conn_recv)?,
         ];
+        let tight = if self.tight() { Self::RESTS_TIGHT } else { 0 };
         let numbers = [
-            u32::try_from(self.peer_frame).ok()?,
+            u32::try_from(self.peer_frame).ok()? | tight,
             self.conn_unacked,
             self.last_id,
             self.window_credit,
@@ -702,11 +780,11 @@ impl<'a> Session<'a> {
                     frame::MAX_CONCURRENT_STREAMS,
                     self.cfg.max_concurrent_streams,
                 ),
-                (frame::INITIAL_WINDOW_SIZE, self.initial_window),
                 (
                     frame::MAX_HEADER_LIST_SIZE,
                     u32::try_from(self.cfg.max_head_size).unwrap_or(u32::MAX),
                 ),
+                (frame::INITIAL_WINDOW_SIZE, STREAM_WINDOW),
                 // Streams are sent in turn; priority signals are ignored.
                 (frame::NO_RFC7540_PRIORITIES, 1),
             ],
@@ -1115,6 +1193,13 @@ impl<'a> Session<'a> {
             }
             None => {}
         }
+        if matches!(&st.recv, Recv::Buffer(req) if req.buf.capacity() - req.buf.len() < data.len())
+        {
+            self.make_room(slot, data.len());
+        }
+        let Some(st) = self.stream(slot) else {
+            return Ok(());
+        };
         match &mut st.recv {
             Recv::Buffer(req) => {
                 let charged = st.charge.bytes() + data.len() as u64;
@@ -1182,6 +1267,33 @@ impl<'a> Session<'a> {
         }
         self.close_if_done(slot);
         Ok(())
+    }
+
+    /// Makes room for more of a body that is received whole, of which `len`
+    /// bytes are here: for as much of the rest it announced as it has sent so
+    /// far, at least 1 MiB, so that it is not copied while it grows. Within
+    /// [`ROOM_AHEAD`] for the connection; past that the buffer grows as any
+    /// `Vec` does.
+    #[cold]
+    fn make_room(&mut self, slot: usize, len: usize) {
+        let free = |st: &Stream| match &st.recv {
+            Recv::Buffer(req) => req.buf.capacity() - req.buf.len(),
+            _ => 0,
+        };
+        let ahead: usize = self.streams.iter().flatten().map(free).sum();
+        let Some(st) = self.stream(slot) else {
+            return;
+        };
+        let left = st.content_length.map_or(0, |all| all - st.received);
+        let Recv::Buffer(req) = &mut st.recv else {
+            return;
+        };
+        let more = left.min((req.buf.len() as u64).max(1 << 20)) as usize;
+        if let Some(buf) = Rc::get_mut(&mut req.buf) {
+            if ahead + more <= ROOM_AHEAD {
+                buf.reserve_exact(len + more);
+            }
+        }
     }
 
     fn on_headers<H: Handler>(
@@ -1360,10 +1472,6 @@ impl<'a> Session<'a> {
                 if self.ids.len() >= self.cfg.max_concurrent_streams as usize {
                     return self.refuse_new(id);
                 }
-                if !end_stream && !self.settings_acked && self.early_bodies_full() {
-                    // Not processed: the client sends it again later.
-                    return self.refuse_new(id);
-                }
                 match built {
                     Built::Malformed(_) => self.reset_closed(id, Reason::Protocol),
                     Built::Status(status) => {
@@ -1403,22 +1511,6 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Before the client has acknowledged our SETTINGS, every stream it
-    /// opens may send the protocol's 64 KiB of body: no more such streams
-    /// than the body budget holds.
-    fn early_bodies_full(&self) -> bool {
-        let receiving = self
-            .ids
-            .iter()
-            .filter(|&&(_, slot)| {
-                self.streams[slot]
-                    .as_ref()
-                    .is_some_and(|st| !st.remote_done && !matches!(st.recv, Recv::Done))
-            })
-            .count() as u64;
-        receiving > 0 && (receiving + 1) * u64::from(frame::DEFAULT_WINDOW) > self.budget
-    }
-
     /// Adds a stream.
     fn open(
         &mut self,
@@ -1427,11 +1519,10 @@ impl<'a> Session<'a> {
         content_length: Option<u64>,
         head_only: bool,
     ) -> usize {
-        let initial = if self.settings_acked {
-            self.initial_window
-        } else {
-            frame::DEFAULT_WINDOW
-        };
+        if self.tight() {
+            self.loosen();
+        }
+        let initial = self.first_window.size();
         let stream = Stream {
             id,
             remote_done: end_stream,
@@ -1443,6 +1534,7 @@ impl<'a> Session<'a> {
             } else {
                 STREAM_WINDOW - initial
             },
+            full: STREAM_WINDOW,
             content_length,
             received: 0,
             held: 0,
@@ -1619,15 +1711,23 @@ impl<'a> Session<'a> {
             if !payload.is_empty() {
                 return Err(frame_size("SETTINGS acknowledgement with a payload"));
             }
+            // A change is sent only once everything before it has been
+            // acknowledged, so there is no doubt which SETTINGS this is for.
             if !self.settings_acked {
-                // Our SETTINGS are the only ones we send: from here on the
-                // client counts with our initial window. Streams opened
-                // before it lose the difference (RFC 9113, section 6.9.2).
                 self.settings_acked = true;
-                let delta = i64::from(frame::DEFAULT_WINDOW - self.initial_window);
+                self.grant_due = true;
+            } else if self.first_window == FirstWindow::Opening {
+                self.first_window = FirstWindow::Open;
+            } else if self.first_window == FirstWindow::Closing {
+                // From here on the client counts without the first window,
+                // for the streams it has open too (RFC 9113, section 6.9.2):
+                // they are owed it.
+                self.first_window = FirstWindow::Closed;
+                self.look_at = Instant::now() + TIGHT_FOR;
                 for &(_, slot) in &self.ids {
                     if let Some(st) = self.streams[slot].as_mut() {
-                        st.recv_window -= delta;
+                        st.recv_window -= i64::from(STREAM_WINDOW);
+                        st.unacked += STREAM_WINDOW;
                     }
                 }
                 self.grant_due = true;
@@ -2191,43 +2291,103 @@ impl<'a> Session<'a> {
         self.enqueue(slot);
     }
 
+    /// Streams start without a window (see [`FirstWindow`]).
+    fn tight(&self) -> bool {
+        self.first_window == FirstWindow::Closed
+    }
+
+    /// Takes back the window that streams start with (see [`FirstWindow`]).
+    fn tighten(&mut self) {
+        self.change_first_window(0);
+        self.first_window = FirstWindow::Closing;
+    }
+
+    /// Lets streams start with a window again, once the connection has been
+    /// tight for a while and every body has arrived.
+    fn loosen(&mut self) {
+        if !self.tight() || self.peer_closed || self.look_at > Instant::now() {
+            return;
+        }
+        let arriving = |&(_, slot): &(u32, usize)| {
+            let stream = self.streams[slot].as_ref();
+            stream.is_some_and(|st| !st.remote_done)
+        };
+        if self.ids.iter().any(arriving) {
+            return;
+        }
+        self.change_first_window(STREAM_WINDOW);
+        self.first_window = FirstWindow::Opening;
+    }
+
+    fn change_first_window(&mut self, to: u32) {
+        self.reserve_out();
+        frame::write_settings(&mut self.out, &[(frame::INITIAL_WINDOW_SIZE, to)]);
+        self.look_at = Instant::now() + SETTINGS_ACK_TIMEOUT;
+    }
+
     /// Grants back flow-control window for data dealt with.
     ///
-    /// The connection window comes back as soon as the data is received;
-    /// what bounds the bodies held is the windows of the streams. A stream
-    /// gets more only while the bodies held, the windows open for more of
-    /// them and the first windows of the streams that may still open stay
-    /// within the budget; except the oldest stream still receiving, so
-    /// that one body always makes progress, and except a stream's share
-    /// (the window it started with), which the budget keeps for it while
-    /// it receives, so that a stream that is read is never left without
-    /// window by the others.
+    /// The connection's window comes back as soon as the data is received,
+    /// as long as the bodies held and what the client may still send stay
+    /// within the budget. A client left short of it by bodies that arrive
+    /// side by side gets a tight connection (see [`FirstWindow`]), where it always
+    /// comes back and the windows of the streams are the bound.
+    ///
+    /// A stream gets more only while the bodies held and the windows open
+    /// for more of them stay within the budget; except the oldest stream
+    /// still receiving, so that one body always makes progress, and except
+    /// the share kept for a body its handler reads as a stream, so that a
+    /// stream that is read is never left without window by the others.
     fn grant(&mut self) {
         self.grant_due = false;
         if self.failed {
             return;
         }
-        if self.conn_unacked >= CONN_WINDOW / 4 {
-            self.reserve_out();
-            frame::write_window_update(&mut self.out, 0, self.conn_unacked);
-            self.conn_recv += i64::from(self.conn_unacked);
-            self.conn_unacked = 0;
+        let receiving = |st: &Stream| !st.remote_done && !matches!(st.recv, Recv::Done);
+        // The streams the client still sends on, those of them that receive a
+        // body, and what the oldest of these holds.
+        let (mut sending, mut bodies, mut oldest_holds) = (0, 0, 0);
+        for &(_, slot) in &self.ids {
+            if let Some(st) = self.streams[slot].as_ref().filter(|st| !st.remote_done) {
+                sending += 1;
+                if receiving(st) {
+                    if bodies == 0 {
+                        oldest_holds = st.held;
+                    }
+                    bodies += 1;
+                }
+            }
+        }
+        if !self.tight() {
+            let room = self.budget.saturating_sub(self.held);
+            let room = room.min(u64::from(CONN_WINDOW)) as i64;
+            let more = (room - self.conn_recv).clamp(0, i64::from(self.conn_unacked)) as u32;
+            let short = self.conn_recv < i64::from(CONN_WINDOW / 4) && bodies > 0;
+            let alone = self.held <= oldest_holds;
+            if more >= CONN_WINDOW / 4 || (more > 0 && short && alone) {
+                self.grant_connection(more);
+            } else if short && !alone && self.settings_acked && self.first_window.acknowledged() {
+                self.tighten();
+            }
+        }
+        if self.tight() && self.conn_unacked >= CONN_WINDOW / 4 {
+            self.grant_connection(self.conn_unacked);
+        }
+        if sending == 0 {
+            return;
         }
         let max_body = self.cfg.max_body_size as u64;
-        let receiving = |st: &Stream| !st.remote_done && !matches!(st.recv, Recv::Done);
-        // Streams that may still open start with a window of their own.
-        let first_window = if self.settings_acked {
-            self.initial_window
+        // What the budget sets aside for a body that arrives: its window, or
+        // its share when that is larger. The wide window of a body that was
+        // alone does not count in full, or it would keep the ones that come
+        // after it waiting.
+        let share = i64::from(if self.tight() {
+            share(self.cfg)
         } else {
-            frame::DEFAULT_WINDOW
-        };
-        let unopened =
-            u64::from(self.cfg.max_concurrent_streams).saturating_sub(self.ids.len() as u64);
-        // A stream that receives keeps its share: what it started with, or
-        // its window when that is larger.
-        let share = i64::from(self.initial_window);
-        let reserved = |window: i64| window.max(share) as u64;
-        let mut committed = self.held + unopened * u64::from(first_window);
+            STREAM_WINDOW
+        });
+        let reserved = |window: i64| window.min(i64::from(STREAM_WINDOW)).max(share) as u64;
+        let mut committed = self.held;
         for &(_, slot) in &self.ids {
             if let Some(st) = self.streams[slot].as_ref().filter(|st| receiving(st)) {
                 committed += reserved(st.recv_window);
@@ -2245,6 +2405,7 @@ impl<'a> Session<'a> {
             let first = holds && oldest;
             if holds {
                 oldest = false;
+                st.widen(bodies == 1);
             }
             if st.unacked == 0 {
                 continue;
@@ -2254,33 +2415,36 @@ impl<'a> Session<'a> {
             if matches!(st.recv, Recv::Buffer(_)) && st.received >= max_body {
                 continue;
             }
-            if st.unacked < STREAM_WINDOW / 4 && st.recv_window >= i64::from(STREAM_WINDOW / 2) {
+            // No more than the rest of the body, if its length is known.
+            let mut more = st.unacked;
+            if let Some(len) = st.content_length.filter(|_| holds) {
+                let rest = len.saturating_sub(st.received).min(1 << 31) as i64;
+                more = more.min((rest - st.recv_window).max(0) as u32);
+                if more == 0 {
+                    continue;
+                }
+            }
+            if st.unacked < st.full / 4 && st.recv_window >= i64::from(st.full / 2) {
                 continue;
             }
-            let mut more = st.unacked;
             if holds && !first {
                 let before = reserved(st.recv_window);
                 let after = reserved(st.recv_window + i64::from(more));
                 if committed + (after - before) > self.budget {
-                    // The budget has no room for all of it. A body buffered
-                    // whole waits: what it holds counts against the budget
-                    // until its handler takes it.
-                    if !matches!(st.recv, Recv::Pipe { .. }) {
-                        continue;
-                    }
-                    // A streamed body gets its share back once it has used
-                    // half of it, and what room there is, so that a stream
-                    // whose handler keeps reading goes on beside the ones
-                    // with large windows.
-                    if st.recv_window > share / 2 {
-                        continue;
-                    }
+                    // The budget has no room for all of it: what room there
+                    // is, unless that is less than a frame. A streamed body
+                    // gets its share back whatever the others hold, once it
+                    // has used half of it, so that a stream whose handler
+                    // keeps reading goes on beside bodies that fill the
+                    // budget.
                     let room = self.budget.saturating_sub(committed);
-                    let to_share = (share - st.recv_window.max(0)) as u64;
-                    more = more.min((to_share + room).min(u64::from(u32::MAX)) as u32);
-                    if more == 0 {
+                    let shared = matches!(st.recv, Recv::Pipe { .. });
+                    if room < MAX_FRAME as u64 && !(shared && st.recv_window <= share / 2) {
                         continue;
                     }
+                    // From a window that may be negative (see [`FirstWindow`]).
+                    let most = (before + room) as i64 - st.recv_window;
+                    more = more.min(u32::try_from(most).unwrap_or(u32::MAX));
                 }
             }
             let before = reserved(st.recv_window);
@@ -2294,6 +2458,13 @@ impl<'a> Session<'a> {
                 committed += reserved(st.recv_window) - before;
             }
         }
+    }
+
+    fn grant_connection(&mut self, more: u32) {
+        self.reserve_out();
+        frame::write_window_update(&mut self.out, 0, more);
+        self.conn_recv += i64::from(more);
+        self.conn_unacked -= more;
     }
 
     /// Adds DATA frames to the output, a frame per stream in turn, until
@@ -2444,6 +2615,11 @@ impl<'a> Session<'a> {
 
     // ------------------------------------------------------------- time
 
+    /// The client owes us an acknowledgement of SETTINGS.
+    fn unacknowledged(&self) -> bool {
+        !self.settings_acked || !self.first_window.acknowledged()
+    }
+
     /// The next moment something times out.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let mut next: Option<Instant> = None;
@@ -2454,7 +2630,7 @@ impl<'a> Session<'a> {
         let looks = if self.peer_closed {
             !self.ids.is_empty()
         } else {
-            !self.settings_acked && !self.failed
+            self.unacknowledged() && !self.failed
         };
         if looks {
             at(self.look_at);
@@ -2494,7 +2670,7 @@ impl<'a> Session<'a> {
     /// Handles what timed out by `now`.
     pub(crate) fn on_timer(&mut self, now: Instant) {
         let min_rate = self.cfg.min_body_rate;
-        if self.look_at <= now && !self.settings_acked && !self.peer_closed {
+        if self.look_at <= now && self.unacknowledged() && !self.peer_closed {
             self.fail(ConnError {
                 reason: Reason::SettingsTimeout,
                 code: Code::Http2Protocol,
@@ -3410,6 +3586,7 @@ mod tests {
             s.conn_unacked = 678;
             s.last_id = u32::MAX >> 1;
             s.window_credit = 9;
+            s.first_window = FirstWindow::Closed;
             s.idle_since = epoch + Duration::from_micros(1_234_567);
             s.closed.extend([(3, false), (5, true), (9, true)]);
             s
@@ -3433,6 +3610,7 @@ mod tests {
         assert_eq!(after.conn_unacked, before.conn_unacked);
         assert_eq!(after.last_id, before.last_id);
         assert_eq!(after.window_credit, before.window_credit);
+        assert_eq!(after.first_window, before.first_window);
         assert_eq!(after.idle_since, before.idle_since);
         assert_eq!(after.closed, [(5, true), (9, true)]);
         // The answers' header table: a field sent before is a number now.
@@ -3451,9 +3629,12 @@ mod tests {
         // frames that do no work above all: a client that waits for its
         // connection to park would have them whole again.
         type Busy = (&'static str, fn(&mut Session));
-        let busy: [Busy; 10] = [
+        let busy: [Busy; 11] = [
             ("SETTINGS to come", |s| s.settings_seen = false),
             ("SETTINGS not acknowledged", |s| s.settings_acked = false),
+            ("a new first window not acknowledged", |s| {
+                s.first_window = FirstWindow::Closing;
+            }),
             ("resets", |s| assert!(s.resets.take())),
             ("frames without work", |s| assert!(s.cheap.take())),
             ("a frame to send", |s| s.out.push(0)),
@@ -3520,6 +3701,103 @@ mod tests {
             assert!(rested.len() < most, "{} bytes", rested.len());
             const { assert!(2 * TABLE_SIZE + 4 * CLOSED_MEMORY + 100 < Record::MOST) };
         }
+    }
+
+    /// A body whose length was announced is received into room for all of it;
+    /// a client that announces much on many streams and sends little gets
+    /// room for some of that.
+    #[test]
+    fn room_for_announced_bodies_is_bounded() {
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
+        s.settings_seen = true;
+        let handler = |_: Request| async { crate::Response::new(200) };
+        let mut encoder = Encoder::new();
+        let head = |kind, flags, stream, payload: &[u8]| Head {
+            len: payload.len(),
+            kind,
+            flags,
+            stream,
+        };
+        let mut post = |s: &mut Session, id: u32, data: &[u8]| {
+            let mut block = Vec::new();
+            encoder.begin(&mut block);
+            for (name, value) in [
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":path", "/"),
+                (":authority", "a"),
+                ("content-length", "1000000"),
+            ] {
+                encoder.field(name.as_bytes(), value.as_bytes(), Index::No, &mut block);
+            }
+            let headers = head(frame::HEADERS, frame::END_HEADERS, id, &block);
+            s.frame(headers, &block, &handler).unwrap();
+            s.frame(head(frame::DATA, 0, id, data), data, &handler)
+                .unwrap();
+        };
+        let rooms = |s: &Session| -> Vec<usize> {
+            let room = |st: &Stream| match &st.recv {
+                Recv::Buffer(req) => req.buf.capacity(),
+                _ => panic!("not received whole"),
+            };
+            s.streams.iter().flatten().map(room).collect()
+        };
+        post(&mut s, 1, &[1; 16_000]);
+        let whole = rooms(&s)[0];
+        assert!((1_000_000..1_010_000).contains(&whole), "{whole}");
+        let more = [2; 16_000];
+        let data = head(frame::DATA, 0, 1, &more);
+        s.frame(data, &more, &handler).unwrap();
+        assert_eq!(rooms(&s), [whole]);
+
+        for id in (3..200).step_by(2) {
+            post(&mut s, id, &[1; 9_000]);
+        }
+        let all: usize = rooms(&s).iter().sum();
+        assert_eq!(rooms(&s).len(), 100);
+        assert!(all < ROOM_AHEAD + 100 * 2 * 20_000, "{all}");
+    }
+
+    /// A connection whose bodies used up its window opens its streams without
+    /// one, and with one again some time after the bodies have arrived.
+    #[test]
+    fn a_tight_connection_loosens_when_the_bodies_are_gone() {
+        let cfg = crate::Server::new().cfg;
+        let mut s = Session::new(&cfg, None);
+        let ack = Head {
+            len: 0,
+            kind: frame::SETTINGS,
+            flags: frame::ACK,
+            stream: 0,
+        };
+        s.on_settings(ack, &[]).unwrap();
+        let first = s.open(1, false, None, false);
+        s.tighten();
+        // The client counts without the first window from its acknowledgement
+        // on, for the streams it has open too; and it owes us that.
+        assert_eq!(s.first_window.size(), STREAM_WINDOW);
+        assert_eq!(s.next_deadline(), Some(s.look_at));
+        s.on_settings(ack, &[]).unwrap();
+        assert_eq!(s.first_window.size(), 0);
+        let st = s.streams[first].as_ref().unwrap();
+        assert_eq!((st.recv_window, st.unacked), (0, STREAM_WINDOW));
+        // Not at once, and not beside a body that still arrives.
+        s.remove(first, Failure::Abandoned, false);
+        let second = s.open(3, false, None, false);
+        assert_eq!(s.first_window.size(), 0);
+        s.look_at = Instant::now();
+        s.open(5, true, None, false);
+        assert_eq!(s.first_window.size(), 0);
+        s.remove(second, Failure::Abandoned, false);
+        s.out.clear();
+        s.open(7, false, None, false);
+        assert_eq!(s.first_window.size(), STREAM_WINDOW);
+        assert_eq!(Head::parse(&s.out).kind, frame::SETTINGS);
+        // Its acknowledgement is not taken for that of the next change.
+        assert_eq!(s.first_window, FirstWindow::Opening);
+        s.on_settings(ack, &[]).unwrap();
+        assert_eq!(s.first_window, FirstWindow::Open);
     }
 
     #[test]

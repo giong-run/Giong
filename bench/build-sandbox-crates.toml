@@ -1,0 +1,320 @@
+# What build-sandbox-crates.py builds besides the most downloaded crates, by
+# group, and how a macro of `top` is used. A case is a project with these
+# dependencies (`deps`, by default the crate itself), its `main`, its `build`
+# script and other `files`. With `test` it is `giong test`, which also links and
+# runs, otherwise `giong check`. `alone` is for what takes long or links a
+# library that another case links too. `outside = false`: built in the sandbox
+# only, since outside it would fetch something from elsewhere than crates.io.
+
+# ---------------------------------------------- macros of the `top` group
+
+[uses]
+thiserror-impl = { deps = { thiserror = "2" }, main = '#[derive(Debug, thiserror::Error)] #[error("x")] pub struct E; fn main() {}' }
+thiserror = { main = '#[derive(Debug, thiserror::Error)] #[error("x")] pub struct E; fn main() {}' }
+serde_derive = { deps = { serde = { version = "1", features = ["derive"] } }, main = '#[derive(serde::Serialize, serde::Deserialize)] pub struct S { pub a: u8 } fn main() {}' }
+rustversion = { main = '#[rustversion::since(1.50)] fn main() {}' }
+yoke-derive = { deps = { yoke = { version = "0.8", features = ["derive"] } }, main = "#[derive(yoke::Yokeable)] pub struct Y<'a>(pub std::borrow::Cow<'a, str>); fn main() {}" }
+zerofrom-derive = { deps = { zerofrom = { version = "0.1", features = ["derive"] } }, main = "#[derive(zerofrom::ZeroFrom)] pub struct Z<'a>(pub std::borrow::Cow<'a, str>); fn main() {}" }
+displaydoc = { main = "#[derive(displaydoc::Display)] pub enum E { /// one\n One } fn main() {}" }
+darling_macro = { deps = { darling = "*" }, main = '#[derive(darling::FromMeta)] pub struct F { pub x: String } fn main() {}' }
+tokio-macros = { deps = { tokio = { version = "1", features = ["full"] } }, main = '#[tokio::main] async fn main() {}' }
+tracing-attributes = { deps = { tracing = "0.1" }, main = '#[tracing::instrument] fn f() {} fn main() { f() }' }
+futures-macro = { deps = { futures = "0.3" }, main = 'pub async fn f() { futures::join!(async {}, async {}); } fn main() {}' }
+zerocopy-derive = { deps = { zerocopy = { version = "0.8", features = ["derive"] } }, main = '#[derive(zerocopy::IntoBytes, zerocopy::Immutable)] #[repr(C)] pub struct Z(pub u8); fn main() {}' }
+time-macros = { deps = { time = { version = "0.3", features = ["macros"] } }, main = 'fn main() { println!("{}", time::macros::date!(2026-01-01)) }' }
+clap_derive = { deps = { clap = { version = "4", features = ["derive"] } }, main = '#[derive(clap::Parser)] struct A { #[arg(long)] _x: Option<u8> } fn main() { let _: A = clap::Parser::parse(); }' }
+async-trait = { main = '#[async_trait::async_trait] pub trait T { async fn f(&self); } fn main() {}' }
+strum_macros = { deps = { strum = { version = "*", features = ["derive"] } }, main = '#[derive(strum::Display)] pub enum E { One } fn main() {}' }
+wasm-bindgen-macro = { deps = { wasm-bindgen = "0.2" }, main = '#[wasm_bindgen::prelude::wasm_bindgen] pub fn f() {} fn main() {}' }
+prost-derive = { deps = { prost = "*" }, main = '#[derive(Clone, PartialEq, prost::Message)] pub struct M { #[prost(string, tag = "1")] pub a: String } fn main() {}' }
+ref-cast-impl = { deps = { ref-cast = "1" }, main = '#[derive(ref_cast::RefCast)] #[repr(transparent)] pub struct R(pub String); fn main() {}' }
+pin-project-internal = { deps = { pin-project = "1" }, main = '#[pin_project::pin_project] pub struct P<T> { #[pin] pub a: T } fn main() {}' }
+phf_macros = { deps = { phf = { version = "*", features = ["macros"] } }, main = 'static M: phf::Map<&str, u8> = phf::phf_map! { "a" => 1 }; fn main() { println!("{}", M["a"]) }' }
+derive_more-impl = { deps = { derive_more = { version = "2", features = ["full"] } }, main = '#[derive(derive_more::Display)] pub struct D(pub u8); fn main() {}' }
+zeroize_derive = { deps = { zeroize = { version = "1", features = ["derive"] } }, main = '#[derive(zeroize::Zeroize)] pub struct Z(pub u8); fn main() {}' }
+paste = { main = 'paste::paste! { fn [<ma in>]() {} }' }
+pastey = { main = 'pastey::paste! { fn [<ma in>]() {} }' }
+schemars_derive = { deps = { schemars = "1" }, main = '#[derive(schemars::JsonSchema)] pub struct S { pub a: u8 } fn main() {}' }
+serde_with_macros = { deps = { serde_with = "3", serde = { version = "1", features = ["derive"] } }, main = '#[serde_with::skip_serializing_none] #[derive(serde::Serialize)] pub struct S { pub a: Option<u8> } fn main() {}' }
+serde_repr = { deps = { serde_repr = "*", serde = "1" }, main = '#[derive(serde_repr::Serialize_repr)] #[repr(u8)] pub enum E { One = 1 } fn main() {}' }
+jiff-static = { deps = { jiff = { version = "0.2", features = ["static"] } }, main = 'static T: jiff::tz::TimeZone = jiff::tz::get!("Europe/Paris"); fn main() { println!("{:?}", T.iana_name()) }' }
+async-stream-impl = { deps = { async-stream = "0.3" }, main = 'fn main() { let _ = async_stream::stream! { yield 1 }; }' }
+document-features = { main = '#![doc = document_features::document_features!()] fn main() {}', manifest = "\n[features]\n## What it is for.\na = []\n" }
+pest_derive = { deps = { pest = "2", pest_derive = "2" }, main = '#[derive(pest_derive::Parser)] #[grammar = "g.pest"] pub struct P; fn main() {}', files = { "src/g.pest" = 'a = { "a" }' } }
+num_enum_derive = { deps = { num_enum = "*" }, main = '#[derive(num_enum::TryFromPrimitive)] #[repr(u8)] pub enum E { One = 1 } fn main() {}' }
+indoc = { main = 'fn main() { println!("{}", indoc::indoc! {" a"}) }' }
+bytemuck_derive = { deps = { bytemuck = { version = "1", features = ["derive"] } }, main = '#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)] #[repr(C)] pub struct B(pub u8); fn main() {}' }
+pyo3-macros = { deps = { pyo3 = "*" }, main = '#[pyo3::pyfunction] pub fn f() {} fn main() {}' }
+num-derive = { deps = { num-derive = "*", num-traits = "0.2" }, main = '#[derive(num_derive::FromPrimitive)] pub enum E { One = 1 } fn main() {}' }
+borsh-derive = { deps = { borsh = { version = "1", features = ["derive"] } }, main = '#[derive(borsh::BorshSerialize)] pub struct B(pub u8); fn main() {}' }
+derive_builder_macro = { deps = { derive_builder = "*" }, main = '#[derive(derive_builder::Builder)] pub struct B { pub a: u8 } fn main() {}' }
+const-random-macro = { deps = { const-random = "0.1" }, main = 'fn main() { println!("{}", const_random::const_random!(u64)) }' }
+enumflags2_derive = { deps = { enumflags2 = "0.7" }, main = '#[enumflags2::bitflags] #[derive(Clone, Copy)] #[repr(u8)] pub enum E { One = 1 } fn main() {}' }
+async-recursion = { main = '#[async_recursion::async_recursion] pub async fn f(n: u8) { if n > 0 { f(n - 1).await } } fn main() {}' }
+seq-macro = { main = 'seq_macro::seq!(N in 0..2 { fn _f~N() {} }); fn main() {}' }
+const_format_proc_macros = { deps = { const_format = "0.2" }, main = 'fn main() { println!("{}", const_format::concatcp!("a", 1)) }' }
+logos-derive = { deps = { logos = "*" }, main = '#[derive(logos::Logos)] pub enum T { #[token("a")] A } fn main() {}' }
+rstest_macros = { deps = { rstest = "*" }, main = '#[rstest::rstest] #[case(1)] fn f(#[case] a: u8) { assert_eq!(a, 1) } fn main() {}' }
+serial_test_derive = { deps = { serial_test = "*" }, main = '#[test] #[serial_test::serial] fn f() {} fn main() {}' }
+rkyv_derive = { deps = { rkyv = "0.8" }, main = '#[derive(rkyv::Archive, rkyv::Serialize)] pub struct R { pub a: u8 } fn main() {}' }
+axum-macros = { deps = { axum = { version = "*", features = ["macros"] } }, main = '#[axum::debug_handler] pub async fn f() {} fn main() {}' }
+educe = { main = '#[derive(educe::Educe)] #[educe(Debug)] pub struct E(pub u8); fn main() {}' }
+mockall_derive = { deps = { mockall = "*" }, main = '#[mockall::automock] pub trait T { fn f(&self) -> u8; } fn main() {}' }
+mockall = { main = '#[mockall::automock] pub trait T { fn f(&self) -> u8; } fn main() {}' }
+bon-macros = { deps = { bon = "3" }, main = '#[bon::builder] pub fn f(a: u8) -> u8 { a } fn main() {}' }
+miette-derive = { deps = { miette = "7", thiserror = "2" }, main = '#[derive(Debug, thiserror::Error, miette::Diagnostic)] #[error("x")] pub struct E; fn main() {}' }
+sqlx-macros = { deps = { sqlx = { version = "*", features = ["derive"] } } }
+
+# --------------------------------------- C and C++ libraries, bindgen users
+
+[sys]
+openssl-sys = { deps = { openssl = "0.10" }, test = true, main = 'fn main() {} #[test] fn t() { println!("{}", openssl::version::version()) }' }
+openssl-src = { deps = { openssl = { version = "0.10", features = ["vendored"] } }, test = true, main = 'fn main() {} #[test] fn t() { println!("{}", openssl::version::version()) }' }
+libz-sys = { test = true, main = 'fn main() {} #[test] fn t() { unsafe { libz_sys::zlibVersion() }; }' }
+"libz-sys static" = { crate = "libz-sys", deps = { libz-sys = { version = "*", features = ["static"] } }, test = true, main = 'fn main() {} #[test] fn t() { unsafe { libz_sys::zlibVersion() }; }' }
+"libz-sys zlib-ng" = { crate = "libz-sys", deps = { libz-sys = { version = "*", default-features = false, features = ["zlib-ng"] } } }
+zstd-sys = { deps = { zstd = "*" }, test = true, main = 'fn main() {} #[test] fn t() { zstd::encode_all(&b"a"[..], 1).unwrap(); }' }
+"zstd-sys bindgen" = { crate = "zstd-sys", deps = { zstd-sys = { version = "*", features = ["bindgen"] } } }
+"libsqlite3-sys bundled" = { crate = "libsqlite3-sys", deps = { rusqlite = { version = "*", features = ["bundled"] } }, test = true, main = 'fn main() {} #[test] fn t() { println!("{}", rusqlite::version()) }' }
+"libsqlite3-sys buildtime_bindgen" = { crate = "libsqlite3-sys", deps = { libsqlite3-sys = { version = "*", features = ["bundled", "buildtime_bindgen"] } } }
+"libsqlite3-sys sqlcipher" = { crate = "libsqlite3-sys", deps = { rusqlite = { version = "*", features = ["bundled-sqlcipher"] } } }
+aws-lc-rs = { test = true, main = 'fn main() {} #[test] fn t() { aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"a"); }' }
+"aws-lc-sys bindgen" = { alone = true, crate = "aws-lc-sys", deps = { aws-lc-sys = { version = "*", features = ["bindgen"] } }, env = { AWS_LC_SYS_CMAKE_BUILDER = "1" } }
+aws-lc-fips-sys = { alone = true }
+ring = { test = true, main = 'fn main() {} #[test] fn t() { ring::digest::digest(&ring::digest::SHA256, b"a"); }' }
+rdkafka-sys = { alone = true }
+"rdkafka-sys cmake" = { alone = true, crate = "rdkafka-sys", deps = { rdkafka = { version = "*", features = ["cmake-build"] } } }
+librocksdb-sys = { alone = true, deps = { rocksdb = "*" } }
+libgit2-sys = { deps = { git2 = "*" }, test = true, main = 'fn main() {} #[test] fn t() { println!("{:?}", git2::Version::get().libgit2_version()) }' }
+"libgit2-sys vendored" = { crate = "libgit2-sys", deps = { git2 = { version = "*", features = ["vendored-libgit2"] } } }
+libssh2-sys = {}
+curl-sys = { deps = { curl = "*" } }
+"curl-sys static" = { crate = "curl-sys", deps = { curl = { version = "*", features = ["static-curl"] } } }
+onig_sys = { deps = { onig = "*" }, test = true, main = 'fn main() {} #[test] fn t() { onig::Regex::new("a").unwrap(); }' }
+tikv-jemalloc-sys = { deps = { tikv-jemallocator = "*" }, test = true, main = '#[global_allocator] static A: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc; fn main() {} #[test] fn t() { drop(vec![1]) }' }
+jemalloc-sys = {}
+libmimalloc-sys = { deps = { mimalloc = "*" }, test = true, main = '#[global_allocator] static A: mimalloc::MiMalloc = mimalloc::MiMalloc; fn main() {} #[test] fn t() { drop(vec![1]) }' }
+snmalloc-sys = { alone = true }
+liblzma-sys = { deps = { liblzma = { version = "*", features = ["static"] } } }
+lzma-sys = {}
+bzip2-sys = {}
+lz4-sys = {}
+libdeflate-sys = {}
+libz-ng-sys = {}
+brotli-sys = {}
+snap = {}
+libsodium-sys-stable = { outside = false }
+libsodium-sys = {}
+secp256k1-sys = { deps = { secp256k1 = "*" } }
+blst = {}
+libffi-sys = {}
+gmp-mpfr-sys = { alone = true }
+hwlocality-sys = { alone = true, deps = { hwlocality-sys = { version = "*", features = ["vendored"] } } }
+pcre2-sys = { deps = { pcre2 = "*" }, env = { PCRE2_SYS_STATIC = "1" } }
+libusb1-sys = {}
+hidapi = {}
+alsa-sys = {}
+libudev-sys = {}
+fontconfig-sys = { deps = { yeslogic-fontconfig-sys = "*" }, crate = "yeslogic-fontconfig-sys" }
+freetype-sys = {}
+harfbuzz-sys = { alone = true, deps = { harfbuzz-sys = { version = "*", features = ["bundled"] } } }
+libwebp-sys = {}
+mozjpeg-sys = {}
+turbojpeg-sys = {}
+zeromq-src = { deps = { zmq = "*" }, crate = "zeromq-src" }
+sdl2-sys = { alone = true, deps = { sdl2-sys = { version = "*", features = ["bundled"] } } }
+glfw-sys = {}
+pq-sys = {}
+"pq-sys bundled" = { crate = "pq-sys", deps = { pq-sys = { version = "*", features = ["bundled"] } } }
+mysqlclient-sys = {}
+rquickjs-sys = {}
+mlua-sys = { deps = { mlua = { version = "*", features = ["lua54", "vendored"] } } }
+"mlua-sys luajit" = { alone = true, crate = "mlua-sys", deps = { mlua = { version = "*", features = ["luajit", "vendored"] } } }
+tree-sitter = {}
+tree-sitter-rust = {}
+cmark-gfm-sys = { deps = { libcmark-sys = "*" }, crate = "libcmark-sys" }
+openblas-src = {}
+ittapi-sys = {}
+libbpf-sys = {}
+netlink-sys = {}
+unrar_sys = {}
+minimp3-sys = {}
+opus = {}
+libseccomp-sys = {}
+krb5-src = { alone = true, deps = { krb5-src = "*" } }
+sasl2-sys = { alone = true, deps = { sasl2-sys = { version = "*", features = ["vendored"] } } }
+ncurses = {}
+libxml = {}
+
+# ---------------------------------------------------------- protocol files
+
+[proto]
+prost-build = { deps = { prost = "*" }, build-deps = { prost-build = "*" }, build = 'fn main() { prost_build::compile_protos(&["a.proto"], &["."]).unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; }" } }
+"prost-build with protoc-bin-vendored" = { crate = "protoc-bin-vendored", deps = { prost = "*" }, build-deps = { prost-build = "*", protoc-bin-vendored = "3" }, build = 'fn main() { std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap()); prost_build::compile_protos(&["a.proto"], &["."]).unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; }" } }
+"prost-build with protox" = { crate = "protox", deps = { prost = "*" }, build-deps = { prost-build = "*", protox = "*" }, build = 'fn main() { let f = protox::compile(["a.proto"], ["."]).unwrap(); prost_build::compile_fds(f).unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; }" } }
+"tonic-prost-build with protoc-bin-vendored" = { crate = "tonic-prost-build", deps = { tonic = "*", prost = "*", tonic-prost = "*" }, build-deps = { tonic-prost-build = "*", protoc-bin-vendored = "3" }, build = 'fn main() { std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap()); tonic_prost_build::compile_protos("a.proto").unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; } service S { rpc R(A) returns (A); }" } }
+"tonic-prost-build into src" = { crate = "tonic-prost-build", deps = { tonic = "*", prost = "*", tonic-prost = "*" }, build-deps = { tonic-prost-build = "*", protox = "*" }, build = 'fn main() { std::fs::create_dir_all("src/gen").unwrap(); let f = protox::compile(["a.proto"], ["."]).unwrap(); tonic_prost_build::configure().out_dir("src/gen").compile_fds(f).unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; } service S { rpc R(A) returns (A); }" } }
+protobuf-src = { alone = true, deps = {}, build-deps = { prost-build = "*", protobuf-src = "*" }, build = 'fn main() { std::env::set_var("PROTOC", protobuf_src::protoc()); prost_build::compile_protos(&["a.proto"], &["."]).unwrap() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; }" } }
+protobuf-codegen = { deps = { protobuf = "3" }, build-deps = { protobuf-codegen = "3" }, build = 'fn main() { protobuf_codegen::Codegen::new().pure().include(".").input("a.proto").cargo_out_dir("p").run_from_script() }', files = { "a.proto" = "syntax = \"proto3\"; package a; message A { string b = 1; }" } }
+protoc-prebuilt = { outside = false, deps = {}, build-deps = { protoc-prebuilt = "*" }, build = 'fn main() { protoc_prebuilt::init("29.3").unwrap(); }' }
+capnpc = { deps = { capnp = "*" }, build-deps = { capnpc = "*" }, build = 'fn main() { capnpc::CompilerCommand::new().file("a.capnp").run().unwrap() }', files = { "a.capnp" = "@0xbf5147cbbecf40c1;\nstruct A { b @0 :Text; }" } }
+lalrpop = { deps = { lalrpop-util = "*" }, build-deps = { lalrpop = "*" }, build = 'fn main() { lalrpop::process_src().unwrap() }', files = { "src/g.lalrpop" = "grammar; pub A: () = \"a\" => ();" } }
+
+# --------------------------------------------------- databases in macros
+
+[sql]
+"sqlx postgres" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] } }, env = { DATABASE_URL = "postgres://survey@127.0.0.1:55432/postgres" }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }' }
+"sqlx postgres with a password" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] } }, env = { DATABASE_URL = "postgres://survey:survey@127.0.0.1:55432/postgres" }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }' }
+"sqlx postgres from .env" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] } }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }', files = { ".env" = "DATABASE_URL=postgres://survey@127.0.0.1:55432/postgres\n" } }
+"sqlx postgres offline" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] } }, env = { SQLX_OFFLINE = "true" }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }', files = { ".sqlx/query-1ffb038d4d1f5277cc2217a170ad007182a1578afa05eee7486a31491b1c3e7a.json" = "{\"db_name\": \"PostgreSQL\", \"query\": \"select 1 as a\", \"describe\": {\"columns\": [{\"ordinal\": 0, \"name\": \"a\", \"type_info\": \"Int4\"}], \"parameters\": {\"Left\": []}, \"nullable\": [null]}, \"hash\": \"1ffb038d4d1f5277cc2217a170ad007182a1578afa05eee7486a31491b1c3e7a\"}" } }
+"sqlx postgres offline, with a .env" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["postgres", "runtime-tokio"] } }, env = { SQLX_OFFLINE = "true" }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }', files = { ".env" = "DATABASE_URL=postgres://survey@127.0.0.1:55432/postgres\n", ".sqlx/query-1ffb038d4d1f5277cc2217a170ad007182a1578afa05eee7486a31491b1c3e7a.json" = "{\"db_name\": \"PostgreSQL\", \"query\": \"select 1 as a\", \"describe\": {\"columns\": [{\"ordinal\": 0, \"name\": \"a\", \"type_info\": \"Int4\"}], \"parameters\": {\"Left\": []}, \"nullable\": [null]}, \"hash\": \"1ffb038d4d1f5277cc2217a170ad007182a1578afa05eee7486a31491b1c3e7a\"}" } }
+"sqlx sqlite" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] } }, env = { DATABASE_URL = "sqlite:a.db?mode=rwc" }, main = 'fn main() { let _ = sqlx::query!("select 1 as a"); }' }
+"sqlx migrate" = { crate = "sqlx", deps = { sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] } }, main = 'pub static M: sqlx::migrate::Migrator = sqlx::migrate!(); fn main() {}', files = { "migrations/1_a.sql" = "create table a (b int);" } }
+"diesel sqlite" = { crate = "diesel", deps = { diesel = { version = "2", features = ["sqlite"] }, libsqlite3-sys = { version = "*", features = ["bundled"] }, diesel_migrations = "2" }, main = 'use diesel_migrations::{embed_migrations, EmbeddedMigrations}; pub const M: EmbeddedMigrations = embed_migrations!(); diesel::table! { a (id) { id -> Integer, } } fn main() {}', files = { "migrations/2026-01-01-000000_a/up.sql" = "create table a (id integer primary key);", "migrations/2026-01-01-000000_a/down.sql" = "drop table a;" } }
+"diesel postgres" = { crate = "diesel", deps = { diesel = { version = "2", features = ["postgres"] } } }
+refinery = { deps = { refinery = "*" }, main = 'pub mod m { refinery::embed_migrations!("migrations"); } fn main() {}', files = { "migrations/V1__a.sql" = "create table a (b int);" } }
+
+# ------------------------------------------- macros that read the project
+
+[template]
+askama = { main = '#[derive(askama::Template)] #[template(path = "a.html")] pub struct A { pub b: u8 } fn main() {}', files = { "templates/a.html" = "{{ b }}" } }
+askama_derive = { deps = { askama = "*" }, main = '#[derive(askama::Template)] #[template(source = "{{ b }}", ext = "txt")] pub struct A { pub b: u8 } fn main() {}' }
+rinja = { main = '#[derive(rinja::Template)] #[template(path = "a.html")] pub struct A { pub b: u8 } fn main() {}', files = { "templates/a.html" = "{{ b }}" } }
+maud = { main = 'fn main() { let _ = maud::html! { p { "a" } }; }' }
+sailfish = { main = '#[derive(sailfish::TemplateSimple)] #[template(path = "a.stpl")] pub struct A { pub b: u8 } fn main() {}', files = { "templates/a.stpl" = "<%= b %>" } }
+rust-embed = { main = '#[derive(rust_embed::Embed)] #[folder = "assets/"] pub struct A; fn main() {}', files = { "assets/a.txt" = "a" } }
+"rust-embed release" = { crate = "rust-embed", deps = { rust-embed = { version = "*", features = ["debug-embed", "compression"] } }, main = '#[derive(rust_embed::Embed)] #[folder = "assets/"] pub struct A; fn main() {}', files = { "assets/a.txt" = "a" } }
+include_dir = { main = 'pub static A: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/assets"); fn main() {}', files = { "assets/a.txt" = "a" } }
+rust-i18n = { main = 'rust_i18n::i18n!("locales"); fn main() { println!("{}", rust_i18n::t!("a")) }', files = { "locales/en.yml" = "a: b\n" } }
+fluent-templates = { main = 'fluent_templates::static_loader! { pub static L = { locales: "./locales", fallback_language: "en-US" }; } fn main() {}', files = { "locales/en-US/a.ftl" = "a = b\n" } }
+minijinja-embed = { deps = { minijinja = "*", minijinja-embed = "*" }, build-deps = { minijinja-embed = "*" }, build = 'fn main() { minijinja_embed::embed_templates!("templates") }', files = { "templates/a.html" = "a" } }
+static-files = { deps = { static-files = "*" }, build-deps = { static-files = "*" }, build = 'fn main() { static_files::resource_dir("assets").build().unwrap() }', files = { "assets/a.txt" = "a" } }
+dotenvy_macro = { main = 'fn main() { println!("{}", dotenvy_macro::dotenv!("A")) }', files = { ".env" = "A=b\n" } }
+graphql_client = { deps = { graphql_client = "*", serde = { version = "1", features = ["derive"] } }, main = '#[derive(graphql_client::GraphQLQuery)] #[graphql(schema_path = "s.graphql", query_path = "q.graphql")] pub struct Q; fn main() {}', files = { "s.graphql" = "type Query { a: String }", "q.graphql" = "query Q { a }" } }
+typify = { deps = { typify = "*", serde = { version = "1", features = ["derive"] }, serde_json = "1", regress = "*" }, main = 'typify::import_types!("a.json"); fn main() {}', files = { "a.json" = "{\"title\": \"A\", \"type\": \"object\", \"properties\": {\"b\": {\"type\": \"integer\"}}}" } }
+ctor = { main = '#[ctor::ctor(unsafe)] fn f() {} fn main() {}' }
+typetag = { deps = { typetag = "*", serde = "1" }, main = '#[typetag::serde] pub trait T {} fn main() {}' }
+"utoipa-swagger-ui vendored" = { crate = "utoipa-swagger-ui", deps = { utoipa-swagger-ui = { version = "*", features = ["vendored"] } } }
+stylance = { main = 'stylance::import_crate_style!(a, "src/a.module.css"); fn main() {}', files = { "src/a.module.css" = ".b { color: red }" } }
+grass = { deps = { grass = { version = "*", features = ["macro"] } }, main = 'fn main() { println!("{}", grass::include!("a.scss")) }', files = { "a.scss" = "a { b { color: red } }" } }
+turf = { main = 'turf::style_sheet!("a.scss"); fn main() { println!("{}", STYLE_SHEET) }', files = { "a.scss" = ".a { color: red }" } }
+sass-rs = {}
+
+# --------------------------------------- what reads .git, cargo or the clock
+
+[git]
+vergen = { deps = {}, build-deps = { vergen = { version = "*", features = ["build", "cargo", "rustc", "si"] } }, build = 'fn main() { vergen::Emitter::default().add_instructions(&vergen::Build::all_build()).unwrap().add_instructions(&vergen::Cargo::all_cargo()).unwrap().add_instructions(&vergen::Rustc::all_rustc()).unwrap().add_instructions(&vergen::Sysinfo::all_sysinfo()).unwrap().emit().unwrap() }', main = 'fn main() { println!("{}", env!("VERGEN_BUILD_TIMESTAMP")) }' }
+vergen-gitcl = { deps = {}, build-deps = { vergen-gitcl = "*" }, build = 'fn main() { vergen_gitcl::Emitter::default().add_instructions(&vergen_gitcl::Gitcl::all_git()).unwrap().emit().unwrap() }', main = 'fn main() { println!("{}", env!("VERGEN_GIT_SHA")) }' }
+vergen-git2 = { deps = {}, build-deps = { vergen-git2 = "*" }, build = 'fn main() { vergen_git2::Emitter::default().add_instructions(&vergen_git2::Git2::all_git()).unwrap().emit().unwrap() }', main = 'fn main() { println!("{}", env!("VERGEN_GIT_SHA")) }' }
+vergen-gix = { deps = {}, build-deps = { vergen-gix = "*" }, build = 'fn main() { vergen_gix::Emitter::default().add_instructions(&vergen_gix::Gix::all_git()).unwrap().emit().unwrap() }', main = 'fn main() { println!("{}", env!("VERGEN_GIT_SHA")) }' }
+built = { deps = {}, build-deps = { built = { version = "*", features = ["git2", "chrono", "semver", "cargo-lock"] } }, build = 'fn main() { built::write_built_file().unwrap() }', main = 'include!(concat!(env!("OUT_DIR"), "/built.rs")); fn main() { println!("{:?}", GIT_COMMIT_HASH.unwrap()) }' }
+shadow-rs = { deps = { shadow-rs = "*" }, build-deps = { shadow-rs = "*" }, build = 'fn main() { shadow_rs::ShadowBuilder::builder().build().unwrap(); }', main = 'shadow_rs::shadow!(build); fn main() { println!("{}", build::COMMIT_HASH) }' }
+git-version = { main = 'fn main() { println!("{}", git_version::git_version!()) }' }
+"git describe --dirty" = { crate = "git-version", deps = { git-version = "*" }, main = 'fn main() { println!("{}", git_version::git_version!(args = ["--always", "--dirty=-modified", "--tags"])) }' }
+build-data = { deps = {}, build-deps = { build-data = "*" }, build = 'fn main() { build_data::set_GIT_COMMIT().unwrap(); build_data::set_BUILD_TIMESTAMP(); build_data::no_debug_rebuilds().unwrap(); }' }
+build-time = { main = 'fn main() { println!("{}", build_time::build_time_utc!()) }' }
+compile-time = { main = 'fn main() { println!("{}", compile_time::datetime_str!()) }' }
+cargo_metadata = { deps = {}, build-deps = { cargo_metadata = "*" }, build = 'fn main() { cargo_metadata::MetadataCommand::new().exec().unwrap(); }' }
+rustc_version = { deps = {}, build-deps = { rustc_version = "*" }, build = 'fn main() { rustc_version::version_meta().unwrap(); }' }
+rustc_tools_util = { deps = { rustc_tools_util = "*" }, build-deps = { rustc_tools_util = "*" }, build = 'fn main() { rustc_tools_util::setup_version_info!() }' }
+
+# ------------------------------------------ other systems and processors
+
+[platform]
+winapi = { deps = { winapi = { version = "0.3", features = ["winuser"] } } }
+windows = { deps = { windows = { version = "*", features = ["Win32_Foundation"] } } }
+windows-sys = { deps = { windows-sys = { version = "*", features = ["Win32_Foundation"] } } }
+winresource = { deps = {}, build-deps = { winresource = "*" }, build = 'fn main() { let _ = winresource::WindowsResource::new(); }' }
+embed-resource = { deps = {}, build-deps = { embed-resource = "*" }, build = 'fn main() { let _ = embed_resource::compile("a.rc", embed_resource::NONE); }', files = { "a.rc" = "" } }
+web-sys = { deps = { web-sys = { version = "*", features = ["Window"] } } }
+wasm-bindgen-futures = {}
+gloo = {}
+wit-bindgen = { main = 'wit_bindgen::generate!({ inline: "package a:b; world w { export f: func(); }" }); fn main() {}' }
+objc2 = {}
+core-foundation-sys = {}
+security-framework = {}
+ndk-sys = {}
+jni = {}
+cortex-m-rt = {}
+cortex-m = {}
+embassy-executor = {}
+defmt = { main = 'pub fn f() { defmt::info!("a") } fn main() {}' }
+esp-idf-sys = { outside = false }
+xcb = {}
+x11 = {}
+wayland-client = {}
+nix = {}
+
+# ------------------------------------------------------- other languages
+
+[bind]
+pyo3 = { main = '#[pyo3::pyfunction] pub fn f() {} fn main() {}' }
+"pyo3 abi3" = { crate = "pyo3", deps = { pyo3 = { version = "*", features = ["extension-module", "abi3-py39"] } }, main = '#[pyo3::pyfunction] pub fn f() {} fn main() {}' }
+numpy = {}
+napi-derive = { deps = { napi = "*", napi-derive = "*" }, build-deps = { napi-build = "*" }, build = 'fn main() { napi_build::setup() }', main = '#[napi_derive::napi] pub fn f() {} fn main() {}' }
+neon = { main = '#[neon::export] fn f() {} fn main() {}' }
+cxx = { deps = { cxx = "1" }, build-deps = { cxx-build = "1" }, build = 'fn main() { cxx_build::bridge("src/main.rs").compile("a") }', main = '#[cxx::bridge] mod ffi { extern "Rust" { fn f(); } } fn f() {} fn main() { f() }', test = true }
+autocxx = {}
+cpp = { deps = { cpp = "*" }, build-deps = { cpp_build = "*" }, build = 'fn main() { cpp_build::build("src/main.rs") }', main = 'fn main() { let _ = unsafe { cpp::cpp!([] -> i32 as "int" { return 1; }) }; }' }
+bindgen = { deps = {}, build-deps = { bindgen = "*" }, build = 'fn main() { let o = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()); bindgen::Builder::default().header("a.h").generate().unwrap().write_to_file(o.join("b.rs")).unwrap() }', main = 'include!(concat!(env!("OUT_DIR"), "/b.rs")); fn main() { println!("{A}") }', files = { "a.h" = "#include <stddef.h>\n#define A 1\n" } }
+cbindgen = { deps = {}, build-deps = { cbindgen = "*" }, build = 'fn main() { let d = std::env::var("CARGO_MANIFEST_DIR").unwrap(); let o = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()); cbindgen::generate(d).unwrap().write_to_file(o.join("a.h")); }', main = '#[no_mangle] pub extern "C" fn f() {} fn main() {}' }
+"cbindgen into the project" = { crate = "cbindgen", deps = {}, build-deps = { cbindgen = "*" }, build = 'fn main() { let d = std::env::var("CARGO_MANIFEST_DIR").unwrap(); cbindgen::generate(&d).unwrap().write_to_file(format!("{d}/include/a.h")); }', main = '#[no_mangle] pub extern "C" fn f() {} fn main() {}' }
+uniffi = { main = 'uniffi::setup_scaffolding!(); #[uniffi::export] pub fn f() {} fn main() {}' }
+magnus = {}
+cc = { deps = {}, build-deps = { cc = "1" }, build = 'fn main() { cc::Build::new().file("a.c").compile("a") }', files = { "a.c" = "int a(void) { return 1; }\n" } }
+cmake = { deps = {}, build-deps = { cmake = "*" }, build = 'fn main() { cmake::build("c"); }', files = { "c/CMakeLists.txt" = "cmake_minimum_required(VERSION 3.10)\nproject(a C)\ninclude(CheckFunctionExists)\ncheck_function_exists(memfd_create HAS)\nadd_library(a a.c)\ninstall(TARGETS a DESTINATION lib)\n", "c/a.c" = "int a(void) { return 1; }\n" } }
+"cmake try_run" = { crate = "cmake", deps = {}, build-deps = { cmake = "*" }, build = 'fn main() { cmake::build("c"); }', files = { "c/CMakeLists.txt" = "cmake_minimum_required(VERSION 3.10)\nproject(a C)\ninclude(CheckCSourceRuns)\ncheck_c_source_runs(\"int main(void) { return 0; }\" RUNS)\nif(NOT RUNS)\nmessage(FATAL_ERROR \"it does not run\")\nendif()\nadd_library(a a.c)\ninstall(TARGETS a DESTINATION lib)\n", "c/a.c" = "int a(void) { return 1; }\n" } }
+autotools = { deps = {}, build-deps = { autotools = "*" }, build = 'fn main() {}' }
+
+# ---------------------------------------------- users of autocfg and probes
+
+[autocfg]
+autocfg = { deps = {}, build-deps = { autocfg = "1" }, build = 'fn main() { let a = autocfg::new(); a.emit_has_path("std::thread"); assert!(a.probe_path("std::thread")) }' }
+num-bigint = {}
+num-traits = {}
+memoffset = {}
+"indexmap 1" = { crate = "indexmap", deps = { indexmap = "1" } }
+"proc-macro2 span-locations" = { crate = "proc-macro2", deps = { proc-macro2 = { version = "1", features = ["span-locations"] } } }
+crossbeam = {}
+rayon = {}
+tokio = { deps = { tokio = { version = "1", features = ["full"] } }, main = '#[tokio::main] async fn main() {}' }
+blake3 = {}
+sha2-asm = {}
+lexical-core = {}
+
+# ------------------------- fetch something at build time, or usually do
+
+[download]
+ort = { outside = false, deps = { ort = ">=2.0.0-rc.1" } }
+v8 = { outside = false }
+torch-sys = { outside = false, deps = { tch = { version = "*", features = ["download-libtorch"] } } }
+playwright = { outside = false }
+utoipa-swagger-ui = { outside = false }
+tensorflow-sys = { outside = false }
+ffmpeg-sys-next = { outside = false, deps = { ffmpeg-sys-next = { version = "*", features = ["build"] } } }
+webrtc-sys = { outside = false }
+skia-bindings = { outside = false, deps = { skia-safe = "*" } }
+cef-dll-sys = { outside = false }
+lindera-ipadic = { outside = false, deps = { lindera = { version = "*", features = ["embed-ipadic"] } } }
+sherpa-onnx-sys = { outside = false }
+onnxruntime-sys = { outside = false }
+swc_core = { deps = { swc_core = { version = "*", features = ["ecma_parser"] } } }
+openh264-sys2 = {}
+dlib-face-recognition = { outside = false, deps = { dlib-face-recognition = { version = "*", features = ["embed-all"] } } }
+
+# -------------------------------------------------------------- large trees
+
+[tree]
+axum = {}
+actix-web = {}
+reqwest = {}
+"tonic with tls" = { crate = "tonic", deps = { tonic = { version = "*", features = ["tls-ring"] } } }
+leptos = { deps = { leptos = { version = "*", features = ["ssr"] } }, main = 'use leptos::prelude::*; #[component] pub fn App() -> impl IntoView { view! { <p>"a"</p> } } fn main() {}' }
+yew = { main = '#[yew::function_component] pub fn App() -> yew::Html { yew::html! { <p>{ "a" }</p> } } fn main() {}' }
+dioxus = { main = 'use dioxus::prelude::*; #[component] pub fn App() -> Element { rsx! { p { "a" } } } fn main() {}' }
+wasmtime = {}
+eframe = {}
+slint = { deps = { slint = "*" }, build-deps = { slint-build = "*" }, build = 'fn main() { slint_build::compile("ui/a.slint").unwrap() }', main = 'slint::include_modules!(); fn main() {}', files = { "ui/a.slint" = "export component A inherits Window { Text { text: \"a\"; } }" } }
+"slint macro" = { crate = "slint", main = 'slint::slint! { export component A inherits Window { Text { text: "a"; } } } fn main() {}', deps = { slint = "*" } }
+bevy = {}
+tauri = { deps = { tauri = "*" }, build-deps = { tauri-build = "*" }, build = 'fn main() { tauri_build::build() }' }

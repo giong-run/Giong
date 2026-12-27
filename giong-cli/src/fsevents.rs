@@ -7,9 +7,7 @@
 //! flags mean is decided in plain functions, which the tests of every
 //! platform run; the stream itself ([`Stream`]) is macOS only.
 //!
-//! With `devsock`, `inotify`, `noinherit`, `winproc` and `unixproc`, one of the
-//! six modules of giong-cli that use `unsafe`; `[lints.rust] unsafe_code =
-//! "deny"` keeps it to them.
+//! `[lints.rust]` in Cargo.toml lists the modules that may use `unsafe`.
 #![allow(unsafe_code)]
 
 use std::path::Path;
