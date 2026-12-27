@@ -790,11 +790,11 @@ fn the_tools_go_on_when_giong_is_replaced() {
     };
     let run = |args: &[&str]| {
         let mut cmd = Command::new(&exe);
-        cmd.args(args)
+        as_from_a_shell(&mut cmd)
+            .args(args)
             .current_dir(dir.join("app"))
             .env("GIONG_HOME", dir.join("home"))
-            .env_remove("LISTEN")
-            .env_remove("CARGO_TARGET_DIR");
+            .env_remove("LISTEN");
         cmd
     };
     install();
