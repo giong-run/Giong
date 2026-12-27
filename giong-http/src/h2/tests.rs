@@ -720,6 +720,31 @@ impl Client {
         self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
         frames
     }
+
+    /// Takes in frames until `done`, which says what it saw when it fails.
+    fn frames_until(&mut self, mut done: impl FnMut(&Self) -> Result<(), String>) {
+        let until = Instant::now() + READ_TIMEOUT;
+        while let Err(seen) = done(self) {
+            assert!(Instant::now() < until, "waited in vain: {seen}");
+            self.frames_within(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for stream `id` to have a window of at least `least` bytes.
+    fn window_of(&mut self, id: u32, least: i64) {
+        self.frames_until(|c| match c.send_windows[&id] {
+            window if window >= least => Ok(()),
+            window => Err(format!("a window of {window} bytes")),
+        });
+    }
+
+    /// Waits until the server has taken back the window streams start with.
+    fn tight(&mut self) {
+        self.frames_until(|c| match c.peer_initial {
+            0 => Ok(()),
+            window => Err(format!("streams start with {window} bytes")),
+        });
+    }
 }
 
 fn reason(code: u32) -> &'static str {
@@ -1171,10 +1196,14 @@ fn every_streamed_body_that_is_read_gets_window() {
     for &id in ids.iter().rev() {
         c.send_body(id, &body, false);
     }
+    c.frames_until(|c| {
+        let granted: i64 = ids.iter().map(|id| c.send_windows[id].max(0)).sum();
+        if granted >= 16 * 128 * 1024 {
+            return Ok(());
+        }
+        Err(format!("{granted} bytes on the streams"))
+    });
     // The client may still not send more than the budget holds.
-    c.frames_within(Duration::from_millis(100));
-    let granted: i64 = ids.iter().map(|id| c.send_windows[id].max(0)).sum();
-    assert!(granted >= 16 * 128 * 1024, "{granted} bytes on the streams");
     assert!(c.send_conn <= 1 << 20, "{} on the connection", c.send_conn);
     for &id in &ids {
         c.send_body(id, &body, true);
@@ -1205,8 +1234,7 @@ fn a_body_alone_on_its_connection_gets_a_wide_window() {
     // Received in full: as long as it says it is, at once.
     let body = pattern(1 << 20);
     let id = c.open("POST", "/echo", &[("content-length", "1048576")], false);
-    c.frames_within(Duration::from_millis(100));
-    assert!(c.send_windows[&id] >= 900_000, "{}", c.send_windows[&id]);
+    c.window_of(id, 900_000);
     c.send_body(id, &body, true);
     c.conn_window += 1 << 20;
     assert_eq!(c.reply(id).unwrap().body, body);
@@ -1217,8 +1245,7 @@ fn a_body_alone_on_its_connection_gets_a_wide_window() {
     for _ in 0..4 {
         c.send_body(id, &body[..100_000], false);
     }
-    c.frames_within(Duration::from_millis(100));
-    assert!(c.send_windows[&id] >= 700_000, "{}", c.send_windows[&id]);
+    c.window_of(id, 700_000);
     // Another body beside it: what it uses of that does not come back.
     let beside = c.open("POST", "/pipe", &[], false);
     c.send_body(id, &body[..900_000], false);
@@ -1238,13 +1265,14 @@ fn bodies_side_by_side_make_the_connection_tight() {
     let server = TestServer::start(Server::new());
     let mut c = server.client();
     let first = c.open("POST", "/echo", &[("content-length", "1048576")], false);
-    c.frames_within(Duration::from_millis(100));
+    c.window_of(first, 900_000);
     let ids: Vec<u32> = (1..100)
         .map(|_| c.open("POST", "/echo", &[("content-length", "200000")], false))
         .collect();
     let body = pattern(1 << 20);
     let mut sent: HashMap<u32, usize> = ids.iter().map(|&id| (id, 0)).collect();
-    for _ in 0..200 {
+    let until = Instant::now() + READ_TIMEOUT;
+    while Instant::now() < until {
         let before: usize = sent.values().sum();
         for &id in &ids {
             let window = c.send_conn.min(c.send_windows[&id]).max(0) as usize;
@@ -1255,7 +1283,9 @@ fn bodies_side_by_side_make_the_connection_tight() {
             }
         }
         c.frames_within(Duration::from_millis(20));
-        if sent.values().sum::<usize>() == before {
+        // A slow server may leave a round without a window before it has
+        // even seen all the bodies.
+        if sent.values().sum::<usize>() == before && c.peer_initial == 0 {
             break;
         }
     }
@@ -1295,8 +1325,7 @@ fn a_streamed_body_goes_on_beside_bodies_that_never_end() {
             id
         })
         .collect();
-    c.frames_within(Duration::from_millis(100));
-    assert_eq!(c.peer_initial, 0);
+    c.tight();
     let ids: Vec<u32> = (0..8)
         .map(|_| c.open("POST", "/pipe", &[], false))
         .collect();
