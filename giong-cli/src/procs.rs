@@ -4,7 +4,9 @@
 //! starts or stops anything; the commands that do call [`add`] and
 //! [`remove`]. `giong dev stop` keeps what it stopped in the list, named in
 //! `stopped_by_dev` ([`mark_stopped`]), so that the next `giong dev` starts
-//! it again; [`add`] (`giong db up` starting it) takes it out of there.
+//! it again; [`add`] (`giong db up` starting it) takes it out of there. A
+//! workspace has one list, at its root as its one `giong dev` has, and an
+//! entry names its member (`dir`).
 //!
 //! ```json
 //! {"processes": [{"kind": "db", "name": "giong-shop-postgres-3fa2c1",
@@ -31,24 +33,35 @@ pub struct Entry {
     pub started_by: String,
     /// Milliseconds since 1970.
     pub started_at: u64,
+    /// The member of the workspace it was started for, as a path from the
+    /// root, where this list is: `giong db up` is said there again. The whole
+    /// path for a member that is not below the root, empty for the root itself.
+    pub dir: String,
 }
 
 impl Entry {
     /// Whether giong may act on it. The file is in the project folder, which
     /// a cloned repository can fill: only `docker` or `podman` (by name,
-    /// looked up on PATH, never a path) and a container name that cannot be
-    /// read as an option are run.
+    /// looked up on PATH, never a path) and a container with a name as
+    /// `giong db up` gives them, not one the user runs for something else.
     pub fn is_safe(&self) -> bool {
         matches!(self.engine.as_str(), "docker" | "podman")
-            && self
-                .name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && self.name.starts_with("giong-")
             && self
                 .name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    }
+
+    /// The directory of the member it was started for. `None` when that is
+    /// not there, or neither in the project `root` nor one of `packages`,
+    /// those of the workspace as cargo names them: the list can come from a
+    /// cloned repository, and giong runs a command in this directory.
+    pub fn folder(&self, root: &Path, packages: &[PathBuf]) -> Option<PathBuf> {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let dir = real(&root.join(&self.dir))?;
+        let member = || packages.iter().any(|p| real(p).as_ref() == Some(&dir));
+        (dir.starts_with(real(root)?) || member()).then_some(dir)
     }
 }
 
@@ -77,6 +90,7 @@ pub fn list(root: &Path) -> Vec<Entry> {
                 engine: p["engine"].as_str().unwrap_or("").to_string(),
                 started_by: p["started_by"].as_str().unwrap_or("").to_string(),
                 started_at: p["started_at"].as_u64().unwrap_or(0),
+                dir: p["dir"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect()
@@ -139,8 +153,12 @@ pub fn remove(root: &Path, kind: &str, name: &str) -> std::io::Result<()> {
 
 /// As JSON, for `giong dev status`.
 pub fn to_json(e: &Entry) -> Value {
-    json!({"kind": e.kind, "name": e.name, "engine": e.engine,
-           "started_by": e.started_by, "started_at": e.started_at})
+    let mut doc = json!({"kind": e.kind, "name": e.name, "engine": e.engine,
+                         "started_by": e.started_by, "started_at": e.started_at});
+    if !e.dir.is_empty() {
+        doc["dir"] = json!(e.dir);
+    }
+    doc
 }
 
 /// Keeps what `giong dev stop` stopped among `all`.
@@ -178,6 +196,7 @@ mod tests {
             engine: "docker".into(),
             started_by: "giong db up".into(),
             started_at: at,
+            dir: String::new(),
         };
         add(&root, db("a", 1)).unwrap();
         add(&root, db("b", 2)).unwrap();
@@ -188,18 +207,32 @@ mod tests {
         assert_eq!(list(&root), [db("a", 3)]);
         assert!(db("giong-shop-postgres-3fa2c1", 0).is_safe());
         for (engine, name) in [
-            ("./x.sh", "a"),
-            ("/usr/bin/docker", "a"),
+            ("./x.sh", "giong-a"),
+            ("/usr/bin/docker", "giong-a"),
+            ("sh", "giong-a"),
+            ("docker", "giong-a;b"),
             ("docker", "-v"),
-            ("docker", "a;b"),
             ("docker", ""),
-            ("sh", "a"),
+            // Somebody's own container, named by a cloned repository.
+            ("docker", "production-db"),
         ] {
             let e = Entry {
                 engine: engine.into(),
                 ..db(name, 0)
             };
             assert!(!e.is_safe(), "{engine} {name}");
+        }
+        // The member it was started for, in this project and nowhere else.
+        std::fs::create_dir_all(root.join("svc/api")).unwrap();
+        let of = |dir: &str| Entry {
+            dir: dir.into(),
+            ..db("a", 0)
+        };
+        let real = |p: &str| std::fs::canonicalize(root.join(p)).ok();
+        assert_eq!(of("").folder(&root, &[]), real(""));
+        assert_eq!(of("svc/api").folder(&root, &[]), real("svc/api"));
+        for dir in ["svc/web", "..", "svc/../..", "/"] {
+            assert_eq!(of(dir).folder(&root, &[root.join("svc")]), None, "{dir}");
         }
         // What giong dev stop stopped stays listed, for the next giong dev,
         // until giong db up starts it (add) or it goes (remove).

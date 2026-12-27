@@ -119,6 +119,14 @@ impl Project {
         self.metadata["packages"].as_array().into_iter().flatten()
     }
 
+    /// The directories of [`Project::packages`].
+    pub fn package_dirs(&self) -> Vec<PathBuf> {
+        self.packages()
+            .filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent())
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     /// The text of the root Cargo.toml.
     pub fn manifest(&self) -> String {
         fs::read_to_string(self.root.join("Cargo.toml")).unwrap_or_default()
@@ -126,16 +134,49 @@ impl Project {
 }
 
 /// [`Project::settings_here`] for the package in `dir`, without a
-/// [`Project`]. Cargo is asked for the workspace only when there is a
-/// Cargo.toml above that could be one.
+/// [`Project`]. Cargo is asked for the workspace only when the package names
+/// one, or there is a Cargo.toml above that could be one. When it gives no
+/// answer (it is not installed, or the Cargo.toml of another member does not
+/// parse right now), what the Cargo.toml files say is taken: `giong db` would
+/// otherwise go over to another SQLite file until cargo reads the workspace
+/// again.
 pub fn settings_folders(dir: &Path) -> Vec<PathBuf> {
-    let above = dir.ancestors().skip(1);
-    let root = if above.into_iter().any(|d| d.join("Cargo.toml").is_file()) {
-        Project::at(dir).ok().map(|p| p.root)
+    let named = workspace_named(dir);
+    let mut above = dir.ancestors().skip(1);
+    let root = if named.is_some() || above.any(|d| d.join("Cargo.toml").is_file()) {
+        let project = Project::at(dir).map(|p| p.root);
+        project.ok().or(named).or_else(|| workspace_above(dir))
     } else {
         None
     };
     dotenv::folders(root.as_deref().unwrap_or(dir), dir)
+}
+
+/// The workspace that the Cargo.toml of the package in `dir` names
+/// (`package.workspace`), as one does that does not lie below it. `None` when
+/// there is none: what `giong db up` makes would take the place it is to have.
+fn workspace_named(dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let named = manifest::strings_of(&text, "package.workspace").pop()?;
+    Some(plain(&dir.join(named))).filter(|d| d.join("Cargo.toml").is_file())
+}
+
+/// The nearest directory at or above `dir` whose Cargo.toml has a
+/// `[workspace]` table that does not exclude `dir`, read from the text. As
+/// for cargo, a member named by its own path is not excluded.
+fn workspace_above(dir: &Path) -> Option<PathBuf> {
+    let holds = |d: &&Path| {
+        fs::read_to_string(d.join("Cargo.toml")).is_ok_and(|text| {
+            let has = |setting: &str| {
+                let paths = manifest::strings_of(&text, setting);
+                paths.iter().any(|p| dir.starts_with(d.join(p)))
+            };
+            text.lines()
+                .any(|l| l.trim_start().starts_with("[workspace"))
+                && (!has("workspace.exclude") || has("workspace.members"))
+        })
+    };
+    dir.ancestors().find(holds).map(Path::to_path_buf)
 }
 
 /// The most packages [`declared_packages`] follows.
@@ -187,6 +228,21 @@ pub fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// The file of this `giong`, to run it again. One that was replaced while it
+/// runs, as `giong upgrade --self` and `cargo install` do under a `giong mcp`
+/// that an agent keeps for hours, is named by its path, where the new one is:
+/// Linux tells the old file, which has no name any more, as `giong (deleted)`.
+pub fn this_giong() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        if !exe.exists() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Ok(exe)
+}
+
 pub fn cargo_missing(e: std::io::Error) -> Failure {
     Failure::new(
         Code::CARGO_FAILED,
@@ -222,6 +278,54 @@ mod tests {
             return;
         }
         assert_eq!(find_manifest_dir(&here.join("src")).as_deref(), Some(here));
+    }
+
+    /// Cargo reads no workspace while one member's Cargo.toml is half
+    /// written: the others still belong to it, and `giong db` in one of them
+    /// means the same SQLite file as before.
+    #[test]
+    fn a_member_keeps_its_workspace_while_cargo_cannot_read_it() {
+        let d = std::env::temp_dir().join(format!("giong-cli-half-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let package = "[package]\nname = \"api\"\nversion = \"0.1.0\"\n";
+        for (at, text) in [
+            ("ws", "[workspace]\nmembers = [\"api\", \"web\"]\n"),
+            ("ws/api", package),
+            ("ws/web", "[pack"),
+            ("alone", package),
+            ("alone/tools/x", package),
+            (
+                "some",
+                "[workspace]\nmembers = [\"tools/in\"]\nexclude = [\n    # Built alone.\n    \
+                 \"tools\",\n]\n",
+            ),
+            ("some/tools/in", "[pack"),
+            ("some/tools/out", "[pack"),
+            ("beside", "[workspace]\nmembers = [\"../named\"]\n"),
+            ("named", &format!("{package}workspace = \"../beside\"\n")),
+            ("cloned", &format!("{package}workspace = \"../not-yet\"\n")),
+        ] {
+            fs::create_dir_all(d.join(at)).unwrap();
+            fs::write(d.join(at).join("Cargo.toml"), text).unwrap();
+        }
+        let api = d.join("ws/api");
+        assert_eq!(settings_folders(&api), [d.join("ws"), api]);
+        // Cargo refuses this one for want of a target. No workspace above.
+        let x = d.join("alone/tools/x");
+        assert_eq!(settings_folders(&x), [x]);
+        // As cargo reads `exclude`: a member that is named is no less one.
+        let member = d.join("some/tools/in");
+        assert_eq!(settings_folders(&member), [d.join("some"), member]);
+        let out = d.join("some/tools/out");
+        assert_eq!(settings_folders(&out), [out]);
+        // The workspace that the package names is not above it.
+        let named = d.join("named");
+        assert_eq!(settings_folders(&named), [d.join("beside"), named]);
+        // One that is not there yet: giong db would make its directory, and
+        // git then clones nothing into it.
+        let cloned = d.join("cloned");
+        assert_eq!(settings_folders(&cloned), [cloned]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
