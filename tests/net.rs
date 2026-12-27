@@ -2184,6 +2184,161 @@ fn recv_into_appends_without_recv_first() {
     });
 }
 
+/// What `recv_into` does after a large receive. Linux only: elsewhere the
+/// system may take a turn of the worker for each receive.
+#[cfg(target_os = "linux")]
+mod large_receives {
+    use super::*;
+    use std::future::Future;
+    use std::task::Poll;
+
+    const LARGE: usize = 40 * 1024;
+
+    /// A stream that has just received `LARGE` bytes with `recv_into`, of
+    /// `sent` bytes that had all left `client` by then.
+    async fn after_a_large_receive(sent: usize) -> (TcpStream, std::net::TcpStream) {
+        let (l, addr) = listener();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let s = l.accept().await.unwrap();
+        let data: Vec<u8> = (0..sent).map(pattern).collect();
+        client.write_all(&data).unwrap();
+        let got = Vec::with_capacity(LARGE);
+        let (res, got) = s.recv_into(got).await;
+        if res.unwrap() < LARGE {
+            // Not all of it was in the socket yet: over again.
+            return Box::pin(after_a_large_receive(sent)).await;
+        }
+        assert!(got.iter().enumerate().all(|(i, &b)| b == pattern(i)));
+        (s, client)
+    }
+
+    /// Data that waits in the socket comes with the first poll, in order
+    /// with what came before and what the pooled receive brings after.
+    #[test]
+    fn data_that_waits_after_a_large_receive_comes_at_once() {
+        giong::block_on(async {
+            let (s, mut client) = after_a_large_receive(LARGE + 5000).await;
+            {
+                let mut recv = std::pin::pin!(s.recv_into(Vec::with_capacity(4000)));
+                let first = std::future::poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx))).await;
+                let Poll::Ready((res, got)) = first else {
+                    panic!("the receive waited for data that was there");
+                };
+                assert_eq!(res.unwrap(), 4000);
+                assert!((0..4000).all(|i| got[i] == pattern(LARGE + i)));
+            }
+            // A small receive came last: this one goes through the driver.
+            let (res, got) = s.recv_into(Vec::with_capacity(4000)).await;
+            assert_eq!(res.unwrap(), 1000);
+            assert!((0..1000).all(|i| got[i] == pattern(LARGE + 4000 + i)));
+            client.write_all(b"after").unwrap();
+            assert_eq!(&*s.recv().await.unwrap(), b"after");
+        });
+    }
+
+    /// With nothing there, the receive waits, and gets what comes later, or
+    /// the end of the stream.
+    #[test]
+    fn a_receive_after_a_large_one_waits_for_data_and_finds_the_end() {
+        giong::block_on(async {
+            let (s, mut client) = after_a_large_receive(LARGE).await;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                client.write_all(b"later").unwrap();
+                client
+            });
+            let (res, got) = s.recv_into(Vec::with_capacity(100)).await;
+            assert_eq!(res.unwrap(), 5);
+            assert_eq!(got, b"later");
+            drop(writer.join().unwrap());
+            let (res, _) = s.recv_into(got).await;
+            assert_eq!(res.unwrap(), 0);
+
+            let (s, client) = after_a_large_receive(LARGE).await;
+            drop(client);
+            let (res, _) = s.recv_into(Vec::with_capacity(100)).await;
+            assert_eq!(res.unwrap(), 0);
+        });
+    }
+
+    /// The kernel tells of a reset once, and calls the stream ended from
+    /// then on: the receive that asks at once must not lose it.
+    #[test]
+    fn a_reset_after_a_large_receive_is_an_error_not_the_end() {
+        use std::os::fd::AsRawFd;
+        giong::block_on(async {
+            let (s, client) = after_a_large_receive(LARGE).await;
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: sets an option from a local of the right type and size.
+            let rc = unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&linger as *const libc::linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+            drop(client);
+            let (res, _) = s.recv_into(Vec::with_capacity(100)).await;
+            assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        });
+    }
+
+    /// A connection whose client always has more to send does not keep the
+    /// worker: another task goes on having its turns.
+    #[test]
+    fn large_receives_in_a_row_leave_other_tasks_their_turns() {
+        const TOTAL: usize = 64 << 20;
+        giong::block_on(async {
+            let (l, addr) = listener();
+            let writer = std::thread::spawn(move || {
+                let mut c = std::net::TcpStream::connect(addr).unwrap();
+                let data = vec![7u8; 1 << 20];
+                for _ in 0..TOTAL >> 20 {
+                    c.write_all(&data).unwrap();
+                }
+            });
+            let s = l.accept().await.unwrap();
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let other = giong::spawn({
+                let done = done.clone();
+                async move {
+                    let mut turns = 0;
+                    while !done.get() {
+                        giong::yield_now().await;
+                        turns += 1;
+                    }
+                    turns
+                }
+            });
+            let mut buf = Vec::with_capacity(64 * 1024);
+            let (mut got, mut receives) = (0, 0);
+            while got < TOTAL {
+                buf.clear();
+                let (res, back) = s.recv_into(buf).await;
+                buf = back;
+                let n = res.unwrap();
+                assert!(n > 0, "the stream ended at {got}");
+                assert!(buf.iter().all(|&b| b == 7));
+                got += n;
+                receives += 1;
+            }
+            done.set(true);
+            let turns: usize = other.await.unwrap();
+            writer.join().unwrap();
+            assert!(
+                turns >= receives / 256,
+                "{turns} turns beside {receives} receives"
+            );
+        });
+    }
+}
+
 /// macOS only, in a module of its own: the simulator's copy of this file
 /// wraps top-level tests for every platform.
 #[cfg(target_os = "macos")]
