@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use giong_json::Value;
@@ -36,6 +36,16 @@ pub struct Outcome {
     /// too. Cargo names every package of the build, also one that was
     /// fresh. After an error, only the packages it came to before.
     pub local: BTreeSet<PathBuf>,
+    /// Cargo's last message, `build-finished`: whether the build succeeded.
+    /// Everything it builds is written by then, and none of its compilers
+    /// runs any more.
+    pub finished: Option<bool>,
+    /// The wait for cargo to exit, when the outcome was given before that
+    /// ([`run_unless`], [`run_for_service`]). Cargo holds its lock on the
+    /// build directory for a part of it.
+    pub leaving: Option<std::thread::JoinHandle<()>>,
+    /// How many crates were compiled so far, not those that were fresh.
+    pub compiled: usize,
 }
 
 /// The variable for cargo's environment that keeps its incremental cache
@@ -112,15 +122,34 @@ const ASK_EVERY: Duration = Duration::from_millis(25);
 
 /// `cargo <subcommand> --message-format=json <args>` in `dir`.
 pub fn run(dir: &Path, subcommand: &str, args: &[String]) -> Result<Outcome, Failure> {
-    run_with(dir, subcommand, args, &[])
+    run_until(dir, subcommand, args, &[], |_| false, &mut |_| {})
 }
 
-/// [`run`] with variables added to cargo's environment.
-pub fn run_with(
+/// [`run`] with variables added to cargo's environment, for a build whose
+/// binary is started next: the outcome is given as soon as cargo says that
+/// the build is done ([`leave`]). `tell` is called again and again until then,
+/// at least every [`ASK_EVERY`], with how many crates cargo has compiled: the
+/// first build of a project can take minutes, and cargo prints nothing to a
+/// pipe.
+pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
+    tell: &mut dyn FnMut(usize),
+) -> Result<Outcome, Failure> {
+    run_until(dir, subcommand, args, env, told, tell)
+}
+
+/// `cargo <subcommand>` up to its exit, or up to the first message after
+/// which `enough` holds.
+fn run_until(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    enough: fn(&Outcome) -> bool,
+    tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
     let mut cmd = cargo();
@@ -128,17 +157,41 @@ pub fn run_with(
     let mut child = cmd.spawn().map_err(cargo_missing)?;
     let err_thread = read_stderr(&mut child);
     let mut out = Outcome::default();
-    let stdout = child.stdout.take().expect("piped");
-    for line in lossy_lines(stdout) {
-        message(&line, dir, &mut out);
+    let lines = stdout_lines(&mut child);
+    loop {
+        match lines.recv_timeout(ASK_EVERY) {
+            Ok(line) => message(&line, dir, &mut out),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if enough(&out) {
+            leave(&mut out, child, start);
+            return Ok(out);
+        }
+        tell(out.compiled);
     }
     let status = child.wait().map_err(cargo_missing)?;
     finish(&mut out, status, err_thread, start);
     Ok(out)
 }
 
-/// [`run`], but given up, with every process cargo started, as soon as
-/// `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
+/// The lines cargo writes to stdout, through a channel that ends when they
+/// do: whoever reads them can do something else between two.
+fn stdout_lines(child: &mut Child) -> Receiver<String> {
+    let stdout = child.stdout.take().expect("piped");
+    let (lines, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lossy_lines(stdout) {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    read
+}
+
+/// [`run_for_service`], but given up, with every process cargo started, as
+/// soon as `give_up` says so (then `None`). It is asked every [`ASK_EVERY`].
 pub fn run_unless(
     dir: &Path,
     subcommand: &str,
@@ -153,18 +206,10 @@ pub fn run_unless(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         // No `sh` to hold the leash.
-        Err(_) => return run_with(dir, subcommand, args, env).map(Some),
+        Err(_) => return run_for_service(dir, subcommand, args, env, &mut |_| {}).map(Some),
     };
     let err_thread = read_stderr(&mut child);
-    let stdout = child.stdout.take().expect("piped");
-    let (lines, read) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in lossy_lines(stdout) {
-            if lines.send(line).is_err() {
-                return;
-            }
-        }
-    });
+    let read = stdout_lines(&mut child);
     let mut out = Outcome::default();
     let mut asked = Instant::now();
     loop {
@@ -173,6 +218,10 @@ pub fn run_unless(
             Err(RecvTimeoutError::Timeout) => {}
             // Cargo's messages end when cargo does.
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if told(&out) {
+            leave(&mut out, child, start);
+            return Ok(Some(out));
         }
         if asked.elapsed() >= ASK_EVERY {
             if give_up() {
@@ -232,26 +281,60 @@ fn message(line: &str, dir: &Path, out: &mut Outcome) {
     }
 }
 
+/// Whether cargo's messages have said all there is to say about the build.
+/// The reason of a failure that no compiler error names (a build script that
+/// ends with an error) is on cargo's standard error, which ends when cargo
+/// does.
+fn told(out: &Outcome) -> bool {
+    match out.finished {
+        Some(true) => true,
+        Some(false) => out.findings.iter().any(|f| f.severity == Severity::Error),
+        None => false,
+    }
+}
+
+/// Gives the outcome of a build that is [`told`] without waiting for cargo to
+/// exit. What it still does takes some 10 ms, in which the service can start:
+/// it writes the list of the binary's sources, lets go of its lock and frees
+/// its memory. What it wrote to standard error is left out of the outcome.
+fn leave(out: &mut Outcome, mut child: Child, start: Instant) {
+    out.ok = out.finished == Some(true);
+    out.took = start.elapsed();
+    out.leaving = Some(std::thread::spawn(move || {
+        // First off its leash: `wait` closes the standard input it hangs on.
+        let_go(&mut child);
+        let _ = child.wait();
+    }));
+}
+
 fn finish(out: &mut Outcome, status: ExitStatus, stderr: Stderr, start: Instant) {
     (out.stderr_tail, out.manifest) = stderr.join().unwrap_or_default();
     out.ok = status.success();
     out.took = start.elapsed();
     if !out.ok && !out.findings.iter().any(|f| f.severity == Severity::Error) {
-        // cargo failed before the compiler said anything: a manifest error,
-        // a dependency that cannot be fetched.
-        let msg = out
-            .stderr_tail
-            .iter()
-            .find(|l| l.contains("error"))
-            .cloned()
-            .unwrap_or_else(|| "cargo failed".into());
-        out.findings.push(
-            Finding::new(Code::CARGO_FAILED, Severity::Error, strip_ansi(&msg))
-                .detail(strip_ansi(&out.stderr_tail.join("\n")))
-                .fix(
-                    "fix what cargo reports (run the same cargo command by hand to see all of it)",
-                ),
-        );
+        out.findings.push(cargo_failed(&out.stderr_tail));
+    }
+}
+
+/// cargo failed before the compiler said anything, by the last lines of its
+/// stderr: a manifest error, a dependency that cannot be fetched, a build
+/// script that stopped.
+fn cargo_failed(stderr: &[String]) -> Finding {
+    let tail: Vec<String> = stderr.iter().map(|l| strip_ansi(l)).collect();
+    // From the error on: what cargo was doing before it (`Updating crates.io
+    // index`, `Compiling thiserror v2.0.17`) says nothing of it.
+    let from = tail.iter().position(|l| l.starts_with("error"));
+    let said = &tail[from.unwrap_or(0)..];
+    let title = said
+        .iter()
+        .find(|l| l.contains("error"))
+        .map_or("cargo failed", String::as_str);
+    let finding = Finding::new(Code::CARGO_FAILED, Severity::Error, title)
+        .detail(said.join("\n"))
+        .fix("fix what cargo reports (run the same cargo command by hand to see all of it)");
+    match manifest_place(said) {
+        Some((file, line, column)) => finding.at(file, line, column),
+        None => finding,
     }
 }
 
@@ -265,6 +348,19 @@ fn manifest_findings(lines: impl Iterator<Item = String>) -> Vec<Finding> {
         m.line(&l);
     }
     m.finish()
+}
+
+/// The place in a `Cargo.toml` that a message of cargo points at.
+fn manifest_place(message: &[String]) -> Option<(String, u32, u32)> {
+    message.iter().find_map(|l| {
+        let at = l.trim_start().strip_prefix("--> ")?;
+        let mut parts = at.rsplitn(3, ':');
+        let column: u32 = parts.next()?.trim().parse().ok()?;
+        let line: u32 = parts.next()?.parse().ok()?;
+        let file = parts.next()?;
+        (file == "Cargo.toml" || file.ends_with("/Cargo.toml") || file.ends_with("\\Cargo.toml"))
+            .then(|| (file.to_string(), line, column))
+    })
 }
 
 #[derive(Default)]
@@ -291,18 +387,7 @@ impl ManifestWarnings {
     fn end(&mut self) {
         let block = std::mem::take(&mut self.block);
         let Some(first) = block.first() else { return };
-        let place = block.iter().find_map(|l| {
-            let at = l.trim_start().strip_prefix("--> ")?;
-            let mut parts = at.rsplitn(3, ':');
-            let column: u32 = parts.next()?.trim().parse().ok()?;
-            let line: u32 = parts.next()?.parse().ok()?;
-            let file = parts.next()?;
-            (file == "Cargo.toml"
-                || file.ends_with("/Cargo.toml")
-                || file.ends_with("\\Cargo.toml"))
-            .then(|| (file.to_string(), line, column))
-        });
-        let Some((file, line, column)) = place else {
+        let Some((file, line, column)) = manifest_place(&block) else {
             return;
         };
         let text = first.trim_start_matches("warning: ").to_string();
@@ -375,6 +460,7 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
         }
     }
     match v["reason"].as_str() {
+        Some("build-finished") => out.finished = v["success"].as_bool(),
         Some("compiler-message") => {
             if let Some((finding, rendered)) = diagnostic(&v["message"], dir) {
                 // Errors first, in the order they came; `rendered` stays
@@ -392,6 +478,10 @@ pub fn absorb(v: &Value, dir: &Path, out: &mut Outcome) {
             }
         }
         Some("compiler-artifact") => {
+            // A build script is a part of its crate, not one of its own.
+            if v["fresh"] == false && v["target"]["kind"][0] != "custom-build" {
+                out.compiled += 1;
+            }
             if let Some(exe) = v["executable"].as_str() {
                 let name = v["target"]["name"].as_str().unwrap_or("").to_string();
                 out.executables.push((PathBuf::from(exe), name));
@@ -729,6 +819,55 @@ mod tests {
         let place = found[1].place.as_ref().unwrap();
         assert_eq!((place.file.as_str(), place.line), ("member/Cargo.toml", 9));
         assert_eq!(found[1].title, "unused dependency `b`");
+    }
+
+    #[test]
+    fn a_failure_of_cargo_starts_at_its_error_and_has_its_place() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let f = cargo_failed(&lines(
+            "    Updating crates.io index\n   Compiling thiserror v2.0.17\n\
+             \u{1b}[1m\u{1b}[31merror\u{1b}[0m: failed to run custom build command for `shop`\n\n\
+             Caused by:\n  migrations/2_x.sql: the name is not NNNN_name.sql",
+        ));
+        assert_eq!(
+            f.title,
+            "error: failed to run custom build command for `shop`"
+        );
+        assert!(f.detail.starts_with("error: failed to run"), "{}", f.detail);
+        assert!(f.detail.ends_with("not NNNN_name.sql"), "{}", f.detail);
+        assert!(f.place.is_none());
+
+        let f = cargo_failed(&lines(
+            "error: key with no value, expected `=`\n --> Cargo.toml:12:6\n   |\n12 | giong\n   |      ^",
+        ));
+        let place = f.place.as_ref().unwrap();
+        assert_eq!(
+            (place.file.as_str(), place.line, place.column),
+            ("Cargo.toml", 12, 6)
+        );
+        // Without a line that starts with it, all of what cargo said.
+        let f = cargo_failed(&lines("one\ntwo"));
+        assert_eq!(
+            (f.title.as_str(), f.detail.as_str()),
+            ("cargo failed", "one\ntwo")
+        );
+    }
+
+    /// `giong dev` says how far a first build is by this count.
+    #[test]
+    fn crates_compiled_are_counted_without_fresh_ones_and_build_scripts() {
+        let mut out = Outcome::default();
+        for (fresh, kind) in [
+            (false, "lib"),
+            (true, "lib"),
+            (false, "custom-build"),
+            (false, "bin"),
+        ] {
+            let artifact = json!({"reason": "compiler-artifact", "fresh": fresh,
+                                  "target": {"kind": [kind], "name": "x"}, "executable": null});
+            absorb(&artifact, Path::new("/p"), &mut out);
+        }
+        assert_eq!(out.compiled, 2);
     }
 
     #[test]

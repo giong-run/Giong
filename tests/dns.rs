@@ -468,12 +468,14 @@ fn an_absolute_name_does_not_get_the_search_lists_answer() {
 fn a_missing_name_is_not_found() {
     let dns = FakeDns::start(vec![]);
     giong::block_on(async {
+        let since = Instant::now();
         let r = dns.resolver("search a.test\n");
         let err = r.lookup_ip("nothing.here").await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
         assert_eq!(code(&err), Some(Code::HostNotFound), "{err}");
         // Both the name and the name in the search domain were tried.
-        assert!(dns.count("nothing.here") == 2 && dns.count("nothing.here.a.test") == 2);
+        let asked = (dns.count("nothing.here"), dns.count("nothing.here.a.test"));
+        assert_eq!(asked, (2, 2), "{}", dns.timeline(since));
     });
 }
 

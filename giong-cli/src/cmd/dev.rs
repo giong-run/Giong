@@ -60,6 +60,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use giong_json::{json, Value};
 
+use super::echo::Echo;
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
 use crate::build;
@@ -479,6 +480,8 @@ struct Dev {
     /// The build store's pass over the last build (src/store.rs), running
     /// beside the service; stopped before the next build.
     store_pass: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
+    /// The cargo of the last build, while it exits ([`build::Outcome`]).
+    cargo_leaving: Option<std::thread::JoinHandle<()>>,
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
@@ -742,6 +745,7 @@ impl Dev {
             report: Report::new("dev"),
             background: std::env::var_os(devctl::BACKGROUND_VAR).is_some_and(|v| v == "1"),
             store_pass: None,
+            cargo_leaving: None,
             filled_for: None,
             warm: (args.has("warm") && !args.has("once"))
                 .then(|| warm::Warm::new(&project.root, project.settings_here())),
@@ -1378,24 +1382,32 @@ impl Dev {
     fn start_stopped_databases(&mut self) {
         let root = self.project.root.clone();
         let stopped = crate::procs::stopped_by_dev(&root);
-        let names: Vec<String> = crate::procs::list(&root)
-            .into_iter()
-            .filter(|e| e.kind == "db" && e.is_safe() && stopped.contains(&e.name))
-            .map(|e| e.name)
-            .collect();
-        if names.is_empty() {
-            return;
+        let packages = self.project.package_dirs();
+        let mut members: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        for e in crate::procs::list(&root) {
+            if e.kind == "db" && e.is_safe() && stopped.contains(&e.name) {
+                if let Some(dir) = e.folder(&root, &packages) {
+                    members.entry(dir).or_default().push(e.name);
+                }
+            }
         }
+        for (dir, names) in members {
+            self.start_databases_of(&dir, &names);
+        }
+    }
+
+    /// `giong db up` in `dir`, the package the containers `names` are for.
+    fn start_databases_of(&mut self, dir: &Path, names: &[String]) {
         let shown = names.join(", ");
         self.say(
             "note",
             format!("starting {shown} again, which giong dev stop stopped (giong db up)"),
             json!({"containers": names}),
         );
-        let ran = std::env::current_exe().and_then(|exe| {
+        let ran = crate::project::this_giong().and_then(|exe| {
             Process::new(exe)
                 .args(["db", "up", "--json"])
-                .current_dir(&root)
+                .current_dir(dir)
                 .env_remove(devctl::BACKGROUND_VAR)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -1627,15 +1639,15 @@ impl Dev {
     /// when `.env.example` now names another address.
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
-        let serving = current.fingerprint?;
+        let serving = current.fingerprint.as_ref()?;
         if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
             return None;
         }
         if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
             return None;
         }
-        let built = fingerprint(self.exe.as_deref()?)?;
-        (built == serving).then_some(current.pid)
+        let mut built = File::open(self.exe.as_deref()?).ok()?;
+        serving.is_of(&mut built).then_some(current.pid)
     }
 
     /// `--once`: the service runs until it exits.
@@ -1731,7 +1743,16 @@ impl Dev {
         };
         let env = env.as_slice();
         let ran = match watcher {
-            None => build::run_with(root, "build", &cargo_args, env).map(Some),
+            None => {
+                let began = Instant::now();
+                let mut told = 0;
+                let mut tell = |compiled: usize| {
+                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                        self.say("building", message, json!({"compiled": compiled}));
+                    }
+                };
+                build::run_for_service(root, "build", &cargo_args, env, &mut tell).map(Some)
+            }
             Some(w) => {
                 let mut saved = || w.saved_since(false);
                 match build::run_unless(root, "build", &cargo_args, env, &mut saved) {
@@ -1743,6 +1764,7 @@ impl Dev {
         let outcome = match ran {
             Ok(Some(mut o)) => {
                 self.note_packages(&mut o);
+                self.cargo_leaving = o.leaving.take();
                 o
             }
             Ok(None) => return Built::GivenUp,
@@ -2458,16 +2480,29 @@ impl Dev {
             let root = self.project.root.clone();
             let pid = service.pid;
             let echo = !self.json;
+            let mut shown = Echo::new(&root, &service.mcp);
             let main_panicked = Arc::clone(&service.main_panicked);
             let spoke = Arc::clone(&service.spoke);
             let reader = std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
                 let mut scan = PanicScan::default();
+                let print = |bytes: &[u8]| {
+                    let _ = if is_err {
+                        std::io::stderr().lock().write_all(bytes)
+                    } else {
+                        std::io::stdout().lock().write_all(bytes)
+                    };
+                };
                 loop {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            if echo {
+                                print(&shown.rest());
+                            }
+                            break;
+                        }
                         Ok(_) => {}
                     }
                     if !line.ends_with(b"\n") {
@@ -2478,13 +2513,13 @@ impl Dev {
                         f.write_line(&line);
                     }
                     if echo {
-                        let _ = if is_err {
-                            std::io::stderr().lock().write_all(&line)
-                        } else {
-                            std::io::stdout().lock().write_all(&line)
-                        };
+                        print(&shown.line(&line));
                     }
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    // Not one of the service's last words either.
+                    if shown.is_own(&text) {
+                        continue;
+                    }
                     // `thread 'main' panicked at`, or `thread 'main' (id)
                     // panicked at` from newer Rust.
                     if text.starts_with("thread 'main' ") && text.contains(" panicked at ") {
@@ -2721,18 +2756,43 @@ impl Dev {
             };
             let fix =
                 server_fix(&format!("{}: {}", e.code(), e.message)).unwrap_or_else(|| e.fix());
-            return place(Finding::new(e.code(), Severity::Error, title))
+            let finding = Finding::new(e.code(), Severity::Error, title)
                 .detail(tail)
                 .fix(fix);
+            return match e.place().filter(|_| panic.is_none()) {
+                Some((file, line)) => finding.at(self.path_from_root(file), line, 1),
+                None => place(finding),
+            };
         }
-        let fix = exit_fix(&tail, &self.log_path);
-        let title = match &panic {
-            Some(p) => format!("the service panicked: {}", p.message),
-            None => format!("the service stopped {how}"),
+        let said = why::said_as_it_failed(&lines, &self.bin, status.and_then(|s| s.code()))
+            .filter(|_| self.starting);
+        let title = match (&panic, &said) {
+            (Some(p), _) => format!("the service panicked: {}", p.message),
+            (None, Some(said)) => {
+                let said = why::clip(said, why::MESSAGE);
+                format!("the service stopped {how}: {said}")
+            }
+            (None, None) => format!("the service stopped {how}"),
         };
+        // A variable is named by the message that ended the service, not by
+        // any line before it.
+        let cause = panic.as_ref().map(|p| p.message.clone()).or(said);
+        let fix = exit_fix(&tail, cause.as_deref(), &self.log_path);
         place(Finding::new(Code::SERVICE_EXITED, Severity::Error, title))
             .detail(tail)
             .fix(fix)
+    }
+
+    /// A file that the service names from its own package, as other places
+    /// are given: relative to the root of the workspace. One that is not in
+    /// the package stays as the service said it.
+    fn path_from_root(&self, file: String) -> String {
+        let path = self.package_dir.join(&file);
+        if !path.is_file() {
+            return file;
+        }
+        let shown = path.strip_prefix(&self.project.root).unwrap_or(&path);
+        shown.display().to_string()
     }
 
     fn build_json(&self) -> Value {
@@ -2954,7 +3014,15 @@ impl Dev {
         let json = self.json;
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
+        let leaving = self.cargo_leaving.take();
         let handle = std::thread::spawn(move || {
+            // The pass gives up when it finds cargo's lock taken.
+            while leaving.as_ref().is_some_and(|cargo| !cargo.is_finished()) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             store_pass(&profile, &build_dir, &root, json, &stop);
         });
         self.store_pass = Some((handle, cancel));
@@ -2994,38 +3062,56 @@ impl Dev {
 /// The program to start for a build. On Windows a running program cannot be
 /// removed or replaced, so cargo's next build of it fails ("failed to remove
 /// file ... Access is denied") for as long as the service runs: each start
-/// runs a copy instead, in `giong-dev/` next to cargo's file. Elsewhere a new
-/// build replaces the file without touching the running process, which
-/// runs cargo's file itself.
+/// runs a copy instead ([`copy_to_run`]). Elsewhere a new build replaces the
+/// file without touching the running process, which runs cargo's file itself.
 fn runnable(exe: &Path, n: u64) -> Result<PathBuf, Finding> {
-    #[cfg(windows)]
-    {
-        let dir = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("giong-dev");
-        // Copies of earlier starts first (it removes the folder when empty).
-        remove_copies(exe);
-        let _ = fs::create_dir_all(&dir);
-        let stem = exe
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "service".into());
-        let copy = dir.join(format!("{stem}-{}-{n}.exe", std::process::id()));
-        fs::copy(exe, &copy).map_err(|e| {
-            start_failed(format!(
-                "{} cannot be copied to {} to run it: {e}",
-                exe.display(),
-                copy.display()
-            ))
-        })?;
-        Ok(copy)
+    if !cfg!(windows) {
+        return Ok(exe.to_path_buf());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = n;
-        Ok(exe.to_path_buf())
-    }
+    // Copies of earlier starts first (it removes the folder when empty).
+    remove_copies(exe);
+    let start = format!("{}-{n}", std::process::id());
+    copy_to_run(exe, &start).map_err(|e| {
+        start_failed(format!(
+            "{} cannot be copied to {} to run it: {e}",
+            exe.display(),
+            copies_of(exe).0.display()
+        ))
+    })
+}
+
+/// Copies `exe` into a folder of this start's own, `giong-dev/<name>-<start>/`
+/// next to cargo's file, together with its symbols: the linker writes only the
+/// name of the `.pdb` into the program, and Windows looks for that beside it.
+/// Without it a panic of the service prints `stack backtrace:` and not one
+/// frame. The symbols cannot be left where cargo wrote them and be named to
+/// the service, since a program that has read them keeps the file, and the
+/// next build could not write it.
+fn copy_to_run(exe: &Path, start: &str) -> std::io::Result<PathBuf> {
+    let (dir, name) = copies_of(exe);
+    let dir = dir.join(format!("{name}-{start}"));
+    fs::create_dir_all(&dir)?;
+    let copy = dir.join(exe.file_name().unwrap_or_default());
+    let symbols = exe.with_file_name(format!("{}.pdb", name.replace('-', "_")));
+    std::thread::scope(|s| {
+        // In the time the program's own copy takes. Not every build has them
+        // (`debug = false`, the GNU toolchain): then there are none to copy.
+        s.spawn(|| {
+            if let Some(file) = symbols.file_name() {
+                let _ = fs::copy(&symbols, dir.join(file));
+            }
+        });
+        fs::copy(exe, &copy)
+    })?;
+    Ok(copy)
+}
+
+/// The folder of the copies [`runnable`] makes of `exe`, and the name they
+/// begin with.
+fn copies_of(exe: &Path) -> (PathBuf, String) {
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let name = exe.file_stem().unwrap_or_default();
+    (dir.join("giong-dev"), name.to_string_lossy().into_owned())
 }
 
 /// The file a started build runs. On Linux the kernel's link to the very
@@ -3043,86 +3129,122 @@ fn running_binary(service: &Service) -> PathBuf {
     }
 }
 
-/// What a file holds, in brief: its length and two 64-bit hashes of its
-/// bytes. Not for an adversary, only to tell whether cargo wrote the same
-/// binary again (a debug build is tens of MB: this reads it at memory
-/// speed, where SHA-256 would take a tenth of a second).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a file holds, in brief: its length and two 64-bit hashes of each
+/// [`PART`] of its bytes. Not for an adversary, only to tell whether cargo
+/// wrote the same binary again (a debug build is tens of MB: this reads it at
+/// memory speed, where SHA-256 would take a tenth of a second).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprint {
     len: u64,
-    a: u64,
-    b: u64,
+    parts: Vec<(u64, u64)>,
+}
+
+/// How much of a file one entry of a [`Fingerprint`] stands for.
+const PART: usize = 64 << 10;
+
+impl Fingerprint {
+    /// Whether `file` holds the same bytes. It is read up to the first part
+    /// that differs, since a save waits for the answer: the linker writes an
+    /// ID made of the whole program near the start of the file, so another
+    /// program is told by its first part, and only the same one is read to
+    /// its end.
+    fn is_of(&self, file: &mut impl Read) -> bool {
+        let mut buf = vec![0u8; PART];
+        let mut len = 0;
+        for part in &self.parts {
+            match next_part(file, &mut buf) {
+                Ok((n, hashes)) if hashes == *part => len += n as u64,
+                _ => return false,
+            }
+        }
+        len == self.len
+    }
 }
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 1 << 20];
-    let (mut a, mut b, mut len) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64, 0u64);
+    let mut buf = vec![0u8; PART];
+    let (mut len, mut parts) = (0, Vec::new());
     loop {
-        // Fill the buffer, so that words never straddle two reads.
-        let mut filled = 0;
-        while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        let data = &buf[..filled];
-        let mut words = data.chunks_exact(8);
-        for w in &mut words {
-            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-            a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
-            b = (b ^ w.rotate_left(32))
-                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-                .rotate_left(31);
-        }
-        for (i, byte) in words.remainder().iter().enumerate() {
-            a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-        }
-        len += filled as u64;
-        if filled < buf.len() {
-            break;
+        let (n, hashes) = next_part(&mut f, &mut buf).ok()?;
+        len += n as u64;
+        parts.push(hashes);
+        // The last part is the first that is not full, if only by being empty.
+        if n < buf.len() {
+            return Some(Fingerprint { len, parts });
         }
     }
-    Some(Fingerprint { len, a, b })
 }
 
-/// Removes the copies [`runnable`] made of `exe` (Windows): one whose
-/// process still runs cannot be removed and stays until the next call.
+/// The length and the hashes of the next part of `file`, as long as `buf`
+/// unless the file ends in it.
+fn next_part(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<(usize, (u64, u64))> {
+    // Fill the buffer, so that words never straddle two reads.
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut a, mut b) = (0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64);
+    let mut words = buf[..filled].chunks_exact(8);
+    for w in &mut words {
+        let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        a = (a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        b = (b ^ w.rotate_left(32))
+            .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            .rotate_left(31);
+    }
+    for (i, byte) in words.remainder().iter().enumerate() {
+        a = (a ^ (u64::from(*byte) << (i * 8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        b = (b ^ u64::from(*byte)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    }
+    Ok((filled, (a, b)))
+}
+
+/// Removes the copies [`runnable`] made of `exe` (Windows). One whose process
+/// still runs cannot be removed and stays until the next call, with its
+/// symbols.
 fn remove_copies(exe: &Path) {
-    #[cfg(windows)]
-    {
-        let dir = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("giong-dev");
-        let stem = exe
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if is_copy_of(&stem, &entry.file_name().to_string_lossy()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let _ = fs::remove_dir(&dir);
+    if !cfg!(windows) {
+        return;
     }
-    #[cfg(not(windows))]
-    let _ = exe;
+    let (dir, name) = copies_of(exe);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if is_copy_of(&name, &entry.file_name().to_string_lossy()) {
+            remove_copy(&entry.path(), exe);
+        }
+    }
+    let _ = fs::remove_dir(&dir);
 }
 
-/// Whether `name` is a copy [`runnable`] made of the binary `stem`:
-/// `<stem>-<pid>-<n>.exe`, and not one of another binary whose name starts
-/// the same (`app` and `app-worker`).
-#[cfg_attr(not(windows), allow(dead_code))] // tested everywhere
-fn is_copy_of(stem: &str, name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix(stem)
-        .and_then(|r| r.strip_prefix('-'))
-        .and_then(|r| r.strip_suffix(".exe"))
+/// Removes one copy of `exe`: its folder, or the single file an older giong
+/// made. The program goes first, since only it cannot be removed while it
+/// runs.
+fn remove_copy(copy: &Path, exe: &Path) {
+    let program = copy.join(exe.file_name().unwrap_or_default());
+    match fs::remove_file(&program) {
+        Ok(()) => {}
+        Err(_) if !program.exists() => {}
+        Err(_) => return,
+    }
+    if fs::remove_file(copy).is_err() {
+        let _ = fs::remove_dir_all(copy);
+    }
+}
+
+/// Whether `entry` of `giong-dev/` is a copy [`runnable`] made of the binary
+/// `name`: `<name>-<pid>-<n>`, or that with `.exe` from an older giong, and
+/// not one of another binary whose name starts the same (`app` and
+/// `app-worker`).
+fn is_copy_of(name: &str, entry: &str) -> bool {
+    let entry = entry.strip_suffix(".exe").unwrap_or(entry);
+    let Some(rest) = entry
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
     else {
         return false;
     };
@@ -3177,6 +3299,36 @@ fn start_failed(what: String) -> Finding {
         .fix("check that the binary was built and can run on this machine")
 }
 
+/// When a build that may compile dependencies first says that it still runs,
+/// and how often from then on.
+const TELL_AFTER: Duration = Duration::from_secs(4);
+const TELL_EVERY: Duration = Duration::from_secs(10);
+
+/// What to say of a build that has run for `elapsed`, when it is time to say
+/// something again: the first build of a project takes a minute or more, and
+/// without a word it looks as if nothing happened. `told` counts what was said.
+fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<String> {
+    let first = *told == 0;
+    if elapsed < TELL_AFTER + TELL_EVERY * *told {
+        return None;
+    }
+    // One line, however late it is asked.
+    *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
+    let crates = match compiled {
+        0 => "no crate compiled yet".to_string(),
+        1 => "1 crate compiled so far".to_string(),
+        n => format!("{n} crates compiled so far"),
+    };
+    Some(if first {
+        format!(
+            "still building: the dependencies are compiled once, later builds take only what \
+             changed ({crates})"
+        )
+    } else {
+        format!("still building after {} s ({crates})", elapsed.as_secs())
+    })
+}
+
 /// A service that returned from `main` (status 0) while giong dev watched.
 fn exited_by_itself(service: &Service) -> Finding {
     Finding::new(
@@ -3191,17 +3343,29 @@ fn exited_by_itself(service: &Service) -> Finding {
     )
 }
 
-/// What to do about a service that stopped, from its last lines: a missing
-/// database URL or a database that does not answer is fixed by `giong db
-/// up`, not by a change to the code.
-fn exit_fix(tail: &str, log: &Path) -> String {
-    server_fix(tail).unwrap_or_else(|| {
-        format!(
+/// What to do about a service that stopped, from its last lines and from
+/// `cause`, the message that ended it: a missing database URL or a database
+/// that does not answer is fixed by `giong db up`, and a variable that is not
+/// set in `.env`, neither by a change to the code.
+fn exit_fix(tail: &str, cause: Option<&str>, log: &Path) -> String {
+    if let Some(fix) = server_fix(tail) {
+        return fix;
+    }
+    match cause.and_then(why::variable_named) {
+        Some((name, true)) => format!(
+            "set {name} in .env, and name it in .env.example for whoever runs this next: giong \
+             dev starts the service again when .env changes"
+        ),
+        Some((name, false)) => format!(
+            "correct {name} in .env, or where giong env says it comes from: giong dev starts the \
+             service again when .env changes"
+        ),
+        None => format!(
             "read its last lines (giong dev logs; all of them are in {}): a panic names the file \
              and line. Fix the code and save: giong dev builds and starts it again",
             log.display()
-        )
-    })
+        ),
+    }
 }
 
 /// The fix for a service that stopped for want of its database, when `text`
@@ -3412,9 +3576,7 @@ fn panic_message(lines: &[String]) -> Option<(String, &str)> {
             .iter()
             .map(|l| l.trim())
             .take_while(|l| {
-                !l.starts_with("note: ")
-                    && !l.starts_with("stack backtrace:")
-                    && !l.starts_with("thread ")
+                !l.starts_with("note: ") && !is_backtrace(l) && !l.starts_with("thread ")
             })
             .find(|l| !l.is_empty())?;
         Some((message.to_string(), place))
@@ -3669,19 +3831,32 @@ impl PanicScan {
     }
 }
 
+/// Whether a line of a backtrace names a frame (`  12: api::main`).
+pub(crate) fn is_frame(line: &str) -> bool {
+    line.trim_start()
+        .split_once(": ")
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where the frame of the line before is (`at ./src/main.rs:78:38`).
+pub(crate) fn frame_at(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("at ")
+}
+
+/// Whether a backtrace follows `line`: a panic writes it so, and anyhow with a
+/// capital letter, below its error and the causes.
+pub(crate) fn is_backtrace(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("stack backtrace:")
+}
+
 /// `lines` with each backtrace (`RUST_BACKTRACE=1`, which giong dev sets)
 /// cut to the frames of the project's own code: those whose file is
 /// relative (`at ./src/main.rs:78:38`) or under `root`. The standard
 /// library's and the dependencies' frames, often a hundred lines a panic,
 /// are counted in the backtrace's first line instead; `.giong/dev.log`
-/// keeps them all.
+/// keeps them all. The access log comes through a pipe of its own, so lines
+/// of it can be between two frames: they follow the backtrace.
 pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<String> {
-    let frame = |l: &str| {
-        let t = l.trim_start();
-        t.split_once(": ")
-            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let location = |l: &str| l.trim_start().strip_prefix("at ").map(str::to_string);
     let own = |path: &str| {
         !path.starts_with('/')
             && !path.starts_with('\\')
@@ -3691,29 +3866,42 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].trim() != "stack backtrace:" {
+        if !is_backtrace(&lines[i]) {
             out.push(lines[i].clone());
             i += 1;
             continue;
         }
+        // Each frame with its place, which is on the line after it.
+        let mut frames: Vec<(&String, Option<&String>)> = Vec::new();
+        let mut between = Vec::new();
+        let mut j = i + 1;
+        loop {
+            let logged = lines[j..].iter().take_while(|l| l.starts_with('{')).count();
+            let Some(l) = lines.get(j + logged) else {
+                break;
+            };
+            let ends = l.trim_start().starts_with("note: Some details are omitted");
+            match frames.last_mut() {
+                _ if ends => {}
+                _ if is_frame(l) => frames.push((l, None)),
+                Some((_, at @ None)) if frame_at(l).is_some() => *at = Some(l),
+                _ => break,
+            }
+            between.extend_from_slice(&lines[j..j + logged]);
+            j += logged + 1;
+            if ends {
+                break;
+            }
+        }
         let mut kept = Vec::new();
         let mut left_out = 0;
-        let mut j = i + 1;
-        while j < lines.len() && frame(&lines[j]) {
-            let at = lines.get(j + 1).and_then(|l| location(l));
-            if at.as_deref().is_some_and(own) {
-                kept.push(lines[j].clone());
-                kept.push(lines[j + 1].clone());
-            } else {
-                left_out += 1;
+        for (frame, at) in frames {
+            match at {
+                Some(at) if frame_at(at).is_some_and(own) => {
+                    kept.extend([frame.clone(), at.clone()]);
+                }
+                _ => left_out += 1,
             }
-            j += if at.is_some() { 2 } else { 1 };
-        }
-        if lines
-            .get(j)
-            .is_some_and(|l| l.trim_start().starts_with("note: Some details are omitted"))
-        {
-            j += 1;
         }
         out.push(if left_out == 0 {
             lines[i].clone()
@@ -3724,6 +3912,7 @@ pub(crate) fn trim_backtraces(lines: &[String], root: Option<&Path>) -> Vec<Stri
             )
         });
         out.extend(kept);
+        out.extend(between);
         i = j;
     }
     out
@@ -3978,13 +4167,42 @@ fn start_as(pid: u64, when: &str) -> Option<String> {
 /// start time alone could aim `giong dev stop` at another program). Never
 /// pid 0 or 1.
 pub(crate) fn is_runner(pid: Option<u64>, when: &Value) -> bool {
-    let own = std::env::current_exe()
+    let own = crate::project::this_giong()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     pid.is_some_and(|p| p > 1)
         && is_process(pid, when)
         && own.is_some()
         && program_name(pid.unwrap_or(0)) == own
+}
+
+/// The giong dev that `state`, the `dev.json` of `root`, tells of when it runs
+/// as another user, which users who share a project can meet: the system does
+/// not say which program that is, so it is none for [`is_runner`], and its
+/// files are not those of a runner that was killed.
+pub(crate) fn anothers_runner(root: &Path, state: &Value) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pid = state["pid"].as_u64()?;
+        let file = fs::symlink_metadata(state::dir(root).join("dev.json")).ok()?;
+        // macOS does not say either when it started.
+        let same = cfg!(target_os = "macos") || is_process(Some(pid), &state["pid_started"]);
+        let runs = u32::try_from(pid).is_ok_and(crate::unixproc::is_anothers);
+        (file.uid() != crate::unixproc::user() && same && runs).then_some(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, state);
+        None
+    }
+}
+
+/// Whether the giong dev that `state`, the `dev.json` of `root`, tells of runs,
+/// whoever started it.
+pub(crate) fn runs_here(root: &Path, state: &Value) -> bool {
+    is_runner(state["pid"].as_u64(), &state["pid_started"])
+        || anothers_runner(root, state).is_some()
 }
 
 /// Whether `pid` is the service of the runner `runner`: the start time
@@ -4143,7 +4361,9 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
         return Ok(Vec::new());
     };
     if let Some(pid) = v["pid"].as_u64() {
-        if is_runner(Some(pid), &v["pid_started"]) {
+        let root = state_dir.parent().unwrap_or(state_dir);
+        let other = anothers_runner(root, &v).is_some();
+        if other || is_runner(Some(pid), &v["pid_started"]) {
             let urls: Vec<String> = v["addresses"]
                 .as_array()
                 .into_iter()
@@ -4153,7 +4373,8 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
             return Err(Failure::new(
                 Code::DEV_RUNNING,
                 format!(
-                    "giong dev already serves this project (pid {pid}{})",
+                    "giong dev already serves this project (pid {pid}{}{})",
+                    if other { ", of another user" } else { "" },
                     if urls.is_empty() {
                         String::new()
                     } else {
@@ -4350,6 +4571,33 @@ fn example_listen(example: &[dotenv::Var]) -> Result<Vec<SocketAddr>, Failure> {
     }
 }
 
+/// What to write instead of `text`, which is no address: with the port it
+/// names, so that it can be copied.
+fn listen_fix(text: &str) -> String {
+    let (host, port) = match text.rsplit_once(':') {
+        // `::1` is an address without a port.
+        Some((host, _)) if host.ends_with(':') => ("", ""),
+        Some((host, port)) => (host, port),
+        None => ("", text),
+    };
+    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => format!(
+            "write 127.0.0.1:{p}{}",
+            if host.is_empty() {
+                ", an address and a port"
+            } else {
+                " (a name such as localhost can mean 127.0.0.1 or ::1, so giong dev cannot tell \
+                 which socket the service binds)"
+            }
+        ),
+        Err(_) if digits => {
+            "a port is a number from 1 to 65535: write 127.0.0.1:8080, say".to_string()
+        }
+        _ => "write the address as numbers, with a port, such as 127.0.0.1:8080".to_string(),
+    }
+}
+
 /// Comma-separated addresses with a fixed port; `from` names where they
 /// came from, for the error.
 fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
@@ -4359,8 +4607,7 @@ fn parse_listen(text: &str, from: &str) -> Result<Vec<SocketAddr>, Failure> {
             Failure::new(
                 Code::HOST_NAME_BIND,
                 format!("{from} is {part:?}, which is not an IP address and port"),
-                "write the address as numbers, such as 127.0.0.1:8080 (localhost can mean \
-                 127.0.0.1 or ::1, so giong dev cannot tell which socket the service binds)",
+                listen_fix(part),
             )
         })?;
         if addr.port() == 0 {
@@ -4917,6 +5164,42 @@ mod tests {
         assert!(!is_copy_of("app", "app-12a4-1.exe"));
         assert!(!is_copy_of("app", "app.exe"));
         assert!(is_copy_of("app-worker", "app-worker-9-3.exe"));
+        assert!(is_copy_of("app", "app-1234-1"));
+        assert!(!is_copy_of("app", "app-worker-1234-1"));
+        assert!(!is_copy_of("app", "app-1234"));
+    }
+
+    #[test]
+    fn a_copy_to_run_has_the_symbols_the_program_names() {
+        let root = std::env::temp_dir().join(format!("giong-dev-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // The linker names them after the crate, which has no hyphens.
+        let (exe, symbols) = (root.join("my-app.exe"), root.join("my_app.pdb"));
+        fs::write(&exe, "program").unwrap();
+        fs::write(&symbols, "symbols").unwrap();
+        let copy = copy_to_run(&exe, "7-1").unwrap();
+        let dir = root.join("giong-dev").join("my-app-7-1");
+        assert_eq!(copy, dir.join("my-app.exe"));
+        assert_eq!(fs::read(&copy).unwrap(), b"program");
+        assert_eq!(fs::read(dir.join("my_app.pdb")).unwrap(), b"symbols");
+        assert!(is_copy_of("my-app", "my-app-7-1"));
+
+        // A build without them starts all the same.
+        fs::remove_file(&symbols).unwrap();
+        let bare = copy_to_run(&exe, "7-2").unwrap();
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        assert_eq!(names(bare.parent().unwrap()), 1);
+
+        // Both go with all they hold, and so does what an older giong left.
+        let old = root.join("giong-dev").join("my-app-6-1.exe");
+        fs::write(&old, "program").unwrap();
+        for copy in [&dir, bare.parent().unwrap(), &old] {
+            remove_copy(copy, &exe);
+            assert!(!copy.exists(), "{}", copy.display());
+        }
+        assert!(copy_to_run(&root.join("none.exe"), "7-3").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4931,25 +5214,61 @@ mod tests {
         fs::write(&two, &bytes).unwrap();
         let fp = fingerprint(&one).unwrap();
         assert_eq!(fp.len, bytes.len() as u64);
-        assert_eq!(Some(fp), fingerprint(&two));
-        for at in [0, 9, 1 << 20, bytes.len() - 1] {
+        let same = |path: &Path| fp.is_of(&mut File::open(path).unwrap());
+        assert!(same(&two));
+        for at in [0, 9, PART, 1 << 20, bytes.len() - 1] {
             let mut changed = bytes.clone();
             changed[at] ^= 1;
             fs::write(&two, &changed).unwrap();
-            assert_ne!(Some(fp), fingerprint(&two), "byte {at}");
+            assert!(!same(&two), "byte {at}");
         }
         // Two words swapped, and one byte more.
         let mut swapped = bytes.clone();
         swapped.swap(0, 8);
         swapped.swap(1, 9);
         fs::write(&two, &swapped).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
         let mut longer = bytes.clone();
         longer.push(0);
         fs::write(&two, &longer).unwrap();
-        assert_ne!(Some(fp), fingerprint(&two));
+        assert!(!same(&two));
+        fs::write(&two, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!same(&two));
+        // A whole number of parts, and the same with more after it.
+        fs::write(&two, &bytes[..2 * PART]).unwrap();
+        let whole = fingerprint(&two).unwrap();
+        assert!(whole.is_of(&mut &bytes[..2 * PART]));
+        assert!(!whole.is_of(&mut &bytes[..2 * PART + 1]));
+        assert!(!whole.is_of(&mut &bytes[..PART]));
         assert_eq!(fingerprint(&dir.join("missing")), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every save waits for this before the new build starts.
+    #[test]
+    fn a_changed_binary_is_told_by_its_first_part_that_differs() {
+        struct Counted<'a>(&'a [u8], usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let bytes = vec![7u8; 10 * PART + 5];
+        let path = std::env::temp_dir().join(format!("giong-dev-part-{}", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let serving = fingerprint(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        // The linker's ID of the program, near the start of the file.
+        let mut changed = bytes.clone();
+        changed[700] ^= 1;
+        let mut file = Counted(&changed, 0);
+        assert!(!serving.is_of(&mut file));
+        assert_eq!(file.1, PART, "of {} bytes", bytes.len());
+        let mut file = Counted(&bytes, 0);
+        assert!(serving.is_of(&mut file));
+        assert_eq!(file.1, bytes.len());
     }
 
     fn lines(text: &str) -> Vec<String> {
@@ -5099,9 +5418,42 @@ mod tests {
                  after"
             )
         );
+        // As Windows writes one.
+        let windows = "stack backtrace:\n\
+                       \x20  0: std::panicking::panic_handler\n\
+                       \x20            at /rustc/abc/library\\std\\src\\panicking.rs:676\n\
+                       \x20  1: api::main\n\
+                       \x20            at .\\src\\main.rs:4\n\
+                       \x20  2: tiny::run\n\
+                       \x20            at C:\\Users\\k\\.cargo\\registry\\src\\tiny-1.0.0\\src\\lib.rs:9\n\
+                       \x20  3: core::ops::function::FnOnce::call_once<void (*)(),tuple$<> >\n\
+                       \x20            at /rustc/abc/library\\core\\src\\ops\\function.rs:250";
+        assert_eq!(
+            trim_backtraces(&lines(windows), None),
+            lines(
+                "stack backtrace (3 frames of the standard library and dependencies left out; .giong/dev.log has them):\n\
+                 \x20  1: api::main\n\
+                 \x20            at .\\src\\main.rs:4"
+            )
+        );
         // Lines that only look like a backtrace's are kept.
         let plain = lines("stack backtrace:\nnot a frame\n12: also kept");
         assert_eq!(trim_backtraces(&plain, None), plain);
+
+        // Requests answered meanwhile: one line after a frame, two after a
+        // place, one before the note, and one after it.
+        let mut mixed: Vec<String> = lines(text);
+        for (at, request) in [(15, "e"), (14, "d"), (10, "c"), (10, "b"), (4, "a")] {
+            mixed.insert(at, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        let mut want = out;
+        for (n, request) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            want.insert(7 + n, format!("{{\"path\":\"/{request}\"}}"));
+        }
+        assert_eq!(
+            trim_backtraces(&mixed, Some(Path::new("/home/k/api"))),
+            want
+        );
     }
 
     #[test]
@@ -5140,20 +5492,76 @@ mod tests {
         let log = Path::new(".giong/dev.log");
         let fix = exit_fix(
             "pg1: GIONG-E3002: cannot connect to 127.0.0.1:5432: Connection refused (os error 111)",
+            None,
             log,
         );
         assert!(fix.contains("giong db up"), "{fix}");
         let fix = exit_fix(
             "pg1: DATABASE_URL is not set; give postgres://user:password@host/db",
+            Some("DATABASE_URL is not set; give postgres://user:password@host/db"),
             log,
         );
         assert!(
             fix.contains("giong db up") && fix.contains("DATABASE_URL"),
             "{fix}"
         );
-        let fix = exit_fix("thread 'main' panicked at src/main.rs:3:5:\nboom", log);
+        let tail = "thread 'main' panicked at src/main.rs:3:5:\nboom";
+        let fix = exit_fix(tail, Some("boom"), log);
         assert!(fix.contains("a panic names the file"), "{fix}");
         assert!(!fix.contains("giong db up"), "{fix}");
+    }
+
+    #[test]
+    fn a_service_without_a_setting_is_told_where_to_set_it() {
+        let log = Path::new(".giong/dev.log");
+        for (said, name, verb) in [
+            ("API_KEY is not set", "API_KEY", "set"),
+            ("API_KEY: NotPresent", "API_KEY", "set"),
+            ("WORKERS=\"two\" is not a number", "WORKERS", "correct"),
+        ] {
+            let fix = exit_fix(&format!("shop: {said}"), Some(said), log);
+            assert!(fix.starts_with(&format!("{verb} {name} in .env")), "{fix}");
+        }
+        // Not when only a line before the last one names a variable.
+        let fix = exit_fix("RUST_LOG is not set\nshop: no disk", Some("no disk"), log);
+        assert!(!fix.contains("RUST_LOG"), "{fix}");
+    }
+
+    #[test]
+    fn an_address_that_is_none_gets_one_to_copy() {
+        for (text, want) in [
+            (
+                "localhost:3000",
+                "write 127.0.0.1:3000 (a name such as localhost",
+            ),
+            ("3000", "write 127.0.0.1:3000, an address and a port"),
+            (":3000", "write 127.0.0.1:3000, an address and a port"),
+            ("127.0.0.1:99999", "a port is a number from 1 to 65535"),
+            ("127.0.0.1", "write the address as numbers, with a port"),
+            ("::1", "write the address as numbers, with a port"),
+        ] {
+            let failure = parse_listen(text, "LISTEN").unwrap_err();
+            assert!(failure.fix.starts_with(want), "{text}: {}", failure.fix);
+        }
+    }
+
+    #[test]
+    fn a_long_first_build_says_that_it_goes_on() {
+        let at = |s: u64, told: &mut u32, n: usize| still_building(Duration::from_secs(s), told, n);
+        let mut told = 0;
+        assert_eq!(at(3, &mut told, 2), None);
+        let first = at(4, &mut told, 7).unwrap();
+        assert!(first.contains("dependencies are compiled once"), "{first}");
+        assert!(first.contains("7 crates compiled so far"), "{first}");
+        assert_eq!(at(13, &mut told, 9), None);
+        let second = at(14, &mut told, 1).unwrap();
+        assert_eq!(
+            second,
+            "still building after 14 s (1 crate compiled so far)"
+        );
+        // A machine that slept for a minute says it once, not six times.
+        assert!(at(80, &mut told, 0).is_some());
+        assert_eq!(at(81, &mut told, 0), None);
     }
 
     #[test]

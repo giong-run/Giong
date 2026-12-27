@@ -8,6 +8,39 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+This release is about one task that harms the others, in a program that handles many requests in
+one process. Three things to look at first. A server whose log collector had ended, so that
+nobody read its stderr any more, stopped accepting connections on a worker as soon as `giong`
+itself had a line to write there, for example about a client over `max_connections_per_ip`. With
+a `giong::budget::Budget` per tenant, a pooled connection of `giong-postgres`, `giong-mysql`,
+`giong-redis` or the HTTP client belonged to the tenant that opened it, and the queries of all
+the others waited when that one had used up its share. And a sealed service without
+`FileAccess::ReadWrite` could still change the mode and the owner of a file it had open, so one
+that ran as root could open a file it only reads to everybody.
+
+What changes for you: after `giong::sandbox::seal` with less than `FileAccess::ReadWrite`,
+`File::set_permissions`, `fchown` and changes of extended attributes fail with `EPERM` on open
+files as well. Call them before the seal, or ask for `ReadWrite`.
+
+Large answers leave faster. On Linux with one server CPU and 16 connections, answers of 16 MiB
+over HTTP/2 and TLS go from 1,928 to 3,022 MB/s, and a body streamed in pieces of 4 KiB from 717
+to 2,752 MB/s over HTTP/1.1 and from 628 to 1,747 over HTTP/2 with TLS. A piece with nothing
+ready behind it is still written at once, so event streams do not wait. All of it was measured
+over loopback. Streamed bodies over HTTP/1.1 are still 3% to 22% slower there than with axum.
+Small requests cost no more instructions than in 1.6.39, and up to 0.4% fewer.
+
+HTTPS clients, database connections over TLS and OTLP exports now work in a service that has
+sealed itself without file access: the machine's certificate authorities are read before the
+seal. A waker or a destructor of your own that panics costs the task it belongs to and no other;
+before, it could end the runtime, or leave everybody on a shared database connection waiting.
+What a runtime gives up last when it stops is closed too.
+
+`giong dev` starts a new build 3 ms after cargo's last message instead of 26, on a busy Linux
+machine. It shows a panic with the frames of your own code, on Windows too, says what a service
+that stops as it starts said last, and names the variable to set in `.env`. `giong db` and `giong
+bench` use the database that `giong dev` uses in a member of a workspace. The MCP server library
+`giong-mcp-server` is on crates.io.
+
 ## [1.6.39] - 2026-12-27
 
 This release closes holes in three places: take it soon if you serve HTTP/3, use the sandbox, or
